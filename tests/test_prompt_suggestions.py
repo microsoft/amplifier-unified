@@ -89,6 +89,11 @@ class Requests(unittest.IsolatedAsyncioTestCase):
         return await self.host.dispatch('session.suggestion.status',
                                        {'sessionId': 'chat', 'requestId': request_id}, 'ui')
 
+    async def restore(self, request_id, **values):
+        return await self.host.dispatch('session.suggestion.restore', {
+            'sessionId': self.app.session['id'], 'requestId': request_id,
+            'expectedLastMessageId': 'assistant', **values}, 'ui')
+
     async def settle(self):
         await asyncio.gather(*tuple(self.host.jobs))
 
@@ -301,7 +306,7 @@ class Requests(unittest.IsolatedAsyncioTestCase):
                          'text': 'Private coordination.', 'delivery': {'status': phase}}, unrelated]
                     empty = await self.terminal_request(unrelated['id'], expectedLastMessageId=unrelated['id'])
                     self.assertEqual((empty['status'], empty['reason'], empty['generationId']),
-                                     ('empty', None, None))
+                                     ('empty', 'no_usable_exchange', None))
         self.assertEqual(self.calls, [])
         self.app.session['messages'].append(
             {'id': 'linked', 'role': 'assistant', 'sourceMessageId': original[0]['id'],
@@ -334,7 +339,7 @@ class Requests(unittest.IsolatedAsyncioTestCase):
                                         'basis': 'execution_observed'}}}
                     empty = await self.terminal_request(phase, expectedLastMessageId=last)
                     self.assertEqual((empty['status'], empty['reason'], empty['generationId']),
-                                     ('empty', None, None))
+                                     ('empty', 'no_usable_exchange', None))
             self.assertEqual(self.calls, [])
             with path.open('a') as stream:
                 for row in (user('A new human question.', 'next-human'),
@@ -445,48 +450,64 @@ class Requests(unittest.IsolatedAsyncioTestCase):
                                                (row[0],)).fetchone() == row for row in before))
         self.assertIsNone(self.app.db.execute('SELECT 1 FROM suggestion_success_cache').fetchone())
 
-    async def test_durable_cache_lru_per_principal_total_bounds_and_eviction_keep_paid_claims(self):
-        with patch('amplifier_web.prompt_suggestions.CACHE_PER_PRINCIPAL', 2), \
-                patch('amplifier_web.prompt_suggestions.CACHE_TOTAL', 3):
-            for i in range(3):
-                sid = 'chat-' + str(i)
-                self.app.session['id'] = sid
-                self.app.clients.records['one']['selectedSessionId'] = sid
-                await self.host.dispatch('session.suggestion.request', {
-                    'sessionId': sid, 'requestId': sid, 'expectedLastMessageId': 'assistant'}, 'ui')
-                await self.settle()
-            rows = list(self.app.db.execute('SELECT session_id,length(CAST(value AS BLOB)) FROM suggestion_success_cache'))
-            self.assertEqual({row[0] for row in rows}, {'chat-1', 'chat-2'})
-            self.assertTrue(all(row[1] <= 4096 for row in rows))
-            self.app.session['id'] = 'chat-1'
-            self.app.clients.records['one']['selectedSessionId'] = 'chat-1'
-            await self.host.dispatch('session.suggestion.request', {
-                'sessionId': 'chat-1', 'requestId': 'touch', 'expectedLastMessageId': 'assistant'}, 'ui')
+    async def test_restore_survives_visit_eviction_model_empty_and_owner_reopen(self):
+        complete_ready = self.host.complete
+        original = None
+        for i in range(132):
+            sid = f'chat-{i}'
+            self.app.session['id'] = sid
+            self.app.clients.records['one']['selectedSessionId'] = sid
+            self.host.complete = complete_ready if i % 2 == 0 else AsyncMock(return_value={
+                'status': 'empty', 'suggestion': None, 'usage': None, 'cost': None})
+            args = {'sessionId': sid, 'requestId': sid, 'expectedLastMessageId': 'assistant'}
+            await self.host.dispatch('session.suggestion.request', args, 'ui')
             await self.settle()
-            token = BROWSER.set({'principal': 'other-cookie', 'valid': lambda: True})
-            try:
-                for i in (3, 4):
-                    sid = 'chat-' + str(i)
-                    self.app.session['id'] = sid
-                    self.app.clients.records['one']['selectedSessionId'] = sid
-                    await self.host.dispatch('session.suggestion.request', {
-                        'sessionId': sid, 'requestId': sid, 'expectedLastMessageId': 'assistant'}, 'ui')
-                    await self.settle()
-            finally:
-                BROWSER.reset(token)
-            self.assertEqual(self.app.db.execute('SELECT count(*) FROM suggestion_success_cache').fetchone()[0], 3)
-            self.assertIsNone(self.app.db.execute(
-                "SELECT 1 FROM suggestion_success_cache WHERE session_id='chat-2'").fetchone())
-            before = len(self.calls)
-            self.app.session['id'] = 'chat-0'
-            self.app.clients.records['one']['selectedSessionId'] = 'chat-0'
-            await self.host.dispatch('session.suggestion.request', {
-                'sessionId': 'chat-0', 'requestId': 'evicted', 'expectedLastMessageId': 'assistant'}, 'ui')
-            await self.settle()
-            result = await self.host.dispatch('session.suggestion.status', {
-                'sessionId': 'chat-0', 'requestId': 'evicted'}, 'ui')
-            self.assertEqual(result['status'], 'duplicate_source')
-            self.assertEqual(len(self.calls), before)
+            if i == 0:
+                original = await self.host.dispatch('session.suggestion.status', {
+                    'sessionId': sid, 'requestId': sid}, 'ui')
+        sizes = list(self.app.db.execute('SELECT length(CAST(value AS BLOB)) FROM suggestion_success_cache'))
+        self.assertEqual(len(sizes), 132)
+        self.assertTrue(all(size <= 4096 for size, in sizes))
+        self.app.session['id'] = 'chat-0'
+        self.app.clients.records['one']['selectedSessionId'] = 'chat-0'
+        args = {'sessionId': 'chat-0', 'requestId': 'chat-0'}
+        self.assertEqual((await self.host.dispatch('session.suggestion.status', args, 'ui'))['status'], 'expired')
+        claims = list(self.app.db.execute('SELECT * FROM suggestion_requests'))
+        await self.host.close()
+        self.host = PromptSuggestions(self.app)
+        self.host.settings = lambda: (self.config, {'id': 'explicit-account'}, self.revision)
+        self.host.complete = AsyncMock(side_effect=AssertionError('Restore must never infer'))
+        self.app.clients.current.set('two')
+        self.app.clients.records['two']['selectedSessionId'] = 'chat-0'
+        token = BROWSER.set({'principal': 'other-cookie', 'valid': lambda: True})
+        try:
+            miss = await self.restore('foreign')
+            self.assertEqual((miss['status'], miss['reason'], miss['generationId']),
+                             ('empty', 'restore_no_match', None))
+            self.assertFalse(self.host.records)
+        finally:
+            BROWSER.reset(token)
+        self.app.state['settings']['suggestedMessages'] = False
+        self.assertEqual((await self.restore('off'))['status'], 'disabled')
+        self.app.state['settings']['suggestedMessages'] = True
+        ready = await self.restore('restored')
+        self.assertEqual((ready['status'], ready['retention'], ready['expiresAt'], ready['reused']),
+                         ('ready', 'source', None, True))
+        for field in ('sourceKey', 'configRevision', 'generationId', 'suggestion'):
+            self.assertEqual(ready[field], original[field])
+        bound = {'sessionId': 'chat-0', 'requestId': 'restored'}
+        self.assertEqual(await self.host.dispatch('session.suggestion.status', bound, 'ui'), ready)
+        self.app.session['messages'][-1]['text'] = 'Same ID, changed text'
+        self.assertEqual((await self.host.dispatch('session.suggestion.status', bound, 'ui'))['status'], 'stale')
+        self.assertEqual((await self.restore('modified'))['reason'], 'restore_no_match')
+        self.app.session['messages'][-1]['text'] = 'The plan is ready.'
+        self.app.session['id'] = 'chat-1'
+        self.app.clients.records['two']['selectedSessionId'] = 'chat-1'
+        abstention = await self.restore('original-model-empty')
+        self.assertEqual((abstention['status'], abstention['reused'], abstention['reason']), ('empty', True, None))
+        self.assertIsNotNone(abstention['generationId'])
+        self.assertEqual(list(self.app.db.execute('SELECT * FROM suggestion_requests')), claims)
+        self.host.complete.assert_not_awaited()
 
     async def test_ready_lru_is_bounded_status_keeps_exact_record_and_eviction_never_replays(self):
         with patch('amplifier_web.prompt_suggestions.MAX_RETAINED', 3):
@@ -1125,8 +1146,81 @@ class Requests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.status('after-old-gap'))['status'], 'stale')
             page = await self.app.history.windows.read('chat', limit=20)
             latest = await self.terminal_request('peer-tail', expectedLastMessageId=page['items'][-1]['id'])
-            self.assertEqual((latest['status'], latest['generationId']), ('empty', None))
+            self.assertEqual((latest['status'], latest['generationId']), ('duplicate_source', None))
             self.assertEqual(len(self.calls), 1)
+
+    async def test_linked_peer_tail_uses_verified_exchange_with_current_tail_fence(self):
+        self.app.session['messages'].append(
+            {'id': 'peer-reply', 'role': 'assistant', 'sourceMessageId': 'assistant',
+             'text': 'Exclude this response to the assistant.'})
+        result = await self.terminal_request('peer-tail', expectedLastMessageId='peer-reply')
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual([row['id'] for row in self.calls[0]], ['human', 'assistant'])
+        restored = await self.restore('restore-peer', expectedLastMessageId='peer-reply')
+        self.assertEqual(restored['generationId'], result['generationId'])
+        self.assertEqual(await self.status('restore-peer'), restored)
+        self.app.session['messages'][-1]['sourceMessageId'] = 'unknown-target'
+        self.assertEqual((await self.status('restore-peer'))['status'], 'stale')
+        self.app.session['messages'][-1]['sourceMessageId'] = 'assistant'
+        restored = await self.restore('restore-before-text-edit', expectedLastMessageId='peer-reply')
+        self.assertEqual(restored['generationId'], result['generationId'])
+        self.app.session['messages'][-1]['text'] = 'Changed excluded tail under same ID.'
+        self.assertEqual((await self.status('restore-before-text-edit'))['status'], 'stale')
+        self.assertEqual((await self.restore('old-tail', expectedLastMessageId='assistant'))['status'], 'stale')
+        self.assertEqual((await self.terminal_request('same-paid-source', expectedLastMessageId='peer-reply'))['status'],
+                         'duplicate_source')
+        self.app.session['messages'].insert(-1, {
+            'id': 'new-input', 'role': 'user', 'inputOrigin': 'ui', 'text': 'A different request.'})
+        result = await self.terminal_request('new-human', expectedLastMessageId='peer-reply')
+        self.assertEqual((result['status'], result['reason']), ('empty', 'no_usable_exchange'))
+        self.app.session['messages'][-2]['delivery'] = {'status': 'unknown'}
+        result = await self.terminal_request('unsettled-human', expectedLastMessageId='peer-reply')
+        self.assertEqual((result['status'], result['reason']), ('empty', 'no_usable_exchange'))
+        self.app.session['messages'].pop()  # A truly unsettled visible tail is a temporary fence.
+        result = await self.terminal_request('unsettled-tail', expectedLastMessageId='assistant')
+        self.assertEqual((result['status'], result['reason']), ('busy', 'input_not_settled'))
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_readiness_manager_tail_shape_cold_and_public_unknown_fails_closed(self):
+        from amplifier_web.saved_message_window import read_saved_window
+        from amplifier_web.resource_files import put, detach
+        self.app.db.execute('CREATE TABLE state_resources (id TEXT PRIMARY KEY, value TEXT)')
+        rows = [{'id': f'tool-{i}', 'role': 'tool', 'text': 'Synthetic work.'} for i in range(512)]
+        for i in range(21):
+            rows[420 + 2*i] = {'id': f'ask-{i}', 'role': 'user', 'inputOrigin': 'ui', 'text': 'Verified question.'}
+            rows[421 + 2*i] = {'id': f'answer-{i}', 'role': 'assistant', 'text': f'Verified reply {i}.'}
+        for i in range(13):
+            rows[485 + i] = {'id': f'additional-{i}', 'role': 'assistant', 'text': f'Verified continuation {i}.'}
+        rows[503] = {'id': 'public-unknown', 'role': 'user', 'text': 'Unattributed visible input.'}
+        rows[-6:] = [
+            {'id': 'peer', 'role': 'user', 'inputActor': {'kind': 'agent'}, 'text': 'Peer input.'},
+            {'id': 'linked-peer', 'role': 'assistant', 'sourceMessageId': 'peer', 'text': 'Peer reply.'},
+            {'id': 'hidden-1', 'role': 'user', 'observation': {'kind': 'control'}, 'text': 'Excluded control.'},
+            {'id': 'hidden-2', 'role': 'user', 'observation': {'kind': 'control'}, 'text': 'Excluded observer.'},
+            {'id': 'orphan', 'role': 'assistant', 'inputId': 'unmatched', 'text': 'Orphan assistant.'},
+            {'id': 'last', 'role': 'assistant', 'inputId': 'orphan', 'text': 'Reply to assistant.'}]
+        def cold(values):
+            ref = put(self.app.db, values)
+            self.app.session.pop('messages', None)
+            self.app.session['_coldFields'] = {'messages': ref}
+            resource = detach(self.app.db, ref['$resource'])
+            self.assertFalse(read_saved_window(resource, self.app.history.windows.reader,
+                session_id='chat', fence=0, limit=512)['unavailableRanges'])
+        # A public unknown after the last positively human exchange cannot
+        # safely be classified as ordinary peer noise.
+        cold(rows)
+        result = await self.terminal_request('unknown-present', expectedLastMessageId='last')
+        self.assertEqual((result['status'], result['reason']), ('empty', 'no_usable_exchange'))
+        self.assertEqual(self.calls, [])
+        rows[503], rows[417] = rows[417], rows[503]
+        cold(rows)
+        result = await self.terminal_request('after-verified-exchange', expectedLastMessageId='last')
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual(sum(row['role'] == 'user' for row in self.calls[0]), 21)
+        self.assertEqual(sum(row['role'] == 'assistant' for row in self.calls[0]), 34)
+        self.assertFalse({'public-unknown', 'peer', 'linked-peer', 'hidden-1', 'hidden-2', 'orphan', 'last'}
+                         & {row['id'] for row in self.calls[0]})
+        self.assertNotIn('messages', self.app.session)
 
     async def test_conflicting_request_id_is_rejected(self):
         await self.request()
@@ -2065,7 +2159,7 @@ class Integration(unittest.IsolatedAsyncioTestCase):
                         self.assertFalse(dict.__contains__(session, 'messages'))
                         empty = await request(phase)
                         self.assertEqual((empty['status'], empty['reason'], empty['generationId']),
-                                         ('empty', None, None))
+                                         ('empty', 'no_usable_exchange', None))
                         self.assertFalse(dict.__contains__(session, 'messages'))
                         self.app.cold_display.hydrate(session)
                 host.complete.assert_not_awaited()
@@ -2233,7 +2327,7 @@ class Integration(unittest.IsolatedAsyncioTestCase):
                 probe.assert_awaited_once()
 
                 catalog(key, 32_000)  # One whole exchange fits; the foreign account cannot donate its window.
-                self.assertEqual((await request('smaller-same-consent'))['status'], 'duplicate_source')
+                self.assertTrue((await request('smaller-same-consent'))['reused'])
                 probe.assert_awaited_once()
                 configure(manager, {'prompt': 'Offer one next action.'}, self.root, 'global')
                 self.assertEqual((await request('small-window-new-intent'))['status'], 'ready')
@@ -2242,8 +2336,11 @@ class Integration(unittest.IsolatedAsyncioTestCase):
                                  'Human:\n' + exchange[-2]['text'] + '\n\nAssistant:\n' + exchange[-1]['text'])
 
                 catalog(key, 4_000)  # Never truncate or send the older exchange instead.
+                self.assertTrue((await request('unfit-but-already-paid'))['reused'])
+                configure(manager, {'prompt': 'A different prompt.'}, self.root, 'global')
                 result = await request('unfit-window')
-                self.assertEqual((result['status'], result['reason'], result['generationId']), ('empty', None, None))
+                self.assertEqual((result['status'], result['reason'], result['generationId']),
+                                 ('empty', 'no_usable_exchange', None))
                 self.assertEqual(probe.await_count, 2)
         finally:
             BROWSER.reset(token)
@@ -2883,12 +2980,12 @@ class Integration(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(dict.__contains__(session, 'messages'), 'cold setup before utility lookup')
                     self.app.clients.records['new-document']['selectedSessionId'] = sid
                     with self.app.clients.bind('new-document'):
-                        await self.app.prompt_suggestions.dispatch('session.suggestion.request', {
+                        reply = await self.app.dispatch('session.suggestion.restore', {
                             'sessionId': sid, 'requestId': 'reopened-' + state,
-                            'expectedLastMessageId': 'assistant'}, 'ui')
-                        await asyncio.gather(*tuple(self.app.prompt_suggestions.jobs))
+                            'expectedLastMessageId': 'assistant'}, include_state=False)
                         recovered = await self.app.prompt_suggestions.dispatch('session.suggestion.status', {
                             'sessionId': sid, 'requestId': 'reopened-' + state}, 'ui')
+                        self.assertEqual(reply['result'], recovered)
                         self.assertEqual(recovered['status'], state)
                         self.assertEqual(recovered['suggestion'], original['suggestion'])
                         self.assertEqual(recovered['generationId'], original['generationId'])
@@ -2898,6 +2995,7 @@ class Integration(unittest.IsolatedAsyncioTestCase):
                         self.assertNotEqual(recovered['configRevision'], original['configRevision'])
                         self.assertFalse(dict.__contains__(session, 'messages'))
                 self.app.prompt_suggestions.complete.assert_not_called()
+                self.assertEqual(list(self.app.db.execute('SELECT * FROM suggestion_requests')), before_claims)
                 self.assertEqual(self.app.db.execute('SELECT count(*) FROM suggestion_success_cache').fetchone()[0], 2)
                 # A discovery-only revision or worker change can stale an old
                 # immediate receipt, never delete the stable saved result.
@@ -4014,6 +4112,20 @@ class Integration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body['retention'], 'source')
             self.assertIsNone(body['expiresAt'])
             self.assertTrue(body['reused'])
+            self.assertEqual(host.complete.await_count, calls)
+            claims = list(self.app.db.execute('SELECT * FROM suggestion_requests'))
+            restore = {'action': 'session.suggestion.restore', 'args': {**args, 'requestId': 'restore-read'}}
+            response = await client.post('/api/actions', json=restore, headers=headers(cookie_one, bearer=True))
+            self.assertEqual(response.status, 403)
+            response = await client.post('/api/actions', json=restore, headers=headers(cookie_two))
+            denied = (await response.json())['result']
+            self.assertEqual((denied['status'], denied['reason']), ('empty', 'restore_no_match'))
+            self.assertIsNone(denied['suggestion'])
+            response = await client.post('/api/actions', json=restore, headers=headers(cookie_one, 'two'))
+            restored = (await response.json())['result']
+            self.assertEqual(restored['generationId'], body['generationId'])
+            self.assertEqual(restored['suggestion'], body['suggestion'])
+            self.assertEqual(list(self.app.db.execute('SELECT * FROM suggestion_requests')), claims)
             self.assertEqual(host.complete.await_count, calls)
 
     async def test_cookie_owner_can_cancel_pending_request_after_real_navigation_but_cannot_read_old_chat(self):

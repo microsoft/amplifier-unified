@@ -7,17 +7,18 @@ import uuid
 import json
 import math
 import re
+import sqlite3
 
 from .errors import AppError
 from .suggestion_settings import digest, input_budget, selected
-from .suggestion_source import Unavailable, capture, witness, eligible, changed_component, SOURCE_REASONS
-from .suggestion_provider import failure, FAILURE_REASONS, format_message, INSTRUCTION, parse
+from .suggestion_source import Unavailable, capture, snapshot, witness, eligible, changed_component, SOURCE_REASONS
+from .suggestion_provider import (failure, FAILURE_REASONS, format_message, INSTRUCTION,
+                                  parse, TARGET_INPUT_TOKENS, transcript_budget)
 
 MAX_RETAINED = 128
 TTL = 60
 DEADLINE = 15
-CACHE_PER_PRINCIPAL = 32
-CACHE_TOTAL = 128
+MAX_MIGRATION_PROOFS = 128
 CACHE_ENTRY_BYTES = 4096
 USAGE_FIELDS = frozenset({'input_tokens', 'output_tokens', 'total_tokens',
                           'cache_read_input_tokens', 'cache_creation_input_tokens'})
@@ -41,6 +42,10 @@ def definitions(schema, string):
         'session.suggestion.request': (
             'Request one private app-model suggestion from bounded display transcript. '
             'Requires the attached browser displaying this chat. Never sends a chat turn.',
+            schema({**owner, 'expectedLastMessageId': string(200)})),
+        'session.suggestion.restore': (
+            'Restore one matching saved suggestion for this authenticated selected chat. '
+            'Never starts inference or creates a paid request.',
             schema({**owner, 'expectedLastMessageId': string(200)})),
         'session.suggestion.status': (
             'Read this browser’s private suggestion receipt. Never starts or retries inference.',
@@ -84,10 +89,10 @@ class PromptSuggestions:
             principal TEXT NOT NULL, session_id TEXT NOT NULL, input_key TEXT NOT NULL,
             value TEXT NOT NULL, used_at INTEGER NOT NULL,
             PRIMARY KEY(principal, session_id))''')
-        service.db.execute('CREATE INDEX IF NOT EXISTS suggestion_success_lru '
-                           'ON suggestion_success_cache(used_at)')
-        service.db.execute('CREATE INDEX IF NOT EXISTS suggestion_success_principal_lru '
-                           'ON suggestion_success_cache(principal, used_at)')
+        service.db.execute('DROP INDEX IF EXISTS suggestion_success_lru')
+        service.db.execute('DROP INDEX IF EXISTS suggestion_success_principal_lru')
+        service.db.execute('CREATE INDEX IF NOT EXISTS suggestion_success_owner '
+                           'ON suggestion_success_cache(session_id)')
         # Canonical deletion/archive/Stop writes clean bodies in the same DB
         # transaction. No dependency on resident session membership or hydration.
         if service.db.execute("SELECT 1 FROM sqlite_master WHERE name='state_records'").fetchone():
@@ -110,7 +115,6 @@ class PromptSuggestions:
                     ELSE 1 END)
                 BEGIN DELETE FROM suggestion_success_cache WHERE session_id=NEW.id;
                       DELETE FROM suggestion_fresh_completion WHERE session_id=NEW.id; END''')
-        self._trim_cache()
         service.db.commit()
 
     def observe_shared_completion(self, session, message, turn, delivery):
@@ -220,7 +224,7 @@ class PromptSuggestions:
                    (session['id'], digest(message['id']), time.time_ns()))
         db.execute('''DELETE FROM suggestion_fresh_completion WHERE rowid IN (
             SELECT rowid FROM suggestion_fresh_completion ORDER BY observed DESC,rowid DESC LIMIT -1 OFFSET ?)''',
-                   (CACHE_TOTAL,))
+                   (MAX_MIGRATION_PROOFS,))
         # The caller commits this alongside the canonical assistant message.
 
     def _migration_allows(self, record, rows):
@@ -300,9 +304,10 @@ class PromptSuggestions:
                 return 'current_selected'
             if record['configRevision'] != revision:
                 return 'current_config'
-            if provider and provider.get('sharedCatalogKey') and input_budget(
-                    self.manager, provider, config['model'], config.get('prompt', INSTRUCTION)
-                    ) < record['_captureConfig']['_inputBudget']:
+            if (record['status'] == 'pending' and not record.get('_restore')
+                    and provider and provider.get('sharedCatalogKey')
+                    and input_budget(self.manager, provider, config['model'], config.get('prompt', INSTRUCTION))
+                    < record['_captureConfig']['_inputBudget']):
                 return 'current_config'
             if not self.enabled():
                 return 'current_preference'
@@ -335,6 +340,12 @@ class PromptSuggestions:
     def _defer(self, record, reason):
         # Only a fresh, positively undispatched request can carry retry proof.
         # Historical hash-only claims and paid claims keep their original meaning.
+        if record.get('_restoreRequest'):
+            # Cache-only reads cannot authorize a new inference request.
+            status = ('busy' if reason in {'conversation_busy', 'input_not_settled'}
+                      else 'stale' if reason == 'capture_source_changed' else 'unsupported')
+            self._finish(record, status, reason=reason)
+            return
         if record.get('_cacheOnly') or record.get('_paidKey') or record.get('generationId'):
             self._finish(record, 'expired', reason='prior_attempt_unavailable')
             return
@@ -394,7 +405,8 @@ class PromptSuggestions:
             manager, workspace = self.manager, str(self.service.data_dir)
             with manager.read_snapshot(workspace):
                 settings = manager.config(workspace).settings.get('prompt_suggestions') or {}
-                selection = {key: value for key, value in config.items() if key not in {'revision', '_inputBudget'}}
+                selection = {key: value for key, value in config.items()
+                             if key not in {'revision', '_inputBudget', '_catalogBudget'}}
                 binding = manager.catalog_key({'id': config['provider']}, workspace, binding=True)
             config_key = digest([settings, selection, binding])
         else:
@@ -409,8 +421,11 @@ class PromptSuggestions:
                                      record['sessionId'], config_key, last['id'], last['text']])
         owner = [session.get(key) for key in ('id', 'nativeProject', 'nativeIdentity', 'createdAt',
                                                'interruptionRevision')]
-        return digest(['suggestion-success-v1', record['principal'], owner,
-                       config_key, _read_epoch(self.service.data_dir), rows])
+        fields = ['suggestion-success-v1', record['principal'], owner,
+                  config_key, _read_epoch(self.service.data_dir), rows]
+        if fallback := record.get('_fallbackKey'):
+            fields.extend(['excluded-display-tail', fallback])
+        return digest(fields)
 
     @staticmethod
     def _success(value):
@@ -432,19 +447,7 @@ class PromptSuggestions:
             raise ValueError('Invalid cached cost')
         return value
 
-    def _trim_cache(self):
-        db = self.service.db
-        # Limits bound bytes too: at most 128 rows of <=4096 bytes; one latest
-        # result per conversation. LRU uses a persistent clock, not RAM order.
-        db.execute('''DELETE FROM suggestion_success_cache WHERE rowid IN (
-            SELECT rowid FROM (SELECT rowid, row_number() OVER (
-                PARTITION BY principal ORDER BY used_at DESC, rowid DESC) AS n
-                FROM suggestion_success_cache) WHERE n>?)''', (CACHE_PER_PRINCIPAL,))
-        db.execute('''DELETE FROM suggestion_success_cache WHERE rowid IN (
-            SELECT rowid FROM suggestion_success_cache ORDER BY used_at DESC, rowid DESC LIMIT -1 OFFSET ?)''',
-                   (CACHE_TOTAL,))
-
-    def _cached(self, record):
+    def _cached(self, record, rows, *, restore=False):
         db = self.service.db
         row = db.execute('''SELECT input_key, CASE WHEN length(CAST(value AS BLOB))<=?
             THEN value END FROM suggestion_success_cache WHERE principal=? AND session_id=?''',
@@ -452,33 +455,62 @@ class PromptSuggestions:
         if row is None:
             return False
         try:
-            if row[0] != record['_cacheKey'] or row[1] is None:
-                raise ValueError('Changed cached input')
-            value = self._success(json.loads(row[1]))
+            body = json.loads(row[1])
+            budget = body.pop('_inputBudget', None) if isinstance(body, dict) else None
+            if budget is not None and (type(budget) is not int or not 0 <= budget <= TARGET_INPUT_TOKENS):
+                raise ValueError('Invalid saved transcript budget')
+            value = self._success(body)
         except (ValueError, TypeError, OverflowError, RecursionError):
-            db.execute('DELETE FROM suggestion_success_cache WHERE principal=? AND session_id=?',
-                       (record['principal'], record['sessionId']))
-            db.commit()
+            if not restore:
+                self._drop_saved(record)
             return False
-        db.execute('UPDATE suggestion_success_cache SET used_at=? WHERE principal=? AND session_id=?',
-                   (time.time_ns(), record['principal'], record['sessionId']))
-        db.commit()
+        candidate = {**record, '_restore': True}
+        config = record['_captureConfig']
+        if budget is not None and budget != config['_inputBudget']:
+            # Restore uses the original already-paid selection. Expired model
+            # metadata changes what a NEW request may send, not this candidate.
+            config = {**config, '_inputBudget': budget}
+            components, evidence = {}, {}
+            saved_rows, tail, key = snapshot(self.service, record['sessionId'], config,
+                                             components=components, evidence=evidence)
+            candidate.update(_captureConfig=config, _sourceComponents=components,
+                             sourceKey=key, _fallbackKey=evidence['fallbackKey'])
+            if tail != record['expectedLastMessageId']:
+                return False
+            match_key = self._cache_key(candidate, config, saved_rows) if saved_rows else None
+        else:
+            match_key = self._cache_key(record, config, rows) if rows else None
+        if match_key != row[0]:
+            # A pre-upgrade row has no stored budget; mismatch can be loss of
+            # metadata, not supersession. Keep it until a confirmed replacement.
+            if rows and not restore and (budget is not None or not record['_captureConfig'].get('_catalogBudget')):
+                self._drop_saved(record)
+            return False
+        if not self.current(candidate):
+            return False
+        record.update(candidate)
         record.update(value, reason=None, reused=True)
-        if record['status'] == 'ready':
+        if record['status'] == 'ready' and not restore:
             self._ready(record)
         return True
+
+    def _drop_saved(self, record):
+        db = self.service.db
+        with db:
+            db.execute('DELETE FROM suggestion_success_cache WHERE principal=? AND session_id=?',
+                       (record['principal'], record['sessionId']))
 
     def _save_success(self, record, result):
         value = self._success({key: result.get(key) if key != 'generationId' else record[key]
                                for key in ('status', 'suggestion', 'usage', 'cost', 'generationId')})
-        raw = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+        raw = json.dumps({**value, '_inputBudget': record['_captureConfig']['_inputBudget']},
+                         ensure_ascii=False, allow_nan=False, separators=(',', ':'))
         if len(raw.encode()) > CACHE_ENTRY_BYTES:
             raise ValueError('Cached result exceeds budget')
         db = self.service.db
         with db:
             db.execute('INSERT OR REPLACE INTO suggestion_success_cache VALUES (?,?,?,?,?)',
                        (record['principal'], record['sessionId'], record['_cacheKey'], raw, time.time_ns()))
-            self._trim_cache()
         return value
 
     def _absence(self, record, source):
@@ -491,6 +523,12 @@ class PromptSuggestions:
                 return 'prior_attempt_' + old['status']
         return 'prior_attempt_unavailable'
 
+    def _source_failure(self, record, exc):
+        reason = str(exc) if isinstance(exc, Unavailable) else 'transcript_unavailable'
+        if reason == 'source_changed':
+            reason = 'capture_source_changed'
+        self._defer(record, reason if reason in DEFERRED_REASONS else 'transcript_unavailable')
+
     async def dispatch(self, action, args, origin, admission_check=None):
         sid, request_id = args['sessionId'], args['requestId']
         async with self.service.lock:
@@ -502,10 +540,12 @@ class PromptSuggestions:
             audience = self.audience(sid, origin, require_selected=action != 'session.suggestion.cancel')
             if 'regenerate' in args:
                 raise AppError('Prompt suggestions are automatic only.')
-            self._retire()
+            restore = action == 'session.suggestion.restore'
+            if not restore:
+                self._retire()
             key = digest([audience, sid, request_id])
             record = self.records.get(key)
-            if action != 'session.suggestion.request':
+            if action in {'session.suggestion.status', 'session.suggestion.cancel'}:
                 if record is None:
                     return self.wire(dict(args, status='expired'))
                 self.records.move_to_end(key)
@@ -526,6 +566,11 @@ class PromptSuggestions:
             if record is not None:
                 if record.get('expectedLastMessageId') != args['expectedLastMessageId']:
                     raise AppError('This suggestion request ID has different inputs.', 409)
+                if restore and record['status'] in {'pending', 'cancelled', 'failed', 'timeout'}:
+                    # The exact receipt owns this disposition. Restore is not
+                    # a status read or a new attempt for the occupied ID.
+                    return self.wire(dict(args, status='empty', reason='restore_no_match', reused=False))
+            if record is not None and not restore:
                 self.records.move_to_end(key)
                 if record['status'] in {'pending', 'ready'} and not self.current(record):
                     self._finish(record, 'stale')
@@ -540,9 +585,11 @@ class PromptSuggestions:
                       'sourceKey': None, 'configRevision': None, 'usage': None, 'cost': None,
                       'retention': None, 'reused': False, 'generationId': None}
             record['_expiresAt'] = record['expiresAt']
-            record['_cacheOnly'] = bool(self.service.db.execute(
+            record['_restoreRequest'] = restore
+            # A missing transient receipt never proves an old request was not
+            # dispatched. Resolve its durable identity before readiness checks.
+            record['_cacheOnly'] = not restore and bool(self.service.db.execute(
                 'SELECT 1 FROM suggestion_requests WHERE identity=?', (key,)).fetchone())
-            record['expiry'] = asyncio.get_running_loop().call_later(TTL, self._expire, record)
             config, provider, revision = self.settings()
             record['configRevision'] = revision
             if self.closed or self.service.closed:
@@ -562,9 +609,9 @@ class PromptSuggestions:
                     self._finish(record, 'stale')
                 elif session.get('status') not in {'idle', 'ready'}:
                     self._defer(record, 'conversation_busy')
-                elif len(self.jobs) >= 2 or any(row['principal'] == record['principal'] and row['sessionId'] == sid
-                                               and row.get('task') and not row['task'].done()
-                                               for row in self.records.values()):
+                elif (not restore and len(self.jobs) >= 2) or any(
+                        row['principal'] == record['principal'] and row['sessionId'] == sid
+                        and row.get('task') and not row['task'].done() for row in self.records.values()):
                     self._finish(record, 'busy')
                 else:
                     try:
@@ -572,15 +619,42 @@ class PromptSuggestions:
                         if provider.get('sharedCatalogKey'):
                             config['_inputBudget'] = input_budget(self.manager, provider, config['model'],
                                                                    config.get('prompt', INSTRUCTION))
+                            config['_catalogBudget'] = True
+                        config.setdefault('_inputBudget', transcript_budget(config.get('prompt', INSTRUCTION)))
                         record['_captureConfig'] = config
                         record['epoch'] = self._epoch()
-                        components = {}
-                        record['sourceKey'] = witness(self.service, sid, config, components=components)
+                        components, evidence = {}, {}
+                        if restore:
+                            rows, tail, record['sourceKey'] = snapshot(
+                                self.service, sid, config, components=components, evidence=evidence)
+                            if tail != args['expectedLastMessageId']:
+                                raise Unavailable('source_changed')
+                        else:
+                            record['sourceKey'] = witness(self.service, sid, config, components=components,
+                                                          evidence=evidence)
                         record['_sourceComponents'] = components
-                    except Unavailable as exc:
-                        self._defer(record, str(exc) if str(exc) in DEFERRED_REASONS else 'transcript_unavailable')
-                    except (ValueError, OSError):
-                        self._defer(record, 'transcript_unavailable')
+                        record['_fallbackKey'] = evidence.get('fallbackKey')
+                    except (ValueError, OSError) as exc:
+                        self._source_failure(record, exc)
+            if restore:
+                if record['status'] == 'pending':
+                    try:
+                        if self._cached(record, rows, restore=True):
+                            previous = self.records.pop(key, None)
+                            if previous:
+                                previous['expiry'].cancel()
+                            self._retire(reserve=True)
+                            record['expiry'] = asyncio.get_running_loop().call_later(TTL, self._expire, record)
+                            if record['status'] == 'ready':
+                                self._ready(record)
+                            self.records[key] = record
+                            return self.wire(record)
+                    except (OSError, ValueError, sqlite3.Error) as exc:
+                        self._source_failure(record, exc)
+                    else:
+                        self._finish(record, 'empty', reason='restore_no_match')
+                return self.wire(record)
+            record['expiry'] = asyncio.get_running_loop().call_later(TTL, self._expire, record)
             self._retire(reserve=True)
             if record['status'] == 'pending':
                 # Exact request tombstone precedes capture and every effect.
@@ -626,8 +700,10 @@ class PromptSuggestions:
                         if record['status'] == 'pending':
                             self._finish(record, 'stale')
                         return
+                    if self._cached(record, rows):
+                        return
                     if not rows:
-                        self._finish(record, 'empty')
+                        self._finish(record, 'empty', reason='no_usable_exchange')
                         return
                     # Paid identity is the exact bounded utility input, not the
                     # current resident/native/cold storage representation or a
@@ -636,8 +712,6 @@ class PromptSuggestions:
                                      record['sessionId'], record['configRevision'], rows])
                     record['_inputSource'] = source
                     record['_cacheKey'] = self._cache_key(record, config, rows)
-                    if self._cached(record):
-                        return
                     if record['_cacheOnly']:
                         self._finish(record, 'expired', reason='prior_attempt_unavailable')
                         return
