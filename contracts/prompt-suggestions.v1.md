@@ -297,7 +297,11 @@ reads a matching saved READY or model-EMPTY under the current selected-chat
 authority. A hit binds that browser's request ID for status/cancel, with
 `reused:true` and the original `generationId`. A miss returns `empty` with
 `restore_no_match` and no generation. It does not claim work or permit retry.
-An expired known attempt may use restore, not a replacement generation request.
+For an expired known attempt, use restore with a **fresh request ID**, not a
+replacement generation request. Restore cannot overwrite an existing inference
+receipt or reuse a claimed request ID after its receipt is retired. Repeating
+restore on an existing restore binding reads that same binding with fresh
+authorization and source checks, without replacing it or extending its expiry.
 `session.suggestion.status|cancel {sessionId,requestId}` targets that exact private
 request. All return `{requestId,sessionId,status,suggestion,sourceKey,
 configRevision,usage,cost,reason,expiresAt,retention,reused,generationId,dispatchState}`;

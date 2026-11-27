@@ -509,6 +509,88 @@ class Requests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(self.app.db.execute('SELECT * FROM suggestion_requests')), claims)
         self.host.complete.assert_not_awaited()
 
+    async def test_restore_refuses_occupied_original_ready_and_empty_without_renewing(self):
+        for status in ('ready', 'empty'):
+            with self.subTest(status=status):
+                self.app.session['messages'][-1]['text'] = 'Different input for ' + status
+                self.host.complete = AsyncMock(return_value={
+                    'status': status, 'suggestion': 'Original suggestion.' if status == 'ready' else None,
+                    'usage': None, 'cost': None})
+                original = await self.terminal_request(status)
+                receipt = next(row for row in self.host.records.values() if row['requestId'] == status)
+                expiry = receipt['expiry']
+                claims = list(self.app.db.execute('SELECT * FROM suggestion_requests'))
+                miss = await self.restore(status)
+                self.assertEqual((miss['status'], miss['reason'], miss['generationId']),
+                                 ('empty', 'restore_no_match', None))
+                self.assertEqual(await self.status(status), original)
+                self.assertIs(next(row for row in self.host.records.values() if row['requestId'] == status), receipt)
+                self.assertIs(receipt['expiry'], expiry)
+                self.assertEqual(list(self.app.db.execute('SELECT * FROM suggestion_requests')), claims)
+                self.host.complete.assert_awaited_once()
+
+    async def test_restore_cannot_replace_stale_original_with_new_generation_for_same_tail_id(self):
+        original = await self.terminal_request('original')
+        self.app.session['messages'][-1]['text'] = 'Edited reply, same message ID.'
+        stale = await self.status('original')
+        self.assertEqual(stale['status'], 'stale')
+        replacement = await self.terminal_request('replacement')
+        self.assertNotEqual(replacement['generationId'], original['generationId'])
+        miss = await self.restore('original')
+        self.assertEqual((miss['status'], miss['reason'], miss['suggestion']),
+                         ('empty', 'restore_no_match', None))
+        self.assertEqual(await self.status('original'), stale)
+        restored = await self.restore('fresh-restore')
+        self.assertEqual(restored['generationId'], replacement['generationId'])
+        self.assertEqual(await self.status('fresh-restore'), restored)
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_restore_cannot_rebind_evicted_original_request_id_with_paid_tombstone(self):
+        with patch('amplifier_web.prompt_suggestions.MAX_RETAINED', 1):
+            original = await self.terminal_request('original')
+            self.app.session['messages'][-1]['text'] = 'Edited reply, same message ID.'
+            replacement = await self.terminal_request('replacement')
+            self.assertNotEqual(replacement['generationId'], original['generationId'])
+            self.assertEqual((await self.status('original'))['status'], 'expired')
+            claims = list(self.app.db.execute('SELECT * FROM suggestion_requests'))
+            miss = await self.restore('original')
+            self.assertEqual((miss['status'], miss['reason'], miss['generationId']),
+                             ('empty', 'restore_no_match', None))
+            self.assertEqual((await self.status('original'))['status'], 'expired')
+            restored = await self.restore('fresh-restore')
+            self.assertEqual(restored['generationId'], replacement['generationId'])
+            self.assertEqual(await self.status('fresh-restore'), restored)
+            self.assertEqual(list(self.app.db.execute('SELECT * FROM suggestion_requests')), claims)
+            self.assertEqual(len(self.calls), 2)
+
+    async def test_repeated_restore_only_reads_its_exact_binding_with_freshness_and_original_expiry(self):
+        for status in ('ready', 'empty'):
+            with self.subTest(status=status):
+                self.app.session['messages'][-1]['text'] = 'New reply for ' + status
+                self.host.complete = AsyncMock(return_value={
+                    'status': status, 'suggestion': 'Saved suggestion.' if status == 'ready' else None,
+                    'usage': None, 'cost': None})
+                await self.terminal_request('origin-' + status)
+                restore_id = 'restore-' + status
+                first = await self.restore(restore_id)
+                self.assertEqual(first['status'], status)
+                receipt = next(row for row in self.host.records.values() if row['requestId'] == restore_id)
+                claims = list(self.app.db.execute('SELECT * FROM suggestion_requests'))
+                self.assertEqual(await self.restore(restore_id), first)
+                self.assertIs(next(row for row in self.host.records.values() if row['requestId'] == restore_id), receipt)
+                if status == 'ready':
+                    self.app.session['messages'][-1]['text'] = 'Changed reply, same message ID.'
+                    denied = await self.restore(restore_id)
+                    self.assertEqual(denied['status'], 'stale')
+                    self.assertIsNone(denied['suggestion'])
+                else:
+                    receipt['created'] -= 61
+                    expired = await self.restore(restore_id)
+                    self.assertEqual(expired['status'], 'expired')
+                    self.assertEqual(expired['expiresAt'], first['expiresAt'])
+                self.assertEqual(list(self.app.db.execute('SELECT * FROM suggestion_requests')), claims)
+                self.host.complete.assert_awaited_once()
+
     async def test_ready_lru_is_bounded_status_keeps_exact_record_and_eviction_never_replays(self):
         with patch('amplifier_web.prompt_suggestions.MAX_RETAINED', 3):
             for i in range(3):

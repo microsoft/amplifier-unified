@@ -529,6 +529,10 @@ class PromptSuggestions:
             reason = 'capture_source_changed'
         self._defer(record, reason if reason in DEFERRED_REASONS else 'transcript_unavailable')
 
+    def _claimed(self, key):
+        return self.service.db.execute(
+            'SELECT 1 FROM suggestion_requests WHERE identity=?', (key,)).fetchone() is not None
+
     async def dispatch(self, action, args, origin, admission_check=None):
         sid, request_id = args['sessionId'], args['requestId']
         async with self.service.lock:
@@ -566,17 +570,27 @@ class PromptSuggestions:
             if record is not None:
                 if record.get('expectedLastMessageId') != args['expectedLastMessageId']:
                     raise AppError('This suggestion request ID has different inputs.', 409)
-                if restore and record['status'] in {'pending', 'cancelled', 'failed', 'timeout'}:
-                    # The exact receipt owns this disposition. Restore is not
-                    # a status read or a new attempt for the occupied ID.
-                    return self.wire(dict(args, status='empty', reason='restore_no_match', reused=False))
-            if record is not None and not restore:
+                if restore:
+                    if not record.get('_restoreBinding'):
+                        return self.wire(dict(args, status='empty', reason='restore_no_match', reused=False))
+                    # Repeating a restore never reads the current cache again.
+                    # The same private binding must pass its own currentness
+                    # checks and keeps its original finite expiry, if any.
+                    if record['status'] == 'empty' and time.monotonic() - record['created'] > TTL:
+                        self._expire(record)
+                    elif record['status'] in {'ready', 'empty'} and not self.current(record):
+                        self._finish(record, 'stale')
+                    return self.wire(record)
                 self.records.move_to_end(key)
                 if record['status'] in {'pending', 'ready'} and not self.current(record):
                     self._finish(record, 'stale')
                     if record.get('task') and not record['task'].cancelling():
                         record['task'].cancel()
                 return self.wire(record)
+            if restore and self._claimed(key):
+                # A retired request receipt does not release its ID for a
+                # different generation, including a read-only cache hit.
+                return self.wire(dict(args, status='empty', reason='restore_no_match', reused=False))
             record = {**args,
                       'audience': audience, 'client': self.service.clients.current.get(),
                       'principal': BROWSER.get()['principal'], 'authenticated': BROWSER.get()['valid'],
@@ -588,8 +602,7 @@ class PromptSuggestions:
             record['_restoreRequest'] = restore
             # A missing transient receipt never proves an old request was not
             # dispatched. Resolve its durable identity before readiness checks.
-            record['_cacheOnly'] = not restore and bool(self.service.db.execute(
-                'SELECT 1 FROM suggestion_requests WHERE identity=?', (key,)).fetchone())
+            record['_cacheOnly'] = not restore and self._claimed(key)
             config, provider, revision = self.settings()
             record['configRevision'] = revision
             if self.closed or self.service.closed:
@@ -640,10 +653,8 @@ class PromptSuggestions:
                 if record['status'] == 'pending':
                     try:
                         if self._cached(record, rows, restore=True):
-                            previous = self.records.pop(key, None)
-                            if previous:
-                                previous['expiry'].cancel()
                             self._retire(reserve=True)
+                            record['_restoreBinding'] = True
                             record['expiry'] = asyncio.get_running_loop().call_later(TTL, self._expire, record)
                             if record['status'] == 'ready':
                                 self._ready(record)
