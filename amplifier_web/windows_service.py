@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import base64
 import asyncio
-from datetime import datetime
 from dataclasses import asdict, dataclass, field
 from contextlib import redirect_stderr, redirect_stdout
 import json
@@ -114,7 +113,6 @@ class TaskSpec:
     github_access: str = "auto"
     launch_roots: dict[str, str] = field(default_factory=dict)
     supervised: bool = False
-    repeat_start: str | None = None
 
     def __post_init__(self):
         _sid(self.sid)
@@ -137,17 +135,10 @@ class TaskSpec:
             _path(value)
         if type(self.supervised) is not bool:
             raise ValueError("Invalid task launch protocol.")
-        if self.repeat_start is not None:
-            if (not self.supervised or not isinstance(self.repeat_start, str)
-                    or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d", self.repeat_start)):
-                raise ValueError("Invalid repeating task layout.")
-            datetime.fromisoformat(self.repeat_start)  # Also reject impossible dates.
 
     def encoded(self) -> str:
         # Only public launch configuration, never credentials, goes into XML.
         value = asdict(self)
-        if self.repeat_start is None:
-            value.pop("repeat_start")  # Legacy encodings remain byte-identical.
         if not self.supervised:
             # Exact older durable definitions stay inspectable for an explicit
             # replacement; omission is the original direct-host protocol.
@@ -188,13 +179,6 @@ def task_xml(spec: TaskSpec) -> str:
     trigger = child(child(root, "Triggers"), "LogonTrigger")
     child(trigger, "Enabled", "true")
     child(trigger, "UserId", spec.sid)
-    if spec.repeat_start is not None:
-        timer = child(root.find(_q("Triggers")), "TimeTrigger")
-        repetition = child(timer, "Repetition")
-        child(repetition, "Interval", "PT5M")
-        child(repetition, "StopAtDurationEnd", "false")
-        child(timer, "StartBoundary", spec.repeat_start)
-        child(timer, "Enabled", "true")
     principal = child(child(root, "Principals"), "Principal", id="Owner")
     child(principal, "UserId", spec.sid)
     child(principal, "LogonType", "InteractiveToken")
@@ -337,8 +321,6 @@ def _scheduler_defaults(root, sid):
             node.text = sid
     defaults = {
         "Triggers/LogonTrigger": {"Enabled": "true"},
-        "Triggers/TimeTrigger": {"Enabled": "true"},
-        "Triggers/TimeTrigger/Repetition": {"StopAtDurationEnd": "false"},
         "Principals/Principal": {"RunLevel": "LeastPrivilege"},
         "Settings": {
             "Enabled": "true", "StartWhenAvailable": "false", "WakeToRun": "false",
@@ -548,10 +530,7 @@ def _new_spec(data_dir, workspace, sid, previous):
                     registration_id=previous.registration_id if previous else uuid.uuid4().hex,
                     github_access=("anonymous" if access == "anonymous" else
                                    previous.github_access if access is None and previous else "auto"),
-                    launch_roots=roots, supervised=True,
-                    # Reader support is not delivery. Fresh installs stay legacy;
-                    # an existing future layout is never silently downgraded.
-                    repeat_start=previous.repeat_start if previous else None)
+                    launch_roots=roots, supervised=True)
 
 
 def _background_python(data_dir=None):
@@ -612,7 +591,11 @@ def install(data_dir, workspace=None, *, replace=False) -> dict:
         value = result
     # Do not infer health or adopt a listener here. Existing host/reset exclusion
     # remains in CLI serve. A repeated install starts only a stopped owned task.
-    _owner_start(spec, value)
+    intent = _owner_start(spec, value)
+    if intent is not None:
+        from .windows_service_lifetime import allowed
+        if not allowed(spec, intent, exact=True):
+            return {"status": "superseded", "healthy": False, "processVerified": False}
     _scheduler("start", sid, previous=value["xml"])
     return {"status": "current" if previous == spec else "replaced" if previous else "installed",
             "path": "\\" + task_name(sid), "healthy": False, "processVerified": False,
@@ -645,12 +628,10 @@ def _owner_choice(spec, *, stop, manual=True):
     from .windows_service_lifetime import owner_choice
     try:
         return owner_choice(spec, stop=stop, manual=manual)
-    except (OSError, ValueError, RuntimeError):
-        if spec.repeat_start is not None:
-            raise
-        # The old task has no repeat and no new state requirement. A failure to
-        # save the future migration hint cannot break its existing controls.
-        return None
+    except (OSError, ValueError, RuntimeError) as error:
+        # With selection off owner_choice performs no file operation. Do not
+        # turn a failed enrolled Stop write into a false shutdown confirmation.
+        raise WindowsServiceError("Amplifier could not save its start choice.") from error
 
 
 def command(name: str, data_dir=None, *, internal=False):
@@ -678,7 +659,8 @@ def command(name: str, data_dir=None, *, internal=False):
     intent = None
     if not internal:
         if name in {"start", "restart"}:
-            intent = _owner_start(spec, value)
+            intent = _owner_choice(spec, stop=False,
+                                   manual=name == "restart" or value.get("instances", 0) == 0)
         else:
             # Save Stop even with no running task. Internal maintenance never
             # changes this choice. It still uses the exact-run stop protocol.
@@ -686,7 +668,7 @@ def command(name: str, data_dir=None, *, internal=False):
     if name in {"stop", "restart"}:
         value = _stop(value, spec)
     if name in {"start", "restart"}:
-        if intent is not None and spec.repeat_start is not None:
+        if intent is not None:
             from .windows_service_lifetime import allowed
             if not allowed(spec, intent, exact=True):
                 return  # A later Stop or Start superseded this request.
@@ -835,7 +817,7 @@ def _run(encoded: str) -> None:
     os.chdir(spec.workspace)
     from .windows_service_lifetime import admit, Paused
     try:
-        intent = admit(spec)
+        intent = admit(spec, reserve=False)
     except Paused:
         # Stop and the rolling allowance are choices, not new app failures.
         raise SystemExit(0) from None
@@ -972,12 +954,19 @@ async def _launch_owned_host(spec, python, restart, *, stop_runs=(), intent=None
     """Reuse the canonical launch guard, including pre-identity tree settlement."""
     from .windows_jobs import WindowsOwnedProcess
     from . import windows_task_runtime as runtime
-    from .windows_service_lifetime import allowed
-    if not allowed(spec, intent):
+    from .windows_service_lifetime import allowed, admit, Paused
+    if not allowed(spec, intent, exact=True):
         return None, 0, False
     if any(runtime.stop_requested(spec, run) for run in stop_runs):
         return None, 0, False
     previous = runtime.read(spec)
+    if intent is not None:
+        try:
+            # One reservation owner, immediately before each actual app child.
+            # The outer launcher and the periodic checker never spend another.
+            admit(spec, expected=intent, handoff=restart)
+        except Paused:
+            return None, 0, False
     owner = await WindowsOwnedProcess.start(
         [python, "-I", "-m", "amplifier_web.windows_service", "--host", spec.encoded(),
          *([intent] if intent is not None else [])],

@@ -11,6 +11,8 @@ import pytest
 
 from amplifier_web import windows_service as service
 from amplifier_web import windows_service_lifetime as lifetime
+ENROLLMENT_READER = lifetime.enrolled
+HOLD_READER = lifetime.hold_reason
 
 SID = "S-1-5-21-100-200-300-1001"
 
@@ -20,7 +22,7 @@ def spec(**values):
         "sid": SID, "python": r"C:\test\Scripts\pythonw.exe", "data_dir": r"C:\data",
         "workspace": r"C:\work", "state_home": r"C:\state", "tool_path": r"C:\tools",
         "registration_id": "a" * 32, "supervised": True,
-        "repeat_start": "2026-11-28T01:02:03+00:00", **values,
+        **values,
     })
 
 
@@ -49,7 +51,8 @@ def disk(monkeypatch):
         state["locks"].append(writing)
         yield Pinned()
 
-    monkeypatch.setattr(lifetime, "supported", lambda _: True)
+    monkeypatch.setattr(lifetime, "enrolled", lambda _: True)
+    monkeypatch.setattr(lifetime, "hold_reason", lambda *a, **k: None)
     monkeypatch.setattr(lifetime, "store", store)
     monkeypatch.setattr(lifetime.time, "time", lambda: state["time"])
 
@@ -101,7 +104,7 @@ def test_explicit_start_does_not_require_a_successful_new_read(disk, failure):
 
 def test_record_has_no_sign_in_gate(disk):
     seed(disk)
-    assert set(saved(disk)) == {"schema", "registration", "ownerSid", "intent",
+    assert set(saved(disk)) == {"schema", "registration", "ownerSid", "enrolled", "intent",
                                "stopped", "manual", "starts", "lastTime"}
     assert not hasattr(lifetime, "native_sign_in")
 
@@ -166,8 +169,7 @@ def test_stop_and_later_start_supersede_an_earlier_start_ticket(disk):
 
 
 def test_legacy_missing_record_and_unknown_launcher_keep_the_old_start_path(disk, monkeypatch):
-    assert lifetime.admit(spec(repeat_start=None)) is None
-    monkeypatch.setattr(lifetime, "supported", lambda _: False)
+    monkeypatch.setattr(lifetime, "enrolled", lambda _: False)
     monkeypatch.setattr(lifetime, "store", lambda _: pytest.fail("unknown launcher must be left alone"))
     assert lifetime.admit(spec()) is None
     assert lifetime.owner_choice(spec(), stop=True) is None
@@ -175,7 +177,8 @@ def test_legacy_missing_record_and_unknown_launcher_keep_the_old_start_path(disk
 
 @pytest.mark.parametrize("operation", ["start", "stop", "restart"])
 def test_legacy_controls_are_not_blocked_by_an_unreadable_new_record(disk, monkeypatch, operation):
-    value = spec(repeat_start=None)
+    value = spec()
+    monkeypatch.setattr(lifetime, "enrolled", lambda _: False)
     disk["read_error"], disk["write_error"] = True, True
     monkeypatch.setattr(service, "_read", lambda _: ({"instances": 0, "xml": "old"}, value))
     effects = []
@@ -218,18 +221,14 @@ def test_duplicate_or_foreign_state_does_not_grant_a_start(disk):
         lifetime.admit(spec())
 
 
-def test_readers_accept_both_layouts_but_no_installer_selects_repetition(monkeypatch):
-    old = spec(repeat_start=None)
-    assert "repeat_start" not in json.loads(__import__("base64").b64decode(old.encoded()))
-    assert service.owned_spec(service.task_xml(old), SID) == old
-    new = spec()
-    xml = ET.fromstring(service.task_xml(new))
-    assert len(xml.find(service._q("Triggers"))) == 2
-    for path in ("Triggers/TimeTrigger/Enabled", "Triggers/TimeTrigger/Repetition/StopAtDurationEnd"):
-        parent_path, _, name = path.rpartition("/")
-        parent = xml.find("/".join(service._q(part) for part in parent_path.split("/")))
-        parent.remove(parent.find(service._q(name)))
-    assert service.owned_spec(ET.tostring(xml, encoding="unicode"), SID) == new
+def test_main_xml_is_byte_identical_to_main_b7a36633(monkeypatch):
+    import hashlib
+    old = spec()
+    assert not hasattr(old, "repeat_start")
+    xml = service.task_xml(old)
+    # Computed from the unchanged main encoder at b7a36633, not this branch.
+    assert hashlib.sha256(xml.encode()).hexdigest() == "578a188f9995e1a08abf64dfc343a0350bf944b559031a4f3df7db95ab8b5d39"
+    assert service.owned_spec(xml, SID) == old
     from amplifier_web import host_dependencies, shared_state, windows_files
     monkeypatch.setattr(service, "_require_python", lambda: None)
     monkeypatch.setattr(service, "_background_python", lambda _: old.python)
@@ -238,20 +237,16 @@ def test_readers_accept_both_layouts_but_no_installer_selects_repetition(monkeyp
     monkeypatch.setattr(windows_files, "address", lambda value: value)
     for key in service.LAUNCH_ROOTS:
         monkeypatch.delenv(key, raising=False)
-    assert service._new_spec(old.data_dir, old.workspace, SID, None).repeat_start is None
-    assert service._new_spec(old.data_dir, old.workspace, SID, old).repeat_start is None
+    assert not hasattr(service._new_spec(old.data_dir, old.workspace, SID, None), "repeat_start")
 
 
-@pytest.mark.parametrize("change", ["interval", "boundary", "extra-trigger"])
-def test_new_layout_reader_stays_strict(change):
+@pytest.mark.parametrize("change", ["repeat", "disabled"])
+def test_main_reader_refuses_timer_and_disabled_main(change):
     xml = ET.fromstring(service.task_xml(spec()))
-    timer = xml.find(f"{service._q('Triggers')}/{service._q('TimeTrigger')}")
-    if change == "interval":
-        timer.find(f"{service._q('Repetition')}/{service._q('Interval')}").text = "PT1M"
-    elif change == "boundary":
-        timer.find(service._q("StartBoundary")).text = "2026-11-28T02:02:03+00:00"
+    if change == "repeat":
+        ET.SubElement(xml.find(service._q("Triggers")), service._q("TimeTrigger"))
     else:
-        xml.find(service._q("Triggers")).append(ET.fromstring(ET.tostring(timer)))
+        xml.find(f"{service._q('Settings')}/{service._q('Enabled')}").text = "false"
     with pytest.raises(service.TaskNotConfirmed):
         service.owned_spec(ET.tostring(xml, encoding="unicode"), SID)
 
@@ -268,6 +263,12 @@ def test_launcher_saves_reservation_before_starting_a_child_and_blocks_on_save_f
     calls = []
 
     def supervise(_, *, intent):
+        before = list(saved(disk)["starts"])
+        try:
+            lifetime.admit(value, expected=intent)  # The child boundary owns it once.
+        except lifetime.Paused:
+            return 0
+        assert before == []  # Outer entry inspected, never reserved.
         assert saved(disk)["starts"] == [disk["time"]]
         assert saved(disk)["intent"] == intent
         calls.append(intent)
@@ -322,3 +323,59 @@ def test_paused_tick_changes_no_record_lock_or_failure_file(disk, monkeypatch, w
     assert disk["locks"] == [False] * 4
     assert disk["bytes"] == before and len(disk["writes"]) == writes
     assert lifetime.status(value) == (lifetime.STOPPED if why == "stop" else lifetime.BUDGET)
+
+
+def test_selection_off_reads_and_writes_nothing(monkeypatch):
+    monkeypatch.setattr(lifetime, "SELECTED", False)
+    monkeypatch.setattr(lifetime, "supported", lambda _: pytest.fail("no capability or disk read"))
+    assert not ENROLLMENT_READER(spec())
+    assert lifetime.owner_choice(spec(), stop=True) is None
+    assert lifetime.admit(spec()) is None
+    assert lifetime.status(spec()) is None
+
+
+def test_enrollment_needs_record_or_helper_and_missing_required_state_is_not_legacy(disk, monkeypatch):
+    monkeypatch.setattr(lifetime, "SELECTED", True)
+    monkeypatch.setattr(lifetime, "supported", lambda _: True)
+    monkeypatch.setattr(service, "_scheduler", lambda *a, **k: {"exists": False})
+    assert not ENROLLMENT_READER(spec())
+    monkeypatch.setattr(service, "_scheduler", lambda *a, **k: {"exists": True})
+    assert ENROLLMENT_READER(spec())
+    with pytest.raises(lifetime.Paused):
+        lifetime.admit(spec())
+    seed(disk)
+    monkeypatch.setattr(service, "_scheduler", lambda *a, **k: pytest.fail("saved enrollment persists without helper"))
+    assert ENROLLMENT_READER(spec())
+
+
+def test_child_start_boundary_owns_reservation_once(disk, monkeypatch):
+    import asyncio
+    from amplifier_web import windows_jobs, windows_task_runtime
+    seed(disk)
+    intent = lifetime.admit(spec(), reserve=False)
+    assert saved(disk)["starts"] == []
+    monkeypatch.setattr(windows_task_runtime, "read", lambda _: None)
+
+    class ReachedChild(Exception):
+        pass
+
+    async def start(*a, **k):
+        assert saved(disk)["starts"] == [disk["time"]]
+        raise ReachedChild
+
+    monkeypatch.setattr(windows_jobs.WindowsOwnedProcess, "start", start)
+    with pytest.raises(ReachedChild):
+        asyncio.run(service._launch_owned_host(spec(), spec().python, None, intent=intent))
+    assert saved(disk)["starts"] == [disk["time"]]
+    lifetime.owner_choice(spec(), stop=True)
+    assert asyncio.run(service._launch_owned_host(spec(), spec().python, None, intent=intent)) == (None, 0, False)
+
+
+@pytest.mark.parametrize("status", ["prepared", "restoring", "restored"])
+def test_fresh_entry_cannot_replay_unfinished_app_handoff(disk, monkeypatch, status):
+    from amplifier_web import windows_app_recovery
+    monkeypatch.setattr(lifetime, "hold_reason", HOLD_READER)
+    monkeypatch.setattr(windows_app_recovery, "read", lambda _: {"status": status, "restart": {"exact": True}})
+    seed(disk)
+    with pytest.raises(lifetime.Paused, match="finishing an update"):
+        lifetime.admit(spec(), reserve=False)

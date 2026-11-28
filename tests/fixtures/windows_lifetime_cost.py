@@ -16,8 +16,16 @@ def measure(home, installed):
     home = Path(home)
     with directory(home, owned_root=home, create=True):
         pass
-    spec = replace(installed, data_dir=str(home), workspace=str(home),
-                   repeat_start="2026-11-28T01:02:03+00:00")
+    spec = replace(installed, data_dir=str(home), workspace=str(home))
+    # Explicit fixture-only seam. No setting or environment opt-in is shipped.
+    from unittest.mock import patch
+    with patch.object(lifetime, "enrolled", lambda _: True), patch.object(lifetime, "hold_reason", lambda *a, **k: None):
+        return _measure(home, installed, spec)
+
+
+def _measure(home, installed, spec):
+    from amplifier_web import windows_service_lifetime as lifetime
+    from amplifier_web import windows_task_runtime as runtime
 
     def snapshot():
         return {str(p.relative_to(home)): (p.stat().st_size, p.stat().st_mtime_ns,
@@ -51,6 +59,8 @@ import json,sys,time
 cpu=time.process_time()
 from amplifier_web import windows_service as service
 from amplifier_web import windows_service_lifetime as lifetime
+lifetime.enrolled=lambda spec: True
+lifetime.hold_reason=lambda *a, **k: None
 spec=service.TaskSpec.decode(sys.argv[1])
 service._read=lambda home: ({'state':4,'instances':1},spec)
 try:

@@ -2413,7 +2413,7 @@ def journey(stage, exchange, account, token):
         steps.save()
         need(state.get("managed") is True, "The task was not registered. The launcher said", started["json"] or started)
         _, installed_spec = windows_service._read(home)
-        need(installed_spec.repeat_start is None, "Slice 1 must keep the installed task's legacy layout")
+        need(not hasattr(installed_spec, "repeat_start"), "D+ must keep the main task layout unchanged")
         steps.passed(JOURNEY[2], task=state.get("taskPath"))
         need(started["exitCode"] == 0 and (started["json"] or {}).get("background") is True,
              "The launcher did not finish the start. It said", started["json"] or started)
@@ -2446,15 +2446,15 @@ def journey(stage, exchange, account, token):
              and not (status["json"] or {}).get("responding", False)
              and not asyncio.run(again.listener_answers(home)),
              "The app still runs after Stop", {"result": stopped, "task": state, "status": status["json"]})
-        with lifetime.store(installed_spec) as pinned:
-            need(lifetime.read(pinned, installed_spec)["stopped"], "The installed Stop was not saved")
         down_stop = again.cli(root, "service", "stop")
         need(down_stop["exitCode"] == 0, "Stop while down failed", down_stop)
-        with lifetime.store(installed_spec) as pinned:
-            need(lifetime.read(pinned, installed_spec)["stopped"], "Stop while down was not saved")
-        steps.report["lifetimeStopWhileDown"] = True
+        need(not (home / "config/services" / lifetime.RECORD).exists(),
+             "The unselected installation wrote a lifetime record")
+        steps.report["selectionOffHasNoLifetimeRecord"] = True
         cost = load("standard_lifetime_cost", stage / "tests/fixtures/windows_lifetime_cost.py")
-        steps.report["lifetimeCost"] = cost.measure(exchange / "lifetime-cost", installed_spec)
+        # The exchange is intentionally administrator-owned. Private-file tests
+        # belong below this installation's user-private ancestry.
+        steps.report["lifetimeCost"] = cost.measure(root / "temp/lifetime-cost", installed_spec)
         print("Lifetime cost: " + json.dumps(steps.report["lifetimeCost"]), flush=True)
         steps.passed(JOURNEY[6], result=stopped, task=state)
 
@@ -2469,8 +2469,6 @@ def journey(stage, exchange, account, token):
         steps.report["secondStart"] = {"launcher": again_started, "task": state, "serviceStatus": status}
         steps.save()
         accept_start(steps, "secondStart", again, home, root, again_started, state, status, "The second start failed")
-        with lifetime.store(installed_spec) as pinned:
-            need(not lifetime.read(pinned, installed_spec)["stopped"], "Explicit Start did not clear Stop")
         need(again.process_identity(status["json"]) != again.process_identity(started["json"]["health"])
              and windows_installation.saved_port(home) == port,
              "The second start did not give a new host on the same port")

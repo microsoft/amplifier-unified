@@ -4949,10 +4949,10 @@ Use absolute executable/data/workspace/shared-state paths and explicit quoting.
 Configure indefinite execution, restart-on-failure and battery behavior
 deliberately. Automatic logon startup must not open a browser.
 
-#### Recovery preparation: design C (slice 1)
+#### Recovery preparation: design D+ (slice A, selection off)
 
 `windows_service_lifetime` owns one private `task-lifetime.json` and one lock in
-`config/services`. The closed record holds the registration, owner SID,
+`config/services`. The closed record holds the registration, owner SID, enrollment,
 random intent, Stop, one explicit-start allowance and at most three saved
 automatic-start times. Only explicit Start clears Stop. Neither six hours nor a
 new sign-in clears it. Explicit Start does not need a successful read of the old
@@ -4968,22 +4968,31 @@ reservation rule, not a monotonic six-hour promise across a clock correction.
 There is no sign-in key, LSA/WTS lookup or one-sign-in recovery gate. The record
 serves a persistent choice, not a choice that expires at sign-out.
 
-Slice 1 can read both the exact legacy task and a supervised two-trigger layout
-with a saved offset-bearing boundary and indefinite PT5M repetition. It selects
-neither migration nor repetition: fresh installs and existing legacy tasks keep
-their current XML. Legacy automatic entries keep their old path without a new
-record read; explicit controls save the future migration's Stop choice when the
-launcher is recognised. An unreadable new record cannot block legacy Start.
-Unknown launchers are not opted in. The new admission gate applies to each entry
-of the repeating layout, which this slice never installs. Its child and host
-checks retain a later Stop across spawn and update gaps. Internal launcher
-maintenance does not call an owner Start or owner Stop.
+The MAIN task, its encoded TaskSpec and its complete XML reader are unchanged.
+There is no timer or disabled maintenance layout on that task. A separate
+`AmplifierUnifiedRecovery-<SID>` task will request automatic main starts in a later
+slice. It must not call public Start, install a task, create a folder or start a
+host itself. Normal launcher refresh delivers the shared gate before enrollment.
+The extra task needs an accepted app-generation binding and exact read-back when
+retargeted. A failed enrollment cannot fail an ordinary main Start.
+
+`windows_service_lifetime.SELECTED = False` is the production selection line.
+Only controlled fixtures override it. With selection off the gate reads no
+record or helper task, writes nothing, and changes no existing control behavior.
+With selection on, either saved enrollment or a present helper requires the
+record: removing the helper cannot erase Stop, and losing the record cannot grant
+permission through a legacy fallback. Unknown launchers are not enrolled.
 
 The record is bounded to 4096 bytes and three reservation times. Admission reads
 one record before taking any write lock. A stopped or budget-paused tick exits
 without a lock-file change, diagnostic write or failure record. An allowed tick
 rechecks under the existing lock before saving its reservation or consuming the
-explicit-start allowance. The host's quarter-second watcher keeps only the
+explicit-start allowance. The app-child boundary owns that reservation; outer
+launcher inspection and a checker do not spend it twice. All enrolled entries,
+including sign-in and internal host successors, share the same gate. A fresh
+outer entry pauses on an unfinished app handoff, launcher refresh or uninstall.
+An in-process exact app handoff retains its existing recovery authority.
+The host's quarter-second watcher keeps only the
 existing exact-run Stop signals: no new read is added to that loop. Lifetime
 intent is checked at launcher transitions before and after a spawn and at update
 boundaries. A later owner Stop uses the same exact-host request as before.
@@ -4994,14 +5003,16 @@ interruption log is added.
 No Scheduler result is treated as health. A failed private write grants no
 automatic start.
 
-Delivery remains a later slice: launcher refresh must journal the exact old and
-new XML with the launcher and binding, disable dispatch before replacement, and
-restore the compatible pair after a cut or failure. Do not enable the new layout
-without that migration and its independent recovery helper. An installed-app
+Delivery remains a later slice. Keep the main XML unchanged through normal
+launcher refresh. Enroll the second task only after an accepted app start and
+proof that the stable code implements Stop, the shared gate and helper removal.
+Uninstall removes the second task before the main-task removal gap. Existing
+maintenance owners retain their own repair journals; this design adds no paired
+main-task migration and no second migration journal. An installed-app
 standard-user case must then prove code-zero recovery within seven minutes while
 awake and signed in, Stop across a real five-minute tick, explicit Start, the
 rolling limit, and interrupted migration. Windows 11 screen and power checks
-remain separate. No wake, catch-up, second watchdog or force termination is added.
+remain separate. No wake, catch-up, new service or force termination is added.
 
 **The task after a computer rename (measured November 15, 2026).** The app
 registers the task with the owner SID in the principal and in the sign-in
