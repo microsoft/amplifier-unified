@@ -803,7 +803,10 @@ def main():
         if sys.platform == "win32":
             for stream in (getattr(sys, "stdout", None), getattr(sys, "stderr", None)):
                 if callable(getattr(stream, "reconfigure", None)):
-                    stream.reconfigure(errors="backslashreplace")
+                    try:
+                        stream.reconfigure(errors="backslashreplace")
+                    except (OSError, ValueError):
+                        pass
         from .installation_health import doctor, display
         result = doctor(data_dir)
         display(result, as_json=args.json, verbose=args.verbose)
@@ -834,7 +837,10 @@ def main():
                 if sys.platform == "win32":
                     for stream in (getattr(sys, "stdout", None), getattr(sys, "stderr", None)):
                         if callable(getattr(stream, "reconfigure", None)):
-                            stream.reconfigure(errors="backslashreplace")
+                            try:
+                                stream.reconfigure(errors="backslashreplace")
+                            except (OSError, ValueError):
+                                pass
                 from .installation_health import status, display
                 result = asyncio.run(status(data_dir, wait=args.wait))
                 display(result, as_json=args.json, verbose=args.verbose)

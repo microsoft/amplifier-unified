@@ -358,6 +358,51 @@ def test_report_json_needs_no_stream_error_fallback(monkeypatch, encoding, comma
     assert raw.isascii() and json.loads(raw) == value
 
 
+@pytest.mark.parametrize("command", ["doctor", "service status"])
+@pytest.mark.parametrize("refusal", ["after read", "ValueError"])
+@pytest.mark.parametrize("ok", [True, False])
+def test_report_json_keeps_a_stream_that_refuses_reconfigure(tmp_path, monkeypatch, command, refusal, ok):
+    from amplifier_web import application_generations, cli, host_dependencies
+    if refusal == "after read":
+        out = io.TextIOWrapper(io.BytesIO(b"x"), encoding="utf-8")
+        assert out.read(1) == "x" and out.writable()
+        with pytest.raises(io.UnsupportedOperation):
+            out.reconfigure(errors="backslashreplace")
+    else:
+        class RefusesChange(io.TextIOWrapper):
+            def reconfigure(self, **kwargs):
+                raise ValueError("The stream does not allow a change")
+        out = RefusesChange(io.BytesIO(), encoding="utf-8")
+        with pytest.raises(ValueError):
+            out.reconfigure(errors="backslashreplace")
+    start = out.tell()
+    err = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+    argv = ["amplifier-unified", *command.split(), "--json"]
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="win32", stdout=out, stderr=err, argv=argv))
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(cli, "_data_dir", lambda path: tmp_path)
+    monkeypatch.setattr(application_generations, "delegate", lambda: None)
+    monkeypatch.setattr(host_dependencies, "prepare_environment", lambda: None)
+    value = {"ok": ok, "message": "Folder \u65e5\U0001f680"}
+    if command == "doctor":
+        value["checks"] = [{"ok": ok, "message": value["message"]}]
+    monkeypatch.setattr(health, "doctor", lambda home: value)
+    async def status(*args, **kwargs):
+        return value
+    monkeypatch.setattr(health, "status", status)
+    if ok:
+        assert cli.main() is None
+    else:
+        with pytest.raises(SystemExit) as ended:
+            cli.main()
+        assert ended.value.code == 1
+    out.flush()
+    assert out.encoding == "utf-8" and out.errors == "strict"
+    assert json.loads(out.buffer.getvalue()[start:]) == value
+
+
 @pytest.mark.parametrize("command", ["run", "continue", "access"])
 @pytest.mark.parametrize("errors", ["replace", "strict"])
 def test_other_command_json_keeps_main_bytes_and_caller_policy(tmp_path, monkeypatch, command, errors):
