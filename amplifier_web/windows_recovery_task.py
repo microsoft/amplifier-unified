@@ -215,6 +215,8 @@ def enroll(home):
         main = service.update_owner(home)
         if main is None or not capable(main, sys.prefix):
             return "unavailable"
+        if lifetime.hold_reason(main):
+            return "unavailable"  # A copied launcher is not a settled refresh.
         run = read(main)
         if not run or run["pid"] != os.getpid() or run["phase"] != "listening":
             return "unavailable"

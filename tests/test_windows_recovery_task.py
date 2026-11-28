@@ -228,6 +228,7 @@ def accepted_host(monkeypatch):
     monkeypatch.setattr(task, "os", SimpleNamespace(name="nt", getpid=lambda: 123))
     monkeypatch.setattr(service, "update_owner", lambda _: main())
     monkeypatch.setattr(task, "capable", lambda *a: True)
+    monkeypatch.setattr(lifetime, "hold_reason", lambda _: None)
     monkeypatch.setattr(windows_task_runtime, "read", lambda _: {"pid": 123, "phase": "listening"})
     monkeypatch.setattr(application_generations, "active", lambda _: {
         "prefix": PureWindowsPath(spec().python).parent.parent,
@@ -280,3 +281,10 @@ def test_registration_failure_keeps_initial_enrollment_state_absent(accepted_hos
     monkeypatch.setattr(task, "ensure", lambda *a: (_ for _ in ()).throw(OSError()))
     assert task.enroll(main().data_dir) == "unavailable"
     assert records == {}
+
+
+def test_unfinished_refresh_cannot_enroll_even_after_capable_files_are_copied(accepted_host, monkeypatch):
+    records, effects = accepted_host
+    monkeypatch.setattr(lifetime, "hold_reason", lambda _: "An update is finishing.")
+    assert task.enroll(main().data_dir) == "unavailable"
+    assert effects == [] and records == {}
