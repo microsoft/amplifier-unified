@@ -174,6 +174,15 @@ def payload(base, role, binding):
     settings = json.loads((base / "settings.json").read_text())
     assert base.name.startswith("dplus-probe-") and settings["base"] == str(base)
     started = time.perf_counter()
+    if role == "cut":
+        # A disposable controller ends itself, never a PID-based end of a task.
+        assert binding in {"before", "after"}
+        request = json.loads((base / "retarget.json").read_text())
+        if binding == "before":
+            os._exit(21)
+        answer = load(Path(settings["transport"])).powershell(SCRIPT, request)
+        assert answer["exitCode"] == 0, answer
+        os._exit(22)  # The parent gets no operation receipt; it must query.
     if role == "main":
         # Hold a real child in a named kill-on-close job; end cooperatively only.
         child = subprocess.Popen([sys.executable, "-I", "-B", __file__, "payload", str(base), "child", binding],
@@ -213,7 +222,9 @@ def payload(base, role, binding):
         observed = answer["json"]
         observed["xmlSha256"] = hashlib.sha256(observed.pop("xml", "").encode()).hexdigest()
         record.update(answer=observed, effect=observed["effect"])
-    record.update(elapsedMs=(time.perf_counter() - started) * 1000, cost=cost())
+    record.update(elapsedMs=(time.perf_counter() - started) * 1000, cost=cost(),
+                  wallFromProcessBirthMs=(time.time() -
+                      (int(record["created"]) - 116444736000000000) / 10_000_000) * 1000)
     atomic(base / ("helper-" + uuid.uuid4().hex + ".json"), record)
 
 
@@ -336,7 +347,27 @@ def run(stage, exchange, account, token, *, second=False):
         call("helper", "run")
         settle("helper")
         assert len(samples("helper")) > count and samples("helper")[-1]["effect"] == "stale-no-request"
-        call("helper", "replace", helper_xml("B"))
+        target_xml = helper_xml("B")
+        atomic(base / "retarget.json", {"op": "replace", "name": names["helper"],
+               "sid": token["sid"], "previous": previous["helper"], "xml": target_xml})
+        before_xml = previous["helper"]
+        for point, exit_code in (("before", 21), ("after", 22)):
+            child = subprocess.run([sys.executable, "-I", "-B", str(program), "payload", str(base), "cut", point],
+                                   capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+            assert child.returncode == exit_code, child.stderr[-1200:]
+            observed = fixture.powershell(SCRIPT, {"op": "query", "name": names["helper"], "sid": token["sid"]})
+            assert observed["exitCode"] == 0
+            actual = observed["json"]["xml"]
+            if point == "before":
+                assert actual == before_xml
+            else:
+                desired, exported = ET.fromstring(target_xml), ET.fromstring(actual)
+                service._scheduler_defaults(desired, spec.sid)
+                service._scheduler_defaults(exported, spec.sid)
+                assert service._tree(desired) == service._tree(exported), "Retarget read-back differs"
+                previous["helper"] = actual
+            facts.append({"controllerSelfExit": point, "exitCode": exit_code,
+                          "queriedDefinition": actual})
         assert call("main", "query")["xml"] == main_xml
         (base / "main.stop").unlink()
         count = len(samples("helper"))
@@ -378,7 +409,7 @@ def run(stage, exchange, account, token, *, second=False):
         assert call("main", "query")["xml"] == main_xml
         facts.append({"mainXmlUnchanged": True, "receipts": samples("helper"),
                       "limits": ["starting/queued state not forced; native Running before app receipt is a later product case",
-                                 "controller termination around retarget not measured in this probe",
+                                 "controller self-exit measured before and after native replacement; power loss inside registration is not measured",
                                  "two same-SID desktop sign-ins not measured; fixture creates one desktop per owner",
                                  "no continuous screen capture; no-flash is not proved",
                                  "synthetic pointer is not accepted app-generation policy"]})
