@@ -199,6 +199,8 @@ order and empty entries stay. A private `config\services\cli-path.json`
 records the one attempt before the registry write. Removing the entry yourself
 opts out; a later start does not put it back. Registry transactions refuse a
 concurrent edit. A setting-change notice has a 100 ms timeout per window.
+It runs in a daemon thread. The caller waits at most 200 ms for the whole
+notice, so many hung windows cannot hold up the host's start.
 Failures leave the start, setup, update and uninstall result unchanged.
 Uninstall removes only the exact entry this record owns. Ambiguous duplicates
 or an uncertain write with a changed value stay. The folder goes with the

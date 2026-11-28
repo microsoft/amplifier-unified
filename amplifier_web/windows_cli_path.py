@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import shlex
 import sys
+import threading
 
 RECORD = "cli-path.json"
 LIMIT = 32767  # Environment value, including its terminating NUL, in UTF-16 units.
@@ -185,12 +186,25 @@ def _set(handle, value, kind):
         winreg.SetValueEx(handle, "Path", 0, kind, value)
 
 
-def _broadcast():
+def _setting_changed():
     send = C.WinDLL("user32", use_last_error=True).SendMessageTimeoutW
     send.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPCWSTR, W.UINT, W.UINT, C.POINTER(C.c_size_t)]
     send.restype = W.LPARAM
     # HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG; 100 ms per window.
     send(0xffff, 0x1a, 0, "Environment", 2, 100, C.byref(C.c_size_t()))
+
+
+def _broadcast():
+    # The native timeout is PER window. Do not make host readiness wait for
+    # every hung window on the desktop. The notice owns no registry/file work.
+    def notify():
+        try:
+            _setting_changed()
+        except Exception:
+            log.warning("The Windows environment notice could not be sent.")
+    thread = threading.Thread(target=notify, daemon=True, name="unified-path-notice")
+    thread.start()
+    thread.join(0.2)  # At most 200 ms for the whole notice, not per window.
 
 
 def _load(home):

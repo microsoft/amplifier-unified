@@ -313,6 +313,25 @@ def test_repeated_variables_are_counted_without_building_an_oversized_value():
     assert commands._expanded_length("a%X%b", {"x": "123"}) == len("a123b") + 1
 
 
+def test_broadcast_cannot_hold_start_while_windows_do_not_answer(monkeypatch):
+    import threading
+    import time
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    def hung_windows():
+        started.set()
+        release.wait(10)
+        finished.set()
+    monkeypatch.setattr(commands, "_setting_changed", hung_windows)
+    try:
+        begin = time.monotonic()
+        commands._broadcast()
+        assert time.monotonic() - begin < 2
+        assert started.is_set() and not finished.is_set()
+    finally:
+        release.set()
+        assert finished.wait(2)
+
+
 def test_changed_value_with_nul_is_never_rewritten(model):
     commands.ensure(model.home)
     model.value += ";a\0b"
