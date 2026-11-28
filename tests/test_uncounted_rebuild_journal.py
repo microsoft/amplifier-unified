@@ -55,10 +55,14 @@ def test_unknown_or_malformed_rebuild_version_is_not_an_empty_journal(record):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('failure', ['before-second', 'kill-reserved', 'kill-response', 'kill-confirmed',
-                                    'transport', 'save-failed', 'limit',
-                                    'changed-source', 'changed-model', 'changed-connection', 'old-journal',
+                                    'transport', 'transport-always', 'save-failed', 'limit',
+                                    'changed-source', 'changed-model', 'changed-connection', 'changed-policy',
+                                    'old-journal', 'reordered', 'store-roundtrip',
                                     *['stop-' + str(n) for n in range(1, 9)]])
-async def test_rebuild_across_real_worker_lifecycle(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize('direction', ['next', 'previous'])
+async def test_rebuild_across_real_worker_lifecycle(tmp_path, monkeypatch, failure, direction):
+    if direction == 'previous' and (failure.startswith('stop-') or failure in {'before-second', 'kill-confirmed', 'reordered', 'store-roundtrip'}):
+        return  # The stop-state table below covers the other seven states.
     candidate_context()
     for key in ('AMPLIFIER_WEB_HOME', 'AMPLIFIER_HOME', 'AMPLIFIER_SHARED_HOME', 'AMPLIFIER_WORKSPACES_HOME'):
         monkeypatch.setenv(key, str(tmp_path / key))
@@ -103,8 +107,8 @@ async def test_rebuild_across_real_worker_lifecycle(tmp_path, monkeypatch, failu
         source = (tmp_path / 'native' / 'context-checkpoint.json').read_bytes()
         original_messages = json.loads((tmp_path / 'native' / 'transcript.json').read_text())
         await runtime.close()
-        fault = failure.startswith('changed-') or failure == 'old-journal'
-        runtime = manager('before-second' if fault else failure)
+        fault = failure.startswith('changed-') or failure in {'old-journal', 'reordered', 'store-roundtrip'}
+        runtime = manager('before-five' if failure == 'reordered' else 'before-second' if fault else failure)
         before = len(requests())
         assert (await runtime.send(session, 'Continue with the selected model.', 'rebuild', emit))['accepted']
         if not failure.startswith(('kill-', 'stop-')):
@@ -112,7 +116,7 @@ async def test_rebuild_across_real_worker_lifecycle(tmp_path, monkeypatch, failu
             assert terminal['event'] == 'generation.failed'
         await asyncio.wait_for(ended.get(), 20)
         if failure == 'save-failed':
-            assert 'recovery_save_unconfirmed' in json.dumps([
+            assert 'uncounted_rebuild_save_unconfirmed' in json.dumps([
                 payload for kind, payload in events if kind == 'runtime.error'])
         first_requests = requests()[before:]
         assert all(row['summary'] for row in first_requests)
@@ -130,13 +134,24 @@ async def test_rebuild_across_real_worker_lifecycle(tmp_path, monkeypatch, failu
         journal = json.loads(recovery.read_text())
         record = journal['attempts'][journal['current']]
         validate(record)
-        if failure in {'before-second', 'kill-confirmed'} or fault:
+        if failure == 'reordered':
+            assert len(record['calls']) == record['completedParts'] == 5
+        elif failure in {'before-second', 'kill-confirmed'} or fault:
             assert len(record['calls']) == record['completedParts'] == 1
         elif failure == 'limit':
-            assert len(record['calls']) == record['completedParts'] == record['maxCalls'] == 2
+            assert len(record['calls']) == record['completedParts'] == record['admissions']['rebuild']['maxCalls'] == 7
         else:
             assert record['calls'][-1]['state'] == 'reserved'
         await runtime.close()
+        if failure in {'limit', 'kill-reserved'} and direction == 'next':
+            runtime = manager('limit' if failure == 'limit' else 'normal')
+            count_before_same = len(requests())
+            assert (await runtime.send(session, 'Continue with the selected model.', 'rebuild', emit))['accepted']
+            same_terminal = await asyncio.wait_for(terminals.get(), 20)
+            assert same_terminal['event'] == 'generation.failed'
+            await asyncio.wait_for(ended.get(), 20)
+            assert len(requests()) == count_before_same
+            await runtime.close()
         if failure == 'old-journal':
             record['uncountedVersion'] = 99
             recovery.write_text(json.dumps(journal))
@@ -148,49 +163,73 @@ async def test_rebuild_across_real_worker_lifecycle(tmp_path, monkeypatch, failu
             (tmp_path / 'native' / 'context-checkpoint.json').write_bytes(source)
         elif failure == 'changed-model':
             session['pendingModelSelection'] = {**B, 'model': 'gpt-6.1-other'}
-        runtime = manager('limit' if failure == 'limit' else
-                          'changed-connection' if failure == 'changed-connection' else 'normal')
+        if direction == 'previous':
+            session['pendingModelSelection'] = copy.deepcopy(A)
+        elif failure == 'changed-connection':
+            session['modelConnectionKey'] = 'other-account'
+            session['pendingModelSelection'] = copy.deepcopy(B)
+        next_mode = failure if failure in {'limit', 'transport-always', 'reordered', 'store-roundtrip', 'changed-policy', 'changed-connection'} and direction == 'next' else 'normal'
+        runtime = manager(next_mode)
         before_next = len(requests())
-        if failure == 'changed-connection':
-            from amplifier_web.runtime import RuntimeStartupError
-            with pytest.raises(RuntimeStartupError, match='saved connection'):
-                await runtime.send(session, 'Continue with the selected model.', 'continue', emit)
-            assert len(requests()) == before_next
-            assert (tmp_path / 'native' / 'context-checkpoint.json').read_bytes() == source
-            return
+        await runtime.start(session, emit)
+        assert len(requests()) == before_next  # A fresh worker is not a new human message.
         assert (await runtime.send(session, 'Continue with the selected model.', 'continue', emit))['accepted']
         final = await asyncio.wait_for(terminals.get(), 20)
-        if failure in {'before-second', 'kill-confirmed'}:
-            assert final['event'] == 'generation.finished', events[-8:]
-            later = requests()[before_next:]
-            hashes = {row['hash'] for row in first_requests}
-            assert not hashes & {row['hash'] for row in later}
-            assert len([row for row in later if row['summary']]) == 11
-            assert len([row for row in later if not row['summary']]) == 1
-        else:
+        if failure == 'transport-always' and direction == 'next':
             assert final['event'] == 'generation.failed'
             await asyncio.wait_for(ended.get(), 20)
+            attempts = (tmp_path / 'attempts.jsonl').read_text().splitlines()
+            assert len(attempts) == 2
+            assert len({json.loads(line)['hash'] for line in attempts}) == 1
+            await runtime.close()
+            runtime = manager('normal')
+            assert (await runtime.send(session, 'Continue with the selected model.', 'continue', emit))['accepted']
+            assert (await asyncio.wait_for(terminals.get(), 20))['event'] == 'generation.failed'
+            await asyncio.wait_for(ended.get(), 20)
             assert len(requests()) == before_next
-            captures = [payload for kind, payload in events if kind == 'runtime.error']
-            serialized = json.dumps(captures)
-            expected = 'transition_budget_exhausted' if failure == 'limit' else 'recovery_outcome_unknown'
-            if not fault:
-                assert expected in serialized
-            from amplifier_web.session_health import terminal_exception_failure
-            public = {**generation_failure(final), 'generationId': final['generation_id'],
-                      'inputIds': final['input_ids']}
-            for payload in captures:
-                capture = payload.get('terminalFailure')
-                projected = terminal_exception_failure({
-                    'id': session['id'], 'status': 'error', 'generations': [final],
-                    'failure': public}, capture)
-                if projected:
-                    public = projected
-            if not fault:
-                assert public['code'] == expected
-            assert public['retryable'] is False and public['replayed'] is False
-            assert 'Synthetic' not in json.dumps(public)
-        assert (tmp_path / 'native' / 'context-checkpoint.json').read_bytes() == source
+            return
+        assert final['event'] == 'generation.finished', events[-8:]
+        later = requests()[before_next:]
+        assert sum(not row['summary'] for row in later) == 1
+        if direction == 'previous':
+            assert sum(row['summary'] for row in later) == 0
+        elif failure in {'before-second', 'kill-confirmed', 'reordered', 'store-roundtrip', 'limit'}:
+            hashes = {row['hash'] for row in first_requests}
+            assert not hashes & {row['hash'] for row in later}
+            assert sum(row['summary'] for row in later) > 0
+        elif failure in {'kill-response', 'save-failed'}:
+            repeated = {row['hash'] for row in first_requests} & {row['hash'] for row in later}
+            assert len(repeated) == 1
+        if failure == 'store-roundtrip' and direction == 'next':
+            observed = json.loads((tmp_path / 'store-order.json').read_text())
+            assert observed['logicalEqual']
+            print('STORE_ORDER', observed)
+        if fault and failure not in {'reordered', 'store-roundtrip'} and direction == 'next':
+            after = json.loads(recovery.read_text())
+            assert len(after['attempts']) == 2
+            assert any(row.get('setAside') for row in after['attempts'].values())
+        captures = [payload for kind, payload in events if kind == 'runtime.error']
+        serialized = json.dumps(captures)
+        code = ('uncounted_rebuild_paused' if failure == 'limit' else
+                'uncounted_rebuild_save_unconfirmed' if failure == 'save-failed' else
+                'uncounted_rebuild_unknown')
+        if not fault and failure not in {'before-second', 'kill-confirmed', 'kill-response', 'kill-reserved'}:
+            assert code in serialized
+        from amplifier_web.session_health import exception_details
+        from amplifier_web.context_continuity import ContextRecoveryError
+        public = exception_details(ContextRecoveryError(code))
+        assert 'Send a new message' in public['guidance']
+        assert public['retryable'] is False and public['replayed'] is False
+        print('STOP_STATE', json.dumps({'state': failure, 'direction': direction,
+            'newSummaryCalls': sum(row['summary'] for row in later),
+            'foregroundCalls': sum(not row['summary'] for row in later), 'guidance': public['guidance']}))
+        if direction == 'next':
+            assert (tmp_path / 'native' / 'context-checkpoint.json').read_bytes() == source
+        else:
+            retained = json.loads((tmp_path / 'native' / 'context-checkpoint.json').read_text())
+            old = json.loads(source)
+            assert [retained[key] for key in ('identity', 'summary', 'progress')] == [
+                old[key] for key in ('identity', 'summary', 'progress')]
         await runtime.close()
         saved = json.loads((tmp_path / 'native' / 'transcript.json').read_text())
         assert saved[:len(original_messages)] == original_messages

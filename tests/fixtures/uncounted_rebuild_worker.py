@@ -44,6 +44,24 @@ class RebuildWorker(Worker):
             self.shared_handle = self.shared_store.acquire(app='amplifier-unified', fixture=True)
             saved = self.directory / 'native' / 'transcript.json'
             messages = json.loads(saved.read_text()) if saved.exists() else []
+            if messages and self.mode == 'store-roundtrip':
+                self.shared_handle.write(messages, bundle='synthetic-w7')
+                restored = self.shared_handle.read()['messages']
+                (self.directory / 'store-order.json').write_text(json.dumps({
+                    'logicalEqual': digest(messages) == digest(restored),
+                    'renderedEqual': json.dumps(messages) == json.dumps(restored)}))
+                messages = restored
+            if self.mode == 'reordered':
+                def reversed_keys(value):
+                    if isinstance(value, dict):
+                        return {key: reversed_keys(value[key]) for key in reversed(value)}
+                    if isinstance(value, list):
+                        return [reversed_keys(item) for item in value]
+                    return value
+                original = copy.deepcopy(messages)
+                messages = reversed_keys(messages)
+                assert digest(messages) == digest(original)
+                assert json.dumps(messages) != json.dumps(original)
             self.fixture = ordinary_recovery_case(self.directory / 'native', self.wire, messages,
                 live=True, selection=config.get('selection') or A,
                 provider_config={'base_url': 'http://127.0.0.1:9/v1'})
@@ -65,6 +83,9 @@ class RebuildWorker(Worker):
                 self.shared_handle.check()
             case.adapter.writer_guard = writer_guard
             await self.controls.restore()
+            if self.mode == 'changed-connection':
+                await self.controls.perform('provider.select', {
+                    **(config.get('selection') or B), 'expectedConnectionKey': 'other-account'})
             original_transport = self.wire.transport
             async def observed(request):
                 body = json.loads(request.content)
@@ -75,6 +96,11 @@ class RebuildWorker(Worker):
                     record = json.loads(journal.read_text())
                     current = record['attempts'][record['current']]
                     assert current['calls'][-1]['state'] == 'reserved'
+                    if self.mode == 'transport-always':
+                        import httpx
+                        with (self.directory / 'attempts.jsonl').open('a') as stream:
+                            stream.write(json.dumps({'hash': digest(body), 'pid': os.getpid()}) + '\n')
+                        raise httpx.ConnectError('Synthetic unreturned request', request=request)
                     if self.mode == 'kill-reserved':
                         os._exit(23)  # Exact fixture process; no effect is retried.
                     if self.mode == 'transport' and self.wire.summaries:
@@ -104,6 +130,11 @@ class RebuildWorker(Worker):
                         'generation.finished', 'generation.failed'} and identity in event.get('input_ids', []), timeout=15)
                 assert (await seed('seed', 'SEED-EFFECT: preserve ORBIT.'))['type'] == 'generation.finished'
                 await append_recovery_evidence(case.context, [str(i) for i in range(12)])
+                rows = await case.context.get_messages()
+                for row in rows:
+                    if row.get('role') == 'assistant' and isinstance(row.get('content'), str):
+                        row['content'] = [{'type': 'text', 'text': row['content']}]
+                await case.context.set_messages(rows)
                 assert (await seed('source', 'Establish source checkpoint.'))['type'] == 'generation.finished'
                 await case.checkpoint()
                 record = json.loads(case.adapter.path.read_bytes())
@@ -111,13 +142,13 @@ class RebuildWorker(Worker):
                 record['sha256'] = digest({k: v for k, v in record.items() if k != 'sha256'})
                 case.adapter.path.write_text(json.dumps(record))
                 case.adapter._accepted_record = copy.deepcopy(record)
-            if self.mode == 'before-second':
+            if self.mode in {'before-second', 'before-five'}:
                 # A local preparation failure BEFORE another reservation is not
                 # a vendor error with an unknown result. The first save stands.
                 import amplifier_module_context_managed.boundary as boundary
                 fits = boundary.request_fits
                 async def refuse_second(*args, **kwargs):
-                    if case.adapter.recovery_path.exists() and self.wire.summaries:
+                    if case.adapter.recovery_path.exists() and len(self.wire.summaries) >= (5 if self.mode == 'before-five' else 1):
                         raise OSError('Synthetic preparation fault; no next request sent')
                     return await fits(*args, **kwargs)
                 boundary.request_fits = refuse_second
@@ -154,7 +185,9 @@ class RebuildWorker(Worker):
                     return result
                 uncounted_rebuild._guarded = stop_at_await
             if self.mode == 'limit':
-                case.context.config['summary_max_calls'] = 2
+                case.context.config['summary_max_calls'] = 7
+            if self.mode == 'changed-policy':
+                case.context.config['summary_max_calls'] = 15
             publish({'type': 'runtime.ready', 'report': {'session_id': config['id']},
                 'workerIdentity': {'sessionId': config['id'], 'pid': os.getpid()}})
         except BaseException:

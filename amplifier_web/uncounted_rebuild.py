@@ -1,42 +1,54 @@
-"""Journal only an uncounted cold rebuild; never admit a warm transition."""
+"""Saved summary results; spending is bounded by each new ordinary message."""
 import copy
+import uuid
 
 from .context_continuity import ContextRecoveryError, _guarded, _source_digest, digest
 from .provider_catalog import require_mounted_binding
 
 
 def validate(record):
-    """Extend the existing journal reader, failing closed on unknown versions."""
+    """Unknown or incompatible work is retained, never used as cached results."""
     if "uncountedVersion" not in record:
         return
     source = record.get("summarySource", {})
     calls = record.get("calls", [])
-    if (type(record["uncountedVersion"]) is not int or record["uncountedVersion"] != 1
-            or record.get("kind") != "model-transition"
+    admissions = record.get("admissions", {})
+    if (type(record["uncountedVersion"]) is not int or record["uncountedVersion"] != 2
+            or record.get("kind") != "uncounted-rebuild" or not isinstance(admissions, dict)
             or type(source.get("messages")) is not int or source["messages"] < 1
             or source["messages"] > record["sourceRevision"]["messages"]
             or not isinstance(source.get("sha256"), str) or len(source["sha256"]) != 64
             or not isinstance(record.get("summaryPolicy"), str) or len(record["summaryPolicy"]) != 64
+            or not isinstance(calls, list)
             or record["completedParts"] != sum(call["state"] == "completed" for call in calls)):
         raise ValueError("Invalid uncounted rebuild record")
+    for identity, admission in admissions.items():
+        if (not isinstance(identity, str) or not identity
+                or type(admission.get("maxCalls")) is not int or admission["maxCalls"] < 1):
+            raise ValueError("Invalid message allowance")
     for index, call in enumerate(calls):
-        report = call["report"]
-        if (report.get("sequence") != index or report.get("method") != "semantic"
+        report, attempts = call["report"], call["attempts"]
+        if (report.get("sequence") != index or call["state"] not in {"reserved", "completed"}
                 or any(not isinstance(report.get(key), str) or len(report[key]) != 64
                        for key in ("requestSha256", "optionsSha256"))
+                or not attempts or any(attempt["inputId"] not in admissions for attempt in attempts)
+                or len({attempt["inputId"] for attempt in attempts}) != len(attempts)
                 or call["state"] == "reserved" and index != len(calls) - 1
                 or call["state"] == "completed" and (
                     not isinstance(call.get("text"), str) or not call["text"].strip()
                     or call.get("resultSha256") != digest(call["text"]))):
             raise ValueError("Invalid uncounted summary result")
+    for identity, admission in admissions.items():
+        if sum(attempt["inputId"] == identity for call in calls for attempt in call["attempts"]) > admission["maxCalls"]:
+            raise ValueError("Message allowance exceeded")
 
 
 async def open_rebuild(host, *, provider, summarizer, through, policy):
-    """Return request-bound reserve/confirm callbacks, or leave ordinary work alone.
+    """Only a fresh admitted ordinary message may buy new summary work.
 
-    Cached validated note text is replayed locally through Context's deterministic
-    partition. No provider request, canonical input or tool is replayed. The
-    original covered prefix stays fixed when a later admitted input adds a tail.
+    Replay of cached note text is local. It does not replay canonical input,
+    tools or a provider request. Unknown calls need a different human input ID.
+    Incompatible records stay in the same journal, marked as set aside.
     """
     context = host.coordinator.get("context")
     record = host._recovery_record()
@@ -54,36 +66,52 @@ async def open_rebuild(host, *, provider, summarizer, through, policy):
     require_mounted_binding(host.coordinator, host._identity["provider"], foreground["connection"])
     messages = await _guarded(check, host.coordinator.get_capability("context.history"))
     epoch = await _guarded(check, host._interruption_revision)
-    if record is not None and record["state"] != "committed":
-        validate(record)
-        if record.get("uncountedVersion") != 1:
-            raise ContextRecoveryError("recovery_unreconciled")
-        host._check_other_recovery_ownership(record)
-        if (record["identity"] != host._identity or record["contract"] != contract
-                or record["summaryPolicy"] != policy or any(
-                    record["foreground"].get(key) != foreground.get(key)
-                    for key in ("selection", "selectionRevision", "connection"))):
-            raise ContextRecoveryError("recovery_contract_changed")
-        source = record["sourceRevision"]
-        if len(messages) < source["messages"] or _source_digest(messages[:source["messages"]]) != source["sha256"]:
-            raise ContextRecoveryError("recovery_source_changed")
-        summary_source = record["summarySource"]
-        if _source_digest(messages[:summary_source["messages"]]) != summary_source["sha256"]:
-            raise ContextRecoveryError("recovery_source_changed")
+    if record and "uncountedVersion" in record:
+        try:
+            validate(record)
+            source = record["sourceRevision"]
+            compatible = (not record.get("setAside") and not record.get("restartRequired")
+                and record["identity"] == host._identity and record["contract"] == contract
+                and record["summaryPolicy"] == policy
+                and record["sourceCheckpointDigest"] == digest(host._accepted_record)
+                and len(messages) >= source["messages"]
+                and _source_digest(messages[:source["messages"]]) == source["sha256"]
+                and through >= record["summarySource"]["messages"]
+                and all(record["foreground"].get(key) == foreground.get(key)
+                        for key in ("selection", "connection")))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            compatible = False
+        if not compatible:
+            if (record.get("foreground") or {}).get("inputId") == foreground["inputId"]:
+                raise ContextRecoveryError("uncounted_rebuild_changed")
+            record["setAside"] = True
+            record = None
+    elif record and record["state"] != "committed":
+        raise ContextRecoveryError("recovery_unreconciled")
     else:
-        record = await host._prepare_transition()
-        if record is None:
-            raise ContextRecoveryError("recovery_source_unavailable")
+        record = None
+    host._check_other_recovery_ownership(record)
+    if record is None:
         if type(through) is not int or not 0 < through <= len(messages):
             raise ContextRecoveryError("recovery_source_changed")
-        record.update(uncountedVersion=1, summaryPolicy=policy,
-                      summarySource={"messages": through, "sha256": _source_digest(messages[:through])})
-    host._check_transition_file(record)
-    if any(call["state"] != "completed" for call in record["calls"]):
-        raise ContextRecoveryError("recovery_outcome_unknown")
-    if through < record["summarySource"]["messages"]:
-        raise ContextRecoveryError("recovery_retention_changed")
+        checkpoint = copy.deepcopy(host._accepted_record)
+        command = "uncounted-rebuild-" + str(uuid.uuid4())
+        record = {"commandId": command, "kind": "uncounted-rebuild", "uncountedVersion": 2,
+            "state": "failed", "code": None, "interruptionRevision": epoch,
+            "targetBytes": 1_500_000, "contract": contract, "identity": copy.deepcopy(host._identity),
+            "foreground": foreground, "sourceRevision": {"messages": len(messages), "sha256": _source_digest(messages)},
+            "sourceCheckpointDigest": digest(checkpoint), "sourceCheckpoint": checkpoint,
+            "summarySource": {"messages": through, "sha256": _source_digest(messages[:through])},
+            "summaryPolicy": policy, "progress": None, "completedParts": 0, "calls": [], "admissions": {}}
+        host._journal["attempts"][command] = record
+        host._journal["current"] = command
+    maximum = context.config.get("summary_max_calls", 16)
+    if type(maximum) is not int or maximum < 1:
+        raise ContextRecoveryError("transition_budget_unavailable")
+    identity = foreground["inputId"]
+    record["admissions"].setdefault(identity, {"maxCalls": maximum})
     record.update(foreground=foreground, interruptionRevision=epoch, state="failed")
+    host._check_transition_file(record)
     host._write_recovery()
     guard = host._transition_guard(record)
     guard()
@@ -111,11 +139,9 @@ async def open_rebuild(host, *, provider, summarizer, through, policy):
         try:
             host._write_recovery()
         except BaseException as error:
-            # A failed save/readback has an unknown effect. Re-read the same
-            # durable record next time; never trust an in-memory completion.
             host._journal = None
             if isinstance(error, Exception):
-                raise ContextRecoveryError("recovery_save_unconfirmed") from error
+                raise ContextRecoveryError("uncounted_rebuild_save_unconfirmed") from error
             raise
         current()
 
@@ -126,30 +152,34 @@ async def open_rebuild(host, *, provider, summarizer, through, policy):
                 or any(not isinstance(report[key], str) or len(report[key]) != 64
                        for key in ("requestSha256", "optionsSha256"))):
             raise ContextRecoveryError("transition_call_invalid")
-        sequence = report["sequence"]
-        bound = {**report, "method": "semantic", "targetIdentity": copy.deepcopy(record["identity"]),
-                 "sourceCheckpointSha256": record["sourceCheckpointSha256"]}
-        calls = record["calls"]
-        if sequence < len(calls):
-            saved = calls[sequence]
-            if saved["report"] != bound:
-                raise ContextRecoveryError("summary_progress_incompatible")
-            if saved["state"] != "completed":
-                raise ContextRecoveryError("recovery_outcome_unknown")
-            return saved["text"]
-        if sequence != len(calls) or any(call["state"] != "completed" for call in calls):
-            raise ContextRecoveryError("recovery_outcome_unknown")
-        if len(calls) >= record["maxCalls"]:
-            raise ContextRecoveryError("transition_budget_exhausted")
-        calls.append({"state": "reserved", "report": bound})
-        record.update(state="unknown", code="recovery_outcome_unknown")
-        persist()  # No await between confirmed reservation and return.
+        sequence, calls = report["sequence"], record["calls"]
+        if sequence > len(calls):
+            raise ContextRecoveryError("transition_call_invalid")
+        saved = calls[sequence] if sequence < len(calls) else None
+        if saved and saved["report"] != report:
+            record["restartRequired"] = True
+            persist()
+            raise ContextRecoveryError("uncounted_rebuild_changed")
+        if saved and saved["state"] == "completed":
+            return saved["text"]  # Free reuse precedes the new-call limit.
+        if saved and any(attempt["inputId"] == identity for attempt in saved["attempts"]):
+            raise ContextRecoveryError("uncounted_rebuild_unknown")
+        spent = sum(attempt["inputId"] == identity for call in calls for attempt in call["attempts"])
+        if spent >= record["admissions"][identity]["maxCalls"]:
+            raise ContextRecoveryError("uncounted_rebuild_paused")
+        if saved is None:
+            saved = {"state": "reserved", "report": copy.deepcopy(report), "attempts": []}
+            calls.append(saved)
+        saved["attempts"].append({"inputId": identity, "interruptionRevision": epoch})
+        record.update(state="unknown", code="uncounted_rebuild_unknown")
+        persist()  # The one attempt for this request/message is durable first.
         return None
 
     async def confirm(report, text):
         await current_source()
         call = record["calls"][-1]
-        if (call["state"] != "reserved" or any(call["report"].get(key) != value for key, value in report.items())
+        if (call["state"] != "reserved" or call["report"] != report
+                or call["attempts"][-1]["inputId"] != identity
                 or not isinstance(text, str) or not text.strip()):
             raise ContextRecoveryError("transition_call_unconfirmed")
         call.update(state="completed", text=text, resultSha256=digest(text))

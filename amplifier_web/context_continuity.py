@@ -245,10 +245,6 @@ class ContextContinuity:
 
     async def preserve(self, messages):
         restore_allowed = self._ordinary_restore_allowed()
-        record = self._recovery_record() if self._journal is not None else None
-        if (record and "uncountedVersion" in record
-                and self.coordinator.get_capability("context.summary_journal.version") != 1):
-            raise ContextRecoveryError("recovery_journal_unavailable")
         guard = self._recovery_guard
         previous_identity = self._preserved_identity
         await _guarded(guard, self.refresh_identity)
@@ -372,7 +368,7 @@ class ContextContinuity:
             if self._recovery_guard is not None:
                 raise
             return False
-        if any(row["state"] != "committed" and row.get("candidateSha256")
+        if any("uncountedVersion" not in row and row["state"] != "committed" and row.get("candidateSha256")
                and row is not self._reconciling for row in self._journal["attempts"].values()):
             # A stored candidate is not activation/commit.
             if self._recovery_guard is not None:
@@ -390,6 +386,13 @@ class ContextContinuity:
                         or journal.get("current") not in journal["attempts"]):
                     raise ValueError()
                 for key, row in journal["attempts"].items():
+                    if isinstance(row, dict) and "uncountedVersion" in row:
+                        # Uncounted drafts never install a checkpoint. Preserve
+                        # unknown versions for a new human input to set aside;
+                        # they must not block use of the accepted source note.
+                        if not isinstance(key, str) or row.get("commandId") != key:
+                            raise ValueError()
+                        continue
                     source = row.get("sourceRevision") or {}
                     contract = row.get("contract")
                     candidate = row.get("candidateSha256")
@@ -430,8 +433,6 @@ class ContextContinuity:
                                        or call["report"].get("sourceCheckpointSha256") != row.get("sourceCheckpointSha256")
                                        for call in calls)):
                             raise ValueError()
-                    from .uncounted_rebuild import validate
-                    validate(row)
             except FileNotFoundError:
                 journal = {"version": 1, "current": None, "attempts": {}}
             except (ValueError, OSError, TypeError, AttributeError, KeyError):
@@ -439,7 +440,7 @@ class ContextContinuity:
                 raise ContextRecoveryError("recovery_journal_unavailable") from None
             self._journal = journal
         current = self._journal["attempts"].get(self._journal["current"])
-        if current and current["state"] != "committed" and current.get("candidateSha256"):
+        if current and "uncountedVersion" not in current and current["state"] != "committed" and current.get("candidateSha256"):
             self._suppress_save = True
         return current
 
@@ -695,6 +696,8 @@ class ContextContinuity:
         if digest(stored) != checkpoint_digest:
             return False
         for row in self._journal["attempts"].values():
+            if row.get("setAside") and "uncountedVersion" in row:
+                continue
             verification = row.get("verification") or {}
             if (row.get("kind") != "model-transition" or row["state"] != "committed"
                     or row.get("outcome") != "prepared-originals" or row.get("calls")
@@ -801,6 +804,8 @@ class ContextContinuity:
 
     def _check_other_recovery_ownership(self, own):
         for row in self._journal["attempts"].values():
+            if row.get("setAside") and "uncountedVersion" in row:
+                continue
             if row is own:
                 continue
             if (row["state"] in {"pending", "running", "installing", "unknown"}
@@ -969,7 +974,10 @@ class ContextContinuity:
             if exc.code != "recovery_journal_unavailable":
                 raise
             return None  # Ordinary fitting uses canonical history, never this journal.
-        if record and "uncountedVersion" in record and record["state"] != "committed":
+        if record and "uncountedVersion" in record:
+            await self.refresh_identity()
+            if (self._accepted_record or record.get("sourceCheckpoint") or {}).get("identity") == self._identity:
+                return None
             raise ContextRecoveryError("recovery_unreconciled")
         historical_recovery = (record is not None and record.get("kind") != "model-transition"
                                and record["state"] not in {"pending", "committed"})

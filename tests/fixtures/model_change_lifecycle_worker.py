@@ -80,6 +80,7 @@ class OfflineWorker(Worker):
         coordinator = self.session.coordinator
         coordinator.register_capability('web.context_transition.input', self.transition_input)
         coordinator.register_capability('web.provider_catalog', {'connectionKeys': {'openai': 'same-account'}})
+        await self.controls.restore()
         original_transport = self.wire.transport
 
         async def observe_request(request):
@@ -119,7 +120,8 @@ class OfflineWorker(Worker):
         elif (DIRECTORY / 'over-call-limit').exists():
             assert case.context.config.get('summary_max_calls', 16) == 16
             await append_recovery_evidence(case.context, ['extra-' + str(i) for i in range(24)])
-        publish({'type': 'runtime.ready', 'report': {'session_id': config['id']},
+        publish({'type': 'runtime.ready', 'report': {'session_id': config['id'],
+            'summaryJournal': coordinator.get_capability('context.summary_journal.version')},
             'workerIdentity': {'sessionId': config['id'], 'pid': os.getpid()}})
 
     async def execute_fixture(self):

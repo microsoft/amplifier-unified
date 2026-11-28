@@ -420,7 +420,7 @@ async def test_real_manager_model_change_lifecycle(tmp_path, monkeypatch, overla
     source_model = {"instance": "openai", "model": "gpt-6.1-sol", "effort": "high"}
     target = {**source_model, "model": "gpt-6.1-astra"}
     session = {"id": "ordinary-recovery", "workspace": str(tmp_path),
-               "selection": source_model, "interruptionRevision": 0}
+               "selection": source_model, "interruptionRevision": 0, "modelConnectionKey": "same-account"}
     events, processes, rows = [], [], []
     failed, finished, ended = asyncio.Event(), asyncio.Event(), asyncio.Event()
     release = tmp_path / "release-close"
@@ -472,6 +472,7 @@ async def test_real_manager_model_change_lifecycle(tmp_path, monkeypatch, overla
     manager, app = manager_for_fixture(), None
     try:
         await manager.start(session, emit)
+        journal_capable = bool(manager.workers[session["id"]]["ready"].result().get("summaryJournal"))
         original = remember(manager)
         checkpoint = tmp_path / "native/context-checkpoint.json"
         source = checkpoint.read_bytes()
@@ -545,12 +546,21 @@ async def test_real_manager_model_change_lifecycle(tmp_path, monkeypatch, overla
             await asyncio.wait_for(ended.wait(), 20)
             terminal, detail = notice()
             assert terminal["input_ids"] == ["fresh"]
-            assert detail["code"] == "summary_work_paused"
-            assert "Some new summary work may need to be done again." in detail["guidance"]
+            assert detail["code"] == ("uncounted_rebuild_paused" if journal_capable else "summary_work_paused")
+            assert ("Send a new message" in detail["guidance"] if journal_capable
+                    else "Some new summary work may need to be done again." in detail["guidance"])
             assert "Completed summary progress is saved." not in detail["guidance"]
             expected_calls = 16
         else:
-            await asyncio.wait_for(finished.wait(), 30)
+            completion = asyncio.create_task(finished.wait())
+            failure_wait = asyncio.create_task(failed.wait())
+            try:
+                await asyncio.wait_for(asyncio.wait({completion, failure_wait}, return_when=asyncio.FIRST_COMPLETED), 30)
+                assert finished.is_set(), notice()[1]
+            finally:
+                completion.cancel()
+                failure_wait.cancel()
+                await asyncio.gather(completion, failure_wait, return_exceptions=True)
             successes = [data for kind, data in events if kind == "runtime.generation"
                          and data.get("event") == "generation.finished" and "fresh" in data.get("input_ids", [])]
             assert len(successes) == 1 and successes[0]["input_ids"] == ["fresh"]
@@ -559,7 +569,7 @@ async def test_real_manager_model_change_lifecycle(tmp_path, monkeypatch, overla
         assert sum(row["summary"] for row in target_requests) == expected_calls
         assert sum(not row["summary"] for row in target_requests) == (0 if mode == "call-limit" else 1)
         assert checkpoint.read_bytes() == source
-        assert not (tmp_path / "native/context-recovery.json").exists()
+        assert (tmp_path / "native/context-recovery.json").exists() is journal_capable
         print("MODEL_CHANGE_LIFECYCLE", json.dumps({"mode": mode, "config": overlay,
             "summaryCalls": expected_calls, "foregroundCalls": int(mode != "call-limit"),
             "oldPid": original.pid, "newPid": replacement.pid, "inputId": "fresh"}))
@@ -797,7 +807,8 @@ async def test_picker_change_preserves_original_failure_or_prepares_transition(t
                             "effects": wire.effects, "checkpointChanged": cold.adapter.path.read_bytes() != original,
                             "repeatedConfirmedRequests": len(set(requests) & set(interrupted_hashes))}))
                         assert wire.effects == before[2] == 1 and wire.unknown_invocations == 0
-                        assert not cold.adapter.recovery_path.exists()
+                        journal_capable = bool(coord.get_capability("context.summary_journal.version"))
+                        assert cold.adapter.recovery_path.exists() is journal_capable
                         assert cold.adapter.path.read_bytes() == original
                         if phase == "summary-interrupted":
                             assert terminal["type"] == "generation.failed"
@@ -809,11 +820,11 @@ async def test_picker_change_preserves_original_failure_or_prepares_transition(t
                         else:
                             assert terminal["type"] == "generation.finished"
                             assert len(wire.completions) == before[1] + 1
-                            assert len(requests) == 12
+                            assert len(requests) == (11 if journal_capable and phase == "after-interruption" else 12)
                             if phase == "after-interruption":
                                 # Restart alone loses the unjournaled paid prefix.
                                 # Therefore it cannot meet the repair's no-rebuy rule.
-                                assert set(requests) & set(interrupted_hashes)
+                                assert bool(set(requests) & set(interrupted_hashes)) is not journal_capable
                     finally:
                         if not new_worker.execution.done() and not cold.runtime.closed:
                             from amplifier_module_loop_live.runtime import Input
