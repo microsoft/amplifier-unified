@@ -5014,6 +5014,41 @@ awake and signed in, Stop across a real five-minute tick, explicit Start, the
 rolling limit, and interrupted migration. Windows 11 screen and power checks
 remain separate. No wake, catch-up, new service or force termination is added.
 
+**D+ two-task mechanisms (hosted standard user, November 28, 2026).**
+The maintained standard-account job runs two random exact-name synthetic tasks,
+not the installation's task. In run
+[46188381988](https://github.com/microsoft/amplifier-unified/actions/runs/46188381988/job/141113339038),
+at source `2c6835b5d662eb2479738e701141bcf14a458394`, the non-elevated user
+registered, queried, updated and removed its helper. The main XML stayed
+unchanged. The helper requested Scheduler Run; it never launched the host itself.
+The unchanged ownership reader accepted the exported product-shaped main after
+the fixture's deliberate name/action substitutions were reversed.
+
+Native retained handles and `IsProcessInJob` proved that the synthetic host child
+was in the main-owned Job and the scheduled helper was not. The helper survived a
+cooperative main Stop. Two concurrent checker processes and two native Run
+requests left one main action. A real PT5M helper tick while that main ran made
+no new main action. Synthetic stopped, budget-paused and unknown choices made no
+request. An A-bound action seeing pointer B, and a B-bound action seeing pointer
+A, made no request. This is not accepted-generation package policy.
+
+That healthy tick measured 577 ms inside the helper and about 685 ms from native
+process birth through its measurement point. Python CPU was 156 ms; peak working
+set was 39,981,056 bytes. One PowerShell child used 469 ms CPU and peaked at
+98,824,192 bytes. Python I/O counters read 3,183,623 bytes and wrote 3,106 bytes
+at that point. Receipt publication comes afterwards. There were 200 imported
+module names. The probe publishes receipts, so its write cost is not a production
+no-write promise. PowerShell I/O and transient screen flashes were not measured.
+Stopped and budget-paused samples skipped PowerShell. These are one runner's
+mechanism costs, not a seven-minute installed-app result.
+
+The fixture also has a controller that ends itself before and after helper
+replacement. Its parent queries and compares the exact result before any next
+effect; it does not replay the replacement. Power loss inside registration,
+native queued-state selection, two same-SID desktop sessions and generation
+retention remain outside this probe. The later installed acceptance must cover
+the real binding, holds, old-launcher exclusion and uninstall.
+
 **The task after a computer rename (measured November 15, 2026).** The app
 registers the task with the owner SID in the principal and in the sign-in
 trigger. Task Scheduler keeps the principal as the SID. It stores the trigger's

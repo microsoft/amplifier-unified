@@ -83,6 +83,7 @@ HELPER = "AmplifierStandardAccountCheck"
 MARK = "Amplifier standard-account check, run "
 FILES = ("tests/fixtures/windows_standard_account_native.py", "tests/fixtures/windows_start_again_native.py",
          "tests/fixtures/windows_lifetime_cost.py",
+         "tests/fixtures/windows_scheduler_rights.py",
          "amplifier_web/windows_files.py")
 # One line for each step. FIRST runs after the first sign-in, SECOND after the
 # sign-out and the new sign-in.
@@ -1235,6 +1236,8 @@ def run():
         password = new_password(name)
         sid = create_user(name, password, mark)
         save("ownership.json", {"user": name, "mark": mark, "sid": sid})
+        scheduler_probe = "AmplifierStandardTaskProbe-" + uuid.uuid4().hex
+        save("ownership.json", {"user": name, "mark": mark, "sid": sid, "schedulerProbe": scheduler_probe})
         need(account_comment(name) == mark, "Windows does not show this run's mark on the new account")
         join(name, USERS)
         join(name, REMOTE_DESKTOP_USERS)  # Only the right to sign in through Remote Desktop.
@@ -1254,6 +1257,7 @@ def run():
         # accepts it only as a file of the administrators group.
         record = stage / "account.json"
         record.write_text(json.dumps({"sid": sid, "runnerSession": runner["desktopSession"],
+                                      "schedulerProbe": scheduler_probe,
                                       "hosted": {fact: os.environ.get(fact) for fact in HOSTED_FACTS}}),
                           encoding="utf-8")
         if read_protected(record)[1] != ADMINISTRATORS:
@@ -1273,6 +1277,9 @@ def run():
         report["first"] = {key: value for key, value in first.items() if key != "steps"}
         save("result.json", report)
         need(all(step["status"] == "PASS" for step in first["steps"]), "A step after the first sign-in failed")
+        report["schedulerFirst"] = in_session(
+            sid, first["python"], "scheduler-first", stage, exchange, timeout=600)
+        print("Standard-user Scheduler first: " + json.dumps(report["schedulerFirst"]), flush=True)
 
         report["stage"] = "the sign-out"
         need(sign_out(name, viewer), "Windows still lists a desktop session of the user after the sign-out")
@@ -1290,6 +1297,9 @@ def run():
         viewer, session = sign_in(name, password)
         del password
         report["secondSignIn"] = {"desktopSession": session}
+        report["schedulerSecond"] = in_session(
+            sid, first["python"], "scheduler-second", stage, exchange, timeout=180)
+        print("Standard-user Scheduler second: " + json.dumps(report["schedulerSecond"]), flush=True)
         report["stage"] = "the steps after the second sign-in"
         second = in_session(sid, first["python"], "second", stage, exchange, timeout=15 * 60)
         report["steps"][len(FIRST):len(FIRST) + len(SECOND)] = second["steps"]
@@ -1620,6 +1630,12 @@ def cleanup():
                 part("programs", lambda: ask_to_end_programs(name) if state == "this run's"
                      else "not asked: Windows has no account with this name")
                 part("helperTask", lambda: gone(HELPER))
+                if owned.get("schedulerProbe"):
+                    probe = owned["schedulerProbe"]
+                    need(re.fullmatch(r"AmplifierStandardTaskProbe-[0-9a-f]{32}", probe),
+                         "The synthetic task name is not this fixture's name")
+                    part("schedulerProbeMain", lambda: gone(probe + "-main"))
+                    part("schedulerProbeHelper", lambda: gone(probe + "-helper"))
                 part("amplifierTask", lambda: by_sid(lambda sid: gone("AmplifierUnified-" + sid)))
                 part("profile", lambda: by_sid(remove_profile))
                 if state == "this run's":
@@ -1634,7 +1650,8 @@ def cleanup():
     part("saved", lambda: save("cleanup.json", result) or "yes")
     print(json.dumps(result), flush=True)
     # The runner is deleted after the job. What `cleaned` names must be done before it ends.
-    return cleaned(result, owned)
+    return cleaned(result, owned) and all(result.get(key, "absent") == "absent"
+        for key in ("schedulerProbeMain", "schedulerProbeHelper"))
 
 
 # ---- As the standard user, in the user's own desktop session.
@@ -2941,6 +2958,14 @@ def standard(stage, exchange, phase):
     account = json.loads(content.decode("utf-8"))
     token = token_facts()
     admit_standard(account, token, owner, changeable or read_protected(record.parent, folder=True)[2])
+    if phase in {"scheduler-first", "scheduler-second"}:
+        try:
+            probe = load("standard_scheduler_probe", stage / "tests/fixtures/windows_scheduler_rights.py")
+            result = probe.run(stage, exchange, account, token, second=phase == "scheduler-second")
+        except Exception as error:
+            result = {"finished": True, "error": str(error)[-6000:], "errorType": type(error).__name__}
+        (exchange / f"{phase}.json").write_text(json.dumps(result), encoding="utf-8")
+        return "error" not in result
     # One run for each phase: a second start of the helper task changes nothing.
     try:
         with open(exchange / f"{phase}.started", "x", encoding="utf-8") as marker:
@@ -2956,7 +2981,8 @@ if __name__ == "__main__":
     parser.add_argument("operation", choices=("prepare", "run", "cleanup", "standard"))
     parser.add_argument("--stage")
     parser.add_argument("--exchange")
-    parser.add_argument("--phase", choices=("first", "journey", "certificate", "second", "third"))
+    parser.add_argument("--phase", choices=("first", "journey", "certificate", "second", "third",
+                                          "scheduler-first", "scheduler-second"))
     args = parser.parse_args()
     if args.operation == "standard":
         raise SystemExit(0 if standard(args.stage, args.exchange, args.phase) else 1)
