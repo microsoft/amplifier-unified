@@ -116,8 +116,10 @@ The optional `request_budget` call uses the same host recovery policy, waits,
 guards as `complete`. Recovery repeats only that size check. A successful check
 keeps the loop's measured path; it does not send an unmeasured generation.
 
-OpenAI count connection failures and time-outs can enter this policy before
-generation starts. HTTP count errors and malformed answers keep their existing
+With an OpenAI module revision that reports them as `NetworkError` or
+`LLMTimeoutError` (the locked module `74052e82` does not), OpenAI count connection
+failures and time-outs enter this policy before generation starts.
+HTTP count errors and malformed answers keep their existing
 count-only retries and terminal failure. If a count refresh fails after any
 generation attempt was sent, the module makes that count error non-retryable.
 Neither the module nor the host may replay generation to recover that count.
