@@ -171,6 +171,15 @@ def test_unknown_create_outcome_is_not_replayed(monkeypatch):
     assert len(calls) == 1
 
 
+def test_missing_registration_readback_is_a_failure_not_another_create(monkeypatch):
+    monkeypatch.setattr(task, "query", lambda _: ({"exists": False}, None))
+    effects = []
+    monkeypatch.setattr(service, "_scheduler", lambda *a, **k: effects.append(a) or {"exists": True})
+    with pytest.raises(ValueError, match="could not be confirmed"):
+        task.ensure(main(), spec())
+    assert len(effects) == 1
+
+
 def test_unsupported_or_failed_enrollment_never_fails_start(monkeypatch):
     monkeypatch.setattr(lifetime, "SELECTED", True)
     monkeypatch.setattr(task, "os", SimpleNamespace(name="nt", getpid=lambda: 123))
