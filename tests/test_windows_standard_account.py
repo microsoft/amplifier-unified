@@ -1470,8 +1470,10 @@ def test_a_late_answer_is_named_with_what_the_case_did_then_and_not_while_the_ca
         assert source.count(f'watch.mark("{mark}")') == 1
     assert ('watch.mark("Stop Amplifier")\n        stopped = stop(again, root, notices)\n' in source
             and 'watch.mark("the uninstall that keeps the folder")\n        notices, asked = [], []\n'
-                '        with answering(steps, asked, "delete", "no", marks):\n'
-                "            removed = again.uninstall(root, notices)\n" in source)
+                '        removal_probe = load("selected_recovery_removal", stage / "tests/fixtures/windows_recovery_removal.py")\n'
+                '        with removal_probe.prepared(home, steps.report, "recoveryKeepUninstall"):\n'
+                '            with answering(steps, asked, "delete", "no", marks):\n'
+                "                removed = again.uninstall(root, notices)\n" in source)
     # After the next start the app answers again, and a late answer is named with that start.
     later = watch("Stop Amplifier")
     later["changes"] += [{"at": 110.0, "mark": "the second start"}, changed(113.0, "unreachable", [7000], 2.07),

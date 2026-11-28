@@ -686,13 +686,15 @@ def uninstall(data_dir=None, *, progress=None) -> None:
     step = progress or (lambda name: None)
     step("task-read")
     value, spec = _read(data_dir)
-    if spec is not None:
-        step("stop")
-        value = _stop(value, spec)
-        step("task-remove")
-        result = _scheduler("remove", spec.sid, previous=value["xml"])
-        if result["exists"]:
-            raise WindowsServiceError("Task removal was not verified; reconcile status.")
+    from .windows_recovery_task import uninstalling
+    with uninstalling(data_dir, spec):
+        if spec is not None:
+            step("stop")
+            value = _stop(value, spec)
+            step("task-remove")
+            result = _scheduler("remove", spec.sid, previous=value["xml"])
+            if result["exists"]:
+                raise WindowsServiceError("Task removal was not verified; reconcile status.")
     try:
         from .windows_launcher_task import remove_task
         remove_task(data_dir)
