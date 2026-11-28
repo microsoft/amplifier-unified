@@ -108,6 +108,35 @@ def test_missing_external_digest_cannot_stage(tmp_path):
         bundles.stage_bundle(source, tmp_path / "stage", expected_sha256=None, target=value["target"])
 
 
+@pytest.mark.parametrize("target", ["linux-aarch64", "darwin-aarch64", "windows-x86_64"])
+def test_case_distinct_python_data_is_valid_only_for_linux(tmp_path, target):
+    source, value, _ = fixture_bundle(tmp_path)
+    value["target"] = target
+    if target.startswith("windows-"):
+        original = source / value["python"]
+        value["python"] = "python/python.exe"
+        original.rename(source / value["python"])
+        value["files"][0]["path"] = value["python"]
+    for name in ("python/share/terminfo/x/xterm", "python/share/terminfo/x/XTerm"):
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            pytest.skip("fixture requires a case-sensitive filesystem")
+        path.write_bytes(name.encode())
+        path.chmod(0o644)
+        value["files"].append({"path": name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                               "size": path.stat().st_size, "mode": 0o644})
+    (source / "bundle.json").write_text(json.dumps(value))
+    digest = bundles.manifest_digest(source)
+    if target.startswith("linux-"):
+        bundles.stage_bundle(source, tmp_path / "stage", expected_sha256=digest, target=target)
+        assert bundles.validate_bundle(tmp_path / "stage", expected_sha256=digest) == value
+    else:
+        with pytest.raises(ValueError, match="Duplicate"):
+            bundles.stage_bundle(source, tmp_path / "stage", expected_sha256=digest, target=target)
+        assert not (tmp_path / "stage").exists()
+
+
 def archive_bundle(source, archive, extras=()):
     with zipfile.ZipFile(archive, "w") as package:
         for path in source.rglob("*"):

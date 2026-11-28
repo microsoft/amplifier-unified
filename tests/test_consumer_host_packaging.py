@@ -166,6 +166,16 @@ def test_build_installs_actual_wheels_offline_with_preserved_direct_source_metad
                             check=True, capture_output=True, text=True)
     assert result.stdout.strip() == "1.0.0"
     assert any(p.name == "METADATA" and url in p.read_text() for p in output.rglob("METADATA"))
+    direct_path = next(output.rglob("worker-1.0.0.dist-info/direct_url.json"))
+    direct = json.loads(direct_path.read_text())
+    assert direct["archive_info"]["hashes"]["sha256"] == builder.digest(worker)
+    import base64
+    import csv
+    import hashlib
+    rows = list(csv.reader((direct_path.parent / "RECORD").read_text().splitlines()))
+    entry = next(row for row in rows if row[0].endswith("/direct_url.json"))
+    assert entry[1] == "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(direct_path.read_bytes()).digest()).decode().rstrip("=")
+    assert int(entry[2]) == direct_path.stat().st_size
     builder.validate_bundle(output)
 
 

@@ -59,9 +59,22 @@ def capture_sources(selection: Path, payload: Path, wheels: dict, bindings: dict
         command = ["git", "--no-optional-locks", "-C", str(checkout)]
         def git(*args):
             return subprocess.check_output([*command, *args], env=env, stderr=subprocess.DEVNULL, timeout=60)
+        status = git("status", "--porcelain", "-z", "--untracked-files=all")
+        # Foundation's ordinary acquired-source cache adds one untracked
+        # provenance record. Verify it, then export committed bytes only.
+        if status == b"?? .amplifier_cache_meta.json\0":
+            metadata_path = checkout / ".amplifier_cache_meta.json"
+            if metadata_path.is_symlink():
+                raise ValueError("Runtime source cache metadata is a link")
+            metadata = json.loads(metadata_path.read_bytes(), object_pairs_hook=_object)
+            expected_repository = base[4:].rsplit("@", 1)[0].removesuffix(".git")
+            if (metadata.get("commit") != revision
+                    or metadata.get("git_url", "").removesuffix(".git") != expected_repository):
+                raise ValueError("Runtime source cache metadata does not match selection")
+            status = b""
         if (git("rev-parse", "HEAD").decode().strip() != revision
                 or Path(git("rev-parse", "--show-toplevel").decode().strip()).resolve() != checkout
-                or git("status", "--porcelain", "--untracked-files=all")):
+                or status):
             raise ValueError("Runtime source must be the clean selected checkout revision")
         origin = git("config", "--local", "--no-includes", "--get", "remote.origin.url").decode().strip()
         repository = base[4:].rsplit("@", 1)[0]

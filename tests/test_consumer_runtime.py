@@ -100,6 +100,57 @@ def test_snapshot_capture_does_not_mislabel_missing_or_different_sources(tmp_pat
         source_builder.capture_sources(selection, tmp_path / "payload", {"packaged-example": wheel}, bindings)
 
 
+@pytest.mark.parametrize("matches", [True, False])
+def test_known_foundation_cache_metadata_is_verified_but_not_shipped(tmp_path, matches):
+    source, selection, uri, wheel, bindings = source_input(tmp_path)
+    revision = bindings[uri]["resolved_commit"]
+    (source / ".amplifier_cache_meta.json").write_text(json.dumps({
+        "git_url": "https://github.com/example/packaged-example",
+        "commit": revision if matches else "a" * 40,
+    }))
+    if not matches:
+        with pytest.raises(ValueError, match="cache metadata"):
+            source_builder.capture_sources(selection, tmp_path / "payload", {"packaged-example": wheel}, bindings)
+        return
+    source_builder.capture_sources(selection, tmp_path / "payload", {"packaged-example": wheel}, bindings)
+    assert not list((tmp_path / "payload").rglob(".amplifier_cache_meta.json"))
+
+
+def test_source_archive_substitution_cannot_change_the_selected_commit_bytes(tmp_path):
+    source, selection, uri, wheel, bindings = source_input(tmp_path, extra="bundle.md export-subst\n")
+    (source / "bundle.md").write_text("$Format:%H$\n")
+    git(source, "add", "bundle.md")
+    git(source, "commit", "-qm", "Archive substitution fixture")
+    revision = git(source, "rev-parse", "HEAD")
+    value = json.loads(selection.read_text())
+    value["sources"][0]["revision"] = revision
+    selection.write_text(json.dumps(value))
+    bindings[uri]["resolved_commit"] = revision
+    with pytest.raises(ValueError, match="committed content"):
+        source_builder.capture_sources(selection, tmp_path / "payload", {"packaged-example": wheel}, bindings)
+
+
+async def test_composition_only_bundle_needs_no_fictitious_python_wheel(tmp_path):
+    from amplifier_foundation import BundleRegistry
+    from amplifier_foundation.sources.policy import source_resolution_policy
+    payload, uri = bundle(tmp_path)
+    sources = json.loads((payload / "runtime/sources.json").read_text())
+    sources["sources"][0]["packages"] = []
+    source = payload / sources["sources"][0]["root"]
+    with (source / "pyproject.toml").open("a") as stream:
+        stream.write("\n[tool.uv]\npackage = false\n")
+    (payload / "runtime/sources.json").write_text(json.dumps(sources))
+    manifest = json.loads((payload / "bundle.json").read_text())
+    for row in manifest["files"]:
+        path = payload / row["path"]
+        row.update(size=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    (payload / "bundle.json").write_text(json.dumps(manifest))
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    with source_resolution_policy(runtime.admit):
+        registry = BundleRegistry(home=tmp_path / "registry", strict=True, persist=False, read_persisted=False)
+        assert (await registry.load(uri)).name == "packaged-example"
+
+
 async def test_foundation_prepares_root_and_child_from_relocated_snapshot_without_git_or_installer(tmp_path, monkeypatch):
     from amplifier_foundation import BundleRegistry
     from amplifier_foundation.modules import ModuleActivator

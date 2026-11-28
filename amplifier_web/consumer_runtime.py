@@ -128,8 +128,13 @@ class PackagedRuntime:
                     if not parent.is_relative_to(root):
                         break
                     if (parent / "pyproject.toml").is_file():
-                        project = tomllib.loads((parent / "pyproject.toml").read_text()).get("project", {})
-                        if project.get("name"):
+                        declaration = tomllib.loads((parent / "pyproject.toml").read_text())
+                        project = declaration.get("project", {})
+                        # Work and other composition-only repositories declare
+                        # development dependencies but deliberately no package.
+                        # Match Foundation's existing bundle-root semantics.
+                        packaged = declaration.get("tool", {}).get("uv", {}).get("package") is not False
+                        if project.get("name") and packaged:
                             relative = parent.relative_to(root).as_posix()
                             if not any(p["path"] == relative for p in selected["packages"]):
                                 raise ValueError("Source package has no selected wheel")

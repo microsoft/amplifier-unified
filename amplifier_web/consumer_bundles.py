@@ -92,14 +92,19 @@ def validate_bundle(folder, *, expected_sha256=None, target=None):
     files = value.get("files")
     if not isinstance(files, list) or not files or len(files) > MAX_FILES:
         raise ValueError("Invalid bundle inventory")
-    wanted, folded = {}, set()
+    # Linux's private Python includes case-distinct terminfo entries. Keep their
+    # exact names; Mac and Windows payloads must also work on case-insensitive
+    # volumes, irrespective of the system that is validating the package.
+    member_key = (lambda name: name) if value["target"].startswith("linux-") else str.casefold
+    wanted, identities = {}, set()
     for entry in files:
         if not isinstance(entry, dict) or set(entry) != {"path", "sha256", "size", "mode"}:
             raise ValueError("Invalid bundle inventory entry")
         name = str(_path(entry["path"]))
-        if name == MANIFEST or name.casefold() in folded:
+        identity = member_key(name)
+        if identity == member_key(MANIFEST) or identity in identities:
             raise ValueError("Duplicate or reserved bundle member")
-        folded.add(name.casefold())
+        identities.add(identity)
         if (type(entry["size"]) is not int or entry["size"] < 0
                 or type(entry["mode"]) is not int or entry["mode"] not in {0o400, 0o444, 0o600, 0o644, 0o700, 0o755}
                 or not isinstance(entry["sha256"], str) or not re.fullmatch("[a-f0-9]{64}", entry["sha256"])):

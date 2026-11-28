@@ -8,6 +8,8 @@ references. Nothing installs into the build computer's application or state.
 from __future__ import annotations
 
 import argparse
+import base64
+import csv
 from dataclasses import dataclass
 from email.parser import BytesParser
 import hashlib
@@ -214,6 +216,45 @@ def inventory(root: Path) -> list[dict]:
     return files
 
 
+def record_wheel_provenance(site_packages: Path, wheels: dict[str, Wheel]) -> None:
+    """Keep verified local-wheel hashes in installed PEP 610 metadata.
+
+    uv currently writes an empty archive_info even with --require-hashes for
+    local wheels. The release builder knows the captured artifact identity and
+    records it explicitly, updating RECORD before the outer payload is hashed.
+    This does not rewrite dependency metadata or invent a Git origin.
+    """
+    seen = set()
+    for directory in sorted(site_packages.glob("*.dist-info")):
+        metadata = BytesParser().parsebytes((directory / "METADATA").read_bytes())
+        name = canonicalize_name(metadata["Name"] or "")
+        wheel = wheels.get(name)
+        if name in seen or wheel is None or str(wheel.version) != metadata["Version"]:
+            raise ValueError("Private interpreter contains a distribution outside the selected wheel graph")
+        seen.add(name)
+        direct_path = directory / "direct_url.json"
+        direct = json.loads(direct_path.read_text())
+        if direct != {"url": wheel.path.as_uri(), "archive_info": {}}:
+            # Accept an installer that already persists the exact expected hash.
+            if direct != {"url": wheel.path.as_uri(), "archive_info": {"hashes": {"sha256": wheel.sha256}}}:
+                raise ValueError("Installed distribution does not identify its captured wheel")
+        direct["archive_info"] = {"hashes": {"sha256": wheel.sha256}}
+        content = (json.dumps(direct, sort_keys=True) + "\n").encode()
+        direct_path.write_bytes(content)
+        record = directory / "RECORD"
+        rows = list(csv.reader(record.read_text().splitlines()))
+        member = directory.name + "/direct_url.json"
+        matched = [row for row in rows if row and row[0] == member]
+        if len(matched) != 1:
+            raise ValueError("Installed wheel has no unique provenance RECORD entry")
+        matched[0][1:] = ["sha256=" + base64.urlsafe_b64encode(hashlib.sha256(content).digest()).decode().rstrip("="),
+                         str(len(content))]
+        with record.open("w", newline="") as stream:
+            csv.writer(stream, lineterminator="\n").writerows(rows)
+    if seen != set(wheels):
+        raise ValueError("Private interpreter is missing selected wheel distributions")
+
+
 def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
           source_bindings: Path, source: str, target: str, cache: Path,
           output: Path, uv: str = "uv", runtime_sources: Path | None = None) -> dict:
@@ -292,13 +333,20 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
         # A requirements file keeps Windows' process command line bounded even
         # for a full host/worker graph. These are captured local wheel URIs only.
         install_inputs = work / "wheel-inputs.txt"
-        install_inputs.write_text("".join(w.path.as_uri() + "\n" for w in sorted(wheels.values(), key=lambda w: w.name)))
+        # Keep the exact artifact identity in PEP 610 metadata as well as the
+        # outer bundle inventory; a temporary file URI alone has no provenance
+        # once the build directory has been removed.
+        install_inputs.write_text("".join(w.name + " @ " + w.path.as_uri() + " --hash=sha256:" + w.sha256 + "\n"
+                                         for w in sorted(wheels.values(), key=lambda w: w.name)))
         subprocess.run([*common, "pip", "install", "--python", str(python), "--no-deps",
                         "--no-index", "--no-build", "--link-mode", "copy", "--reinstall",
-                        "--requirement", str(install_inputs)],
+                        "--require-hashes", "--requirement", str(install_inputs)],
                        check=True, cwd=work, env=env)
         subprocess.run([*common, "pip", "check", "--python", str(python)],
                        check=True, cwd=work, env=env)
+        site_packages = payload / ("python/Lib/site-packages" if target.startswith("windows-")
+                                   else "python/lib/python3.13/site-packages")
+        record_wheel_provenance(site_packages, wheels)
         manifest = {"schema_version": 1, "product": "amplifier-unified", "version": str(app.version),
                     "source": stamp["revision"], "target": target, "python": python.relative_to(payload).as_posix(),
                     "runtime_roots": [str(r) for r in runtime_roots],
