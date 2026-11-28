@@ -33,7 +33,7 @@ def test_windows_health_cannot_be_true_from_task_state_or_probe_untrusted_listen
 
 
 def test_windows_doctor_does_not_try_pam_or_advise_linux_package_manager(tmp_path, monkeypatch):
-    from amplifier_web import deployment, host_dependencies, tls
+    from amplifier_web import auth, deployment, host_dependencies, tls, windows_cli_path
     import builtins
     import shutil
     monkeypatch.setattr(health.sys, "platform", "win32")
@@ -41,6 +41,8 @@ def test_windows_doctor_does_not_try_pam_or_advise_linux_package_manager(tmp_pat
     monkeypatch.setattr(shutil, "which", lambda *a, **kw: None)
     monkeypatch.setattr(deployment, "load_server_config", lambda root: {"tls": {"method": "none"}})
     monkeypatch.setattr(tls, "ssl_context", lambda *args: None)
+    monkeypatch.setattr(auth, "read_sign_in_key", lambda home: None)
+    monkeypatch.setattr(windows_cli_path, "doctor", lambda home: {"ok": True, "message": "Command is on PATH"})
     original = builtins.__import__
     def guarded(name, *args, **kwargs):
         if name == "pam":
@@ -50,7 +52,8 @@ def test_windows_doctor_does_not_try_pam_or_advise_linux_package_manager(tmp_pat
     result = health.doctor(tmp_path)
     assert not result["ok"]
     messages = " ".join(row["message"] for row in result["checks"])
-    assert "Git for Windows" in messages and "qualification remain pending" in messages
+    assert "Git for Windows" in messages and "No Amplifier password is set." in messages
+    assert "pending" not in messages
     assert "apt-get" not in messages
 
 
@@ -180,7 +183,7 @@ def test_windows_certificate_diagnostics_do_not_read_unqualified_paths(tmp_path,
     monkeypatch.setattr(tls, '_WINDOWS', True)
     monkeypatch.setattr(tls, 'resolve_path', lambda *a: pytest.fail('no pathname TLS diagnostics on Windows'))
     rows = tls.certificate_checks(tmp_path, {'tls': {'method': 'ca'}})
-    assert len(rows) == 1 and not rows[0]['ok'] and 'unqualified' in rows[0]['message']
+    assert rows == []  # The real Windows check stays in ssl_context/windows_tls.context.
 
 
 @pytest.mark.asyncio

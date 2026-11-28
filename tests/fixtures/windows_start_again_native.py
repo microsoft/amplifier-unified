@@ -437,9 +437,29 @@ def command_path_proof(root, *, phase="first setup"):
     assert bash["exitCode"] == 0 and "usage:" in bash["stdout"], bash
     proof["GitBash"] = "PASS: Git Bash with the command folder prepended to PATH ran --help and returned 0"
     assert windows_cli_path.doctor(home)["ok"] is True
-    diagnostic = execute([cmd, "/d", "/c", "amplifier-unified doctor"], env=env, cwd=root)
-    assert "Command folder is on your user PATH." in diagnostic["stdout"], diagnostic
-    proof["doctor"] = "PASS: the public doctor command reported the command folder on user PATH"
+    # Do not let the workflow's UTF-8 setting hide a Windows pipe failure.
+    doctor_env = {**env, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252:strict"}
+    diagnostic = execute([cmd, "/d", "/c", "amplifier-unified doctor"], env=doctor_env, cwd=root)
+    rows = ("Setup helper is available", "Component download support is available", "Settings are valid",
+            "Command folder is on your user PATH.", "No Amplifier password is set.",
+            "Secure connection is configured")
+    assert diagnostic["exitCode"] == 0, diagnostic
+    assert all(row in diagnostic["stdout"] for row in rows), diagnostic
+    assert "[ok]" in diagnostic["stdout"] and "Traceback" not in diagnostic["stderr"], diagnostic
+    print(diagnostic["stdout"], end="", flush=True)
+    proof["doctor"] = "PASS: public doctor returned 0 through cmd.exe with cp1252:strict; all six rows present"
+    report = root / "doctor-report.txt"
+    redirected = execute([cmd, "/d", "/c", f'amplifier-unified doctor > "{report}"'],
+                         env=doctor_env, cwd=root)
+    text = report.read_text(encoding="cp1252")
+    assert redirected["exitCode"] == 0, redirected
+    assert all(row in text for row in rows) and "[ok]" in text, text
+    assert "Traceback" not in text + redirected["stdout"] + redirected["stderr"], redirected
+    proof["doctorFile"] = "PASS: public doctor > file through cmd.exe returned 0; all six rows present; no Traceback"
+    structured = execute([cmd, "/d", "/c", "amplifier-unified doctor --json"], env=doctor_env, cwd=root)
+    assert structured["exitCode"] == 0 and structured["json"]["ok"] is True, structured
+    assert len(structured["json"]["checks"]) == 6 and all(row["ok"] for row in structured["json"]["checks"])
+    proof["doctorJson"] = "PASS: public doctor --json returned 0; valid JSON; all six checks passed"
     for line in proof.values():
         print(f"{phase}: {line}", flush=True)
     return proof
