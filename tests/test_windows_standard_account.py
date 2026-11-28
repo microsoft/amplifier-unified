@@ -3650,3 +3650,52 @@ def test_second_sign_in_log_snapshot_accepts_the_real_public_helpers_plain_text_
         {"tailLine": 0, "marker": "Started server process"},
         {"tailLine": 1, "marker": "Application startup complete."}]
     assert "PRIVATE-SENTINEL" not in json.dumps(facts)
+
+
+@pytest.fixture
+def dplus_probe():
+    path = ROOT / "tests/fixtures/windows_scheduler_rights.py"
+    selected = importlib.util.spec_from_file_location("dplus_mechanism_probe", path)
+    module = importlib.util.module_from_spec(selected)
+    selected.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("choice,binding,pointer,effect,queries", [
+    ("allowed", "A", "A", "no-request", 1),
+    ("stopped", "A", "A", "stopped-no-request", 0),
+    ("budget-paused", "A", "A", "budget-paused-no-request", 0),
+    ("unknown", "A", "A", "unknown-no-request", 0),
+    ("allowed", "A", "B", "stale-no-request", 0),
+    ("allowed", "B", "A", "stale-no-request", 0),
+])
+def test_dplus_synthetic_checker_only_requests_scheduler_and_never_public_start(
+        dplus_probe, tmp_path, monkeypatch, choice, binding, pointer, effect, queries):
+    base = tmp_path / "dplus-probe-test"
+    base.mkdir()
+    for name, value in (("settings.json", {"base": str(base), "transport": "fixture.py",
+                       "mainName": "synthetic-main", "mainXml": "exact", "sid": "test-sid"}),
+                       ("pointer.json", pointer), ("choice.json", choice)):
+        (base / name).write_text(json.dumps(value))
+    calls = []
+    monkeypatch.setattr(dplus_probe, "own_process", lambda: {"pid": 1, "created": "123"})
+    monkeypatch.setattr(dplus_probe, "cost", lambda: {})
+    monkeypatch.setattr(dplus_probe, "load", lambda _: SimpleNamespace(powershell=lambda script, value:
+                        calls.append(value) or {"exitCode": 0, "json": {"effect": "no-request"}}))
+    monkeypatch.setattr(dplus_probe.subprocess, "Popen", lambda *a, **k: pytest.fail("checker must not start a host"))
+    dplus_probe.payload(base, "helper", binding)
+    records = [json.loads(p.read_text()) for p in base.glob("helper-*.json")]
+    assert len(records) == 1 and records[0]["effect"] == effect
+    assert len(calls) == queries
+    if calls:
+        assert calls[0] == {"op": "auto", "name": "synthetic-main", "previous": "exact", "sid": "test-sid"}
+
+
+def test_dplus_probe_does_not_repair_or_disable_main_or_count_as_native_acceptance(dplus_probe):
+    source = (ROOT / "tests/fixtures/windows_scheduler_rights.py").read_text()
+    assert "'auto'" in dplus_probe.SCRIPT and "$t.Enabled" in dplus_probe.SCRIPT
+    assert "[int]$t.State -eq 3" in dplus_probe.SCRIPT and "GetInstances(0).Count -eq 0" in dplus_probe.SCRIPT
+    assert "'disable'" not in dplus_probe.SCRIPT and "'enable'" not in dplus_probe.SCRIPT
+    assert "call(\"main\", \"replace\"" not in source
+    assert "PT5M" in source and "330" in source
+    assert "two same-SID desktop sign-ins not measured" in source

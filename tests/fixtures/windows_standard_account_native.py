@@ -1235,6 +1235,7 @@ def run():
         save("ownership.json", {"user": name, "mark": mark})
         password = new_password(name)
         sid = create_user(name, password, mark)
+        save("ownership.json", {"user": name, "mark": mark, "sid": sid})
         scheduler_probe = "AmplifierStandardTaskProbe-" + uuid.uuid4().hex
         save("ownership.json", {"user": name, "mark": mark, "sid": sid, "schedulerProbe": scheduler_probe})
         need(account_comment(name) == mark, "Windows does not show this run's mark on the new account")
@@ -1277,7 +1278,7 @@ def run():
         save("result.json", report)
         need(all(step["status"] == "PASS" for step in first["steps"]), "A step after the first sign-in failed")
         report["schedulerFirst"] = in_session(
-            sid, first["python"], "scheduler-first", stage, exchange, timeout=240)
+            sid, first["python"], "scheduler-first", stage, exchange, timeout=600)
         print("Standard-user Scheduler first: " + json.dumps(report["schedulerFirst"]), flush=True)
 
         report["stage"] = "the sign-out"
@@ -1633,7 +1634,8 @@ def cleanup():
                     probe = owned["schedulerProbe"]
                     need(re.fullmatch(r"AmplifierStandardTaskProbe-[0-9a-f]{32}", probe),
                          "The synthetic task name is not this fixture's name")
-                    part("schedulerProbe", lambda: gone(probe))
+                    part("schedulerProbeMain", lambda: gone(probe + "-main"))
+                    part("schedulerProbeHelper", lambda: gone(probe + "-helper"))
                 part("amplifierTask", lambda: by_sid(lambda sid: gone("AmplifierUnified-" + sid)))
                 part("profile", lambda: by_sid(remove_profile))
                 if state == "this run's":
@@ -1648,7 +1650,8 @@ def cleanup():
     part("saved", lambda: save("cleanup.json", result) or "yes")
     print(json.dumps(result), flush=True)
     # The runner is deleted after the job. What `cleaned` names must be done before it ends.
-    return cleaned(result, owned) and result.get("schedulerProbe", "absent") == "absent"
+    return cleaned(result, owned) and all(result.get(key, "absent") == "absent"
+        for key in ("schedulerProbeMain", "schedulerProbeHelper"))
 
 
 # ---- As the standard user, in the user's own desktop session.
