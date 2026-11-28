@@ -655,17 +655,20 @@ def test_first_setup_creates_the_identity_in_this_process_and_hands_windows_that
 
 
 def test_os_entries_require_audited_first_install_proof(tmp_path, monkeypatch):
-    from amplifier_web import windows_consumer_shell
+    from amplifier_web import windows_consumer_shell, windows_cli_path
     monkeypatch.setattr(consumer, "installation", lambda root: (root, {"version": "1.0.0"}))
     monkeypatch.setattr(consumer, "delivery_proof", lambda home: None)
     calls = []
+    path_calls = []
+    monkeypatch.setattr(windows_cli_path, "ensure", lambda *a, **kw: path_calls.append((a, kw)))
     monkeypatch.setattr(windows_consumer_shell, "install", lambda *args: calls.append(args))
     with pytest.raises(ValueError, match="audit"):
         consumer.integrate(tmp_path)
-    assert not calls
+    assert not calls and not path_calls
     monkeypatch.setattr(consumer, "delivery_proof", lambda home: {"audited": True})
     consumer.integrate(tmp_path)
     assert calls == [(tmp_path, "1.0.0")]
+    assert path_calls == [((tmp_path / "app",), {"setup": True})]
 
 
 def test_os_entries_are_added_under_the_installations_lock_and_refused_while_it_is_taken(tmp_path, monkeypatch):

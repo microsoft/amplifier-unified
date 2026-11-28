@@ -6,6 +6,31 @@ consumer setup file for Windows 11 as an unsigned preview. This document is
 
 ## Consumer lifecycle completion
 
+### Windows app username and password
+
+The Windows sign-in page is now rendered by `browser_entry`, not the older
+client-owned `windows-login.html`. Local and remote addresses use one form.
+Both check the Amplifier username and the existing password record through
+`SavedKey.accepts`. The username is `sign_in_username` in `config/server.yaml`;
+with none saved it is the owner's Windows account name. The comparison uses
+NFKC, case folding and fixed-size constant-time digest comparison. A random
+sign-in key needs the same username. Wrong usernames and passwords share the
+answer and the password wait.
+
+The record stays in its existing format: a salt and scrypt hash, never a
+password. The local origin check is as strict as ticket redemption. A password
+session stays marked remote even at a local address. Only the launcher session
+can change it on `/connect/sign-in`; the owner's CLI can also change it with
+`browsers password`. No Windows account password or Hello PIN is checked.
+
+With no password, the launcher sends the owner to that page first. Save sets
+the username and password. Not now saves `sign_in_setup_dismissed` in the same
+server settings. The page stays on Devices & apps. Existing passwords need no
+change and suppress this prompt. POSIX pages and PAM handlers are unchanged.
+The existing client script still strips and redeems launcher tickets. Its old
+failure status is hidden; the server shows the current next step separately.
+The earlier password-only and no-local-form descriptions below are historical.
+
 The current user goal is a normal downloadable Windows application, not a
 developer bootstrap command. Installation must supply its private prerequisites;
 an information worker must not need WSL, Python, uv, Git, PowerShell 7, a compiler,
@@ -172,6 +197,50 @@ Unified worker. Its second case fails when `pyproject.toml`, the two lock
 files and that workflow do not name one and the same revision of the tool.
 
 ### Stable launcher and update recovery
+
+On Windows, open a new terminal window after setup or the first host start
+after an update. `amplifier-unified --help`, `doctor`, `service` and `config`
+then use this installation's data folder.
+
+The app writes two small commands in `<data>\bin`: `amplifier-unified.cmd`
+for PowerShell and cmd.exe, and `amplifier-unified` for Git Bash. A small
+`_unified_cli.py` beside them uses the stable bootstrap's Python. It
+reads the active generation at each call, checks its bootstrap and qualified
+graph, then waits for that app's executable with this installation's
+`--data-dir`. Arguments, standard handles and the exit code pass through.
+Each host start from the start-at-sign-in task writes the three files only
+when their content differs. Setup uses the same function. A hand-built
+installation gets it at its first task host start. A plain `serve` adds
+nothing. No Python or Git executable goes in that folder.
+
+Reading the target at each call also covers a rollback to a release from
+before this feature: that old app cannot rewrite the command files. With no
+active generation, the command uses the bootstrap. A newer manual bootstrap
+upgrade takes precedence over an older selected app, as in the existing CLI.
+No stable launcher code must change to run a command. The stable bootstrap
+and its generation reader must remain installed.
+
+Only the user's `HKCU\Environment\Path` changes. The original text, type,
+order and empty entries stay. A private `config\services\cli-path.json`
+records the one attempt before the registry write. Removing the entry yourself
+opts out; neither setup nor a later start puts it back. Only setup can re-add
+an entry after Amplifier's own uninstall removed it.
+A registry transaction makes Amplifier's write fail when another program
+changes the value after that write began. Amplifier reads the value again
+directly before its write and does not write when it changed.
+A setting-change notice has a 100 ms timeout per window.
+It runs in a daemon thread. The caller waits at most 200 ms for the whole
+notice, so many hung windows cannot hold up the host's start.
+Failures leave the start, setup, update and uninstall result unchanged.
+Uninstall removes only the exact entry this record owns. Ambiguous duplicates
+or an uncertain write with a changed value stay. The folder goes with the
+data when the person chooses to delete it. A launcher from before this change
+cannot remove the new entry; it needs the normal launcher refresh first.
+
+`doctor` reports whether this folder is on the user's PATH. With two
+installations it reports that the first matching command on PATH is used;
+neither installation moves another entry. An existing terminal keeps its old
+environment. No process PATH, machine PATH, Linux or macOS setting changes.
 
 The supervised candidate keeps the owner-logon task's `pythonw.exe` as a stable
 launcher. Each app generation runs as a contained child, not a detached helper.

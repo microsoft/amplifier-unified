@@ -1788,14 +1788,13 @@ class RuntimeManager:
                     or session.get('pendingModelSelection') or session.get('pendingBundleSelection')):
                 raise RuntimeStartupError('This recovery allowance requires a new ordinary message from this chat.')
             arguments['recovery_allowance'] = message['recoveryAllowance']
-        generation = session.get('collaborationGeneration') or {}
-        live_answer = message.get('questionId') and generation.get('id') and not generation.get('terminal')
-        if live_answer or session.get('pendingModelSelection') or session.get('pendingBundleSelection') or session.get('fileAccessPending'):
-            # Answers belong with the work already in progress. The worker can
-            # accept them under its mounted settings, or decline if it is idle.
-            # Future settings must not interrupt live guidance. Ask the actual
-            # owner to admit with its mounted configuration, or prove no effect
-            # while idle. Host display status/generation never picks the route.
+        if message.get('recoveryAllowance') is None:
+            # Every ordinary follow-up belongs with work already in progress.
+            # Ask the actual owner before checking future configuration stamps;
+            # the display snapshot may lag a continuing or newly finished turn.
+            # An idle owner declines without effects so normal preparation can
+            # apply the latest settings. Recovery allowances still need that
+            # preparation path even when a worker exists.
             pending = None
             async with self._admission(session['id']):
                 guard()
