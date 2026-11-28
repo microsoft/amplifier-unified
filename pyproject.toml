@@ -143,9 +143,9 @@ dev = [
     "amplifier-module-context-managed @ git+https://github.com/microsoft/amplifier-bundle-context-managed@6d8b933cb39edd44bff83ffc9396e7dbeea7643b#subdirectory=modules/context-managed",
     "amplifier-module-provider-openai[native] @ git+https://github.com/microsoft/amplifier-module-provider-openai@main",
     # Subscription handoff requires a confirmed response from this adapter.
-    "amplifier-module-provider-openai-chatgpt @ git+https://github.com/microsoft/amplifier-module-provider-openai-chatgpt@b6473e56a3f73a297cc139fd5414baec1722bc8c",
+    "amplifier-module-provider-openai-chatgpt @ git+https://github.com/microsoft/amplifier-module-provider-openai-chatgpt@fdd6c1c8c186b2e9d655e327ec5f7d0e67ec0b2b",
     # Accepted cold-budget behavior and optional suggestion-model recommendations.
-    "amplifier-module-provider-anthropic @ git+https://github.com/microsoft/amplifier-module-provider-anthropic@1bb74ede28ce734363f93f0fe499c6dd62c03d84",
+    "amplifier-module-provider-anthropic @ git+https://github.com/microsoft/amplifier-module-provider-anthropic@72a418cc09d0dfed1ca5318ae2aac5d556978844",
     # Same real QuickJS dispatcher used by the maintained native-check workflow.
     "amplifier-module-tool-exec @ git+https://github.com/microsoft/amplifier-module-tool-exec@f267548ccd1b38a236a46afb96252bb6dd474dcd",
     # Ordinary-root switch fixtures retain the real local capture hook offline.
