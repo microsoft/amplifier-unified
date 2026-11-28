@@ -286,10 +286,15 @@ else:
  verify({"prefix": Path(sys.argv[1]), "folder": Path(sys.argv[2]), "componentDigest": sys.argv[3]})
  print("compatible")
 '''
-    prefix = Path(python).parent.parent
+    consumer = validated.get("consumerBundle")
+    folder = directory(home, validated['revision'], validated['generation']) if consumer and home else Path(python).parent.parent.parent.parent
+    prefix = folder / "payload/python" if consumer else Path(python).parent.parent
     launcher = Path(bootstrap) / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
-    output = await process(str(launcher), '-I', '-c', script, str(prefix),
-        str(prefix.parent.parent), validated['componentDigest'], str(home or ''),
+    if consumer and (Path(bootstrap).parent / 'bundle.json').is_file():
+        from .consumer_installation import baseline_runtime
+        launcher = baseline_runtime(home).python
+    output = await process(str(launcher), *(['-B'] if consumer else []), '-I', '-c', script, str(prefix),
+        str(folder), validated['componentDigest'], str(home or ''),
         validated.get('revision', ''), validated.get('generation', ''), timeout=40)
     if output.strip() not in {'unsupported', 'compatible'}:
         raise ValueError('The application bootstrap compatibility check returned invalid data')

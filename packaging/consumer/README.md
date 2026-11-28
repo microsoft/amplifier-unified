@@ -76,6 +76,11 @@ version/source, native target, and relative private Python path. `files` contain
 every payload file except the manifest, with relative path, SHA256, byte size and
 portable mode. `build_inputs` preserves Python provenance, exact wheel selections
 and used source bindings. `runtime_roots` records the requested worker selection.
+`features` explicitly records optional capabilities from the ordinary host
+catalog; it defaults to `[]`. Use repeated `--feature` arguments to select them,
+and include their complete dependencies and runtime assets. A dependency such
+as Playwright appearing transitively does not select or qualify managed-browser
+support. The normal update qualification still checks each selected capability.
 The manifest is validated by `amplifier_web.consumer_bundles`, also used for
 installation staging. Release delivery must authenticate the manifest digest;
 an inventory alone does not establish publisher authenticity.
@@ -111,7 +116,7 @@ packaged selections rather than independently resolving source dependencies.
 
 `--runtime-sources selection.json` includes the Foundation bundle/module source
 closure alongside the wheels. Each source entry declares `uri` (the authored
-HTTPS Git repository and ref without a subdirectory), `revision` (exact commit),
+HTTPS Git repository and optional ref without a subdirectory), `revision` (exact commit),
 `checkout` (an already acquired clean checkout, relative to the selection file
 or absolute), and `packages` (`path` relative to the repository, `.` for its root,
 and explicit `extras`). The selection also declares `schema_version: 1` and
@@ -138,6 +143,9 @@ wheel selection. It exports no Git metadata, application state or credentials.
 Sources with unmaterialized submodules, links, or export substitutions are
 refused rather than silently omitted. Acquisition and wheel building happen
 before this step; snapshot capture itself never fetches or installs anything.
+An authored URL without a ref needs its own explicit source-to-commit binding
+captured during build preparation. A bound `@main` URL does not implicitly admit
+the unversioned spelling, and the consumer never resolves a default branch.
 
 The result adds `runtime/sources.json` and a `runtime` descriptor to the host
 manifest. The installation lifecycle selects the manifest digest and launches

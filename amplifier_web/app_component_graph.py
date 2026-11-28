@@ -76,6 +76,10 @@ def normalized(rows, *, artifact=None):
 
 
 def installed_graph():
+    from .consumer_updates import running_runtime, installed_graph as consumer_graph
+    runtime = running_runtime()
+    if runtime is not None:
+        return [row for row in consumer_graph(runtime) if row["name"] != "amplifier-unified"]
     rows=[]
     for distribution in metadata.distributions():
         name=re.sub(r'[-_.]+','-',distribution.metadata['Name'].lower())

@@ -26,10 +26,12 @@ def source_identity(uri: str) -> tuple[str, str]:
     base, _, fragment = uri.partition("#")
     parsed = urlsplit(base[4:])
     if (not parsed.hostname or parsed.username or parsed.password or parsed.query
-            or not parsed.path or "@" not in parsed.path):
-        raise ValueError("Packaged source needs a credential-free repository and explicit ref")
-    repository, ref = parsed.path.rsplit("@", 1)
-    if not repository or not ref:
+            or not parsed.path or parsed.path == "/"):
+        raise ValueError("Packaged source needs a credential-free repository")
+    # A bundle may author an unversioned URL. Its exact spelling must still
+    # have an explicit receipt binding to a verified commit; never resolve the
+    # repository's default branch at runtime or infer an @main alias.
+    if "@" in parsed.path and not all(parsed.path.rsplit("@", 1)):
         raise ValueError("Packaged source needs an explicit ref")
     suffix = ""
     if fragment:
@@ -194,7 +196,8 @@ def load_runtime(folder: Path, *, expected_sha256: str) -> PackagedRuntime:
         if (suffix or base in identities or root in roots or not re.fullmatch(r"runtime/sources/[a-f0-9]{24}", root)
                 or not re.fullmatch(r"[a-f0-9]{40}", row["revision"])):
             raise ValueError("Duplicate or invalid runtime source identity")
-        authored_ref = urlsplit(base[4:]).path.rsplit("@", 1)[1]
+        authored_path = urlsplit(base[4:]).path
+        authored_ref = authored_path.rsplit("@", 1)[1] if "@" in authored_path else ""
         if re.fullmatch(r"[a-f0-9]{40}", authored_ref) and authored_ref != row["revision"]:
             raise ValueError("Runtime source changes an authored commit")
         if not (folder / root).is_dir() or not isinstance(row["packages"], list):

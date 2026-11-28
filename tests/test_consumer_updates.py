@@ -172,3 +172,142 @@ async def test_receipt_and_payload_changes_refuse_launch(tmp_path):
     (candidate["folder"] / "validated.json").write_text(json.dumps(record))
     with pytest.raises(ValueError, match="qualification receipt"):
         generations.active(home)
+
+
+async def test_serving_observations_hash_once_but_receipt_change_invalidates(tmp_path, monkeypatch):
+    home, candidate, rows, _ = await stage(tmp_path)
+    runtime = updates.selected_runtime(candidate["folder"], candidate)
+    for key, value in runtime.environment().items(): monkeypatch.setenv(key, value)
+    monkeypatch.setattr(updates.sys, "prefix", str(candidate["prefix"]))
+    updates._observed_runtime.cache_clear()
+    original = updates.load_runtime
+    loads = []
+    def load(*args, **kwargs):
+        loads.append(args[0])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(updates, "load_runtime", load)
+    assert updates.running_runtime(home) is updates.running_runtime(home)
+    assert len(loads) == 1
+    marker = candidate["folder"] / "validated.json"
+    record = json.loads(marker.read_text())
+    record["revision"] = "b" * 40
+    marker.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="another installation"):
+        updates.running_runtime(home)
+
+
+async def test_release_tag_resolution_handles_annotated_tags_without_git():
+    seen = []
+    async def read(path):
+        seen.append(path)
+        return json.dumps({"object": {"type": "tag" if len(seen) == 1 else "commit", "sha": "a" * 40 if len(seen) == 1 else "b" * 40}})
+    assert await updates.release_revision(read, "v99.0.0") == "b" * 40
+    assert seen == [f"repos/{updates.artifacts.REPOSITORY}/git/ref/tags/v99.0.0", f"repos/{updates.artifacts.REPOSITORY}/git/tags/" + "a" * 40]
+
+
+async def test_release_tag_resolution_does_not_loop():
+    async def read(path):
+        return json.dumps({"object": {"type": "tag", "sha": "a" * 40}})
+    with pytest.raises(ValueError, match="Invalid release tag identity"):
+        await updates.release_revision(read, "v99.0.0")
+
+
+async def test_consumer_channel_check_never_uses_git_or_package_index(tmp_path, monkeypatch):
+    from amplifier_web import app_updates, update_checks
+    _, selection, _ = payload(tmp_path)
+    calls = []
+    async def cached(_key, callback): return await callback()
+    async def read(path, **kwargs):
+        calls.append(path)
+        if path.endswith("releases/latest"):
+            return json.dumps({"tag_name": "v" + app_updates.__version__, "draft": False, "prerelease": False})
+        return json.dumps({"object": {"type": "commit", "sha": SOURCE}})
+    async def no_network(*args, **kwargs): pytest.fail("consumer check called Git or PyPI")
+    async def delivery(*args): return selection
+    monkeypatch.setattr(update_checks, "cached", cached)
+    monkeypatch.setattr(app_updates, "github_read", read)
+    monkeypatch.setattr(app_updates, "process", no_network)
+    monkeypatch.setattr(updates.components, "updates", no_network)
+    monkeypatch.setattr(updates, "running_runtime", lambda *args: SimpleNamespace(manifest={"target": TARGET}))
+    monkeypatch.setattr(updates, "release_delivery", delivery)
+    observed = await app_updates.check()
+    assert observed["status"] == "current"
+    assert observed["consumerBundle"] == selection
+    assert observed["componentUpdates"] == []
+
+
+def test_packaged_capabilities_are_declared_not_inferred_from_transitive_packages(monkeypatch):
+    from amplifier_web import app_optional_features
+    monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE", "/fixture/payload")
+    monkeypatch.setattr(updates, 'running_runtime', lambda: SimpleNamespace(manifest={'features': []}))
+    monkeypatch.setattr(app_optional_features.metadata, 'distribution', lambda *args: pytest.fail('inferred capability from package metadata'))
+    assert app_optional_features.installed_extras() == []
+    monkeypatch.setattr(updates, 'running_runtime', lambda: SimpleNamespace(manifest={'features': ['native-desktop']}))
+    assert app_optional_features.installed_extras() == ['native-desktop']
+
+
+@pytest.mark.parametrize('failure', ['missing', 'different'])
+async def test_consumer_successor_cannot_fall_back_to_legacy_identity(tmp_path, monkeypatch, failure):
+    from amplifier_web import app_replacement, app_features, app_updates
+    _, delivery, _ = payload(tmp_path)
+    app = {'name':'amplifier-unified','version':VERSION,'url':updates.artifacts.SOURCE,'revision':SOURCE}
+    proof = {'app':app,'extras':[],'dependencyDigest':updates.components.digest([]),'consumerBundle':delivery}
+    target = {'version':VERSION,'revision':SOURCE,'sourceInstanceId':'prior','qualification':proof}
+    assert app_replacement.qualified(target)
+    monkeypatch.setattr(app_features,'running_application',lambda *args:app)
+    monkeypatch.setattr(app_updates,'installed_extras',lambda:[])
+    monkeypatch.setattr(updates.components,'installed_graph',lambda:[])
+    monkeypatch.setattr(updates,'current_delivery',lambda *args:None if failure=='missing' else {**delivery,'manifestSha256':'0'*64})
+    assert not app_replacement.matches_running(SimpleNamespace(home=tmp_path),target)
+
+
+@pytest.mark.parametrize('failure', [None, 'checksum', 'source', 'missing'])
+async def test_release_payload_selection_is_bound_to_published_hashes(tmp_path, monkeypatch, failure):
+    source = SOURCE if failure != 'source' else 'b'*40
+    raw = json.dumps({'schema_version':1,'product':'amplifier-unified','version':VERSION,'source':source,'target':TARGET}).encode()
+    name = f'amplifier-unified-{VERSION}-{TARGET}'
+    checksum = hashlib.sha256(raw).hexdigest() if failure != 'checksum' else '0'*64
+    sums = f"{'a'*64}  {name}.zip\n{checksum}  {name}.manifest.json\n".encode()
+    if failure == 'missing': sums = b''
+    reads = []
+    async def asset(client, url, limit):
+        reads.append(url)
+        return sums if url.endswith('/SHA256SUMS') else raw
+    monkeypatch.setattr(updates, '_small_asset', asset)
+    if failure:
+        with pytest.raises(ValueError): await updates.release_delivery(VERSION,SOURCE,TARGET)
+    else:
+        selected = await updates.release_delivery(VERSION,SOURCE,TARGET)
+        assert selected['manifestSha256'] == checksum
+        assert selected['sha256'] == 'a'*64
+        assert reads[-1].endswith(name+'.manifest.json')
+
+
+async def test_normal_updater_stages_consumer_payload_without_an_installer(tmp_path, monkeypatch):
+    from amplifier_web import app_updates, app_worker_qualification, updates as process_owner
+    archive, delivery, rows = payload(tmp_path)
+    run, calls = fake_runner(rows)
+    monkeypatch.setattr(process_owner, 'process', run)
+    monkeypatch.setattr(updates.components, 'installed_graph', lambda: [])
+    monkeypatch.setattr(app_worker_qualification, 'prepared', lambda home: None)
+    async def download(*args, **kwargs): return archive
+    monkeypatch.setattr(updates, 'download', download)
+    monkeypatch.setattr(app_updates.shutil, 'which', lambda *args: pytest.fail('complete payload invoked uv discovery'))
+    state = {'application': {'status':'update','latest':'v'+VERSION,'revision':SOURCE,'consumerBundle':delivery},
+             'applicationIntent': {'id':'consumer-update','scope':'app'}}
+    class Diagnostics:
+        state = {'attemptId':'e'*32}
+        async def run(self, phase, operation, *args, **kwargs): return await operation(*args, **kwargs)
+        def sync(self, phase, operation, *args, **kwargs): return operation(*args, **kwargs)
+        def clear_failure(self): pass
+        def record(self, *args, **kwargs): pass
+    home = tmp_path/'home'
+    async def publish(**changes): state.update(changes)
+    manager = SimpleNamespace(home=home, directory=home/'updates', diagnostics=Diagnostics(),
+                              service=SimpleNamespace(state={'updates':state}), publish=publish)
+    await app_updates._stage(manager, extras=[])
+    assert state['phase'] == 'app-staged'
+    assert state['pendingApp']['consumerBundle'] == delivery
+    assert state['pendingApp']['updateIntent'] == state['applicationIntent']
+    assert generations.active(home) is None
+    assert len(calls) == 2

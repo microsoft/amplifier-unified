@@ -42,7 +42,7 @@ def capture_sources(selection: Path, payload: Path, wheels: dict, bindings: dict
         if (suffix or base in identities or not isinstance(revision, str)
                 or not re.fullmatch(r"[a-f0-9]{40}", revision)):
             raise ValueError("Runtime source selection needs unique repository/ref identities")
-        authored = base.rsplit("@", 1)[1]
+        authored = base.rsplit("@", 1)[1] if "@" in base else ""
         if re.fullmatch(r"[a-f0-9]{40}", authored) and authored != revision:
             raise ValueError("Runtime source changes the authored commit")
         identities.add(base)

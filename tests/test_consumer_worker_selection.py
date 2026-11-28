@@ -10,7 +10,7 @@ from amplifier_web.runtime import RuntimeManager, RuntimeStartupError
 def selection(tmp_path, monkeypatch):
     manager = RuntimeManager()
     manager.home = tmp_path
-    runtime = SimpleNamespace(python=tmp_path / 'payload/python/bin/python3.13', profiles=['work'])
+    runtime = SimpleNamespace(python=tmp_path / 'payload/python/bin/python3.13', profiles=['work'], sources=[])
     calls = []
     monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE', str(tmp_path / 'payload'))
     monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256', 'a' * 64)
@@ -73,6 +73,35 @@ def test_standard_profile_allows_provider_settings_without_installation(selectio
     assert manager._consumer_runtime(None, home=manager.home, session=session) is selected
 
 
+@pytest.mark.parametrize('placement', ['provider', 'override'])
+def test_included_connection_source_does_not_trigger_package_resolution(selection, placement):
+    manager, selected, _, config = selection
+    uri = 'git+https://example.invalid/provider-openai@main'
+    selected.sources = [{'uri': uri}]
+    admitted = []
+    selected.admit = lambda reference, **kw: admitted.append(reference)
+    if placement == 'provider':
+        config.settings = {'config': {'providers': [{'module': 'provider-openai', 'source': uri}]}}
+    else:
+        config.settings = {'sources': {'modules': {'provider-openai': uri}}}
+    session = {'id': 'chat', 'workspace': str(manager.home), 'bundle': 'work'}
+    assert manager._consumer_runtime(None, home=manager.home, session=session) is selected
+    assert admitted == [uri]
+
+
+def test_damaged_included_connection_source_cannot_fall_back_to_network(selection):
+    manager, selected, _, config = selection
+    uri = 'git+https://example.invalid/provider-openai@main'
+    selected.sources = [{'uri': uri}]
+    def damaged(*a, **k):
+        raise ValueError('selected source bytes changed')
+    selected.admit = damaged
+    config.settings = {'config': {'providers': [{'module': 'provider-openai', 'source': uri}]}}
+    with pytest.raises(ValueError, match='source bytes changed'):
+        manager._consumer_runtime(None, home=manager.home,
+                                  session={'id': 'chat', 'workspace': str(manager.home), 'bundle': 'work'})
+
+
 @pytest.mark.parametrize('settings', [
     {'sources': {'modules': {'provider-openai': 'git+https://example.invalid/provider@custom'}}},
     {'bundle': {'added': {'custom': 'git+https://example.invalid/bundle@main'}}},
@@ -89,9 +118,20 @@ def test_edited_session_keeps_its_ordinary_preparation(selection):
     manager, _, _, _ = selection
     folder = manager.home / 'sessions/chat'
     folder.mkdir(parents=True)
-    (folder / 'configuration.json').write_text('{}')
+    (folder / 'configuration.json').write_text(
+        '{"tools":[{"module":"custom","source":"git+https://example.invalid/custom@main"}]}')
     assert manager._consumer_runtime(None, home=manager.home,
                                     session={'id': 'chat', 'workspace': str(manager.home)}) is None
+
+
+def test_saved_model_settings_keep_packaged_dependencies(selection):
+    manager, selected, _, _ = selection
+    folder = manager.home / 'sessions/chat'
+    folder.mkdir(parents=True)
+    (folder / 'configuration.json').write_text(
+        '{"providers":[{"module":"provider-openai","config":{"model":"example"}}]}')
+    assert manager._consumer_runtime(None, home=manager.home,
+                                    session={'id': 'chat', 'workspace': str(manager.home)}) is selected
 
 
 def test_explicit_command_is_unchanged(selection):

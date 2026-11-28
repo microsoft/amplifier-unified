@@ -161,6 +161,7 @@ def test_build_installs_actual_wheels_offline_with_preserved_direct_source_metad
                              source_bindings=selected(bindings), source="b" * 40, target=target,
                              cache=selected(tmp_path / "cache"), output=selected(output))
     assert manifest["build_inputs"]["source_bindings"][0]["resolved_commit"] == "a" * 40
+    assert manifest["features"] == []
     python = output / manifest["python"]
     result = subprocess.run([str(python), "-I", "-B", "-c", "import worker; print(worker.VERSION)"],
                             check=True, capture_output=True, text=True)
@@ -187,3 +188,12 @@ def test_base_only_runtime_input_does_not_build(tmp_path):
                       runtime_requirements=roots, source_bindings=tmp_path / "sources.json",
                       source="a" * 40, target=builder.native_target(), cache=tmp_path / "cache",
                       output=tmp_path / "out")
+
+
+@pytest.mark.parametrize("features", [["unknown-capability"], ["tui", "tui"], "tui", [None]])
+def test_build_rejects_invalid_explicit_capability_selection_before_preparing_payload(tmp_path, features):
+    with pytest.raises(ValueError, match="optional-feature catalog"):
+        builder.build(app_wheel=tmp_path / "missing.whl", wheelhouse=tmp_path,
+                      runtime_requirements=tmp_path / "missing.txt", source_bindings=tmp_path / "sources.json",
+                      source="a" * 40, target=builder.native_target(), cache=tmp_path / "cache",
+                      output=tmp_path / "out", features=features)

@@ -613,15 +613,39 @@ class RuntimeManager:
             runtime_id = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
             from .session_files import validate_id
             validate_id(runtime_id)
-            if (Path(home) / 'sessions' / runtime_id / 'configuration.json').exists():
-                return None
-            # Source overrides and explicitly added bundles are extension setup,
-            # not a claim that the standard release already contains that code.
+            edited_path = Path(home) / 'sessions' / runtime_id / 'configuration.json'
+            edited = None
+            if edited_path.exists():
+                if edited_path.stat().st_size > 1024 * 1024:
+                    return None
+                edited = json.loads(edited_path.read_text())
+                if not isinstance(edited, dict):
+                    return None
+            # A normal AI connection can carry its authored provider source.
+            # Use the bundled interpreter when each such source is explicitly
+            # captured in this release; unknown sources keep extension setup.
             from .runtime_profiles import module_source_references
-            if (any(config.settings.get('sources', {}).values())
-                    or config.settings.get('bundle', {}).get('added')
-                    or any(module_source_references(config.settings.get('config', {})))):
+            if config.settings.get('bundle', {}).get('added'):
                 return None
+            references = list(module_source_references(config.settings.get('config', {})))
+            references.extend(module_source_references(edited))
+            for rows in config.settings.get('sources', {}).values():
+                if not isinstance(rows, dict):
+                    return None
+                references.extend(rows.values())
+            if references:
+                from .consumer_runtime import source_identity
+                included = {row['uri'] for row in selected.sources}
+                for reference in references:
+                    try:
+                        identity, _ = source_identity(reference)
+                    except ValueError:
+                        return None
+                    if identity not in included:
+                        return None
+                    # Corruption of an included source is an error, not a reason
+                    # to resolve a fresh copy or quietly contact a package index.
+                    selected.admit(reference, base_path=config.workspace)
         return selected
 
     def _command(self, release=_CURRENT_GENERATION, *, home=None, packaged=_CURRENT_GENERATION):

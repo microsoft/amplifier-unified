@@ -51,7 +51,7 @@ Consumer signing is not established by a successful composition test.
 
 ## Installation, updates and extensions
 
-The eventual host setup entrypoint returns a bounded machine-readable receipt:
+The host setup entrypoint returns a bounded machine-readable receipt:
 installation identity, app version, host lifecycle owner, data directory, HTTPS
 endpoints, public trust material and CLI/ACP entrypoint. It supports headless
 operation and the native client's first-run flow. A repeat call must retain the
@@ -155,10 +155,13 @@ native browser acceptance. Unit tests of OS decisions are not native acceptance.
 
 ## Implementation status
 
-The initial change supplies build-time host assembly, unchanged desktop
-composition, complete-payload validation/staging and new-installation HTTPS
-preparation. These are preparation mechanisms and are not wired into released
-installers or existing host update activation. HTTPS preparation reports that it
+The draft supplies build-time host assembly, unchanged desktop composition,
+complete-payload validation, source-bound offline worker selection, and initial
+POSIX setup. Setup records the exact bootstrap and stable launcher and enters
+the ordinary CLI. The app generation owner supports sealed payload qualification,
+promotion and rollback; the normal updater selects the platform archive and exact
+manifest through the existing GitHub release/checksum channel. These mechanisms
+are not yet delivered by released native installers or qualified on all targets. HTTPS preparation reports that it
 has not installed OS trust or enabled discovery. Its prepared configuration uses
 wildcard listeners plus localhost and a stable installation-name origin/certificate.
 That name is not discoverable until discovery is implemented. It refuses to overwrite an
@@ -166,10 +169,12 @@ existing nonconsumer host configuration.
 
 Remaining delivery work, in order:
 
-1. Materialize and qualify the actual app plus standard Work/module/source/tool
-   closure; produce native-platform payloads and test first real worker startup.
-2. Wire payload staging into the existing updater, preserving component choices,
-   activation, rollback and active work. Publish payloads with ordinary releases.
+1. Finish actual Work first-chat qualification with external networking disabled;
+   the Linux ARM64 payload already assembles private Python, 136 distributions
+   and selected Work source snapshots. Produce and qualify other native targets.
+2. Complete the installed updater/rollback journey and release asset publication.
+   Payload dependencies do not imply enabled optional features: the manifest
+   declares selected capabilities explicitly and qualification checks those.
 3. Implement native host setup, browser trust and certificate renewal on all
    supported targets, including headless and WSL service lifecycle.
 4. Extend canonical discovery/listener/client handling for changing routes,

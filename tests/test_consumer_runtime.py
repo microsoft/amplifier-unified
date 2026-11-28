@@ -26,7 +26,7 @@ def git(folder, *args):
     return subprocess.check_output(["git", "-C", str(folder), *args], stderr=subprocess.DEVNULL).decode().strip()
 
 
-def source_input(tmp_path, *, extra=""):
+def source_input(tmp_path, *, extra="", unversioned=False):
     source = tmp_path / "checkout"
     source.mkdir()
     (source / "pyproject.toml").write_text('[project]\nname="packaged-example"\nversion="1.0.0"\ndependencies=[]\n')
@@ -42,7 +42,7 @@ def source_input(tmp_path, *, extra=""):
     git(source, "add", ".")
     git(source, "commit", "-qm", "Fixture source")
     revision = git(source, "rev-parse", "HEAD")
-    uri = "git+https://github.com/example/packaged-example@main"
+    uri = "git+https://github.com/example/packaged-example" + ("" if unversioned else "@main")
     selection = tmp_path / "selection.json"
     selection.write_text(json.dumps({"schema_version": 1, "profiles": ["work"], "sources": [
         {"uri": uri, "revision": revision, "checkout": "checkout", "packages": [{"path": ".", "extras": []}]}]}))
@@ -51,8 +51,8 @@ def source_input(tmp_path, *, extra=""):
     return source, selection, uri, wheel, bindings
 
 
-def bundle(tmp_path):
-    _source, selection, uri, wheel, bindings = source_input(tmp_path)
+def bundle(tmp_path, *, unversioned=False):
+    _source, selection, uri, wheel, bindings = source_input(tmp_path, unversioned=unversioned)
     payload = tmp_path / "payload"
     payload.mkdir()
     descriptor, requirements = source_builder.capture_sources(selection, payload, {"packaged-example": wheel}, bindings)
@@ -84,6 +84,22 @@ def bundle(tmp_path):
 def test_source_binding_rejects_escaping_or_ambiguous_subdirectories(suffix):
     with pytest.raises(ValueError):
         source_identity("git+https://github.com/example/repo@main#subdirectory=" + suffix)
+
+
+def test_authored_unversioned_selector_needs_its_own_exact_commit_binding(tmp_path):
+    from amplifier_foundation.sources.policy import SourceResolutionDenied
+    payload, uri = bundle(tmp_path, unversioned=True)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    resolved = runtime.admit(uri, base_path=tmp_path)
+    assert resolved.active_path == payload / runtime.sources[0]["root"]
+    with pytest.raises(SourceResolutionDenied, match="not included"):
+        runtime.admit(uri + "@main", base_path=tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    versioned_payload, versioned_uri = bundle(other)
+    versioned_runtime = load_runtime(versioned_payload, expected_sha256=manifest_digest(versioned_payload))
+    with pytest.raises(SourceResolutionDenied, match="not included"):
+        versioned_runtime.admit(versioned_uri.removesuffix("@main"), base_path=other)
 
 
 @pytest.mark.parametrize("change", ["dirty", "origin", "binding", "export-ignore"])

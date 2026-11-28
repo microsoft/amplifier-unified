@@ -257,7 +257,17 @@ def record_wheel_provenance(site_packages: Path, wheels: dict[str, Wheel]) -> No
 
 def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
           source_bindings: Path, source: str, target: str, cache: Path,
-          output: Path, uv: str = "uv", runtime_sources: Path | None = None) -> dict:
+          output: Path, uv: str = "uv", runtime_sources: Path | None = None,
+          features: list[str] | None = None) -> dict:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from amplifier_web.app_optional_features import OPTIONAL_EXTRAS
+    features = [] if features is None else features
+    if (not isinstance(features, list)
+            or any(not isinstance(item, str) or item not in OPTIONAL_EXTRAS for item in features)
+            or len(features) != len(set(features))):
+        raise ValueError("Select unique packaged capabilities from the ordinary optional-feature catalog")
+    features = sorted(features)
     app_wheel, wheelhouse, runtime_requirements, source_bindings, cache, output = (
         p.absolute() for p in (app_wheel, wheelhouse, runtime_requirements, source_bindings, cache, output)
     )
@@ -296,6 +306,9 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
             if wheel.sha256 != original.sha256:
                 raise ValueError("Wheel changed while capturing build inputs")
             wheels[wheel.name] = wheel
+        for feature in features:
+            if any(canonicalize_name(name) not in wheels for name in OPTIONAL_EXTRAS[feature]):
+                raise ValueError(f"Wheelhouse omits a selected packaged capability: {feature}")
         app = read_wheel(app_wheel)
         if app.name != "amplifier-unified" or wheels[app.name].sha256 != app.sha256:
             raise ValueError("Use the exact amplifier-unified application wheel")
@@ -349,6 +362,7 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
         record_wheel_provenance(site_packages, wheels)
         manifest = {"schema_version": 1, "product": "amplifier-unified", "version": str(app.version),
                     "source": stamp["revision"], "target": target, "python": python.relative_to(payload).as_posix(),
+                    "features": features,
                     "runtime_roots": [str(r) for r in runtime_roots],
                     "build_inputs": {"python": python_metadata, "python_support_revision": SOURCE_REVISION,
                                      "source_bindings": bound_sources,
@@ -369,6 +383,8 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
 
 
 def main() -> None:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("app-wheel", "wheelhouse", "runtime-requirements", "source-bindings", "cache", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
@@ -377,6 +393,9 @@ def main() -> None:
     parser.add_argument("--uv", default="uv")
     parser.add_argument("--runtime-sources", type=Path,
                         help="Exact source snapshot/package selections for packaged first-chat preparation")
+    from amplifier_web.app_optional_features import OPTIONAL_EXTRAS
+    parser.add_argument("--feature", dest="features", action="append", choices=sorted(OPTIONAL_EXTRAS),
+                        help="Explicit packaged capability; transitive packages do not select optional features")
     args = parser.parse_args()
     manifest = build(**vars(args))
     print(json.dumps({"output": str(args.output), "version": manifest["version"], "target": manifest["target"]}))

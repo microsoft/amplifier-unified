@@ -1,5 +1,6 @@
 """Metadata-only optional feature discovery shared by updates and emergency reset."""
 from importlib import metadata
+import os
 
 OPTIONAL_EXTRAS={
     'native-desktop': ('amplifier-module-tool-computer-use',),
@@ -13,6 +14,15 @@ OPTIONAL_EXTRAS={
 
 def installed_extras(*, path=None):
     """Retain known optional features without loading clients or desktop backends."""
+    if path is None and (os.environ.get("AMPLIFIER_CONSUMER_BUNDLE") or os.environ.get("AMPLIFIER_CONSUMER_BUNDLE_SHA256")):
+        from .consumer_updates import running_runtime
+        runtime = running_runtime()
+        if runtime is not None:
+            features = runtime.manifest.get('features', [])
+            if (not isinstance(features, list) or any(not isinstance(item, str) or item not in OPTIONAL_EXTRAS for item in features)
+                    or features != sorted(set(features))):
+                raise ValueError('Invalid packaged capability selection')
+            return features
     rows = None
     if path is not None:
         rows = {}
