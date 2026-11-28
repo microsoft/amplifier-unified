@@ -94,7 +94,7 @@ def test_doctor_marks_fit_the_output_encoding(monkeypatch, encoding):
     monkeypatch.setattr(sys, "stdout", stream)
     health.display({"checks": [{"ok": True, "message": "Ready"}, {"ok": False, "message": "Needs repair"}]})
     stream.flush()
-    output = stream.buffer.getvalue().decode(encoding)
+    output = stream.buffer.getvalue().decode(encoding).replace("\r\n", "\n")
     if encoding == "utf-8":
         assert output == "Amplifier Unified · Installation check\n✓ Ready\n• Needs repair\n"
     else:
