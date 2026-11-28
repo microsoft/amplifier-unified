@@ -179,7 +179,7 @@ then use this installation's data folder.
 
 The app writes two small commands in `<data>\bin`: `amplifier-unified.cmd`
 for PowerShell and cmd.exe, and `amplifier-unified` for Git Bash. A small
-`amplifier-unified.py` beside them uses the stable bootstrap's Python. It
+`_unified_cli.py` beside them uses the stable bootstrap's Python. It
 reads the active generation at each call, checks its bootstrap and qualified
 graph, then waits for that app's executable with this installation's
 `--data-dir`. Arguments, standard handles and the exit code pass through.

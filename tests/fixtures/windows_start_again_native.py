@@ -432,6 +432,9 @@ def command_path_proof(root):
     assert bash["exitCode"] == 0 and "usage:" in bash["stdout"], bash
     proof["GitBash"] = "PASS: Git Bash ran the extensionless command; --help returned 0"
     assert windows_cli_path.doctor(home)["ok"] is True
+    diagnostic = execute([cmd, "/d", "/c", "amplifier-unified doctor"], env=env, cwd=root)
+    assert "Command folder is on your user PATH." in diagnostic["stdout"], diagnostic
+    proof["doctor"] = "PASS: the public doctor command reported the command folder on user PATH"
     for line in proof.values():
         print(line, flush=True)
     return proof
@@ -512,7 +515,6 @@ def run():
             entries = launcher(root, "--integrate")
             assert entries["exitCode"] == 0 and shell.listed(root), entries
             print("CLI PATH: setup integration finished", flush=True)
-            report["commandPath"] = command_path_proof(root)
             first = launcher(root, "--no-open")
             report["firstStart"] = first
             state, status = task_facts(home), cli(root, "service", "status", "--json")
@@ -538,6 +540,7 @@ def run():
                 windows_service.uninstall(home)
                 raise AssertionError("The real task attempt failed; inspect task-attempt.json")
             assert first["json"]["background"] is True
+            report["commandPath"] = command_path_proof(root)
             passed(1, entries=entries, launcher=first)
 
             begin(2)

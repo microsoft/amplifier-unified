@@ -19,7 +19,7 @@ import sys
 
 RECORD = "cli-path.json"
 LIMIT = 32767  # Environment value, including its terminating NUL, in UTF-16 units.
-NAMES = {"amplifier-unified.cmd", "amplifier-unified", "amplifier-unified.py"}
+NAMES = {"amplifier-unified.cmd", "amplifier-unified", "_unified_cli.py"}
 log = logging.getLogger(__name__)
 # Run by the stable bootstrap's Python, also after a rollback to an app that
 # predates this module. Use its existing qualified-generation reader and graph
@@ -68,6 +68,18 @@ def _expanded(value, env):
     return re.sub(r"%([^%]+)%", lambda m: env.get(m[1].casefold(), m[0]), value)
 
 
+def _expanded_length(value, env):
+    # Count in pieces. Repeated %VAR% entries must not allocate a giant value.
+    size, start = 1, 0
+    for match in re.finditer(r"%([^%]+)%", value):
+        size += _length(value[start:match.start()]) - 1
+        size += _length(env.get(match[1].casefold(), match[0])) - 1
+        if size > LIMIT:
+            return size
+        start = match.end()
+    return size + _length(value[start:]) - 1
+
+
 def _key(value, env):
     value = value.strip().strip('"')
     value = _expanded(value, env)  # Comparison only; never publish expanded text.
@@ -85,7 +97,7 @@ def append(value, kind, folder):
     result = value + (";" if value else "") + folder
     # Protect raw, expanded and currently inherited combined PATH lengths.
     # Read no machine registry value, and never write the process environment.
-    if max(_length(result), _length(_expanded(result, env)),
+    if max(_length(result), _expanded_length(result, env),
            _length(os.environ.get("PATH", "") + ";" + folder)) > LIMIT:
         raise ValueError("The user Path is too long. Nothing was cut.")
     return result
@@ -103,14 +115,14 @@ def scripts(home, executable):
         raise UnsupportedPath("This folder cannot hold the Windows command files.")
     cmd = ('@setlocal DisableDelayedExpansion\r\n'
            '@for %%I in ("%~dp0..") do @set "AMPLIFIER_CLI_HOME=%%~fI"\r\n'
-           f'@"%~dp0{relative}" -I -B "%~dp0amplifier-unified.py" "%AMPLIFIER_CLI_HOME%" %*\r\n'
+           f'@"%~dp0{relative}" -I -B "%~dp0_unified_cli.py" "%AMPLIFIER_CLI_HOME%" %*\r\n'
            '@exit /b %errorlevel%\r\n')
     bash = ('#!/bin/sh\nbin=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit\n'
             'home=$(CDPATH= cd -- "$bin/.." && pwd -W) || exit\n'
             f'exec "$bin"/{shlex.quote(relative.replace(chr(92), "/"))} '
-            '-I -B "$bin/amplifier-unified.py" "$home" "$@"\n')
+            '-I -B "$bin/_unified_cli.py" "$home" "$@"\n')
     # Publish the helper before either command can name it.
-    return {"amplifier-unified.py": DISPATCH.encode("ascii"),
+    return {"_unified_cli.py": DISPATCH.encode("ascii"),
             "amplifier-unified.cmd": cmd.encode("ascii"),
             "amplifier-unified": bash.encode("ascii")}
 

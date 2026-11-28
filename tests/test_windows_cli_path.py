@@ -67,11 +67,11 @@ def test_content_uses_own_folder_no_absolute_batch_literals(tmp_path):
     assert b'setlocal DisableDelayedExpansion\r\n' in cmd
     assert b'%%~fI' in cmd  # Canonical data path: the private reader refuses "..".
     assert b'"%AMPLIFIER_CLI_HOME%" %*\r\n@exit /b %errorlevel%\r\n' in cmd
-    assert b'-I -B "%~dp0amplifier-unified.py"' in cmd
+    assert b'-I -B "%~dp0_unified_cli.py"' in cmd
     assert b"%~dp0.." in cmd and str(home).encode() not in cmd
     assert b'exec "$bin"/' in bash and b'"$home" "$@"\n' in bash
     assert b"python.exe" in cmd and b"python.exe" in bash
-    assert files["amplifier-unified.py"] == commands.DISPATCH.encode()
+    assert files["_unified_cli.py"] == commands.DISPATCH.encode()
 
 
 @pytest.mark.parametrize("part", ["bad%name", "bad!name", "bad^name", "bad&name", 'bad"name', "café"])
@@ -305,6 +305,12 @@ def test_expansion_and_combined_path_cannot_cross_environment_limit(monkeypatch)
     env["PATH"] = "x" * 32760
     with pytest.raises(ValueError, match="too long"):
         commands.append("C:\\a", 1, "C:\\app\\bin")
+
+
+def test_repeated_variables_are_counted_without_building_an_oversized_value():
+    # Expanding this whole string would allocate hundreds of MB.
+    assert commands._expanded_length("%X%;" * 8000, {"x": "a" * 32760}) > commands.LIMIT
+    assert commands._expanded_length("a%X%b", {"x": "123"}) == len("a123b") + 1
 
 
 def test_changed_value_with_nul_is_never_rewritten(model):
