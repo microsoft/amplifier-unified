@@ -23,6 +23,8 @@ DEFAULT_SERVER = {
     "linked_instances": False,
     "session_ttl_seconds": 604800,
     "host_pam": None,
+    "sign_in_username": None,
+    "sign_in_setup_dismissed": False,
     "tls": {"method": "none", "cert": "", "key": ""},
     "runtime": DEFAULT_RETENTION,
     "debug": {"profiling": False},
@@ -149,6 +151,10 @@ def validate_server(value: dict) -> dict:
         raise ValueError("session_ttl_seconds must be a positive integer.")
     from .host_pam import validate as validate_host_pam
     config["host_pam"] = validate_host_pam(config["host_pam"])
+    if config["sign_in_username"] is not None:
+        config["sign_in_username"] = validate_sign_in_username(config["sign_in_username"])
+    if type(config["sign_in_setup_dismissed"]) is not bool:
+        raise ValueError("sign_in_setup_dismissed must be true or false.")
     origins = config["public_origins"]
     if not isinstance(origins, list):
         raise ValueError("public_origins must be a list.")
@@ -172,6 +178,13 @@ def validate_server(value: dict) -> dict:
         raise ValueError("HTTPS TLS configuration requires HTTPS public origins.")
     config["tls"] = tls
     return config
+
+
+def validate_sign_in_username(value: str) -> str:
+    # Reject control characters even at the edges, then remove keyboard-added spaces.
+    if not isinstance(value, str) or not value.isprintable() or not 1 <= len(value.strip()) <= 256:
+        raise ValueError("Use a username of 1 to 256 characters. Do not use control characters.")
+    return value.strip()
 
 
 def load_server_config(data_dir: Path, *, overrides: dict | None = None) -> dict:
@@ -217,7 +230,11 @@ def load_server_config(data_dir: Path, *, overrides: dict | None = None) -> dict
     return config
 
 
-def save_server_config(data_dir: Path, config: dict) -> dict:
+def save_server_config(data_dir: Path, config: dict, *, keep_sign_in=False) -> dict:
+    if keep_sign_in:
+        # TLS can hold a host-start snapshot. Keep a later username/first-use choice.
+        current = load_server_config(data_dir)
+        config = {**config, **{key: current[key] for key in ("sign_in_username", "sign_in_setup_dismissed")}}
     config = validate_server(config)
     text = yaml.safe_dump(config, sort_keys=False)
     if _WINDOWS:

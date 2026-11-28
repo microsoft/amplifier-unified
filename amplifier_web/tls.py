@@ -79,8 +79,7 @@ def setup_local_ca(data_dir: Path, config: dict, *, force: bool = False) -> dict
         write_file(ca_cert, certificate.public_bytes(serialization.Encoding.PEM), mode=0o644)
     if not force and not created_ca and leaf_cert.exists() and leaf_key.exists():
         configured = {**config, "tls": {"method": "ca", "cert": "config/tls/leaf.crt", "key": "config/tls/leaf.key"}}
-        save_server_config(data_dir, configured)
-        return configured
+        return save_server_config(data_dir, configured, keep_sign_in=True)
     ca_certificate = x509.load_pem_x509_certificate(ca_cert.read_bytes())
     ca_private_key = serialization.load_pem_private_key(ca_key.read_bytes(), password=None)
     hosts, ips = _names(config)
@@ -101,8 +100,7 @@ def setup_local_ca(data_dir: Path, config: dict, *, force: bool = False) -> dict
     write_file(leaf_key, leaf_key_value.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()))
     write_file(leaf_cert, leaf.public_bytes(serialization.Encoding.PEM), mode=0o644)
     configured = {**config, "tls": {"method": "ca", "cert": "config/tls/leaf.crt", "key": "config/tls/leaf.key"}}
-    save_server_config(data_dir, configured)
-    return configured
+    return save_server_config(data_dir, configured, keep_sign_in=True)
 
 
 def ssl_context(data_dir: Path, config: dict) -> ssl.SSLContext | None:
