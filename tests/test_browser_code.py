@@ -566,7 +566,7 @@ def with_marks(monkeypatch):
 
 def test_the_sign_in_page_shows_the_step_in_its_own_place(host, monkeypatch):
     page = call(host, "/login", method="GET", origin=None).text
-    assert f'<p>{entry.ON_THE_PC}' in page and "__REOPEN__" not in page
+    assert '<p>On the Windows PC that runs Amplifier, open a new terminal window' in page and "__REOPEN__" not in page
     root, looked = from_setup(host, monkeypatch)
     page = call(host, "/login", method="GET", origin=None).text
     assert f'<p>{entry.START_MENU}' in page and looked == [root]
@@ -1320,7 +1320,9 @@ def test_remote_page_has_the_password_form_only_while_a_password_or_key_is_saved
         assert gone not in text, gone
     csrf = page.cookies[auth.CSRF_COOKIE].value
     assert text.count(f'<input type="hidden" name="csrf" value="{csrf}">') == 1
-    assert ('<p id="password-help">Type your Amplifier username and password. A sign-in key also goes in the '
+    assert ('<p id="password-help">Type your Amplifier username and password. '
+            'If you set no username, it is the name of the Windows account that runs Amplifier on the PC. '
+            'A sign-in key also goes in the '
             'Password field. It needs the same username.</p>') in text
     assert text.count('id="password-help"') == 1 and "did not work" not in text and PASSWORD not in text
     again = remote("/login?error=password").text

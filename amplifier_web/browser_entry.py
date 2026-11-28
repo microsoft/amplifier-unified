@@ -325,14 +325,40 @@ def _scrypt(password: bytes, salt: bytes) -> str:
     return hashlib.scrypt(password, salt=salt, n=2 ** 15, r=8, p=1, maxmem=64 * 1024 * 1024, dklen=32).hex()
 
 
+def _windows_account_name() -> str:
+    """The process account, not a shell's USER or LOGNAME value."""
+    import ctypes
+    from ctypes import wintypes
+    read = ctypes.WinDLL("advapi32", use_last_error=True).GetUserNameW
+    read.argtypes = [wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    read.restype = wintypes.BOOL
+    size = wintypes.DWORD(257)
+    name = ctypes.create_unicode_buffer(size.value)
+    if not read(name, ctypes.byref(size)):
+        raise OSError("The Windows account name could not be read.")
+    return name.value
+
+
 def sign_in_username(data_dir: Path) -> str:
     """Read current settings, so a command's change works without a host restart."""
-    from .deployment import load_server_config
-    return load_server_config(data_dir).get("sign_in_username") or getpass.getuser()
+    from .deployment import load_server_config, validate_sign_in_username
+    saved = load_server_config(data_dir).get("sign_in_username")
+    if saved:
+        return validate_sign_in_username(saved)
+    readers = (_windows_account_name, getpass.getuser) if is_windows() else (getpass.getuser,)
+    for read in readers:
+        try:
+            return validate_sign_in_username(read())
+        except Exception:
+            pass  # No name is not a wrong password; the owner can choose a name.
+    return ""
 
 
 def _username_bytes(text) -> bytes:
-    if not isinstance(text, str) or not 0 < len(text) <= 256:
+    if not isinstance(text, str):
+        return b""
+    text = text.strip()
+    if not 0 < len(text) <= 256:
         return b""
     try:
         return hashlib.sha256(unicodedata.normalize("NFKC", text).casefold().encode("utf-8")).digest()
@@ -454,10 +480,12 @@ class SavedKey:
         record = self._saved(data_dir)
         try:
             expected = sign_in_username(data_dir)
-            right_user = bool(_username_bytes(username)) and hmac.compare_digest(
-                _username_bytes(username), _username_bytes(expected))
-        except (OSError, ValueError, KeyError):
-            right_user = False
+        except Exception:
+            return None  # Settings are not readable. Nothing is checked or counted.
+        if not expected:
+            return None
+        right_user = bool(_username_bytes(username)) and hmac.compare_digest(
+            _username_bytes(username), _username_bytes(expected))
         if record is not None and record[1].startswith(_SCRYPT):
             now = self.clock()
             if self._streak and now - self._last > self.QUIET:
@@ -793,11 +821,14 @@ async def redeem(request):
     if session is None:
         return web.Response(text=next_step(request), status=403)
     from .deployment import load_server_config
-    config = load_server_config(request.app["service"].data_dir)
-    saved = request.app.get("browser_key")
-    if (saved is not None and saved.state(request.app) == "none"
-            and not config.get("sign_in_setup_dismissed")):
-        target = PASSWORD_PATH + "?first=1"
+    try:
+        config = load_server_config(request.app["service"].data_dir)
+        saved = request.app.get("browser_key")
+        if (saved is not None and saved.state(request.app) == "none"
+                and not config.get("sign_in_setup_dismissed")):
+            target = PASSWORD_PATH + "?first=1"
+    except Exception:
+        pass  # Setup is optional. An unreadable setting must not spend the ticket without a cookie.
     response = web.HTTPSeeOther(target, headers={"Cache-Control": "no-store"})
     response.set_cookie(SESSION_COOKIE, session,
                         max_age=request.app["server_config"]["session_ttl_seconds"],
@@ -883,10 +914,15 @@ __FORMS__</main></body></html>
 """
 _WITH_PASSWORD = (_PASSWORD_FORM
                   + '<p id="password-help">Type your Amplifier username and password. '
+                  'If you set no username, it is the name of the Windows account that runs Amplifier on the PC. '
                   'A sign-in key also goes in the Password field. It needs the same username.</p>\n')
 _WITHOUT_PASSWORD = ('<p id="password-help">No Amplifier password is set. '
-                     "Open Amplifier on the PC that runs it. Set a username and password there, "
-                     "or run: amplifier-unified browsers password.</p>\n")
+                     "On the PC that runs Amplifier, open Amplifier and set a username and password there. "
+                     "Or open a new terminal window there and run: amplifier-unified browsers password.</p>\n")
+_NO_USERNAME = ('<p id="password-help">No Amplifier username is set. On the PC that runs Amplifier, '
+                'open a new terminal window and run: amplifier-unified browsers password --username NAME.</p>\n')
+_SETTINGS_NOT_READ = ('<p id="password-help">Amplifier could not read the sign-in settings. '
+                      'Open this page again in a moment.</p>\n')
 # Not "no password is set": that is not known when the record could not be read.
 _NOT_READ = ('<p id="password-help">Amplifier could not check now whether a password is set for sign-in from '
              "another device. Open this page again in a moment.</p>\n")
@@ -938,6 +974,13 @@ def remote_login_page(request):
         error = ""
     forms = _WITH_PASSWORD if with_password else {
         "none": _WITHOUT_PASSWORD, "unknown": _NOT_READ, "off": _NO_SIGN_IN}[state]
+    if with_password:
+        try:
+            if not sign_in_username(request.app["service"].data_dir):
+                forms, error = _NO_USERNAME, ""
+        except Exception:
+            forms = _SETTINGS_NOT_READ
+            error = "The password was not checked. Type it again." if kind == "wait" else ""
     # The client-owned script still consumes launcher tickets. Its failure text
     # belongs to older clients, so keep that status hidden and show the host's
     # current next step separately. No client bundle is changed here.
@@ -948,7 +991,7 @@ def remote_login_page(request):
         script = '<script src="/browser-entry.js" defer></script>'
         step = next_step(request)
         if step == ON_THE_PC:
-            step += " For a command-line install, run: amplifier-unified open. Use that install's data folder."
+            step = "On the Windows PC that runs Amplifier, open a new terminal window and run: amplifier-unified open."
         launcher = (f'<p>{html.escape(step)} This opens Amplifier without typing a password.</p>'
                     '<p id="entry-status" role="status" hidden></p>'
                     f'<form id="browser-entry" method="post" action="{REDEEM_PATH}" hidden>'
@@ -986,6 +1029,9 @@ __BODY__</main></body></html>
 """
 _NOT_HERE = ("<p>Open this page in Amplifier on the PC that runs it, in a browser that signed in there. "
              "A browser that signed in with the password or a key cannot set the password.</p>")
+_PASSWORD_SESSION = ("<p>This browser signed in with the password or a key, so it cannot change the password. "
+                     "On the PC that runs Amplifier, run this in a terminal: amplifier-unified open. "
+                     "Then open this page again. Or run: amplifier-unified browsers password.</p>")
 _NOT_WINDOWS = ("<p>On this computer, a browser on another device signs in with the password of the "
                 "host account. There is no other password to set.</p>")
 _SIGNED_OUT = ("<p>A sign-out of all browsers ended this sign-in. This change does not count. "
@@ -1047,7 +1093,7 @@ def _owner_body(request, session, saved, *, notice="", error=""):
                                 "Open this page again in a moment.", "Set a password", "Set password")
     remote = [origin for origin in app["server_config"].get("public_origins", ()) if _remote_address(app, origin)]
     if remote:
-        where = ("<p>On the other device, open one of these addresses and type the password:</p><ul>"
+        where = ("<p>On the other device, open one of these addresses and type your Amplifier username and password:</p><ul>"
                  + "".join("<li><code>" + html.escape(origin) + "</code></li>" for origin in remote) + "</ul>"
                  '<p class="muted">The other device must trust the certificate of this Amplifier. '
                  'See <a href="/setup" target="_blank" rel="noopener">HTTPS setup</a>.</p>')
@@ -1118,6 +1164,10 @@ async def password_page(request):
     # which the session was checked against. A change of this request is bound to it (see `_swap`).
     applied = getattr(request.app.get("sessions"), "hint", _UNSEEN)
     if session is None:
+        from .auth import SESSION_COOKIE, session_is_remote, valid_session
+        cookie = request.cookies.get(SESSION_COOKIE)
+        if valid_session(request.app, cookie) and session_is_remote(cookie):
+            return page(_PASSWORD_SESSION, 403)
         return page(_NOT_HERE, 403)
     def body(**texts):
         # One look at the saved record for one response: the notice and the page say the same.
