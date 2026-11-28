@@ -55,9 +55,12 @@ def doctor(home):
                 kind = "password" if record[1].startswith("scrypt ") else "sign-in key"
                 message = f"An Amplifier {kind} is set."
             checks.append({"ok": True, "message": message})
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
+            # Includes NotImplementedError from the Windows private-file reader.
             checks.append({"ok": False, "message": "Amplifier could not read the saved sign-in record. "
-                           "To set a new password, run: amplifier-unified browsers password."})
+                           "Run: amplifier-unified browsers sign-out. "
+                           "Then run: amplifier-unified browsers password. "
+                           "If a step fails, ask for help with this report."})
     else:
         try:
             import pam
@@ -386,7 +389,7 @@ async def windows_working(home, *, wait=15.0):
 
 def display(result, *, as_json=False, verbose=False):
     if as_json:
-        print(json.dumps(result))
+        print(json.dumps(result, ensure_ascii=True))
         return
     if 'checks' in result:
         separator, passed, failed = '·', '✓', '•'

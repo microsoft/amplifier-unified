@@ -708,12 +708,6 @@ def _open_background_service(args, data_dir):
 
 
 def main():
-    # Windows pipes use a limited encoding. Keep every command printable without
-    # changing that encoding or the output on Linux and macOS.
-    if sys.platform == "win32":
-        for stream in (getattr(sys, "stdout", None), getattr(sys, "stderr", None)):
-            if callable(getattr(stream, "reconfigure", None)):
-                stream.reconfigure(errors="backslashreplace")
     # Recognize recovery without importing application dependencies or following
     # a potentially broken generation pointer. All other commands retain the
     # active generation's parser (including options added since the bootstrap).
@@ -805,6 +799,11 @@ def main():
                   "amplifier-unified browsers key --remove.")
         return
     if args.command == "doctor":
+        # Escape unencodable diagnostic text, not output from other commands.
+        if sys.platform == "win32":
+            for stream in (getattr(sys, "stdout", None), getattr(sys, "stderr", None)):
+                if callable(getattr(stream, "reconfigure", None)):
+                    stream.reconfigure(errors="backslashreplace")
         from .installation_health import doctor, display
         result = doctor(data_dir)
         display(result, as_json=args.json, verbose=args.verbose)
@@ -832,6 +831,10 @@ def main():
                 if result.get('backup'):
                     print(f"Previous definition saved at: {result['backup']}")
             elif args.service_command == "status":
+                if sys.platform == "win32":
+                    for stream in (getattr(sys, "stdout", None), getattr(sys, "stderr", None)):
+                        if callable(getattr(stream, "reconfigure", None)):
+                            stream.reconfigure(errors="backslashreplace")
                 from .installation_health import status, display
                 result = asyncio.run(status(data_dir, wait=args.wait))
                 display(result, as_json=args.json, verbose=args.verbose)

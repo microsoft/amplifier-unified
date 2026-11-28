@@ -13,7 +13,8 @@ PASSWORD = "An Amplifier password is set."
 NO_PASSWORD = ("No Amplifier password is set. Open Amplifier on this PC with: amplifier-unified open. "
                "To set a password, run: amplifier-unified browsers password.")
 UNREADABLE = ("Amplifier could not read the saved sign-in record. "
-              "To set a new password, run: amplifier-unified browsers password.")
+              "Run: amplifier-unified browsers sign-out. Then run: amplifier-unified browsers password. "
+              "If a step fails, ask for help with this report.")
 
 
 @pytest.fixture
@@ -160,6 +161,8 @@ def doctor_home(tmp_path, monkeypatch):
     ((200, "scrypt hidden"), 200, True, NO_PASSWORD),
     (PermissionError("secret username and record"), 0, False, UNREADABLE),
     (ValueError("secret malformed record"), 0, False, UNREADABLE),
+    (RuntimeError("secret closed reader"), 0, False, UNREADABLE),
+    (NotImplementedError("secret unsupported file system"), 0, False, UNREADABLE),
 ])
 def test_windows_doctor_sign_in_rows_and_cli_exit(doctor_home, monkeypatch, capsys,
                                                 record, signed_out, ok, message):
@@ -197,6 +200,81 @@ def test_windows_doctor_keeps_a_real_certificate_failure(doctor_home):
         "The connection certificate needs attention. Check your TLS settings.")
 
 
+@pytest.mark.parametrize("error_type", [OSError, ValueError, RuntimeError, NotImplementedError])
+def test_sign_out_read_errors_are_failed_rows(doctor_home, monkeypatch, error_type):
+    from amplifier_web import auth
+    home, state = doctor_home
+    state["record"] = (200, "c" * 64)
+
+    def unreadable(home):
+        raise error_type("secret read detail")
+    monkeypatch.setattr(auth, "saved_sign_out", unreadable)
+    value = health.doctor(home)
+    assert value["ok"] is False
+    assert value["checks"][4] == {"ok": False, "message": UNREADABLE}
+    assert "secret" not in json.dumps(value)
+
+
+@pytest.mark.parametrize("fault", ["sign-in record", "sign-out record", "unreadable record"])
+def test_named_repair_commands_fix_malformed_records(tmp_path, monkeypatch, capsys, fault):
+    """Real command handlers and record parsing; portable file storage, made-up data."""
+    import getpass
+    import os
+    import shutil
+    from amplifier_web import application_generations, auth, browser_entry, cli, deployment
+    from amplifier_web import host_dependencies, tls, windows_cli_path
+    home = tmp_path / "made-up-install"
+    # Use the portable file reader/writer, not the native Windows ownership boundary.
+    monkeypatch.setattr(auth, "_WINDOWS", False)
+    monkeypatch.setattr(deployment, "_WINDOWS", False)
+    if os.name == "nt":
+        monkeypatch.setattr(os, "fchmod", lambda *args: None, raising=False)
+    monkeypatch.setattr(browser_entry, "is_windows", lambda: True)
+    monkeypatch.setattr(getpass, "getpass", lambda prompt: "made-up-password-for-this-test")
+    monkeypatch.setattr(application_generations, "delegate", lambda: None)
+    monkeypatch.setattr(host_dependencies, "prepare_environment", lambda: None)
+    monkeypatch.setattr(cli, "_data_dir", lambda path: home)
+
+    def command(*args):
+        monkeypatch.setattr(sys, "argv", ["amplifier-unified", *args])
+        return cli.main()
+
+    assert command("browsers", "password", "--username", "MadeUp") is None
+    path = auth._epoch_path(home) if fault == "sign-out record" else auth._sign_in_key_path(home)
+    if fault == "unreadable record":
+        # A read refusal on the old file; the real commands replace that file.
+        # This is an I/O seam, not native Windows permission qualification.
+        from pathlib import Path
+        previous = path.stat().st_ino
+        original = Path.read_bytes
+        refused = [True]
+        def read_bytes(target):
+            if target == path and refused[0]:
+                if target.stat().st_ino == previous:
+                    raise PermissionError("made-up read refusal")
+                refused[0] = False  # Later replacement can reuse the original inode.
+            return original(target)
+        monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    else:
+        path.write_bytes(b"not a record\n")
+    if fault == "sign-out record":
+        with pytest.raises(SystemExit, match="could not confirm"):
+            command("browsers", "password")  # The old row's lone step fails.
+    monkeypatch.setattr(health, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(host_dependencies, "require_uv", lambda home=None: "uv.exe")
+    monkeypatch.setattr(shutil, "which", lambda *a, **kw: "git.exe")
+    monkeypatch.setattr(windows_cli_path, "doctor", lambda home: {"ok": True, "message": "On PATH"})
+    monkeypatch.setattr(tls, "ssl_context", lambda *a: None)
+    monkeypatch.setattr(tls, "certificate_checks", lambda *a: [])
+    assert health.doctor(home)["checks"][4] == {"ok": False, "message": UNREADABLE}
+    assert command("browsers", "sign-out") is None
+    assert command("browsers", "password") is None
+    assert health.doctor(home)["checks"][4] == {"ok": True, "message": PASSWORD}
+    assert auth.read_sign_in_key(home)[0] > auth.saved_sign_out(home)
+    output = capsys.readouterr().out
+    assert "made-up-password-for-this-test" not in output and "scrypt" not in output
+
+
 @pytest.mark.parametrize("encoding", ["cp1252", "ascii", "utf-8"])
 def test_doctor_marks_fit_the_output_encoding(monkeypatch, encoding):
     stream = io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors="strict")
@@ -213,29 +291,153 @@ def test_doctor_marks_fit_the_output_encoding(monkeypatch, encoding):
 
 @pytest.mark.parametrize("encoding", ["cp1252", "ascii"])
 @pytest.mark.parametrize("as_json", [False, True])
-def test_windows_cli_protects_both_streams_before_any_command(monkeypatch, encoding, as_json):
-    from amplifier_web import cli, host_dependencies
-    out = io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors="strict")
+@pytest.mark.parametrize("command", ["doctor", "service status"])
+@pytest.mark.parametrize("ok", [True, False])
+def test_windows_reports_escape_text_and_keep_json_valid(tmp_path, monkeypatch, encoding, as_json, command, ok):
+    from amplifier_web import application_generations, cli, host_dependencies
+    # A real file, with the same strict text encoding as a Windows pipe.
+    out = (tmp_path / "report.txt").open("w", encoding=encoding, errors="strict")
     err = io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors="strict")
-    monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="win32", stdout=out, stderr=err, argv=[]))
+    argv = ["amplifier-unified", *command.split(), "--verbose", *(["--json"] if as_json else [])]
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="win32", stdout=out, stderr=err, argv=argv))
+    monkeypatch.setattr(health, "sys", SimpleNamespace(platform="win32", stdout=out))
     monkeypatch.setattr(sys, "stdout", out)
     monkeypatch.setattr(sys, "stderr", err)
-    text = "A folder: \u65e5\u672c"
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(cli, "_data_dir", lambda path: tmp_path)
+    monkeypatch.setattr(application_generations, "delegate", lambda: None)
+    monkeypatch.setattr(host_dependencies, "prepare_environment", lambda: None)
+    text = "Folder \u65e5\u672c\U0001f680"
+    result = {"ok": ok, "checks": [{"ok": ok, "message": text, "detail": text}]} if command == "doctor" else {
+        "ok": ok, "message": text, "detail": text, "nextStep": text}
 
-    def output_and_end():
-        # Runs before dispatch, so this also protects help, errors and commands
-        # other than doctor. JSON uses its normal ASCII escapes.
-        print(json.dumps({"message": text}) if as_json else text)
+    def report(*args, **kwargs):
+        assert out.errors == err.errors == "backslashreplace"
         print(text, file=sys.stderr)
-        raise SystemExit(0)
-    monkeypatch.setattr(host_dependencies, "prepare_environment", output_and_end)
+        return result
+    monkeypatch.setattr(health, "doctor", report)
+    async def status(*args, **kwargs):
+        return report()
+    monkeypatch.setattr(health, "status", status)
+    monkeypatch.setattr(cli, "_doctor_details", lambda home: print(text))
+    from amplifier_web import deployment_service
+    monkeypatch.setattr(deployment_service, "command", lambda *a: print(text))
+    if ok:
+        assert cli.main() is None
+    else:
+        with pytest.raises(SystemExit) as ended:
+            cli.main()
+        assert ended.value.code == 1
+    out.flush()
+    output = (tmp_path / "report.txt").read_text(encoding=encoding)
+    if as_json:
+        assert output.isascii()
+        assert json.loads(output) == result
+        # JSON's own surrogate pair, never the codec's invalid JSON \U escape.
+        assert "\\ud83d\\ude80" in output and "\\U0001f680" not in output
+    else:
+        assert "\\u65e5\\u672c\\U0001f680" in output and "Traceback" not in output
+        if command == "doctor":
+            assert ("[ok]" if ok else "[!]") in output
+    err.flush()
+    assert "\\u65e5\\u672c\\U0001f680" in err.buffer.getvalue().decode(encoding)
+
+
+@pytest.mark.parametrize("encoding", ["cp1252", "ascii"])
+@pytest.mark.parametrize("command", ["doctor", "service status"])
+def test_report_json_needs_no_stream_error_fallback(monkeypatch, encoding, command):
+    out = io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors="strict")
+    monkeypatch.setattr(sys, "stdout", out)
+    value = {"ok": False, "message": "Folder \u65e5\U0001f680"}
+    if command == "doctor":
+        value["checks"] = [{"ok": False, "message": value["message"], "detail": value["message"]}]
+    health.display(value, as_json=True)
+    out.flush()
+    assert out.errors == "strict"
+    raw = out.buffer.getvalue()
+    assert raw.isascii() and json.loads(raw) == value
+
+
+@pytest.mark.parametrize("command", ["run", "continue", "access"])
+@pytest.mark.parametrize("errors", ["replace", "strict"])
+def test_other_command_json_keeps_main_bytes_and_caller_policy(tmp_path, monkeypatch, command, errors):
+    """Real CLI and headless code, fake HTTP replies. No host or model is called."""
+    from amplifier_web import application_generations, auth, cli, deployment, headless, host_dependencies
+    from amplifier_web import settings_migration
+    from amplifier_web.host import config as host_config
+    text = "Unicode answer \U0001f680"
+    access_value = {"mode": text}
+
+    class Reply:
+        status = 200
+        def __init__(self, value):
+            self.value = value
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def json(self):
+            return self.value
+
+    class Client:
+        def __init__(self, **kwargs):
+            self.sent, self.reads = None, 0
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        def get(self, url, **kwargs):
+            if url.endswith("/api/health"):
+                return Reply({"app": "amplifier-unified", "dataIdentity": "fixture"})
+            messages = []
+            if self.sent:
+                self.reads += 1
+                messages = [{"role": "user", "text": "made-up", "inputId": self.sent}]
+                if self.reads > 1:
+                    messages.append({"role": "assistant", "text": text})
+            return Reply({"sessions": [{"id": "s", "status": "idle", "messages": messages}],
+                          "settings": {"bundle": "fixture"}})
+        def post(self, url, json):
+            if json["action"] == "conversation.send":
+                self.sent = json["id"]
+            return Reply({"result": access_value})
+
+    argv = ["amplifier-unified", command, "--output-format", "json"]
+    out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors=errors, newline="\n")
+    err = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors=errors, newline="\n")
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="win32", stdout=out, stderr=err, argv=argv))
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    monkeypatch.setattr(cli, "_parse", lambda: SimpleNamespace(
+        command=command, data_dir=str(tmp_path), workspace=str(tmp_path), port=1, resume="s",
+        prompt="made-up", bundle=None, provider=None, model=None, max_tokens=None, timeout=3,
+        output_format="json", access=None, scope="app", session=None, mode="status", json=True))
+    monkeypatch.setattr(cli, "_data_dir", lambda path: tmp_path)
+    monkeypatch.setattr(cli, "_server_overrides", lambda args: {})
+    monkeypatch.setattr(host_dependencies, "prepare_environment", lambda: None)
+    monkeypatch.setattr(application_generations, "delegate", lambda: None)
+    monkeypatch.setattr(deployment, "load_server_config", lambda *a, **kw: {
+        "port": 1, "tls": {"method": "none"}, "public_origins": []})
+    monkeypatch.setattr(settings_migration, "migrate_settings", lambda *a: None)
+    monkeypatch.setattr(host_config, "load_config", lambda *a: None)
+    monkeypatch.setattr(auth, "control_token", lambda *a: "made-up")
+    monkeypatch.setattr(auth, "data_identity", lambda *a: "fixture")
+    monkeypatch.setattr(headless.aiohttp, "ClientSession", Client)
     with pytest.raises(SystemExit) as ended:
         cli.main()
-    assert ended.value.code == 0
+    assert ended.value.code == (0 if errors == "replace" else 1)
+    assert (out.errors, err.errors) == (errors, errors)
     out.flush(), err.flush()
-    output = out.buffer.getvalue().decode(encoding)
-    assert (json.loads(output)["message"] == text) if as_json else "\\u65e5\\u672c" in output
-    assert "\\u65e5\\u672c" in err.buffer.getvalue().decode(encoding)
+    if errors == "replace":
+        value = access_value if command == "access" else {"sessionId": "s", "response": text, "usage": None}
+        # The exact unchanged headless serializer at main. The caller's codec
+        # replaces the non-BMP character with ?, rather than making invalid JSON.
+        expected = (json.dumps(value, ensure_ascii=False) + "\n").encode("cp1252", "replace")
+        assert out.buffer.getvalue() == expected
+        assert json.loads(expected) == json.loads(json.dumps(value).replace("\\ud83d\\ude80", "?"))
+    else:
+        assert out.buffer.getvalue() == b""
+        assert "codec can't encode character" in err.buffer.getvalue().decode("cp1252")
 
 
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
