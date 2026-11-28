@@ -347,3 +347,27 @@ def test_dispatch_selects_active_version_at_call_time_and_waits(model, monkeypat
     prefix = target["prefix"] if selected else bootstrap
     assert called == [[str(prefix / "Scripts/amplifier-unified.exe"), "--data-dir",
                        str(model.home), 'space "quotes"', "100% ! ^ &"]]
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_dispatch_uses_first_launchers_inline_graph_check(model, monkeypatch, valid):
+    from amplifier_web import application_generations, app_component_graph
+    import subprocess
+    bootstrap, called = Path(commands.sys.prefix), []
+    target = {"prefix": model.home / "old-reader-selected",
+              "bootstrap": {"prefix": str(bootstrap)}, "version": "999.0.0",
+              "componentDigest": "good"}
+    monkeypatch.setattr(application_generations, "active", lambda home: target)
+    monkeypatch.setattr(application_generations, "bootstrap_identity", lambda prefix: {"prefix": str(bootstrap)})
+    monkeypatch.delattr(application_generations, "verify_candidate")
+    monkeypatch.setattr(app_component_graph, "normalized", lambda data: data)
+    monkeypatch.setattr(app_component_graph, "digest", lambda data: "good" if valid else "changed")
+    def graph(argv, **options):
+        assert options["timeout"] == 30 and options["capture_output"] is True
+        return SimpleNamespace(returncode=0, stdout="[]")
+    monkeypatch.setattr(subprocess, "run", graph)
+    monkeypatch.setattr(subprocess, "call", lambda argv: called.append(argv) or 17)
+    monkeypatch.setattr(commands.sys, "argv", ["helper", str(model.home), "--help"])
+    with pytest.raises(SystemExit if valid else ValueError):
+        exec(commands.DISPATCH, {"__name__": "__main__"})
+    assert len(called) == int(valid)

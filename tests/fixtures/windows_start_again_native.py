@@ -84,7 +84,8 @@ def read(name):
 
 def execute(argv, *, env=None, cwd=None, timeout=120):
     started = time.monotonic()
-    result = subprocess.run(list(map(str, argv)), env=env, cwd=cwd, timeout=timeout,
+    command = argv if isinstance(argv, str) else list(map(str, argv))
+    result = subprocess.run(command, env=env, cwd=cwd, timeout=timeout,
                             capture_output=True, text=True, encoding="utf-8", errors="replace")
     try:
         value = json.loads(result.stdout.strip())
@@ -413,7 +414,10 @@ def command_path_proof(root):
         direct = execute([root / "tools/amplifier-unified/Scripts/amplifier-unified.exe",
             "--data-dir", home, "config", "get", argument], env=env, cwd=root)
         line = subprocess.list2cmdline(["amplifier-unified", "config", "get", argument])
-        via = execute([cmd, "/d", "/v:off", "/s", "/c", line], env=env, cwd=root)
+        # /c consumes a raw CMD command, not a CRT-quoted single argument.
+        # Quoting `line` again would turn its quotes into literal backslashes.
+        via = execute(subprocess.list2cmdline([str(cmd), "/d", "/v:off", "/c"]) + " " + line,
+                      env=env, cwd=root)
         assert direct["exitCode"] != 0 and via["exitCode"] == direct["exitCode"], (direct, via)
         assert via["stdout"] == direct["stdout"] and via["stderr"] == direct["stderr"], (direct, via)
     proof["argumentsAndExit"] = "PASS: spaces, quotes, %, !, ^ and &; failure output and exit code unchanged"
