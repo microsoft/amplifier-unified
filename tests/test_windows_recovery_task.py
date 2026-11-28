@@ -209,3 +209,65 @@ def test_switch_off_enrollment_cannot_register_second_task(monkeypatch):
     monkeypatch.setattr(service, "update_owner", lambda _: pytest.fail("off did work"))
     monkeypatch.setattr(task, "ensure", lambda *a: pytest.fail("off registered task"))
     assert task.enroll("synthetic") == "off"
+
+
+@pytest.fixture
+def accepted_host(monkeypatch):
+    from pathlib import PureWindowsPath
+    from amplifier_web import application_generations, windows_task_runtime
+    monkeypatch.setattr(lifetime, "SELECTED", True)
+    monkeypatch.setattr(task, "os", SimpleNamespace(name="nt", getpid=lambda: 123))
+    monkeypatch.setattr(service, "update_owner", lambda _: main())
+    monkeypatch.setattr(task, "capable", lambda *a: True)
+    monkeypatch.setattr(windows_task_runtime, "read", lambda _: {"pid": 123, "phase": "listening"})
+    monkeypatch.setattr(application_generations, "active", lambda _: {
+        "prefix": PureWindowsPath(spec().python).parent.parent,
+        "revision": spec().revision, "generation": spec().generation})
+    monkeypatch.setattr(task, "binding", lambda *a, **k: True)
+    monkeypatch.setattr(task, "query", lambda _: ({"exists": False}, None))
+    records, effects = {}, []
+
+    @contextmanager
+    def store(_):
+        yield SimpleNamespace()
+
+    def read(*a):
+        if "value" not in records:
+            raise FileNotFoundError()
+        return records["value"]
+
+    monkeypatch.setattr(lifetime, "store", store)
+    monkeypatch.setattr(lifetime, "read", read)
+    monkeypatch.setattr(lifetime, "write", lambda p, s, v: records.update(value=v))
+    monkeypatch.setattr(task, "ensure", lambda *a: effects.append("register"))
+    return records, effects
+
+
+def test_accepted_host_enrolls_once_without_resetting_later_stop(accepted_host):
+    records, effects = accepted_host
+    assert task.enroll(main().data_dir) == "available"
+    assert effects == ["register"] and records["value"]["enrolled"] is True
+    records["value"]["stopped"] = True
+    assert task.enroll(main().data_dir) == "stopped"
+    assert effects == ["register"] and records["value"]["stopped"] is True
+
+
+def test_old_launcher_is_never_enrolled_even_with_accepted_host(accepted_host, monkeypatch):
+    records, effects = accepted_host
+    monkeypatch.setattr(task, "capable", lambda *a: False)
+    assert task.enroll(main().data_dir) == "unavailable"
+    assert effects == [] and records == {}
+
+
+def test_switch_off_never_registers_even_with_accepted_host(accepted_host, monkeypatch):
+    records, effects = accepted_host
+    monkeypatch.setattr(lifetime, "SELECTED", False)
+    assert task.enroll(main().data_dir) == "off"
+    assert effects == [] and records == {}
+
+
+def test_registration_failure_keeps_initial_enrollment_state_absent(accepted_host, monkeypatch):
+    records, effects = accepted_host
+    monkeypatch.setattr(task, "ensure", lambda *a: (_ for _ in ()).throw(OSError()))
+    assert task.enroll(main().data_dir) == "unavailable"
+    assert records == {}
