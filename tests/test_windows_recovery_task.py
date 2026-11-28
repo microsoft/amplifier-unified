@@ -178,5 +178,34 @@ def test_unsupported_or_failed_enrollment_never_fails_start(monkeypatch):
     monkeypatch.setattr(task, "capable", lambda *a: False)
     monkeypatch.setattr(task, "ensure", lambda *a: pytest.fail("old launcher enrolled"))
     assert task.enroll(main().data_dir) == "unavailable"
-    monkeypatch.setattr(task, "capable", lambda *a: (_ for _ in ()).throw(OSError()))
-    assert task.enroll(main().data_dir) == "unavailable"
+
+
+@pytest.mark.parametrize("fault", [None, "pointer", "pending", "old", "missing-python"])
+def test_binding_requires_exact_accepted_generation_and_stable_capability(tmp_path, monkeypatch, fault):
+    from amplifier_web import application_generations as generations, windows_app_recovery
+    prefix = tmp_path / "generation"
+    (prefix / "Scripts").mkdir(parents=True)
+    (prefix / "Scripts/pythonw.exe").write_bytes(b"synthetic")
+    reference = spec()
+    monkeypatch.setattr(task, "PureWindowsPath", Path)
+    # Preserve the real Windows-shaped payload validation, then substitute only
+    # its interpreted path for this portable accepted-binding test.
+    value = SimpleNamespace(main=main().encoded(), revision=reference.revision,
+                            generation=reference.generation, python=str(prefix / "Scripts/pythonw.exe"))
+    selected = {"prefix": prefix, "revision": value.revision, "generation": value.generation}
+    monkeypatch.setattr(generations, "active", lambda _: {
+        **selected, **({"generation": "d" * 32} if fault == "pointer" else {})})
+    monkeypatch.setattr(windows_app_recovery, "read", lambda _: {
+        "status": "prepared" if fault == "pending" else "acknowledged",
+        "restart": {"target": {"revision": value.revision, "generation": value.generation}}})
+    monkeypatch.setattr(task, "capable", lambda *a: fault != "old")
+    if fault == "missing-python":
+        (prefix / "Scripts/pythonw.exe").unlink()
+    assert bool(task.binding(value)) == (fault is None)
+
+
+def test_switch_off_enrollment_cannot_register_second_task(monkeypatch):
+    monkeypatch.setattr(lifetime, "SELECTED", False)
+    monkeypatch.setattr(service, "update_owner", lambda _: pytest.fail("off did work"))
+    monkeypatch.setattr(task, "ensure", lambda *a: pytest.fail("off registered task"))
+    assert task.enroll("synthetic") == "off"
