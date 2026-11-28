@@ -106,8 +106,10 @@ def simulated(tmp_path, monkeypatch, sample):
     monkeypatch.setattr(tls, "_WINDOWS", True)
     monkeypatch.setattr(wt, "_storage", storage)
     monkeypatch.setattr(wt, "_material", material)
-    monkeypatch.setattr(deployment, "save_server_config",
-                        lambda root, config: state["saves"].append(config))
+    def save(root, config, *, keep_sign_in=False):
+        state["saves"].append(config)
+        return config
+    monkeypatch.setattr(deployment, "save_server_config", save)
     return tmp_path, pinned, state
 
 

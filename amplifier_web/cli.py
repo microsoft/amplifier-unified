@@ -528,7 +528,17 @@ def _browser_password(args, data_dir):
     from .deployment import validate_sign_in_username
     saving = False
     try:
-        username = validate_sign_in_username(args.username) if args.username is not None else browser_entry.sign_in_username(data_dir)
+        if args.username is not None:
+            try:
+                username = validate_sign_in_username(args.username)
+            except ValueError:
+                raise SystemExit("Use a username of 1 to 256 characters. Do not use control characters. "
+                                 "Nothing was changed.") from None
+        else:
+            username = browser_entry.sign_in_username(data_dir)
+            if not username:
+                raise SystemExit("No Amplifier username is set. Run: "
+                                 "amplifier-unified browsers password --username NAME. Nothing was changed.")
         if args.stdin:
             password = sys.stdin.readline(browser_entry.PASSWORD_MAX + 3).removesuffix("\n").removesuffix("\r")
         else:

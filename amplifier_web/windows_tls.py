@@ -553,8 +553,7 @@ def setup(data_dir, config, *, force=False):
                 _remember_replaced(pinned, contents["ca.crt"])
                 _publish_identity(pinned, config, {name: value is not None for name, value in contents.items()})
                 configured = {**config, "tls": {"method": "ca", **_LAYOUT}}
-                save_server_config(data_dir, configured)
-                return configured
+                return save_server_config(data_dir, configured, keep_sign_in=True)
             ca, ca_key = _ca(contents["ca.crt"])
             if contents["leaf.crt"] is None:
                 raise ValueError(
@@ -573,8 +572,7 @@ def setup(data_dir, config, *, force=False):
         # just-published/retained chain before publishing server configuration.
         _context(pinned, config)
         configured = {**config, "tls": {"method": "ca", **_LAYOUT}}
-        save_server_config(data_dir, configured)
-        return configured
+        return save_server_config(data_dir, configured, keep_sign_in=True)
 
 
 def create_identity(data_dir, config):
@@ -591,7 +589,7 @@ def create_identity(data_dir, config):
         if any(_present(pinned, name) for name in ("ca.crt", "ca.key", "leaf.crt", "leaf.key")):
             return None
         der = _publish_identity(pinned, config, {})
-        save_server_config(data_dir, {**config, "tls": {"method": "ca", **_LAYOUT}})
+        save_server_config(data_dir, {**config, "tls": {"method": "ca", **_LAYOUT}}, keep_sign_in=True)
         return der
 
 
