@@ -270,7 +270,10 @@ def _ensure(home, executable):
 
 
 def _remove(home):
-    row = _load(home)
+    try:
+        row = _load(home)
+    except FileNotFoundError:
+        return  # This installation never added a command. Normal, and silent.
     if row["state"] not in {"added", "adding"}:
         return
     with environment(write=True) as (handle, commit):

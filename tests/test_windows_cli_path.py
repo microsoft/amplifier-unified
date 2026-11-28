@@ -176,6 +176,12 @@ def test_preexisting_entry_is_not_owned_or_removed(model):
     assert model.value == earlier and model.writes == []
 
 
+def test_uninstall_without_a_path_record_stays_silent(model, caplog):
+    commands.remove(model.home)
+    assert model.writes == [] and not list(model.home.iterdir())
+    assert not caplog.records
+
+
 def test_other_entries_edits_order_and_type_survive_uninstall(model):
     commands.ensure(model.home)
     model.value = 'C:\\new;;' + model.value + ';%ADDED_LATER%\\bin;'
