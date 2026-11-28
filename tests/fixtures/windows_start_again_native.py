@@ -443,7 +443,8 @@ def command_path_proof(root, *, phase="first setup"):
     # real helper for the healthy case, without changing the runner's user PATH
     # or weakening doctor's missing-helper failure.
     assert (root / "uv/uv.exe").is_file()
-    doctor_env["PATH"] = str(root / "uv") + os.pathsep + doctor_env["PATH"]
+    path_name = next(name for name in doctor_env if name.casefold() == "path")
+    doctor_env[path_name] = str(root / "uv") + os.pathsep + doctor_env[path_name]
     print("DOCTOR: test PATH includes setup's real private uv; no user PATH change", flush=True)
     diagnostic = execute([cmd, "/d", "/c", "amplifier-unified doctor"], env=doctor_env, cwd=root)
     rows = ("Setup helper is available", "Component download support is available", "Settings are valid",
