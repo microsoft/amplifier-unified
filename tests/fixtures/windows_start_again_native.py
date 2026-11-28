@@ -455,7 +455,9 @@ def command_path_proof(root, *, phase="first setup"):
     print(diagnostic["stdout"], end="", flush=True)
     proof["doctor"] = "PASS: public doctor returned 0 through cmd.exe with cp1252:strict; all six rows present"
     report = root / "doctor-report.txt"
-    redirected = execute([cmd, "/d", "/c", f'amplifier-unified doctor > "{report}"'],
+    # /c consumes a raw command, not a CRT-quoted argument (as above).
+    redirect_line = subprocess.list2cmdline([str(cmd), "/d", "/v:off", "/c"])
+    redirected = execute(redirect_line + f' amplifier-unified doctor > "{report}"',
                          env=doctor_env, cwd=root)
     text = report.read_text(encoding="cp1252")
     assert redirected["exitCode"] == 0, redirected
