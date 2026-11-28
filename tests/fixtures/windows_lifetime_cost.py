@@ -23,6 +23,44 @@ def measure(home, installed):
         return _measure(home, installed, spec)
 
 
+def healthy(installed):
+    """Cold production tick against the real installed task host; no tick child."""
+    from amplifier_web.windows_recovery_task import RecoverySpec
+    selected = RecoverySpec(installed.encoded(), "b" * 40, "c" * 32,
+        str(Path(installed.data_dir) / "updates/a" / ("c" * 32) / "tools/amplifier-unified/Scripts/pythonw.exe"),
+        "2026-11-28T01:02:03+00:00")
+    source = """
+import sys,time,json
+cpu=time.process_time()
+from amplifier_web import windows_service_lifetime as lifetime
+from amplifier_web import windows_recovery_task as recovery
+lifetime.SELECTED=True
+spec=recovery.RecoverySpec.decode(sys.argv[1])
+children=[]
+def audit(event,args):
+ if event=='subprocess.Popen':
+  children.append(event)
+  raise AssertionError('Healthy tick created a child')
+sys.addaudithook(audit)
+result=recovery.tick(spec)
+assert result=='running',result
+assert not children
+print(json.dumps({'cpuMs':(time.process_time()-cpu)*1000,'children':len(children),'result':result}))
+"""
+    walls, cpus = [], []
+    for _ in range(7):
+        started = time.perf_counter()
+        answer = subprocess.run([sys.executable, "-I", "-B", "-c", source, selected.encoded()],
+                                capture_output=True, text=True, timeout=30)
+        assert answer.returncode == 0, answer.stderr[-1000:]
+        value = json.loads(answer.stdout)
+        assert value["children"] == 0 and value["result"] == "running"
+        walls.append((time.perf_counter() - started) * 1000)
+        cpus.append(value["cpuMs"])
+    return {"samples": 7, "wallMedianMs": statistics.median(walls), "cpuMedianMs": statistics.median(cpus),
+            "cpuMaxMs": max(cpus), "childrenPerTick": 0, "scope": "cold production tick, real installed runtime receipt and native handle"}
+
+
 def _measure(home, installed, spec):
     from amplifier_web import windows_service_lifetime as lifetime
     from amplifier_web import windows_task_runtime as runtime

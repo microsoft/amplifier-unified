@@ -2258,6 +2258,8 @@ class UpdateManager:
                 await self.publish(phase='activating' if self.service.state['updates'].get('pendingRestart') else 'error',error=failure_guidance(self.diagnostics.state.get('lastFailure', {})) or 'Background update failed during '+phase.replace('-',' ')+'. Review its diagnostic receipt; no work was replayed.')
             from .windows_launcher_follow import consider
             await consider(self)  # After the except: a failing tick must not starve an open launcher request.
+            from .windows_recovery_task import consider as consider_recovery
+            await consider_recovery(self)  # Selection off: no new task or file work.
             # A new host has no proof of the installed components until a pass
             # reads it (tick), and a hold (awaiting_restart) keeps a pass from
             # that read. The hold can end above, for example when a launcher
