@@ -47,9 +47,10 @@ new input. These results do not promise success for a different history.
 With a Context module that registers `context.summary_journal.version`, an
 uncounted cold rebuild saves each summary reservation and validated result in
 the existing recovery journal. Confirmed note pieces are reused locally for free.
-Their identity binds canonical source records, partition, instructions, previous
-note, request options and selected connection. JSON key order is not new work.
-The actual model request text is unchanged.
+Their identity binds the exact piece text, canonical source records, partition,
+instructions, previous note, options and selected connection. Journaled source is
+rendered canonically before partitioning, so JSON key order is not new work.
+Its request text can differ from the old rendering; no-journal text is unchanged.
 
 A reserved request without a confirmed result stops that message. Nothing sends
 it again without a new ordinary message from the person. That new message may
