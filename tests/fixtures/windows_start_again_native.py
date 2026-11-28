@@ -439,6 +439,12 @@ def command_path_proof(root, *, phase="first setup"):
     assert windows_cli_path.doctor(home)["ok"] is True
     # Do not let the workflow's UTF-8 setting hide a Windows pipe failure.
     doctor_env = {**env, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252:strict"}
+    # The fresh runner environment omits setup's private uv folder. Supply the
+    # real helper for the healthy case, without changing the runner's user PATH
+    # or weakening doctor's missing-helper failure.
+    assert (root / "uv/uv.exe").is_file()
+    doctor_env["PATH"] = str(root / "uv") + os.pathsep + doctor_env["PATH"]
+    print("DOCTOR: test PATH includes setup's real private uv; no user PATH change", flush=True)
     diagnostic = execute([cmd, "/d", "/c", "amplifier-unified doctor"], env=doctor_env, cwd=root)
     rows = ("Setup helper is available", "Component download support is available", "Settings are valid",
             "Command folder is on your user PATH.", "No Amplifier password is set.",
