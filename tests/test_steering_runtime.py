@@ -273,7 +273,7 @@ async def test_pending_configuration_is_decided_by_actual_worker_before_admissio
     {'accepted': False, 'effect': 'none', 'configurationRequired': True},
     {'accepted': False, 'disposition': 'unknown'},
 ])
-@pytest.mark.parametrize('live_answer', [False, True])
+@pytest.mark.parametrize('live_answer', [False, True, None])
 async def test_manager_pending_configuration_uses_finite_owner_admission_only(owner_result, live_answer):
     from amplifier_web.runtime import RuntimeManager
     manager = RuntimeManager()
@@ -286,6 +286,8 @@ async def test_manager_pending_configuration_uses_finite_owner_admission_only(ow
     manager._request = AsyncMock(return_value={'accepted': True, 'inputId': 'ordinary'})
     snapshot = {'id': 'chat', 'status': 'idle',
                 'pendingModelSelection': {'instance': 'next', 'model': 'next-model'}}
+    if live_answer is None:
+        snapshot.pop('pendingModelSelection')
     if live_answer:
         snapshot.pop('pendingModelSelection')
         snapshot.update(collaborationGeneration={'id': 'running', 'terminal': False},
@@ -301,7 +303,7 @@ async def test_manager_pending_configuration_uses_finite_owner_admission_only(ow
         manager._request.assert_awaited_once()
     assert result == (owner_result if not owner_result.get('configurationRequired')
                       else {'accepted': True, 'inputId': 'ordinary'})
-    if not live_answer:
+    if live_answer is False:
         assert snapshot['pendingModelSelection']['model'] == 'next-model'
 
 
