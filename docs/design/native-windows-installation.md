@@ -5014,6 +5014,33 @@ awake and signed in, Stop across a real five-minute tick, explicit Start, the
 rolling limit, and interrupted migration. Windows 11 screen and power checks
 remain separate. No wake, catch-up, new service or force termination is added.
 
+**Slice C (still off).** `windows_recovery_task` owns the distinct exact-defined
+per-user task. It repeats indefinitely every five minutes without wake or missed
+start catch-up. It uses an accepted generation's fixed pythonw path. It never
+starts an app child or calls public Start. A healthy tick reads the private
+runtime receipt and checks its exact PID/birth/image through a retained native
+handle. Starting and stopping hosts also suppress requests. That fast path
+creates no PowerShell or other child, writes nothing and makes no health claim.
+An absent host requires fresh accepted-binding, capability, choice, maintenance,
+helper-definition and main-task checks before requesting Scheduler Run.
+
+Enrollment is tried after the update-owner loop's acknowledgement work and after
+normal launcher-follow consideration. A code-file comparison of the stable
+launcher against the accepted app rejects old control code, not only old version
+numbers. Enrollment/retarget errors do not fail the running host. A lost or
+uncertain binding does not select a nearby Python or recreate anything from a
+tick. A collision at the helper's name is left alone. Main XML stays unchanged.
+
+Retention choice: `update_retention.protected_generations` protects worker and
+component releases under `updates/releases`, not application interpreters under
+`updates/a`. `application_generations` has no application-generation retirement
+owner to extend in a few lines. Recovery therefore retargets at each accepted app
+start, including an accepted rollback. It does not add a retention system. A
+missing interpreter means no scheduled action; native status must report
+recovery unavailable. Full maintenance/uninstall and that status/repair path are
+the next slices. Multiple desktops of one owner remain unsupported and unmeasured;
+there is no new sign-in lookup or gate.
+
 **D+ two-task mechanisms (hosted standard user, November 28, 2026).**
 The maintained standard-account job runs two random exact-name synthetic tasks,
 not the installation's task. In run

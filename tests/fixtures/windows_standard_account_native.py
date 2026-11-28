@@ -2431,6 +2431,9 @@ def journey(stage, exchange, account, token):
         need(state.get("managed") is True, "The task was not registered. The launcher said", started["json"] or started)
         _, installed_spec = windows_service._read(home)
         need(not hasattr(installed_spec, "repeat_start"), "D+ must keep the main task layout unchanged")
+        healthy_cost = load("standard_recovery_cost", stage / "tests/fixtures/windows_lifetime_cost.py")
+        steps.report["healthyRecoveryCost"] = healthy_cost.healthy(installed_spec)
+        print("Healthy recovery cost: " + json.dumps(steps.report["healthyRecoveryCost"]), flush=True)
         steps.passed(JOURNEY[2], task=state.get("taskPath"))
         need(started["exitCode"] == 0 and (started["json"] or {}).get("background") is True,
              "The launcher did not finish the start. It said", started["json"] or started)
