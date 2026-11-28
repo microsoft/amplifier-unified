@@ -54,6 +54,36 @@ The family's AHP/client/host choices remain internal to Unified's design.
 
 ## Principles
 
+### Consumer installation and changing networks (2026-11-28)
+
+Unified publishes complete standalone host installations for macOS, native
+Windows, Linux and WSL. The host includes its matched web client, private
+language runtime and standard execution dependencies. Installing or updating
+these delivered packages does not resolve dependencies against PyPI or contact
+files.pythonhosted.org. Custom source-based extensions remain available as an
+advanced choice; their distinct dependency needs must not alter the working
+host environment.
+
+Full Mac and Windows applications compose the same independently usable host
+package with their native client and optional Tempo. Client-only and host-only
+installations remain supported. One lifecycle owner manages each host; installing
+a new interface does not create another host against its data or cancel work.
+
+New consumer installations use HTTPS even locally. Installation includes usable
+trust and certificate renewal, rather than a browser-warning workaround. LAN,
+DHCP address changes and optional Tailscale are ordinary supported conditions.
+People identify computers and installations by familiar names, without entering
+IP addresses or understanding network topology. An installation's identity and
+continuing work do not change when a network route changes. Local access remains
+available when an optional network route disappears. Discovery does not bypass
+authentication or imply reachability through an isolating network.
+
+Reuse applicable Constellation installation and composition mechanisms while
+preserving Unified's host, extension and update owners. These are approved
+product requirements, not claims of completed delivery. The
+[consumer installation design](../design/consumer-installation.md) records the
+implementation boundaries and remaining acceptance work.
+
 ### 1. Protocols make parts independent
 Clients talk AHP to hosts; hosts talk ACP to agents. Upstream definitions own
 their semantics. Independent implementations can join without copying Unified

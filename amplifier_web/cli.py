@@ -321,16 +321,32 @@ def _serve(args, data_dir: Path, *, task_runner=None) -> None:
 def _listener_sockets(binds, port):
     """Reserve real listeners before application startup, without a rebind gap.
 
-    Each configured name must succeed. Like asyncio's per-name resolution, an
-    unavailable address family may yield to another result of that same name.
+    Each configured name must succeed, except the explicit IPv4/IPv6 wildcard
+    pair can use whichever families this computer supports. Like asyncio's
+    per-name resolution, an unavailable address family may yield to another
+    result of that same name.
     Keep raw bind errors: asyncio discards EADDRNOTAVAIL and loses its errno.
     """
     with ExitStack() as owned:
         sockets = []
+        binds = tuple(binds)
+        wildcard_pair = len(binds) == 2 and set(binds) == {"0.0.0.0", "::"}
+        missing_family_codes = {getattr(socket, name) for name in ("EAI_FAMILY", "EAI_ADDRFAMILY")
+                                if hasattr(socket, name)}
+        last_unavailable = None
         try:
             for host in binds:
-                infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM,
-                                           flags=socket.AI_PASSIVE)
+                try:
+                    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM,
+                                               flags=socket.AI_PASSIVE)
+                except socket.gaierror as exc:
+                    # Literal wildcard resolution can fail before socket creation
+                    # on a system with that family disabled. Other resolver
+                    # errors, and every explicitly required address, remain fatal.
+                    if not wildcard_pair or exc.errno not in missing_family_codes:
+                        raise
+                    last_unavailable = OSError(errno.EAFNOSUPPORT, "Address family unavailable")
+                    continue
                 if not infos:
                     raise socket.gaierror(socket.EAI_NONAME, "No listener addresses")
                 available = []
@@ -351,7 +367,9 @@ def _listener_sockets(binds, port):
                     try:
                         sock.bind(address)
                     except OSError as exc:
-                        if exc.errno != errno.EADDRNOTAVAIL:
+                        if (exc.errno != errno.EADDRNOTAVAIL
+                                and not (wildcard_pair and exc.errno in {
+                                    errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT})):
                             raise
                         sock.close()
                         unavailable = exc
@@ -363,8 +381,16 @@ def _listener_sockets(binds, port):
                     available.append(sock)
                 if not available:
                     assert unavailable is not None
+                    if wildcard_pair and (
+                            unavailable.errno in {errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT}
+                            or host == "::" and unavailable.errno == errno.EADDRNOTAVAIL):
+                        last_unavailable = unavailable
+                        continue
                     raise unavailable
                 sockets.extend(available)
+            if wildcard_pair and not sockets:
+                assert last_unavailable is not None
+                raise last_unavailable
         except socket.gaierror:
             # EAI codes can collide numerically with ordinary errno values.
             raise SystemExit(

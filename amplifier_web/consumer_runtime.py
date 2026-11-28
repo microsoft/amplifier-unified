@@ -1,0 +1,228 @@
+"""Resolve a selected consumer payload's sources without fetching or installing.
+
+The existing installation lifecycle selects the payload and supplies its digest.
+Foundation owns propagation to root, child and lazy resolvers. This module owns
+only exact source bindings; it does not select an update or change user settings.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tomllib
+from urllib.parse import unquote, urlsplit
+
+from .consumer_bundles import _object, _path, _regular, validate_bundle
+
+
+def source_identity(uri: str) -> tuple[str, str]:
+    """Preserve authored repository/ref identity; only separate its subpath."""
+    if not isinstance(uri, str) or not uri.startswith("git+https://"):
+        raise ValueError("Packaged source bindings require an HTTPS Git source")
+    base, _, fragment = uri.partition("#")
+    parsed = urlsplit(base[4:])
+    if (not parsed.hostname or parsed.username or parsed.password or parsed.query
+            or not parsed.path or "@" not in parsed.path):
+        raise ValueError("Packaged source needs a credential-free repository and explicit ref")
+    repository, ref = parsed.path.rsplit("@", 1)
+    if not repository or not ref:
+        raise ValueError("Packaged source needs an explicit ref")
+    suffix = ""
+    if fragment:
+        if not fragment.startswith("subdirectory=") or "&" in fragment:
+            raise ValueError("Unsupported packaged source fragment")
+        suffix = unquote(fragment[len("subdirectory="):])
+        _path(suffix)
+    return base, suffix
+
+
+@dataclass
+class PackagedRuntime:
+    folder: Path
+    manifest: dict
+    sha256: str
+    sources: tuple[dict, ...]
+    local_roots: tuple[Path, ...]
+
+    @property
+    def python(self) -> Path:
+        return self.folder / self.manifest["python"]
+
+    @property
+    def profiles(self) -> tuple[str, ...]:
+        return tuple(self.manifest["runtime"]["profiles"])
+
+    def environment(self) -> dict[str, str]:
+        return {
+            "AMPLIFIER_CONSUMER_BUNDLE": str(self.folder),
+            "AMPLIFIER_CONSUMER_BUNDLE_SHA256": self.sha256,
+            "AMPLIFIER_RUNTIME_IMMUTABLE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+
+    def _verify_tree(self, root: Path) -> None:
+        """Recheck selected source bytes, including added files, at admission."""
+        prefix = root.relative_to(self.folder).as_posix() + "/"
+        wanted = {row["path"]: row for row in self.manifest["files"]
+                  if row["path"].startswith(prefix)}
+        actual = set()
+        for path in root.rglob("*"):
+            if path.is_symlink():
+                raise ValueError("Packaged runtime source became a link")
+            if not path.is_file():
+                continue
+            name = path.relative_to(self.folder).as_posix()
+            row = wanted.get(name)
+            info = _regular(path)
+            if row is None or row["size"] != info.st_size:
+                raise ValueError("Packaged runtime source inventory changed")
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if digest != row["sha256"]:
+                raise ValueError("Packaged runtime source bytes changed")
+            actual.add(name)
+        if actual != set(wanted):
+            raise ValueError("Packaged runtime source is incomplete")
+
+    def admit(self, uri: str, *, base_path: Path):
+        """Foundation's context-local source admission callback; never fallback."""
+        from amplifier_foundation.paths.resolution import ResolvedSource, parse_uri, strip_uri_drive_prefix
+        from amplifier_foundation.sources.policy import SourceResolutionDenied
+
+        try:
+            selected = None
+            if uri.startswith("git+"):
+                base, suffix = source_identity(uri)
+                selected = next((row for row in self.sources if row["uri"] == base), None)
+                if selected is None:
+                    raise ValueError("Source is not included in the selected release")
+                root = self.folder / selected["root"]
+                active = root / suffix if suffix else root
+            else:
+                parsed = parse_uri(uri)
+                if not parsed.is_file:
+                    raise ValueError("Source is not included in the selected release")
+                path = Path(strip_uri_drive_prefix(parsed.path))
+                if not path.is_absolute():
+                    path = Path(base_path) / path
+                if parsed.subpath:
+                    path /= str(_path(parsed.subpath))
+                active = path.resolve(strict=True)
+                selected = next((row for row in self.sources
+                                 if active.is_relative_to(self.folder / row["root"])), None)
+                root = (self.folder / selected["root"] if selected else
+                        next((r for r in self.local_roots if active.is_relative_to(r)), None))
+                if root is None:
+                    raise ValueError("Local source is outside the selected release")
+            active = active.resolve(strict=True)
+            if not active.is_relative_to(root):
+                raise ValueError("Source escaped its packaged root")
+            # Snapshot modules must have a matching prebuilt distribution. A
+            # source tree alone must never become an implicit build request.
+            if selected:
+                for parent in (active if active.is_dir() else active.parent, *active.parents):
+                    if not parent.is_relative_to(root):
+                        break
+                    if (parent / "pyproject.toml").is_file():
+                        project = tomllib.loads((parent / "pyproject.toml").read_text()).get("project", {})
+                        if project.get("name"):
+                            relative = parent.relative_to(root).as_posix()
+                            if not any(p["path"] == relative for p in selected["packages"]):
+                                raise ValueError("Source package has no selected wheel")
+                        break
+                self._verify_tree(root)
+            else:
+                # Host-selected components come from installed wheels. Check
+                # the requested package directory, not every site-packages file
+                # again for each module resolution.
+                relative = active.relative_to(root)
+                checked = root / relative.parts[0] if relative.parts else root
+                if checked.is_file():
+                    checked = checked.parent
+                self._verify_tree(checked)
+            return ResolvedSource(active_path=active, source_root=root)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            raise SourceResolutionDenied(str(error)) from None
+
+
+def load_runtime(folder: Path, *, expected_sha256: str) -> PackagedRuntime:
+    """Verify the selected complete payload and its intended source closure.
+
+    A profile list describes intended coverage, not evidence of a passed chat.
+    A consumer installation must separately run its normal runtime qualification.
+    """
+    folder = Path(folder).absolute()
+    manifest = validate_bundle(folder, expected_sha256=expected_sha256)
+    descriptor = manifest.get("runtime")
+    if (not isinstance(descriptor, dict) or set(descriptor) != {"schema_version", "sources", "profiles", "local_roots"}
+            or descriptor["schema_version"] != 1 or descriptor["sources"] != "runtime/sources.json"
+            or not isinstance(descriptor["profiles"], list) or not descriptor["profiles"]
+            or any(not isinstance(p, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", p)
+                   for p in descriptor["profiles"])
+            or len(set(descriptor["profiles"])) != len(descriptor["profiles"])):
+        raise ValueError("Consumer bundle has no complete runtime source descriptor")
+    source_manifest = folder / descriptor["sources"]
+    if _regular(source_manifest).st_size > 4 * 1024 * 1024:
+        raise ValueError("Runtime source descriptor is too large")
+    document = json.loads(source_manifest.read_bytes(), object_pairs_hook=_object)
+    if (not isinstance(document, dict) or set(document) != {"schema_version", "sources"}
+            or document["schema_version"] != 1 or not isinstance(document["sources"], list)
+            or not document["sources"] or len(document["sources"]) > 1024):
+        raise ValueError("Invalid runtime source descriptor")
+    sources, identities, roots = [], set(), set()
+    wheels = {row["name"]: row for row in manifest.get("build_inputs", {}).get("wheels", [])}
+    for row in document["sources"]:
+        if not isinstance(row, dict) or set(row) != {"uri", "revision", "root", "packages"}:
+            raise ValueError("Invalid runtime source binding")
+        base, suffix = source_identity(row["uri"])
+        root = str(_path(row["root"]))
+        if (suffix or base in identities or root in roots or not re.fullmatch(r"runtime/sources/[a-f0-9]{24}", root)
+                or not re.fullmatch(r"[a-f0-9]{40}", row["revision"])):
+            raise ValueError("Duplicate or invalid runtime source identity")
+        authored_ref = urlsplit(base[4:]).path.rsplit("@", 1)[1]
+        if re.fullmatch(r"[a-f0-9]{40}", authored_ref) and authored_ref != row["revision"]:
+            raise ValueError("Runtime source changes an authored commit")
+        if not (folder / root).is_dir() or not isinstance(row["packages"], list):
+            raise ValueError("Runtime source root or package declarations missing")
+        packages = set()
+        for package in row["packages"]:
+            if not isinstance(package, dict) or set(package) != {"path", "name", "version", "wheel_sha256"}:
+                raise ValueError("Invalid runtime package binding")
+            path = package["path"]
+            if path != ".":
+                _path(path)
+            wheel = wheels.get(package["name"])
+            if (path in packages or not wheel or wheel["version"] != package["version"]
+                    or wheel["sha256"] != package["wheel_sha256"]):
+                raise ValueError("Runtime source package differs from installed wheel selection")
+            packages.add(path)
+        sources.append(row)
+        identities.add(base)
+        roots.add(root)
+    allowed_local = ("python/Lib/site-packages" if manifest["target"].startswith("windows-")
+                     else "python/lib/python3.13/site-packages")
+    if descriptor["local_roots"] != [allowed_local] or not (folder / allowed_local).is_dir():
+        raise ValueError("Runtime local sources must be the packaged site-packages")
+    return PackagedRuntime(folder, manifest, expected_sha256, tuple(sources), (folder / allowed_local,))
+
+
+@contextmanager
+def source_scope():
+    """Bind the launcher's selected packaged sources for a worker's lifetime."""
+    folder = os.environ.get("AMPLIFIER_CONSUMER_BUNDLE")
+    digest = os.environ.get("AMPLIFIER_CONSUMER_BUNDLE_SHA256")
+    if not folder and not digest:
+        yield None
+        return
+    if not folder or not digest or os.environ.get("AMPLIFIER_RUNTIME_IMMUTABLE") != "1":
+        raise ValueError("Incomplete trusted consumer-runtime launch selection")
+    from amplifier_foundation.sources.policy import SOURCE_RESOLUTION_POLICY_VERSION, source_resolution_policy
+    if SOURCE_RESOLUTION_POLICY_VERSION != 1:
+        raise RuntimeError("Packaged runtime requires compatible Foundation source policy")
+    runtime = load_runtime(Path(folder), expected_sha256=digest)
+    with source_resolution_policy(runtime.admit):
+        yield runtime

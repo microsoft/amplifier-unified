@@ -1,0 +1,102 @@
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from amplifier_web.runtime import RuntimeManager, RuntimeStartupError
+
+
+@pytest.fixture
+def selection(tmp_path, monkeypatch):
+    manager = RuntimeManager()
+    manager.home = tmp_path
+    runtime = SimpleNamespace(python=tmp_path / 'payload/python/bin/python3.13', profiles=['work'])
+    calls = []
+    monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE', str(tmp_path / 'payload'))
+    monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256', 'a' * 64)
+    def load(bundle, *, expected_sha256):
+        calls.append((bundle, expected_sha256))
+        return runtime
+    monkeypatch.setattr('amplifier_web.consumer_runtime.load_runtime', load)
+    config = SimpleNamespace(active_bundle='work', registrations={'work': 'git+https://example.invalid/work@main'},
+                             workspace=tmp_path, home=tmp_path, config_home=tmp_path, settings={})
+    monkeypatch.setattr('amplifier_web.host.config.read_config', lambda *a, **kw: config)
+    return manager, runtime, calls, config
+
+
+def test_standard_packaged_worker_uses_private_python_without_uv(selection, monkeypatch):
+    manager, selected, calls, config = selection
+    monkeypatch.setattr('amplifier_web.host_dependencies.require_uv', lambda: pytest.fail('must not resolve packages'))
+    command = manager._command(None, home=manager.home)
+    assert command[:2] == [str(selected.python), '-B']
+    assert Path(command[2]).name == 'runtime_worker.py'
+    assert '--project' not in command
+    assert manager._command(None, home=manager.home) == command
+    assert len(calls) == 1  # no whole-payload scan on each chat
+
+
+def test_changed_selection_is_validated_again(selection, monkeypatch):
+    manager, selected, calls, _ = selection
+    manager._command(None, home=manager.home)
+    monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256', 'b' * 64)
+    manager._command(None, home=manager.home)
+    assert [row[1] for row in calls] == ['a' * 64, 'b' * 64]
+
+
+def test_incomplete_selection_does_not_fall_back_to_network_installs(selection, monkeypatch):
+    manager, _, _, _ = selection
+    monkeypatch.delenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256')
+    with pytest.raises(RuntimeStartupError, match='selection is incomplete'):
+        manager._command(None, home=manager.home)
+
+
+def test_invalid_payload_does_not_fall_back_to_uv(selection, monkeypatch):
+    manager, _, _, _ = selection
+    monkeypatch.setattr('amplifier_web.consumer_runtime.load_runtime',
+                        lambda *a, **k: (_ for _ in ()).throw(ValueError('payload changed')))
+    monkeypatch.setattr('amplifier_web.host_dependencies.require_uv', lambda: pytest.fail('must not resolve packages'))
+    with pytest.raises(ValueError, match='payload changed'):
+        manager._command(None, home=manager.home)
+
+
+def test_existing_component_generation_uses_its_own_preparation(selection):
+    manager, _, calls, _ = selection
+    assert manager._consumer_runtime('b' * 32, home=manager.home) is None
+    assert calls == []
+
+
+def test_standard_profile_allows_provider_settings_without_installation(selection):
+    manager, selected, _, config = selection
+    config.settings = {'config': {'providers': [{'module': 'provider-openai', 'config': {'model': 'example'}}]},
+                       'sources': {'modules': {}, 'bundles': {}}}
+    session = {'id': 'chat', 'workspace': str(manager.home), 'bundle': 'work'}
+    assert manager._consumer_runtime(None, home=manager.home, session=session) is selected
+
+
+@pytest.mark.parametrize('settings', [
+    {'sources': {'modules': {'provider-openai': 'git+https://example.invalid/provider@custom'}}},
+    {'bundle': {'added': {'custom': 'git+https://example.invalid/bundle@main'}}},
+    {'config': {'providers': [{'module': 'provider-custom', 'source': 'git+https://example.invalid/custom@main'}]}},
+])
+def test_extension_sources_keep_the_ordinary_preparation_owner(selection, settings):
+    manager, _, _, config = selection
+    config.settings = settings
+    session = {'id': 'chat', 'workspace': str(manager.home), 'bundle': 'work'}
+    assert manager._consumer_runtime(None, home=manager.home, session=session) is None
+
+
+def test_edited_session_keeps_its_ordinary_preparation(selection):
+    manager, _, _, _ = selection
+    folder = manager.home / 'sessions/chat'
+    folder.mkdir(parents=True)
+    (folder / 'configuration.json').write_text('{}')
+    assert manager._consumer_runtime(None, home=manager.home,
+                                    session={'id': 'chat', 'workspace': str(manager.home)}) is None
+
+
+def test_explicit_command_is_unchanged(selection):
+    manager, _, calls, _ = selection
+    manager.command = ['own-worker', '--configured']
+    assert manager._command() == manager.command
+    assert manager._consumer_runtime(None) is None
+    assert calls == []

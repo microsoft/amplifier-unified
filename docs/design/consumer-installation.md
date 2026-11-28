@@ -1,0 +1,186 @@
+# Complete consumer installations
+
+User-directed implementation, November 28, 2026. This document records the
+accepted direction and current implementation boundaries; it is not an installer
+download page or a claim of native acceptance.
+
+## Product and ownership
+
+`amplifier-unified` releases own standalone Mac, Windows and Linux host payloads.
+WSL uses the Linux payload in a selected distribution. The selected web client is
+already packaged and served by the host; no separate web service or installer is
+needed. A person can install that site as a PWA. Headless installation does not
+open a browser or require a companion.
+
+The full Mac/Windows download combines the native application with the exact
+canonical host payload. It offers using this computer or connecting to another;
+connecting remotely does not install an unnecessary host. Existing installations
+are reused through their supported installation interface. Tempo remains an
+ordinary optional presentation preference. The client and host can update
+independently, with one update owner per installation.
+
+The native client owners remain `microsoft/amplifier-client-macos` and
+`bkrabach/amplifier-client-windows`. Changes to their first-run UI, signing and
+updater pipelines belong there. Composition staging in this repository is a
+reusable build step, not a second client source owner.
+
+## Complete payloads
+
+Build environments acquire and resolve dependencies. Consumer installation and
+updates use complete verified payloads; neither invokes a network package
+resolver. Include the app, selected web assets, private Python, host dependencies,
+standard worker dependencies, required source/module contents, tools and notices.
+A base-app import alone does not prove first-chat readiness.
+
+The private Python preparation helper is reused from Constellation at an exact
+recorded revision. It runs only at build time. Target families are Darwin,
+Windows and Linux on x86_64 and aarch64. Linux distribution/ABI coverage and WSL
+lifecycle are qualified explicitly, not inferred from the existence of a tarball.
+
+Bundles contain `bundle.json` and an exact file inventory with hashes and modes.
+The release-delivery digest is separate from that inventory: an arbitrary local
+inventory cannot establish a trusted release. Application/user data, credentials,
+TLS private keys and installed extensions never come from a shared release image.
+
+The full desktop package embeds the original host payload in a sealed `host.zip`
+without rebuilding it. Host native code must be signed before its inventory and
+archive are made. Mac embedding precedes final outer-app signing/notarization;
+outer signing cannot rewrite the compressed host files. Windows composition
+precedes installer signing. Both archive and manifest digests are retained.
+Consumer signing is not established by a successful composition test.
+
+## Installation, updates and extensions
+
+The eventual host setup entrypoint returns a bounded machine-readable receipt:
+installation identity, app version, host lifecycle owner, data directory, HTTPS
+endpoints, public trust material and CLI/ACP entrypoint. It supports headless
+operation and the native client's first-run flow. A repeat call must retain the
+same host and its data. Platform startup registration, trust setup and uninstall
+are reversible installation operations, with failures reported in ordinary words.
+
+Complete-bundle preparation integrates with Unified's existing candidate checks,
+active-work handling, activation and rollback. It must not add a competing updater
+or replace a running environment in place. The serving version and installed
+extension choices remain usable after a failed candidate preparation. A released
+payload is immutable; writable state lives separately. Independent module/tool
+updates and custom sources/pins remain supported, including their explicit
+advanced network dependency needs. Packaged optional capabilities also carry
+their dependency closure and do not re-resolve the whole app on the user's PC.
+
+Constellation can use the same installer/receipt contract rather than copy setup
+logic. Preserve `amplifier-unified acp` attachment to the continuing host. Do not
+turn the native client into another agent runtime. Constellation's own Companion
+is a separate product from Unified's Tempo.
+
+## HTTPS and DHCP continuity
+
+Every new consumer host uses HTTPS, including loopback. Listen on `0.0.0.0` and
+`::` to cover every available IPv4/IPv6 interface without saving DHCP addresses or
+requiring people to select Ethernet, Wi-Fi or Tailscale. An unavailable address
+family must not prevent the other family from working. Keep precise certificate,
+Host/Origin and sign-in checks; listening on all interfaces does not make every
+incoming origin trusted. Use the existing installation
+identity, generate private certificate material on that computer, establish
+platform/browser trust through supported mechanisms, and renew without losing
+identity. A publicly trusted localhost certificate is not available; distributing
+one shared private key with the application is not a solution. A native client's
+certificate pin does not automatically establish browser/PWA trust.
+
+The installation identity is stable; IP addresses are routes. LAN discovery,
+Tailscale discovery and local access resolve that identity to current eligible
+routes. Prefer a stable origin/name whose addresses can change, preserving saved
+PWA installations, sign-in and native-client drafts. When an origin must change,
+the migration must authenticate the saved installation and explicitly preserve
+pending deliveries; simply rewriting a saved reply's target is incorrect.
+
+No consumer step requires a static IP, an interface name, a subnet, a known port
+on another computer or a hand-entered Tailscale address. Display friendly computer
+names and remember approved installations. Automatically rediscover known hosts
+after address changes. Keep loopback independent of LAN/VPN listener availability;
+retry an unavailable route without restarting the whole host. Pairing and ongoing
+discovery are separate from creating a network route or authorizing a new peer.
+An isolated Wi-Fi network or firewall can prevent direct reachability; the UI
+must detect that accurately and offer supported remote-access choices rather than
+pretend discovery makes the network reachable.
+
+Existing draft Unified #2525 / client #126 supply useful installation identity,
+pairing and route verification. Their peer listener is Linux IPv4, uses an exact
+saved interface/address and serves peer APIs, not the PWA. Their manual temporary
+Avahi discovery and pinned peer certificate do not satisfy this new consumer
+networking requirement. Extend the canonical implementation; do not introduce a
+second peer/grant ledger or claim its existing test as DHCP acceptance.
+
+For supplied domains, private/enterprise CAs and reverse proxies, preserve exact
+origins and verified HTTPS through the proxy to Unified. Tailscale is optional.
+For WSL, configure reachability from Windows and trust in the Windows browser,
+not only inside Linux. Distinguish startup at sign-in from always-on unattended
+operation and behavior when the WSL distribution is stopped.
+
+### Connecting a browser on another computer
+
+Accepted consumer direction, November 28: a Windows-hosted PWA must be easy to
+open in Edge on a Mac, and a Mac-hosted PWA must be equally easy to open on
+Windows. Installing the host's certificate on its own computer does not complete
+that journey. The receiving computer must establish trust too.
+
+The native app and a small, separately installable connection helper share one
+flow: choose the named host, confirm it against the originating host, accept the
+ordinary operating-system connection prompt, then open the PWA. A PWA-only user
+can use the helper without installing another host or the companion experience.
+The ordinary flow has no terminal commands, certificate-file selection, Keychain
+navigation, thumbprint copying or requests to bypass browser warnings. A system
+authentication prompt remains the operating system's own interaction; declining
+it leaves setup incomplete and retryable.
+
+The host supplies public root/server certificates, its existing installation ID
+and stable HTTPS origin. The helper authenticates that offer through the user's
+host-confirmation flow before touching a trust store. Discovery labels and a
+digest carried inside the same downloaded offer are not that confirmation. No
+private key or browser sign-in credential is transferred. Trust installation and
+browser sign-in are distinct steps. Connection records retain the exact trusted
+root so Forget can target that certificate, with shared-use accounting, instead
+of deleting certificates by display name.
+
+Consumer roots are constrained to the installation's names. The receiving Mac
+adds per-user SSL trust for the stable hostname; Windows uses the person's own
+root store and its native confirmation. Existing Windows key-less identities and
+their replacement rules remain intact. POSIX leaf renewal preserves the root and
+stable names. A replacement root needs a fresh verified connection flow. Name or
+DHCP changes alone must not ask the person to install another certificate.
+
+The current implementation provides offer validation, verified TLS reachability,
+and native trust-call seams. It does not yet provide signed helper downloads,
+the confirmation UI, discovery, saved connection ownership/Forget, or qualified
+native browser acceptance. Unit tests of OS decisions are not native acceptance.
+
+## Implementation status
+
+The initial change supplies build-time host assembly, unchanged desktop
+composition, complete-payload validation/staging and new-installation HTTPS
+preparation. These are preparation mechanisms and are not wired into released
+installers or existing host update activation. HTTPS preparation reports that it
+has not installed OS trust or enabled discovery. Its prepared configuration uses
+wildcard listeners plus localhost and a stable installation-name origin/certificate.
+That name is not discoverable until discovery is implemented. It refuses to overwrite an
+existing nonconsumer host configuration.
+
+Remaining delivery work, in order:
+
+1. Materialize and qualify the actual app plus standard Work/module/source/tool
+   closure; produce native-platform payloads and test first real worker startup.
+2. Wire payload staging into the existing updater, preserving component choices,
+   activation, rollback and active work. Publish payloads with ordinary releases.
+3. Implement native host setup, browser trust and certificate renewal on all
+   supported targets, including headless and WSL service lifecycle.
+4. Extend canonical discovery/listener/client handling for changing routes,
+   automatic known-host rediscovery and browser-trusted stable origins.
+5. Wire full-client first run and package composition in the Mac/Windows owners;
+   complete signing, distribution, update and uninstall journeys.
+
+Acceptance uses clean machines with PyPI and files.pythonhosted.org blocked:
+install, first chat, host update, packaged capability update, failed-update
+recovery, companion/client-only/host-only combinations and uninstall preserving
+user data. Network acceptance changes DHCP leases and interfaces while work and
+saved sends exist, disables Tailscale without losing localhost, exercises LAN and
+reverse-proxy access, and verifies renewal in real browsers. Source tests and
+synthetic packages are recorded separately from these end-user journeys.
