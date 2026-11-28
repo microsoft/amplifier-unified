@@ -1327,7 +1327,7 @@ def test_offline_preflight_does_not_run_import_or_independent_install_probes():
     ('full', []),
     ('inline-chat-card', ['tests/test_chat_references.py']),
     ('model-request-recovery', ['tests/test_request_recovery.py', 'tests/test_prompt_completion_scope.py', 'tests/test_provider_capture_production.py']),
-    ('uncounted-rebuild-journal', ['tests/test_uncounted_rebuild_journal.py', 'tests/test_context_continuity.py']),
+    ('uncounted-rebuild-journal', ['tests/test_uncounted_rebuild_journal.py', 'tests/test_context_continuity.py', 'tests/test_model_change_failure.py']),
     ('queued-configuration', ['tests/test_queued_configuration_boundary.py', 'tests/test_configuration_recovery_ui.py']),
     ('security-redaction', ['tests/test_agent_state.py', 'tests/test_provider_environment.py', 'tests/test_runtime_controls.py']),
     ('patch-placement-recovery', ['tests/test_patch_placement_recovery.py', 'tests/test_file_source_guard.py', 'tests/test_file_source_native_children.py', 'tests/test_workspace_writer_modules.py']),

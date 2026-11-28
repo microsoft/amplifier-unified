@@ -19,7 +19,7 @@ _GROUPS = (
      "Amplifier saved part of this chat's preparation for the new model.",
      "This message reached its limit of new summary calls. Send a new message to continue from the saved work. Or select the previous model and connection, then send a new message."),
     (("uncounted_rebuild_save_unconfirmed",),
-     "Amplifier could not confirm that a preparation result was saved.",
+     "Amplifier could not confirm that its preparation work was saved.",
      "Send a new message to continue. Amplifier uses saved results where it can. A call with no saved result may be sent again and counted twice. Or select the previous model and connection, then send a new message."),
     (("uncounted_rebuild_changed",),
      "The saved preparation no longer matches this chat.",

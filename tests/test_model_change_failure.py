@@ -536,6 +536,7 @@ async def test_real_manager_model_change_lifecycle(tmp_path, monkeypatch, overla
                 session = app._session(session["id"])
                 assert session["selection"] == target and not session.get("pendingModelSelection")
         failed.clear()
+        ended.clear()
         result = await manager.send(session, "Continue with the selected model.", "fresh", emit)
         assert result["accepted"] is True
         replacement = remember(manager)
@@ -546,7 +547,8 @@ async def test_real_manager_model_change_lifecycle(tmp_path, monkeypatch, overla
             await asyncio.wait_for(ended.wait(), 20)
             terminal, detail = notice()
             assert terminal["input_ids"] == ["fresh"]
-            assert detail["code"] == ("uncounted_rebuild_paused" if journal_capable else "summary_work_paused")
+            assert detail.get("code") == ("uncounted_rebuild_paused" if journal_capable else "summary_work_paused"), json.dumps([
+                data for kind, data in events if kind in {"runtime.error", "runtime.generation"}][-4:])
             assert ("Send a new message" in detail["guidance"] if journal_capable
                     else "Some new summary work may need to be done again." in detail["guidance"])
             assert "Completed summary progress is saved." not in detail["guidance"]
@@ -556,7 +558,9 @@ async def test_real_manager_model_change_lifecycle(tmp_path, monkeypatch, overla
             failure_wait = asyncio.create_task(failed.wait())
             try:
                 await asyncio.wait_for(asyncio.wait({completion, failure_wait}, return_when=asyncio.FIRST_COMPLETED), 30)
-                assert finished.is_set(), notice()[1]
+                if not finished.is_set():
+                    await asyncio.wait_for(ended.wait(), 20)
+                assert finished.is_set(), [data for kind, data in events if kind in {"runtime.error", "runtime.generation"}][-5:]
             finally:
                 completion.cancel()
                 failure_wait.cancel()
@@ -746,8 +750,14 @@ async def test_picker_change_preserves_original_failure_or_prepares_transition(t
             # messages, checkpoint and selected B, not a cleared checkpoint.
             interrupted_hashes = []
             for phase in ("fresh", "summary-interrupted", "after-interruption"):
+                # The completed-rebuild case is independent of the interrupted
+                # job. The latter two phases share exactly one saved journal.
+                directory = tmp_path / ("native" if phase == "fresh" else "interrupted")
+                if phase == "summary-interrupted":
+                    directory.mkdir()
+                    (directory / "context-checkpoint.json").write_bytes(original)
                 before = (len(wire.summaries), len(wire.completions), wire.effects)
-                async with ordinary_recovery_case(tmp_path / "native", wire, canonical, live=True,
+                async with ordinary_recovery_case(directory, wire, canonical, live=True,
                     selection=target, provider_config={"base_url": "https://offline.invalid/v1"}) as cold:
                     cold.raw.request_budget = None
                     cold.raw.supports_native_compaction = lambda: False
@@ -771,7 +781,9 @@ async def test_picker_change_preserves_original_failure_or_prepares_transition(t
                             cold_errors.append({"type": type(error).__name__, "code": getattr(error, "code", None)})
                             raise
                     coord.register_capability("context.request_retention", observe_cold_retention)
-                    await cold.controls.perform("provider.select", {**target, "expectedConnectionKey": "same-account"})
+                    await cold.controls.restore(selection_override={**target, "expectedConnectionKey": "same-account"})
+                    if not cold.controls.selection_revision:
+                        await cold.controls.perform("provider.select", {**target, "expectedConnectionKey": "same-account"})
                     transport = wire.transport
                     requests = []
                     async def observe_original(request):

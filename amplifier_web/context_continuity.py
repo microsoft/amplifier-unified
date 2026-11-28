@@ -382,6 +382,19 @@ class ContextContinuity:
         if self._journal is None:
             try:
                 journal = json.loads(self.recovery_path.read_text(encoding="utf-8"))
+                if (isinstance(journal, dict) and journal.get("version") != 1
+                        and isinstance(journal.get("attempts"), dict) and journal["attempts"]
+                        and journal.get("current") in journal["attempts"]
+                        and all(isinstance(row, dict) and "uncountedVersion" in row
+                                and not row.get("candidateSha256") and not row.get("installedCandidate")
+                                for row in journal["attempts"].values())):
+                    # Only uncounted drafts can be retained without activation.
+                    # Unknown native journals keep their existing hard fence.
+                    retained = copy.deepcopy(journal)
+                    journal = {"version": 1, "current": journal["current"],
+                               "attempts": journal["attempts"], "retainedJournals": [retained]}
+                    for row in journal["attempts"].values():
+                        row["restartRequired"] = True
                 if (journal.get("version") != 1 or not isinstance(journal.get("attempts"), dict)
                         or journal.get("current") not in journal["attempts"]):
                     raise ValueError()

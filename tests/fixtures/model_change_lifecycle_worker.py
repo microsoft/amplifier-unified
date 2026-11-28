@@ -81,6 +81,11 @@ class OfflineWorker(Worker):
         coordinator.register_capability('web.context_transition.input', self.transition_input)
         coordinator.register_capability('web.provider_catalog', {'connectionKeys': {'openai': 'same-account'}})
         await self.controls.restore()
+        if not self.controls.selection_revision:
+            # AppService reopen changes the fixture's host data directory. Real
+            # startup applies its explicit saved root selection there as well.
+            await self.controls.perform('provider.select', {
+                **selection, 'expectedConnectionKey': 'same-account'})
         original_transport = self.wire.transport
 
         async def observe_request(request):
@@ -117,6 +122,7 @@ class OfflineWorker(Worker):
             record['sha256'] = digest({k: v for k, v in record.items() if k != 'sha256'})
             case.adapter.path.write_text(json.dumps(record), encoding='utf-8')
             case.adapter._accepted_record = copy.deepcopy(record)
+            case.adapter.portable.created = None  # Keep this fixture genuinely legacy through retirement.
         elif (DIRECTORY / 'over-call-limit').exists():
             assert case.context.config.get('summary_max_calls', 16) == 16
             await append_recovery_evidence(case.context, ['extra-' + str(i) for i in range(24)])
