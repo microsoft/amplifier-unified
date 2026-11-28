@@ -106,7 +106,13 @@ class PackagedRuntime:
                 parsed = parse_uri(uri)
                 if not parsed.is_file:
                     raise ValueError("Source is not included in the selected release")
-                path = Path(strip_uri_drive_prefix(parsed.path))
+                path_text = parsed.path
+                if uri.startswith("file://"):
+                    address = urlsplit(uri)
+                    if address.netloc not in {"", "localhost"}:
+                        raise ValueError("Packaged file sources cannot name a remote authority")
+                    path_text = unquote(address.path)
+                path = Path(strip_uri_drive_prefix(path_text))
                 if not path.is_absolute():
                     path = Path(base_path) / path
                 if parsed.subpath:

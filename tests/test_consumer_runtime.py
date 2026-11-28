@@ -176,6 +176,10 @@ async def test_foundation_prepares_root_and_child_from_relocated_snapshot_withou
             activator = ModuleActivator(cache_dir=tmp_path / "cache", strict=True, install_deps=False)
             active = await activator.activate("packaged-example", uri)
             assert (active / "packaged_example/__init__.py").read_text().startswith("VALUE")
+            # Native installation roots commonly contain spaces. The source
+            # producer uses Path.as_uri(), whose escaping must survive moves.
+            relocated = await SimpleSourceResolver().resolve((active / "bundle.md").as_uri())
+            assert relocated.active_path == active / "bundle.md"
             async def child():
                 selected = await SimpleSourceResolver().resolve(uri + "#subdirectory=packaged_example")
                 assert selected.source_root == active
