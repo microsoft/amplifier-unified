@@ -21,7 +21,10 @@ def doctor(home):
     from .host_dependencies import MissingHostDependency, require_uv, tool_path
     import shutil
     try:
-        require_uv()
+        if sys.platform == 'win32':
+            require_uv(home)
+        else:
+            require_uv()
         checks.append({'ok': True, 'message': 'Setup helper is available'})
     except MissingHostDependency as error:
         checks.append({'ok': False, 'message': str(error)})

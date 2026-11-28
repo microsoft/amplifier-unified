@@ -1,6 +1,6 @@
 """Locate installation helpers in terminals and background services.
 
-Only standard per-user/platform executable directories supplement PATH. Never
+Use setup's own Windows helper, or the existing terminal/service search. Never
 search a workspace, read shell startup files, or resolve dispatcher symlinks.
 """
 import os
@@ -57,7 +57,16 @@ def prepare_environment():
         os.environ.setdefault('NoDefaultCurrentDirectoryInExePath', '1')
 
 
-def require_uv():
+def require_uv(home=None):
+    # The consumer launcher gives its host this same fixed helper before PATH
+    # (windows_consumer.installation/environment). A new terminal lacks that
+    # process-only PATH. Like private_shell, adopt it only for a marked install.
+    home = home or os.environ.get('AMPLIFIER_WEB_HOME')
+    if sys.platform == 'win32' and home:
+        root = Path(home).parent
+        helper = root / 'uv' / 'uv.exe'
+        if (root / 'consumer-install.json').is_file() and helper.is_file():
+            return str(helper)
     executable = shutil.which('uv')
     if not executable:
         executable = shutil.which('uv', path=tool_path())

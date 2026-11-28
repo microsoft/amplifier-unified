@@ -17,12 +17,122 @@ UNREADABLE = ("Amplifier could not read the saved sign-in record. "
 
 
 @pytest.fixture
+def setup_helper(tmp_path, monkeypatch):
+    """Setup's layout and a fresh terminal with no uv. No helper is executed."""
+    from amplifier_web import auth, deployment, host_dependencies as tools, tls, windows_cli_path
+    import shutil
+    root = tmp_path / "installed app"
+    home = root / "app"
+    home.mkdir(parents=True)
+    (root / "consumer-install.json").write_text("{}")
+    helper = root / "uv" / "uv.exe"
+    helper.parent.mkdir()
+    helper.write_bytes(b"MZ")
+    monkeypatch.setattr(tools, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(health, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setenv("PATH", "fresh-terminal-path")
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(home))
+    monkeypatch.setattr(shutil, "which", lambda name, **kw: "git.exe" if name == "git" else None)
+    monkeypatch.setattr(deployment, "load_server_config", lambda home: {"tls": {"method": "none"}})
+    monkeypatch.setattr(tls, "ssl_context", lambda *args: None)
+    monkeypatch.setattr(auth, "read_sign_in_key", lambda home: None)
+    monkeypatch.setattr(windows_cli_path, "doctor", lambda home: {"ok": True, "message": "Command is on PATH"})
+    return root, home, helper
+
+
+def test_setup_helper_matches_host_and_doctor_without_a_path_addition(setup_helper, monkeypatch, capsys):
+    from contextlib import nullcontext
+    import os
+    from amplifier_web import application_generations, cli, host_dependencies as tools, windows_consumer, windows_files
+    root, home, helper = setup_helper
+    before = os.environ["PATH"]
+    # The actual launcher environment uses this fixed path, as validated by
+    # windows_consumer.installation. Only the native directory checks are replaced.
+    monkeypatch.setattr(windows_files, "directory", lambda *a, **kw: nullcontext())
+    env = windows_consumer.environment(root, {"uv": str(helper), "git": str(root / "git/cmd/git.exe")})
+    assert env["PATH"].split(os.pathsep)[0] == str(helper.parent)
+    assert tools.require_uv() == str(helper)  # Same reader in the running host.
+    # An explicit data folder must win over a different host's environment.
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(root / "other/app"))
+    assert tools.require_uv(home) == str(helper)
+    assert health.doctor(home)["checks"][0] == {"ok": True, "message": "Setup helper is available"}
+    monkeypatch.setattr(application_generations, "delegate", lambda: None)
+    monkeypatch.setattr(tools, "prepare_environment", lambda: None)
+    monkeypatch.setattr(cli, "_data_dir", lambda path: home)
+    monkeypatch.setattr(sys, "argv", ["amplifier-unified", "--data-dir", str(home), "doctor", "--json"])
+    assert cli.main() is None
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert os.environ["PATH"] == before
+
+
+@pytest.mark.parametrize("missing", ["marker", "helper"])
+def test_missing_setup_helper_still_fails_the_doctor_row(setup_helper, missing):
+    from amplifier_web import host_dependencies as tools
+    root, home, helper = setup_helper
+    (root / "consumer-install.json" if missing == "marker" else helper).unlink()
+    with pytest.raises(tools.MissingHostDependency, match="Run the Amplifier installer again as the same user"):
+        tools.require_uv(home)
+    value = health.doctor(home)
+    assert value["ok"] is False and value["checks"][0]["ok"] is False
+    assert "Run the Amplifier installer again as the same user" in value["checks"][0]["message"]
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux", "darwin"])
+@pytest.mark.parametrize("on_path", [True, False])
+def test_hand_built_and_posix_helper_search_is_unchanged(tmp_path, monkeypatch, platform, on_path):
+    import os
+    import shutil
+    from amplifier_web import host_dependencies as tools
+    home = tmp_path / "app"
+    # Linux/macOS must ignore even a Windows layout. Hand-built Windows has no marker.
+    (tmp_path / "uv").mkdir()
+    (tmp_path / "uv/uv.exe").write_bytes(b"MZ")
+    if platform != "win32":
+        (tmp_path / "consumer-install.json").write_text("{}")
+    monkeypatch.setattr(tools, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(home))
+    monkeypatch.setenv("PATH", "unchanged-path")
+    monkeypatch.setattr(tools, "tool_path", lambda: "old-tool-path")
+    calls = []
+
+    def which(name, **kw):
+        calls.append((name, kw))
+        return "path-uv" if on_path else None
+    monkeypatch.setattr(shutil, "which", which)
+    if on_path:
+        assert tools.require_uv(home) == "path-uv"
+    else:
+        with pytest.raises(tools.MissingHostDependency):
+            tools.require_uv(home)
+    assert calls == [("uv", {})] + ([] if on_path else [("uv", {"path": "old-tool-path"})])
+    assert os.environ["PATH"] == "unchanged-path"
+
+
+def test_native_fixture_uses_only_machine_and_user_registry_path(monkeypatch):
+    from contextlib import nullcontext
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location(
+        "doctor_native_fixture", Path(__file__).parent / "fixtures/windows_start_again_native.py")
+    native = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(native)
+    values = {1: (r"%SystemRoot%\System32;C:\machine", 2),
+              2: (r"%USERPROFILE%\bin;C:\user", 2)}
+    monkeypatch.setitem(sys.modules, "winreg", SimpleNamespace(
+        HKEY_LOCAL_MACHINE=1, HKEY_CURRENT_USER=2, REG_SZ=1, REG_EXPAND_SZ=2,
+        OpenKey=lambda hive, path: nullcontext(hive), QueryValueEx=lambda hive, name: values[hive]))
+    env = {"Path": "old process path", "SystemRoot": r"C:\Windows", "USERPROFILE": r"C:\MadeUp"}
+    assert native.registry_terminal_path(env) == r"C:\Windows\System32;C:\machine;C:\MadeUp\bin;C:\user"
+    assert env["Path"] == "old process path"
+
+
+@pytest.fixture
 def doctor_home(tmp_path, monkeypatch):
     from amplifier_web import auth, deployment, host_dependencies, tls, windows_cli_path
     import shutil
     state = {"record": None, "signedOut": 0, "tlsError": None}
     monkeypatch.setattr(health, "sys", SimpleNamespace(platform="win32", stdout=sys.stdout))
-    monkeypatch.setattr(host_dependencies, "require_uv", lambda: "uv.exe")
+    monkeypatch.setattr(host_dependencies, "require_uv", lambda home=None: "uv.exe")
     monkeypatch.setattr(shutil, "which", lambda *a, **kw: "git.exe")
     monkeypatch.setattr(deployment, "load_server_config", lambda home: {"tls": {"method": "ca"}})
     monkeypatch.setattr(windows_cli_path, "doctor", lambda home: {"ok": True, "message": "Command is on PATH"})

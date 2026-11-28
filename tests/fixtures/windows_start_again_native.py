@@ -368,11 +368,37 @@ def fresh_user_environment():
         assert user.CreateEnvironmentBlock(C.byref(block), token, False)
         try:
             text = C.cast(block, C.POINTER(C.c_wchar))
-            return environment_values(text)
+            env = environment_values(text)
+            # Use only the two saved PATH values of a new terminal, not the
+            # launcher's or this workflow's process PATH.
+            path_name = next(name for name in env if name.casefold() == "path")
+            env[path_name] = registry_terminal_path(env)
+            return env
         finally:
             user.DestroyEnvironmentBlock(block)
     finally:
         kernel.CloseHandle(token)
+
+
+def registry_terminal_path(env):
+    """Machine Path, then user Path. Read only; expand with the fresh environment."""
+    import re
+    import winreg
+    values = {name.casefold(): value for name, value in env.items()}
+    parts = []
+    for hive, name in ((winreg.HKEY_LOCAL_MACHINE,
+                        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                       (winreg.HKEY_CURRENT_USER, "Environment")):
+        try:
+            with winreg.OpenKey(hive, name) as key:
+                value, kind = winreg.QueryValueEx(key, "Path")
+        except FileNotFoundError:
+            continue
+        assert isinstance(value, str) and kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ)
+        if kind == winreg.REG_EXPAND_SZ:
+            value = re.sub(r"%([^%]+)%", lambda match: values.get(match[1].casefold(), match[0]), value)
+        parts.append(value)
+    return ";".join(parts)
 
 
 def command_path_proof(root, *, phase="first setup"):
@@ -439,13 +465,13 @@ def command_path_proof(root, *, phase="first setup"):
     assert windows_cli_path.doctor(home)["ok"] is True
     # Do not let the workflow's UTF-8 setting hide a Windows pipe failure.
     doctor_env = {**env, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252:strict"}
-    # The fresh runner environment omits setup's private uv folder. Supply the
-    # real helper for the healthy case, without changing the runner's user PATH
-    # or weakening doctor's missing-helper failure.
+    # The command must find setup's own helper, not rely on the test adding it.
     assert (root / "uv/uv.exe").is_file()
     path_name = next(name for name in doctor_env if name.casefold() == "path")
-    doctor_env[path_name] = str(root / "uv") + os.pathsep + doctor_env[path_name]
-    print("DOCTOR: test PATH includes setup's real private uv; no user PATH change", flush=True)
+    assert doctor_env[path_name] == registry_terminal_path(env)
+    assert str(root / "uv").casefold() not in doctor_env[path_name].casefold().split(";")
+    proof["doctorPath"] = "PASS: doctor used machine Path plus user Path from the registry; no folder added"
+    print(f"{phase}: {proof['doctorPath']}", flush=True)
     diagnostic = execute([cmd, "/d", "/c", "amplifier-unified doctor"], env=doctor_env, cwd=root)
     rows = ("Setup helper is available", "Component download support is available", "Settings are valid",
             "Command folder is on your user PATH.", "No Amplifier password is set.",

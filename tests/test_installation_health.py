@@ -37,7 +37,7 @@ def test_windows_doctor_does_not_try_pam_or_advise_linux_package_manager(tmp_pat
     import builtins
     import shutil
     monkeypatch.setattr(health.sys, "platform", "win32")
-    monkeypatch.setattr(host_dependencies, "require_uv", lambda: "uv.exe")
+    monkeypatch.setattr(host_dependencies, "require_uv", lambda home=None: "uv.exe")
     monkeypatch.setattr(shutil, "which", lambda *a, **kw: None)
     monkeypatch.setattr(deployment, "load_server_config", lambda root: {"tls": {"method": "none"}})
     monkeypatch.setattr(tls, "ssl_context", lambda *args: None)

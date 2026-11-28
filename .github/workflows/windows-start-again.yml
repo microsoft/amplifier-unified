@@ -21,6 +21,7 @@ on:
       - amplifier_web/installation_health.py
       - amplifier_web/cli.py
       - amplifier_web/tls.py
+      - amplifier_web/host_dependencies.py
       - tests/test_windows_doctor.py
       - amplifier_web/windows_uninstall.py
       - tests/test_windows_cli_path.py
