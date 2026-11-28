@@ -375,7 +375,7 @@ def fresh_user_environment():
         kernel.CloseHandle(token)
 
 
-def command_path_proof(root):
+def command_path_proof(root, *, phase="first setup"):
     """Real new cmd, Windows PowerShell, PowerShell 7 and Git Bash processes."""
     import ntpath
     from amplifier_web import windows_cli_path
@@ -407,9 +407,14 @@ def command_path_proof(root):
         assert result["exitCode"] == 0 and expected.lower() in result["stdout"].lower(), result
         assert "usage:" in result["stdout"], result
         proof[name] = f"PASS: new {name} found the stable command; --help returned 0"
+        failed = execute([ps, "-NoProfile", "-NonInteractive", "-Command",
+            "amplifier-unified config get CLI_PATH_missing_setting; exit $LASTEXITCODE"], env=env, cwd=root)
+        direct = cli(root, "config", "get", "CLI_PATH_missing_setting")
+        assert direct["exitCode"] != 0 and failed["exitCode"] == direct["exitCode"], (direct, failed)
+        proof[name + "Failure"] = f"PASS: {name} kept the failing command's nonzero $LASTEXITCODE"
     # A missing setting returns a known nonzero status. Compare stderr to the
     # real executable to prove exact argument text and status, not just a launch.
-    for argument in ('CLI space "quoted"', "CLI 100% ! ^ & text"):
+    for argument in ('CLI space "quoted"', "CLI 100% ! ^ & text", ""):
         print("CLI PATH: compare arguments and failure status", flush=True)
         direct = execute([root / "tools/amplifier-unified/Scripts/amplifier-unified.exe",
             "--data-dir", home, "config", "get", argument], env=env, cwd=root)
@@ -420,7 +425,7 @@ def command_path_proof(root):
                       env=env, cwd=root)
         assert direct["exitCode"] != 0 and via["exitCode"] == direct["exitCode"], (direct, via)
         assert via["stdout"] == direct["stdout"] and via["stderr"] == direct["stderr"], (direct, via)
-    proof["argumentsAndExit"] = "PASS: spaces, quotes, %, !, ^ and &; failure output and exit code unchanged"
+    proof["argumentsAndExit"] = "PASS: empty argument, spaces, quotes, %, !, ^ and &; failure output and exit code unchanged"
     # The saved, non-default data folder must be the one the bare command reads.
     expected_port = cli(root, "config", "get", "port")
     actual_port = execute([cmd, "/d", "/c", "amplifier-unified config get port"], env=env, cwd=root)
@@ -430,13 +435,13 @@ def command_path_proof(root):
         'export PATH="$(cygpath -u "$CLI_BIN"):$PATH"; amplifier-unified --help'],
         env={**env, "CLI_BIN": str(home / "bin")}, cwd=root)
     assert bash["exitCode"] == 0 and "usage:" in bash["stdout"], bash
-    proof["GitBash"] = "PASS: Git Bash ran the extensionless command; --help returned 0"
+    proof["GitBash"] = "PASS: Git Bash with the command folder prepended to PATH ran --help and returned 0"
     assert windows_cli_path.doctor(home)["ok"] is True
     diagnostic = execute([cmd, "/d", "/c", "amplifier-unified doctor"], env=env, cwd=root)
     assert "Command folder is on your user PATH." in diagnostic["stdout"], diagnostic
     proof["doctor"] = "PASS: the public doctor command reported the command folder on user PATH"
     for line in proof.values():
-        print(line, flush=True)
+        print(f"{phase}: {line}", flush=True)
     return proof
 
 
@@ -594,6 +599,7 @@ def run():
             assert entries["exitCode"] == 0 and shell.listed(root), entries
             folder = Path(json.loads((root / shell.FILE).read_text())["folder"])
             assert {child.name for child in folder.iterdir()} == set(shell.LINKS)
+            report["commandPathAfterSetup"] = command_path_proof(root, phase="second setup")
             passed(6, entries=entries, shortcuts=4, listed=True)
 
             begin(7)
@@ -641,6 +647,9 @@ def run():
             removed = uninstall(root, notices)
             assert kept_folder_question(notices), notices
             assert removed["ok"] and not windows_service.managed(home) and not shell.listed(root)
+            with windows_cli_path.environment() as (handle, _):
+                assert windows_cli_path._read(handle) == original_path
+            print("PASS: second uninstall restored the original user Path and type exactly", flush=True)
             assert not cli(root, "service", "status", "--json")["json"].get("responding", False)
             assert not asyncio.run(listener_answers(home)), "The final HTTPS listener still answers"
             # The cleanup step removes this Python environment after it exits.
@@ -683,6 +692,7 @@ def cleanup():
     if python.exists():
         result = execute([python, "-I", "-B", Path(__file__), "cleanup"], timeout=180)
         save("cleanup.json", result)
+        print(result["stdout"], end="", flush=True)
         if result["exitCode"]:
             return False
     remove_tree(root)

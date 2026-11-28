@@ -975,7 +975,7 @@ def integrate(root):
         from .windows_consumer_shell import install
         result = install(root, value["version"])
         from .windows_cli_path import ensure
-        ensure(root / "app")
+        ensure(root / "app", setup=True)
         return result
 
 

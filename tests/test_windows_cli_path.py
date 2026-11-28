@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 from types import SimpleNamespace
 
@@ -94,7 +95,9 @@ def model(tmp_path, monkeypatch):
     home = tmp_path / "app"
     home.mkdir()
     state = SimpleNamespace(home=home, value="%TOOLS%\\bin;;C:\\other;",
-                            kind=2, writes=[], broadcasts=0, fail=None, conflict=False)
+                            kind=2, writes=[], broadcasts=0, fail=None, conflict=False,
+                            external_edit=False, signals=[])
+    monkeypatch.setattr(signal, "signal", lambda *args: state.signals.append(args))
     monkeypatch.setattr(commands.sys, "platform", "win32")
     monkeypatch.setattr(commands.sys, "prefix", str(tmp_path / "tools/amplifier-unified"))
     monkeypatch.setattr(windows_files, "address", Path)
@@ -128,7 +131,7 @@ def model(tmp_path, monkeypatch):
             state.writes.append(pending[-1])
         state.pending = pending
         yield state, commit
-        if not pending:
+        if not pending and not state.external_edit:
             assert (state.value, state.kind) == before
     monkeypatch.setattr(commands, "environment", environment)
     monkeypatch.setattr(commands, "_read", lambda handle: (state.value, state.kind))
@@ -160,11 +163,41 @@ def test_once_then_exact_uninstall_restores_absent_empty_text_and_type(model, be
     assert len(model.writes) == 2
 
 
-def test_manual_removal_is_not_undone_at_later_start(model):
+@pytest.mark.parametrize("state", ["added", "present"])
+def test_manual_removal_is_not_undone_by_setup_or_later_start(model, state):
+    if state == "present":
+        model.value += ";" + str(model.home / "bin")
     commands.ensure(model.home)
+    assert model.record()["state"] == state
+    writes = len(model.writes)
     model.value = "C:\\the-person-removed-it;"
     commands.ensure(model.home)
-    assert model.value == "C:\\the-person-removed-it;" and len(model.writes) == 1
+    commands.ensure(model.home, setup=True)
+    assert model.value == "C:\\the-person-removed-it;" and len(model.writes) == writes
+
+
+@pytest.mark.parametrize("before,kind", [(None, 2), ("", 1), ("", 2), ("C:\\a;;C:\\b;", 1)])
+def test_setup_readds_after_own_uninstall_but_host_start_does_not(model, before, kind):
+    model.value, model.kind = before, kind
+    commands.ensure(model.home, setup=True)
+    commands.remove(model.home)
+    assert (model.value, model.kind) == (before, kind)
+    assert model.record()["state"] == "removed" and len(model.writes) == 2
+    commands.ensure(model.home)
+    assert (model.value, model.kind) == (before, kind) and len(model.writes) == 2
+    # A second setup must record its own baseline, not reuse the first addition.
+    second_before, second_kind = "C:\\changed;;%TOOLS%\\bin;", 3 - kind
+    model.value, model.kind = second_before, second_kind
+    commands.ensure(model.home, setup=True)
+    row = model.record()
+    assert row["state"] == "added" and row["before"] == second_before and row["kind"] == second_kind
+    assert model.value == row["after"] == second_before + ";" + str(model.home / "bin")
+    commands.ensure(model.home, setup=True)
+    commands.ensure(model.home)
+    assert len(model.writes) == 3
+    commands.remove(model.home)
+    assert (model.value, model.kind) == (second_before, second_kind)
+    assert model.record()["state"] == "removed" and len(model.writes) == 4
 
 
 def test_preexisting_entry_is_not_owned_or_removed(model):
@@ -201,16 +234,27 @@ def test_duplicates_or_changed_spelling_are_not_deleted(model):
 
 @pytest.mark.parametrize("error", [PermissionError("refused"), OSError("full"), RuntimeError("unavailable")])
 def test_registry_failure_never_stops_start_and_is_not_replayed(model, error, monkeypatch):
-    from amplifier_web import cli, reset
+    from amplifier_web import cli, reset, source_store_repair
     model.fail = error
+    reached = []
+    monkeypatch.setattr(reset, "repair_lock", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(source_store_repair, "at_host_start", lambda *a: None)
+    monkeypatch.setattr(cli, "_serve_unlocked", lambda *a, **kw: reached.append(True))
+    cli._serve(SimpleNamespace(), model.home, task_runner=object())
+    assert reached == [True] and model.writes == [] and model.record()["state"] == "adding"
+    model.fail = None
+    cli._serve(SimpleNamespace(), model.home, task_runner=object())
+    commands.ensure(model.home, setup=True)
+    assert reached == [True, True] and model.writes == []
+
+
+def test_plain_serve_never_adds_a_command_folder_or_path_entry(model, monkeypatch):
+    from amplifier_web import cli, reset
     reached = []
     monkeypatch.setattr(reset, "repair_lock", lambda *a, **kw: nullcontext())
     monkeypatch.setattr(cli, "_serve_unlocked", lambda *a, **kw: reached.append(True))
     cli._serve(SimpleNamespace(), model.home)
-    assert reached == [True] and model.writes == [] and model.record()["state"] == "adding"
-    model.fail = None
-    cli._serve(SimpleNamespace(), model.home)
-    assert reached == [True, True] and model.writes == []
+    assert reached == [True] and model.writes == [] and not list(model.home.iterdir())
 
 
 def test_commit_conflict_does_not_overwrite_another_writer(model):
@@ -218,6 +262,26 @@ def test_commit_conflict_does_not_overwrite_another_writer(model):
     model.conflict = True
     commands.ensure(model.home)
     assert model.value == before and model.writes == []
+
+
+@pytest.mark.parametrize("change", ["text", "type"])
+def test_registry_reread_after_private_save_preserves_another_writer(model, monkeypatch, change):
+    save = commands._save
+    expected = (model.value + ";C:\\another-program", model.kind) if change == "text" else (model.value, 1)
+    def concurrent_save(home, row):
+        save(home, row)
+        if row["state"] == "adding":
+            model.value, model.kind = expected
+            model.external_edit = True
+    monkeypatch.setattr(commands, "_save", concurrent_save)
+    commands.ensure(model.home)
+    assert (model.value, model.kind) == expected and model.writes == []
+    assert model.record()["state"] == "files"
+    monkeypatch.setattr(commands, "_save", save)
+    commands.ensure(model.home)
+    assert model.value == expected[0] + ";" + str(model.home / "bin")
+    commands.remove(model.home)
+    assert (model.value, model.kind) == expected
 
 
 def test_private_record_failure_precedes_any_path_change(model, monkeypatch):
@@ -378,6 +442,52 @@ def test_dispatch_selects_active_version_at_call_time_and_waits(model, monkeypat
     prefix = target["prefix"] if selected else bootstrap
     assert called == [[str(prefix / "Scripts/amplifier-unified.exe"), "--data-dir",
                        str(model.home), 'space "quotes"', "100% ! ^ &"]]
+
+
+def test_dispatch_ignores_console_interrupts_before_waiting_and_keeps_child_status(model, monkeypatch):
+    from amplifier_web import application_generations
+    import subprocess
+    monkeypatch.setattr(application_generations, "active", lambda home: None)
+    monkeypatch.setattr(signal, "SIGBREAK", 21, raising=False)
+    monkeypatch.setattr(commands.sys, "argv", ["helper", str(model.home), "serve"])
+    def child(argv):
+        assert model.signals == [(signal.SIGINT, signal.SIG_IGN), (signal.SIGBREAK, signal.SIG_IGN)]
+        return 130
+    monkeypatch.setattr(subprocess, "call", child)
+    with pytest.raises(SystemExit) as ended:
+        exec(commands.DISPATCH, {"__name__": "__main__"})
+    assert ended.value.code == 130
+
+
+def test_design_names_both_registry_guards_without_claiming_all_edits_are_refused():
+    design = " ".join((Path(__file__).parents[1] /
+                       "docs/design/native-windows-installation.md").read_text(encoding="utf-8").split())
+    assert ("A registry transaction makes Amplifier's write fail when another program changes the value "
+            "after that write began. Amplifier reads the value again directly before its write and does "
+            "not write when it changed.") in design
+    assert "Registry transactions refuse a concurrent edit." not in design
+
+
+def test_native_cleanup_prints_childs_exact_path_restoration_proof(tmp_path, monkeypatch, capsys):
+    fixture = Path(__file__).parent / "fixtures/windows_start_again_native.py"
+    spec = importlib.util.spec_from_file_location("cli_cleanup_native_fixture", fixture)
+    native = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(native)
+    root = tmp_path / "start-again-test"
+    python = root / "tools/amplifier-unified/Scripts/python.exe"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    (evidence / "ownership.json").write_text(json.dumps({"root": str(root)}))
+    monkeypatch.setattr(native, "evidence", lambda: evidence)
+    monkeypatch.setattr(native, "shared", lambda: SimpleNamespace(
+        helpers=lambda: SimpleNamespace(canonical_temp=lambda: tmp_path)))
+    proof = "PASS: runner user Path restored exactly, including its type or absence\n"
+    monkeypatch.setattr(native, "execute", lambda *a, **kw: {"exitCode": 0, "stdout": proof})
+    monkeypatch.setattr(native, "remove_tree", lambda path: __import__("shutil").rmtree(path))
+    assert native.cleanup()
+    assert proof in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("valid", [True, False])

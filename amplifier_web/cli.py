@@ -297,7 +297,7 @@ def _windows_roots(data_dir: Path, configured: bool) -> None:
 
 def _serve(args, data_dir: Path, *, task_runner=None) -> None:
     from .reset import repair_lock
-    if sys.platform == "win32":
+    if sys.platform == "win32" and task_runner is not None:
         from .windows_cli_path import ensure
         ensure(data_dir)
     if task_runner is not None:

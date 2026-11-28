@@ -1,7 +1,7 @@
 """Small per-installation commands and one opt-out-respecting user PATH addition.
 
-Only HKCU is used. Registry transactions refuse concurrent edits rather than
-overwriting them. All entry points are best effort; none can fail its caller.
+Only HKCU is used. A final read and a registry transaction guard the write.
+All entry points are best effort; none can fail its caller.
 """
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ DISPATCH = """\
 import subprocess
 import sys
 import json
+import signal
 from pathlib import Path
 from amplifier_web import __version__
 from amplifier_web import application_generations as generations
@@ -53,6 +54,9 @@ if (target and target.get('bootstrap') == generations.bootstrap_identity(prefix)
             raise ValueError('Active app packages changed; its generation was preserved')
     prefix = target['prefix']
 executable = prefix / 'Scripts/amplifier-unified.exe'
+for name in ('SIGINT', 'SIGBREAK'):
+    if hasattr(signal, name):
+        signal.signal(getattr(signal, name), signal.SIG_IGN)
 raise SystemExit(subprocess.call([str(executable), '--data-dir', str(home), *sys.argv[2:]]))
 """
 
@@ -228,7 +232,7 @@ def _save(home, row):
     write_private(home / "config/services" / RECORD, json.dumps(row), owned_root=home)
 
 
-def _ensure(home, executable):
+def _ensure(home, executable, *, setup=False):
     from .windows_files import directory
     from .deployment import write_private
     content = scripts(home, executable)
@@ -250,7 +254,7 @@ def _ensure(home, executable):
                 current = None
             if current != raw:
                 write_private(home / "bin" / name, raw, owned_root=home)
-    if row["state"] != "files":
+    if row["state"] != "files" and not (setup and row["state"] == "removed"):
         return  # Includes manual removal and an interrupted/uncertain registry write.
     with environment(write=True) as (handle, commit):
         before, kind = _read(handle)
@@ -259,6 +263,10 @@ def _ensure(home, executable):
                    before=before, kind=kind, after=after)
         _save(home, row)  # Once only, even if the process ends during the registry commit.
         if after is None:
+            return
+        if _read(handle) != (before, kind):
+            row["state"] = "files"  # No write began. A later start/setup may try again.
+            _save(home, row)
             return
         _set(handle, after, kind)
         commit()
@@ -325,9 +333,10 @@ def _bootstrap(home):
     return Path(sys.prefix)
 
 
-def ensure(home):
-    """Setup and host starts bind stable commands; invocation selects the active app."""
-    _best_effort(home, lambda folder: _ensure(folder, _bootstrap(folder) / "Scripts/python.exe"))
+def ensure(home, *, setup=False):
+    """Setup and task host starts bind commands; only setup re-adds after uninstall."""
+    _best_effort(home, lambda folder: _ensure(
+        folder, _bootstrap(folder) / "Scripts/python.exe", setup=setup))
 
 
 def remove(home):

@@ -183,9 +183,10 @@ for PowerShell and cmd.exe, and `amplifier-unified` for Git Bash. A small
 reads the active generation at each call, checks its bootstrap and qualified
 graph, then waits for that app's executable with this installation's
 `--data-dir`. Arguments, standard handles and the exit code pass through.
-Each host start writes the three files only when their content differs.
-Setup uses the same function. A hand-built installation gets it at its first
-host start. No Python or Git executable goes in that folder.
+Each host start from the start-at-sign-in task writes the three files only
+when their content differs. Setup uses the same function. A hand-built
+installation gets it at its first task host start. A plain `serve` adds
+nothing. No Python or Git executable goes in that folder.
 
 Reading the target at each call also covers a rollback to a release from
 before this feature: that old app cannot rewrite the command files. With no
@@ -197,8 +198,12 @@ and its generation reader must remain installed.
 Only the user's `HKCU\Environment\Path` changes. The original text, type,
 order and empty entries stay. A private `config\services\cli-path.json`
 records the one attempt before the registry write. Removing the entry yourself
-opts out; a later start does not put it back. Registry transactions refuse a
-concurrent edit. A setting-change notice has a 100 ms timeout per window.
+opts out; neither setup nor a later start puts it back. Only setup can re-add
+an entry after Amplifier's own uninstall removed it.
+A registry transaction makes Amplifier's write fail when another program
+changes the value after that write began. Amplifier reads the value again
+directly before its write and does not write when it changed.
+A setting-change notice has a 100 ms timeout per window.
 It runs in a daemon thread. The caller waits at most 200 ms for the whole
 notice, so many hung windows cannot hold up the host's start.
 Failures leave the start, setup, update and uninstall result unchanged.
