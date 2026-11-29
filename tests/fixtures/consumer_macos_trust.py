@@ -69,9 +69,9 @@ def main():
               'browserVerified': False, 'osPromptAnswered': False}
     started = time.monotonic()
     try:
-        # Listener readiness precedes the asynchronous LAN announcement. Observe
-        # the real system resolver with a finite startup allowance; never replace
-        # DNS with a fixture hosts entry or bypass the helper's TLS probe.
+        # Observe the real system resolver with a finite startup allowance.
+        # The caller records whether this is native LAN discovery or an explicit
+        # isolated certificate route. Neither bypasses the helper's TLS probe.
         hostname = urlsplit(offer['origin']).hostname
         deadline = time.monotonic() + 30
         attempts = 0
