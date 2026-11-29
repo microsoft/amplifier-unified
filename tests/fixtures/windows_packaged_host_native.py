@@ -132,6 +132,17 @@ def child(root, output, cleanup=False, firewall_group=None):
             native.runtime(root)
             report.update(status='PASS', stage='complete', payloadUnchanged=True)
         finally:
+            # Preserve finite preparation facts before the fixture removes its
+            # synthetic app state. These canonical receipts contain phases and
+            # sanitized failure classes, never account/configuration contents.
+            preparation = []
+            for name in ('install-progress.json', 'install-failure.json'):
+                for path in sorted((home / 'updates').glob('**/' + name))[:8]:
+                    if path.is_file() and path.stat().st_size <= 64 * 1024:
+                        preparation.append({'path': str(path.relative_to(home)),
+                                            'receipt': json.loads(path.read_bytes())})
+            if preparation:
+                save(output / 'preparation-receipts.json', preparation)
             save(output / 'result.json', report)
         return report
 

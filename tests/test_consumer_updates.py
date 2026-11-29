@@ -196,6 +196,28 @@ async def test_serving_observations_hash_once_but_receipt_change_invalidates(tmp
         updates.running_runtime(home)
 
 
+async def test_installation_status_accepts_qualified_app_generation_without_runtime_download(tmp_path, monkeypatch):
+    from amplifier_web import installation_runtime, updates as process_owner
+    home, candidate, rows, _ = await stage(tmp_path)
+    runtime = updates.selected_runtime(candidate["folder"], candidate)
+    for key, value in runtime.environment().items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(updates.sys, "prefix", str(candidate["prefix"]))
+    monkeypatch.setattr(installation_runtime, "_needs_connection", lambda home: True)
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Qualified app generation must not prepare a separate runtime")
+    monkeypatch.setattr(process_owner, "process", forbidden)
+    before = (candidate["folder"] / "validated.json").read_bytes()
+    result = installation_runtime.status(home)
+    assert result == await installation_runtime.prepare(home)
+    assert result["prepared"] and result["packaged"]
+    assert result["revision"] == candidate["revision"]
+    assert result["bundleSha256"] == candidate["consumerBundle"]["manifestSha256"]
+    assert (candidate["folder"] / "validated.json").read_bytes() == before
+    assert process_owner.active_release(home) == {}
+    assert not (home / "runtime").exists()
+
+
 async def test_release_tag_resolution_handles_annotated_tags_without_git():
     seen = []
     async def read(path):

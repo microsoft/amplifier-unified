@@ -35,6 +35,13 @@ def main():
                 item = {'type': kind.__name__, 'detail': str(error)[:500],
                         'file': Path(frame.f_code.co_filename).name,
                         'function': frame.f_code.co_name, 'line': frame.f_lineno}
+                # These commands operate only on this runner's synthetic
+                # installation. The existing process owner already redacts and
+                # bounds stderr; retain its evidence before the fixture removes
+                # the owned installation, rather than losing the actual cause.
+                details = getattr(error, 'local_command_details', None)
+                if isinstance(details, list):
+                    item['commandDetails'] = details[:2]
                 if not observed or item != observed[-1]:
                     observed.append(item)
                     del observed[:-24]
