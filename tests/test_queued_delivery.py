@@ -333,6 +333,42 @@ async def test_queue_rechecks_current_intent_after_async_history_validation(acti
         assert receipt(app, 'first')['delivery'] == 'queued'
 
 
+async def test_new_stop_during_manual_history_check_keeps_already_held_queue(active, monkeypatch):
+    app, runtime, session = active
+    await queued(app)
+    await app.dispatch('conversation.stop', {'sessionId': session['id']})
+    await settle(app)
+    assert session['queuedMessages']['status'] == 'held'
+    before = copy.deepcopy(session['queuedMessages']['items'])
+    initial_stop = session['interruptionRevision']
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = app.history.ensure_loaded
+
+    async def validate(sid, *, hydrate=True):
+        await original(sid, hydrate=hydrate)
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(app.history, 'ensure_loaded', validate)
+    pending = asyncio.create_task(action(app, 'sendNow', itemId='queued-first'))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        await app.dispatch('conversation.stop', {'sessionId': session['id']})
+    finally:
+        release.set()
+    with pytest.raises(AppError, match='waiting messages changed') as refused:
+        await pending
+    await settle(app)
+    assert refused.value.status == 409
+    assert session['interruptionRevision'] > initial_stop
+    assert session['queuedMessages']['status'] == 'held'
+    assert session['queuedMessages']['items'] == before
+    assert receipt(app, 'queued-first')['delivery'] == 'queued'
+    assert not any(row.get('inputId') == 'queued-first' for row in session['messages'])
+    assert runtime.sent == runtime.steered == runtime.started == []
+    assert runtime.stopped == [session['id'], session['id']]
+
+
 async def test_duplicate_completion_cannot_drain_next_item_before_new_generation_observed(active):
     app, runtime, session = active
     await queued(app, 'first')
