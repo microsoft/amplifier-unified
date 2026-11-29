@@ -403,7 +403,7 @@ def assemble(value, *, root, dist, work, github, application_proof, qualificatio
     for path in dist.iterdir():
         shutil.copyfile(path, staged / path.name)
     original_names = {p.name for p in dist.iterdir()}
-    hosts, producers, extras = [], [], []
+    hosts, producers, extras, private_inputs = [], [], [], []
     for row in value['hosts']:
         target = row['target']; folder = work / target
         proof = {'target': target, 'host': github.artifact(UNIFIED, row['host'],
@@ -432,6 +432,13 @@ def assemble(value, *, root, dist, work, github, application_proof, qualificatio
                 qualify_windows(setup / 'windows-consumer-release.json', root=root, work=work, qualification=qualification)
                 for path in [*paths, setup / 'amplifier-unified.exe']:
                     shutil.copyfile(path, staged / path.name)
+                # Preserve the exact bytes compiled by the original Windows
+                # producer for the final publisher's selected-source recheck.
+                # This private evidence is not a public release asset.
+                command_source = Path(windows_consumer_release.COMMAND_SOURCE)
+                (staged / command_source).parent.mkdir()
+                shutil.copyfile(setup / command_source, staged / command_source)
+                private_inputs.append(staged / command_source)
             elif target.startswith('linux-'):
                 setup = folder / 'linux-setup'; installer = load(setup / 'linux-installer.json')
                 name = f'amplifier-unified-{version}-{target}.run'
@@ -454,16 +461,22 @@ def assemble(value, *, root, dist, work, github, application_proof, qualificatio
     receipt['nativeDelivery'] = {'schemaVersion': 1, 'application': application_proof, 'producers': producers, 'assets': extras}
     verify_delivery(staged, receipt, root=root)
     (staged / 'complete-hosts.json').write_text(json.dumps(receipt, indent=2) + '\n')
-    created = []
+    created, created_directories = [], []
     try:
-        paths = [p for p in staged.iterdir() if p.name not in original_names and p.name != 'complete-hosts.json']
-        for path in [*paths, staged / 'complete-hosts.json']:
-            with path.open('rb') as incoming, (dist / path.name).open('xb') as outgoing:
-                created.append(dist / path.name)
+        paths = [p for p in staged.iterdir() if p.is_file() and p.name not in original_names and p.name != 'complete-hosts.json']
+        for path in [*paths, *private_inputs, staged / 'complete-hosts.json']:
+            destination = dist / path.relative_to(staged)
+            if destination.parent != dist:
+                destination.parent.mkdir()
+                created_directories.append(destination.parent)
+            with path.open('rb') as incoming, destination.open('xb') as outgoing:
+                created.append(destination)
                 shutil.copyfileobj(incoming, outgoing)
     except BaseException:
         for path in reversed(created):
             path.unlink()
+        for path in reversed(created_directories):
+            path.rmdir()
         raise
     return receipt
 

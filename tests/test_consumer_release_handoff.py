@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -67,13 +68,14 @@ def application(tmp_path):
 def host(tmp_path, dist, target='linux-x86_64'):
     folder = tmp_path / target; folder.mkdir()
     payload = folder / 'payload'; payload.mkdir()
-    python = payload / 'python/bin/python3.13'; python.parent.mkdir(parents=True)
+    interpreter = 'python/python.exe' if target.startswith('windows-') else 'python/bin/python3.13'
+    python = payload / interpreter; python.parent.mkdir(parents=True)
     python.write_bytes(b'not executed'); python.chmod(0o755)
     manifest = {'schema_version': 1, 'product': 'amplifier-unified', 'version': VERSION,
-                'source': SOURCE, 'target': target, 'python': 'python/bin/python3.13',
+                'source': SOURCE, 'target': target, 'python': interpreter,
                 'build_inputs': {'wheels': [{'name': 'amplifier-unified', 'version': VERSION,
                     'sha256': handoff.sha(dist / f'amplifier_unified-{VERSION}-py3-none-any.whl')}]},
-                'files': [{'path': 'python/bin/python3.13', 'sha256': handoff.sha(python),
+                'files': [{'path': interpreter, 'sha256': handoff.sha(python),
                            'size': python.stat().st_size, 'mode': 0o755}]}
     (payload / 'bundle.json').write_text(json.dumps(manifest))
     archives = folder / 'archive'; archives.mkdir()
@@ -255,6 +257,91 @@ def test_packaged_windows_uses_the_existing_qualification_owner(tmp_path, monkey
     assert handoff.load(report)['qualification']['componentGraph'] == graph
     with pytest.raises(ValueError, match='host/runtime qualification'):
         handoff.qualify_windows(report, root=tmp_path, work=tmp_path, qualification=None)
+
+
+def windows(tmp_path, dist, scripts):
+    import windows_consumer_release as native
+    from amplifier_web.app_component_graph import digest
+    folder, row = host(tmp_path, dist, 'windows-x86_64')
+    setup = folder / 'windows-setup'; setup.mkdir()
+    command = setup / 'amplifier-unified.exe'; command.write_bytes(b'MZ fixture command, never executed')
+    source = native.stage_command_source(scripts, setup)
+    plan = {'schema': 2, 'kind': 'windows-consumer-packaged', 'source': SOURCE, 'version': VERSION,
+            'delivery': {'url': f'https://github.com/microsoft/amplifier-unified/releases/download/v{VERSION}/amplifier-unified-{VERSION}-windows-x86_64.zip',
+                         'sha256': row['sha256'], 'manifestSha256': row['manifestSha256'], 'target': row['target']},
+            'bytes': (folder / 'archive' / f'amplifier-unified-{VERSION}-windows-x86_64.zip').stat().st_size}
+    (setup / native.PLAN).write_bytes(native.consumer_plan(plan))
+    executable = setup / native.names(VERSION); executable.write_bytes(b'MZ fixture setup, never executed')
+    (setup / native.STABLE).write_bytes(executable.read_bytes())
+    graph = [{'name': 'amplifier-unified', 'version': VERSION, 'url': 'https://github.com/' + handoff.UNIFIED, 'revision': SOURCE}]
+    flags = ['ok', 'isolated', 'packageInEnvironment', 'frontendPresent', 'loginAvailable', 'workerImportsAvailable']
+    inputs = native.sources(scripts, consumer=plan, command=command.read_bytes())
+    report = {'schema': 2, 'kind': plan['kind'], 'source': SOURCE, 'version': VERSION,
+              'archiveSha256': row['sha256'], 'manifestSha256': row['manifestSha256'],
+              'planSha256': handoff.sha(setup / native.PLAN), 'commandSourceSha256': handoff.sha(source),
+              'commandSha256': handoff.sha(command),
+              'qualification': {'probe': {**dict.fromkeys(flags, True), 'version': VERSION, 'stage': 'complete'},
+                                'componentGraph': graph, 'componentDigest': digest(graph), 'extras': []},
+              'exe': {'name': executable.name, 'bytes': executable.stat().st_size, 'sha256': handoff.sha(executable)},
+              'buildInputs': {name: {'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()} for name, raw in inputs.items()},
+              'installedPayloadVerified': True, 'signed': False, 'publicAcceptance': False}
+    (setup / native.REPORT).write_text(json.dumps(report))
+    paths = [executable, setup / native.STABLE, setup / native.PLAN, setup / native.REPORT]
+    (setup / native.SUMS).write_text(''.join(f'{handoff.sha(path)}  {path.name}\n' for path in paths))
+    return folder, row
+
+
+@pytest.mark.parametrize('newline', [b'\n', b'\r\n'])
+@pytest.mark.parametrize('failure', ['changed-input', 'missing-input', 'promotion'])
+def test_windows_handoff_retains_canonical_compiler_input_for_final_publisher(tmp_path, monkeypatch, newline, failure):
+    import release_qualification
+    import windows_consumer_release as native
+    from consumer_release_assets import verify
+    scripts = tmp_path / 'producer-scripts'; scripts.mkdir()
+    for name in ['install.ps1', 'windows_bootstrap_native.cs', 'windows_bootstrap_capsule.py',
+                 'windows_private_git.py', 'windows_consumer_command.cs']:
+        canonical = (ROOT / 'scripts' / name).read_text(encoding='utf-8').encode('utf-8')
+        (scripts / name).write_bytes(canonical.replace(b'\n', newline))
+    dist, proof, github = application(tmp_path)
+    folder, row = windows(tmp_path, dist, scripts)
+    github.originals['consumer-host-windows-x86_64'] = folder
+    originals = {p.relative_to(folder).as_posix(): handoff.sha(p) for p in folder.rglob('*') if p.is_file()}
+    # Producer inputs model either Windows CRLF or POSIX LF. The real verifier
+    # runs from this Linux checkout and must retain the exact compiled input.
+    monkeypatch.setattr(release_qualification, 'verify_consumer', lambda *args: None)
+    work = tmp_path / 'native-work'; work.mkdir()
+    root = policy(tmp_path / 'source', ['windows-x86_64'])
+    def assemble():
+        return handoff.assemble(selected('windows-x86_64'), root=root, dist=dist, work=work, github=github,
+                                application_proof=proof, qualification={'evidence': tmp_path, 'candidate': 'fixture', 'receipts': tmp_path})
+    if failure == 'promotion':
+        original_files = {path.name: path.read_bytes() for path in dist.iterdir()}
+        copy = shutil.copyfileobj
+        def fail_private_promotion(incoming, outgoing, *args):
+            if Path(outgoing.name) == dist / native.COMMAND_SOURCE:
+                raise OSError('fixture failure preserving private input')
+            return copy(incoming, outgoing, *args)
+        monkeypatch.setattr(shutil, 'copyfileobj', fail_private_promotion)
+        with pytest.raises(OSError, match='private input'):
+            assemble()
+        assert {path.name: path.read_bytes() for path in dist.iterdir()} == original_files
+        return
+    assemble()
+    assert (dist / native.COMMAND_SOURCE).read_bytes() == (folder / 'windows-setup' / native.COMMAND_SOURCE).read_bytes()
+    assert b'\r\n' not in (dist / native.COMMAND_SOURCE).read_bytes()
+    assert {p.relative_to(folder).as_posix(): handoff.sha(p) for p in folder.rglob('*') if p.is_file()} == originals
+    spec = importlib.util.spec_from_file_location('windows_handoff_publisher', ROOT / 'scripts/release.py')
+    publisher = importlib.util.module_from_spec(spec); spec.loader.exec_module(publisher)
+    published = publisher.consumer_assets(ROOT, dist, VERSION, SOURCE)
+    published += verify(dist, version=VERSION, revision=SOURCE)
+    assert dist / native.COMMAND_SOURCE not in published
+    assert dist / 'amplifier-unified.exe' not in published
+    if failure == 'changed-input':
+        (dist / native.COMMAND_SOURCE).write_bytes(b'changed compiler input')
+    else:
+        (dist / native.COMMAND_SOURCE).unlink()
+    with pytest.raises(ValueError, match='Release command failed'):
+        publisher.consumer_assets(ROOT, dist, VERSION, SOURCE)
 
 
 @pytest.mark.parametrize('change', ['application', 'candidate', 'installer', 'archive'])

@@ -336,6 +336,11 @@ files cannot expand that set. A complete Windows selection skips the older onlin
 job and uses its original packaged setup. Its original component graph still goes
 through the same comparison with this release's qualified host/runtime sources;
 an independently successful native build does not waive a source mismatch.
+The Windows producer compiles a retained UTF-8/LF command source so checkout line
+endings cannot change its compiler digest. The handoff preserves that private
+input unchanged for the final selected-source verification, outside the public
+download set. Earlier receipts retain their original source and byte semantics;
+they are not rewritten to pass the newer verifier.
 Current candidates must never be
 appended to an already published version, including 0.134.2.
 
