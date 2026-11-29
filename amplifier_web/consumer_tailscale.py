@@ -170,7 +170,7 @@ class ConsumerTailscaleRoute:
                 'origin': f"https://{self.selected['name']}:{self.port}" if ready else None,
                 'remoteReachabilityVerified': False}
 
-    def _publish(self):
+    def _apply_origins(self):
         if self.app is None:
             return
         value = self.public()
@@ -188,7 +188,7 @@ class ConsumerTailscaleRoute:
         selected = await self._operation(observe, command, self.families) if command else None
         if selected != self.selected:
             self.selected, self.served, self.expires = selected, None, None
-            self._publish()
+            self._apply_origins()
         if selected is None:
             self.status = 'unavailable'
             return
@@ -200,7 +200,7 @@ class ConsumerTailscaleRoute:
             else:
                 self.served, self.expires = context, expires
                 self.status = 'ready'
-        self._publish()
+        self._apply_origins()
 
     async def _operation(self, function, *args):
         pending = asyncio.create_task(asyncio.to_thread(function, *args))
@@ -226,7 +226,7 @@ class ConsumerTailscaleRoute:
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 self.selected = self.served = self.expires = None
                 self.status = 'unavailable'
-                self._publish()
+                self._apply_origins()
             await asyncio.sleep(POLL_SECONDS)
 
     async def close(self, _app=None):
@@ -239,5 +239,5 @@ class ConsumerTailscaleRoute:
             self.task = None
         self.selected = self.served = self.expires = None
         self.status = 'unavailable'
-        self._publish()
+        self._apply_origins()
         self.context.sni_callback = None

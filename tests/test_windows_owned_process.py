@@ -558,8 +558,11 @@ class LaunchOrderingTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(sys.modules, {
             "msvcrt": SimpleNamespace(get_osfhandle=lambda fd: fd)}))
         self.enterContext(patch.object(jobs.os, "set_handle_inheritable", create=True))
+        # Keep the real constructor on Windows: the bytecode regression below
+        # also starts an actual subprocess after the mocked guard has settled.
         self.enterContext(patch.object(
-            jobs.subprocess, "STARTUPINFO", SimpleNamespace, create=True))
+            jobs.subprocess, "STARTUPINFO",
+            getattr(subprocess, "STARTUPINFO", SimpleNamespace), create=True))
         self.status = self.enterContext(patch.object(
             jobs.WindowsOwnedProcess, "_status", new_callable=AsyncMock))
         self.status.side_effect = [
