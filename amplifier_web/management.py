@@ -400,7 +400,17 @@ class Management:
         finally:
             if not independent:self.lock.release()
 
-    async def list_providers(self,args,command_id):
+    async def refresh_connections(self, session_id):
+        """Authentication events recheck current connections without waking a chat.
+
+        The event's old worker supplies no account verdict: the same scoped list
+        owner resolves today's saved connection before the explicit refresh.
+        Browsers cannot request this through providers.list arguments.
+        """
+        await self.list_providers({'sessionId': session_id, 'refresh': True}, None,
+                                  refresh_models=True)
+
+    async def list_providers(self,args,command_id,*,refresh_models=False):
         """One start and one result publication for a provider catalog read."""
         from .setup import SetupManager
         from .managed_chats import is_managed
@@ -427,7 +437,9 @@ class Management:
             result['configurationTarget']=args.get('configurationTarget')
             result['providersRequestedWorkspace']=args.get('workspace',workspace)
             result['providersLocation']={'kind':'managed' if managed else 'workspace'}
-            await self._provider_list_transition(args,command_id,operation_id,'ready',result=result,revision=revision)
+            accepted=await self._provider_list_transition(args,command_id,operation_id,'ready',result=result,revision=revision)
+            if accepted and refresh_models:
+                await self.warm_providers(manager,workspace,refresh=True)
         except asyncio.CancelledError:
             await self._provider_list_transition(args,command_id,operation_id,'error',error='Provider listing cancelled.')
             raise

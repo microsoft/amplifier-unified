@@ -215,3 +215,44 @@ def test_unknown_custom_source_refreshes_privately_on_adoption_without_cold_publ
     path.write_text(json.dumps(rows))
     assert implementation_identity(tmp_path,'provider-fixture',source)!=before
     assert configuration_key(tmp_path,'provider-fixture',{},source,home=tmp_path)==key
+
+
+async def test_authentication_event_refreshes_current_account_without_waking_chats(catalog):
+    service,calls,_,_=catalog
+    await service.management.refresh_service_catalog()
+    assert calls=={'one':1,'two':1}
+    await service.dispatch('session.create',{'title':'Failed worker chat'})
+    failed=service.state['selectedSessionId']
+    await service.dispatch('session.create',{'title':'Other selected chat'})
+    selected=service.state['selectedSessionId']
+    service._session(selected).update(status='stopped',interruptionRevision=2)
+    manager=SetupManager(service.data_dir,catalog=service.management.provider_catalog)
+    old_key=manager.catalog_key({'id':'one'},service.default_workspace)
+    # The old worker's failure arrives after the person changes accounts. Read
+    # the currently saved identity; never assign that old failure to its catalog.
+    SettingsStore(service.data_dir).update(service.default_workspace,'global',lambda values:
+        values['config']['providers'][0]['config'].update(base_url='https://new-account.invalid'))
+    new_key=manager.catalog_key({'id':'one'},service.default_workspace)
+    assert new_key!=old_key
+    # Complete the normal configuration-change catalog refresh before the old
+    # worker reports its late authentication failure.
+    await service.management.refresh_service_catalog()
+    assert calls=={'one':2,'two':1}
+    await service.on_runtime_event('runtime.error',{
+        'sessionId':failed,'error':'Provider authentication failed'})
+    while service.tasks:
+        await asyncio.gather(*tuple(service.tasks))
+    assert calls=={'one':3,'two':2}
+    assert service.state['selectedSessionId']==selected
+    assert service._session(selected)['status']=='stopped'
+    assert service._session(selected)['interruptionRevision']==2
+    assert not service._session(selected).get('error')
+    assert service._session(failed)['failure']['category']=='authentication'
+    assert new_key in service.state['modelCatalogs']
+    assert old_key not in service.state['modelCatalogs']
+    assert service.state['modelCatalogs'][new_key]['phase']=='ready'
+    assert not service.state['modelCatalogs'][new_key].get('error')
+    assert service.state['actionStatus']['providers.list']['phase']=='ready'
+    # Repeated browser reads, including the old refresh argument, stay passive.
+    await service.management.command('providers.list',{'sessionId':failed,'refresh':True})
+    assert calls=={'one':3,'two':2}
