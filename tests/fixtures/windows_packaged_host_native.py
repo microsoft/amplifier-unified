@@ -135,13 +135,23 @@ def child(root, output, cleanup=False, firewall_group=None):
             from amplifier_web import windows_task_runtime
             try:
                 task, spec = windows_service._read(home)
-                service = {'task': task}
+                service = {'task': {key: value for key, value in task.items() if key != 'xml'}}
                 if spec is not None:
                     service['failure'] = windows_task_runtime.last_failure(spec)
                     try:
                         service['output'] = windows_task_runtime.read_log(spec)
                     except FileNotFoundError:
                         service['output'] = None
+                    # A child can fail before PrivateLog opens. The supervisor
+                    # owns this separate bounded stderr tail; retain it through
+                    # the canonical private reader before removing fixture state.
+                    from amplifier_web.windows_files import directory
+                    with directory(home / 'config/services', owned_root=home, create=False) as private:
+                        for name in ('task-launcher-output.log', 'task-launcher-error.json'):
+                            try:
+                                service[name] = private.read_private(name, limit=128 * 1024).decode('utf-8', 'replace')
+                            except FileNotFoundError:
+                                service[name] = None
                 save(output / 'task-startup.json', service)
             except (OSError, ValueError, RuntimeError) as error:
                 save(output / 'task-startup.json', {'errorType': type(error).__name__, 'detail': str(error)[:500]})
