@@ -149,17 +149,42 @@ def run(args):
     save(output / 'ownership.json', {'root': str(root), 'firewallGroup': group})
     report = {'status': 'FAIL', 'stage': 'preparation', 'root': str(root)}
     installed = False
+    selected = args
+    candidate = None
+    if args.baseline_artifact is not None:
+        # The nominated earlier workflow artifact is kept separate from this
+        # run's exact candidate. Never alter either source/version to fake an upgrade.
+        current_plan = json.loads((args.producer / 'windows-consumer-plan.json').read_bytes())
+        baseline_producer = args.baseline_artifact / 'windows-setup'
+        baseline_plan = json.loads((baseline_producer / 'windows-consumer-plan.json').read_bytes())
+        assert baseline_plan['source'] != current_plan['source']
+        selected = argparse.Namespace(**vars(args))
+        selected.producer = baseline_producer
+        selected.archive = args.baseline_artifact / 'archive' / f"amplifier-unified-{baseline_plan['version']}-windows-x86_64.zip"
+        selected.archive_sha256 = baseline_plan['delivery']['sha256']
+        selected.manifest_sha256 = baseline_plan['delivery']['manifestSha256']
+        candidate = {'source': current_plan['source'], 'version': current_plan['version'],
+                     'delivery': current_plan['delivery'], 'archive': str(args.archive.resolve())}
+        assert candidate['delivery']['sha256'] == args.archive_sha256
+        assert candidate['delivery']['manifestSha256'] == args.manifest_sha256
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        import windows_consumer_release as producer
+        for supplied, plan in ((selected, baseline_plan), (args, current_plan)):
+            producer.verify_packaged(supplied.producer, supplied.archive, plan['source'], plan['version'],
+                archive_sha256=supplied.archive_sha256, manifest_sha256=supplied.manifest_sha256)
+        report['baselineSource'] = baseline_plan['source']
+        report['candidateSource'] = current_plan['source']
     try:
         with helpers.token_user_default_owner():
             for name in ('', 'app', 'shared', 'ownership', 'capture', 'import', 's', 'workspace',
                          'cache', 'python', 'python-bin', 'tools', 'tool-bin', 'temp', 'uv', 'git', 'bin'):
                 with directory(root / name, owned_root=root, create=True):
                     pass
-            stage_archive(args.archive, root / 'host', expected_archive_sha256=args.archive_sha256,
-                          expected_sha256=args.manifest_sha256, target='windows-x86_64')
-            plan = json.loads((args.producer / 'windows-consumer-plan.json').read_bytes())
-            assert plan['delivery']['sha256'] == args.archive_sha256
-            assert plan['delivery']['manifestSha256'] == args.manifest_sha256
+            stage_archive(selected.archive, root / 'host', expected_archive_sha256=selected.archive_sha256,
+                          expected_sha256=selected.manifest_sha256, target='windows-x86_64')
+            plan = json.loads((selected.producer / 'windows-consumer-plan.json').read_bytes())
+            assert plan['delivery']['sha256'] == selected.archive_sha256
+            assert plan['delivery']['manifestSha256'] == selected.manifest_sha256
             assert plan['kind'] == 'windows-consumer-packaged'
             uv = shutil.which('uv')
             assert uv
@@ -169,7 +194,7 @@ def run(args):
             assert (git_root / 'cmd/git.exe').is_file()
             shutil.copytree(git_root, root / 'git', dirs_exist_ok=True)
             command = root / 'bin/amplifier-unified.exe'
-            shutil.copyfile(args.producer / 'amplifier-unified.exe', command)
+            shutil.copyfile(selected.producer / 'amplifier-unified.exe', command)
             write_private(root / 'consumer-install.json', json.dumps({
                 'schema': 2, 'kind': plan['kind'], 'version': plan['version'], 'revision': plan['source'],
                 'delivery': plan['delivery'], 'launcherSha256': hashlib.sha256(command.read_bytes()).hexdigest(),
@@ -184,6 +209,21 @@ def run(args):
                    cwd=root, timeout=1200)
         report['subject'] = json.loads(raw)
         assert report['subject']['status'] == 'PASS'
+        if candidate is not None:
+            report['stage'] = 'two-payload update and rollback'
+            request = output / 'update-candidate.json'
+            save(request, candidate)
+            subject = ROOT / 'tests/fixtures/windows_packaged_update_native.py'
+            staged = json.loads(call([root / 'host/python/python.exe', '-B', '-I', subject,
+                '--root', root, '--evidence', output, '--phase', 'stage', '--candidate', request,
+                '--firewall-group', group], cwd=root, timeout=600))
+            # The baseline interpreter has exited before the real refresh can
+            # move its directory. The candidate interpreter remains in its own
+            # generation throughout both failed and successful transactions.
+            report['update'] = json.loads(call([staged['python'], '-B', '-I', subject,
+                '--root', root, '--evidence', output, '--phase', 'refresh',
+                '--firewall-group', group], cwd=root, timeout=900))
+            assert report['update']['ok'] is True
         report.update(status='PASS', stage='complete')
     finally:
         cleanup = {'taskRemoved': not installed, 'rulesRemoved': False, 'folderRemoved': False}
@@ -221,6 +261,8 @@ def main():
     parser.add_argument('--manifest-sha256')
     parser.add_argument('--producer', type=Path)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--baseline-artifact', type=Path,
+                        help='Earlier nominated workflow artifact directory for distinct-payload update/rollback')
     parser.add_argument('--child', type=Path)
     parser.add_argument('--windows-firewall-group')
     parser.add_argument('--cleanup-child', type=Path)
