@@ -163,12 +163,25 @@ async def test_send_now_receipt_replay_does_not_send_again_after_stop(active, un
     assert session['queuedMessages']['status'] == 'held'
 
 
-async def test_only_root_completion_releases_first_item_with_captured_settings(active):
+@pytest.mark.parametrize('fork', [False, True])
+async def test_only_root_completion_releases_first_item_with_captured_settings(active, fork):
     app, runtime, session = active
     session.update(selection={'instance': 'one', 'model': 'captured'},
                    pendingModelSelection={'instance': 'one', 'model': 'captured'})
-    await queued(app, 'first')
+    if fork:
+        session['forkContext'] = True
+        app._message(session, 'assistant', 'Original fork history')
+        session['messageQuotes'] = {'fork-quote': {'id': 'fork-quote', 'sessionId': session['id'],
+            'role': 'assistant', 'excerpt': 'Original fork history'}}
+        with app.clients.bind('browser'):
+            app.clients.attachments(session).append({'id': 'fork-file', 'name': 'reference.txt'})
+            await queued(app, 'first', replyId='fork-quote', attachmentIds=['fork-file'])
+    else:
+        await queued(app, 'first')
     await queued(app, 'second')
+    if fork:
+        assert all('messages' not in value for value in session['_queuedMessageInputs'].values())
+        app._message(session, 'assistant', 'Later current history')
     session['selection'] = session['pendingModelSelection'] = {'instance': 'two', 'model': 'future'}
     session['nextMessageRevision'] = 1
     await lifecycle(app, 'generation.finished', sessionId='same-child')
@@ -189,6 +202,14 @@ async def test_only_root_completion_releases_first_item_with_captured_settings(a
     captured = runtime.sent[0][0]
     assert captured['selection']['model'] == 'captured'
     assert captured['pendingModelSelection']['model'] == 'captured'
+    if fork:
+        assert captured['forkContext'] is True
+        assert any(row['text'] == 'Original fork history' for row in captured['messages'])
+        assert any(row['text'] == 'Later current history' for row in captured['messages'])
+        sent = next(row for row in captured['messages'] if row.get('inputId') == 'first')
+        assert sent['queuedTurnOnly'] is True
+        assert sent['attachments'] == [{'id': 'fork-file', 'name': 'reference.txt'}]
+        assert sent['replyTo'] == session['messageQuotes']['fork-quote']
     assert session['selection']['model'] == 'future'
     assert [item['id'] for item in session['queuedMessages']['items']] == ['second']
     assert receipt(app, 'first')['delivery'] == 'accepted'

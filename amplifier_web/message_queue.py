@@ -104,7 +104,10 @@ def enqueue(service, session, args, input_id, origin):
         if not attachments:
             raise AppError('Enter a message or attach a file.')
         text = 'Please review the attached files.'
-    captured = copy.deepcopy(_startup_inputs(session))
+    # Queue settings, not one transcript copy per waiting item. A fork's
+    # eventual turn uses its current history, including intervening replies.
+    captured = copy.deepcopy({key: value for key, value in _startup_inputs(session).items()
+                              if key != 'messages'})
     captured.update(queueSource=_source(session), queueOrigin=origin,
                     queueSurfaceInput=copy.deepcopy(service.surface_context.bind_input(session['id'])),
                     queueConfigurationRevision=service.state.get('configurationRevision', 0))
