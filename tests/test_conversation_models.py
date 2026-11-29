@@ -274,3 +274,40 @@ async def test_stop_during_browse_observes_latest_stop_without_waking_chat(app,m
     assert calls==[1,1]
     assert app.state['runtimeControl'][session['id']]['configuration.catalog']['phase']=='ready'
     assert session['status']=='stopped' and session['interruptionRevision']==2 and app.runtime is None
+
+
+@pytest.mark.parametrize('previous_catalog',['absent','stale','current'])
+async def test_browse_failure_identifies_current_settings_and_can_retry(app,monkeypatch,previous_catalog):
+    from amplifier_web import draft_defaults
+    attempts=[]
+    async def resolve(*args,**kwargs):
+        assert kwargs['cache_only'] and not kwargs['refresh']
+        attempts.append(1)
+        if len(attempts)==1:
+            raise OSError('configuration unavailable')
+        return {'providers':[],'catalogs':{}}
+    monkeypatch.setattr(draft_defaults,'resolve_defaults',resolve)
+    session=app._session()
+    session.update(status='stopped',interruptionRevision=2,nextMessageRevision=3,
+                   selection={'instance':'openai','model':'gpt-6.1-sol'})
+    app.state['configurationRevision']=4
+    if previous_catalog!='absent':
+        app.state.setdefault('runtimeControl',{})[session['id']]={'configuration.catalog':{
+            'phase':'ready','configurationRevision':4 if previous_catalog=='current' else 3,
+            'nextMessageRevision':3 if previous_catalog=='current' else 2,
+            'providers':[{'id':'openai','sharedCatalogKey':'old-account'}]}}
+    await request_browse(app.management,session)
+    await asyncio.gather(*app.management.conversation_catalog_requests.values())
+    failed=app.state['runtimeControl'][session['id']]['configuration.catalog']
+    assert failed['phase']=='error'
+    assert failed['configurationRevision']==4 and failed['nextMessageRevision']==3
+    if previous_catalog=='current':
+        assert failed['providers']==[{'id':'openai','sharedCatalogKey':'old-account'}]
+    else:
+        assert 'providers' not in failed  # A failed read does not establish an empty roster.
+    assert session['selection']=={'instance':'openai','model':'gpt-6.1-sol'}
+    await request_browse(app.management,session)
+    await asyncio.gather(*app.management.conversation_catalog_requests.values())
+    resolved=app.state['runtimeControl'][session['id']]['configuration.catalog']
+    assert resolved['phase']=='ready' and resolved['providers']==[] and 'error' not in resolved
+    assert session['status']=='stopped' and session['interruptionRevision']==2 and app.runtime is None
