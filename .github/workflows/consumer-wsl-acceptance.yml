@@ -2,20 +2,25 @@ name: Qualify disposable WSL boot and local HTTPS
 
 on:
   workflow_dispatch:
+    inputs:
+      host_run_id:
+        description: Optional exact Linux x64 candidate run containing the canonical .run installer
+        type: string
+        required: false
   push:
     branches: [feat/consumer-packaged-host-20261128]
     paths:
       - .github/workflows/consumer-wsl-acceptance.yml
-      - tests/fixtures/consumer_wsl_boot.py
       - tests/test_consumer_wsl_boot.py
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   wsl:
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -26,9 +31,21 @@ jobs:
       - name: Observe the runner without changing its optional features
         shell: pwsh
         run: pwsh -NoProfile -File tests/fixtures/wsl_capability.ps1 -Output (Join-Path $env:RUNNER_TEMP 'wsl-capabilities.json')
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.host_run_id != ''
+        with:
+          name: consumer-host-linux-x86_64
+          path: ${{ runner.temp }}/wsl-host-input
+          run-id: ${{ inputs.host_run_id }}
+          github-token: ${{ github.token }}
       - name: Import one task distro, boot, and verify localhost TLS across its restart
         shell: pwsh
-        run: python -B tests/fixtures/consumer_wsl_boot.py --output (Join-Path $env:RUNNER_TEMP 'wsl-boot-evidence')
+        env:
+          HOST_RUN_ID: ${{ inputs.host_run_id }}
+        run: |
+          $extra = @()
+          if ($env:HOST_RUN_ID) { $extra = @('--host-artifact', (Join-Path $env:RUNNER_TEMP 'wsl-host-input')) }
+          python -B tests/fixtures/consumer_wsl_boot.py --output (Join-Path $env:RUNNER_TEMP 'wsl-boot-evidence') @extra
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

@@ -43,7 +43,7 @@ def registered_names(result):
     return {line.strip() for line in text.splitlines() if line.strip()}
 
 
-def main(output):
+def main(output, host_artifact=None):
     if sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise RuntimeError("Use the disposable hosted Windows runner")
     output = Path(output).resolve()
@@ -161,6 +161,10 @@ server.serve_forever()
             process = None
             log_stream.close(); log_stream = None
         report["addressChanged"] = report["observations"][0]["addresses"] != report["observations"][1]["addresses"]
+        if host_artifact is not None:
+            from consumer_wsl_host import qualify
+            report["host"] = qualify(artifact=host_artifact, output=output, distro=distro,
+                                     command=command, linux=linux, python=python, decoded=decoded)
         report["ok"] = True
     except Exception as error:
         report["error"] = type(error).__name__ + ": " + str(error)
@@ -204,4 +208,6 @@ server.serve_forever()
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    raise SystemExit(main(parser.parse_args().output))
+    parser.add_argument("--host-artifact", type=Path, help="Exact Linux x64 candidate artifact containing linux-setup/*.run")
+    args = parser.parse_args()
+    raise SystemExit(main(args.output, args.host_artifact))
