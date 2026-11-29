@@ -16,27 +16,35 @@ import stat
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 REPORT = "windows-defender-scan.json"
 MAX_DETAIL = 16384
 OBSERVE = r"""
 $ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $status=Get-MpComputerStatus
-$platform=Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform'
-$exe=Get-ChildItem -LiteralPath $platform -Directory -ErrorAction SilentlyContinue |
-  Sort-Object { [version](($_.Name -split '-')[0]) } -Descending |
-  ForEach-Object { Join-Path $_.FullName 'MpCmdRun.exe' } |
-  Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-if(-not $exe){$exe=Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'}
-$file=Get-Item -LiteralPath $exe
-$signature=Get-AuthenticodeSignature -LiteralPath $exe
-@{scanner=@{path=$file.FullName;sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower();
-  fileVersion=$file.VersionInfo.FileVersion;signatureStatus=[string]$signature.Status;
-  signer=$signature.SignerCertificate.Subject};
+$scanner=@{};$scannerError=$null;$signatureUpdated=$null
+try {
+  $platform=Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform'
+  $exe=Get-ChildItem -LiteralPath $platform -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+(?:-\d+)?$' } |
+    Sort-Object { [version](($_.Name -split '-')[0]) } -Descending |
+    ForEach-Object { Join-Path $_.FullName 'MpCmdRun.exe' } |
+    Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+  if(-not $exe){$exe=Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'}
+  $file=Get-Item -LiteralPath $exe
+  $signature=Get-AuthenticodeSignature -LiteralPath $exe
+  $scanner=@{path=$file.FullName;sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower();
+    fileVersion=$file.VersionInfo.FileVersion;signatureStatus=[string]$signature.Status;
+    signer=$signature.SignerCertificate.Subject}
+} catch {$scannerError=$_.Exception.Message}
+if($status.AntivirusSignatureLastUpdated){$signatureUpdated=$status.AntivirusSignatureLastUpdated.ToUniversalTime().ToString('o')}
+@{scanner=$scanner;scannerError=$scannerError;
   serviceEnabled=$status.AMServiceEnabled;antivirusEnabled=$status.AntivirusEnabled;
   realTimeProtectionEnabled=$status.RealTimeProtectionEnabled;mode=$status.AMRunningMode;
   engine=$status.AMEngineVersion;platform=$status.AMProductVersion;
   signature=$status.AntivirusSignatureVersion;
-  signatureUpdated=$status.AntivirusSignatureLastUpdated.ToUniversalTime().ToString('o')} |
+  signatureUpdated=$signatureUpdated} |
   ConvertTo-Json -Depth 5 -Compress
 """
 
@@ -80,8 +88,10 @@ class Defender:
             raise RuntimeError("Microsoft Defender requires a Windows validation runner.")
         executable = Path(os.environ["WINDIR"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         result = subprocess.run([str(executable), "-NoProfile", "-NonInteractive", "-Command", OBSERVE],
-                                check=True, capture_output=True, text=True, encoding="utf-8",
+                                capture_output=True, text=True, encoding="utf-8",
                                 timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+        if result.returncode:
+            raise ObservationFailure(result.returncode, (result.stdout + result.stderr)[-MAX_DETAIL:])
         return json.loads(result.stdout)
 
     def scan(self, scanner: str, path: Path):
@@ -93,6 +103,12 @@ class Defender:
                                "-DisableRemediation"], capture_output=True, text=True,
                               errors="replace", timeout=600,
                               creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+class ObservationFailure(RuntimeError):
+    def __init__(self, exit_code, detail):
+        super().__init__(f"Defender observation failed (exit {exit_code}).")
+        self.exit_code, self.detail = exit_code, detail
 
 
 def ready(observation: dict) -> bool:
@@ -158,6 +174,8 @@ def scan(directory: Path, archive: Path, output: Path, *, defender=None) -> dict
     except Exception as error:
         record["status"] = "inconclusive"
         record["error"] = f"{type(error).__name__}: {error}"[:MAX_DETAIL]
+        if isinstance(error, ObservationFailure):
+            record["observationFailure"] = {"exitCode": error.exit_code, "detail": error.detail}
     finally:
         record["finishedAt"] = datetime.now(timezone.utc).isoformat()
         output.parent.mkdir(parents=True, exist_ok=True)

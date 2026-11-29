@@ -126,6 +126,21 @@ def test_scan_uses_only_custom_no_remediation_mode(monkeypatch, tmp_path):
     assert "Set-MpPreference" not in scans.OBSERVE and "Add-MpPreference" not in scans.OBSERVE
 
 
+def test_native_observation_failure_preserves_bounded_exit_and_stderr(inputs, monkeypatch):
+    monkeypatch.setattr(scans.sys, "platform", "win32")
+    monkeypatch.setenv("WINDIR", r"C:\Windows")
+    monkeypatch.setattr(scans.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+    calls = []
+    def refused(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1, "", "Get-MpComputerStatus: original capability error")
+    monkeypatch.setattr(scans.subprocess, "run", refused)
+    record = scans.scan(*inputs)
+    assert record["status"] == "inconclusive" and record["assets"] == []
+    assert record["observationFailure"] == dict(exitCode=1, detail="Get-MpComputerStatus: original capability error")
+    assert len(calls) == 1  # No artifact scan, service start or retry.
+
+
 def test_compiler_identity_captures_actual_file_version_and_hash(tmp_path, monkeypatch):
     compiler = tmp_path / r"C:\Windows\csc.exe"; compiler.write_bytes(b"compiler fixture")
     monkeypatch.setenv("WINDIR", r"C:\Windows")

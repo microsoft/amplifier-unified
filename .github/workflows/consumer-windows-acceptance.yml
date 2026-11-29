@@ -11,6 +11,10 @@ on:
         description: Optional earlier qualified Windows host run for distinct-payload update and rollback
         type: string
         required: false
+      scan_only:
+        description: Scan the unchanged retained artifacts only; do not install or run them
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -59,6 +63,7 @@ jobs:
           run-id: ${{ inputs.baseline_run_id }}
           github-token: ${{ github.token }}
       - name: Verify unchanged input and exercise installed native owner
+        if: inputs.scan_only != true
         shell: pwsh
         env:
           BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
@@ -66,6 +71,15 @@ jobs:
           $extra = @()
           if ($env:BASELINE_RUN_ID) { $extra = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'selected-baseline')) }
           python -B tests/fixtures/windows_packaged_artifact_native.py --artifact (Join-Path $env:RUNNER_TEMP 'selected-host') --producer-source (Join-Path $env:GITHUB_WORKSPACE 'retained-producer') --output (Join-Path $env:RUNNER_TEMP 'host-acceptance') @extra
+      - name: Scan unchanged artifacts without installing or changing protection
+        if: inputs.scan_only == true
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'selected-host'
+          $plan = Get-Content -Raw (Join-Path $root 'windows-setup/windows-consumer-plan.json') | ConvertFrom-Json
+          $archive = Join-Path $root "archive/amplifier-unified-$($plan.version)-windows-x86_64.zip"
+          python -B -I scripts/scan_windows_consumer.py scan --producer (Join-Path $root 'windows-setup') --archive $archive --receipt (Join-Path $env:RUNNER_TEMP 'host-acceptance/evidence/windows-defender-scan.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Retained artifact scan was not clean; original artifact and earlier scan evidence are unchanged.' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
