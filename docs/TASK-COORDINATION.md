@@ -56,10 +56,19 @@ original input/generation while its Stop binding remains current. A recovered
 result or acknowledgement in assistant prose is not delivery evidence. Missing
 native evidence remains unknown, including after process loss.
 
-Saved waits retain task/Stop/location and capacity checks at admission. A busy
-requester waits for a real idle boundary. Backpressure, changed task authority,
+Saved waits retain task/Stop/location and capacity checks at admission. Automatic
+delivery uses the actual native request boundary; explicit queue delivery waits
+for idle. Backpressure, changed task authority,
 Stop or an uncertain admission remain explicit and do not trigger replay or
 budget reset. An earlier reviewed response never accepts a later candidate.
+
+An automatic peer input reaching a busy worker uses that owner's mounted
+settings, like an ordinary follow-up. A changed future configuration must not
+prevent guidance from reaching work already running. Only an authoritative
+native idle response proving no submission permits preparation with current
+saved settings before that same input is admitted. Cached working/idle hints
+cannot choose this boundary. Accepted, held or uncertain controls are never
+replayed, and Stop is rechecked across preparation and submission.
 
 Qualification must exercise the public request/reply path across two existing
 independent roots, including a second correction round without separate
@@ -197,6 +206,16 @@ Exact task/Stop revisions, saved turn/cost/token limits, configuration and nativ
 ownership checks still apply. Explicit Stop, paused/completed/cancelled states,
 human-recorded blocks and unknown block provenance remain refusals. Old suppressed
 receipts and automatic result notifications do not acquire the new exception.
+
+Handling that fresh, accepted input can include a scoped commission under the
+same existing authority. The host records the accepted input receipt and current
+transport-bound generation in the new creation plan; agent text cannot supply
+that proof. Preparation and initial delivery still recheck the exact task,
+Stop, input cancellation and assignment boundaries. The saved blocked objective
+and automatic goal remain blocked. A normal parent turn finish does not revoke
+work already committed under that input, but a finished or unrelated turn cannot
+create another commission from it. Old suppressed plans remain terminal and are
+never reinterpreted or replayed by this change.
 
 The current coordination reference offers `assignment.briefRef` to an actual
 root assignment member. Following it reads the existing bounded, paged member

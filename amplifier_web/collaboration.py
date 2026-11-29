@@ -33,7 +33,8 @@ def blocked_task_handling(task):
         'taskId': task['id'], 'taskRevision': task['revision'],
         'instruction': 'Handle this new peer input within existing authority. The saved objective '
             'remains blocked. Reconcile the dependency; do not infer approval, resume the goal '
-            'automatically, discard conditions or replay older input. You may reply, defer, decline '
+            'automatically, discard conditions or replay older input. You may handle this input, '
+            'including commissioning scoped work under its existing authority, reply, defer, decline '
             'or deliberately call task.resume once you verify the dependency is resolved within your '
             'standing scope. That owner decision needs no fresh human approval; actual Stop, '
             'unresolved questions and uncertain effects remain in force.'}
@@ -923,17 +924,62 @@ class Collaboration:
         if work_paused(self.service.state):
             return 'Host work is paused for an update.'
         if (source.get('interruptionRevision', 0) != receipt['sourceInterruptionRevision']
-                or task.get('status') in {'paused', 'blocked'}
+                or task.get('status') == 'paused'
                 or task.get('status') == 'completed' and receipt.get('sourceTaskStatus') != 'completed'):
             return 'The requester or its assignment was stopped.'
         binding = {'taskId': receipt.get('sourceTaskId'), 'taskRevision': receipt.get('sourceTaskRevision')}
         if not task_matches(task, binding):
             return 'The requesting assignment changed.'
+        if task.get('status') == 'blocked' and not self.blocked_creation(receipt, source, task):
+            return 'The requester task is blocked; this commission is not bound to a new admitted input.'
         if (source['workspace'] != receipt['workspace']
                 or (source.get('workingDirectory') or source['workspace']) != receipt.get('sourceWorkingDirectory', receipt['result']['workingDirectory'])):
             return 'The requester execution placement changed.'
         if receipt.get('workReferences'):
             return self.service.work_invocation.plan_reason(receipt)
+
+    def blocked_creation(self, receipt, source, task):
+        """A new commission may handle an admitted input without resuming its goal.
+
+        This proof is recorded only during the current transport-bound turn.
+        It cannot reinterpret an old refused plan or a dependency notification.
+        Preparation rechecks the original input, task and Stop boundaries, while
+        an ordinary parent turn finish does not revoke already committed work.
+        """
+        proof = receipt.get('blockedCreationInput') or {}
+        identity = proof.get('inputId')
+        if (type(proof.get('version')) is not int or proof['version'] != 1 or not isinstance(identity, str)
+                or identity not in receipt.get('sourceInputIds', ())
+                or not receipt.get('sourceGenerationId')
+                or receipt.get('origin') != 'agent'
+                or receipt.get('sourceTaskStatus') != 'blocked'
+                or not task_matches(task, {'taskId': receipt.get('sourceTaskId'),
+                                          'taskRevision': receipt.get('sourceTaskRevision')})):
+            return False
+        row = self.service.db.execute('SELECT receipt FROM commands WHERE id=?', (identity,)).fetchone()
+        incoming = json.loads(row[0]) if row else {}
+        return (incoming.get('blockedTaskInput') is True
+                and incoming.get('delivery') == 'accepted'
+                and (incoming.get('admission') or {}).get('accepted') is True
+                and incoming.get('target', {}).get('sessionId') == source['id']
+                and incoming.get('interruptionRevision') == receipt.get('sourceInterruptionRevision')
+                and self.blocked_input(incoming, task)
+                and self.guard(incoming) is None)
+
+    def capture_blocked_creation(self, receipt, source, task):
+        active = source.get('collaborationGeneration') or {}
+        if (active.get('terminal') or active.get('id') != receipt.get('sourceGenerationId')
+                or active.get('interruptionRevision', 0) != receipt.get('sourceInterruptionRevision')):
+            return
+        for identity in receipt.get('sourceInputIds', ()):
+            if identity not in active.get('inputIds', ()):
+                continue
+            receipt['blockedCreationInput'] = {'version': 1, 'inputId': identity}
+            if self.blocked_creation(receipt, source, task):
+                incoming = self.receipt(identity)
+                if (incoming.get('response') or {}).get('status') != 'sealed':
+                    return
+            receipt.pop('blockedCreationInput', None)
 
     def can_steer(self, target):
         active = target.get("collaborationGeneration") or {}
@@ -2457,6 +2503,8 @@ class Collaboration:
                 'sourceTaskContinuationEpoch': continuation_epoch(task),
                 "initialInputId": identity + ":brief", "detail": "Creation committed; preparation is owned by the service."}
             receipt['assignmentId'] = assignment_id
+            if task.get('status') == 'blocked':
+                self.capture_blocked_creation(receipt, source, task)
             if summary.get('warnings'):
                 receipt['warnings'] = summary['warnings']
             if execution:
