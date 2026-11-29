@@ -155,20 +155,25 @@ def main():
             request.write_text(json.dumps(selection))
             command = [sys.executable, '-B', '-I', '-m', 'amplifier_web.consumer_setup', '--request', request]
             first = invoke(command, 'install')
-            assert first['status'] == 'installed' and first['service']['ready'] is True
-            assert first['service']['health']['responding'] is True
+            assert first['status'] == 'installed' and first['service']['ready'] is True, 'First installation was not ready'
+            assert first['service']['health']['responding'] is True, 'Installed service did not authenticate'
             initial_pid = pid()
             ca = root / 'app/config/tls/ca.crt'
             identity = hashlib.sha256(ca.read_bytes()).hexdigest()
             second = invoke(command, 'repeat-install')
-            assert second['status'] == 'current' and pid() == initial_pid
-            assert hashlib.sha256(ca.read_bytes()).hexdigest() == identity
+            assert second['status'] == 'current' and pid() == initial_pid, 'Repeat installation restarted or replaced the service'
+            assert hashlib.sha256(ca.read_bytes()).hexdigest() == identity, 'Repeat installation changed TLS identity'
             health = invoke([launcher, 'service', 'status', '--json', '--wait', '30'], 'health')
-            assert health['responding'] is True
-            assert set(health['listenerUrls']) == {f'https://127.0.0.1:{port}', f'https://[::1]:{port}'}
+            assert health['responding'] is True, 'Service status did not authenticate'
+            # launchd retains ordinary networking. Wildcard listeners also
+            # report the runner's LAN/interface addresses; require both local
+            # families without pretending this is a loopback-only host.
+            expected_local = {f'https://127.0.0.1:{port}', f'https://[::1]:{port}'}
+            assert expected_local <= set(health['listenerUrls']), 'A local address family did not authenticate'
+            assert set(health['configuredBinds']) == {'0.0.0.0', '::'}, 'Consumer wildcard listeners were not selected'
             restarted = invoke([launcher, 'service', 'restart', '--json'], 'restart')
-            assert restarted['responding'] is True and pid() != initial_pid
-            assert hashlib.sha256(ca.read_bytes()).hexdigest() == identity
+            assert restarted['responding'] is True and pid() != initial_pid, 'Restart did not return a new authenticated process'
+            assert hashlib.sha256(ca.read_bytes()).hexdigest() == identity, 'Restart changed TLS identity'
             validate_bundle(root / 'bootstrap', expected_sha256=args.manifest_sha256, target=bundle['target'])
             report.update(ok=True, firstInstall=first['status'], repeatInstall=second['status'],
                           authenticatedHealth=health, restart='new process; same TLS identity',
