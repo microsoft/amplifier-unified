@@ -41,6 +41,18 @@ jobs:
           path: ${{ runner.temp }}/selected-host
           run-id: ${{ inputs.host_run_id }}
           github-token: ${{ github.token }}
+      - name: Read the exact retained producer revision
+        id: retained
+        shell: pwsh
+        run: |
+          $plan = Get-Content -Raw (Join-Path $env:RUNNER_TEMP 'selected-host/windows-setup/windows-consumer-plan.json') | ConvertFrom-Json
+          if ($plan.kind -ne 'windows-consumer-packaged' -or $plan.source -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid retained producer identity' }
+          "source=$($plan.source)" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ steps.retained.outputs.source }}
+          path: retained-producer
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         if: inputs.baseline_run_id != ''
         with:
@@ -55,7 +67,7 @@ jobs:
         run: |
           $extra = @()
           if ($env:BASELINE_RUN_ID) { $extra = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'selected-baseline')) }
-          python -B tests/fixtures/windows_packaged_artifact_native.py --artifact (Join-Path $env:RUNNER_TEMP 'selected-host') --output (Join-Path $env:RUNNER_TEMP 'host-acceptance') @extra
+          python -B tests/fixtures/windows_packaged_artifact_native.py --artifact (Join-Path $env:RUNNER_TEMP 'selected-host') --producer-source (Join-Path $env:GITHUB_WORKSPACE 'retained-producer') --output (Join-Path $env:RUNNER_TEMP 'host-acceptance') @extra
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
