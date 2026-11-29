@@ -68,6 +68,7 @@ on:
       - tests/test_browser_entry.py
       - tests/test_conftest.py
       - tests/test_context_maintenance.py
+      - tests/test_loaded_provenance.py
       - tests/test_context_continuity.py
       - tests/test_native_recovery_budget.py
       - tests/test_effective_behavior_updates.py
@@ -162,6 +163,7 @@ jobs:
           tests/test_browser_entry.py
           tests/test_conftest.py
           tests/test_context_maintenance.py
+          tests/test_loaded_provenance.py
           tests/test_native_recovery_budget.py
           tests/test_effective_behavior_updates.py
           tests/test_history_save_retry.py
