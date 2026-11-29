@@ -30,6 +30,13 @@ def test_scope_keeps_roaming_profiles_user_and_port_without_a_generation_path():
     raw = base64.b64decode(network.command(selected, "add")[-1]).decode("utf-16-le")
     assert "ExecutionPolicy" not in raw and "OverrideBlockRules True" not in raw
     assert "Set-NetFirewallProfile" not in raw and "ProgramFiles" not in raw
+    assert "100.64.0.0/255.192.0.0" in raw  # Native NetSecurity's exact /10 readback.
+
+
+def test_tailnet_permission_never_accepts_a_broader_range():
+    selected = selection(); observed = facts(selected)
+    observed['active'][1]['remote'] = ['100.0.0.0/8', 'fd7a:115c:a1e0::/48']
+    assert not network.verified(selected, observed)
 
 
 @pytest.mark.parametrize("field,value", [("profiles", "Private"), ("localUser", ""), ("port", "Any"),
@@ -49,9 +56,11 @@ def test_managed_policy_or_disabled_firewall_never_claims_allowed(field, value):
 
 @pytest.fixture
 def installed(tmp_path, monkeypatch):
+    from contextlib import nullcontext
     selected = selection()
     state = {"receipt": None, "facts": {"rules": [], "active": [], "profiles": facts(selected)["profiles"]}, "effects": []}
     monkeypatch.setattr(network, "_selection", lambda root: (tmp_path, selected))
+    monkeypatch.setattr(network, "_lock", lambda root: nullcontext())
     monkeypatch.setattr(network, "_receipt", lambda root: state["receipt"])
     def save(root, value, outcome):
         state["receipt"] = {"schema": 1, "plan": value, "state": outcome}
@@ -119,6 +128,14 @@ def test_saved_port_change_preserves_prior_scope_until_explicit_removal(installe
         value["facts"] = {"rules": []}
         return "completed"
     assert network.remove(value["root"], consent=remove) == {"state": "removed"}
+
+
+def test_explicit_review_cannot_replay_an_unsettled_os_helper(installed):
+    value = installed
+    network.request(value['root'], confirm=lambda text: True, consent=lambda *args: 'unknown')
+    result = network.request(value['root'], repair=True, confirm=lambda text: pytest.fail('Unknown helper replay'))
+    assert result['state'] == 'unknown'
+    assert network.remove(value['root'], consent=lambda *args: pytest.fail('Unknown helper removal')) == {'state': 'unknown'}
 
 
 def test_receipt_cannot_smuggle_an_extra_firewall_command():

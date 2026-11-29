@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -54,10 +55,15 @@ function Facts($rule) {
   $address=$rule | Get-NetFirewallAddressFilter
   $security=$rule | Get-NetFirewallSecurityFilter
   $application=$rule | Get-NetFirewallApplicationFilter
+  # Windows serializes this exact IPv4 CIDR with a dotted netmask. Keep
+  # equivalence narrow: no broader range or other address is accepted.
+  $remote=@($address.RemoteAddress | ForEach-Object {
+    if($_ -ceq '100.64.0.0/255.192.0.0') {'100.64.0.0/10'} else {$_}
+  })
   return @{name=[string]$rule.Name;group=[string]$rule.Group;description=[string]$rule.Description;
     profiles=[string]$rule.Profile;enabled=[string]$rule.Enabled;direction=[string]$rule.Direction;
     action=[string]$rule.Action;protocol=[string]$port.Protocol;port=[string]$port.LocalPort;
-    remote=@($address.RemoteAddress);localAddress=@($address.LocalAddress);
+    remote=$remote;remoteObserved=@($address.RemoteAddress);localAddress=@($address.LocalAddress);
     localUser=[string]$security.LocalUser;program=[string]$application.Program;
     edge=[string]$rule.EdgeTraversalPolicy;override=[string]$security.OverrideBlockRules}
 }
@@ -235,14 +241,33 @@ def _health(home):
     return asyncio.run(status(home, wait=0))
 
 
+@contextmanager
+def _lock(root):
+    from .windows_uninstall import named
+    with named('Global\\AmplifierNetworkPermission-', root, wait=0):
+        yield
+
+
 def request(root, *, confirm, repair=False, consent=None):
     """Offer once after authenticated readiness; decline remains remembered."""
+    with _lock(root):
+        return _request(root, confirm=confirm, repair=repair, consent=consent)
+
+
+def _request(root, *, confirm, repair, consent):
     root, selected = _selection(root)
     receipt = _receipt(root)
     if receipt is not None and receipt["plan"] != selected:
-        raise ValueError("The saved network permission belongs to another address; remove it explicitly before repair.")
+        if receipt['state'] == 'removed' and not _readback(receipt['plan'])['rules']:
+            receipt = None
+        else:
+            raise ValueError("The saved network permission belongs to another address; remove it explicitly before repair.")
     current = observe(root)
     if current["permissionVerified"] or (receipt is not None and not repair):
+        return current
+    if receipt is not None and receipt['state'] in {'pending', 'unknown'}:
+        # A timed-out helper may still finish. Explicit review does not mean
+        # replaying an operation whose original outcome remains unknown.
         return current
     # Never grant an open port based only on a saved configuration. The service
     # owner verifies the original task, exact listener process and pinned HTTPS.
@@ -268,6 +293,11 @@ def request(root, *, confirm, repair=False, consent=None):
 
 
 def remove(root, *, consent=None):
+    with _lock(root):
+        return _remove(root, consent=consent)
+
+
+def _remove(root, *, consent):
     root, selected = _selection(root)
     receipt = _receipt(root)
     if receipt is None:
@@ -278,6 +308,8 @@ def remove(root, *, consent=None):
     if any(prior[key] != selected[key] for key in ("installationId", "sid")):
         raise ValueError("The saved network permission belongs to another installation.")
     facts = _readback(prior)
+    if receipt['state'] in {'pending', 'unknown'} and not verified(prior, facts):
+        return {'state': 'unknown'}
     if any(not any(_matches(row, rule) for rule in prior['rules']) for row in facts['rules']):
         raise ValueError('An existing network permission changed; it was preserved.')
     if not facts["rules"]:
