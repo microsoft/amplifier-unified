@@ -261,6 +261,7 @@ def test_packaged_windows_uses_the_existing_qualification_owner(tmp_path, monkey
 
 def windows(tmp_path, dist, scripts):
     import windows_consumer_release as native
+    from test_windows_consumer_scan import compiler_fixture, clean_scan
     from amplifier_web.app_component_graph import digest
     folder, row = host(tmp_path, dist, 'windows-x86_64')
     setup = folder / 'windows-setup'; setup.mkdir()
@@ -279,7 +280,7 @@ def windows(tmp_path, dist, scripts):
     report = {'schema': 2, 'kind': plan['kind'], 'source': SOURCE, 'version': VERSION,
               'archiveSha256': row['sha256'], 'manifestSha256': row['manifestSha256'],
               'planSha256': handoff.sha(setup / native.PLAN), 'commandSourceSha256': handoff.sha(source),
-              'commandSha256': handoff.sha(command),
+              'commandSha256': handoff.sha(command), 'compiler': compiler_fixture(),
               'qualification': {'probe': {**dict.fromkeys(flags, True), 'version': VERSION, 'stage': 'complete'},
                                 'componentGraph': graph, 'componentDigest': digest(graph), 'extras': []},
               'exe': {'name': executable.name, 'bytes': executable.stat().st_size, 'sha256': handoff.sha(executable)},
@@ -288,14 +289,17 @@ def windows(tmp_path, dist, scripts):
     (setup / native.REPORT).write_text(json.dumps(report))
     paths = [executable, setup / native.STABLE, setup / native.PLAN, setup / native.REPORT]
     (setup / native.SUMS).write_text(''.join(f'{handoff.sha(path)}  {path.name}\n' for path in paths))
+    clean_scan(setup, folder / 'archive' / f'amplifier-unified-{VERSION}-windows-x86_64.zip')
     return folder, row
 
 
 @pytest.mark.parametrize('newline', [b'\n', b'\r\n'])
-@pytest.mark.parametrize('failure', ['changed-input', 'missing-input', 'promotion'])
+@pytest.mark.parametrize('failure', ['changed-input', 'missing-input', 'promotion',
+                                    'changed-scan', 'missing-scan', 'detected-scan', 'scan-promotion'])
 def test_windows_handoff_retains_canonical_compiler_input_for_final_publisher(tmp_path, monkeypatch, newline, failure):
     import release_qualification
     import windows_consumer_release as native
+    from scan_windows_consumer import REPORT as SCAN_REPORT
     from consumer_release_assets import verify
     scripts = tmp_path / 'producer-scripts'; scripts.mkdir()
     for name in ['install.ps1', 'windows_bootstrap_native.cs', 'windows_bootstrap_capsule.py',
@@ -314,11 +318,12 @@ def test_windows_handoff_retains_canonical_compiler_input_for_final_publisher(tm
     def assemble():
         return handoff.assemble(selected('windows-x86_64'), root=root, dist=dist, work=work, github=github,
                                 application_proof=proof, qualification={'evidence': tmp_path, 'candidate': 'fixture', 'receipts': tmp_path})
-    if failure == 'promotion':
+    if failure in {'promotion', 'scan-promotion'}:
         original_files = {path.name: path.read_bytes() for path in dist.iterdir()}
         copy = shutil.copyfileobj
         def fail_private_promotion(incoming, outgoing, *args):
-            if Path(outgoing.name) == dist / native.COMMAND_SOURCE:
+            selected = SCAN_REPORT if failure == 'scan-promotion' else native.COMMAND_SOURCE
+            if Path(outgoing.name) == dist / selected:
                 raise OSError('fixture failure preserving private input')
             return copy(incoming, outgoing, *args)
         monkeypatch.setattr(shutil, 'copyfileobj', fail_private_promotion)
@@ -329,17 +334,28 @@ def test_windows_handoff_retains_canonical_compiler_input_for_final_publisher(tm
     assemble()
     assert (dist / native.COMMAND_SOURCE).read_bytes() == (folder / 'windows-setup' / native.COMMAND_SOURCE).read_bytes()
     assert b'\r\n' not in (dist / native.COMMAND_SOURCE).read_bytes()
+    assert (dist / SCAN_REPORT).read_bytes() == (folder / 'windows-setup' / SCAN_REPORT).read_bytes()
     assert {p.relative_to(folder).as_posix(): handoff.sha(p) for p in folder.rglob('*') if p.is_file()} == originals
     spec = importlib.util.spec_from_file_location('windows_handoff_publisher', ROOT / 'scripts/release.py')
     publisher = importlib.util.module_from_spec(spec); spec.loader.exec_module(publisher)
     published = publisher.consumer_assets(ROOT, dist, VERSION, SOURCE)
     published += verify(dist, version=VERSION, revision=SOURCE)
     assert dist / native.COMMAND_SOURCE not in published
+    assert dist / SCAN_REPORT not in published
     assert dist / 'amplifier-unified.exe' not in published
     if failure == 'changed-input':
         (dist / native.COMMAND_SOURCE).write_bytes(b'changed compiler input')
-    else:
+    elif failure == 'missing-input':
         (dist / native.COMMAND_SOURCE).unlink()
+    elif failure == 'missing-scan':
+        (dist / SCAN_REPORT).unlink()
+    else:
+        scan = json.loads((dist / SCAN_REPORT).read_text())
+        if failure == 'detected-scan':
+            scan['status'] = 'not-clean'
+        else:
+            scan['assets'][0]['sha256'] = 'f' * 64
+        (dist / SCAN_REPORT).write_text(json.dumps(scan))
     with pytest.raises(ValueError, match='Release command failed'):
         publisher.consumer_assets(ROOT, dist, VERSION, SOURCE)
 

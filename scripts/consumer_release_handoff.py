@@ -390,6 +390,7 @@ def qualify_windows(report, *, root, work, qualification):
 def assemble(value, *, root, dist, work, github, application_proof, qualification=None):
     from consumer_desktop_inputs import selected_signed_host
     from consumer_release_assets import assemble as assemble_hosts
+    from scan_windows_consumer import REPORT as WINDOWS_SCAN_REPORT
     import windows_consumer_release
 
     version, source = value['version'], value['source']
@@ -432,13 +433,15 @@ def assemble(value, *, root, dist, work, github, application_proof, qualificatio
                 qualify_windows(setup / 'windows-consumer-release.json', root=root, work=work, qualification=qualification)
                 for path in [*paths, setup / 'amplifier-unified.exe']:
                     shutil.copyfile(path, staged / path.name)
-                # Preserve the exact bytes compiled by the original Windows
-                # producer for the final publisher's selected-source recheck.
-                # This private evidence is not a public release asset.
-                command_source = Path(windows_consumer_release.COMMAND_SOURCE)
-                (staged / command_source).parent.mkdir()
-                shutil.copyfile(setup / command_source, staged / command_source)
-                private_inputs.append(staged / command_source)
+                # Retain original compiler inputs and the exact-artifact scan
+                # for the final publisher's selected-source recheck. Neither
+                # is a public release asset or a request to rerun a scan.
+                for name in (windows_consumer_release.COMMAND_SOURCE, WINDOWS_SCAN_REPORT):
+                    destination = staged / name
+                    if destination.parent != staged:
+                        destination.parent.mkdir()
+                    shutil.copyfile(setup / name, destination)
+                    private_inputs.append(destination)
             elif target.startswith('linux-'):
                 setup = folder / 'linux-setup'; installer = load(setup / 'linux-installer.json')
                 name = f'amplifier-unified-{version}-{target}.run'
@@ -463,7 +466,8 @@ def assemble(value, *, root, dist, work, github, application_proof, qualificatio
     (staged / 'complete-hosts.json').write_text(json.dumps(receipt, indent=2) + '\n')
     created, created_directories = [], []
     try:
-        paths = [p for p in staged.iterdir() if p.is_file() and p.name not in original_names and p.name != 'complete-hosts.json']
+        paths = [p for p in staged.iterdir() if p.is_file() and p.name not in original_names
+                 and p.name != 'complete-hosts.json' and p not in private_inputs]
         for path in [*paths, *private_inputs, staged / 'complete-hosts.json']:
             destination = dist / path.relative_to(staged)
             if destination.parent != dist:
