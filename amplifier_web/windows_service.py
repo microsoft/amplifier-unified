@@ -413,7 +413,13 @@ try {
         switch ($p.op) {
             'create' { $task = $folder.RegisterTask($p.name, $p.xml, 2, $p.sid, $null, 3, $null) }
             'replace' { $task = $folder.RegisterTask($p.name, $p.xml, 4, $p.sid, $null, 3, $null) }
-            'start' { if ($task.GetInstances(0).Count -eq 0) { $null = $task.Run($null) } }
+            'start' {
+                $instances = $task.GetInstances(0).Count
+                if ($p.requireStopped -and $instances -ne 0) {
+                    throw 'Task appeared before the requested fresh start; reconcile status'
+                }
+                if ($instances -eq 0) { $null = $task.Run($null) }
+            }
             'remove' { $folder.DeleteTask($p.name, 0); $task = $null }
             'retire' { $folder.DeleteTask($p.name, 0); $task = $null }
             default { throw 'Unsupported operation' }
@@ -450,13 +456,17 @@ def _powershell() -> str:
     return str(PureWindowsPath(buffer.value) / "WindowsPowerShell/v1.0/powershell.exe")
 
 
-def _scheduler(op: str, sid: str, *, previous=None, xml=None, name=None) -> dict:
+def _scheduler(op: str, sid: str, *, previous=None, xml=None, name=None, require_stopped=False) -> dict:
     if _owner() != sid:
         raise WindowsServiceError("The task owner does not match the process token.")
     if op not in {"query", "create", "replace", "start", "remove", "retire"}:
         raise ValueError("Unknown task operation.")
+    if type(require_stopped) is not bool or (require_stopped and op != "start"):
+        raise ValueError("A stopped task is required only for a fresh start.")
     payload = json.dumps({"op": op, "sid": sid, "name": name or task_name(sid),
-                          "previous": previous, "xml": xml}, ensure_ascii=True).encode("ascii")
+                          "previous": previous, "xml": xml,
+                          **({"requireStopped": require_stopped} if op == "start" else {})},
+                         ensure_ascii=True).encode("ascii")
     if len(payload) > 4 * LIMIT:
         raise ValueError("Task request is too large.")
     try:

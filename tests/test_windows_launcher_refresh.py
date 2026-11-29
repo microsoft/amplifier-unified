@@ -682,8 +682,13 @@ def test_task_service_reads_the_owned_task_and_uses_the_normal_stop(tmp_path, mo
     task["instances"] = 0
     assert not service.running()
     service.stop()
-    service.start()
-    assert commands == [("stop", tmp_path / "app"), ("start", tmp_path / "app")]
+    assert commands == [("stop", tmp_path / "app")]
+    # A refresh start now owns a new-run handshake (covered by the native
+    # boundary tests), rather than treating a Scheduler command as readiness.
+    task["instances"] = 1
+    with pytest.raises(RuntimeError, match="not stopped"):
+        service.start()
+    assert commands == [("stop", tmp_path / "app")]
     monkeypatch.setattr(windows_app_recovery, "read", lambda value: {"status": "prepared"})
     assert service.handoff_in_flight()
     monkeypatch.setattr(windows_app_recovery, "read", lambda value: {"status": "acknowledged"})

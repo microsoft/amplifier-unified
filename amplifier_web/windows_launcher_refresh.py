@@ -1036,6 +1036,9 @@ async def automatic(home, request_id, *, service, wait=180, process=None,
     return result
 
 
+MAX_START_SECONDS = 180
+
+
 class TaskService:
     """The owned start-at-sign-in task: where the launcher is, and how the app stops and starts."""
 
@@ -1051,6 +1054,8 @@ class TaskService:
         self.launcher = task_bootstrap(spec.python, home)
         self.tool_path, self.launch_roots = spec.tool_path, dict(spec.launch_roots)
         self.github_access = spec.github_access
+        self._start_pending = False
+        self._started_run = None
 
     def running(self):
         value, spec = self._service._read(self.home)
@@ -1078,7 +1083,13 @@ class TaskService:
         return bool(value and value["status"] in {"prepared", "restoring"})
 
     def stop(self):
-        self._service.command("stop", self.home)
+        if self._start_pending:
+            raise RuntimeError("The new host's identity is not confirmed; reconcile before stopping.")
+        if self._started_run is None:
+            self._service.command("stop", self.home)
+        else:
+            self.stop_exact(self._started_run)
+            self._started_run = None
 
     def run(self):
         from .windows_task_runtime import read, process, matches
@@ -1098,7 +1109,36 @@ class TaskService:
         self._service._stop(value, spec, expected=run)
 
     def start(self):
-        self._service.command("start", self.home)
+        from .windows_task_runtime import read, process, matches
+        if self._start_pending:
+            raise RuntimeError("The previous start is unconfirmed; reconcile before retrying.")
+        value, spec = self._service._read(self.home)
+        if spec != self.spec or value.get("instances") != 0:
+            raise RuntimeError("The owned task is not stopped; no fresh start was requested.")
+        previous = read(spec)
+        self._start_pending, self._started_run = True, None
+        # Scheduler acceptance precedes the host's private identity. An immediate
+        # rollback must not send Stop using the retained, already exited receipt.
+        accepted = self._service._scheduler("start", spec.sid, previous=value["xml"], require_stopped=True)
+        seen_instance = accepted.get("instances") == 1
+        deadline = time.monotonic() + MAX_START_SECONDS
+        while True:
+            current, installed = self._service._read(self.home)
+            count = current.get("instances")
+            if installed != spec or count not in (0, 1) or (seen_instance and count == 0):
+                raise RuntimeError("The fresh task stopped or changed before its host was confirmed.")
+            seen_instance = seen_instance or count == 1
+            record = read(spec)
+            if count == 1 and record is not None and (previous is None or record["run"] != previous["run"]):
+                with process(record["pid"]) as actual:
+                    if actual and matches(record, actual) and not actual["exited"]():
+                        self._started_run = run_identity(record)
+                        self._start_pending = False
+                        return
+                raise RuntimeError("The new host's native process identity was not confirmed.")
+            if time.monotonic() >= deadline:
+                raise RuntimeError("The new host did not publish its identity; reconcile before retrying.")
+            time.sleep(0.1)
 
     async def ready(self, wait):
         from .installation_health import status

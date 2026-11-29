@@ -405,7 +405,13 @@ it was itself ended:
   launch record's launcher binding and the start programs. The saved record is
   removed only when that gate finds nothing, so a rollback that was ended after
   one of its steps is never taken for finished.
-- It stops whatever runs from the new launcher.
+- It stops the confirmed new host. A refresh does not treat Scheduler's
+  accepted Start as a new host identity.
+  It first confirms the unchanged owned task was stopped, requests a fresh
+  start, and waits for a different private run receipt whose native process
+  identity is still alive. Rollback retains that exact run as its Stop target.
+  A changed run or an unconfirmed start remains unresolved; it never sends an
+  old host's Stop to a later host or retries an unknown Start automatically.
 - It puts the launch record's launcher binding back first, under the pointer
   lock (`application_generations.restore_binding`). A record that already
   names the previous launcher needs nothing, even if an app update changed the
