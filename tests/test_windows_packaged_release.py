@@ -68,6 +68,20 @@ def test_native_producer_verifies_real_archive_without_running_or_downloading(bu
     assert [p.name for p in verify()] == [release.names('1.2.3'), release.STABLE, release.PLAN, release.REPORT, release.SUMS]
 
 
+def test_verification_canonicalizes_temporary_parent_before_extracting(built, tmp_path, monkeypatch):
+    # Models a Windows short account spelling without weakening stage_archive.
+    canonical = tmp_path / 'canonical-temp'
+    canonical.mkdir()
+    alias = tmp_path / 'temp-alias'
+    try:
+        alias.symlink_to(canonical, target_is_directory=True)
+    except OSError:
+        pytest.skip('Creating a path alias is not available on this test account.')
+    monkeypatch.setattr(release.tempfile, 'gettempdir', lambda: str(alias))
+    built[-1]()
+    assert not list(canonical.iterdir())
+
+
 @pytest.mark.parametrize('change', ['archive', 'manifest', 'probe', 'features', 'graph', 'compiler', 'command', 'setup', 'stable', 'claim'])
 def test_changed_native_build_is_rejected_even_with_regenerated_checksums(built, change):
     directory, archive, report, save, verify = built

@@ -214,7 +214,11 @@ def verify_packaged(directory, archive, revision, version, *, archive_sha256, ma
             or plan["delivery"]["manifestSha256"] != manifest_sha256 or plan["bytes"] != archive.stat().st_size
             or archive.name != f"amplifier-unified-{version}-windows-x86_64.zip"):
         raise ValueError("The native setup plan differs from the selected standalone host.")
-    with tempfile.TemporaryDirectory(prefix="verify-native-host-") as temporary:
+    # Hosted Windows TEMP can use an 8.3 account alias or a junction spelling.
+    # Create our private extraction under its canonical directory; retain the
+    # archive stager's refusal of linked destination paths.
+    temporary_parent = Path(tempfile.gettempdir()).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="verify-native-host-", dir=temporary_parent) as temporary:
         verified = Path(temporary) / "host"
         stage_archive(archive, verified, expected_archive_sha256=archive_sha256,
                       expected_sha256=manifest_sha256, target="windows-x86_64")
