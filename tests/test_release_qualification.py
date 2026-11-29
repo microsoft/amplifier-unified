@@ -1079,7 +1079,7 @@ def test_goal_peer_publisher_installed_graph_must_match_locked_export(publisher_
 def test_cold_control_restore_is_exclusive_manual_locked_and_bounded():
     workflow = yaml.load((ROOT / '.github/workflows/python-checks.yml').read_text(), Loader=yaml.BaseLoader)
     assert set(workflow['on']) == {'workflow_dispatch', 'workflow_call'}
-    assert set(workflow['on']['workflow_dispatch']['inputs']) == {'suite', 'core_wheels', 'candidate_ref', 'context_candidate_ref'}
+    assert set(workflow['on']['workflow_dispatch']['inputs']) == {'suite', 'core_wheels', 'candidate_ref'}
     assert workflow['on']['workflow_dispatch']['inputs']['suite']['default'] == 'full'
     assert workflow['on']['workflow_call']['inputs'] == {'revision': {'type': 'string', 'required': 'true'}}
     assert workflow['permissions'] == {'contents': 'read'}
@@ -1400,6 +1400,25 @@ def test_manager_boundary_uses_locked_live_runtime(monkeypatch, capsys, suite):
     locked = tomllib.loads((ROOT / 'uv.lock').read_text())
     loop, = [row for row in locked['package'] if row['name'] == 'amplifier-module-loop-live']
     assert capsys.readouterr().out == 'revision=' + loop['source']['git'].rsplit('#', 1)[1] + '\n'
+
+
+def test_journal_suite_has_no_candidate_install_or_optional_skip():
+    source = (ROOT / '.github/workflows/python-checks.yml').read_text()
+    workflow = yaml.load(source, Loader=yaml.BaseLoader)
+    inputs = workflow['on']['workflow_dispatch']['inputs']
+    assert 'context_candidate_ref' not in inputs
+    assert 'CONTEXT_CANDIDATE_REF' not in source
+    steps = workflow['jobs']['python']['steps']
+    prerequisites = next(step for step in steps
+                         if step.get('name') == 'Install runtime prerequisites for host and child tests')
+    assert "env.CHECK_SUITE != 'uncounted-rebuild-journal'" in prerequisites['if']
+    verify = next(step for step in steps if step.get('name') == 'Verify the locked journal modules')
+    assert verify['if'] == "${{ env.CHECK_SUITE == 'uncounted-rebuild-journal' }}"
+    assert 'uv pip install' not in verify['run']
+    assert "actual['vcs_info']['commit_id'] == expected" in verify['run']
+    assert "actual.get('dir_info', {}).get('editable')" in verify['run']
+    tests = (ROOT / 'tests/test_uncounted_rebuild_journal.py').read_text()
+    assert 'pytest.skip' not in tests
 
 
 def native_child_workflow():

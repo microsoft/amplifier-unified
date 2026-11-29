@@ -116,6 +116,7 @@ def captured_failure():
     from amplifier_web.session_health import generation_failure
     error = CompactionError("model_transition_required", "PRIVATE")
     native = turn_failure(error)
+    native.pop("error_code", None)  # Keep testing saved terminals from older loops that dropped it.
     wrapper = ManagerTurnError(native)
     wrapper.__cause__ = error
     terminal = {**native, "event": "generation.failed", "generation_id": "g", "input_ids": ["i"]}
@@ -694,7 +695,7 @@ async def test_picker_change_preserves_original_failure_or_prepares_transition(t
                 assert terminal["type"] == "generation.failed"
                 assert terminal["error_type"] == "CompactionError"
                 assert failures[-1].code == "model_transition_required"
-                assert "error_code" not in terminal  # The pinned loop drops this code.
+                assert terminal["error_code"] == "model_transition_required"
                 assert not case.adapter.recovery_path.exists()
                 assert case.adapter.path.read_bytes() == original
                 assert len(wire.completions) == before
@@ -734,14 +735,14 @@ async def test_picker_change_preserves_original_failure_or_prepares_transition(t
                 receipt = await app.dispatch("session.inspect", {"id": saved["id"]})
                 assert receipt["result"]["failure"]["code"] == "model_transition_required"
                 assert receipt["result"]["failure"]["summary"] == detail["summary"]
-                assert "error_code" not in next(event for event in app._session(saved["id"])["generations"]
-                                               if event["event"] == "generation.failed")
+                assert next(event for event in app._session(saved["id"])["generations"]
+                            if event["event"] == "generation.failed")["error_code"] == "model_transition_required"
                 await app.close()
                 app = AppService(tmp_path / "app", workspace=tmp_path)
                 reopened = await app.dispatch("session.inspect", {"id": saved["id"]})
                 assert reopened["result"]["failure"] == receipt["result"]["failure"]
             finally:
-                if not worker.execution.done():
+                if not worker.execution.done() and not case.runtime.closed:
                     from amplifier_module_loop_live.runtime import Input
                     await case.runtime.submit(Input("stop", activation=case.activation))
                     await asyncio.wait_for(worker.execution, 5)

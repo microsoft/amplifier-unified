@@ -34,10 +34,6 @@ on:
           - live-first-accepted-graph
           - model-request-recovery
           - uncounted-rebuild-journal
-      context_candidate_ref:
-        description: Full Context commit SHA for the uncounted-rebuild-journal candidate-graph suite only
-        type: string
-        default: ''
       candidate_ref:
         description: Optional full same-repository candidate SHA for prepared-runtime-native (tests remain at the selected workflow revision)
         type: string
@@ -161,7 +157,7 @@ jobs:
           ssh-key: ${{ secrets.LOOP_LIVE_CI_READ_KEY }}
           persist-credentials: false
       - name: Install runtime prerequisites for host and child tests
-        if: ${{ env.CHECK_SUITE != 'live-first-send' && env.CHECK_SUITE != 'live-first-accepted-graph' }}
+        if: ${{ env.CHECK_SUITE != 'live-first-send' && env.CHECK_SUITE != 'live-first-accepted-graph' && env.CHECK_SUITE != 'uncounted-rebuild-journal' }}
         run: >-
           uv pip install --python .venv/bin/python
           .ci/loop-live
@@ -182,26 +178,22 @@ jobs:
               if not callable(mount) or mount is not module.mount:
                   raise RuntimeError('Native module entry point is not its canonical mount: ' + name)
           PY
-      - name: Install and record the explicit Context candidate graph
+      - name: Verify the locked journal modules
         if: ${{ env.CHECK_SUITE == 'uncounted-rebuild-journal' }}
-        env:
-          CONTEXT_CANDIDATE_REF: ${{ inputs.context_candidate_ref }}
         run: |
-          python - <<'PY'
-          import os, re
-          assert re.fullmatch(r'[0-9a-f]{40}', os.environ['CONTEXT_CANDIDATE_REF']), 'An exact Context SHA is required'
+          uv run --no-sync python - <<'PY' > output/python-checks/journal-imports.json
+          import importlib.metadata as md, json, tomllib
+          locked = tomllib.load(open('uv.lock', 'rb'))
+          sources = {}
+          for name in ('amplifier-module-context-managed', 'amplifier-module-loop-live'):
+              package, = [row for row in locked['package'] if row['name'] == name]
+              expected = package['source']['git'].rsplit('#', 1)[1]
+              actual = json.loads(md.distribution(name).read_text('direct_url.json'))
+              assert actual['vcs_info']['commit_id'] == expected
+              assert not actual.get('dir_info', {}).get('editable')
+              sources[name] = actual
+          print(json.dumps(sources))
           PY
-          uv pip install --python .venv/bin/python --no-deps \
-            "amplifier-module-context-managed @ git+https://github.com/microsoft/amplifier-bundle-context-managed@${CONTEXT_CANDIDATE_REF}#subdirectory=modules/context-managed"
-          uv run --no-sync python - <<'PY' > output/python-checks/context-candidate.json
-          import importlib.metadata as md, inspect, json, os
-          from amplifier_module_context_managed.boundary import BoundaryContextManager
-          source = json.loads(md.distribution('amplifier-module-context-managed').read_text('direct_url.json'))
-          assert source['vcs_info']['commit_id'] == os.environ['CONTEXT_CANDIDATE_REF']
-          assert 'journal' in inspect.signature(BoundaryContextManager._summarize).parameters
-          print(json.dumps(source))
-          PY
-          echo "UNCOUNTED_REBUILD_REQUIRE_CONTEXT=1" >> "$GITHUB_ENV"
       - name: Select the prepared native-controls interpreter
         if: ${{ env.CHECK_SUITE == 'patch-placement-native' }}
         run: echo "UNIFIED_RUNTIME_PYTHON=$GITHUB_WORKSPACE/.venv/bin/python" >> "$GITHUB_ENV"
