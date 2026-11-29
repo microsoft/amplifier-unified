@@ -176,8 +176,9 @@ async def request_browse(management, session, *, refresh=False, instance=None):
                     async with service.lock:
                         if observed==requested[sid]==revision():
                             control=service.state.setdefault('runtimeControl',{}).setdefault(sid,{})
-                            control.setdefault('configuration.catalog',{}).update(phase='error',
-                                error='Could not read model settings. Your selection is preserved. Reopen the model picker to retry.')
+                            control['configuration.catalog']=dict(phase='error',
+                                configurationRevision=observed[0],nextMessageRevision=observed[1],
+                                error='Could not read model settings. Your selection is preserved. Try again.')
                             service._publish_changes(sessions={sid})
                 if observed==requested[sid]:
                     break
