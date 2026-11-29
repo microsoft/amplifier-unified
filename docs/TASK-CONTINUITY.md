@@ -222,6 +222,17 @@ that still fits the unchanged hard allowance. Only an exact, confirmed private
 checkpoint write permits activation. Required input can remain too large; that
 is a refusal, not permission to trim it, increase limits, or switch models.
 
+New explicit recovery requires the `context.recovery.bounded_native` capability.
+The existing recovery journal reserves each paid call before dispatch and marks
+it completed only with its exact saved progress receipt. The configured
+`summary_max_calls` allowance is captured when the intent is created and survives
+restart; duplicate command IDs do not reset it. A fitting reduced prefix can end
+recovery before the entire eligible history has been processed. Exhaustion keeps
+confirmed progress without activating a non-fitting checkpoint. An interrupted
+reservation remains unknown and is never automatically replayed. Older context
+modules must be updated before a new explicit recovery can begin; ordinary chat
+and retained historical recovery receipts are unchanged.
+
 Overflow never arms recovery automatically. A failed, interrupted or unknown
 attempt is not silently re-armed on restart. Installation uncertainty retains
 the candidate identity and requires reconciliation; neither a missing response
