@@ -70,6 +70,11 @@ async def tick(manager):
         manager.service.state["updates"]["applicationIntent"] = {"id": uuid.uuid4().hex, "scope": "app"}
         await app_updates.stage(manager)
         await app_updates.activate(manager)
+    except asyncio.CancelledError:
+        # Native replacement can end this old host while its request returns.
+        # This is unknown here; the controller still requires the new host's
+        # real acknowledgement and authenticated health before passing.
+        raise
     except BaseException:
         control.with_suffix(".error").write_text(traceback.format_exc()[-8000:], encoding="utf-8")
         raise
