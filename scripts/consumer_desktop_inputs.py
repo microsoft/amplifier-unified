@@ -23,6 +23,19 @@ def validate_run(run: dict, *, repository: str, source: str) -> None:
         raise ValueError("The selected build has not passed for this repository and exact source.")
 
 
+def validate_host_run(run: dict, jobs: list[dict], *, source: str, target: str) -> None:
+    """A failed unrelated architecture is not evidence about this download."""
+    if target not in CLIENTS or run.get("conclusion") not in {"success", "failure"}:
+        raise ValueError("The selected host build was not completed normally.")
+    validate_run({**run, "conclusion": "success"}, repository="microsoft/amplifier-unified", source=source)
+    selected = [job for job in jobs if job.get("name", "").startswith(f"native ({target},")]
+    freezes = [job for job in jobs if job.get("name") == "freeze"]
+    if (len(selected) != 1 or len(freezes) != 1
+            or any(job.get("status") != "completed" or job.get("conclusion") != "success"
+                   for job in [*selected, *freezes])):
+        raise ValueError("This exact host target and its source collection have not passed.")
+
+
 def selected_host(folder: Path, *, target: str, source: str) -> dict:
     if target not in CLIENTS or not re.fullmatch(r"[a-f0-9]{40}", source):
         raise ValueError("Choose a supported native target and exact host source.")
@@ -58,7 +71,17 @@ def main():
                           headers={"Authorization": "Bearer " + token,
                                    "Accept": "application/vnd.github+json"})
         with urlopen(request, timeout=30) as response:
-            validate_run(json.load(response), repository=repository, source=source)
+            observed = json.load(response)
+        if repository == "microsoft/amplifier-unified":
+            request = Request(f"https://api.github.com/repos/{repository}/actions/runs/{run}/jobs?per_page=100",
+                              headers=dict(request.header_items()))
+            with urlopen(request, timeout=30) as response:
+                jobs = json.load(response)
+            if jobs["total_count"] > len(jobs["jobs"]):
+                raise ValueError("The complete selected host job evidence was not returned.")
+            validate_host_run(observed, jobs["jobs"], source=source, target=args.target)
+        else:
+            validate_run(observed, repository=repository, source=source)
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write(f"client_repository={client}\nclient_artifact={artifact}\n")
 

@@ -32,3 +32,18 @@ def test_downloaded_host_uses_canonical_local_archive_not_build_machine_paths(tm
         inputs.selected_host(tmp_path, target="darwin-aarch64", source="a" * 40)
     with pytest.raises(ValueError):
         inputs.selected_host(tmp_path, target="windows-x86_64", source="d" * 40)
+
+
+def test_selected_native_target_requires_its_real_pass_not_other_architectures():
+    run = {"repository": {"full_name": "microsoft/amplifier-unified"}, "head_sha": "a" * 40,
+           "status": "completed", "conclusion": "failure"}
+    jobs = [{"name": "freeze", "status": "completed", "conclusion": "success"},
+            {"name": "native (windows-x86_64, windows-2025, x64)", "status": "completed", "conclusion": "success"},
+            {"name": "native (windows-aarch64, windows-11-arm, arm64)", "status": "completed", "conclusion": "failure"}]
+    inputs.validate_host_run(run, jobs, source="a" * 40, target="windows-x86_64")
+    for conclusion in ("failure", "skipped", "cancelled"):
+        with pytest.raises(ValueError):
+            inputs.validate_host_run(run, [jobs[0], {**jobs[1], "conclusion": conclusion}, jobs[2]],
+                                     source="a" * 40, target="windows-x86_64")
+    with pytest.raises(ValueError):
+        inputs.validate_host_run({**run, "conclusion": "cancelled"}, jobs, source="a" * 40, target="windows-x86_64")
