@@ -59,6 +59,50 @@ def included_sources():
     return packages, list(sources.values())
 
 
+def qualified_profile_sources(home, config):
+    """Read the source roots actually prepared for the offered app profiles.
+
+    App behaviors are overlays, not the complete conversation. In particular,
+    Work owns its context manager. A qualified app-profile closure is positive
+    source evidence; a package name, registry entry or unused cache is not.
+    Old/custom per-chat preparations and changed settings are not app authority.
+    """
+    from .bundles import offered_profiles
+    from .runtime_environment import receipt_directory
+    from .runtime_profiles import configuration_key
+    from .updates import active_release, source_key
+
+    # A fresh home has no prepared closure. Keep declaration discovery free
+    # of file-content reads until the update owner has published a generation.
+    if not (Path(home) / 'updates/active.json').is_file():
+        return []
+    generation = active_release(home).get('current')
+    if not generation:
+        return []
+    receipt = receipt_directory(home, generation)
+    descriptor = receipt / 'profiles-qualified.json'
+    selection = receipt / 'selected-source-declarations.json'
+    if not descriptor.is_file() or not selection.is_file():
+        return []  # Legacy/unprepared generations retain their ordinary path.
+    offered = json.loads(descriptor.read_text())
+    if (set(offered.get('profiles', [])) != set(offered_profiles(config))
+            or offered.get('configuration') != configuration_key(config.settings, home, receipt, config.home)):
+        return []  # Configuration preparation owns the next qualified closure.
+    selected = json.loads(selection.read_text())
+    sources = {}
+    for name in selected.get('batchPaths', {}):
+        row = selected.get('packages', {}).get(name, {})
+        # Retain authored exact refs as such; classification never changes
+        # eligibility or substitutes main for a pin/local/fork choice.
+        if row.get('status') not in {'selected', 'explicit-pin'}:
+            continue
+        url, ref = row.get('url'), row.get('ref')
+        if not isinstance(url, str) or not url or not isinstance(ref, str) or not ref:
+            continue
+        sources[source_key(url, ref)] = {'url': url, 'ref': ref}
+    return list(sources.values())
+
+
 def app_selection(home, *, config=None, original_home=None):
     """Read enabled app choices only; never load remote or user-authored bundles."""
     from .host.config import read_config
@@ -118,6 +162,12 @@ def app_selection(home, *, config=None, original_home=None):
             path = Path(text) / sub
             if path.parent == resource_root() / 'behaviors' and path.suffix == '.yaml':
                 shipped(yaml.safe_load(path.read_text()))
+    # The selected profiles supply execution components as well as overlays.
+    # During staging, compare against the same serving qualification receipt;
+    # candidate construction may advance commits without changing source policy.
+    for source in qualified_profile_sources(original_home or home, config):
+        sources[source_key(source['url'], source['ref'])] = source
+        references.append('git+' + source['url'] + '@' + source['ref'])
     # Only the source roots that installation actually relocates are equivalent.
     # A user reference elsewhere under app home must keep its exact identity.
     roots = {str(config.home / 'foundation'), str(config.registry_home)}

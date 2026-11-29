@@ -52,7 +52,38 @@ Item headings show a short source name. A compact label helps distinguish
 same-name sources; the expandable provenance section retains the complete
 captured label and a named Copy control. Full paths do not dominate the reader.
 
-## Meaning and limits
+## Current maintenance metadata
+
+The authenticated host action `context.maintenance.status` accepts only a
+`sessionId`. It reads the already mounted context manager's finite in-memory
+maintenance observation: last admission, active attempt and last completed
+attempt, including phase, count/model call totals and safe failure classification.
+The existing `/api/actions` endpoint carries this read for authenticated clients.
+Agents can inspect only their calling conversation; authenticated user clients
+can select another registered conversation through the ordinary action API.
+
+This is separate from `context.inspect`, which reads retained foreground request
+observations, and from `task.get` / `runtime.control(task.get)`, which deliberately
+keep their cold saved-state behavior. It does not require body-recording consent:
+no messages, summaries, provider payloads, exception text, credentials or file
+contents are returned. The host and worker both project a fixed field/value
+allowlist. The inspection never starts, resumes or restarts a worker, enters a
+model turn, acquires a writer, schedules maintenance, counts tokens, or clears
+Stop. It bypasses the worker's execution lock, so it can observe an active count
+without waiting for that count or a tool to complete.
+
+An inactive/loading/retiring worker returns `unavailable`; an unresponsive worker
+returns `inspection_timeout` after five seconds without cancelling its work or
+retaining an inspection busy fence. A worker or session change invalidates the
+observation. Older context modules and attempts without metadata report
+`unsupported` or `not_reported`. Neither means maintenance never ran. The
+observation is a snapshot, not a new maintenance request or a durable audit log.
+`checkpointSaved` records the module's persistence callback outcome, while
+`checkpointPublished` records its in-memory publication; neither alone establishes
+that a new summary reduced the next provider request. Restored checkpoints,
+foreground omission and newly completed compaction remain distinct evidence.
+
+## Meaning and limits of retained requests
 
 - Default selection is the latest-started **completed foreground call retained by
   this adapter**. A newer retained running/failed attempt is separate. Each view

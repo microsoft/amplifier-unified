@@ -1891,7 +1891,10 @@ class Worker:
                     self.shutdown.set()
                 return
             elif op == "dependencies":
-                if 'patchPlacement' in data:
+                if data.get('contextMaintenance') is True:
+                    from amplifier_web.context_maintenance import observe
+                    result = observe(self.session)
+                elif 'patchPlacement' in data:
                     from amplifier_web.patch_placement import engine_observation
                     try:
                         result = (engine_observation(self.controls, data['patchPlacement']['moduleId'])
@@ -1925,7 +1928,7 @@ class Worker:
                     from .artifact_runtime import discover
                 else:
                     from artifact_runtime import discover
-                if 'patchPlacement' not in data and data.get('provenance') is not True and data.get('resourceAccess') is not True and data.get('integrationValidation') is not True:
+                if 'patchPlacement' not in data and data.get('contextMaintenance') is not True and data.get('provenance') is not True and data.get('resourceAccess') is not True and data.get('integrationValidation') is not True:
                     result = await discover('worker', **({'verify': True} if data.get('verifyImports') is True else {}))
             elif op == 'file_access.refresh':
                 # No input, new activation, replacement or shared tool mutation.

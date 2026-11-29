@@ -1325,6 +1325,12 @@ After the first healthy restart the host checks its installed app dependencies.
 If any need updating, the same release is qualified again and restarted while
 the original work stays queued. Its selected package revisions must match both
 the candidate and the running host. The included worker components are checked next.
+This includes the module source roots already qualified for the currently offered
+app profiles, not just the app behavior overlays. For example, Work's context
+manager must be ready before Work resumes. That evidence is bound to the offered
+profiles and effective configuration; unrelated cache entries, custom per-chat
+preparations and same-name alternative sources do not establish an app dependency.
+Explicit pins and local choices retain their existing update protection.
 A failed or unverified required component keeps the work waiting through retry.
 Once included revisions are verified current or promoted for new workers, the
 host admits saved messages and eligible continuations through their original

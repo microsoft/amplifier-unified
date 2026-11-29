@@ -131,6 +131,28 @@ def install_request_redaction(coordinator, *, directory=None):
         # This receipt comes from the wrapped host call, never from a provider.
         # Clear an untrusted value even for summary-only/unrecorded events.
         result.pop('unified_call_id', None)
+        if event in ('provider:token_count', 'provider:token_count:raw'):
+            # A count is not a generation. In particular, a maintenance task
+            # can inherit the enclosing generation's ContextVar without being
+            # part of that provider call. Its own count_id correlates evidence.
+            result.pop('provider_payloads', None)
+            fields = {key: result.pop(key) for key in
+                      ('raw', 'raw_request', 'raw_response') if key in result}
+            if event == 'provider:token_count:raw' and fields:
+                # The provider emits this only for an explicitly raw-enabled
+                # failed count. Keep even small bodies out of ordinary logs and
+                # forwarding. Reuse private bounded, redacted payload storage;
+                # unavailable storage never falls back to inline content.
+                from .provider_payloads import save
+                for key, value in fields.items():
+                    try:
+                        if directory is None:
+                            raise ValueError('No private capture directory')
+                        saved = await asyncio.to_thread(save, directory, value)
+                        result.setdefault('provider_payloads', {})[key] = saved
+                    except Exception:
+                        result['provider_payload_unavailable'] = True
+            return HookResult(action='modify', data=result)
         call = CURRENT_CALL.get()
         if isinstance(call, str) and call.startswith('llm:') and len(call) <= 512:
             result['unified_call_id'] = call
@@ -160,6 +182,7 @@ def install_request_redaction(coordinator, *, directory=None):
         result['request_capture'] = {'redacted': True, 'truncated': truncated,
                                      'limit_chars': MAX_CAPTURE_CHARS}
         return HookResult(action='modify', data=result)
-    for event in ('llm:request', 'llm:response', 'llm:error'):
+    for event in ('llm:request', 'llm:response', 'llm:error',
+                  'provider:token_count', 'provider:token_count:raw'):
         coordinator.hooks.register(event, observe,
             name='unified-provider-request-redaction', priority=-100)

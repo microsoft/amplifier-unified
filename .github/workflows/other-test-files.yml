@@ -67,6 +67,7 @@ on:
       - tests/test_application_generations.py
       - tests/test_browser_entry.py
       - tests/test_conftest.py
+      - tests/test_context_maintenance.py
       - tests/test_effective_behavior_updates.py
       - tests/test_history_save_retry.py
       - tests/test_host_dependencies.py
@@ -158,6 +159,7 @@ jobs:
           tests/test_application_generations.py
           tests/test_browser_entry.py
           tests/test_conftest.py
+          tests/test_context_maintenance.py
           tests/test_effective_behavior_updates.py
           tests/test_history_save_retry.py
           tests/test_host_dependencies.py
