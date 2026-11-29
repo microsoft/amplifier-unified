@@ -1,10 +1,10 @@
-"""Installed package update and rollback in an owned offline Linux namespace.
+"""Installed package update and rollback under an owned offline POSIX boundary.
 
 Uses real package/generation/worker probes and the canonical updater. Delivery
 lookup is a selected local archive; the deliberate failure occurs after promotion.
 No service, user account, model or production installation is changed.
 """
-import argparse, asyncio, json, os, socket, subprocess, sys, time
+import argparse, asyncio, errno, json, os, socket, subprocess, sys, time
 from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -33,10 +33,33 @@ BASELINE_DELIVERY = {'url': f'https://github.com/microsoft/amplifier-unified/rel
                      'sha256': args.baseline_sha256, 'manifestSha256': args.baseline_manifest_sha256, 'target': args.target}
 BINDING = {'archive': str(ARCHIVE), 'source': SOURCE, 'version': VERSION,
            'delivery': DELIVERY, 'baseline': BASELINE_DELIVERY, 'baselineSource': args.baseline_source}
-if sys.platform != 'linux' or os.readlink('/proc/self/ns/net') == os.readlink('/proc/1/ns/net'):
-    raise RuntimeError('Run in an owned fresh network namespace, never the host namespace')
-if [name for _, name in socket.if_nameindex()] != ['lo']:
-    raise RuntimeError('The qualification namespace must contain only loopback')
+if tuple(map(int, BASELINE_VERSION.split('.'))) >= tuple(map(int, VERSION.split('.'))):
+    raise RuntimeError('Select two distinct releases, with an earlier baseline')
+if sys.platform == 'linux':
+    if os.readlink('/proc/self/ns/net') == os.readlink('/proc/1/ns/net'):
+        raise RuntimeError('Run in an owned fresh network namespace, never the host namespace')
+    if [name for _, name in socket.if_nameindex()] != ['lo']:
+        raise RuntimeError('The qualification namespace must contain only loopback')
+    ISOLATION = 'Linux network namespace containing only loopback'
+elif sys.platform == 'darwin':
+    # Recheck in both the current controller and the installed baseline process.
+    # The policy propagates to candidate probes and the stable launcher too.
+    for family, address in ((socket.AF_INET, '1.1.1.1'),
+                            (socket.AF_INET6, '2606:4700:4700::1111')):
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            with socket.socket(family, kind) as probe:
+                probe.settimeout(1)
+                try:
+                    if kind == socket.SOCK_STREAM: probe.connect((address, 443))
+                    else: probe.sendto(b'consumer-isolation-probe', (address, 443))
+                except OSError as error:
+                    if error.errno != errno.EPERM:
+                        raise RuntimeError('macOS did not positively deny external IP traffic') from error
+                else:
+                    raise RuntimeError('Run under the consumer loopback-only macOS policy')
+    ISOLATION = 'macOS policy denies external IPv4/IPv6 TCP/UDP in every child'
+else:
+    raise RuntimeError('No qualified offline boundary for this platform')
 if args.phase == 'setup':
     ROOT.mkdir(parents=True, mode=0o700, exist_ok=False)
     (ROOT / 'fixture.json').write_text(json.dumps(BINDING))
@@ -118,7 +141,7 @@ async def setup():
     try: socket.create_connection(('1.1.1.1',443),timeout=.3)
     except OSError as error: blocked=error.errno
     else: raise AssertionError('Network namespace is not isolated')
-    assert blocked==101, blocked
+    assert blocked == (errno.EPERM if sys.platform == 'darwin' else errno.ENETUNREACH), blocked
     start=time.monotonic()
     first=await install.prepare(args.baseline_archive.resolve(),ROOT/'installed',delivery=BASELINE_DELIVERY,revision=args.baseline_source,version=BASELINE_VERSION,target=args.target,port=18941)
     second=await install.prepare(args.baseline_archive.resolve(),ROOT/'installed',delivery=BASELINE_DELIVERY,revision=args.baseline_source,version=BASELINE_VERSION,target=args.target,port=18941)
@@ -135,7 +158,7 @@ async def setup():
         raise RuntimeError('Installed lifecycle check failed')
     observed=json.loads((ROOT/'lifecycle-result.json').read_text())
     report={'source':SOURCE,'archiveSha256':DELIVERY['sha256'],'manifestSha256':DELIVERY['manifestSha256'],
-            'artifact':'private draft candidate; no publication asserted','externalNetworking':'blocked (ENETUNREACH)',
+            'artifact':'private draft candidate; no publication asserted','externalNetworking':ISOLATION,
             'baselineVersion':BASELINE_VERSION,'candidateVersion':VERSION,'firstInstall':first['status'],'repeatInstall':second['status'],'tlsSetup':first['network'],
             'stableLauncher':launcher.stdout.strip(),**observed,'elapsedSeconds':round(time.monotonic()-start,3),
             'limits':['Local exact candidate delivery; no public release channel selection or OS restart claimed.',

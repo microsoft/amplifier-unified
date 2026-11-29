@@ -60,11 +60,18 @@ def main():
     parser.add_argument("--host-run", required=True)
     parser.add_argument("--client-source", required=True)
     parser.add_argument("--client-run", required=True)
+    parser.add_argument("--baseline-source", default="")
+    parser.add_argument("--baseline-run", default="")
     args = parser.parse_args()
+    if bool(args.baseline_source) != bool(args.baseline_run):
+        raise ValueError("Select both the baseline source and its original build run.")
     token = os.environ["GH_TOKEN"]
     client, artifact = CLIENTS[args.target]
-    for repository, source, run in (("microsoft/amplifier-unified", args.host_source, args.host_run),
-                                     (client, args.client_source, args.client_run)):
+    selections = [("microsoft/amplifier-unified", args.host_source, args.host_run),
+                  (client, args.client_source, args.client_run)]
+    if args.baseline_run:
+        selections.append(("microsoft/amplifier-unified", args.baseline_source, args.baseline_run))
+    for repository, source, run in selections:
         if not re.fullmatch(r"[0-9]+", run):
             raise ValueError("Choose a numeric original build run.")
         request = Request(f"https://api.github.com/repos/{repository}/actions/runs/{run}",

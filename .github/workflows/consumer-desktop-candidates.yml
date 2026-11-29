@@ -6,6 +6,7 @@ on:
       - scripts/consumer_desktop_inputs.py
       - tests/test_consumer_desktop_inputs.py
       - tests/fixtures/consumer_launchd_install.py
+      - tests/fixtures/consumer_installed_lifecycle.py
   workflow_dispatch:
     inputs:
       target:
@@ -29,6 +30,14 @@ on:
         description: Original passing native client build run
         type: string
         required: true
+      baseline_host_source:
+        description: Optional earlier exact host source for Mac update and rollback
+        type: string
+        default: ''
+      baseline_host_run:
+        description: Original passing build for the earlier Mac host version
+        type: string
+        default: ''
 permissions:
   contents: read
   actions: read
@@ -60,6 +69,8 @@ jobs:
       CLIENT_SOURCE: ${{ inputs.client_source }}
       HOST_RUN: ${{ inputs.host_run }}
       CLIENT_RUN: ${{ inputs.client_run }}
+      BASELINE_SOURCE: ${{ inputs.baseline_host_source }}
+      BASELINE_RUN: ${{ inputs.baseline_host_run }}
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -72,12 +83,19 @@ jobs:
         id: inputs
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/consumer_desktop_inputs.py --target "$TARGET" --host-source "$HOST_SOURCE" --host-run "$HOST_RUN" --client-source "$CLIENT_SOURCE" --client-run "$CLIENT_RUN"
+        run: python scripts/consumer_desktop_inputs.py --target "$TARGET" --host-source "$HOST_SOURCE" --host-run "$HOST_RUN" --client-source "$CLIENT_SOURCE" --client-run "$CLIENT_RUN" --baseline-source "$BASELINE_SOURCE" --baseline-run "$BASELINE_RUN"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: consumer-host-${{ inputs.target }}
           path: original-host
           run-id: ${{ inputs.host_run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.baseline_host_run != ''
+        with:
+          name: consumer-host-${{ inputs.target }}
+          path: original-baseline
+          run-id: ${{ inputs.baseline_host_run }}
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -161,6 +179,33 @@ jobs:
                           '--archive', host['archive'], '--archive-sha256', host['sha256'],
                           '--output', str(output)], check=True)
           PY
+      - name: Verify distinct installed Mac payload update and readiness rollback offline
+        if: runner.os == 'macOS' && inputs.baseline_host_run != ''
+        run: |
+          python - <<'PY'
+          import json, os, shutil, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from consumer_desktop_inputs import selected_host
+          target = os.environ['TARGET']
+          current = selected_host(Path('original-host'), target=target, source=os.environ['HOST_SOURCE'])
+          baseline = selected_host(Path('original-baseline'), target=target, source=os.environ['BASELINE_SOURCE'])
+          temporary = Path(os.environ['RUNNER_TEMP']).resolve()
+          payload = temporary / 'native-test-runtime'
+          private_python = payload / json.loads((payload / 'bundle.json').read_bytes())['python']
+          output = temporary / 'native-mac-lifecycle'
+          command = ['/usr/bin/sandbox-exec', '-f', 'tests/fixtures/consumer_loopback_macos.sb',
+                     str(private_python), '-B', '-I', 'tests/fixtures/consumer_installed_lifecycle.py',
+                     '--target', target, '--output', str(output),
+                     '--archive', current['archive'], '--archive-sha256', current['sha256'],
+                     '--manifest-sha256', current['manifestSha256'], '--source', current['revision'], '--version', current['version'],
+                     '--baseline-archive', baseline['archive'], '--baseline-sha256', baseline['sha256'],
+                     '--baseline-manifest-sha256', baseline['manifestSha256'],
+                     '--baseline-source', baseline['revision'], '--baseline-version', baseline['version']]
+          subprocess.run(command, check=True)
+          shutil.rmtree(output / 'installed')
+          (output / 'cleanup.json').write_text(json.dumps({'installedTrialRemoved': True, 'serviceStarted': False}))
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -168,5 +213,9 @@ jobs:
           path: |
             candidate-downloads
             ${{ runner.temp }}/native-mac-install-evidence
+            ${{ runner.temp }}/native-mac-lifecycle/result.json
+            ${{ runner.temp }}/native-mac-lifecycle/lifecycle-result.json
+            ${{ runner.temp }}/native-mac-lifecycle/fixture.json
+            ${{ runner.temp }}/native-mac-lifecycle/cleanup.json
           retention-days: 7
           if-no-files-found: error
