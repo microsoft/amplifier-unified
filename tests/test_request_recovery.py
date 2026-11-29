@@ -11,6 +11,108 @@ from amplifier_web.request_recovery import RecoveringProvider, install
 real_sleep = asyncio.sleep
 
 
+async def test_budget_capability_stays_optional(host):
+    assert not hasattr(RecoveringProvider(SimpleNamespace(), host), 'request_budget')
+    assert RecoveringProvider(SimpleNamespace(request_budget=None), host).request_budget is None
+
+
+async def test_budget_keeps_sync_results_and_exact_count_signature(host):
+    from inspect import signature
+    result = {'measurement': {'input_tokens': 12}}
+    def budget(request, *, require_measurement=False):
+        assert require_measurement is True
+        return result
+    wrapped = RecoveringProvider(SimpleNamespace(request_budget=budget), host)
+    assert signature(wrapped.request_budget) == signature(budget)
+    assert await wrapped.request_budget({}, require_measurement=True) is result
+
+
+async def test_budget_uses_same_recovery_window_and_keeps_exact_inputs(host, clock):
+    calls = []
+    request, estimate = {'messages': ['kept']}, {'tokens': 10}
+    measured = {'measurement': {'input_tokens': 12}}
+    async def budget(value, **kwargs):
+        calls.append((clock.now, value, kwargs))
+        if clock.now < 60:
+            raise LLMTimeoutError('Could not check conversation size.')
+        return measured
+    complete = AsyncMock()
+    wrapped = RecoveringProvider(SimpleNamespace(request_budget=budget, complete=complete), host)
+    assert await wrapped.request_budget(request, context_estimate=estimate) is measured
+    assert [now for now, _, _ in calls] == [0, 5, 15, 35, 65]
+    assert all(value is request and options['context_estimate'] is estimate for _, value, options in calls)
+    assert complete.await_count == 0
+    assert [data['attempt'] for _, data in host.hooks.events] == [1, 2, 3, 4]
+    assert all(data['recovery'] == 'unreturned_model_request' for _, data in host.hooks.events)
+
+
+async def test_budget_exhaustion_keeps_plain_count_error_without_generation(host, clock):
+    error = LLMTimeoutError('Could not check conversation size.')
+    original = SimpleNamespace(request_budget=AsyncMock(side_effect=error), complete=AsyncMock())
+    with pytest.raises(LLMTimeoutError) as caught:
+        await RecoveringProvider(original, host).request_budget({})
+    assert caught.value is error
+    assert original.request_budget.await_count == 22 and clock.now == 575
+    assert original.complete.await_count == 0
+
+
+@pytest.mark.parametrize('change', ['generation', 'runtime', 'closed', 'request', 'kwargs', 'exposed', 'native'])
+async def test_budget_keeps_changed_request_and_runtime_guards(real_host, monkeypatch, change):
+    from amplifier_web import request_recovery
+    request, options, calls = {}, {'estimate': {'tokens': 10}}, []
+    async def wait(delay):
+        runtime = real_host.get_capability('live.runtime')
+        if change == 'generation': runtime.generation['id'] = 'new'
+        if change == 'runtime': real_host.register_capability('live.runtime', SimpleNamespace(generation=runtime.generation, closed=False))
+        if change == 'closed': runtime.closed = True
+        if change == 'request': request['changed'] = True
+        if change == 'kwargs': options['estimate']['tokens'] = 20
+        if change == 'exposed': await real_host.hooks.emit('content_block:delta', {})
+    monkeypatch.setattr(request_recovery.asyncio, 'sleep', wait)
+    async def budget(value, **kwargs):
+        calls.append(value)
+        raise LLMTimeoutError('Could not check conversation size.')
+    wrapped = RecoveringProvider(SimpleNamespace(request_budget=budget, native_bundle_live=change == 'native'), real_host)
+    with pytest.raises(LLMTimeoutError):
+        await wrapped.request_budget(request, **options)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('phase', ['wait', 'count'])
+@pytest.mark.parametrize('stop', [False, True], ids=['deadline', 'stop'])
+async def test_budget_wait_and_retried_count_are_bounded_and_cancellable(real_host, monkeypatch, phase, stop):
+    from amplifier_web import request_recovery
+    monkeypatch.setattr(request_recovery, 'DELAYS', (0,) * 22 if phase == 'count' else (1,))
+    monkeypatch.setattr(request_recovery, 'RECOVERY_SECONDS', .05 if phase == 'count' else 600)
+    entered, cleaned, calls = asyncio.Event(), [], []
+    async def wait(delay):
+        if phase == 'wait':
+            entered.set()
+            await asyncio.Future()
+        else:
+            await real_sleep(delay)
+    monkeypatch.setattr(request_recovery.asyncio, 'sleep', wait)
+    error = LLMTimeoutError('Could not check conversation size.')
+    async def budget(request):
+        calls.append(request)
+        if len(calls) == 1: raise error
+        entered.set()
+        try: await asyncio.Future()
+        finally: cleaned.append(True)
+    if phase == 'wait' and not stop:
+        # A wait that cannot fit fails before it starts.
+        monkeypatch.setattr(request_recovery, 'RECOVERY_SECONDS', .01)
+    task = asyncio.create_task(RecoveringProvider(SimpleNamespace(request_budget=budget), real_host).request_budget({}))
+    if stop or phase == 'count':
+        await asyncio.wait_for(entered.wait(), 2)
+    if stop: task.cancel()
+    with pytest.raises(asyncio.CancelledError if stop else LLMTimeoutError) as caught:
+        await asyncio.wait_for(task, 2)
+    if not stop: assert caught.value is error
+    assert len(calls) == (2 if phase == 'count' else 1)
+    assert cleaned == ([True] if phase == 'count' else [])
+
+
 class Hooks:
     def __init__(self): self.handlers, self.events = {}, []
     def register(self, event, handler, **kwargs): self.handlers.setdefault(event, []).append(handler)
@@ -592,20 +694,23 @@ async def test_chatgpt_terminal_error_diagnostic_is_not_exposed_output(host):
 
 
 @pytest.mark.parametrize('status', ['available', 'unavailable'])
-async def test_work_bound_request_retains_no_replay_guard(host, status):
+@pytest.mark.parametrize('method', ['complete', 'request_budget'])
+async def test_work_bound_request_retains_no_replay_guard(host, status, method):
     from amplifier_core.message_models import ChatRequest
     from amplifier_web.app_guidance import install_app_access
     host.mount = AsyncMock()
     await install_app_access(host, AsyncMock(), execution_role='root')
-    original = SimpleNamespace(complete=AsyncMock(side_effect=[LLMTimeoutError('lost'), 'done']))
+    original = SimpleNamespace(**{method: AsyncMock(side_effect=[LLMTimeoutError('lost'), 'done'])})
     surface = host.get_capability('web.provider_transform')(original)
     surface.delivery.work_request = lambda request: {'required': {'status': status}}
+    call = getattr(surface.original, method)
+    original_call = getattr(original, method)
     if status == 'available':
-        with pytest.raises(LLMTimeoutError): await surface.original.complete(ChatRequest(messages=[]))
-        assert original.complete.await_count == 1
+        with pytest.raises(LLMTimeoutError): await call(ChatRequest(messages=[]))
+        assert original_call.await_count == 1
     else:
-        assert await surface.original.complete(ChatRequest(messages=[])) == 'done'
-        assert original.complete.await_count == 2
+        assert await call(ChatRequest(messages=[])) == 'done'
+        assert original_call.await_count == 2
 
 
 async def test_opaque_options_do_not_prevent_original_request(host):

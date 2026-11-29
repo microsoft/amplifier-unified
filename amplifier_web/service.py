@@ -4141,9 +4141,13 @@ class AppService:
                 if drain.get('safeUpdate') and drain.get('phase') != 'released' and action not in {
                         'updates.check', 'updates.install', 'updates.diagnostics', 'updates.reconcileManualHandoff'}:
                     raise AppError('A safe update is in progress. Its selected release must settle first.', 409)
+                safe_retry = None
                 if (drain.get('safeUpdate') and drain.get('phase') in {'waiting', 'replacing'}
                         and self.state['updates'].get('pendingApp') and action == 'updates.install'):
-                    raise AppError('The safe update already owns this prepared release.', 409)
+                    from .safe_update import retry_proof
+                    safe_retry = retry_proof(self.update_manager)
+                    if safe_retry is None:
+                        raise AppError('The safe update already owns this prepared release.', 409)
                 if getattr(self.update_manager, '_manual_handoff_commit_unknown', False):
                     raise AppError('The update commit is unknown. Reload the host before changing update state.', 409)
                 if action == 'updates.reconcileManualHandoff':
@@ -4170,7 +4174,8 @@ class AppService:
                     while len(rows) > 20:
                         rows.pop(next(iter(rows)))
                 self.state['updates']['intentRevision'] = self.state['updates'].get('intentRevision', 0) + 1
-                pending.append((self.update_manager.command, (action.split(".")[1],copy.deepcopy(args),command_id)))
+                update_command = (action.split(".")[1], copy.deepcopy(args), command_id)
+                pending.append((self.update_manager.command, update_command + ((safe_retry,) if safe_retry else ())))
             elif action == "settings.update":
                 patch = dict(args["patch"])
                 if set(patch) - {"preferredVoice", "fallbackVoice", "voiceName", "fallbackVoiceName", "voiceInterruptions", "bundle", "workspace", "notifications", "updates", "workspaces"}:

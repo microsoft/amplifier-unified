@@ -2,6 +2,8 @@
 import asyncio
 from contextvars import ContextVar
 import copy
+from functools import wraps
+from inspect import isawaitable
 import math
 from time import monotonic
 
@@ -88,6 +90,14 @@ class RecoveringProvider:
             def stream(request, **kwargs):
                 return self._stream(method, request, kwargs)
             return stream
+        if name == 'request_budget' and callable(method):
+            async def measure(request, **kwargs):
+                result = method(request, **kwargs)
+                return await result if isawaitable(result) else result
+            @wraps(method)
+            async def request_budget(request, **kwargs):
+                return await self._complete(measure, request, kwargs)
+            return request_budget
         return method
 
     def _generation(self):
@@ -134,6 +144,9 @@ class RecoveringProvider:
                 and not scope['exposed'] and request == saved and kwargs == saved_kwargs)
 
     async def complete(self, request, **kwargs):
+        return await self._complete(self.original.complete, request, kwargs)
+
+    async def _complete(self, method, request, kwargs):
         saved, saved_kwargs = snapshot(request), snapshot(kwargs)
         generation = self._generation()
         scope, last_error = {'exposed': False, 'deadline': None}, None
@@ -142,7 +155,7 @@ class RecoveringProvider:
             try:
                 # Leave the original healthy call's timeout with its provider.
                 # Once recovery starts, all subsequent transport time is bounded.
-                return await _before_output(self.original.complete(request, **kwargs), scope, attempt > 0)
+                return await _before_output(method(request, **kwargs), scope, attempt > 0)
             except _RecoveryExpired:
                 raise last_error from None
             except Exception as error:

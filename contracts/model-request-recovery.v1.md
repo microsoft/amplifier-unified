@@ -141,6 +141,22 @@ installation. Synthetic transport in the real Live and Streaming goal loops
 recovers a five-minute outage, retains the completed tool result and continues
 the goal. Physical Wi-Fi loss, sleep and paid inference need separate evidence.
 
+## A size check before generation
+
+The optional `request_budget` call uses the same host recovery policy, waits,
+600-second window, status text, Stop cancellation and unchanged-request/runtime
+guards as `complete`. Recovery repeats only that size check. A successful check
+keeps the loop's measured path; it does not send an unmeasured generation.
+
+With an OpenAI module revision that reports them as `NetworkError` or
+`LLMTimeoutError` (the locked module `74052e82` does not), OpenAI count connection
+failures and time-outs enter this policy before generation starts.
+HTTP count errors and malformed answers keep their existing
+count-only retries and terminal failure. If a count refresh fails after any
+generation attempt was sent, the module makes that count error non-retryable.
+Neither the module nor the host may replay generation to recover that count.
+The generation request's separate transport-evidence rules do not change.
+
 ## A changed fitted request before transport
 
 At the prepared dispatch boundary, Streaming may request one new measurement
