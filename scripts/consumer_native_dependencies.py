@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from consumer_codesign import native_files
+from consumer_codesign import native_files, sha256, update_records
 
 SYSTEM = ('/usr/lib/', '/System/Library/')
 LOADS = {'LC_LOAD_DYLIB', 'LC_LOAD_WEAK_DYLIB', 'LC_REEXPORT_DYLIB',
@@ -92,3 +92,31 @@ def audit_macos(root, *, python, target, inspect=subprocess.check_output):
         rows.append({'path': path.relative_to(root).as_posix(), 'imports': imports})
     return {'schema_version': 1, 'kind': 'macos-load-commands', 'target': target, 'files': rows,
             'runtimeDynamicLoadsQualified': False}
+
+
+def prepare_macos(root, *, python, target, inspect=subprocess.check_output, run=subprocess.run):
+    """Remove distributor build paths, then prove every remaining import resolves.
+
+    Pillow's bundled libjpeg carries its producer's absolute LC_RPATH despite
+    importing only libSystem. Dropping that stale search location is an explicit
+    release transformation before signing, not an exception to dependency proof.
+    A real missing dependency still fails the complete audit after this change.
+    """
+    root, python = Path(root).resolve(), Path(python).resolve()
+    architecture = {'darwin-aarch64': 'arm64', 'darwin-x86_64': 'x86_64'}[target]
+    changes = []
+    for path in native_files(root / 'python'):
+        value = commands(inspect(['/usr/bin/otool', '-arch', architecture, '-l', str(path)], text=True))
+        removed = [entry for entry in value['rpaths'] if entry.startswith('/') and not entry.startswith(SYSTEM)]
+        if not removed:
+            continue
+        before = sha256(path)
+        for entry in dict.fromkeys(removed):
+            run(['/usr/bin/install_name_tool', '-delete_rpath', entry, str(path)], check=True)
+        changes.append({'path': path.relative_to(root).as_posix(), 'removedRpaths': removed,
+                        'beforeSha256': before, 'sha256': sha256(path)})
+    result = audit_macos(root, python=python, target=target, inspect=inspect)
+    result['relocation'] = changes
+    result['updatedWheelRecords'] = update_records(root / 'python/lib/python3.13/site-packages',
+                                                   {root / row['path'] for row in changes})
+    return result

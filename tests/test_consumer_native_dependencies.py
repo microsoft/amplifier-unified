@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
-from consumer_native_dependencies import audit_macos, commands
+from consumer_native_dependencies import audit_macos, commands, prepare_macos
 
 
 def load(name):
@@ -54,3 +54,29 @@ def test_macho_install_name_is_not_mistaken_for_an_import():
     assert value['imports'] == ['/usr/lib/libSystem.B.dylib']
     with pytest.raises(ValueError):
         commands('not a Mach-O file')
+
+
+def test_stale_distributor_rpath_is_removed_before_strict_audit(tmp_path):
+    root, python, library, extension, outputs = files(tmp_path)
+    stale = '/Users/runner/work/Pillow/Pillow/build/deps/darwin/lib'
+    outputs[extension] = load('/usr/lib/libSystem.B.dylib') + rpath(stale)
+    def run(command, **kwargs):
+        assert command == ['/usr/bin/install_name_tool', '-delete_rpath', stale, str(extension)]
+        outputs[extension] = load('/usr/lib/libSystem.B.dylib')
+        extension.write_bytes(extension.read_bytes() + b'load-command-changed')
+    result = prepare_macos(root, python=python, target='darwin-aarch64', run=run,
+                           inspect=lambda command, **kwargs: outputs[Path(command[-1])])
+    row = result['relocation'][0]
+    assert row['removedRpaths'] == [stale]
+    assert row['beforeSha256'] != row['sha256']
+    assert result['files'][-1]['imports'][0]['kind'] == 'macos-system'
+
+
+def test_removing_external_rpath_never_masks_a_real_missing_dependency(tmp_path):
+    root, python, library, extension, outputs = files(tmp_path)
+    outputs[extension] = load('@rpath/libssl.3.dylib') + rpath('/opt/homebrew/lib')
+    def run(command, **kwargs):
+        outputs[extension] = load('@rpath/libssl.3.dylib')
+    with pytest.raises(ValueError, match='not resolved inside'):
+        prepare_macos(root, python=python, target='darwin-aarch64', run=run,
+                      inspect=lambda command, **kwargs: outputs[Path(command[-1])])

@@ -1,9 +1,6 @@
 name: Build complete native host candidates
 
 on:
-  pull_request:
-    paths:
-      - .github/workflows/consumer-host-candidates.yml
   workflow_dispatch:
     inputs:
       source:
@@ -14,6 +11,11 @@ on:
         description: Original build run, or blank to build a private candidate with the normal release tools
         type: string
         required: false
+      target:
+        description: Native target to qualify (all for the complete matrix)
+        type: choice
+        default: all
+        options: [all, linux-x86_64, linux-aarch64, darwin-x86_64, darwin-aarch64, windows-x86_64, windows-aarch64]
   workflow_call:
     inputs:
       source:
@@ -22,6 +24,9 @@ on:
       application_run_id:
         type: string
         default: ''
+      target:
+        type: string
+        default: all
 
 # This reuses the ordinary release's wheel and host dependency selection. It
 # produces candidates only: native consumer acceptance and signed publication
@@ -31,8 +36,34 @@ permissions:
   actions: read
 
 jobs:
+  select-targets:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        env:
+          SELECTED_TARGET: ${{ inputs.target || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          rows = [
+              {'target': 'linux-x86_64', 'runner': 'ubuntu-24.04', 'architecture': 'x64'},
+              {'target': 'linux-aarch64', 'runner': 'ubuntu-24.04-arm', 'architecture': 'arm64'},
+              {'target': 'darwin-x86_64', 'runner': 'macos-15-intel', 'architecture': 'x64'},
+              {'target': 'darwin-aarch64', 'runner': 'macos-15', 'architecture': 'arm64'},
+              {'target': 'windows-x86_64', 'runner': 'windows-2025', 'architecture': 'x64'},
+              {'target': 'windows-aarch64', 'runner': 'windows-11-arm', 'architecture': 'arm64'},
+          ]
+          selected = os.environ['SELECTED_TARGET']
+          rows = [row for row in rows if selected == 'all' or row['target'] == selected]
+          if not rows:
+              raise SystemExit('Select a supported native target')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
+              stream.write('matrix=' + json.dumps({'include': rows}) + '\n')
+          PY
   prepare-candidate:
-    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.application_run_id == '')
+    if: inputs.application_run_id == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -126,30 +157,11 @@ jobs:
           if-no-files-found: error
 
   native:
-    needs: freeze
+    needs: [freeze, select-targets]
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: linux-x86_64
-            runner: ubuntu-24.04
-            architecture: x64
-          - target: linux-aarch64
-            runner: ubuntu-24.04-arm
-            architecture: arm64
-          - target: darwin-x86_64
-            runner: macos-15-intel
-            architecture: x64
-          - target: darwin-aarch64
-            runner: macos-15
-            architecture: arm64
-          - target: windows-x86_64
-            runner: windows-2025
-            architecture: x64
-          - target: windows-aarch64
-            runner: windows-11-arm
-            architecture: arm64
+      matrix: ${{ fromJSON(needs.select-targets.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     env:
       PYTHONDONTWRITEBYTECODE: '1'

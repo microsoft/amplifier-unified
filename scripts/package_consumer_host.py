@@ -163,8 +163,8 @@ def native_dependency_audit(payload, python, target):
         return None
     if str(ROOT / 'scripts') not in sys.path:
         sys.path.insert(0, str(ROOT / 'scripts'))
-    from consumer_native_dependencies import audit_macos
-    return audit_macos(payload, python=python, target=target)
+    from consumer_native_dependencies import prepare_macos
+    return prepare_macos(payload, python=python, target=target)
 
 
 def check_closure(wheels: dict[str, Wheel], roots: list[Requirement], bindings: dict,
