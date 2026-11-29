@@ -151,6 +151,9 @@ def build_packaged(archive, revision, version, output, *, archive_sha256, manife
                     "/out:" + str(command), str(script_dir / "windows_consumer_command.cs")],
                    capture_output=True, text=True, timeout=120, check=True,
                    creationflags=subprocess.CREATE_NO_WINDOW)
+    from amplifier_web.windows_consumer_payload import MAX_LAUNCHER_BYTES
+    if not 0 < command.stat().st_size <= MAX_LAUNCHER_BYTES:
+        raise ValueError("The native command exceeds its private-reader size bound.")
     with tempfile.TemporaryDirectory(prefix="native-host-probe-", dir=output) as work:
         payload = Path(work) / "host"
         stage_archive(archive, payload, expected_archive_sha256=archive_sha256,
@@ -244,7 +247,9 @@ def verify_packaged(directory, archive, revision, version, *, archive_sha256, ma
                 "name": "amplifier-unified", "version": version, "url": "https://github.com/microsoft/amplifier-unified", "revision": revision}]):
         raise ValueError("The native setup qualification differs from the selected host.")
     command = directory / "amplifier-unified.exe"
-    if (command.is_symlink() or sha(command) != report["commandSha256"]
+    from amplifier_web.windows_consumer_payload import MAX_LAUNCHER_BYTES
+    if (command.is_symlink() or not 0 < command.stat().st_size <= MAX_LAUNCHER_BYTES
+            or sha(command) != report["commandSha256"]
             or sha(script_dir / "windows_consumer_command.cs") != report["commandSourceSha256"]):
         raise ValueError("The native command differs from its selected build.")
     inputs = sources(script_dir, consumer=plan, command=command.read_bytes())

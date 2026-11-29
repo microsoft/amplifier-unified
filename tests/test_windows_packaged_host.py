@@ -81,6 +81,9 @@ async def installed(tmp_path, monkeypatch):
             path.mkdir(parents=True, exist_ok=True)
         class Owned:
             def read_private(self, name, limit):
+                # Preserve the native transport contract in this POSIX fixture;
+                # a permissive stub previously hid an invalid 16 MiB request.
+                assert type(limit) is int and 0 <= limit <= 1024 * 1024
                 raw = (path / name).read_bytes()
                 assert len(raw) <= limit
                 return raw

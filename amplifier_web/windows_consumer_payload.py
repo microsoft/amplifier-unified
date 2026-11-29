@@ -17,6 +17,9 @@ import sys
 KIND = "windows-consumer-packaged"
 RECEIPT = "consumer-install.json"
 QUALIFICATION = "consumer-qualified.json"
+# The native command is a small bootstrap executable (5 KiB in the qualified
+# producer), not the setup download. Retain the private-file owner's 1 MiB bound.
+MAX_LAUNCHER_BYTES = 1024 * 1024
 
 
 def _digest(value):
@@ -55,7 +58,7 @@ def read(root, value=None):
             if stream.read(2) != b"MZ":
                 raise ValueError("A native private helper is missing.")
     with directory(root / "bin", owned_root=root, create=False) as owned:
-        launcher = owned.read_private("amplifier-unified.exe", limit=16 * 1024 * 1024)
+        launcher = owned.read_private("amplifier-unified.exe", limit=MAX_LAUNCHER_BYTES)
     if not launcher.startswith(b"MZ") or hashlib.sha256(launcher).hexdigest() != value["launcherSha256"]:
         raise ValueError("The native command launcher changed.")
     return value
