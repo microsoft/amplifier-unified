@@ -69,6 +69,24 @@ def test_initial_setup_uses_cli_and_accountless_dependencies_before_registration
         ("service", "install"), ("service", "status", "--wait", "60", "--json")]
 
 
+def test_complete_setup_prepares_stable_https_before_legacy_defaults(installation):
+    root, state, calls, _ = installation
+    selected = []
+    def network(port):
+        assert calls == []
+        selected.append(port)
+    result = asyncio.run(setup.prepare_background(root, root / "bin/amplifier-unified.exe",
+        {"PUBLIC": "only"}, network=network))
+    assert result["created"] and selected == [23456]
+    assert not any(call[:2] == ("config", "set") for call in calls)
+    assert calls[-2:] == [("service", "install"), ("service", "status", "--wait", "60", "--json")]
+    state["saved"] = 23456
+    calls.clear()
+    asyncio.run(setup.prepare_background(root, root / "bin/amplifier-unified.exe", {"PUBLIC": "only"},
+                                        network=lambda port: pytest.fail("Keep the existing identity")))
+    assert not any(call[:2] == ("config", "set") for call in calls)
+
+
 def test_two_installations_save_different_selected_ports(installation):
     _, value, calls, run = installation
     run()

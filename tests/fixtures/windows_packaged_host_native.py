@@ -1,0 +1,217 @@
+"""Hosted native complete-host acceptance using the existing installation owner.
+
+The runner assembles setup's already verified private layout, then executes the
+installed audit, compiled command, ordinary runtime preparation and real task.
+This is not a Windows 11 setup-window, browser, trust-dialog or model test.
+Scoped firewall rules block external IPv4/IPv6 for the private Python/uv/Git
+programs. No system-wide network, certificate trust or execution policy changes.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import uuid
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def call(argv, **options):
+    result = subprocess.run(list(map(str, argv)), capture_output=True, text=True, encoding='utf-8',
+                            errors='replace', timeout=options.pop('timeout', 180), **options)
+    if result.returncode:
+        raise RuntimeError(f'{Path(str(argv[0])).name} failed ({result.returncode}): {result.stdout[-5000:]} {result.stderr[-3000:]}')
+    return result.stdout.strip()
+
+
+def save(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2) + '\n', encoding='utf-8')
+
+
+def firewall(operation, group, programs=()):
+    value = json.dumps(dict(group=group, programs=list(map(str, programs))))
+    script = "$ErrorActionPreference='Stop'; $v=$env:PACKAGED_FIREWALL_INPUT | ConvertFrom-Json; "
+    if operation == 'add':
+        # Deliberately exclude loopback; app readiness remains real pinned HTTPS.
+        script += "foreach($p in $v.programs) { New-NetFirewallRule -DisplayName $v.group -Group $v.group -Direction Outbound -Action Block -Program $p -RemoteAddress '0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff' -Enabled True | Out-Null }; @(Get-NetFirewallRule -Group $v.group).Count"
+    else:
+        script += "Get-NetFirewallRule -Group $v.group -ErrorAction SilentlyContinue | Remove-NetFirewallRule; if(Get-NetFirewallRule -Group $v.group -ErrorAction SilentlyContinue) {throw 'rules remain'}"
+    return call(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
+                env={**os.environ, 'PACKAGED_FIREWALL_INPUT': value})
+
+
+def child(root, output, cleanup=False):
+    assert sys.platform == 'win32' and Path(sys.prefix) == root / 'host/python'
+    helper = load('packaged_helpers', ROOT / 'tests/fixtures/manual_app_handoff_native.py')
+    helper.require_ci()
+    from amplifier_web import windows_consumer as consumer, windows_consumer_payload as native
+    from amplifier_web import windows_service, windows_uninstall
+    from amplifier_web.deployment import write_private
+    home = root / 'app'
+    with helper.token_user_default_owner():
+        if cleanup:
+            # The normal owner refuses another installation's task.
+            state, spec = windows_service._read(home)
+            if spec is not None:
+                windows_service.uninstall(home)
+            state, spec = windows_service._read(home)
+            assert spec is None and state['exists'] is False
+            return {'taskRemoved': True}
+        os.environ.update(consumer.environment(root, consumer.installation(root)[1]))
+        report = {'status': 'FAIL', 'stage': 'audit', 'modelRequests': 0, 'windows11UiAcceptance': False}
+        try:
+            assert not windows_service._read()[0]['exists'], 'A pre-existing task must remain untouched'
+            report['audit'] = consumer.audit(root)
+            assert report['audit']['ok'] is True
+            write_private(root / windows_uninstall.COMPLETE, json.dumps({
+                'schema': 1, 'version': native.read(root)['version'], 'packaged': True}), owned_root=root)
+            command = root / 'bin/amplifier-unified.exe'
+            report['stage'] = 'external network refusal'
+            code = "import socket; s=socket.socket(); s.settimeout(3); r=s.connect_ex(('1.1.1.1',443)); s.close(); print(r); assert r != 0"
+            report['blockedExternalConnect'] = int(call([sys.executable, '-B', '-I', '-c', code]))
+            report['stage'] = 'first real task start'
+            args = [sys.executable, '-B', '-I', '-m', 'amplifier_web.windows_consumer', '--root', root, '--no-open']
+            report['firstStart'] = json.loads(call(args, cwd=root / 'workspace', timeout=600))
+            assert report['firstStart']['background'] is True
+            def status():
+                value = json.loads(call([command, 'service', 'status', '--json'], cwd=root))
+                assert all(value.get(key) is True for key in ('ok', 'processVerified', 'responding')), value
+                return value
+            report['firstStatus'] = status()
+            task = windows_service.task_state(home)
+            assert task['instances'] == 1
+            report['task'] = task
+            marker = home / 'retained-data.txt'
+            write_private(marker, b'consumer sealed payload data', owned_root=root)
+            report['stage'] = 'runtime status through compiled command'
+            report['runtime'] = json.loads(call([command, 'runtime', 'status', '--json'], cwd=root, timeout=300))
+            assert report['runtime']['ok'] is True and report['runtime']['prepared'] is True
+            report['stage'] = 'repeat start'
+            report['secondStart'] = json.loads(call(args, cwd=root / 'workspace', timeout=180))
+            report['secondStatus'] = status()
+            assert windows_service.task_state(home)['instances'] == 1
+            assert marker.read_bytes() == b'consumer sealed payload data'
+            report['stage'] = 'stop and resume'
+            call([command, 'service', 'stop'], cwd=root)
+            assert windows_service.task_state(home)['instances'] == 0
+            report['thirdStart'] = json.loads(call(args, cwd=root / 'workspace', timeout=180))
+            report['thirdStatus'] = status()
+            assert marker.read_bytes() == b'consumer sealed payload data'
+            # Full inventory proof after nested runtime/host processes execute.
+            native.runtime(root)
+            report.update(status='PASS', stage='complete', payloadUnchanged=True)
+        finally:
+            save(output / 'result.json', report)
+        return report
+
+
+def run(args):
+    assert sys.platform == 'win32' and os.environ.get('GITHUB_ACTIONS') == 'true'
+    helpers = load('packaged_helpers', ROOT / 'tests/fixtures/manual_app_handoff_native.py')
+    helpers.require_ci()
+    sys.path.insert(0, str(ROOT))  # Controller staging only; subject uses installed isolated Python.
+    from amplifier_web.consumer_bundles import stage_archive
+    from amplifier_web.windows_files import directory
+    from amplifier_web.deployment import write_private
+    root = helpers.canonical_temp() / ('pkg-' + uuid.uuid4().hex[:8])
+    group = 'AmplifierPackaged-' + uuid.uuid4().hex
+    output = args.output.resolve()
+    save(output / 'ownership.json', {'root': str(root), 'firewallGroup': group})
+    report = {'status': 'FAIL', 'stage': 'preparation', 'root': str(root)}
+    installed = False
+    try:
+        with helpers.token_user_default_owner():
+            for name in ('', 'app', 'shared', 'ownership', 'capture', 'import', 's', 'workspace',
+                         'cache', 'python', 'python-bin', 'tools', 'tool-bin', 'temp', 'uv', 'git', 'bin'):
+                with directory(root / name, owned_root=root, create=True):
+                    pass
+            stage_archive(args.archive, root / 'host', expected_archive_sha256=args.archive_sha256,
+                          expected_sha256=args.manifest_sha256, target='windows-x86_64')
+            plan = json.loads((args.producer / 'windows-consumer-plan.json').read_bytes())
+            assert plan['delivery']['sha256'] == args.archive_sha256
+            assert plan['delivery']['manifestSha256'] == args.manifest_sha256
+            assert plan['kind'] == 'windows-consumer-packaged'
+            uv = shutil.which('uv')
+            assert uv
+            shutil.copyfile(uv, root / 'uv/uv.exe')
+            exec_path = Path(call(['git', '--exec-path']))
+            git_root = exec_path.parents[2]
+            assert (git_root / 'cmd/git.exe').is_file()
+            shutil.copytree(git_root, root / 'git', dirs_exist_ok=True)
+            command = root / 'bin/amplifier-unified.exe'
+            shutil.copyfile(args.producer / 'amplifier-unified.exe', command)
+            write_private(root / 'consumer-install.json', json.dumps({
+                'schema': 2, 'kind': plan['kind'], 'version': plan['version'], 'revision': plan['source'],
+                'delivery': plan['delivery'], 'launcherSha256': hashlib.sha256(command.read_bytes()).hexdigest(),
+                'uv': str(root / 'uv/uv.exe'), 'git': str(root / 'git/cmd/git.exe')}), owned_root=root)
+        installed = True
+        programs = sorted(root.rglob('*.exe'))
+        report['firewallRules'] = int(firewall('add', group, programs))
+        assert report['firewallRules'] == len(programs)
+        report['stage'] = 'installed subject'
+        raw = call([root / 'host/python/python.exe', '-B', '-I', __file__, '--child', root, '--output', output],
+                   cwd=root, timeout=1200)
+        report['subject'] = json.loads(raw)
+        assert report['subject']['status'] == 'PASS'
+        report.update(status='PASS', stage='complete')
+    finally:
+        cleanup = {'taskRemoved': not installed, 'rulesRemoved': False, 'folderRemoved': False}
+        errors = []
+        if installed:
+            try:
+                result = call([root / 'host/python/python.exe', '-B', '-I', __file__, '--cleanup-child', root, '--output', output],
+                              cwd=root, timeout=180)
+                cleanup['taskRemoved'] = json.loads(result)['taskRemoved']
+            except Exception as error:
+                errors.append(str(error)[-1000:])
+        try:
+            firewall('remove', group)
+            cleanup['rulesRemoved'] = True
+        except Exception as error:
+            errors.append(str(error)[-1000:])
+        try:
+            if cleanup['taskRemoved'] and root.exists():
+                def writable(function, path, error):
+                    os.chmod(path, stat.S_IWRITE)
+                    function(path)
+                shutil.rmtree('\\\\?\\' + str(root), onexc=writable)
+            cleanup['folderRemoved'] = not root.exists()
+        finally:
+            save(output / 'cleanup.json', {**cleanup, 'errors': errors})
+            save(output / 'controller.json', report)
+        assert all(cleanup.values()), cleanup
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--archive', type=Path)
+    parser.add_argument('--archive-sha256')
+    parser.add_argument('--manifest-sha256')
+    parser.add_argument('--producer', type=Path)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--child', type=Path)
+    parser.add_argument('--cleanup-child', type=Path)
+    args = parser.parse_args()
+    result = child(args.child or args.cleanup_child, args.output, cleanup=bool(args.cleanup_child)) if (args.child or args.cleanup_child) else run(args)
+    print(json.dumps(result))
+
+
+if __name__ == '__main__':
+    main()

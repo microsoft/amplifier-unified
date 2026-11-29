@@ -5536,3 +5536,20 @@ Two independent reviews assessed the earlier evidence brief, not source or
 DTU execution. Their requested consumer/provenance and native-wheel checks now
 have the bounded evidence above. Their native runtime, security/lifecycle and
 clean-install gaps remain open. Both activation gates stay closed.
+
+### Complete host archive candidate, November 28, 2026
+
+The consumer installer has an additional version-2 plan for the canonical
+complete host archive. This reuses the private installation, Task Scheduler,
+HTTPS/trust, shell, maintenance and uninstall owners described above. It does
+not add a second service or application activation pointer. See
+[consumer installation](consumer-installation.md#windows-complete-payload-integration)
+for the payload layout, native producer and qualification boundaries.
+
+The new launcher refresh branch moves the complete `host/` directory, qualifies
+the selected replacement with its private Python, updates the native private
+receipt, and rebinds the existing generation pointer. Recovery restores the
+whole prior payload and receipts and verifies its full inventory before claiming
+rollback. The earlier wheel-based branch and its entrypoint restoration remain
+unchanged. A successful portable transaction test is not evidence that the new
+installer has run on a clean Windows 11 consumer device.

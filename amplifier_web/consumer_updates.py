@@ -164,10 +164,13 @@ def running_runtime(home=None):
     else:
         from .consumer_installation import record, baseline_qualification
         installation = record(home)
-        if folder != Path(installation['root']) / 'bootstrap':
+        if folder != Path(installation.get('payload', Path(installation['root']) / 'bootstrap')):
             raise ValueError("Consumer baseline belongs to another installation")
         validated = baseline_qualification(home)
-        signature = _file_signature(Path(installation['root']) / 'consumer-installation.json')
+        signature = (tuple(_file_signature(Path(installation['root']) / name)
+                           for name in ('consumer-install.json', 'consumer-qualified.json'))
+                     if os.name == 'nt' else
+                     _file_signature(Path(installation['root']) / 'consumer-installation.json'))
     selection = validated.get('consumerBundle')
     if not isinstance(selection, dict):
         raise ValueError("Missing consumer installation qualification")

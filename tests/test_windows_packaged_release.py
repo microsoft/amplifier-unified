@@ -1,0 +1,86 @@
+"""Native producer proof stays bound to the exact sealed standalone payload."""
+import hashlib
+import json
+from pathlib import Path
+import sys
+import zipfile
+
+import pytest
+
+from amplifier_web.app_component_graph import digest
+from test_windows_packaged_host import payload
+
+SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
+sys.path.insert(0, str(SCRIPTS))
+import windows_consumer_release as release
+from windows_bootstrap_native import consumer_plan, sources
+
+
+@pytest.fixture
+def built(tmp_path):
+    version, revision = '1.2.3', 'a' * 40
+    folder = tmp_path / 'host'
+    delivery = payload(folder, version, revision)
+    archive = tmp_path / f'amplifier-unified-{version}-windows-x86_64.zip'
+    with zipfile.ZipFile(archive, 'w') as package:
+        for path in sorted(folder.rglob('*')):
+            if path.is_file():
+                package.write(path, path.relative_to(folder).as_posix())
+    delivery['sha256'] = release.sha(archive)
+    directory = tmp_path / 'native'
+    directory.mkdir()
+    command = directory / 'amplifier-unified.exe'
+    command.write_bytes(b'MZfixture compiled command')
+    plan = dict(schema=2, kind='windows-consumer-packaged', source=revision, version=version,
+                delivery=delivery, bytes=archive.stat().st_size)
+    (directory / release.PLAN).write_bytes(consumer_plan(plan))
+    executable = directory / release.names(version)
+    executable.write_bytes(b'MZfixture setup')
+    (directory / release.STABLE).write_bytes(executable.read_bytes())
+    graph = [dict(name='amplifier-unified', version=version,
+                  url='https://github.com/microsoft/amplifier-unified', revision=revision)]
+    flags = ('ok', 'isolated', 'packageInEnvironment', 'frontendPresent', 'loginAvailable', 'workerImportsAvailable')
+    qualification = dict(probe={**dict.fromkeys(flags, True), 'version': version, 'stage': 'complete'},
+                         componentGraph=graph, componentDigest=digest(graph), extras=[])
+    inputs = sources(SCRIPTS, consumer=plan, command=command.read_bytes())
+    report = dict(schema=2, kind=plan['kind'], source=revision, version=version,
+                  archiveSha256=delivery['sha256'], manifestSha256=delivery['manifestSha256'],
+                  planSha256=release.sha(directory / release.PLAN),
+                  commandSourceSha256=release.sha(SCRIPTS / 'windows_consumer_command.cs'),
+                  commandSha256=release.sha(command), qualification=qualification,
+                  exe=dict(name=executable.name, bytes=executable.stat().st_size, sha256=release.sha(executable)),
+                  buildInputs={name: dict(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest()) for name, raw in inputs.items()},
+                  installedPayloadVerified=True, signed=False, publicAcceptance=False)
+    def save():
+        (directory / release.REPORT).write_text(json.dumps(report))
+        paths = [executable, directory / release.STABLE, directory / release.PLAN, directory / release.REPORT]
+        (directory / release.SUMS).write_text(''.join(f'{release.sha(path)}  {path.name}\n' for path in paths))
+    save()
+    def verify():
+        return release.verify_packaged(directory, archive, revision, version,
+            archive_sha256=delivery['sha256'], manifest_sha256=delivery['manifestSha256'])
+    return directory, archive, report, save, verify
+
+
+def test_native_producer_verifies_real_archive_without_running_or_downloading(built, monkeypatch):
+    directory, _, _, _, verify = built
+    monkeypatch.setattr(release.subprocess, 'run', lambda *a, **kw: pytest.fail('verification must not execute'))
+    assert [p.name for p in verify()] == [release.names('1.2.3'), release.STABLE, release.PLAN, release.REPORT, release.SUMS]
+
+
+@pytest.mark.parametrize('change', ['archive', 'manifest', 'probe', 'features', 'graph', 'compiler', 'command', 'setup', 'stable', 'claim'])
+def test_changed_native_build_is_rejected_even_with_regenerated_checksums(built, change):
+    directory, archive, report, save, verify = built
+    if change == 'archive': archive.write_bytes(archive.read_bytes() + b'changed')
+    elif change == 'manifest': report['manifestSha256'] = '0' * 64
+    elif change == 'probe': report['qualification']['probe']['workerImportsAvailable'] = False
+    elif change == 'features': report['qualification']['extras'] = ['unexpected']
+    elif change == 'graph': report['qualification']['componentGraph'][0]['revision'] = 'b' * 40
+    elif change == 'compiler': report['buildInputs'] = {}
+    elif change == 'command': (directory / 'amplifier-unified.exe').write_bytes(b'MZchanged')
+    elif change == 'setup': (directory / report['exe']['name']).write_bytes(b'MZchanged')
+    elif change == 'stable': (directory / release.STABLE).write_bytes(b'MZchanged')
+    elif change == 'claim': report['publicAcceptance'] = True
+    save()
+    with pytest.raises(ValueError):
+        verify()

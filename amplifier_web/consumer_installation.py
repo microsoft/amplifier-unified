@@ -69,7 +69,8 @@ def _identity(root, delivery, version, revision, target):
 def record(home):
     """Validate the installation's binding and stable launcher, without network."""
     if os.name == "nt":
-        raise ValueError("This setup record does not replace the native Windows installation owner.")
+        from .windows_consumer_payload import record as native_record
+        return native_record(home)
     home = _root(home)
     binding = _read(home / BINDING)
     if not isinstance(binding, dict) or set(binding) != {"schemaVersion", "root"} or binding["schemaVersion"] != 1:
@@ -101,7 +102,7 @@ def record(home):
 def baseline_runtime(home):
     """Read the baseline from setup evidence, never from environment alone."""
     value = record(home)
-    runtime = load_runtime(Path(value["root"]) / "bootstrap",
+    runtime = load_runtime(Path(value.get("payload", Path(value["root"]) / "bootstrap")),
                            expected_sha256=value["delivery"]["manifestSha256"])
     if any(runtime.manifest[key] != value[key] for key in ("version", "target")):
         raise ValueError("The baseline differs from its installation record.")
@@ -118,6 +119,9 @@ def baseline_qualification(home):
 
 def installed_target(home):
     """Resolve this serving process's proven original launcher and bootstrap."""
+    if os.name == "nt":
+        from .windows_consumer_payload import installed_target as native_target
+        return native_target(home)
     from .application_generations import active, executable
     value = record(home)
     baseline = baseline_runtime(home)
@@ -221,12 +225,13 @@ def launch(root, args):
     # The existing service installer records this stable public command rather
     # than a previous uv installation found elsewhere on the person's PATH.
     os.environ["PATH"] = os.pathsep.join((str(root / "bin"), os.environ.get("PATH", "")))
-    if args == ["--consumer-setup-service"]:
+    if args in (["--consumer-setup-service"], ["--consumer-setup-observe"]):
         # Native setup enters through the installed launcher, so this operation
         # uses the verified bootstrap and the ordinary service/readiness owners.
         import asyncio
-        from .consumer_setup import start_installed
-        print(json.dumps(asyncio.run(start_installed(root)), sort_keys=True))
+        from .consumer_setup import start_installed, observe_installed
+        operation = observe_installed if args == ["--consumer-setup-observe"] else start_installed
+        print(json.dumps(asyncio.run(operation(root)), sort_keys=True))
         return
     sys.argv = [value["launcher"], "--data-dir", str(root / "app"),
                 "--workspace", str(root / "workspace"), *args]

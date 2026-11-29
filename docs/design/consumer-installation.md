@@ -189,3 +189,34 @@ user data. Network acceptance changes DHCP leases and interfaces while work and
 saved sends exist, disables Tailscale without losing localhost, exercises LAN and
 reverse-proxy access, and verifies renewal in real browsers. Source tests and
 synthetic packages are recorded separately from these end-user journeys.
+
+### Windows complete-payload integration
+
+The native setup producer accepts the same sealed `windows-x86_64` host archive
+as standalone delivery (`windows_consumer_release.py build-packaged`). Its
+version, exact source, archive digest and manifest digest are selected together.
+The native setup embeds that selection and the small compiled command entry. A
+full companion can place the original archive beside setup as `host.zip`; setup
+verifies the same bytes and does not resolve or install packages from PyPI.
+
+The complete payload lives unchanged at `host/`, with the stable command at
+`bin/amplifier-unified.exe`. The existing native owner still handles private
+files, HTTPS identity and trust, Task Scheduler, shell entries, Stop and
+uninstall. First setup calls the consumer network owner before recording its
+address, so the local HTTPS and stable LAN identity are selected together.
+Earlier wheel-based Windows installations retain their existing layout.
+
+Application updates still use the canonical generation pointer and readiness
+checks. The existing launcher refresh transaction can replace an entire sealed
+baseline, requalify its package graph, rebind the same app pointer, and restore
+its prior payload and private receipts if qualification or readiness fails.
+Every invocation into an immutable payload suppresses bytecode writes.
+
+Portable tests cover whole-payload replacement, interrupted/failed qualification,
+readiness rollback, changed receipts, archive tampering and old installations.
+Native qualification compiles the setup and stable command and uses
+`windows_packaged_host_native.py` against the real archive, installed package,
+runtime preparation and scheduled host with external access blocked for its
+private programs. That fixture deliberately does not claim Windows 11 setup UI,
+browser interaction, user certificate consent, code signing or public release
+acceptance. Those remain separate delivery requirements.
