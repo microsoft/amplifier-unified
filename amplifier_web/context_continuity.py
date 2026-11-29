@@ -138,6 +138,10 @@ class ContextContinuity:
         coordinator.register_capability("web.continuity.status", self.public)
         coordinator.register_capability("web.continuity.recovery", self)
         coordinator.register_capability("context.recovery.run_pending", self.run_pending)
+        from .uncounted_rebuild import open_rebuild
+        async def summary_journal(**kwargs):
+            return await open_rebuild(self, **kwargs)
+        coordinator.register_capability("context.summary_journal", summary_journal)
         coordinator.register_capability("context.transition_policy", lambda: "host-managed" if callable(
             coordinator.get_capability("web.context_transition.foreground")) else None)
 
@@ -364,7 +368,7 @@ class ContextContinuity:
             if self._recovery_guard is not None:
                 raise
             return False
-        if any(row["state"] != "committed" and row.get("candidateSha256")
+        if any("uncountedVersion" not in row and row["state"] != "committed" and row.get("candidateSha256")
                and row is not self._reconciling for row in self._journal["attempts"].values()):
             # A stored candidate is not activation/commit.
             if self._recovery_guard is not None:
@@ -378,10 +382,30 @@ class ContextContinuity:
         if self._journal is None:
             try:
                 journal = json.loads(self.recovery_path.read_text(encoding="utf-8"))
+                if (isinstance(journal, dict) and journal.get("version") != 1
+                        and isinstance(journal.get("attempts"), dict) and journal["attempts"]
+                        and journal.get("current") in journal["attempts"]
+                        and all(isinstance(row, dict) and "uncountedVersion" in row
+                                and not row.get("candidateSha256") and not row.get("installedCandidate")
+                                for row in journal["attempts"].values())):
+                    # Only uncounted drafts can be retained without activation.
+                    # Unknown native journals keep their existing hard fence.
+                    retained = copy.deepcopy(journal)
+                    journal = {"version": 1, "current": journal["current"],
+                               "attempts": journal["attempts"], "retainedJournals": [retained]}
+                    for row in journal["attempts"].values():
+                        row["restartRequired"] = True
                 if (journal.get("version") != 1 or not isinstance(journal.get("attempts"), dict)
                         or journal.get("current") not in journal["attempts"]):
                     raise ValueError()
                 for key, row in journal["attempts"].items():
+                    if isinstance(row, dict) and "uncountedVersion" in row:
+                        # Uncounted drafts never install a checkpoint. Preserve
+                        # unknown versions for a new human input to set aside;
+                        # they must not block use of the accepted source note.
+                        if not isinstance(key, str) or row.get("commandId") != key:
+                            raise ValueError()
+                        continue
                     source = row.get("sourceRevision") or {}
                     contract = row.get("contract")
                     candidate = row.get("candidateSha256")
@@ -429,7 +453,7 @@ class ContextContinuity:
                 raise ContextRecoveryError("recovery_journal_unavailable") from None
             self._journal = journal
         current = self._journal["attempts"].get(self._journal["current"])
-        if current and current["state"] != "committed" and current.get("candidateSha256"):
+        if current and "uncountedVersion" not in current and current["state"] != "committed" and current.get("candidateSha256"):
             self._suppress_save = True
         return current
 
@@ -685,6 +709,8 @@ class ContextContinuity:
         if digest(stored) != checkpoint_digest:
             return False
         for row in self._journal["attempts"].values():
+            if row.get("setAside") and "uncountedVersion" in row:
+                continue
             verification = row.get("verification") or {}
             if (row.get("kind") != "model-transition" or row["state"] != "committed"
                     or row.get("outcome") != "prepared-originals" or row.get("calls")
@@ -791,6 +817,8 @@ class ContextContinuity:
 
     def _check_other_recovery_ownership(self, own):
         for row in self._journal["attempts"].values():
+            if row.get("setAside") and "uncountedVersion" in row:
+                continue
             if row is own:
                 continue
             if (row["state"] in {"pending", "running", "installing", "unknown"}
@@ -959,6 +987,14 @@ class ContextContinuity:
             if exc.code != "recovery_journal_unavailable":
                 raise
             return None  # Ordinary fitting uses canonical history, never this journal.
+        if record and "uncountedVersion" in record:
+            await self.refresh_identity()
+            if (self._accepted_record or record.get("sourceCheckpoint") or {}).get("identity") == self._identity:
+                return None
+            # Saved work for another model or connection is set aside. It is
+            # not a fence: a connection with an exact counter works as before.
+            record["setAside"] = True
+            record = None
         historical_recovery = (record is not None and record.get("kind") != "model-transition"
                                and record["state"] not in {"pending", "committed"})
         policy = self.coordinator.get_capability("context.transition_policy")
