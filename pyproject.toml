@@ -43,6 +43,7 @@ decisions-local = ["amplifier-module-provider-local-decisions @ git+https://gith
 [project.scripts]
 amplifier-unified = "amplifier_web.cli:main"
 amplifier-unified-status = "amplifier_web.status_protocol.cli:main"
+amplifier-staging-resolve-acp = "amplifier_web.staging_resolve_acp:main"
 
 [build-system]
 requires = ["hatchling>=1.27"]
