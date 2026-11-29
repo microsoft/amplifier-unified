@@ -190,6 +190,7 @@ jobs:
           tests/test_windows_launcher_follow_workflow.py
           tests/test_windows_launcher_refresh.py
           tests/test_windows_launcher_start_boundary.py
+          tests/test_windows_launcher_ancestry.py
           tests/test_windows_launcher_task.py
           tests/test_windows_user_trial_probe.py
           """.split()

@@ -1064,18 +1064,43 @@ class TaskService:
         return value.get("instances", 0) != 0
 
     def inside_host(self):
-        # A process that the app started is a descendant of its host.
-        from .windows_task_runtime import parent_pid, read
-        record, pid, seen = read(self.spec), os.getpid(), set()
-        while record and pid and pid not in seen:
-            if pid == record["pid"]:
-                return True
-            seen.add(pid)
-            try:
-                pid = parent_pid(pid)
-            except (OSError, ProcessLookupError):
-                break
-        return False
+        # Toolhelp parent IDs outlive their processes and may be reused. Keep
+        # native handles and check birth order before accepting any parent edge.
+        from .windows_task_runtime import parent_pid, read, process, matches
+        if not self.running():
+            return False
+        record = read(self.spec)
+        reason = "The command's process ancestry could not be confirmed; no refresh was started."
+        try:
+            if record is None:
+                raise Refused(reason)
+            with ExitStack() as held:
+                host = held.enter_context(process(record["pid"]))
+                if not matches(record, host) or host["exited"]():
+                    raise Refused(reason)
+                current = held.enter_context(process(os.getpid()))
+                seen = set()
+                for _ in range(64):
+                    if current is None or current["pid"] in seen:
+                        raise Refused(reason)
+                    seen.add(current["pid"])
+                    if current["pid"] == host["pid"]:
+                        return True
+                    if int(current["created"]) < int(host["created"]):
+                        # The verified host was born after this caller/ancestor.
+                        return False
+                    parent = parent_pid(current["pid"])
+                    if not parent:
+                        return False
+                    older = held.enter_context(process(parent))
+                    if older is None or int(older["created"]) > int(current["created"]):
+                        # An unrelated reused intermediate ID does not establish
+                        # what the now-missing original parent descended from.
+                        raise Refused(reason)
+                    current = older
+                raise Refused(reason)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise Refused(reason) from error
 
     def handoff_in_flight(self):
         from .windows_app_recovery import read
