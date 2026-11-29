@@ -1,4 +1,4 @@
-"""Exact connection references and browser demand; never a history authority."""
+"""One shared model inventory; conversation rows carry connection references."""
 
 
 def references(session, control):
@@ -8,53 +8,29 @@ def references(session, control):
     return {row['sharedCatalogKey'] for row in rows if row.get('sharedCatalogKey')}
 
 
-def display_catalog(entry):
-    """Closed controls need display/default metadata, not the option inventory."""
-    metadata = entry.get('metadata') or {}
-    fields = metadata.get('configSchema', {}).get('fields') or metadata.get('info', {}).get('config_fields', [])
-    return {**{key: entry[key] for key in ('phase', 'error', 'supported', 'provenance', 'loadedAt', 'failedAt') if key in entry},
-            'modelsDeferred': True, 'metadata': {
-                'info': {key: value for key, value in metadata.get('info', {}).items()
-                         if key in {'id', 'display_name', 'defaults'}},
-                'configSchema': {'fields': [row for row in fields if row.get('id') == 'reasoning_effort']}}}
-
-
 def project(state, *, settings=False, runtime=False):
-    sid = state.get('selectedSessionId')
-    session = next((row for row in state.get('sessions', []) if row['id'] == sid), {})
-    control = state.get('runtimeControl', {}).get(sid, {})
-    keys = references(session, control)
-    view = state.get('view', {})
-    picker = view.get('composerModel') or {}
-    opened = picker.get('open') and picker.get('sessionId') == sid
-    setup = state.get('setup') or {}
-    # Draft controls and settings consume their own scoped setup inventory.
-    if settings or sid is None:
-        keys.update(row['sharedCatalogKey'] for row in setup.get('providerCatalogs', {}).values()
-                    if row.get('sharedCatalogKey'))
-    catalogs = state.get('modelCatalogs', {})
-    state['modelCatalogs'] = {key: (catalogs[key] if opened or settings or runtime else display_catalog(catalogs[key]))
-                              for key in keys if key in catalogs and isinstance(catalogs[key], dict)}
-    if not settings and sid is not None:
+    """All clients observe the same inventories, including closed/stopped chats.
+
+    Model options are configuration, not historical conversation bodies. Do not
+    tie capability availability to picker visibility or browser demand.
+    """
+    setup = state.get('setup')
+    if isinstance(setup, dict):
         state['setup'] = {key: value for key, value in setup.items()
-                          if key not in {'models', 'modelCatalogs', 'providerCatalogs', 'metadata'}}
+                          if key not in {'models', 'modelCatalogs', 'providerCatalogs'}}
 
 
 def retain(service, incoming):
-    """Current demand plus incoming data, evaluated only at catalog publication.
-
-    Optimistic browser-only selections are not host state. If their cache entry
-    retires before admission, the explicit picker request resolves it again.
-    No cold message/execution bodies are accessed when collecting these keys.
-    """
-    from .history_demand import subscribed_sessions
+    """Keep current configured references and genuinely mounted active references."""
     state = service._state
-    index = service.projections.sessions(state)
-    identities = subscribed_sessions(service) | index.active
-    identities.add(state.get('selectedSessionId'))
     keys = set(incoming)
-    for sid in identities & index.by_id.keys():
-        keys.update(references(index.by_id[sid], state.get('runtimeControl', {}).get(sid, {})))
-    keys.update(row['sharedCatalogKey'] for row in state.get('setup', {}).get('providerCatalogs', {}).values()
-                if row.get('sharedCatalogKey'))
+    for roster in getattr(getattr(service, 'management', None), 'catalog_rosters', {}).values():
+        keys.update(roster)
+    keys.update(row['sharedCatalogKey'] for row in state.get('setup', {}).get('providers', [])
+                if row.get('enabled', True) and row.get('sharedCatalogKey'))
+    index = service.projections.sessions(state)
+    for sid in index.active:
+        session = index.by_id[sid]
+        keys.update(row['sharedCatalogKey'] for row in (session.get('runtimeReport') or {}).get('provider_choices', [])
+                    if row.get('sharedCatalogKey'))
     return keys

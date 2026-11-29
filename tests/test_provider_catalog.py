@@ -57,9 +57,16 @@ def catalogs_ready(entries,expected):
         for identity,key in expected.items())
 
 
+def service_catalogs(service):
+    return {row['id']: service.state.get('modelCatalogs', {}).get(row['sharedCatalogKey'],
+            {'sharedCatalogKey': row['sharedCatalogKey'], 'phase': 'unloaded'})
+            for row in service.state.get('setup', {}).get('providers', []) if row.get('enabled', True)
+            and row.get('sharedCatalogKey')}
+
+
 async def wait_catalogs(service,expected):
     for _ in range(100):
-        entries=service.state.get('setup',{}).get('providerCatalogs',{})
+        entries=service_catalogs(service)
         if catalogs_ready(entries,expected):return
         await asyncio.sleep(.01)
     pytest.fail(f'Catalogs did not finish for {expected}: {entries}')
@@ -135,13 +142,14 @@ async def test_catalog_wait_requires_new_identity_and_rejects_refresh_error(tmp_
         expected={identity:manager.catalog_key({'id':identity},str(tmp_path)) for identity in old}
         assert expected['0']!=old['0'] and expected['1']==old['1']
         await asyncio.wait_for(warm_entered.wait(),1)
-        entries=service.state['setup']['providerCatalogs']
-        # The former generic-ready predicate passes here despite stale identity.
-        assert len(entries)==2 and all(row['phase']=='ready' for row in entries.values())
-        assert catalogs_ready(entries,old) and not catalogs_ready(entries,expected)
+        entries=service_catalogs(service)
+        # Saved configuration publishes its new reference immediately, before discovery.
+        assert entries['0']['sharedCatalogKey'] == expected['0']
+        assert entries['0']['phase'] == 'unloaded'
+        assert not catalogs_ready(entries,expected)
         assert calls=={'0':1,'1':1}
         warm_release.set();await asyncio.wait_for(probe_entered.wait(),1)
-        entries=service.state['setup']['providerCatalogs']
+        entries=service_catalogs(service)
         assert entries['0']['sharedCatalogKey']==expected['0'] and entries['0']['phase']=='working'
         assert entries['1']['sharedCatalogKey']==old['1'] and entries['1']['phase']=='ready'
         assert calls=={'0':2,'1':1} and not catalogs_ready(entries,expected)
@@ -149,7 +157,7 @@ async def test_catalog_wait_requires_new_identity_and_rejects_refresh_error(tmp_
         if refresh_fails:
             with pytest.raises(AssertionError,match='catalogErrors'):
                 await wait_catalogs(service,expected)
-            assert service.state['setup']['providerCatalogs']['0']['phase']=='error'
+            assert service_catalogs(service)['0']['phase']=='error'
         else:
             await wait_catalogs(service,expected)
         assert calls=={'0':2,'1':1}
@@ -157,7 +165,7 @@ async def test_catalog_wait_requires_new_identity_and_rejects_refresh_error(tmp_
         warm_release.set();probe_release.set();await service.close()
 
 
-async def test_remount_reuses_unchanged_provider_catalogs(tmp_path):
+async def test_explicit_mount_reads_do_not_create_another_model_cache(tmp_path):
     from amplifier_web.service import AppService
     from amplifier_web.management import Management
     calls=Counter()
@@ -175,7 +183,7 @@ async def test_remount_reuses_unchanged_provider_catalogs(tmp_path):
         assert calls=={'one':1,'two':1}
         for row in [{'id':'one','catalogKey':'changed-config'},{'id':'two','catalogKey':'two-config'}]:
             await service.management.runtime_models(sid,row,'second')
-        assert calls=={'one':2,'two':1}
+        assert calls=={'one':2,'two':2}
         assert 'modelCatalogs' not in service.state.get('runtimeControl',{}).get(sid,{})
     finally:await service.close()
 
@@ -230,7 +238,7 @@ async def test_failed_refresh_inside_ttl_is_stale_and_retains_success_timestamp(
     with pytest.raises(TimeoutError):await cache.get(key,fail,refresh=True)
     assert not cache.fresh(key)
     entry=cache.entry(key)
-    assert entry['stale'] and entry['phase']=='error'
+    assert entry['stale'] and entry['phase']=='ready' and entry['refreshError']
     assert entry['loadedAt']==1000 and entry['failedAt']==1001
     assert entry['models']==[{'id':'prior'}]
     restarted=ProviderCatalog(cache.path,ttl=60,clock=lambda:now[0])
