@@ -132,7 +132,7 @@ dev = [
     "pytest>=8", "pytest-asyncio>=0.25", "pytest-aiohttp>=1.1", "hatchling>=1.27",
     # Offline native-input fixtures use the real loop/context, not a fake mount.
     # Accepted main includes the bounded compaction failure vocabulary.
-    "amplifier-module-loop-live @ git+https://github.com/microsoft/amplifier-module-loop-live@ad79da05e109c5a69d19e47cc2cf4c49b94dec1a",
+    "amplifier-module-loop-live @ git+https://github.com/microsoft/amplifier-module-loop-live@aec2182fb426a288ddb0d1af0a8b6584dad18048",
     # Real finite/resumed/persistent custody checks use the selected Foundation tool.
     "amplifier-module-tool-delegate @ git+https://github.com/microsoft/amplifier-foundation@05082c89a171758f8d0fb9d8df630ea581e5bdb5#subdirectory=modules/tool-delegate",
     # Match context-managed's authored source; uv.lock records the exact test

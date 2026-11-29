@@ -1314,6 +1314,13 @@ must return its progress. It is not a durable suspension/replay protocol or a
 fixed restart deadline. Older loop-live installations keep waiting normally until
 their existing work wakes them.
 
+A manual Install can retry the same prepared safe update after a recorded failure
+at the runtime-lifecycle admission guard, before activation began. It retains the
+original target and failure receipt, claims that occurrence once, and repeats the
+normal qualification and idle checks. Active or unknown replacement effects, a
+changed target, and unclassified failures remain held; availability checks never
+retry effects. This retry neither clears Stop nor independently resumes work.
+
 After the first healthy restart the host checks its installed app dependencies.
 If any need updating, the same release is qualified again and restarted while
 the original work stays queued. Its selected package revisions must match both
