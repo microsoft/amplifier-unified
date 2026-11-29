@@ -1380,16 +1380,20 @@ def metadata_object_facts(path):
 
 
 class MetadataRenameObservation:
-    """Fixture-only host audit observation; never substitute a writer/OS call.
+    """Fixture-only host observation; never substitute a writer/OS call.
 
     Audit hooks cannot be removed. An inactive hook retains no target/frame and
     does nothing. Selected fixture handles are known; all other handle coverage
     is explicitly UNKNOWN, including the real worker and external processes.
+    Foundation's native replacement emits no os.rename audit event. Observe its
+    exact helper entry instead, before it opens any handle, and remove that
+    thread-local profile hook on exit. Never replace an existing profiler.
     """
     def __init__(self, target):
         self.facts = {"status": "invalid", "hostFoundation": None,
             "handleCoverage": "unknown", "primary": None, "outcome": "unknown"}
         self.target, self.code = target, None
+        self.native_code, self.profile_hook = None, None
         self.thread, self.active = threading.get_ident(), False
         try:
             from amplifier_foundation.io import files
@@ -1400,19 +1404,62 @@ class MetadataRenameObservation:
                 "codeSha256": code_fingerprint(files._write_atomic.__code__)}
             validate_metadata_observation(self.facts)
             self.code = files._write_atomic.__code__
+            if "replace_temporary" in self.code.co_names and files.os.name == "nt":
+                from amplifier_foundation.io._windows_files import replace_temporary
+                self.native_code = replace_temporary.__code__
             self.facts["status"] = "unobserved"
         except BaseException:
             self.facts["hostFoundation"] = None
+            self.code = self.native_code = None
 
     def __enter__(self):
         self.active = self.code is not None
         try:
             if self.active:
-                sys.addaudithook(self.audit)
+                if self.native_code is None:
+                    sys.addaudithook(self.audit)
+                elif sys.getprofile() is not None:
+                    self.active = False
+                    self.facts["status"] = "invalid"
+                else:
+                    self.profile_hook = self.profile
+                    sys.setprofile(self.profile_hook)
         except BaseException:
             self.active = False
             self.facts["status"] = "invalid"
         return self
+
+    def profile(self, frame, event, arg):
+        if (not self.active or event != "call" or frame.f_code is not self.native_code
+                or threading.get_ident() != self.thread):
+            return
+        try:
+            caller = frame.f_back
+            if caller is None or caller.f_code is not self.code:
+                return
+            local = frame.f_locals
+            if local["target"] != self.target:
+                return
+            assert local["source"] == caller.f_locals["temp_path"]
+            self.record(caller)
+        except BaseException:
+            self.facts["status"] = "invalid"
+
+    def record(self, frame):
+        if self.facts["primary"] is not None:
+            self.facts["status"] = "invalid"
+            return
+        local = frame.f_locals
+        assert local["path"] == self.target
+        # Successful flush is implied by reaching this exact original code
+        # position, NOT observed fsync (the legacy writer does not fsync).
+        self.facts["primary"] = {
+            "offset": frame.f_lineno - self.code.co_firstlineno,
+            "temporaryClosed": local["tmp_file"].closed is True,
+            "temporary": metadata_object_facts(local["temp_path"]),
+            "destination": metadata_object_facts(self.target),
+            "parent": metadata_object_facts(self.target.parent)}
+        self.facts["status"] = "observed"
 
     def audit(self, event, args):
         if not self.active or event != "os.rename" or threading.get_ident() != self.thread:
@@ -1427,26 +1474,16 @@ class MetadataRenameObservation:
                 frame = frame.f_back
             if frame is None or frame.f_code is not self.code:
                 return  # Equal/cloned or unrelated code must not claim this label.
-            if self.facts["primary"] is not None:
-                self.facts["status"] = "invalid"
-                return
-            local = frame.f_locals
-            assert local["path"] == self.target and str(local["temp_path"]) == args[0]
-            # Successful flush is implied by reaching this exact original code
-            # position, NOT observed fsync (the legacy writer does not fsync).
-            self.facts["primary"] = {
-                "offset": frame.f_lineno - self.code.co_firstlineno,
-                "temporaryClosed": local["tmp_file"].closed is True,
-                "temporary": metadata_object_facts(local["temp_path"]),
-                "destination": metadata_object_facts(self.target),
-                "parent": metadata_object_facts(self.target.parent)}
-            self.facts["status"] = "observed"
+            assert str(frame.f_locals["temp_path"]) == args[0]
+            self.record(frame)
         except BaseException:
             self.facts["status"] = "invalid"  # Observation cannot replace the IO outcome.
 
     def __exit__(self, kind, error, traceback):
         self.active = False
         try:
+            if self.profile_hook is not None and sys.getprofile() is self.profile_hook:
+                sys.setprofile(None)
             if self.facts["status"] == "observed":
                 if error is None:
                     self.facts["outcome"] = "returned"
@@ -1467,6 +1504,7 @@ class MetadataRenameObservation:
             self.facts.update(status="invalid", outcome="unknown")
         finally:
             self.target = self.code = None
+            self.native_code = self.profile_hook = None
         return False
 
 
@@ -1578,8 +1616,13 @@ def native_metadata_controls(root, result):
             else:
                 assert observation.facts["outcome"] == "raised"
                 assert len(failure["errors"]) == 2
-                assert (failure["errors"][1]["class"], failure["errors"][1].get("errno"),
-                        failure["errors"][1].get("winerror")) == ("PermissionError", 13, 5)
+                assert (failure["errors"][1]["class"], failure["errors"][1].get("errno")) == (
+                    "PermissionError", 13)
+                # Native POSIX replacement reports sharing refusal as Win32;
+                # the older/unsupported fallback MoveFileEx reports Win5.
+                # Both must refuse this incompatible reader without mutation.
+                assert failure["errors"][1].get("winerror") in (
+                    {5, 32} if label == "ordinary-held" else {5})
                 assert target.read_bytes() == before
             if label == "ordinary-held":
                 assert holder is not None and not holder.closed

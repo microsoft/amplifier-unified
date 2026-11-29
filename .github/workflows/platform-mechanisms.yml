@@ -664,6 +664,7 @@ jobs:
               "test_metadata_primary_audit_is_exact_closed_and_outcome_neutral",
               "test_metadata_primary_audit_preserves_real_replace_error_and_cleanup",
               "test_metadata_primary_audit_setup_fault_preserves_original_operation",
+              "test_metadata_primary_native_helper_observation",
               "test_default_runtime_probe_uninstrumented_journey_keeps_real_acceptance",
               "test_default_runtime_probe_uninstrumented_entry_has_no_worker_hook_path",
               "test_default_runtime_probe_diagnostic_privacy_bounds_and_schema",
@@ -671,6 +672,7 @@ jobs:
           class Results:
               def __init__(self):
                   self.collected = self.passed = self.failed = self.skipped = 0
+                  self.failed_tests = set()
               def pytest_collection_finish(self, session):
                   self.collected = len(session.items)
               def pytest_collectreport(self, report):
@@ -680,6 +682,9 @@ jobs:
                   self.passed += int(report.when == "call" and report.passed)
                   self.failed += int(report.failed)
                   self.skipped += int(report.skipped or hasattr(report, "wasxfail"))
+                  if report.failed:
+                      name = report.nodeid.split("[", 1)[0].rsplit("::", 1)[-1]
+                      self.failed_tests.add(name if name in names else "unknown")
           selected = Results()
           with (base / "private-observation-tests.log").open("x", encoding="utf-8") as logs:
               with contextlib.redirect_stdout(logs), contextlib.redirect_stderr(logs):
@@ -688,7 +693,8 @@ jobs:
                       "-p", "aiohttp.pytest_plugin", "-o", "asyncio_mode=auto",
                       *("tests/test_runtime.py::" + name for name in names)], plugins=[selected])
           result = {key: getattr(selected, key) for key in ("collected", "passed", "failed", "skipped")}
-          result["status"] = "PASS" if code == 0 and selected.collected == selected.passed == 15 and not (selected.failed or selected.skipped) else "FAIL"
+          result["failedTests"] = sorted(selected.failed_tests)
+          result["status"] = "PASS" if code == 0 and selected.collected == selected.passed == 20 and not (selected.failed or selected.skipped) else "FAIL"
           (base / "evidence/metadata-observation-tests.json").write_text(json.dumps(result), encoding="utf-8")
           print(json.dumps(result))
           raise SystemExit(0 if result["status"] == "PASS" else 1)

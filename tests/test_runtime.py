@@ -3454,7 +3454,7 @@ def test_default_runtime_probe_uninstrumented_pass_rejects_historical_injected_a
 
 
 @pytest.mark.parametrize('active_error', [False, True])
-@pytest.mark.parametrize('fault', [None, 'winerror', 'holder', 'readonly'])
+@pytest.mark.parametrize('fault', [None, 'native-sharing', 'winerror', 'holder', 'readonly'])
 def test_native_metadata_controls_isolate_ambient_context_without_weakening_checks(
         tmp_path, monkeypatch, active_error, fault):
     """Real control body; modeled native IO facts, NOT native Windows evidence."""
@@ -3480,7 +3480,8 @@ def test_native_metadata_controls_isolate_ambient_context_without_weakening_chec
             if text == 'CONTROL replacement' and self.target.parent.name != 'released':
                 try:
                     error = PermissionError(13, 'PRIVATE local payload', '/PRIVATE/path')
-                    error.winerror = 32 if fault == 'winerror' else 5
+                    error.winerror = (33 if fault == 'winerror' else 32
+                        if fault == 'native-sharing' and self.target.parent.name == 'ordinary-held' else 5)
                     raise error
                 except PermissionError as cause:
                     raise OSError('PRIVATE wrapper') from cause
@@ -3507,9 +3508,10 @@ def test_native_metadata_controls_isolate_ambient_context_without_weakening_chec
     monkeypatch.setattr(fixture, 'MetadataRenameObservation', Observation)
     primary = RuntimeError('PRIVATE original dispatch')
     result = {}
+    invalid = fault not in (None, 'native-sharing')
     def controls():
         assert sys.exception() is (primary if active_error else None)
-        if fault:
+        if invalid:
             with pytest.raises(AssertionError):
                 fixture.native_metadata_controls(tmp_path / 'controls', result)
         else:
@@ -3524,12 +3526,13 @@ def test_native_metadata_controls_isolate_ambient_context_without_weakening_chec
     else:
         controls()
     assert all(handle.closed for handle in holders)
-    assert list(result) == (['ordinary-held'] if fault else ['ordinary-held', 'released', 'readonly'])
-    if not fault:
+    assert list(result) == (['ordinary-held'] if invalid else ['ordinary-held', 'released', 'readonly'])
+    if not invalid:
         assert result['released']['failure']['errors'] == []
         for label in ('ordinary-held', 'readonly'):
             assert [r['class'] for r in result[label]['failure']['errors']] == ['OSError', 'PermissionError']
-            assert result[label]['failure']['errors'][1]['winerror'] == 5
+            assert result[label]['failure']['errors'][1]['winerror'] == (
+                32 if fault == 'native-sharing' and label == 'ordinary-held' else 5)
         assert 'PRIVATE' not in json.dumps(result)
 
 
@@ -3952,6 +3955,11 @@ async def test_default_runtime_probe_names_metadata_failure_without_private_payl
         target = store.directory(session['id']) / 'metadata.json'
         before = target.read_bytes()
         original_temporary, original_replace = files.tempfile.NamedTemporaryFile, Path.replace
+        native_replacement = ('replace_temporary' in files._write_atomic.__code__.co_names
+                              and files.os.name == 'nt')
+        if native_replacement:
+            from amplifier_foundation.io import _windows_files as native_files
+            original_replace = native_files.replace_temporary
 
         def denied(*args, **kwargs):
             error = PermissionError(13, 'SECRET exception', str(target))
@@ -3974,7 +3982,10 @@ async def test_default_runtime_probe_names_metadata_failure_without_private_payl
 
         with monkeypatch.context() as fault:
             fault.setattr(files.tempfile, 'NamedTemporaryFile', temporary)
-            fault.setattr(Path, 'replace', replace)
+            if native_replacement:
+                fault.setattr(native_files, 'replace_temporary', replace)
+            else:
+                fault.setattr(Path, 'replace', replace)
             with pytest.raises(OSError) as caught:
                 if writer == 'rename':
                     await app.dispatch('session.rename', {
@@ -4001,7 +4012,9 @@ async def test_default_runtime_probe_names_metadata_failure_without_private_payl
         # replacement using the exact loaded atomic writer's relative offset.
         lines, _ = inspect.getsourcelines(files._write_atomic)
         needle = {'create': 'with tempfile.NamedTemporaryFile(',
-                  'write': 'tmp_file.write(content)', 'replace': 'temp_path.replace(path)'}[operation]
+                  'write': 'tmp_file.write(content)',
+                  'replace': ('replace_temporary(temp_path, path)' if native_replacement
+                              else 'temp_path.replace(path)')}[operation]
         assert {'source': 'naming_atomic_write', 'offset': next(
             index for index, line in enumerate(lines) if needle in line)} in cause['frames']
         public = json.dumps(facts)
@@ -4047,8 +4060,11 @@ def test_metadata_primary_audit_is_exact_closed_and_outcome_neutral(tmp_path, mo
         assert observation.facts['outcome'] == 'returned'
         primary = observation.facts['primary']
         assert primary['temporaryClosed']
+        replacement = ('replace_temporary(temp_path, path)'
+                       if 'replace_temporary' in files._write_atomic.__code__.co_names and files.os.name == 'nt'
+                       else 'temp_path.replace(path)')
         assert primary['offset'] == next(i for i, line in enumerate(
-            inspect.getsourcelines(files._write_atomic)[0]) if 'temp_path.replace(path)' in line)
+            inspect.getsourcelines(files._write_atomic)[0]) if replacement in line)
         bad = copy.deepcopy(observation.facts)
         bad['primary']['destination']['path'] = str(target)
         with pytest.raises(AssertionError):
@@ -4108,6 +4124,89 @@ def test_metadata_primary_audit_setup_fault_preserves_original_operation(tmp_pat
     assert observation.facts['hostFoundation'] is None
     assert observation.target is observation.code is None and not observation.active
     fixture.validate_metadata_observation(observation.facts)
+
+
+@pytest.mark.parametrize('mode', ['returned', 'denied', 'unsupported', 'observer-fault', 'existing-profiler'])
+def test_metadata_primary_native_helper_observation(tmp_path, monkeypatch, mode):
+    """Real writer/helper dispatch, modeled native primitive; no Windows claim."""
+    import inspect
+    from amplifier_foundation.io import files, _windows_files as native
+    fixture = _default_runtime_probe_module()
+    target = tmp_path / 'metadata.json'
+    target.write_bytes(b'PRIVATE old')
+    opened, closed = [], []
+    denied = PermissionError(13, 'PRIVATE denied')
+    denied.winerror = 32
+
+    class API:
+        def open(self, source, access):
+            assert access == 0x10000
+            opened.append(source)
+            return 7
+        def close(self, handle):
+            assert handle == 7
+            closed.append(handle)
+
+    def replace(api, handle, name):
+        assert handle == 7 and name == target.name
+        if mode == 'denied':
+            raise denied
+        if mode == 'unsupported':
+            error = OSError('PRIVATE unsupported')
+            error.ntstatus = 0xC00000BB
+            raise error
+        # Model the native operation's lack of a Python os.rename audit event.
+        # Native atomicity/sharing is qualified by Foundation's Windows suite.
+        target.write_bytes(opened[-1].read_bytes())
+        opened[-1].unlink()
+
+    def snapshot(path):
+        if mode == 'observer-fault':
+            raise RuntimeError('PRIVATE observer')
+        return {'status': 'observed', 'directory': path == tmp_path, 'reparse': False,
+                'readonly': False, 'ownerMatch': True, 'privatePolicyMatch': True,
+                'defaultTokenOwnerMatch': True, 'daclPolicyMatch': True}
+
+    monkeypatch.setattr(files, 'os', SimpleNamespace(name='nt'))
+    monkeypatch.setattr(native, '_API', API)
+    monkeypatch.setattr(native, 'replace_sibling', replace)
+    monkeypatch.setattr(fixture, 'metadata_object_facts', snapshot)
+    previous = sys.getprofile()
+    occupied = lambda *_: None
+    if mode == 'existing-profiler':
+        sys.setprofile(occupied)
+    try:
+        with fixture.MetadataRenameObservation(target) as observation:
+            if mode == 'denied':
+                with pytest.raises(OSError) as caught:
+                    files._write_atomic(target, 'PRIVATE new')
+                assert caught.value.__cause__ is denied
+                # Let the context manager see the genuine original outcome.
+                raise caught.value
+            files._write_atomic(target, 'PRIVATE new')
+    except OSError as error:
+        assert mode == 'denied' and error.__cause__ is denied
+    finally:
+        assert sys.getprofile() is (occupied if mode == 'existing-profiler' else previous)
+        if mode == 'existing-profiler':
+            sys.setprofile(previous)
+    assert closed == [7] and len(opened) == 1
+    assert target.read_bytes() == (b'PRIVATE old' if mode == 'denied' else b'PRIVATE new')
+    assert list(tmp_path.iterdir()) == [target]
+    fixture.validate_metadata_observation(observation.facts)
+    if mode in {'observer-fault', 'existing-profiler'}:
+        assert observation.facts['status'] == 'invalid'
+        assert observation.facts['outcome'] == 'unknown'
+    else:
+        assert observation.facts['status'] == 'observed'
+        assert observation.facts['outcome'] == ('raised' if mode == 'denied' else 'returned')
+        assert observation.facts['primary']['temporaryClosed']
+        assert observation.facts['primary']['offset'] == next(
+            i for i, line in enumerate(inspect.getsourcelines(files._write_atomic)[0])
+            if 'replace_temporary(temp_path, path)' in line)
+    assert observation.target is observation.code is None and not observation.active
+    assert str(tmp_path) not in json.dumps(observation.facts)
+    assert 'PRIVATE' not in json.dumps(observation.facts)
 
 
 def test_default_runtime_probe_diagnostic_privacy_bounds_and_schema(monkeypatch):
