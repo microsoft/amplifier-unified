@@ -18,6 +18,20 @@ from amplifier_foundation.session.history import SessionHistoryStore
 
 _SECRET_KEYS = {"api_key", "apikey", "access_token", "refresh_token", "secret", "password", "authorization", "client_secret"}
 
+# Windows refuses a file replace while another process has the target open
+# without delete sharing: a file watcher, the search indexer or a virus scanner
+# holds a history file like that for a moment. Foundation's legacy writer
+# reports the refusal as OSError caused by PermissionError (WinError 5); its
+# private writer raises PermissionError (WinError 32). The same save can run
+# again: a transcript whose saved rows match is not written a second time.
+_WINDOWS = os.name == "nt"
+_SAVE_RETRY_DELAYS = (0.02, 0.04, 0.08, 0.16, 0.3, 0.4)  # One second in total.
+
+
+def _replace_refused(error):
+    refusal = error if isinstance(error, PermissionError) else error.__cause__
+    return isinstance(refusal, PermissionError) and getattr(refusal, "winerror", None) in (5, 32)
+
 
 def _metadata(value):
     """Persist routing/config, never literal credential fields."""
@@ -196,9 +210,18 @@ class SessionStore:
         # update. Use its portable writer until that generation is requalified;
         # new generations opt into intent-aware incremental persistence.
         canonical = [row for row in rows if keep_system or not isinstance(row, dict) or row.get('role') not in {'system', 'developer'}]
-        history.save(rows, saved_metadata,
-                     preserve_system=keep_system, merge_metadata=True,
-                     **({'incremental': True} if hasattr(history, 'indexed_messages') else {}))
+        options = {'incremental': True} if hasattr(history, 'indexed_messages') else {}
+        # One refused replace must not end the turn. Only that definite Windows
+        # refusal is tried again, for a bounded time; every other error, and a
+        # reader that keeps the file, fail as before.
+        for delay in (*_SAVE_RETRY_DELAYS, None):
+            try:
+                history.save(rows, saved_metadata, preserve_system=keep_system, merge_metadata=True, **options)
+                break
+            except OSError as error:
+                if delay is None or not _WINDOWS or not _replace_refused(error):
+                    raise
+                time.sleep(delay)
         adopt(history.session_dir)
         self._initial_naming_policy(history.session_dir, initial_policy)
         return canonical
