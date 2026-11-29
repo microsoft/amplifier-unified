@@ -56,7 +56,7 @@ def firewall(operation, group, programs=()):
                 env={**os.environ, 'PACKAGED_FIREWALL_INPUT': value})
 
 
-def child(root, output, cleanup=False):
+def child(root, output, cleanup=False, firewall_group=None):
     assert sys.platform == 'win32' and Path(sys.prefix) == root / 'host/python'
     helper = load('packaged_helpers', ROOT / 'tests/fixtures/manual_app_handoff_native.py')
     helper.require_ci()
@@ -74,7 +74,7 @@ def child(root, output, cleanup=False):
             assert spec is None and state['exists'] is False
             return {'taskRemoved': True}
         os.environ.update(consumer.environment(root, consumer.installation(root)[1]))
-        report = {'status': 'FAIL', 'stage': 'audit', 'modelRequests': 0, 'windows11UiAcceptance': False}
+        report = {'status': 'FAIL', 'stage': 'audit', 'externalModelRequests': 0, 'windows11UiAcceptance': False}
         try:
             assert not windows_service._read()[0]['exists'], 'A pre-existing task must remain untouched'
             report['audit'] = consumer.audit(root)
@@ -102,6 +102,20 @@ def child(root, output, cleanup=False):
             report['stage'] = 'runtime status through compiled command'
             report['runtime'] = json.loads(call([command, 'runtime', 'status', '--json'], cwd=root, timeout=300))
             assert report['runtime']['ok'] is True and report['runtime']['prepared'] is True
+            report['stage'] = 'actual packaged Work first chat'
+            first_chat = root / 'first-chat-proof'
+            try:
+                call([sys.executable, '-B', '-I', ROOT / 'tests/fixtures/consumer_first_chat.py',
+                      '--payload', root / 'host', '--manifest-sha256', native.read(root)['delivery']['manifestSha256'],
+                      '--output', first_chat, '--windows-firewall-group', firewall_group], cwd=root, timeout=420)
+            finally:
+                chat_receipt = first_chat / 'first-chat-result.json'
+                if chat_receipt.is_file():
+                    chat = json.loads(chat_receipt.read_bytes())
+                    report['firstChat'] = {key: value for key, value in chat.items() if key not in {'events', 'workerStderr'}}
+                    save(output / 'first-chat-result.json', chat)
+            assert chat['ok'] is True and chat['workersExited'] is True and chat['payloadUnchanged'] is True
+            assert chat['completedGenerations'] == 1
             report['stage'] = 'repeat start'
             report['secondStart'] = json.loads(call(args, cwd=root / 'workspace', timeout=180))
             report['secondStatus'] = status()
@@ -165,7 +179,8 @@ def run(args):
         report['firewallRules'] = int(firewall('add', group, programs))
         assert report['firewallRules'] == len(programs)
         report['stage'] = 'installed subject'
-        raw = call([root / 'host/python/python.exe', '-B', '-I', __file__, '--child', root, '--output', output],
+        raw = call([root / 'host/python/python.exe', '-B', '-I', __file__, '--child', root, '--output', output,
+                    '--windows-firewall-group', group],
                    cwd=root, timeout=1200)
         report['subject'] = json.loads(raw)
         assert report['subject']['status'] == 'PASS'
@@ -207,9 +222,10 @@ def main():
     parser.add_argument('--producer', type=Path)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--child', type=Path)
+    parser.add_argument('--windows-firewall-group')
     parser.add_argument('--cleanup-child', type=Path)
     args = parser.parse_args()
-    result = child(args.child or args.cleanup_child, args.output, cleanup=bool(args.cleanup_child)) if (args.child or args.cleanup_child) else run(args)
+    result = child(args.child or args.cleanup_child, args.output, cleanup=bool(args.cleanup_child), firewall_group=args.windows_firewall_group) if (args.child or args.cleanup_child) else run(args)
     print(json.dumps(result))
 
 

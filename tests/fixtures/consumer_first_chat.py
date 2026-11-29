@@ -6,11 +6,13 @@ parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--payload',type=Path,required=True)
 parser.add_argument('--manifest-sha256',required=True)
 parser.add_argument('--output',type=Path,required=True)
+parser.add_argument('--windows-firewall-group',help='Existing exact group owned by the native installation fixture')
 args=parser.parse_args()
 payload=args.payload.resolve(); digest=args.manifest_sha256; task=args.output.resolve()
-# This fixture proves real kernel isolation, not a failed request to one site.
-# Linux uses a fresh namespace. Mac uses the checked-in Seatbelt profile around
-# this process and all its descendants, with positive EPERM checks below.
+# Prove the maintained platform boundary, not just one failed website request.
+# Linux uses a fresh namespace; Mac uses a process-tree Seatbelt policy.
+# Windows proves active rules for every shipped executable and states that
+# narrower per-program boundary explicitly in the result.
 if sys.platform=='linux':
     if os.readlink('/proc/self/ns/net')==os.readlink('/proc/1/ns/net'):
         raise RuntimeError('Run only inside a dedicated Linux network namespace')
@@ -31,9 +33,18 @@ elif sys.platform=='darwin':
                     if error.errno!=errno.EPERM:
                         raise RuntimeError('External IP access was not positively denied by macOS') from error
                 else: raise RuntimeError('Run under the consumer loopback-only macOS profile')
+elif sys.platform=='win32':
+    import runpy
+    proof=runpy.run_path(str(Path(__file__).with_name('consumer_windows_network.py')))['prove']
+    isolation=proof(payload,args.windows_firewall_group)
 else:
     raise RuntimeError('No qualified process network isolation for this platform')
-task.mkdir(parents=True,exist_ok=False)
+if sys.platform=='win32':
+    from amplifier_web.windows_files import directory
+    if task.exists(): raise RuntimeError('Use a new owned first-chat folder')
+    with directory(task,owned_root=task,create=True): pass
+else:
+    task.mkdir(parents=True,exist_ok=False)
 from amplifier_web.consumer_bundles import validate_bundle
 initial=validate_bundle(payload,expected_sha256=digest)
 if Path(sys.executable).resolve()!=(payload/initial['python']).resolve():
@@ -41,7 +52,10 @@ if Path(sys.executable).resolve()!=(payload/initial['python']).resolve():
 for key in list(os.environ):
     if key.lower() in {'http_proxy','https_proxy','all_proxy'}: os.environ.pop(key)
 state=task/'first-chat-home'; shared=task/'first-chat-shared'; workspace=task/'first-chat-workspace'
-for path in (state,shared,workspace): path.mkdir(parents=True,exist_ok=True)
+for path in (state,shared,workspace):
+    if sys.platform=='win32':
+        with directory(path,owned_root=task,create=True): pass
+    else: path.mkdir(parents=True,exist_ok=True)
 os.environ.update(AMPLIFIER_WEB_HOME=str(state),AMPLIFIER_HOME=str(shared),AMPLIFIER_CONSUMER_BUNDLE=str(payload),AMPLIFIER_CONSUMER_BUNDLE_SHA256=digest,AMPLIFIER_RUNTIME_IMMUTABLE='1',PYTHONDONTWRITEBYTECODE='1',NO_PROXY='127.0.0.1,localhost')
 network_blocked=False
 try:
@@ -116,6 +130,12 @@ async def main():
     finally:
         result['events']=events
         result['workerStderr']={sid:row.get('stderr',[]) for sid,row in manager.workers.items()}
+        import runpy
+        capture=runpy.run_path(str(Path(__file__).with_name('consumer_fixture_diagnostics.py')))['startup_diagnostics']
+        result['startupDiagnostics']=capture(state,events)
+        # Keep startup evidence even if later cleanup or inventory validation
+        # itself fails. This fixture has only synthetic state and credentials.
+        (task/'first-chat-result.json').write_text(json.dumps(result,indent=2,default=str))
         await asyncio.wait_for(app.close(),45)
         result['workersExited']=all(row['process'].returncode is not None for row in manager.workers.values())
         validate_bundle(payload,expected_sha256=digest)
