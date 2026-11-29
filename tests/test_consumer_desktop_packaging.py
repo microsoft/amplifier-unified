@@ -22,7 +22,8 @@ spec.loader.exec_module(desktop)
 
 
 @pytest.mark.parametrize('dirty', [False, True])
-def test_retained_windows_verifier_rejects_wrong_or_modified_source_before_execution(tmp_path, monkeypatch, dirty):
+@pytest.mark.parametrize('current_verifier', [False, True])
+def test_retained_windows_verifier_rejects_wrong_or_modified_source_before_execution(tmp_path, monkeypatch, dirty, current_verifier):
     expected = 'a' * 40
     def observation(argv, **kwargs):
         if argv[1] == 'rev-parse':
@@ -32,7 +33,29 @@ def test_retained_windows_verifier_rejects_wrong_or_modified_source_before_execu
     monkeypatch.setattr(desktop.subprocess, 'run', lambda *a, **kw: pytest.fail('Changed producer must never execute'))
     with pytest.raises(ValueError, match='unchanged selected producer'):
         desktop.verify_windows_setup(tmp_path, tmp_path / 'host.zip',
-                                     {'source': expected, 'version': '1.2.3'}, 'c' * 64, 'd' * 64, tmp_path)
+                                     {'source': expected, 'version': '1.2.3'}, 'c' * 64, 'd' * 64, tmp_path,
+                                     current_verifier=current_verifier)
+
+
+def test_later_validation_names_current_policy_and_retained_compiler_inputs(tmp_path, monkeypatch):
+    def observation(argv, **kwargs):
+        return 'a' * 40 if argv[1] == 'rev-parse' else b''
+    monkeypatch.setattr(desktop.subprocess, 'check_output', observation)
+    calls = []
+    monkeypatch.setattr(desktop.subprocess, 'run', lambda *a, **kw: calls.append((a, kw)))
+    desktop.verify_windows_setup(tmp_path, tmp_path / 'host.zip',
+        {'source': 'a' * 40, 'version': '1.2.3'}, 'c' * 64, 'd' * 64, tmp_path,
+        current_verifier=True)
+    (argv,), options = calls[0]
+    assert options == {'check': True}
+    assert "Path(current)/'scripts'" in argv[4]
+    assert "script_dir=Path(source)/'scripts'" in argv[4]
+    assert argv[5] == str(Path(desktop.__file__).resolve().parent.parent)
+    assert argv[6] == str(tmp_path)
+    with pytest.raises(ValueError, match='exact retained producer'):
+        desktop.verify_windows_setup(tmp_path, tmp_path / 'host.zip',
+            {'source': 'a' * 40, 'version': '1.2.3'}, 'c' * 64, 'd' * 64,
+            current_verifier=True)
 
 
 def test_retained_windows_verifier_failure_remains_a_failure(tmp_path, monkeypatch):

@@ -73,6 +73,34 @@ def test_native_producer_verifies_real_archive_without_running_or_downloading(bu
     assert [p.name for p in verify()] == [release.names('1.2.3'), release.STABLE, release.PLAN, release.REPORT, release.SUMS]
 
 
+@pytest.mark.parametrize('changed', [None, 'command', 'installer'])
+def test_current_on_demand_policy_retains_exact_historical_compiler_inputs(built, tmp_path, changed):
+    directory, archive, report, _, _ = built
+    retained = tmp_path / 'retained-scripts'
+    retained.mkdir()
+    for name in ('install.ps1', 'windows_private_git.py', 'windows_bootstrap_native.cs', 'windows_consumer_command.cs',
+                 'windows_bootstrap_capsule.py'):
+        shutil.copyfile(SCRIPTS / name, retained / name)
+    # On-demand scan evidence is valid with unchanged real-time policy False.
+    # The observation is still required, and no OS settings are modified here.
+    receipt = directory / 'windows-defender-scan.json'
+    value = json.loads(receipt.read_bytes())
+    value['before']['realTimeProtectionEnabled'] = False
+    value['after']['realTimeProtectionEnabled'] = False
+    receipt.write_text(json.dumps(value))
+    if changed:
+        path = retained / ('windows_consumer_command.cs' if changed == 'command' else 'windows_bootstrap_native.cs')
+        path.write_bytes(path.read_bytes() + b'// changed retained input\n')
+    def verify():
+        return release.verify_packaged(directory, archive, report['source'], report['version'],
+            archive_sha256=report['archiveSha256'], manifest_sha256=report['manifestSha256'], script_dir=retained)
+    if changed:
+        with pytest.raises(ValueError, match='command differs|compiler inputs changed'):
+            verify()
+    else:
+        assert verify()
+
+
 @pytest.mark.parametrize('changed', [False, True])
 def test_normal_publisher_requires_packaged_setup_for_a_complete_windows_host(built, changed):
     directory, archive, report, save, _ = built

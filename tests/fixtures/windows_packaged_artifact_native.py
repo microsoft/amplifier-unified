@@ -95,15 +95,24 @@ def main():
     elif args.later_scan_sha256 or args.later_scan_run_id:
         raise ValueError('A later scan identity requires its retained receipt.')
     verify_windows_setup(producer, archive, plan,
-                         delivery['sha256'], delivery['manifestSha256'], args.producer_source)
+                         delivery['sha256'], delivery['manifestSha256'], args.producer_source,
+                         current_verifier=scan_qualification is not None)
     sys.path.insert(0, str(source))
     from amplifier_web.consumer_bundles import stage_archive
     controller = args.output / 'controller-payload'
     stage_archive(archive, controller, expected_archive_sha256=delivery['sha256'],
                   expected_sha256=delivery['manifestSha256'], target='windows-x86_64')
+    fixture_revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip()
+    if scan_qualification is not None:
+        scan_qualification['verification'] = {
+            'compilerInputRevision': plan['source'], 'policyRevision': fixture_revision,
+            'policy': 'Current canonical package and on-demand scan verification against exact retained compiler inputs',
+            'historicalVerifierVerdict': 'Not claimed; original historical policy results remain separate'}
+        (args.output / 'evidence/later-scan-selection.json').write_text(
+            json.dumps(scan_qualification, indent=2) + '\n', encoding='utf-8')
     (args.output / 'selection.json').write_text(json.dumps({
         'source': plan['source'], 'producerSource': plan['source'], 'version': plan['version'], 'delivery': delivery,
-        'fixtureSource': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip(),
+        'fixtureSource': fixture_revision,
         'laterScanQualification': scan_qualification,
     }, indent=2) + '\n', encoding='utf-8')
     command = [controller / 'python/python.exe', '-B', '-I', Path(__file__).with_name('windows_packaged_host_native.py'),

@@ -257,13 +257,14 @@ print(json.dumps(result))
     return report
 
 
-def verify_packaged(directory, archive, revision, version, *, archive_sha256, manifest_sha256):
+def verify_packaged(directory, archive, revision, version, *, archive_sha256, manifest_sha256,
+                    script_dir=None):
     """Bind the retained native outputs to the exact standalone host release."""
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from amplifier_web.consumer_bundles import stage_archive
     from amplifier_web.app_component_graph import digest, validate_graph
     directory, archive = Path(directory), Path(archive)
-    script_dir = Path(__file__).resolve().parent
+    script_dir = Path(script_dir or Path(__file__).resolve().parent)
     plan = json.loads((directory / PLAN).read_bytes())
     canonical = consumer_plan(plan)
     if (plan.get("kind") != "windows-consumer-packaged" or plan["source"] != revision or plan["version"] != version

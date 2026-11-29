@@ -32,7 +32,8 @@ def _host_validator():
 
 def verify_windows_setup(directory: Path, archive: Path, bundle: dict,
                          archive_sha256: str, manifest_sha256: str,
-                         producer_source: Path | None = None) -> None:
+                         producer_source: Path | None = None, *,
+                         current_verifier: bool = False) -> None:
     """Verify retained compiler inputs against their exact committed producer."""
     if producer_source is not None:
         source = Path(producer_source).resolve(strict=True)
@@ -40,6 +41,24 @@ def verify_windows_setup(directory: Path, archive: Path, bundle: dict,
         if (revision != bundle['source'] or subprocess.check_output(
                 ['git', 'status', '--porcelain'], cwd=source)):
             raise ValueError('Native verification requires the unchanged selected producer source.')
+        if current_verifier:
+            # Explicit later observation: current validation policy, unchanged
+            # retained compiler inputs. Do not pretend the historical verifier
+            # accepted the newer observation or replace any original receipt.
+            program = '''import sys
+from pathlib import Path
+current,source,directory,archive,revision,version,archive_hash,manifest_hash=sys.argv[1:]
+sys.path.insert(0,str(Path(current)/'scripts'))
+import windows_consumer_release as native
+native.verify_packaged(Path(directory),Path(archive),revision,version,
+    archive_sha256=archive_hash,manifest_sha256=manifest_hash,
+    script_dir=Path(source)/'scripts')
+'''
+            subprocess.run([sys.executable, '-B', '-I', '-c', program,
+                            str(Path(__file__).resolve().parent.parent), str(source),
+                            str(Path(directory).resolve()), str(Path(archive).resolve()),
+                            bundle['source'], bundle['version'], archive_sha256, manifest_sha256], check=True)
+            return
         # Separate interpreters keep current composition imports separate from
         # the retained verifier's own canonical modules and compiler inputs.
         program = '''import json,sys
@@ -54,6 +73,8 @@ native.verify_packaged(Path(directory),Path(archive),revision,version,
                         str(Path(directory).resolve()), str(Path(archive).resolve()),
                         bundle['source'], bundle['version'], archive_sha256, manifest_sha256], check=True)
         return
+    if current_verifier:
+        raise ValueError('Explicit later validation requires the exact retained producer source.')
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import windows_consumer_release as native
     native.verify_packaged(directory, archive, bundle['source'], bundle['version'],
