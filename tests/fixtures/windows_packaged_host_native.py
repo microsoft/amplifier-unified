@@ -86,7 +86,8 @@ def child(root, output, cleanup=False, firewall_group=None):
             code = "import socket; s=socket.socket(); s.settimeout(3); r=s.connect_ex(('1.1.1.1',443)); s.close(); print(r); assert r != 0"
             report['blockedExternalConnect'] = int(call([sys.executable, '-B', '-I', '-c', code]))
             report['stage'] = 'first real task start'
-            args = [sys.executable, '-B', '-I', '-m', 'amplifier_web.windows_consumer', '--root', root, '--no-open']
+            args = [sys.executable, '-B', '-I', ROOT / 'tests/fixtures/windows_consumer_entry_trace.py',
+                    '--root', root, '--output', output / 'entry-trace.json']
             report['firstStart'] = json.loads(call(args, cwd=root / 'workspace', timeout=600))
             assert report['firstStart']['background'] is True
             def status():

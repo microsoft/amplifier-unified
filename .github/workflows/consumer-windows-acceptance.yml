@@ -1,0 +1,66 @@
+name: Qualify retained Windows host installation
+
+on:
+  workflow_dispatch:
+    inputs:
+      host_run_id:
+        description: Exact host-matrix run containing the selected Windows x64 sealed payload
+        type: string
+        required: true
+      baseline_run_id:
+        description: Optional earlier qualified Windows host run for distinct-payload update and rollback
+        type: string
+        required: false
+  push:
+    branches: [feat/consumer-packaged-host-20261128]
+    paths: [.github/workflows/consumer-windows-acceptance.yml]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  native:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: consumer-host-windows-x86_64
+          path: ${{ runner.temp }}/selected-host
+          run-id: ${{ inputs.host_run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.baseline_run_id != ''
+        with:
+          name: consumer-host-windows-x86_64
+          path: ${{ runner.temp }}/selected-baseline
+          run-id: ${{ inputs.baseline_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify unchanged input and exercise installed native owner
+        shell: pwsh
+        env:
+          BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
+        run: |
+          $extra = @()
+          if ($env:BASELINE_RUN_ID) { $extra = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'selected-baseline')) }
+          python -B tests/fixtures/windows_packaged_artifact_native.py --artifact (Join-Path $env:RUNNER_TEMP 'selected-host') --output (Join-Path $env:RUNNER_TEMP 'host-acceptance') @extra
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: windows-host-acceptance
+          path: |
+            ${{ runner.temp }}/host-acceptance/selection.json
+            ${{ runner.temp }}/host-acceptance/evidence
+          if-no-files-found: warn
