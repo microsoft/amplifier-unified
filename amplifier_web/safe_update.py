@@ -39,6 +39,34 @@ def start(manager, args, origin):
     manager.wakeup.set()
 
 
+def retry_proof(manager):
+    """Recognize a known refusal before the runtime lifecycle was entered.
+
+    No missing replacement marker alone proves absence of effects. The retained
+    failure must also identify the lifecycle admission guard, which raises before
+    yielding to activation. Unknown failures and active operations stay held.
+    """
+    state = manager.service.state['updates']
+    drain, pending = state.get('drain') or {}, state.get('pendingApp') or {}
+    failure = manager.diagnostics.state.get('latest') or {}
+    target = drain.get('target') or {}
+    if (manager.closed or manager.lock.locked() or manager.awaiting_restart()
+            or state.get('phase') != 'error' or not drain.get('safeUpdate')
+            or drain.get('phase') != 'waiting' or not pending.get('generation')
+            or pending.get('featureSelection')
+            or any(state.get(k) for k in ('pendingReplacement', 'pendingRestart', 'pendingRelease'))
+            or set(target) != {'revision', 'generation', 'attemptId'}
+            or any(not value or pending.get(key) != value for key, value in target.items())
+            or failure.get('kind') != 'application' or failure.get('status') != 'failed'
+            or failure.get('phase') != 'background-update'
+            or failure.get('errorType') != 'RuntimeError'
+            or not str(failure.get('failureLocation', '')).startswith('amplifier_web.service:runtime_lifecycle:')
+            or not failure.get('id')
+            or any(failure.get(k) != target[k] for k in ('revision', 'attemptId'))):
+        return None
+    return {**target, 'failureId': failure['id']}
+
+
 def waiting(state):
     drain = state.get('drain') or {}
     return bool(drain.get('safeUpdate') and drain.get('phase') == 'waiting')
