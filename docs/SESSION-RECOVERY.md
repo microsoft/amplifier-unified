@@ -69,6 +69,10 @@ its old summary without replacement summary calls. No file deletion is needed.
 The source is not replaced by partial target work. Final target installation and
 warm transition admission remain separate work; this is not an automatic restart.
 Without the callback, the earlier unjournaled behavior remains unchanged.
+Accepted Context `1626d548` can refuse to resume saved journal pieces in the same
+context manager after interruption (`summary_progress_incompatible`); Unified closes the
+worker for these stops, but a host that keeps it needs the canonical `old_source`
+resume fix before memo step 3 can use that path.
 
 `summary_work_paused` still has two distinct meanings outside this new journal.
 The loop's notice reports this

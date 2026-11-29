@@ -1,4 +1,4 @@
-"""Candidate graph: real manager, subprocess worker, Core and loops, offline SDK."""
+"""Locked modules: real manager, subprocess worker, Core and loops, offline SDK."""
 import asyncio
 import copy
 import inspect
@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import sys
 import socket
-import os
 
 import pytest
 from amplifier_web.runtime import RuntimeManager
@@ -38,12 +37,9 @@ def offline_only(monkeypatch):
     monkeypatch.setenv('NO_PROXY', '127.0.0.1,localhost')
 
 
-def candidate_context():
+def require_journal_context():
     from amplifier_module_context_managed.boundary import BoundaryContextManager
-    if 'journal' not in inspect.signature(BoundaryContextManager._summarize).parameters:
-        if os.environ.get('UNCOUNTED_REBUILD_REQUIRE_CONTEXT') == '1':
-            pytest.fail('The required Context candidate is not installed')
-        pytest.skip('Needs the linked Context summary-journal PR; no unmerged pin is committed')
+    assert 'journal' in inspect.signature(BoundaryContextManager._summarize).parameters
 
 
 @pytest.mark.parametrize('record', [
@@ -64,7 +60,7 @@ def test_unknown_or_malformed_rebuild_version_is_not_an_empty_journal(record):
         'kill-reserved', 'kill-response', 'transport', 'transport-always', 'save-failed', 'limit',
         'changed-source', 'changed-model', 'changed-connection', 'changed-policy', 'old-journal', 'old-container']]])
 async def test_rebuild_across_real_worker_lifecycle(tmp_path, monkeypatch, failure, direction):
-    candidate_context()
+    require_journal_context()
     for key in ('AMPLIFIER_WEB_HOME', 'AMPLIFIER_HOME', 'AMPLIFIER_SHARED_HOME', 'AMPLIFIER_WORKSPACES_HOME'):
         monkeypatch.setenv(key, str(tmp_path / key))
     for key in ('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY'):
@@ -271,10 +267,81 @@ async def test_rebuild_across_real_worker_lifecycle(tmp_path, monkeypatch, failu
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('stop_state', [
+    'stop-after-confirm', 'transport', 'save-failed', 'limit', 'provider-failed'])
+async def test_new_message_after_journal_stop_has_new_process_and_context(tmp_path, monkeypatch, stop_state):
+    """A retained-context host needs a Context fix; Unified must not reuse it."""
+    require_journal_context()
+    for key in ('AMPLIFIER_WEB_HOME', 'AMPLIFIER_HOME', 'AMPLIFIER_SHARED_HOME', 'AMPLIFIER_WORKSPACES_HOME'):
+        monkeypatch.setenv(key, str(tmp_path / key))
+    monkeypatch.setenv('PYTHONDONTWRITEBYTECODE', '1')
+    fixture = Path(__file__).parent / 'fixtures' / 'uncounted_rebuild_worker.py'
+    command = [sys.executable, '-B', str(fixture), str(tmp_path)]
+    manager = RuntimeManager(command=[*command, 'normal'], startup_timeout=30)
+    manager.home = tmp_path / 'runtime-home'
+    manager.retention.wake = lambda: None
+    session = {'id': 'ordinary-recovery', 'workspace': str(tmp_path), 'selection': copy.deepcopy(A),
+               'interruptionRevision': 0, 'modelConnectionKey': 'same-account'}
+    terminal, ended, events = asyncio.Queue(), asyncio.Queue(), []
+    async def emit(kind, data):
+        events.append((kind, data))
+        if kind == 'runtime.modelSelectionApplied':
+            session['selection'] = session.pop('pendingModelSelection')
+        if kind == 'runtime.generation' and data.get('event') in {'generation.finished', 'generation.failed'}:
+            if set(data.get('input_ids', [])) & {'switch', 'interrupted', 'next'}:
+                terminal.put_nowait(data)
+        if kind == 'runtime.ended':
+            ended.put_nowait(data)
+    def request_count():
+        return len((tmp_path / 'requests.jsonl').read_text().splitlines())
+    try:
+        await manager.start(session, emit)
+        source_owner = manager.workers[session['id']]
+        session['pendingModelSelection'] = copy.deepcopy(B)
+        assert (await manager.send(session, 'Continue.', 'switch', emit))['accepted']
+        assert (await asyncio.wait_for(terminal.get(), 20))['event'] == 'generation.failed'
+        await asyncio.wait_for(ended.get(), 20)
+        assert source_owner['process'].returncode is not None
+        manager.command = [*command, stop_state]
+        assert (await manager.send(session, 'Continue.', 'interrupted', emit))['accepted']
+        interrupted_owner = manager.workers[session['id']]
+        interrupted_process = interrupted_owner['process']
+        interrupted_context = interrupted_owner['ready'].result()['contextMountId']
+        # A real Stop closes the loop without a generation.failed terminal.
+        if stop_state != 'stop-after-confirm':
+            assert (await asyncio.wait_for(terminal.get(), 20))['event'] == 'generation.failed'
+        await asyncio.wait_for(ended.get(), 20)
+        assert interrupted_process.returncode is not None
+        assert (tmp_path / 'native/context-recovery.json').exists(), json.dumps(events[-6:])
+        journal = json.loads((tmp_path / 'native/context-recovery.json').read_text())
+        row = journal['attempts'][journal['current']]
+        assert row['completedParts'] == (0 if stop_state == 'save-failed' else 7 if stop_state == 'limit' else 1)
+        before = request_count()
+        manager.command = [*command, 'limit' if stop_state == 'limit' else 'normal']
+        # Keep this same real RuntimeManager. Its ordinary admission, not a test
+        # teardown or a replacement manager, must choose the replacement worker.
+        assert (await manager.send(session, 'Continue.', 'next', emit))['accepted']
+        next_owner = manager.workers[session['id']]
+        next_context = next_owner['ready'].result()['contextMountId']
+        assert next_owner['process'] is not interrupted_process
+        assert next_owner['process'].pid != interrupted_process.pid
+        assert next_context != interrupted_context
+        result = await asyncio.wait_for(terminal.get(), 25)
+        assert result['event'] == 'generation.finished', events[-5:]
+        assert request_count() > before
+        print('CONTEXT_LIFECYCLE', json.dumps({
+            'state': stop_state, 'oldPid': interrupted_process.pid, 'newPid': next_owner['process'].pid,
+            'oldContextMount': interrupted_context, 'newContextMount': next_context,
+            'savedParts': row['completedParts'], 'terminal': result['event']}))
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('counted', [False, True])
 @pytest.mark.parametrize('checkpoint', [False, True])
 async def test_ordinary_no_transition_has_same_calls_and_files_with_or_without_callback(tmp_path, counted, checkpoint):
-    candidate_context()
+    require_journal_context()
     from test_context_continuity import ordinary_recovery_case, RecoveryWire, append_recovery_evidence
     results = []
     for enabled in (False, True):

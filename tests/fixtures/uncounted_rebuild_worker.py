@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import socket
 import sys
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from test_context_continuity import ordinary_recovery_case, RecoveryWire, append_recovery_evidence
@@ -106,6 +107,12 @@ class RebuildWorker(Worker):
                     if self.mode == 'transport' and self.wire.summaries:
                         import httpx
                         raise httpx.ConnectError('Synthetic unreturned request', request=request)
+                    if self.mode == 'provider-failed' and self.wire.summaries:
+                        raise RuntimeError('Synthetic provider failure after a saved piece')
+                    if self.mode == 'stop-after-confirm' and self.wire.summaries:
+                        self.wire.epoch += 1
+                        self.wire.stop_revision += 1
+                        await self.command({'op': 'stop'})
                 response = await original_transport(request)
                 if request.url.path.endswith('/responses'):
                     with (self.directory / 'requests.jsonl').open('a') as stream:
@@ -170,7 +177,7 @@ class RebuildWorker(Worker):
                     if row.get('completedParts') == 1:
                         os._exit(25)
                 case.adapter._write_recovery = kill_confirmed
-            if self.mode.startswith('stop-'):
+            if self.mode.startswith('stop-') and self.mode.removeprefix('stop-').isdigit():
                 from amplifier_web import uncounted_rebuild
                 guarded = uncounted_rebuild._guarded
                 count = 0
@@ -188,7 +195,8 @@ class RebuildWorker(Worker):
                 case.context.config['summary_max_calls'] = 7
             if self.mode == 'changed-policy':
                 case.context.config['summary_max_calls'] = 15
-            publish({'type': 'runtime.ready', 'report': {'session_id': config['id']},
+            publish({'type': 'runtime.ready', 'report': {'session_id': config['id'],
+                'contextMountId': str(uuid.uuid4())},
                 'workerIdentity': {'sessionId': config['id'], 'pid': os.getpid()}})
         except BaseException:
             import traceback
