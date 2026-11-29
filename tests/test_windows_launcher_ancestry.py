@@ -2,8 +2,10 @@
 from contextlib import contextmanager
 import importlib.util
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -30,7 +32,7 @@ class Ancestry:
         monkeypatch.setattr(runtime, "read", lambda spec: self.record)
         monkeypatch.setattr(runtime, "process", self.process)
         monkeypatch.setattr(runtime, "parent_pid", self.parent)
-        monkeypatch.setattr(refresh, "os", SimpleNamespace(getpid=lambda: 10))
+        monkeypatch.setattr(refresh, "os", SimpleNamespace(getpid=lambda: 10, path=os.path))
         self.adapter = refresh.TaskService(tmp_path / "app")
 
     @contextmanager
@@ -199,3 +201,99 @@ def test_refusal_diagnostic_stops_at_its_fixed_chain_limit(tmp_path, monkeypatch
     assert report["bounded"] is True and len(report["chain"]) == 32
     assert len(json.dumps(report)) < 40000
     tree.settled()
+
+
+def automatic_request(tree, monkeypatch):
+    # Portable private-file stand-in; actual native ancestry is qualified by
+    # the separately retained hosted helper trial.
+    monkeypatch.setattr(refresh, "_WINDOWS", False)
+    request = {"schema": 1, "id": "b" * 32, "status": "open",
+               "registration": tree.adapter.registration,
+               "target": {"version": "1.2.3", "revision": "c" * 40}}
+    refresh.write_json(tree.adapter.home, refresh.REQUEST, request)
+    for name in ("stop", "start", "stop_exact"):
+        monkeypatch.setattr(tree.adapter, name, Mock(side_effect=AssertionError("No service effects")))
+    monkeypatch.setattr(refresh, "_retire_task", Mock(side_effect=AssertionError("No task reissue")))
+    monkeypatch.setattr(refresh, "_first_automatic", AsyncMock(side_effect=AssertionError("No preparation")))
+    return request
+
+
+@pytest.mark.parametrize("failure, operation", [
+    ("descendant", "host-descendant"), ("denied", "opening-parent"),
+    ("missing", "checking-parent"), ("launcher", "launcher-python"),
+])
+async def test_automatic_pre_effect_refusal_is_saved_without_service_effects(
+        tmp_path, monkeypatch, failure, operation):
+    tree = Ancestry(tmp_path, monkeypatch)
+    request = automatic_request(tree, monkeypatch)
+    if failure == "denied":
+        error = PermissionError(13, "private native error text", r"C:\Private\source")
+        error.winerror = 5
+        tree.nodes[20] = error
+    elif failure == "missing":
+        tree.nodes[20] = None
+    elif failure == "launcher":
+        tree.nodes[20]["created"] = "50"
+        monkeypatch.setattr(refresh, "sys", SimpleNamespace(prefix=tree.adapter.launcher))
+    with pytest.raises(refresh.Refused):
+        await refresh.automatic(tree.adapter.home, request["id"], service=tree.adapter)
+    record = refresh.read_json(tree.adapter.home, refresh.RECORD)
+    assert (record["request"], record["state"], record["result"]) == (request["id"], "settled", "refused")
+    assert record["step"] == "checking refresh custody" and record["errorType"] == "Refused"
+    assert record["preflightFailure"]["operation"] == operation
+    if failure == "denied":
+        assert record["preflightFailure"] == {"operation": operation, "processId": 20,
+                                               "causeType": "PermissionError", "errno": 13, "winerror": 5}
+    assert record["stoppedApp"] is False and record["attempts"] == 0
+    assert refresh.read_json(tree.adapter.home, refresh.REQUEST) == request
+    assert refresh.read_json(tree.adapter.home, refresh.JOURNAL) is None
+    assert "private native error text" not in json.dumps(record)
+    assert "Private" not in json.dumps(record)
+    tree.settled()
+
+
+@pytest.mark.parametrize("change", ["closed", "superseded", "registration", "removed"])
+async def test_automatic_refusal_cannot_settle_a_changed_request(tmp_path, monkeypatch, change):
+    tree = Ancestry(tmp_path, monkeypatch)
+    request = automatic_request(tree, monkeypatch)
+    replacement = {**request, **{"closed": {"status": "closed"}, "superseded": {"id": "d" * 32},
+                               "registration": {"registration": "e" * 32}, "removed": {}}[change]}
+
+    def changed():
+        if change == "removed":
+            (refresh._services(tree.adapter.home) / refresh.REQUEST).unlink()
+        else:
+            refresh.write_json(tree.adapter.home, refresh.REQUEST, replacement)
+        raise refresh.Refused("Synthetic custody refusal")
+
+    monkeypatch.setattr(tree.adapter, "inside_host", changed)
+    with pytest.raises(refresh.Refused):
+        await refresh.automatic(tree.adapter.home, request["id"], service=tree.adapter)
+    assert refresh.read_json(tree.adapter.home, refresh.RECORD) is None
+    assert refresh.read_json(tree.adapter.home, refresh.REQUEST) == (None if change == "removed" else replacement)
+
+
+@pytest.mark.parametrize("prior", ["ready", "stopped", "waiting", "settled", "journal"])
+async def test_automatic_refusal_preserves_existing_recovery_and_terminal_records(tmp_path, monkeypatch, prior):
+    tree = Ancestry(tmp_path, monkeypatch)
+    request = automatic_request(tree, monkeypatch)
+    if prior == "journal":
+        refresh.write_json(tree.adapter.home, refresh.JOURNAL, {
+            "schema": 1, "prefix": "old", "previous": "previous", "unused": "unused", "pointer": "pointer",
+            "old": {}, "entries": {}, "done": False, "registration": tree.adapter.registration})
+    else:
+        refresh._automatic_record(tree.adapter.home, request, state=prior, result="prior-result",
+                                  stoppedApp=prior != "ready", attempts=3)
+    paths = [refresh._services(tree.adapter.home) / name for name in (refresh.RECORD, refresh.JOURNAL)]
+    before = [path.read_bytes() if path.exists() else None for path in paths]
+    with pytest.raises(refresh.Refused):
+        await refresh.automatic(tree.adapter.home, request["id"], service=tree.adapter)
+    assert [path.read_bytes() if path.exists() else None for path in paths] == before
+    tree.settled()
+
+
+def test_custody_failure_projection_discards_unbounded_and_private_fields():
+    error = refresh.Refused("private message")
+    error.ancestry = {"operation": "x" * 10000, "processId": 2 ** 32, "path": "private path"}
+    error.__cause__ = PermissionError(13, "private cause", "private filename")
+    assert refresh._custody_failure(error) == {"operation": "outside-check", "causeType": "PermissionError", "errno": 13}

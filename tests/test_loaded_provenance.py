@@ -14,12 +14,53 @@ from amplifier_web import loaded_provenance, runtime_worker
 from amplifier_foundation.session.activation import ActivationGate
 
 
+def hashes_with_diagnostics(rows):
+    """Observe the original refusal without another read or a product change."""
+    failures = []
+    code = loaded_provenance.hashes.__code__
+    fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
+
+    def trace(frame, event, argument):
+        if frame.f_code is not code:
+            return None
+        if event == 'exception' and len(failures) < 4:
+            error = argument[1]
+            if isinstance(error, (OSError, ValueError)):
+                # These synthetic-file witnesses exclude paths, exception text,
+                # source bytes and arbitrary locals. The original hashes call
+                # still catches the error and returns its ordinary unknown row.
+                values = frame.f_locals
+                failure = {'line': frame.f_lineno, 'type': type(error).__name__}
+                for name in ('errno', 'winerror'):
+                    value = getattr(error, name, None)
+                    if type(value) is int:
+                        failure[name] = value
+                for name in ('before', 'after', 'current'):
+                    if name in values:
+                        failure[name] = {key: getattr(values[name], key) for key in fields}
+                if isinstance(values.get('data'), bytes):
+                    failure['readBytes'] = len(values['data'])
+                if type(values.get('total')) is int:
+                    failure['totalBytes'] = values['total']
+                failures.append(failure)
+        return trace
+
+    previous = sys.gettrace()
+    try:
+        sys.settrace(trace)
+        result = loaded_provenance.hashes(rows)
+    finally:
+        sys.settrace(previous)
+    return result, failures
+
+
 def test_source_hash_uses_real_platform_reader(tmp_path):
     path = tmp_path / 'source.py'
     data = b'VALUE = 1\n'
     path.write_bytes(data)
-    row = loaded_provenance.hashes([{'module': 'source', 'loaded': True, 'origin': str(path)}])[0]
-    assert row['fileStatus'] == 'observed'
+    rows, failures = hashes_with_diagnostics([{'module': 'source', 'loaded': True, 'origin': str(path)}])
+    row = rows[0]
+    assert row['fileStatus'] == 'observed', failures
     assert row['currentFileSha256'] == hashlib.sha256(data).hexdigest()
     assert row['importedBytesVerified'] is False
 
@@ -51,13 +92,67 @@ def test_windows_hashes_use_existing_native_reader_without_posix_flags(tmp_path,
     monkeypatch.setattr(loaded_provenance, 'os', SimpleNamespace(name='nt', fstat=os.fstat))
     monkeypatch.setattr(windows_read_files, 'address', address)
     monkeypatch.setattr(windows_read_files, 'open_file', native_reader)
-    row = loaded_provenance.hashes([{'module': 'loaded', 'loaded': True, 'origin': str(path)}])[0]
+    rows, failures = hashes_with_diagnostics([{'module': 'loaded', 'loaded': True, 'origin': str(path)}])
+    row = rows[0]
     assert observed[:2] == [('address', str(path)), ('open', path)]
     assert observed[-1] == ('closed', path)
     assert all(operation == 'address' for operation, _ in observed[2:-1])
-    assert row['fileStatus'] == 'observed'
+    assert row['fileStatus'] == 'observed', failures
     assert row['currentFileSha256'] == hashlib.sha256(data).hexdigest()
     assert row['bytes'] == len(data) and row['importedBytesVerified'] is False
+
+
+def test_hash_diagnostics_keep_original_refusal_and_do_not_retry(tmp_path, monkeypatch):
+    path = tmp_path / 'private-source.py'
+    data = b'private source bytes must stay out of failure evidence'
+    path.write_bytes(data)
+    opened = []
+
+    @contextmanager
+    def refused(selected):
+        opened.append(selected)
+        with path.open('rb') as stream:
+            yield path, stream
+        error = PermissionError(13, 'private native error text', str(path))
+        error.winerror = 32
+        raise error
+
+    monkeypatch.setattr(loaded_provenance, 'source_file', refused)
+    previous = sys.gettrace()
+    rows, failures = hashes_with_diagnostics([{'module': 'source', 'loaded': True, 'origin': str(path)}])
+    assert sys.gettrace() is previous
+    assert opened == [str(path)]
+    assert rows[0]['fileStatus'] == 'unknown' and 'currentFileSha256' not in rows[0]
+    assert len(failures) == 1
+    assert failures[0]['type'] == 'PermissionError'
+    assert failures[0]['errno'] == 13 and failures[0]['winerror'] == 32
+    assert failures[0]['before'] == failures[0]['after']
+    assert failures[0]['readBytes'] == failures[0]['totalBytes'] == len(data)
+    assert 'current' not in failures[0]
+    encoded = json.dumps(failures)
+    assert str(path) not in encoded and data.decode() not in encoded
+    assert 'private native error text' not in encoded
+
+
+def test_hash_diagnostics_capture_different_path_identity_without_second_open(tmp_path, monkeypatch):
+    path, different = tmp_path / 'source.py', tmp_path / 'different.py'
+    path.write_bytes(b'original')
+    different.write_bytes(b'different bytes')
+    opened = []
+
+    @contextmanager
+    def changed(selected):
+        opened.append(selected)
+        with path.open('rb') as stream:
+            yield different, stream
+
+    monkeypatch.setattr(loaded_provenance, 'source_file', changed)
+    rows, failures = hashes_with_diagnostics([{'module': 'source', 'loaded': True, 'origin': str(path)}])
+    assert opened == [str(path)]
+    assert rows[0]['fileStatus'] == 'unknown' and 'currentFileSha256' not in rows[0]
+    assert len(failures) == 1 and failures[0]['type'] == 'ValueError'
+    assert failures[0]['before'] == failures[0]['after']
+    assert failures[0]['current']['st_size'] != failures[0]['after']['st_size']
 
 
 async def test_windows_native_reader_refusal_preserves_loaded_identity(tmp_path, monkeypatch):

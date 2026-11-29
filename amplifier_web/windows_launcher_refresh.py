@@ -437,11 +437,15 @@ async def refresh(service, home, *, check=False, recover=False, wait=180, proces
 
 def _outside(service):
     if service.inside_host():
-        raise Refused("This command was started from inside the running app. The refresh stops the app, "
-                      "which would end this command too. Start it from outside the app.")
+        error = Refused("This command was started from inside the running app. The refresh stops the app, "
+                        "which would end this command too. Start it from outside the app.")
+        error.ancestry = {"operation": "host-descendant"}
+        raise error
     if _same(sys.prefix, service.launcher):
-        raise Refused("This command was started with the launcher's own Python. Start it with the Python "
-                      "of the active app version.")
+        error = Refused("This command was started with the launcher's own Python. Start it with the Python "
+                        "of the active app version.")
+        error.ancestry = {"operation": "launcher-python"}
+        raise error
 
 
 def _refuse_stale(home, registration):
@@ -1001,7 +1005,22 @@ async def automatic(home, request_id, *, service, wait=180, process=None,
                 if request.get("registration") != service.registration:
                     _retire_task(home)
                     return {}
-                _outside(service)
+                try:
+                    _outside(service)
+                except Refused as error:
+                    # Only a new, unchanged request with no earlier work can
+                    # settle as a pre-effect refusal. Recovery/terminal records
+                    # remain authoritative, including unknown prior effects.
+                    current = read_json(home, REQUEST)
+                    prior = read_json(home, RECORD)
+                    if (current == request and current.get("status") == "open"
+                            and current.get("registration") == service.registration
+                            and unfinished(home) is None
+                            and (prior is None or prior.get("request") != request_id)):
+                        _automatic_record(home, request, state="settled", result="refused",
+                                          step="checking refresh custody", errorType=type(error).__name__,
+                                          preflightFailure=_custody_failure(error))
+                    raise  # Preserve the helper's failure exit, without a dialog.
                 if journal_kind(home, service.registration) == "stale":
                     set_stale_aside(home)
                 journal, record = unfinished(home), read_json(home, RECORD)
@@ -1039,6 +1058,31 @@ async def automatic(home, request_id, *, service, wait=180, process=None,
 MAX_START_SECONDS = 180
 
 
+def _custody_failure(error):
+    """Finite private diagnostic facts, never paths or exception messages."""
+    value = {"operation": "outside-check"}
+    facts = getattr(error, "ancestry", None)
+    if isinstance(facts, dict):
+        if facts.get("operation") in {
+            "host-descendant", "launcher-python", "reading-host", "opening-host", "matching-host",
+            "opening-caller", "checking-ancestor", "querying-parent", "opening-parent", "checking-parent",
+        }:
+            value["operation"] = facts["operation"]
+        pid = facts.get("processId")
+        if type(pid) is int and 0 < pid < 2 ** 32:
+            value["processId"] = pid
+    cause = error.__cause__
+    if isinstance(cause, (OSError, ValueError, KeyError, TypeError)):
+        name = type(cause).__name__
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", name):
+            value["causeType"] = name
+        for key in ("errno", "winerror"):
+            number = getattr(cause, key, None)
+            if type(number) is int and -(2 ** 31) <= number < 2 ** 32:
+                value[key] = number
+    return value
+
+
 class TaskService:
     """The owned start-at-sign-in task: where the launcher is, and how the app stops and starts."""
 
@@ -1069,38 +1113,52 @@ class TaskService:
         from .windows_task_runtime import parent_pid, read, process, matches
         if not self.running():
             return False
-        record = read(self.spec)
         reason = "The command's process ancestry could not be confirmed; no refresh was started."
+        operation, process_id = "reading-host", None
         try:
+            record = read(self.spec)
             if record is None:
                 raise Refused(reason)
             with ExitStack() as held:
+                operation, process_id = "opening-host", record["pid"]
                 host = held.enter_context(process(record["pid"]))
+                operation = "matching-host"
                 if not matches(record, host) or host["exited"]():
                     raise Refused(reason)
+                operation, process_id = "opening-caller", os.getpid()
                 current = held.enter_context(process(os.getpid()))
                 seen = set()
                 for _ in range(64):
+                    operation = "checking-ancestor"
                     if current is None or current["pid"] in seen:
                         raise Refused(reason)
+                    process_id = current["pid"]
                     seen.add(current["pid"])
                     if current["pid"] == host["pid"]:
                         return True
                     if int(current["created"]) < int(host["created"]):
                         # The verified host was born after this caller/ancestor.
                         return False
+                    operation = "querying-parent"
                     parent = parent_pid(current["pid"])
                     if not parent:
                         return False
+                    operation, process_id = "opening-parent", parent
                     older = held.enter_context(process(parent))
+                    operation = "checking-parent"
                     if older is None or int(older["created"]) > int(current["created"]):
                         # An unrelated reused intermediate ID does not establish
                         # what the now-missing original parent descended from.
                         raise Refused(reason)
                     current = older
                 raise Refused(reason)
+        except Refused as error:
+            error.ancestry = {"operation": operation, "processId": process_id}
+            raise
         except (OSError, ValueError, KeyError, TypeError) as error:
-            raise Refused(reason) from error
+            refused = Refused(reason)
+            refused.ancestry = {"operation": operation, "processId": process_id}
+            raise refused from error
 
     def handoff_in_flight(self):
         from .windows_app_recovery import read
