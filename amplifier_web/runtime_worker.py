@@ -2026,7 +2026,8 @@ class Worker:
                     from amplifier_web.collaboration_input import deliver
                     result = await deliver(self.controls, self.runtime, arguments, self.activation,
                         authorize=lambda value: self.bridge("coordination.admit", value),
-                        stop_epoch=lambda: self.stop_revision)
+                        stop_epoch=lambda: self.stop_revision,
+                        configuration_if_idle=data.get('configuration_if_idle') is True)
                 elif data["operation"] == "coordination.steer":
                     from amplifier_web.collaboration_input import steer
                     result = await steer(self.controls, self.runtime, arguments, self.activation,

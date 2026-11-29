@@ -1857,6 +1857,39 @@ class RuntimeManager:
         reason = guard()
         if reason:
             return {"accepted": False, "reason": reason}
+        if arguments.get('automaticDelivery') is True:
+            # Like an ordinary follow-up, automatic peer guidance first belongs
+            # to the running owner and its mounted settings. Only the native
+            # idle refusal permits preparation with future settings. Cached
+            # status/generation hints cannot decide this boundary.
+            pending = None
+            args = {'operation': 'coordination.deliver', 'arguments': arguments,
+                    'configuration_if_idle': True}
+            async with self._admission(session['id']):
+                try:
+                    update_gate()
+                except UpdateDeferred:
+                    return {"accepted": False, "effect": "none", "waitingForUpdate": True}
+                reason = guard()
+                if reason:
+                    return {"accepted": False, "effect": "none", "reason": reason}
+                row = self.workers.get(session['id'])
+                if (row and row['process'].returncode is None and not row.get('closing')
+                        and row['ready'].done() and not row['ready'].cancelled() and not row['ready'].exception()):
+                    self._check_execution(session['id'], session)
+                    pending = await self._admit(session['id'], 'control', args)
+            if pending is not None:
+                result = await self._reply(*pending, op='control', args=args)
+                if not (isinstance(result, dict) and result.get('accepted') is False
+                        and result.get('effect') == 'none' and result.get('configurationRequired') is True):
+                    return result  # Accepted, held and unknown inputs never replay.
+                try:
+                    update_gate()
+                except UpdateDeferred:
+                    return {"accepted": False, "effect": "none", "waitingForUpdate": True}
+                reason = guard()
+                if reason:
+                    return {"accepted": False, "effect": "none", "reason": reason}
         try:
             configuration_guard = await self._start_for_input(session, emit)
         except (RuntimeStartupError, SessionInUseError, asyncio.CancelledError) as exc:
