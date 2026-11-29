@@ -91,6 +91,20 @@ class Service:
         return self.results.pop(0) if self.results else self.up
 
 
+def test_enrolled_rollback_never_restores_launcher_without_stop_protocol(installed, monkeypatch):
+    from amplifier_web import windows_service_lifetime as lifetime
+    service = Service(installed.root)
+    service.intent = "e" * 32
+    installed.fail["audit"] = RuntimeError("fixture audit failed")
+    monkeypatch.setattr(lifetime, "protocol", lambda prefix: False)
+    result = run(installed, service)
+    assert result["state"] == "rollback-incomplete"
+    journal = refresher.unfinished(installed.home)
+    assert journal is not None and Path(journal["previous"]).exists()
+    assert refresher.launcher_facts(service.launcher)["version"] == NEW[0]
+    assert service.events == ["stop"]
+
+
 @pytest.fixture
 def installed(tmp_path, monkeypatch):
     """A setup-made installation whose app has updated itself past its launcher."""

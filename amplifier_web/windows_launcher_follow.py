@@ -144,6 +144,8 @@ def at_start(manager) -> None:
             request = {'schema': 1, 'id': journal['request'], 'registration': spec.registration_id,
                 'launcher': journal['old'], 'target': _target(target),
                 'status': 'open', 'result': None, 'hold': None, 'repair': True, 'at': time.time()}
+            if "ownerIntent" in journal:
+                request["ownerIntent"] = journal["ownerIntent"]
             refresh.write_json(manager.home, refresh.REQUEST, request)
         if _open(request):
             follow.request, follow.fence, follow.phase = request, True, 'waiting'
@@ -301,6 +303,10 @@ async def _announce(manager, follow):
     request = {'schema': 1, 'id': attempt['id'], 'registration': follow.spec.registration_id,
         'launcher': follow.facts['identity'], 'target': follow.facts['app'],
         'status': 'open', 'result': None, 'hold': None, 'repair': False, 'at': attempt['at']}
+    from .windows_service_lifetime import capture
+    intent = await asyncio.to_thread(capture, follow.spec)
+    if intent is not None:
+        request["ownerIntent"] = intent
     follow.request, follow.opened_here, follow.launch_pending, follow.announce = request, True, True, None
     await _launch(manager, follow)
 
@@ -465,6 +471,12 @@ async def _poll_once(manager, follow):
     follow.request = request
     if follow.request['registration'] != follow.spec.registration_id:
         return await _finish(manager, follow, 'void')
+    from .windows_service_lifetime import allowed
+    intent = follow.request.get("ownerIntent")
+    if kind == "none" and intent is not None and not allowed(follow.spec, intent, exact=True):
+        # A later owner Start must not inherit an old request's admission hold.
+        # Unfinished file repair still belongs to the journal owner, not here.
+        return await _finish(manager, follow, 'withdrawn')
     if not _open(follow.request):
         return await _finish(manager, follow, follow.request.get('result'),
             'task' if follow.request.get('result') == 'refused' else None)

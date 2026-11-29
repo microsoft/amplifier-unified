@@ -2137,7 +2137,7 @@ def test_the_jobs_time_limit_holds_every_step_and_the_run_step_holds_its_phases(
     source = FIXTURE.read_text(encoding="utf-8")
     run = source[source.index("def run():"):source.index("PROFILE = ")]
     phases = [int(minutes) for minutes in re.findall(r"timeout=(\d+) \* 60\)", run)]
-    assert phases == [40, 15, 8]
+    assert phases == [40, 30, 15, 8]  # Includes the new selected maintenance phase.
     # Beside the phases: two sign-ins (3 minutes each at most) and the sign-out (3 minutes at most).
     assert sum(phases) + 2 * 3 + 3 <= int(job["steps"][-3]["timeout-minutes"])
 
@@ -3701,3 +3701,35 @@ def test_dplus_probe_does_not_repair_or_disable_main_or_count_as_native_acceptan
     assert "call(\"main\", \"replace\"" not in source
     assert "PT5M" in source and "330" in source
     assert "two same-SID desktop sign-ins not measured" in source
+
+
+def test_selected_maintenance_seam_uses_protected_account_not_runner_environment():
+    source = (ROOT / "tests/fixtures/windows_selected_maintenance.py").read_text()
+    assert "admit_standard(account, token_facts(), owner, changeable" in source
+    assert "read_protected(record)" in source and 'record.parent, folder=True' in source
+    assert 'os.environ.get("GITHUB_ACTIONS")' not in source
+    assert source.index("admit_standard(account") < source.index("lifetime.SELECTED = True")
+
+
+def test_selected_maintenance_wheel_is_a_new_fixture_version_not_reposted_bytes(tmp_path):
+    import zipfile
+    selected = importlib.util.spec_from_file_location("maintenance_stamp_case", ROOT / "tests/fixtures/windows_maintenance_native.py")
+    module = importlib.util.module_from_spec(selected)
+    selected.loader.exec_module(module)
+    source, target = tmp_path / "source.whl", tmp_path / "fixture.whl"
+    info = "amplifier_unified-0.134.0.dist-info"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("amplifier_web/__init__.py", '__version__ = "0.134.0"\n')
+        archive.writestr("amplifier_web/release-source.json", json.dumps({"version": "0.134.0", "revision": "a" * 40}))
+        archive.writestr(info + "/METADATA", "Name: amplifier-unified\nVersion: 0.134.0\n")
+        archive.writestr(info + "/RECORD", "")
+    original = source.read_bytes()
+    module.stamp_wheel(source, target, "b" * 40, "import explicit_fixture_selection\n")
+    assert source.read_bytes() == original
+    with zipfile.ZipFile(target) as archive:
+        assert all(not name.startswith(info) for name in archive.namelist())
+        assert '0.999.0' in archive.read("amplifier_web/__init__.py").decode()
+        assert json.loads(archive.read("amplifier_web/release-source.json")) == {
+            "version": "0.999.0", "revision": "b" * 40}
+        assert "Version: 0.999.0\n" in archive.read("amplifier_unified-0.999.0.dist-info/METADATA").decode()
+        assert archive.read("w8_selected_maintenance.pth") == b"import explicit_fixture_selection\n"

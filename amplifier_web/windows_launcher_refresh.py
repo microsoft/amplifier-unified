@@ -38,6 +38,7 @@ import shutil
 import sys
 import time
 import tomllib
+import uuid
 
 RECORD = "launcher-refresh.json"
 JOURNAL = "launcher-refresh-journal.json"
@@ -474,6 +475,8 @@ async def _run(service, home, wait, process, *, request=None):
                "entries": {str(path): _digest(path) for path in selected["entries"]},
                "unused": str(_free(selected["store"] / "launcher-not-used")),
                "wheel": None if wheel.exists() else str(wheel)}
+    if getattr(service, "intent", None) is not None:
+        journal["ownerIntent"] = service.intent
     # Everything that a rollback needs is saved before the first effect. If this
     # process is ended, the next run puts the previous state back from it.
     _write(home, _services(home) / JOURNAL, json.dumps(journal))
@@ -677,6 +680,10 @@ async def _undo(service, home, journal, wait, *, earlier=False):
                     elif _current(root / name) != raw:
                         await _settled(_write, root, root / name, raw)
                 if previous.exists():
+                    if getattr(service, "intent", None) is not None:
+                        from .windows_service_lifetime import protocol
+                        if not protocol(previous):
+                            raise Refused("This earlier program cannot keep your Stop choice. It was not restored.")
                     if prefix.exists():
                         await _move(prefix, unused)
                     await _move(previous, prefix)
@@ -967,6 +974,89 @@ async def automatic(home, request_id, *, service, wait=180, process=None,
     return result
 
 
+def _resume_binding(spec):
+    from .application_generations import active, bootstrap_identity
+    from .windows_app_recovery import pointer
+    return {"launcher": bootstrap_identity(Path(spec.python).parent.parent),
+            "app": pointer(active(spec.data_dir))}
+
+
+def _resume_owner():
+    from .windows_task_runtime import process
+    with process(os.getpid()) as actual:
+        if not actual or actual["exited"]():
+            raise Refused("Amplifier could not check the program that starts it.")
+        return {key: actual[key] for key in ("pid", "created", "image")}
+
+
+def arm_resume(spec, intent):
+    """Existing refresh owner arms one main entry. A tick never calls this."""
+    from . import windows_service_lifetime as life
+    with life.store(spec, create=False) as pinned:
+        choice = life.read(pinned, spec)
+        if choice["stopped"] or choice["intent"] != intent:
+            return False
+        journal, request = unfinished(spec.data_dir), read_json(spec.data_dir, REQUEST)
+        name, value = ((JOURNAL, journal) if journal is not None else (REQUEST, request))
+        if value is None or name == REQUEST and value.get("status") != "open":
+            return True  # No refresh hold remains. Ordinary internal admission.
+        if value.get("registration") != spec.registration_id or value.get("ownerIntent") != intent:
+            return False
+        if not life.protocol(Path(spec.python).parent.parent):
+            raise Refused("This earlier program cannot keep your Stop choice. Amplifier was not started.")
+        write_json(spec.data_dir, name, {**value, "resume": {
+            "id": uuid.uuid4().hex, "intent": intent, "binding": _resume_binding(spec), "owner": None}})
+        return True
+
+
+def claim_resume(spec):
+    """Only main entry claims, once; the recovery checker has no such path."""
+    from . import windows_service_lifetime as life
+    if not life.enrolled(spec):
+        return None
+    with life.store(spec, writing=False) as pinned:
+        if life.read(pinned, spec)["stopped"]:
+            return None
+    if not any((read_json(spec.data_dir, name) or {}).get("resume") for name in (JOURNAL, REQUEST)):
+        return None
+    with life.store(spec, create=False) as pinned:
+        choice = life.read(pinned, spec)
+        for name in (JOURNAL, REQUEST):
+            value = read_json(spec.data_dir, name)
+            resume = value.get("resume") if value else None
+            if (not resume or resume.get("owner") is not None or choice["stopped"]
+                    or value.get("registration") != spec.registration_id
+                    or value.get("ownerIntent") != choice["intent"]
+                    or resume.get("intent") != choice["intent"]
+                    or resume.get("binding") != _resume_binding(spec)
+                    or name == JOURNAL and value.get("done")
+                    or name == REQUEST and value.get("status") != "open"):
+                continue
+            claimed = {**resume, "owner": _resume_owner()}
+            write_json(spec.data_dir, name, {**value, "resume": claimed})
+            return {"name": name, "resume": claimed}
+    return None
+
+
+def resume_current(spec, ticket):
+    if not isinstance(ticket, dict) or ticket.get("name") not in {JOURNAL, REQUEST}:
+        return False
+    value = read_json(spec.data_dir, ticket["name"])
+    if not value or value.get("registration") != spec.registration_id:
+        return False
+    resume = ticket.get("resume") or {}
+    journal, request = unfinished(spec.data_dir), read_json(spec.data_dir, REQUEST)
+    for other in (journal, request if request and request.get("status") == "open" else None):
+        if other and (other.get("registration") != spec.registration_id
+                      or other.get("ownerIntent") != resume.get("intent")):
+            return False
+    if journal and journal.get("request") and request and journal["request"] != request.get("id"):
+        return False
+    return (value.get("resume") == resume and resume.get("owner") == _resume_owner()
+            and resume.get("binding") == _resume_binding(spec)
+            and value.get("ownerIntent") == resume.get("intent"))
+
+
 class TaskService:
     """The owned start-at-sign-in task: where the launcher is, and how the app stops and starts."""
 
@@ -981,6 +1071,12 @@ class TaskService:
         self.launcher = Path(spec.python).parent.parent
         self.tool_path, self.launch_roots = spec.tool_path, dict(spec.launch_roots)
         self.github_access = spec.github_access
+        from .windows_service_lifetime import capture, enrolled
+        self.intent = None
+        if enrolled(spec):
+            journal, request = unfinished(self.home), read_json(self.home, REQUEST)
+            saved = journal if journal is not None else request if request and request.get("status") == "open" else None
+            self.intent = saved.get("ownerIntent", "") if saved is not None else capture(spec)
 
     def running(self):
         value, spec = self._service._read(self.home)
@@ -1028,6 +1124,12 @@ class TaskService:
         self._service._stop(value, spec, expected=run)
 
     def start(self):
+        if getattr(self, "intent", None) is not None:
+            from .windows_service_lifetime import allowed
+            if not self.intent or not allowed(self.spec, self.intent, exact=True):
+                return False
+            if not arm_resume(self.spec, self.intent):
+                return False
         self._service.command("start", self.home, internal=True)
 
     async def ready(self, wait):

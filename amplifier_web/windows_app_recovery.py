@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import time
@@ -28,7 +29,9 @@ def _validate(value, spec):
     from .app_component_graph import validate_graph
     from .app_updates import validated_extras
     from .windows_task_runtime import restart_record
-    if (not isinstance(value, dict) or set(value) != FIELDS
+    if (not isinstance(value, dict) or set(value) - {"ownerIntent"} != FIELDS
+            or "ownerIntent" in value and (not isinstance(value["ownerIntent"], str)
+                or not re.fullmatch("[a-f0-9]{32}", value["ownerIntent"]))
             or type(value["schema"]) is not int or value["schema"] != 1
             or value["registration"] != spec.registration_id
             or not isinstance(value["status"], str)
@@ -43,7 +46,6 @@ def _validate(value, spec):
     restart_record(value["restart"], spec.registration_id)
     graph = validate_graph(value["graph"])
     from .update_readiness import valid_target
-    import re
     identity = value["identity"]
     if (not valid_target({**identity, "attemptId": value["restart"]["target"]["attemptId"]})
             or not isinstance(identity["instanceId"], str) or not identity["instanceId"]
@@ -98,10 +100,14 @@ def prepare(spec, restart, recovery):
             or promoted["bootstrap"] != recovery["bootstrap"]
             or promoted.get("previous") != immediate_previous):
         raise ValueError("The old application recovery binding changed.")
+    from .windows_service_lifetime import capture
+    intent = capture(spec)
+    if intent == "":
+        raise ValueError("Amplifier stays stopped until you start it.")
     return _write(spec, {"schema": 1, "registration": spec.registration_id,
         "restart": restart, "promoted": pointer(promoted), "previous": pointer(recovery["pointer"]),
         **{key: recovery[key] for key in ("bootstrap", "installation", "identity", "graph", "extras", "artifact")},
-        "status": "prepared"})
+        "status": "prepared", **({"ownerIntent": intent} if intent is not None else {})})
 
 
 def _target(home, value):

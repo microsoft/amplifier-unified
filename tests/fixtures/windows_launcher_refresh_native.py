@@ -148,6 +148,7 @@ class Service:
         self.tool_path = os.environ["PATH"]
         self.launch_roots = {"UV_TOOL_BIN_DIR": str(root / "tool-bin")}
         self.github_access, self.up, self.results, self.events = "anonymous", True, list(ready), []
+        self.intent = None  # This older-command regression does not enroll recovery.
         # The task's registration ID. The same for every stand-in of this
         # installation: a journal of another registration is never used.
         self.registration = registration

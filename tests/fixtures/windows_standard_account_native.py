@@ -85,6 +85,7 @@ FILES = ("tests/fixtures/windows_standard_account_native.py", "tests/fixtures/wi
          "tests/fixtures/windows_lifetime_cost.py",
          "tests/fixtures/windows_scheduler_rights.py",
          "tests/fixtures/windows_recovery_removal.py",
+         "tests/fixtures/windows_maintenance_native.py", "tests/fixtures/windows_selected_maintenance.py",
          "amplifier_web/windows_files.py")
 # One line for each step. FIRST runs after the first sign-in, SECOND after the
 # sign-out and the new sign-in.
@@ -1281,6 +1282,10 @@ def run():
         report["schedulerFirst"] = in_session(
             sid, first["python"], "scheduler-first", stage, exchange, timeout=600)
         print("Standard-user Scheduler first: " + json.dumps(report["schedulerFirst"]), flush=True)
+        report["stage"] = "the selected app update and launcher refresh"
+        report["maintenance"] = in_session(
+            sid, prepared["python"], "maintenance", stage, exchange, timeout=30 * 60)
+        print("Selected maintenance: " + json.dumps(report["maintenance"]), flush=True)
 
         report["stage"] = "the sign-out"
         need(sign_out(name, viewer), "Windows still lists a desktop session of the user after the sign-out")
@@ -2970,6 +2975,21 @@ def standard(stage, exchange, phase):
     account = json.loads(content.decode("utf-8"))
     token = token_facts()
     admit_standard(account, token, owner, changeable or read_protected(record.parent, folder=True)[2])
+    if phase == "maintenance":
+        # Independent prepared Python, outside the stable launcher being replaced.
+        root = installation_folder()
+        sys.path.insert(0, str(root / "tools/amplifier-unified/Lib/site-packages"))
+        try:
+            helper = load("selected_maintenance_native", stage / "tests/fixtures/windows_maintenance_native.py")
+            again = load("selected_maintenance_again", stage / "tests/fixtures/windows_start_again_native.py")
+            prepared = read_json(stage / "prepared.json")
+            result = {"finished": True, **helper.run(stage, root, prepared, again)}
+        except Exception as error:
+            import traceback
+            result = {"finished": True, "errorType": type(error).__name__,
+                      "error": traceback.format_exc()[-12000:]}
+        (exchange / "maintenance.json").write_text(json.dumps(result), encoding="utf-8")
+        return "error" not in result
     if phase in {"scheduler-first", "scheduler-second"}:
         try:
             probe = load("standard_scheduler_probe", stage / "tests/fixtures/windows_scheduler_rights.py")
@@ -2994,7 +3014,7 @@ if __name__ == "__main__":
     parser.add_argument("--stage")
     parser.add_argument("--exchange")
     parser.add_argument("--phase", choices=("first", "journey", "certificate", "second", "third",
-                                          "scheduler-first", "scheduler-second"))
+                                          "scheduler-first", "scheduler-second", "maintenance"))
     args = parser.parse_args()
     if args.operation == "standard":
         raise SystemExit(0 if standard(args.stage, args.exchange, args.phase) else 1)
