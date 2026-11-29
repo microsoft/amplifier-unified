@@ -11,10 +11,19 @@ from pathlib import Path
 import traceback
 import uuid
 
-assert os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true"
-assert os.environ.get("USERNAME", "").lower().startswith("amp-std-")
+assert os.name == "nt"
+# Scheduler actions run in the new user's environment, not the runner agent's
+# environment. Reuse the protected-account admission, as every other user
+# phase does; do not infer hosted scope from an inherited environment variable.
+from windows_standard_account_native import read_protected, token_facts, admit_standard
+record = Path(__file__).parents[2] / "account.json"
+content, owner, changeable = read_protected(record)
+account = json.loads(content)
+admit_standard(account, token_facts(), owner, changeable or read_protected(record.parent, folder=True)[2])
 from amplifier_web import windows_service_lifetime as lifetime
 lifetime.SELECTED = True
+loaded = Path(os.environ["LOCALAPPDATA"]) / "Amplifier/app/config/services/w8-maintenance.loaded"
+loaded.write_text("protected standard-user admission passed", encoding="utf-8")
 
 from amplifier_web import updates, app_updates, app_release_artifacts as artifacts
 from amplifier_web import windows_launcher_follow as follow

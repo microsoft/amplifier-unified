@@ -83,6 +83,8 @@ def run(stage, root, prepared, again):
     site = Path(main.python).parent.parent / "Lib/site-packages"
     (site / "w8_selected_maintenance.pth").write_text(seam, encoding="utf-8")
     service.command("restart", home)
+    wait(lambda: manifest.with_suffix(".loaded").is_file(), bool, 45,
+         "selected fixture startup did not pass protected-account admission")
 
     def accepted():
         error = manifest.with_suffix(".error")

@@ -3701,3 +3701,11 @@ def test_dplus_probe_does_not_repair_or_disable_main_or_count_as_native_acceptan
     assert "call(\"main\", \"replace\"" not in source
     assert "PT5M" in source and "330" in source
     assert "two same-SID desktop sign-ins not measured" in source
+
+
+def test_selected_maintenance_seam_uses_protected_account_not_runner_environment():
+    source = (ROOT / "tests/fixtures/windows_selected_maintenance.py").read_text()
+    assert "admit_standard(account, token_facts(), owner, changeable" in source
+    assert "read_protected(record)" in source and 'record.parent, folder=True' in source
+    assert 'os.environ.get("GITHUB_ACTIONS")' not in source
+    assert source.index("admit_standard(account") < source.index("lifetime.SELECTED = True")
