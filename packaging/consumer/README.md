@@ -1,5 +1,54 @@
 # Complete host payload build inputs
 
+## Native build matrix
+
+`.github/workflows/consumer-host-candidates.yml` consumes the **original**
+`release-distributions` and `host-source-resolution` artifacts from the ordinary
+application build. A reusable invocation supplies its exact stamped `source`;
+a manual invocation can also supply the producing `application_run_id`. With
+no prior run, candidate preparation invokes the normal dependency qualifier,
+client verifier, source-stamp owner, wheel builder and distribution verifier.
+This creates a private candidate without publishing or changing an installed
+host. An artifact-reuse invocation never rebuilds or relabels the selected wheel. It can be invoked from the normal release after its preparation
+job once native qualification is ready to become a required gate.
+
+The first job collects the real Work profile once and freezes every authored
+source selector to its observed commit. Native macOS ARM64/Intel, Windows
+ARM64/x64 and Linux ARM64/x64 jobs use that same frozen receipt. Unknown authored
+selectors fail before resolution instead of silently following another branch
+head. Linux payloads are also the WSL payload inputs; a Linux archive build does
+not establish WSL service, Windows companion or browser-trust acceptance.
+
+`scripts/build_consumer_candidate.py` coordinates the existing build owners. It
+checks the app source stamp and the qualified host graph, prepares one isolated
+collector, materializes native wheels, builds the private interpreter and seals
+the canonical archive. The artifacts retain exact producer inputs, native lock,
+wheel acquisition receipts and archive hashes. Windows x64 additionally invokes
+the existing `build-packaged` native producer; its current ARM64 native setup
+wrapper is not implemented, so ARM64 produces a host archive only.
+
+Mac runtime files are signed **before** immutable inventory and archive sealing.
+`--mac-signing-identity` names the identity already available to the native build
+owner; `-` means explicit ad-hoc candidate signing. `consumer_codesign.py` signs
+only the private Python tree, preserves source snapshots, updates transformed
+wheel RECORD entries and records original/signed hashes. Original wheel hashes
+remain in the build inputs. The Python executable permits user-installed native
+modules and callback-generated code so the normal extension path stays usable.
+The candidate workflow uses ad-hoc signing and makes no Developer ID,
+notarization, browser-trust or native first-chat claim. Full native composition
+must sign/notarize its outer app separately without rewriting the sealed host
+ZIP. First-chat, install/update/rollback and networking evidence remain separate
+qualification receipts, not flags inferred from a successful build.
+
+The Linux matrix invokes `tests/fixtures/consumer_first_chat.py` with the built
+payload's private interpreter inside a new kernel network namespace containing
+only loopback. It creates a real Work session and worker, loads the standard
+OpenAI provider, completes one turn against a synthetic loopback inference
+server, waits for worker shutdown, and rechecks the complete payload inventory.
+Its result explicitly identifies synthetic inference; it is dependency and
+worker-path acceptance, not live-provider behavior. macOS/Windows native first
+chat and WSL integration need their separate platform isolation and acceptance.
+
 ## One archive for standalone and full native downloads
 
 After the native payload is signed where required and its inventory is final,

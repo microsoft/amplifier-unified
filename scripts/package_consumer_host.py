@@ -258,7 +258,7 @@ def record_wheel_provenance(site_packages: Path, wheels: dict[str, Wheel]) -> No
 def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
           source_bindings: Path, source: str, target: str, cache: Path,
           output: Path, uv: str = "uv", runtime_sources: Path | None = None,
-          features: list[str] | None = None) -> dict:
+          features: list[str] | None = None, mac_signing_identity: str | None = None) -> dict:
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from amplifier_web.app_optional_features import OPTIONAL_EXTRAS
@@ -273,6 +273,8 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
     )
     if target != native_target():
         raise ValueError("Build and qualify each payload on its native OS and architecture")
+    if mac_signing_identity is not None and not target.startswith("darwin-"):
+        raise ValueError("macOS runtime signing requires a native macOS target")
     if not re.fullmatch(r"[0-9a-f]{40}", source):
         raise ValueError("An exact app source commit is required")
     if output.exists() or output.is_symlink():
@@ -360,6 +362,12 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
         site_packages = payload / ("python/Lib/site-packages" if target.startswith("windows-")
                                    else "python/lib/python3.13/site-packages")
         record_wheel_provenance(site_packages, wheels)
+        signing = None
+        if mac_signing_identity is not None:
+            if str(ROOT / "scripts") not in sys.path:
+                sys.path.insert(0, str(ROOT / "scripts"))
+            from consumer_codesign import sign_runtime
+            signing = sign_runtime(payload, python=python, identity=mac_signing_identity)
         manifest = {"schema_version": 1, "product": "amplifier-unified", "version": str(app.version),
                     "source": stamp["revision"], "target": target, "python": python.relative_to(payload).as_posix(),
                     "features": features,
@@ -369,6 +377,8 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
                                      "wheels": [{"name": w.name, "version": str(w.version), "sha256": w.sha256}
                                                 for w in sorted(wheels.values(), key=lambda w: w.name)]},
                     "files": inventory(payload)}
+        if signing is not None:
+            manifest["build_inputs"]["signing"] = signing
         if runtime_descriptor is not None:
             runtime_descriptor["local_roots"] = ["python/Lib/site-packages" if target.startswith("windows-")
                                                  else "python/lib/python3.13/site-packages"]
@@ -393,6 +403,8 @@ def main() -> None:
     parser.add_argument("--uv", default="uv")
     parser.add_argument("--runtime-sources", type=Path,
                         help="Exact source snapshot/package selections for packaged first-chat preparation")
+    parser.add_argument("--mac-signing-identity",
+                        help="Sign native runtime before inventory; '-' is explicitly ad-hoc candidate signing")
     from amplifier_web.app_optional_features import OPTIONAL_EXTRAS
     parser.add_argument("--feature", dest="features", action="append", choices=sorted(OPTIONAL_EXTRAS),
                         help="Explicit packaged capability; transitive packages do not select optional features")
