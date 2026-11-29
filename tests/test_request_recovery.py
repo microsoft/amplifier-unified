@@ -129,7 +129,10 @@ def host(monkeypatch):
                                   get=lambda kind: {} if kind == 'tools' else None,
                                   register_capability=capabilities.__setitem__)
     install(coordinator)
-    monkeypatch.setattr('amplifier_web.request_recovery.asyncio.sleep', AsyncMock())
+    # Fake only recovery's delay. Mutating asyncio.sleep itself also advances
+    # this clock for the real orchestrator's independent tool-maintenance task.
+    monkeypatch.setattr('amplifier_web.request_recovery.asyncio',
+                        SimpleNamespace(sleep=AsyncMock(), timeout=asyncio.timeout))
     return coordinator
 
 
