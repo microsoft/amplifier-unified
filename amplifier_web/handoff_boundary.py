@@ -111,7 +111,8 @@ async def inspect(worker, request_id, cancel=False, *, update=False, configurati
             unregister = coordinator.hooks.register('orchestrator:goal_progress', finish_turn,
                 name='unified-checkout-boundary', priority=0)
             worker._handoff_boundary = {'id': request_id, 'unregister': unregister, 'update': continuing,
-                'hadGoal': bool(coordinator.session_state.get('goal'))}
+                'hadGoal': bool(coordinator.session_state.get('goal')),
+                'saveAndYield': bool(update and (expected or {}).get('saveAndYield'))}
             if update and (expected or {}).get('saveAndYield'):
                 async def request_yield(event, data):
                     marker = worker._handoff_boundary
@@ -138,6 +139,10 @@ async def inspect(worker, request_id, cancel=False, *, update=False, configurati
             from .handoff_drain import _freeze
             _freeze(worker)
         marker = worker._handoff_boundary
+        if marker.get('saveAndYield'):
+            from .handoff_maintenance import install, wake
+            install(worker, marker)
+            await wake(worker, marker)
         if arm_only:
             return {'ready': False, 'waitingFor': ['generation']}
         waiting = worker.waiting_for()

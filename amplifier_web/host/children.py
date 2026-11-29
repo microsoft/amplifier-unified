@@ -822,6 +822,12 @@ class Children:
             # also propagates itself for nested and resumed children.
             if install_access:
                 await install_access(coordinator)
+            # A previously admitted child may finish preparing after the
+            # parent's safe-update boundary was enrolled. Bind the same
+            # maintenance hint before its first model request.
+            maintenance_ready = getattr(self, 'maintenance_ready', None)
+            if maintenance_ready:
+                maintenance_ready(child)
             unregister = coordinator.hooks.register("orchestrator:complete", completed, name="unified-child-completion", priority=999)
             if ledger and parent_messages is not None:
                 # Recover evidence only after original history and admission

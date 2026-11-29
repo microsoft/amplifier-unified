@@ -1301,6 +1301,19 @@ on their next model request in the current turn. They yield through their guarde
 at a supported continuation boundary. Other turns, calls, and tools may finish.
 Stop and changes of task, input, placement, or access retain their usual precedence.
 
+The same maintenance boundary asks already-admitted children to save progress and
+return control at their next model request, including a child still preparing
+when the boundary was saved. A child must distinguish completed work from remaining
+work in its return; returning for maintenance does not complete its assignment.
+With loop-live's maintenance-wake capability, a parent parked in `live_job.wait`
+wakes once in its existing generation so it can receive the save-and-yield hint.
+This admits no new user input and neither cancels nor redispatches a delegate.
+Removing the boundary or Stop invalidates that wake and its hints. This remains
+cooperative: an already-running provider request or tool must settle, and a worker
+must return its progress. It is not a durable suspension/replay protocol or a
+fixed restart deadline. Older loop-live installations keep waiting normally until
+their existing work wakes them.
+
 After the first healthy restart the host checks its installed app dependencies.
 If any need updating, the same release is qualified again and restarted while
 the original work stays queued. Its selected package revisions must match both
