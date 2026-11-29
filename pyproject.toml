@@ -1,6 +1,6 @@
 [project]
 name = "amplifier-unified"
-version = "0.135.0"
+version = "0.135.1"
 description = "A local voice-first Amplifier workspace with a shared user and agent interface"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -140,7 +140,7 @@ dev = [
     "amplifier-module-context-simple @ git+https://github.com/microsoft/amplifier-module-context-simple@main",
     # Accepted ordinary-turn continuation source; provider stays on the existing locked
     # source shared with the optional decisions extra.
-    "amplifier-module-context-managed @ git+https://github.com/microsoft/amplifier-bundle-context-managed@b83eba795f807f2f5ad6ad06ec4e301a52ceebec#subdirectory=modules/context-managed",
+    "amplifier-module-context-managed @ git+https://github.com/microsoft/amplifier-bundle-context-managed@8432c0d047bd76e0511563454bf7f55d274e7061#subdirectory=modules/context-managed",
     "amplifier-module-provider-openai[native] @ git+https://github.com/microsoft/amplifier-module-provider-openai@main",
     # Subscription handoff requires a confirmed response from this adapter.
     "amplifier-module-provider-openai-chatgpt @ git+https://github.com/microsoft/amplifier-module-provider-openai-chatgpt@fdd6c1c8c186b2e9d655e327ec5f7d0e67ec0b2b",
@@ -162,7 +162,7 @@ dev = [
 work-media = [
     # Opt-in, offline ordinary-Work composition tests mount every declared
     # module. Keep these out of the host's production dependency set.
-    "amplifier-module-tool-transcript @ git+https://github.com/microsoft/amplifier-bundle-context-managed@b83eba795f807f2f5ad6ad06ec4e301a52ceebec#subdirectory=modules/tool-transcript",
+    "amplifier-module-tool-transcript @ git+https://github.com/microsoft/amplifier-bundle-context-managed@8432c0d047bd76e0511563454bf7f55d274e7061#subdirectory=modules/tool-transcript",
     "amplifier-module-tool-bash @ git+https://github.com/microsoft/amplifier-module-tool-bash@3ca72d04386d2035a4a0f163f1421fa39be8e02e",
     "amplifier-module-tool-web @ git+https://github.com/microsoft/amplifier-module-tool-web@2a58cf71f6f941f5b5ef28d59564f5d47af5f294",
     "amplifier-module-tool-search @ git+https://github.com/microsoft/amplifier-module-tool-search@ccd11795f6bb47853cfd1761b126f3b40d95a517",
