@@ -1660,9 +1660,11 @@ class RuntimeManager:
     async def _request_unlocked(self, sid, op, **args):
         return await self._reply(*await self._admit(sid, op, args), op=op, args=args)
 
-    async def _admit(self, sid, op, args):
+    async def _admit(self, sid, op, args, *, passive=False):
         if self._closed:
             raise RuntimeHostClosingError()
+        if passive and (op != 'dependencies' or args != {'contextMaintenance': True}):
+            raise ValueError('Passive admission is limited to context maintenance metadata.')
         # Handoff holds this same admission lock while releasing its writer.
         # The host fence persists until the durable execution-state commit, so
         # queued controls cannot resurrect the old checkout in the gap.
@@ -1672,7 +1674,9 @@ class RuntimeManager:
                 'task.pause', 'task.block', 'task.complete',
             }
         )
-        execution = self._check_execution(sid, allow_fenced=safe)
+        # The passive read has no execution authority and must not materialize
+        # saved placement/handoff records through the ordinary effect guard.
+        execution = None if passive else self._check_execution(sid, allow_fenced=safe)
         row = self.workers.get(sid)
         if not row or row["process"].returncode is not None:
             raise RuntimeError("Session is not running")
@@ -1718,6 +1722,13 @@ class RuntimeManager:
             row.get('sendInputs', {}).pop(identity, None)
             raise
         except BaseException as exc:
+            if passive:
+                # This exact metadata-only request cannot own work. A partial
+                # read write must not fence retirement after its caller leaves.
+                row["inflight"].discard(identity)
+                row["pending"].pop(identity, None)
+                future.cancel()
+                raise
             # A partial transport write has an unknown outcome. Keep the
             # in-flight fence until its reply or process exit, just like timeout.
             if op in {'retire', 'handoff.boundary'} and isinstance(exc, Exception):
@@ -2301,6 +2312,38 @@ class RuntimeManager:
             return {**result, 'sessionId': session_id, 'workerInstance': f"{row['process'].pid}:{row['started_at']}"}
         except (RuntimeError, TimeoutError):
             return {'status': 'unknown', 'sessionId': session_id, 'reason': 'Loaded-source inspection did not return. No work was started.'}
+
+    async def context_maintenance(self, session_id):
+        """Read one existing worker; do not enter lifecycle admission or execution."""
+        from .context_maintenance import TIMEOUT, unavailable
+        row = self.workers.get(session_id)
+        def ready():
+            return (row is not None and self.workers.get(session_id) is row and not self._closed
+                    and row['process'].returncode is None and row['ready'].done()
+                    and not row['ready'].cancelled() and row['ready'].exception() is None
+                    and not any(row.get(key) for key in ('closing', 'yielding', 'yielded', 'stop_task', 'retirement_task')))
+        if not ready():
+            return unavailable()
+        pending = None
+        try:
+            async with asyncio.timeout(TIMEOUT):
+                # _admission can schedule update retirement. A passive read
+                # takes only the same lock, never its lifecycle side effects.
+                async with self._locks.setdefault(session_id, asyncio.Lock()):
+                    if not ready():
+                        return unavailable('worker_changed')
+                    pending = await self._admit(session_id, 'dependencies', {'contextMaintenance': True}, passive=True)
+                result = await self._reply(*pending, op='dependencies', args={})
+            return result if ready() else unavailable('worker_changed')
+        except TimeoutError:
+            return unavailable('inspection_timeout')
+        except (RuntimeError, ValueError, OSError):
+            return unavailable('observation_failed')
+        finally:
+            if pending is not None:
+                # Unlike an effectful command, this read owns no generation or
+                # paid operation. Do not leave a busy fence on timeout/cancel.
+                pending[0]['inflight'].discard(pending[1])
 
     async def resource_access(self, session_id, paths):
         """Read a ready worker's current file policy without mounting anything."""

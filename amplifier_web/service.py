@@ -336,6 +336,8 @@ from .task_continuity import definitions as task_definitions
 ACTION_DEFINITIONS.update(task_definitions(schema, string))
 from .context_inspection_read import definitions as context_inspection_definitions
 ACTION_DEFINITIONS.update(context_inspection_definitions(schema, string))
+from .context_maintenance import definitions as context_maintenance_definitions
+ACTION_DEFINITIONS.update(context_maintenance_definitions(schema, string))
 from .coordination import definitions as coordination_definitions
 ACTION_DEFINITIONS.update(coordination_definitions())
 from .integration_evidence import definitions as integration_definitions
@@ -449,7 +451,7 @@ for _access, _actions in {
         "permissions.get", "providers.credentials", "providers.schema", "providers.list", "providers.decisionModels",
         "diagnostics.records", "task.get", "task.history", "task.detail", "task.receipt",
         "capacity.read", "modelCapacity.read", "question.list", "question.read",
-        "context.inspect",
+        "context.inspect", "context.maintenance.status",
         "schedule.list", "schedule.read", "schedule.overview", "session.plans", "storage.inspect", "workspace.deleteFilesPreview", "feedback.destination",
         "worktree.inspect", "worktree.list", "worktree.status", "worktree.check",
         "coordination.awareness", "coordination.intent.read",
@@ -2063,7 +2065,7 @@ class AppService:
         passive_task = action in {'task.get', 'task.history', 'task.detail', 'task.receipt'} or (
             action == 'runtime.control' and isinstance(args.get('operation'), str) and args['operation'] in
             {'task.get', 'task.history', 'task.detail', 'task.receipt'})
-        passive_metadata = passive_task or action.startswith('session.suggestion.') or action in {'assignment.brief', 'coordination.list', 'conversation.configuration'}
+        passive_metadata = passive_task or action.startswith('session.suggestion.') or action in {'assignment.brief', 'coordination.list', 'conversation.configuration', 'context.maintenance.status'}
         if action in {'workspace.environments.removal.read', 'workspace.environments.removal.list'}:
             # Exact retained IDs only. General alias resolution can refresh
             # history and admit a dormant owner before the passive read runs.
@@ -2521,6 +2523,11 @@ class AppService:
             if origin not in {'ui', 'user'} and args['sessionId'] != caller_session_id:
                 raise AppError('Context inspection must target the calling conversation.', 403)
             from .context_inspection_read import read
+            return {'accepted': True, 'result': await read(self, args)}
+        if action == 'context.maintenance.status':
+            if origin not in {'ui', 'user'} and args['sessionId'] != caller_session_id:
+                raise AppError('Context maintenance inspection must target the calling conversation.', 403)
+            from .context_maintenance import read
             return {'accepted': True, 'result': await read(self, args)}
         if action.startswith('task.'):
             if action == 'task.waitForUpdate' and origin not in {'ui', 'user'} and args['sessionId'] != caller_session_id:
@@ -6383,7 +6390,7 @@ class AppService:
                         revision=self.state['revision'], command_id=args.get('id'))
                 return domain_receipt(result, action=args['action'], session_id=session_id,
                                       revision=self.state['revision'])
-            if args['action'] in {'workspace.environments.removal.read', 'workspace.environments.removal.list', 'assignment.brief', 'conversation.configuration', 'instanceBranding.get'}:
+            if args['action'] in {'workspace.environments.removal.read', 'workspace.environments.removal.list', 'assignment.brief', 'conversation.configuration', 'instanceBranding.get', 'context.maintenance.status'}:
                 # Do not infer nativeProject, flush progress or build a snapshot:
                 # even _session(hydrate=False) admits dormant owners. Each passive
                 # action validates its own caller scope without runtime demand.
