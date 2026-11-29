@@ -2,6 +2,12 @@ name: Qualify disposable WSL boot and local HTTPS
 
 on:
   workflow_dispatch:
+  push:
+    branches: [feat/consumer-packaged-host-20261128]
+    paths:
+      - .github/workflows/consumer-wsl-acceptance.yml
+      - tests/fixtures/consumer_wsl_boot.py
+      - tests/test_consumer_wsl_boot.py
 
 permissions:
   contents: read
