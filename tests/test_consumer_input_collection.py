@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import json
+import io
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
+import zipfile
 from types import SimpleNamespace
+from contextlib import contextmanager
 
 import pytest
 from packaging.requirements import Requirement
@@ -19,6 +23,27 @@ from materialize_consumer_inputs import acquire_checkout, binding_inputs, downlo
 SHA = 'a' * 40
 URL = 'https://github.com/microsoft/example'
 URI = 'git+' + URL + '@main'
+
+
+@pytest.mark.asyncio
+async def test_collection_keeps_owner_context_through_async_preparation_and_restores_on_failure(monkeypatch):
+    import collect_consumer_inputs as module
+    events = []
+    @contextmanager
+    def owner():
+        events.append('enter')
+        try:
+            yield
+        finally:
+            events.append('restore')
+    async def prepare(**kwargs):
+        assert events == ['enter']
+        raise RuntimeError('preparation failed')
+    monkeypatch.setattr(module, 'collection_owner', owner)
+    monkeypatch.setattr(module, '_collect', prepare)
+    with pytest.raises(RuntimeError, match='preparation failed'):
+        await module.collect()
+    assert events == ['enter', 'restore']
 
 
 def test_uv_lock_git_identity_requires_commit_and_unambiguous_safe_path():
@@ -105,6 +130,60 @@ def test_cached_wheel_hash_is_verified_before_copy(tmp_path):
     (cache / 'demo-1.0-py3-none-any.whl').write_bytes(b'changed')
     with pytest.raises(ValueError, match='Cached wheel differs'):
         download_wheel(wheel_row(), output, cache)
+    assert not list(output.iterdir())
+
+
+def sdist_bytes(*, link=False):
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode='w:gz') as archive:
+        item = tarfile.TarInfo('demo-1.0/README')
+        if link:
+            item.type = tarfile.SYMTYPE; item.linkname = '/elsewhere'
+            archive.addfile(item)
+        else:
+            data = b'exact selected source'; item.size = len(data)
+            archive.addfile(item, io.BytesIO(data))
+    return stream.getvalue()
+
+
+def test_missing_native_wheel_is_built_from_hash_bound_source_only(tmp_path, monkeypatch):
+    import hashlib
+    import materialize_consumer_inputs as module
+    output = tmp_path / 'wheels'; output.mkdir()
+    data = sdist_bytes()
+    package = {'name': 'demo', 'version': '1.0', 'wheels': [],
+               'sdist': {'url': 'https://example.org/demo.tar.gz', 'hash': 'sha256:' + hashlib.sha256(data).hexdigest()}}
+    monkeypatch.setattr(module, 'urlopen', lambda *a, **k: io.BytesIO(data))
+    def build(command, **kwargs):
+        source = Path(command[-1])
+        assert (source / 'README').read_bytes() == b'exact selected source'
+        assert '--no-sources' in command
+        dest = Path(command[command.index('--out-dir') + 1]); dest.mkdir()
+        with zipfile.ZipFile(dest / 'demo-1.0-py3-none-any.whl', 'w') as wheel:
+            wheel.writestr('demo-1.0.dist-info/METADATA', 'Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n')
+            wheel.writestr('demo-1.0.dist-info/WHEEL', 'Wheel-Version: 1.0\nTag: py3-none-any\n')
+    monkeypatch.setattr(module.subprocess, 'run', build)
+    receipt = module.registry_input(package, output, 'uv')
+    assert receipt['acquisition']['sha256'] == hashlib.sha256(data).hexdigest()
+    assert receipt['sha256'] == sha256(receipt['path'])
+    package['name'] = 'amplifier-core'
+    with pytest.raises(ValueError, match='published native wheel'):
+        module.registry_input(package, output, 'uv')
+
+
+@pytest.mark.parametrize('changed', ['hash', 'link', 'url'])
+def test_native_source_build_rejects_unverified_archive_before_execution(tmp_path, monkeypatch, changed):
+    import hashlib
+    import materialize_consumer_inputs as module
+    output = tmp_path / 'wheels'; output.mkdir()
+    data = sdist_bytes(link=changed == 'link')
+    package = {'name': 'demo', 'version': '1.0', 'sdist': {
+        'url': 'https://token@example.org/demo.tar.gz' if changed == 'url' else 'https://example.org/demo.tar.gz',
+        'hash': 'sha256:' + ('0' * 64 if changed == 'hash' else hashlib.sha256(data).hexdigest())}}
+    monkeypatch.setattr(module, 'urlopen', lambda *a, **k: io.BytesIO(data))
+    monkeypatch.setattr(module.subprocess, 'run', lambda *a, **k: pytest.fail('Unverified input was executed'))
+    with pytest.raises(ValueError):
+        module.build_locked_sdist(package, output, 'uv')
     assert not list(output.iterdir())
 
 

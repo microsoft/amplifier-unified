@@ -171,7 +171,10 @@ def check_closure(wheels: dict[str, Wheel], roots: list[Requirement], bindings: 
             continue
         name = canonicalize_name(requirement.name)
         wheel = wheels.get(name)
-        if wheel is None or wheel.version not in requirement.specifier:
+        # Resolution already selected and hashed each wheel. Prerelease filtering
+        # is a resolver choice, not a reason to reject an exact Git build such as
+        # ui-use's 0.1.0.dev0 against its unconstrained direct requirement.
+        if wheel is None or not requirement.specifier.contains(wheel.version, prereleases=True):
             raise ValueError(f"Missing or incompatible wheel for {name}")
         if wheel.requires_python and Version(python_version) not in SpecifierSet(wheel.requires_python):
             raise ValueError(f"Private Python is incompatible with {name}")

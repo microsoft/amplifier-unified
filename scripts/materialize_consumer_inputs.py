@@ -20,6 +20,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+import zipfile
 from urllib.parse import unquote, urlsplit
 from urllib.request import urlopen
 
@@ -82,6 +83,78 @@ def download_wheel(package, output, cache=None):
             destination.unlink()
             raise ValueError('Downloaded wheel differs from lock: ' + filename)
     return {'path': str(destination), 'sha256': expected, 'acquisition': {'url': locked['url'], 'sha256': expected}}
+
+
+def build_locked_sdist(package, output, uv):
+    """Build a missing native wheel from the exact locked source, at build time.
+
+    Registry Core remains wheel-only. Build prerequisites belong to the native
+    release runner; the consumer payload receives the resulting wheel's bytes.
+    """
+    if canonicalize_name(package['name']) == 'amplifier-core':
+        raise ValueError('Core requires a published native wheel')
+    locked = package.get('sdist', {})
+    parsed = urlsplit(locked.get('url', ''))
+    if (parsed.scheme != 'https' or parsed.username or parsed.password or parsed.query or parsed.fragment
+            or not re.fullmatch('sha256:[a-f0-9]{64}', locked.get('hash', ''))):
+        raise ValueError('Native source builds require a credential-free HTTPS sdist with its locked SHA256')
+    with tempfile.TemporaryDirectory(prefix='.consumer-native-build-', dir=output.parent) as temporary:
+        root = Path(temporary)
+        artifact = root / 'source.archive'
+        with urlopen(locked['url'], timeout=120) as response, artifact.open('xb') as stream:
+            shutil.copyfileobj(response, stream)
+        if sha256(artifact) != locked['hash'][7:]:
+            raise ValueError('Native source archive differs from lock')
+        source = root / 'source'; source.mkdir()
+        if tarfile.is_tarfile(artifact):
+            with tarfile.open(artifact) as archive:
+                if any(not (member.isdir() or member.isfile()) for member in archive.getmembers()):
+                    raise ValueError('Native source archive contains links or special files')
+                archive.extractall(source, filter='data')
+        elif zipfile.is_zipfile(artifact):
+            with zipfile.ZipFile(artifact) as archive:
+                for member in archive.infolist():
+                    path = Path(member.filename)
+                    mode = member.external_attr >> 16
+                    if (path.is_absolute() or '\\' in member.filename or '..' in path.parts
+                            or (mode & 0o170000) not in (0, 0o040000, 0o100000)):
+                        raise ValueError('Native source archive contains unsafe paths or links')
+                archive.extractall(source)
+        else:
+            raise ValueError('Unsupported native source archive')
+        directories = list(source.iterdir())
+        if len(directories) != 1 or not directories[0].is_dir():
+            raise ValueError('Native source archive must have one source directory')
+        wheel_output = root / 'wheels'
+        subprocess.run([uv, '--no-config', '--no-python-downloads', 'build', '--wheel', '--no-sources',
+                        '--python', sys.executable, '--out-dir', str(wheel_output), str(directories[0])],
+                       check=True, cwd=root, env=build_environment(), stdout=sys.stderr)
+        wheels = list(wheel_output.glob('*.whl'))
+        if len(wheels) != 1:
+            raise ValueError('Native source build did not produce exactly one wheel')
+        wheel = read_wheel(wheels[0])
+        if wheel.name != canonicalize_name(package['name']) or str(wheel.version) != package['version']:
+            raise ValueError('Native source wheel does not match its locked identity')
+        _name, _version, _build, tags = parse_wheel_filename(wheel.path.name)
+        if not tags.intersection(sys_tags()):
+            raise ValueError('Native source build produced an incompatible wheel')
+        destination = output / wheel.path.name
+        if destination.exists():
+            raise ValueError('Conflicting native wheel artifact name')
+        shutil.copyfile(wheel.path, destination)
+    return {'path': str(destination), 'sha256': sha256(destination),
+            'acquisition': {'sdist': locked['url'], 'sha256': locked['hash'][7:],
+                            'builtFor': native_target(), 'python': sys.version.split()[0]}}
+
+
+def registry_input(package, output, uv, cache=None):
+    try:
+        native_wheel(package)
+    except ValueError as error:
+        if not str(error).startswith('No native prebuilt wheel in lock for '):
+            raise
+        return build_locked_sdist(package, output, uv)
+    return download_wheel(package, output, cache)
 
 
 def acquire_checkout(repository, revision, output, *, seed=None):
@@ -241,10 +314,8 @@ def materialize(*, project, output, uv='uv', wheel_cache=None, resolve=False):
                        check=True, cwd=project, env=build_environment(), stdout=sys.stderr)
     locked_digest = sha256(project / 'uv.lock')
     locked = tomllib.loads((project / 'uv.lock').read_text())
-    no_registry_builds = [arg for row in locked['package'] if 'registry' in row.get('source', {})
-                          for arg in ('--no-build-package', row['name'])]
     subprocess.run([*command, 'sync', '--locked', '--no-dev', '--no-install-project', '--no-editable',
-                    *no_registry_builds, '--project', str(project), '--python', sys.executable],
+                    '--no-build-package', 'amplifier-core', '--project', str(project), '--python', sys.executable],
                    check=True, cwd=project, env=build_environment(), stdout=sys.stderr)
     if sha256(project / 'uv.lock') != locked_digest:
         raise ValueError('Locked preparation changed the resolution')
@@ -275,7 +346,7 @@ print(json.dumps(rows))'''
     for package in packages:
         name = canonicalize_name(package['name'])
         if 'registry' in package['source']:
-            receipts[name] = download_wheel(package, wheelhouse, wheel_cache)
+            receipts[name] = registry_input(package, wheelhouse, tool, wheel_cache)
         else:
             spec = git_spec(package['source']['git'])
             receipts[name] = build_git_wheel(package, checkout(spec['url'], spec['revision']), wheelhouse, tool)

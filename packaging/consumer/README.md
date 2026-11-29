@@ -138,9 +138,13 @@ indexes; installed consumers do not perform this acquisition.
    `pip==26.3`); they must also appear in the final wheel inventory.
 3. Materialize the project. `--resolve` explicitly permits a new build-time lock
    resolution; omit it to require the existing lock unchanged. Ordinary uv
-   prepares a disposable build environment from that lock. Registry inputs must
-   have native prebuilt wheels and matching SHA256 values; no registry sdist
-   fallback is allowed. Git packages build from clean exports of exact commits.
+   prepares a disposable build environment from that lock. Registry inputs use
+   native prebuilt wheels with matching SHA256 values when available. A missing
+   native wheel is built on the release runner from the lock's exact source
+   archive, recording its SHA256 and the resulting wheel's SHA256. Core stays
+   wheel-only. Native build prerequisites belong to the release runner; consumer
+   devices need no compiler or source build. Git packages build from clean
+   exports of exact commits.
    Reusable `--wheel-cache` content is copied only after its hash matches the
    selected lock. No consumer or shared application environment is changed.
 

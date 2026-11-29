@@ -12,6 +12,7 @@ import argparse
 import asyncio
 from contextlib import contextmanager
 import hashlib
+import importlib.util
 import importlib.metadata
 import json
 import os
@@ -118,7 +119,33 @@ def observe_sources(overrides, records, *, frozen=False):
         SimpleSourceResolver.resolve = original
 
 
-async def collect(*, app_wheel, source, target, output, profile='work', overrides=None, frozen=False):
+@contextmanager
+def collection_owner():
+    """Create hosted Windows build state with the CI token user's ownership.
+
+    Elevated runners otherwise inherit the Administrators group as owner. Use
+    the existing hosted-native fixture's process-scoped owner context; never
+    repair an existing directory or weaken the product's private-file checks.
+    Normal local build processes keep their ordinary ownership unchanged.
+    """
+    if sys.platform != 'win32' or os.environ.get('GITHUB_ACTIONS') != 'true':
+        yield
+        return
+    path = Path(__file__).resolve().parents[1] / 'tests/fixtures/manual_app_handoff_native.py'
+    spec = importlib.util.spec_from_file_location('consumer_collection_windows_owner', path)
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    helper.require_ci()
+    with helper.token_user_default_owner():
+        yield
+
+
+async def collect(**kwargs):
+    with collection_owner():
+        return await _collect(**kwargs)
+
+
+async def _collect(*, app_wheel, source, target, output, profile='work', overrides=None, frozen=False):
     import amplifier_web
     from amplifier_web.app_release_artifacts import validate_stamp
     from amplifier_web.host.config import load_config

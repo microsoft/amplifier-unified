@@ -55,6 +55,17 @@ def test_missing_transitive_dependency_and_incompatible_selection_are_rejected(t
         check(selections(app, helper))
 
 
+def test_selected_git_prerelease_satisfies_unconstrained_requirements_but_not_bounds(tmp_path):
+    url = 'git+https://github.com/example/worker@main'
+    worker = wheel(tmp_path, 'worker', version='0.1.0.dev0')
+    app = wheel(tmp_path, 'app', requires=['worker @ ' + url])
+    binding = {url: {'wheel_sha256': builder.digest(worker), 'resolved_commit': 'a' * 40}}
+    check(selections(app, worker), ['worker'], binding)
+    check(selections(app, worker), ['worker<0.2'], binding)
+    with pytest.raises(ValueError, match='worker'):
+        check(selections(app, worker), ['worker>=0.1'], binding)
+
+
 def test_extra_and_platform_dependencies_are_checked(tmp_path):
     app = wheel(tmp_path, "app", requires=['worker; extra == "work"', 'absent; sys_platform == "nonexistent"'], extras=["work"])
     check(selections(app))
