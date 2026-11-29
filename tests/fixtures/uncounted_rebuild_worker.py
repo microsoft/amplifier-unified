@@ -30,7 +30,10 @@ def forbid_network():
     def local_sdk(*args, **kwargs):
         kwargs['base_url'] = 'http://127.0.0.1:9/v1'
         return constructor(*args, **kwargs)
-    openai.AsyncOpenAI = local_sdk
+    # 'exact' keeps the standard address, which has an exact size counter. Its
+    # requests still end at the fixture's mock transport; sockets stay forbidden.
+    if sys.argv[2] != 'exact':
+        openai.AsyncOpenAI = local_sdk
 
 
 class RebuildWorker(Worker):
@@ -65,10 +68,11 @@ class RebuildWorker(Worker):
                 assert json.dumps(messages) != json.dumps(original)
             self.fixture = ordinary_recovery_case(self.directory / 'native', self.wire, messages,
                 live=True, selection=config.get('selection') or A,
-                provider_config={'base_url': 'http://127.0.0.1:9/v1'})
+                provider_config=None if self.mode == 'exact' else {'base_url': 'http://127.0.0.1:9/v1'})
             self.case = await self.fixture.__aenter__()
             case = self.case
-            case.raw.request_budget = None
+            if self.mode != 'exact':
+                case.raw.request_budget = None
             case.raw.supports_native_compaction = lambda: False
             self.session, self.runtime, self.controls = case.session, case.runtime, case.controls
             self.activation_gate, self.activation = case.gate, case.activation
@@ -93,7 +97,7 @@ class RebuildWorker(Worker):
                 summary = (request.url.path.endswith('/responses') and not body.get('tools')
                            and 'Prepare a factual continuation note' in str(body.get('instructions')))
                 journal = case.adapter.recovery_path
-                if summary and journal.exists():
+                if summary and journal.exists() and self.mode != 'exact':
                     record = json.loads(journal.read_text())
                     current = record['attempts'][record['current']]
                     assert current['calls'][-1]['state'] == 'reserved'

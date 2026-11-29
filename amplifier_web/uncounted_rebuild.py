@@ -51,10 +51,12 @@ async def open_rebuild(host, *, provider, summarizer, through, policy):
     Incompatible records stay in the same journal, marked as set aside.
     """
     context = host.coordinator.get("context")
-    record = host._recovery_record()
     if (host._transition is None or host._foreign_rejection or context.summary is not None
             or callable(getattr(provider, "request_budget", None)) or provider is not host._provider()):
         return None
+    # Read the journal only for work that this path owns. An ordinary chat
+    # must not fail because a journal that it never uses cannot be read.
+    record = host._recovery_record()
     if summarizer is not provider:
         raise ContextRecoveryError("transition_persistence_required")
     if host._pending_busy or host._recovery_busy:
@@ -66,6 +68,14 @@ async def open_rebuild(host, *, provider, summarizer, through, policy):
     require_mounted_binding(host.coordinator, host._identity["provider"], foreground["connection"])
     messages = await _guarded(check, host.coordinator.get_capability("context.history"))
     epoch = await _guarded(check, host._interruption_revision)
+    identity = foreground["inputId"]
+
+    def admitted(own=None):
+        # One allowance per message, across every saved rebuild of this chat.
+        return any(row is not own and isinstance(row, dict) and "uncountedVersion" in row
+                   and isinstance(row.get("admissions"), dict) and identity in row["admissions"]
+                   for row in host._journal["attempts"].values())
+
     if record and "uncountedVersion" in record:
         try:
             validate(record)
@@ -82,7 +92,7 @@ async def open_rebuild(host, *, provider, summarizer, through, policy):
         except (ValueError, TypeError, KeyError, AttributeError):
             compatible = False
         if not compatible:
-            if (record.get("foreground") or {}).get("inputId") == foreground["inputId"]:
+            if admitted() or (record.get("foreground") or {}).get("inputId") == identity:
                 raise ContextRecoveryError("uncounted_rebuild_changed")
             record["setAside"] = True
             record = None
@@ -91,6 +101,9 @@ async def open_rebuild(host, *, provider, summarizer, through, policy):
     else:
         record = None
     host._check_other_recovery_ownership(record)
+    if identity not in (record or {}).get("admissions", ()) and admitted(record):
+        # A replaced or other record must not renew this message's allowance.
+        raise ContextRecoveryError("uncounted_rebuild_changed")
     if record is None:
         if type(through) is not int or not 0 < through <= len(messages):
             raise ContextRecoveryError("recovery_source_changed")
@@ -108,7 +121,6 @@ async def open_rebuild(host, *, provider, summarizer, through, policy):
     maximum = context.config.get("summary_max_calls", 16)
     if type(maximum) is not int or maximum < 1:
         raise ContextRecoveryError("transition_budget_unavailable")
-    identity = foreground["inputId"]
     record["admissions"].setdefault(identity, {"maxCalls": maximum})
     record.update(foreground=foreground, interruptionRevision=epoch, state="failed")
     host._check_transition_file(record)

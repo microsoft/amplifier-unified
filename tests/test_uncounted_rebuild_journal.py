@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 import socket
+from types import SimpleNamespace
 
 import pytest
 from amplifier_web.runtime import RuntimeManager
@@ -368,3 +369,137 @@ async def test_ordinary_no_transition_has_same_calls_and_files_with_or_without_c
                             wire.effects, wire.unknown_invocations))
             assert not case.adapter.recovery_path.exists()
     assert results[0] == results[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('journal', [
+    '{not json at all',
+    json.dumps({'version': 99, 'current': 'n1', 'attempts': {'n1': {'commandId': 'n1', 'state': 'committed'}}})])
+async def test_ordinary_chat_does_not_read_a_journal_that_it_cannot_use(tmp_path, journal):
+    """No model change: an unreadable journal file changes nothing."""
+    require_journal_context()
+    from test_context_continuity import ordinary_recovery_case, RecoveryWire, append_recovery_evidence
+    results = []
+    for enabled in (False, True):
+        wire = RecoveryWire()
+        async with ordinary_recovery_case(tmp_path / str(enabled), wire,
+                provider_config={'base_url': 'http://127.0.0.1:9/v1'}) as case:
+            case.raw.request_budget = None
+            case.raw.supports_native_compaction = lambda: False
+            if not enabled:
+                case.session.coordinator.register_capability('context.summary_journal', None)
+            case.adapter.recovery_path.parent.mkdir(parents=True, exist_ok=True)
+            case.adapter.recovery_path.write_text(journal)
+            await case.session.execute('SEED-EFFECT: preserve ORBIT.')
+            await append_recovery_evidence(case.context, ['extra-' + str(i) for i in range(5)])
+            await case.session.execute('Continue with the same model.')
+            results.append(([digest(body) for body in wire.summaries],
+                            [digest(body) for body in wire.completions],
+                            wire.effects, wire.unknown_invocations))
+            assert case.adapter.recovery_path.read_text() == journal
+    assert results[0] == results[1] and results[1][0]
+
+
+def lifecycle(tmp_path, monkeypatch, input_ids):
+    """One chat on the real manager with real worker processes."""
+    for key in ('AMPLIFIER_WEB_HOME', 'AMPLIFIER_HOME', 'AMPLIFIER_SHARED_HOME', 'AMPLIFIER_WORKSPACES_HOME'):
+        monkeypatch.setenv(key, str(tmp_path / key))
+    monkeypatch.setenv('PYTHONDONTWRITEBYTECODE', '1')
+    fixture = Path(__file__).parent / 'fixtures' / 'uncounted_rebuild_worker.py'
+    case = SimpleNamespace(events=[], terminals=asyncio.Queue(), ended=asyncio.Queue(), session={
+        'id': 'ordinary-recovery', 'workspace': str(tmp_path), 'selection': copy.deepcopy(A),
+        'interruptionRevision': 0, 'modelConnectionKey': 'same-account'})
+    async def emit(kind, data):
+        case.events.append((kind, copy.deepcopy(data)))
+        if kind == 'runtime.modelSelectionApplied' and 'pendingModelSelection' in case.session:
+            case.session['selection'] = case.session.pop('pendingModelSelection')
+        if (kind == 'runtime.generation' and data.get('event') in {'generation.finished', 'generation.failed'}
+                and set(data.get('input_ids', [])) & input_ids):
+            case.terminals.put_nowait(data)
+        if kind == 'runtime.ended':
+            case.ended.put_nowait(data)
+    def manager(mode):
+        item = RuntimeManager(command=[sys.executable, '-B', str(fixture), str(tmp_path), mode], startup_timeout=30)
+        item.home = tmp_path / 'runtime-home'
+        item.retention.wake = lambda: None
+        return item
+    def requests():
+        path = tmp_path / 'requests.jsonl'
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    async def message(runtime, input_id, expected):
+        """Send one message. Return the summary calls that it caused."""
+        before = len(requests())
+        assert (await runtime.send(case.session, 'Continue with the selected model.', input_id, emit))['accepted']
+        terminal = await asyncio.wait_for(case.terminals.get(), 40)
+        assert terminal['event'] == expected, (input_id, case.events[-6:])
+        if expected == 'generation.failed':
+            await asyncio.wait_for(case.ended.get(), 20)
+        return sum(row['summary'] for row in requests()[before:])
+    def journal():
+        return json.loads((tmp_path / 'native' / 'context-recovery.json').read_text())
+    case.emit, case.manager, case.message, case.journal = emit, manager, message, journal
+    return case
+
+
+@pytest.mark.asyncio
+async def test_earlier_message_gets_no_second_allowance_after_other_records(tmp_path, monkeypatch):
+    """One allowance per message across every saved rebuild, also a set-aside one."""
+    require_journal_context()
+    case = lifecycle(tmp_path, monkeypatch, {'switch', 'rebuild', 'continue', 'fresh'})
+    runtime = case.manager('normal')
+    try:
+        await runtime.start(case.session, case.emit)
+        case.session['pendingModelSelection'] = copy.deepcopy(B)
+        await case.message(runtime, 'switch', 'generation.failed')
+        counts = []
+        # 'limit' allows 7 calls, the default policy 16, 'changed-policy' 15.
+        for mode, input_id, expected in [
+                ('limit', 'rebuild', 'generation.failed'),
+                ('before-second', 'continue', 'generation.failed'),
+                ('changed-policy', 'rebuild', 'generation.failed'),
+                ('normal', 'fresh', 'generation.finished')]:
+            await runtime.close()
+            runtime = case.manager(mode)
+            counts.append(await case.message(runtime, input_id, expected))
+        # The earlier message 'rebuild' buys nothing more; a new message goes on.
+        assert counts == [7, 1, 0, 11]
+        spent = {}
+        for row in case.journal()['attempts'].values():
+            for call in row['calls']:
+                for attempt in call['attempts']:
+                    spent[attempt['inputId']] = spent.get(attempt['inputId'], 0) + 1
+        assert spent == {'rebuild': 7, 'continue': 1, 'fresh': 11}
+        assert 'uncounted_rebuild_changed' in json.dumps([
+            payload for kind, payload in case.events if kind == 'runtime.error'])
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_connection_with_an_exact_counter_works_after_an_uncounted_rebuild(tmp_path, monkeypatch):
+    """Saved work for another model is set aside. It never fences the chat."""
+    require_journal_context()
+    case = lifecycle(tmp_path, monkeypatch, {'switch', 'rebuild', 'exact-1', 'exact-2', 'back'})
+    other = {**B, 'model': 'gpt-6.1-other'}
+    runtime = case.manager('normal')
+    try:
+        await runtime.start(case.session, case.emit)
+        case.session['pendingModelSelection'] = copy.deepcopy(B)
+        await case.message(runtime, 'switch', 'generation.failed')
+        await runtime.close()
+        runtime = case.manager('normal')
+        assert await case.message(runtime, 'rebuild', 'generation.finished') == 12
+        for input_id in ('exact-1', 'exact-2'):
+            await runtime.close()
+            runtime = case.manager('exact')
+            if input_id == 'exact-1':
+                case.session['pendingModelSelection'] = copy.deepcopy(other)
+            assert await case.message(runtime, input_id, 'generation.finished') == 0
+        rows = list(case.journal()['attempts'].values())
+        assert [bool(row.get('setAside')) for row in rows if 'uncountedVersion' in row] == [True]
+        await runtime.close()
+        runtime = case.manager('normal')
+        case.session['pendingModelSelection'] = copy.deepcopy(B)
+        assert await case.message(runtime, 'back', 'generation.finished') == 12
+    finally:
+        await runtime.close()

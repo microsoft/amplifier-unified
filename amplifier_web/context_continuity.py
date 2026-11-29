@@ -991,7 +991,10 @@ class ContextContinuity:
             await self.refresh_identity()
             if (self._accepted_record or record.get("sourceCheckpoint") or {}).get("identity") == self._identity:
                 return None
-            raise ContextRecoveryError("recovery_unreconciled")
+            # Saved work for another model or connection is set aside. It is
+            # not a fence: a connection with an exact counter works as before.
+            record["setAside"] = True
+            record = None
         historical_recovery = (record is not None and record.get("kind") != "model-transition"
                                and record["state"] not in {"pending", "committed"})
         policy = self.coordinator.get_capability("context.transition_policy")
