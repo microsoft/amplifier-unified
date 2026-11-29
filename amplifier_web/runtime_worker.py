@@ -1967,6 +1967,10 @@ class Worker:
             elif op in {"send", "retry"}:
                 from amplifier_module_loop_live.runtime import Input
                 from amplifier_web.message_interactions import prepare_input
+                if data.get('idle_only') and self.runtime.generation is not None and data['input_id'] not in self.runtime.accepted:
+                    publish({'op': 'reply', 'id': identity, 'result': {
+                        'accepted': False, 'effect': 'none', 'queueDeferred': True}})
+                    return
                 if data.get('configuration_if_idle') and self.runtime.generation is None and data['input_id'] not in self.runtime.accepted:
                     result = {'accepted': False, 'effect': 'none', 'configurationRequired': True}
                     publish({'op': 'reply', 'id': identity, 'result': result})
@@ -1977,6 +1981,10 @@ class Worker:
                 # and no "configuration applied" receipt is emitted.
                 epoch = self.stop_revision
                 text = await prepare_input(self.session.coordinator, data['text'], data.get('reply_context'), max_chars=self.runtime.max_input_chars)
+                if data.get('idle_only') and self.runtime.generation is not None and data['input_id'] not in self.runtime.accepted:
+                    publish({'op': 'reply', 'id': identity, 'result': {
+                        'accepted': False, 'effect': 'none', 'queueDeferred': True}})
+                    return
                 if (self.stop_revision != epoch or self.runtime.closed or self.runtime.stop_requested
                         or self.shutdown.is_set() or self.ownership.yielding):
                     publish({'op': 'reply', 'id': identity, 'result': {

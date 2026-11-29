@@ -398,6 +398,9 @@ from .patch_placement import definitions as patch_placement_definitions
 ACTION_DEFINITIONS.update(patch_placement_definitions(schema, string))
 from .next_message_configuration import definitions as next_message_definitions
 ACTION_DEFINITIONS.update(next_message_definitions(schema, string))
+from .message_queue import definitions as message_queue_definitions
+ACTION_DEFINITIONS.update(message_queue_definitions(schema, string))
+ACTION_DEFINITIONS['conversation.send'][1]['properties']['deliveryMode'] = {'enum': ['now', 'after_turn']}
 ACTION_DEFINITIONS['conversation.send'][1]['properties']['expectedConfigurationRevision'] = {'type': 'integer', 'minimum': 0}
 from .transition_allowance import MAX_ADDITIONAL_CALLS
 ACTION_DEFINITIONS['conversation.send'][1]['properties']['recoveryAllowance'] = schema({
@@ -2626,20 +2629,23 @@ class AppService:
             return {'accepted': True, 'result': result, **({'state': self.browser_state()} if include_state else {})}
         passive_configuration = action == 'bundle.preview' or (
             action == 'runtime.control' and args.get('operation') in {'configuration.catalog', 'provider.queueSelection'})
-        if not passive_configuration and action in {'question.answer', 'conversation.send', 'conversation.retry', 'conversation.delivery', 'worker.spawn', 'worker.message', 'worker.steer', 'worker.stop', 'call.start', 'message.edit', 'session.fork', 'session.recover', 'session.takeover', 'session.naming', 'runtime.control', 'configuration.inspect', 'configuration.apply', 'bundle.save', 'bundle.export', 'bundle.preview', 'bundle.switch', 'bundle.fork'}:
+        if not passive_configuration and action in {'question.answer', 'conversation.send', 'conversation.queue.sendNow', 'conversation.retry', 'conversation.delivery', 'worker.spawn', 'worker.message', 'worker.steer', 'worker.stop', 'call.start', 'message.edit', 'session.fork', 'session.recover', 'session.takeover', 'session.naming', 'runtime.control', 'configuration.inspect', 'configuration.apply', 'bundle.save', 'bundle.export', 'bundle.preview', 'bundle.switch', 'bundle.fork'}:
             sid = args.get('sessionId') or (args.get('id') if action in {'session.fork', 'session.recover', 'session.takeover', 'session.naming', 'configuration.inspect', 'configuration.apply'} else None) or self.state.get('selectedSessionId')
             if sid:
                 checked_session = sid
                 implicit_session = not (args.get('sessionId') or (args.get('id') if action in {'session.fork', 'session.recover', 'session.takeover', 'session.naming', 'configuration.inspect', 'configuration.apply'} else None))
                 try:
-                    with measure(self, 'input.history', session_id=sid) if action in {'conversation.send', 'conversation.retry'} else nullcontext():
-                        if action in {'conversation.send', 'conversation.retry'}:
+                    with measure(self, 'input.history', session_id=sid) if action in {'conversation.send', 'conversation.retry', 'conversation.queue.sendNow'} else nullcontext():
+                        if action in {'conversation.send', 'conversation.retry', 'conversation.queue.sendNow'}:
                             await self.history.ensure_loaded(sid, hydrate=False)
                         else:
                             await self.history.ensure_loaded(sid)
                 except ValueError as exc:
                     raise AppError(str(exc), 409) from None
-                if action in {'conversation.send','conversation.retry','worker.spawn','call.start','runtime.control','configuration.inspect','configuration.apply','bundle.save','bundle.export','bundle.preview','bundle.switch','bundle.fork'}:
+                from .queued_delivery import steering_now
+                deferred_or_steering = (action == 'conversation.send' and (args.get('deliveryMode') == 'after_turn'
+                    or steering_now(self._session(sid, hydrate=False), args)))
+                if not deferred_or_steering and action in {'conversation.send','conversation.retry','worker.spawn','call.start','runtime.control','configuration.inspect','configuration.apply','bundle.save','bundle.export','bundle.preview','bundle.switch','bundle.fork'}:
                     with measure(self, 'input.configuration', session_id=sid) if action in {'conversation.send', 'conversation.retry'} else nullcontext():
                         await self.refresh_configuration(sid)
                     current=self._session(sid, hydrate=False)
@@ -2929,7 +2935,10 @@ class AppService:
                 current=next((s for s in self.state['sessions'] if s['id']==args.get('sessionId',self.state['selectedSessionId'])),{})
                 if action != 'question.answer' and current and self.assignments.blocked(current):
                     raise AppError('This assignment is stopped.', 409, code='assignment_stopped')
-                if (current.get('configurationBusy') or self.management and self.management.unresolved_configuration(current)) and action != 'question.answer':
+                from .queued_delivery import steering_now
+                input_without_new_settings = (action == 'conversation.send' and (
+                    args.get('deliveryMode') == 'after_turn' or steering_now(current, args)))
+                if (current.get('configurationBusy') or self.management and self.management.unresolved_configuration(current)) and action != 'question.answer' and not input_without_new_settings:
                     raise AppError('Applying or reconciling conversation settings; new input must wait.',409)
                 if action != 'question.answer' and current.get('fileAccessPending'):
                     # Existing work retains its mounted policy until it settles.
@@ -3663,6 +3672,36 @@ class AppService:
             elif action == 'conversation.configure':
                 from .next_message_configuration import save
                 diagnostic_result = save(self, args, configuration_authority)
+            elif action.startswith('conversation.queue.'):
+                from .message_queue import dispatch as queue_dispatch
+                from .queued_delivery import materialize, deliver, drain
+                if origin not in {'ui', 'user'}:
+                    raise AppError('Only a user can manage submitted waiting messages.', 403)
+                session = self._session(args['sessionId'], hydrate=False)
+                if action == 'conversation.queue.sendNow':
+                    from .queued_delivery import check_send_now
+                    check_send_now(self, session)
+                diagnostic_result = queue_dispatch(self, session, action, args)
+                if action == 'conversation.queue.sendNow':
+                    item, captured = diagnostic_result['item'], diagnostic_result['snapshot']
+                    dispatch_session, previous = materialize(self, session, item, captured, manual=True)
+                    diagnostic_result = {'inputId': item['id'], 'queuedMessages': copy.deepcopy(session['queuedMessages'])}
+                    pending.append((deliver, (self, dispatch_session, item, captured, previous)))
+                elif action == 'conversation.queue.resume':
+                    pending.append((drain, (self, session['id'], True)))
+            elif action == 'conversation.send' and args.get('deliveryMode') == 'after_turn':
+                from .message_queue import enqueue
+                from .queued_delivery import drain
+                if origin not in {'ui', 'user'}:
+                    raise AppError('Only a user can submit waiting messages.', 403)
+                session = self._session(args.get('sessionId'), hydrate=False)
+                input_id = command_id or str(uuid.uuid4())
+                item = enqueue(self, session, args, input_id, origin)
+                message = {'delivery': {'status': 'queued'}}
+                stopped_generation = None
+                handoff = None
+                diagnostic_result = {'queuedMessages': copy.deepcopy(session['queuedMessages']), 'revision': session['queuedMessages']['revision']}
+                pending.append((drain, (self, session['id'])))
             elif action == "conversation.send":
                 session = self._session(args.get("sessionId"), hydrate=False)
                 if ('expectedInterruptionRevision' in args
@@ -3678,7 +3717,8 @@ class AppService:
                     if session.get('externalAgent') or args['expectedSource'] != source:
                         raise AppError('The conversation source changed. Nothing was sent. The original submission remains saved.',
                                        409, code='source_changed')
-                if ('expectedConfigurationRevision' in args
+                from .queued_delivery import steering_now
+                if ('expectedConfigurationRevision' in args and not steering_now(session, args)
                         and args['expectedConfigurationRevision'] != session.get('nextMessageRevision', 0)):
                     raise AppError('Next message settings changed. Review them before sending.', 409)
                 allowance = args.get('recoveryAllowance')
@@ -3714,8 +3754,9 @@ class AppService:
                     if not session.get('externalAgent') and origin == 'ui' and not update_message and args.get('expectedGenerationId') is None else None)
                 # Ordinary input is conversation-addressed. Only explicit
                 # anchored callers consult the host's observed generation.
-                target_generation = (steering_target(session, args['expectedGenerationId'])
-                    if not session.get('externalAgent') and args.get('expectedGenerationId') is not None else None)
+                target_generation = (steering_target(session, args.get('expectedGenerationId'))
+                    if not session.get('externalAgent') and (args.get('expectedGenerationId') is not None
+                        or args.get('deliveryMode') == 'now') else None)
                 from .external_conversation import is_shared
                 shared_room = is_shared(session)
                 input_id = command_id or str(uuid.uuid4())
@@ -3818,6 +3859,8 @@ class AppService:
                 session["interruptionRevision"] = session.get("interruptionRevision", 0) + 1
                 boundary['interruptionRevision'] = session['interruptionRevision']
                 session["lastInterruption"] = {"commandId": command_id, "at": time.time(), "origin": origin}
+                from .message_queue import hold as hold_message_queue
+                hold_message_queue(session)
                 if session.get('externalAgent', {}).get('status') not in {'unknown', 'error'}:
                     session["status"] = "stopping"
                 from .input_status import interrupt as interrupt_input_status
@@ -4421,12 +4464,20 @@ class AppService:
                     result = {**receipt, **({'state': self.browser_state()} if include_state else {})}
                 if inspection_error:
                     raise AppError(inspection_error, 409)
-            elif action == "conversation.send" and fn == self._send or action == "message.edit" and fn == self._edit_current or action in {"question.answer", "worker.message", "conversation.delivery", "conversation.retry"}:
+            elif action == 'conversation.queue.sendNow' or action == "conversation.send" and fn == self._send or action == "message.edit" and fn == self._edit_current or action in {"question.answer", "worker.message", "conversation.delivery", "conversation.retry"}:
                 # Runtime progress callbacks acquire self.lock. Admission must
                 # run outside it, and the HTTP receipt waits for the actual ack.
                 try:
                     acknowledged = await fn(*values)
                 except Exception as exc:
+                    if action == 'conversation.queue.sendNow' and command_id:
+                        async with self.lock:
+                            original = self.db.execute('SELECT receipt FROM commands WHERE id=?',
+                                (diagnostic_result['inputId'],)).fetchone()
+                            delivery = json.loads(original[0]).get('delivery', 'unknown') if original else 'unknown'
+                            receipt['delivery'] = delivery
+                            self.db.execute('UPDATE commands SET receipt=? WHERE id=?', (json.dumps(receipt), command_id))
+                            self.db.commit()
                     if action == "worker.message" and command_id:
                         async with self.lock:
                             result["delivery"] = "unknown"
@@ -4443,8 +4494,13 @@ class AppService:
                             self.db.execute('UPDATE commands SET receipt=? WHERE id=?', (json.dumps(receipt), command_id))
                             self.db.commit()
                     raise
-                if action == 'conversation.send' and isinstance(acknowledged, dict):
+                if action in {'conversation.send', 'conversation.queue.sendNow'} and isinstance(acknowledged, dict):
                     result.update(acknowledged)
+                    if action == 'conversation.queue.sendNow' and command_id:
+                        async with self.lock:
+                            receipt.update(acknowledged)
+                            self.db.execute('UPDATE commands SET receipt=? WHERE id=?', (json.dumps(receipt), command_id))
+                            self.db.commit()
                 if action in {'conversation.delivery', 'conversation.retry'}:
                     result['result'] = acknowledged
                     async with self.lock:
@@ -6033,6 +6089,12 @@ class AppService:
                                kind == 'runtime.generation' and payload.get('event') == 'generation.started')
                 self._publish_changes(sessions={session['id']} | changed | collaboration_changed,
                                       detail_only=detail_only and not changed and not collaboration_changed)
+            if (kind == 'runtime.generation' and payload.get('event') == 'generation.finished'
+                    and payload.get('disposition') == 'manager_turn_finished' and not payload.get('active_job_ids')
+                    and payload.get('rootSessionId', session['id']) == session['id']
+                    and payload.get('sessionId', session['id']) == session['id']):
+                from .queued_delivery import drain as drain_queued_messages
+                self._task(drain_queued_messages(self, session['id']))
             if (self.update_manager and (kind == 'runtime.warmth' and payload.get('status') in {'warm', 'cold'}
                     or kind == 'runtime.status' and payload.get('status') == 'stopped' and not payload.get('activityOnly'))):
                 self.update_manager.notify_idle(settled_session_id=session['id'])

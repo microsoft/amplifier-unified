@@ -247,11 +247,10 @@ def _openai_legacy_visibility(config):
 
 
 def configuration_key(workspace, module, config, source=None, *, home=None):
-    """Discovery reuse additionally requires the same qualified runtime.
+    """Display identity belongs to a configured connection, not a worker graph.
 
-    An unqualified process keeps its private cache salt: it must not reuse
-    another process's discovery as evidence about an unknown implementation.
-    That salt is deliberately NOT the identity used to admit a selection.
+    Provider implementation freshness is checked separately by the service.
+    Execution admission continues to use connection_key and its own bindings.
     """
     from .host.config import expand_environment
     scope = {}
@@ -274,10 +273,46 @@ def configuration_key(workspace, module, config, source=None, *, home=None):
     # catalog. Providers may derive listing defaults from model/default_model.
     # Conservatively retain those constructor inputs without copying their
     # policy. Scope edits never change the saved account binding or exact ID.
-    return fingerprint(['provider-catalog-v8',
+    return fingerprint(['provider-catalog-v9',
         connection_key(workspace,module,config,source,home=home,_credential_generation=True),
-        scope,
-        generation_identity(home) if home is not None else None])
+        scope])
+
+
+@lru_cache(maxsize=16)
+def _implementation_rows(path, signature):
+    rows = json.loads(Path(path).read_text())
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict) or not str(row.get('name', '')).startswith('amplifier-module-provider-'):
+            continue
+        # A qualified editable source already carries exact commit/content
+        # evidence. Its installation folder alone is not a code change.
+        evidence = ({'name': row['name'], 'version': row.get('version'), 'cacheSource': row['cacheSource']}
+                    if row.get('cacheSource') else row)
+        result[row['name']] = fingerprint(evidence)
+    return result
+
+
+def implementation_identity(home, module, source=None):
+    """Private freshness witness for one provider, independent of worker graph."""
+    from .updates import active_release
+    from .runtime_environment import receipt_directory
+    path = receipt_directory(home, active_release(home).get('current')) / 'runtime-installed.json'
+    try:
+        info = path.stat()
+        signature = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        witness = _implementation_rows(str(path), signature)['amplifier-module-' + module]
+        if source:
+            generation = generation_identity(home)
+            if _qualified_provider_sources(str(home), generation).get(module) != source:
+                # A custom declaration may prepare code outside the base
+                # distribution. Do not pretend the base row proves that code.
+                witness = generation
+    except (OSError, ValueError, TypeError, KeyError):
+        # An unknown/custom implementation needs one refresh on adoption or an
+        # unqualified restart. Keep the public connection/list stable anyway.
+        witness = generation_identity(home)
+    return fingerprint(['provider-implementation-v1', source, witness])
 
 
 def mounted_provider_config(row):
@@ -407,6 +442,7 @@ class ProviderCatalog:
         self.loaded_at = {}
         self.failed_at = {}
         self.pending = {}
+        self.pending_revisions = {}
         self.load_limit = asyncio.Semaphore(3)
         self.path = Path(path) if path else None
         self.ttl, self.retry_after, self.clock = ttl, retry_after, clock
@@ -490,9 +526,12 @@ class ProviderCatalog:
                 self.sizes[key] = len(json.dumps(row).encode()) + len(fingerprint(key)) + 8
         return copy.deepcopy(value)
 
-    def fresh(self, key):
+    def revision(self, key):
+        return self.saved.get(fingerprint(key), {}).get('implementation')
+
+    def fresh(self, key, *, revision=None):
         self.peek(key)
-        return self._fresh(key)
+        return (revision is None or self.revision(key) == revision) and self._fresh(key)
 
     def _fresh(self, key):
         """Inspect freshness without copying the inventory a second time."""
@@ -567,12 +606,13 @@ class ProviderCatalog:
         self.saved.pop(fingerprint(key), None)
         self._persist()
 
-    def put(self, key, result):
+    def put(self, key, result, *, revision=None):
         """Accept an explicitly refreshed result with the same TTL as a load."""
         self.entries[key] = (copy.deepcopy(result), None)
         self.loaded_at[key] = self.clock()
         self.failed_at.pop(key, None)
-        self.saved[fingerprint(key)] = {'at': self.loaded_at[key], 'loadedAt': self.loaded_at[key], 'result': copy.deepcopy(result)}
+        self.saved[fingerprint(key)] = {'at': self.loaded_at[key], 'loadedAt': self.loaded_at[key], 'result': copy.deepcopy(result),
+                                      **({'implementation': revision} if revision is not None else {})}
         self.sizes[key] = len(json.dumps(self.saved[fingerprint(key)]).encode()) + len(fingerprint(key)) + 8
         self._trim()
         self._persist()
@@ -586,20 +626,29 @@ class ProviderCatalog:
         except OSError:
             pass  # A read-only cache must never prevent using a provider.
 
-    async def get(self, key, loader, refresh=False):
+    async def get(self, key, loader, refresh=False, *, revision=None):
         self.peek(key)
-        if not refresh:
+        same_revision = revision is None or self.revision(key) == revision
+        if not refresh and same_revision:
             if key in self.failed_at and (self.retry_after is None or self.clock() - self.failed_at[key] < self.retry_after):
                 _, error = self.entries[key]
                 raise ValueError(error)
             if self.fresh(key):
                 return self.peek(key)
+        if key in self.pending and self.pending_revisions.get(key) != revision:
+            # Observe the previous read before replacing it. Its own capture
+            # guard refuses publication if the implementation changed meanwhile.
+            try:
+                await asyncio.shield(self.pending[key])
+            except Exception:
+                pass
+            return await self.get(key, loader, refresh=refresh, revision=revision)
         if key not in self.pending:
             async def load():
                 try:
                     async with self.load_limit:
                         result = await loader()
-                    self.put(key, result)
+                    self.put(key, result, revision=revision)
                     return result
                 except CatalogInvalidated:
                     self.discard(key)
@@ -613,12 +662,15 @@ class ProviderCatalog:
                         'at': self.failed_at[key], 'failedAt': self.failed_at[key],
                         'loadedAt': self.loaded_at.get(key),
                         'result': self.peek(key), 'error': message,
+                        **({'implementation': revision} if revision is not None else {}),
                         'diagnostic': diagnostic}
                     self._trim()
                     self._persist()
                     raise
                 finally:
                     self.pending.pop(key, None)
+                    self.pending_revisions.pop(key, None)
+            self.pending_revisions[key] = revision
             self.pending[key] = asyncio.create_task(load())
         return copy.deepcopy(await asyncio.shield(self.pending[key]))
 
@@ -634,8 +686,9 @@ class ProviderCatalog:
             'diagnostic': self.saved.get(fingerprint(key), {}).get('diagnostic'),
             'loadedAt': self.loaded_at.get(key), 'failedAt': self.failed_at.get(key),
             'stale': key in self.loaded_at and not self._fresh(key),
-            'phase': 'error' if error else 'ready' if key in self.loaded_at else 'unloaded',
-            **({'error': error} if error else {}),
+            'phase': 'ready' if key in self.loaded_at else 'error' if error else 'working' if key in self.pending else 'unloaded',
+            'refreshing': key in self.pending,
+            **({'refreshError' if key in self.loaded_at else 'error': error} if error else {}),
         }
 
     async def close(self):

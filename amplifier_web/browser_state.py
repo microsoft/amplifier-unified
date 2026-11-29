@@ -261,7 +261,8 @@ def snapshot(state, derived, *, session_id=None, index=None, copies=None, client
     # Report history is read through bounded coordination cursors, never copied
     # into every browser progress snapshot. The worker's latest report remains.
     from .shared_conversation import public_output
-    result['sessions'] = [{**{key: value for key, value in row.items() if key not in PRIVATE_SESSION_FIELDS}, 'workers': [{key: value for key, value in worker.items() if key != 'reportReceipts'}
+    from .queued_delivery import public_queue
+    result['sessions'] = [{**{key: value for key, value in row.items() if key not in PRIVATE_SESSION_FIELDS}, **public_queue(row), 'workers': [{key: value for key, value in worker.items() if key != 'reportReceipts'}
                            for worker in row.get('workers', [])]} for row in map(public_output, result['sessions'])]
     # Only the selected owner's current, indexed waits; no transcript or peer
     # configuration loads, and this read never consumes a return notification.

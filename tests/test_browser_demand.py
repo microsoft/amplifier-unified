@@ -32,7 +32,7 @@ def test_normal_chat_retains_live_facts_without_settings_history():
     assert result['attention']['sessions'] == {'chat': 1}
     assert [item['id'] for item in result['attention']['items']] == ['session:chat']
     assert result['sessions'][0]['task'] == {'status': 'blocked', 'blockedReason': 'Dependency'}
-    assert result['modelCatalogs'] == {}
+    assert result['modelCatalogs'] == original['modelCatalogs']
     assert 'providerCatalogs' not in result['setup']
     assert result['runtimeControl']['chat']['configuration.providers'] == {'provider': 'ready'}
 
@@ -163,7 +163,7 @@ async def test_demand_is_client_scoped_and_full_reads_keep_evidence(live):
 
 @pytest.mark.parametrize('surface', ['modal', 'canvas'])
 @pytest.mark.parametrize('page', ['chat-input', 'suggestion-advanced'])
-async def test_selected_chat_suggestion_settings_demands_exact_global_model_catalog(live, monkeypatch, surface, page):
+async def test_selected_chat_suggestion_settings_share_catalog_without_visibility_demand(live, monkeypatch, surface, page):
     from amplifier_web.management import Management
     from amplifier_web.provider_catalog import model_key
     from amplifier_web.setup import SetupManager
@@ -205,15 +205,16 @@ async def test_selected_chat_suggestion_settings_demands_exact_global_model_cata
     config_revision = service._state.get('configurationRevision', 0)
     paid_claims = list(service.db.execute('SELECT * FROM suggestion_requests'))
 
-    def assert_deferred(client):
+    def assert_shared(client):
         closed = snapshot(service, client)
         assert closed['selectedSessionId'] == first
-        assert closed['modelCatalogs'][key]['modelsDeferred'] is True
-        assert 'models' not in closed['modelCatalogs'][key]
+        assert closed['modelCatalogs'][key]['models'] == models
+        assert closed['modelCatalogs'][key]['metadata'] == metadata
+        assert 'modelsDeferred' not in closed['modelCatalogs'][key]
         assert 'providerCatalogs' not in closed['setup']
         return closed
 
-    assert_deferred('browser-a')
+    assert_shared('browser-a')
     patch = {'panel': 'settings' if surface == 'modal' else None,
              'settingsExpanded': [page]}
     if surface == 'canvas':
@@ -223,19 +224,20 @@ async def test_selected_chat_suggestion_settings_demands_exact_global_model_cata
     opened = snapshot(service, 'browser-a')
     assert opened['selectedSessionId'] == first
     assert opened['setup']['configurationTarget'] == {'kind': 'global'}
-    assert opened['setup']['providerCatalogs']['saved']['sharedCatalogKey'] == key
+    assert 'providerCatalogs' not in opened['setup']
+    assert next(row for row in opened['setup']['providers'] if row['id'] == 'saved')['sharedCatalogKey'] == key
     assert opened['modelCatalogs'][key]['models'] == models
     assert opened['modelCatalogs'][key]['metadata'] == metadata
     assert 'modelsDeferred' not in opened['modelCatalogs'][key]
-    assert_deferred('browser-b')
-    # These overview destinations link to controls but mount no model picker.
-    # In particular the superseded Privacy form must not keep demand alive.
+    assert_shared('browser-b')
+    # Inventory is service state: changing either browser surface must neither
+    # drop the shared list nor discover again, even without a mounted picker.
     for other_page in ('privacy', 'advanced', 'appearance', 'updates'):
         await command(service, 'browser-a', 'view.update', {'patch': {'settingsExpanded': [other_page]}})
-        assert_deferred('browser-a')
+        assert_shared('browser-a')
     service.clients.records['browser-a']['canvas'] = {}
     await command(service, 'browser-a', 'view.update', {'patch': {'panel': None}})
-    assert_deferred('browser-a')
+    assert_shared('browser-a')
     assert service._state['modelCatalogs'][key]['models'] == models
     assert manager.store.read(workspace, 'global') == saved_settings
     assert service._session(first).get('selection') == model_selection
