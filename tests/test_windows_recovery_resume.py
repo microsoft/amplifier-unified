@@ -153,6 +153,25 @@ def test_unreadable_resume_is_a_paused_entry_not_a_scheduler_failure(disk, monke
     assert result.value.code == 0
 
 
+def test_new_owner_start_withdraws_old_unstarted_refresh_hold(disk, monkeypatch):
+    import asyncio
+    from amplifier_web import windows_launcher_follow as follow
+    request = {"id": "e" * 32, "registration": spec().registration_id,
+               "ownerIntent": "b" * 32, "status": "open"}
+    disk["files"][refresh.REQUEST] = request
+    disk["choice"]["intent"] = "f" * 32
+    monkeypatch.setattr(refresh, "journal_kind", lambda *a: "none")
+    seen = []
+    async def finish(*a):
+        seen.append(a[2])
+        return True
+    monkeypatch.setattr(follow, "_finish", finish)
+    manager = SimpleNamespace(home=spec().data_dir)
+    state = SimpleNamespace(spec=spec(), request=request)
+    assert asyncio.run(follow._poll_once(manager, state))
+    assert seen == ["withdrawn"]
+
+
 @pytest.mark.parametrize("status", ["prepared", "restored"])
 def test_app_handoff_requires_exact_saved_intent_and_not_a_fresh_entry(disk, monkeypatch, status):
     handoff = {"exact": "restart"}

@@ -329,9 +329,7 @@ async def _launch(manager, follow):
 
 def _stopping(follow):
     from . import windows_task_runtime as runtime
-    from .windows_service_lifetime import allowed
-    intent = (follow.request or {}).get("ownerIntent")
-    return not allowed(follow.spec, intent, exact=True) or runtime.stop_requested(follow.spec, follow.run) or runtime.stop_requested(
+    return runtime.stop_requested(follow.spec, follow.run) or runtime.stop_requested(
         follow.spec, follow.run, name=runtime.RECOVERY_STOP)
 
 
@@ -473,6 +471,12 @@ async def _poll_once(manager, follow):
     follow.request = request
     if follow.request['registration'] != follow.spec.registration_id:
         return await _finish(manager, follow, 'void')
+    from .windows_service_lifetime import allowed
+    intent = follow.request.get("ownerIntent")
+    if kind == "none" and intent is not None and not allowed(follow.spec, intent, exact=True):
+        # A later owner Start must not inherit an old request's admission hold.
+        # Unfinished file repair still belongs to the journal owner, not here.
+        return await _finish(manager, follow, 'withdrawn')
     if not _open(follow.request):
         return await _finish(manager, follow, follow.request.get('result'),
             'task' if follow.request.get('result') == 'refused' else None)
