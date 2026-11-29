@@ -186,6 +186,15 @@ def main():
     except BaseException as error:
         report.update(errorType=type(error).__name__, error=str(error))
     finally:
+        if not report['ok']:
+            # This fresh synthetic host has no provider credentials or user
+            # conversation. Keep bounded service diagnostics before disposal.
+            for name in ('launchd.out.log', 'launchd.err.log'):
+                log = root / 'app/logs' / name
+                if log.is_file():
+                    with log.open('rb') as stream:
+                        stream.seek(max(0, log.stat().st_size - 16384))
+                        (output / name).write_bytes(stream.read(16384))
         # Only this fresh, exact installer selection can have created the service.
         if launcher.is_file() and plist.exists():
             cleanup = run([launcher, 'service', 'uninstall'], check=False)

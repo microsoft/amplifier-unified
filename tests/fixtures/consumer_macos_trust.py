@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -68,6 +69,34 @@ def main():
               'browserVerified': False, 'osPromptAnswered': False}
     started = time.monotonic()
     try:
+        # Listener readiness precedes the asynchronous LAN announcement. Observe
+        # the real system resolver with a finite startup allowance; never replace
+        # DNS with a fixture hosts entry or bypass the helper's TLS probe.
+        hostname = urlsplit(offer['origin']).hostname
+        deadline = time.monotonic() + 30
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                addresses = sorted({row[4][0] for row in socket.getaddrinfo(
+                    hostname, urlsplit(offer['origin']).port, type=socket.SOCK_STREAM)})
+                report['systemResolution'] = {'attempts': attempts, 'addresses': addresses}
+                break
+            except socket.gaierror as error:
+                if time.monotonic() >= deadline:
+                    report['systemResolution'] = {'attempts': attempts, 'error': str(error)}
+                    from amplifier_web.consumer_discovery import current_addresses
+                    snapshot = current_addresses(frozenset({socket.AF_INET, socket.AF_INET6}))
+                    report['observedInterfaces'] = {'addresses': snapshot.addresses, 'interfaces': snapshot.interfaces}
+                    for name, query in [('host', ['-G', 'v4v6', hostname]),
+                                        ('service', ['-L', 'Amplifier-' + offer['installationId'], '_amplifier-web._tcp', 'local'])]:
+                        try:
+                            native = subprocess.run(['/usr/bin/dns-sd', *query], capture_output=True, text=True, timeout=8)
+                            (output / (name + '-dns-sd.txt')).write_text(native.stdout + native.stderr)
+                        except subprocess.TimeoutExpired as timeout:
+                            (output / (name + '-dns-sd.txt')).write_bytes((timeout.stdout or b'') + (timeout.stderr or b''))
+                    raise RuntimeError('The real macOS resolver cannot find the advertised installation') from error
+                time.sleep(1)
         # A separate process group lets the fixture settle its own timed-out
         # helper before removing its certificate. No prompt is auto-accepted.
         process = subprocess.Popen([sys.executable, '-B', '-I', '-m',
