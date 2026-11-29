@@ -11,9 +11,6 @@ on:
         description: Optional earlier qualified Windows host run for distinct-payload update and rollback
         type: string
         required: false
-  push:
-    branches: [feat/consumer-packaged-host-20261128]
-    paths: [.github/workflows/consumer-windows-acceptance.yml]
 
 permissions:
   contents: read
@@ -35,6 +32,7 @@ jobs:
         with:
           python-version: '3.13'
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+      - run: python -m pip install 'packaging==25.0'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: consumer-host-windows-x86_64

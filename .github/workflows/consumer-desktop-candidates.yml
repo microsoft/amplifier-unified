@@ -135,6 +135,12 @@ jobs:
           else
             python -m zipfile -e original-client/amplifier-windows-preview-x64.zip native-client
           fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: inputs.target == 'windows-x86_64'
+        with:
+          ref: ${{ inputs.host_source }}
+          path: host-producer-source
+          persist-credentials: false
       - name: Compose through the canonical host and setup verifiers
         run: |
           python -m pip install 'packaging==25.0'
@@ -157,7 +163,8 @@ jobs:
                   raise ValueError('The native artifact was built from another source')
               compose(app, metadata, Path(host['archive']), Path('composed') / kind, target=target,
                       expected_host_sha256=host['manifestSha256'], expected_archive_sha256=host['sha256'],
-                      kind=kind, windows_setup=None if mac else Path('original-host/windows-setup'))
+                      kind=kind, windows_setup=None if mac else Path('original-host/windows-setup'),
+                      windows_producer_source=None if mac else Path('host-producer-source'))
           PY
       - name: Package explicit development candidates
         run: |

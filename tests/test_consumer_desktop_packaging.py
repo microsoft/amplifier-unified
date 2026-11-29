@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import zipfile
 
 import pytest
@@ -18,6 +19,35 @@ spec = importlib.util.spec_from_file_location(
 assert spec and spec.loader
 desktop = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(desktop)
+
+
+@pytest.mark.parametrize('dirty', [False, True])
+def test_retained_windows_verifier_rejects_wrong_or_modified_source_before_execution(tmp_path, monkeypatch, dirty):
+    expected = 'a' * 40
+    def observation(argv, **kwargs):
+        if argv[1] == 'rev-parse':
+            return expected if dirty else 'b' * 40
+        return b' M scripts/windows_bootstrap_native.cs\n'
+    monkeypatch.setattr(desktop.subprocess, 'check_output', observation)
+    monkeypatch.setattr(desktop.subprocess, 'run', lambda *a, **kw: pytest.fail('Changed producer must never execute'))
+    with pytest.raises(ValueError, match='unchanged selected producer'):
+        desktop.verify_windows_setup(tmp_path, tmp_path / 'host.zip',
+                                     {'source': expected, 'version': '1.2.3'}, 'c' * 64, 'd' * 64, tmp_path)
+
+
+def test_retained_windows_verifier_failure_remains_a_failure(tmp_path, monkeypatch):
+    def observation(argv, **kwargs):
+        return 'a' * 40 if argv[1] == 'rev-parse' else b''
+    monkeypatch.setattr(desktop.subprocess, 'check_output', observation)
+    def refused(argv, **kwargs):
+        assert argv[1:4] == ['-B', '-I', '-c']
+        assert argv[-4:] == ['a' * 40, '1.2.3', 'c' * 64, 'd' * 64]
+        assert 'native.verify_packaged' in argv[4] and kwargs == {'check': True}
+        raise subprocess.CalledProcessError(1, argv)
+    monkeypatch.setattr(desktop.subprocess, 'run', refused)
+    with pytest.raises(subprocess.CalledProcessError):
+        desktop.verify_windows_setup(tmp_path, tmp_path / 'host.zip',
+                                     {'source': 'a' * 40, 'version': '1.2.3'}, 'c' * 64, 'd' * 64, tmp_path)
 
 
 def digest(data: bytes) -> str:

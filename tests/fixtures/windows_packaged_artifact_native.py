@@ -22,16 +22,12 @@ def main():
     if (plan.get('kind') != 'windows-consumer-packaged'
             or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', plan.get('version', ''))):
         raise ValueError('Select an exact complete Windows host artifact')
-    producer_source = args.producer_source.resolve(strict=True)
-    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=producer_source, text=True).strip()
-    if revision != plan['source'] or subprocess.check_output(['git', 'status', '--porcelain'], cwd=producer_source):
-        raise ValueError('Native verification requires the unchanged selected producer source')
-    sys.path.insert(0, str(producer_source / 'scripts'))
-    import windows_consumer_release as producer
+    sys.path.insert(0, str(source / 'scripts'))
+    from package_consumer_desktop import verify_windows_setup
     delivery = plan['delivery']
     archive = args.artifact / 'archive' / f"amplifier-unified-{plan['version']}-windows-x86_64.zip"
-    producer.verify_packaged(args.artifact / 'windows-setup', archive, plan['source'], plan['version'],
-        archive_sha256=delivery['sha256'], manifest_sha256=delivery['manifestSha256'])
+    verify_windows_setup(args.artifact / 'windows-setup', archive, plan,
+                         delivery['sha256'], delivery['manifestSha256'], args.producer_source)
     sys.path.insert(0, str(source))
     from amplifier_web.consumer_bundles import stage_archive
     args.output.mkdir(parents=True, exist_ok=False)
@@ -39,7 +35,7 @@ def main():
     stage_archive(archive, controller, expected_archive_sha256=delivery['sha256'],
                   expected_sha256=delivery['manifestSha256'], target='windows-x86_64')
     (args.output / 'selection.json').write_text(json.dumps({
-        'source': plan['source'], 'producerSource': revision, 'version': plan['version'], 'delivery': delivery,
+        'source': plan['source'], 'producerSource': plan['source'], 'version': plan['version'], 'delivery': delivery,
         'fixtureSource': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip()
     }, indent=2) + '\n', encoding='utf-8')
     command = [controller / 'python/python.exe', '-B', '-I', Path(__file__).with_name('windows_packaged_host_native.py'),

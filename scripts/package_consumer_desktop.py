@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 
@@ -29,15 +30,45 @@ def _host_validator():
     return stage_archive
 
 
+def verify_windows_setup(directory: Path, archive: Path, bundle: dict,
+                         archive_sha256: str, manifest_sha256: str,
+                         producer_source: Path | None = None) -> None:
+    """Verify retained compiler inputs against their exact committed producer."""
+    if producer_source is not None:
+        source = Path(producer_source).resolve(strict=True)
+        revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip()
+        if (revision != bundle['source'] or subprocess.check_output(
+                ['git', 'status', '--porcelain'], cwd=source)):
+            raise ValueError('Native verification requires the unchanged selected producer source.')
+        # Separate interpreters keep current composition imports separate from
+        # the retained verifier's own canonical modules and compiler inputs.
+        program = '''import json,sys
+from pathlib import Path
+source,directory,archive,revision,version,archive_hash,manifest_hash=sys.argv[1:]
+sys.path.insert(0,str(Path(source)/'scripts'))
+import windows_consumer_release as native
+native.verify_packaged(Path(directory),Path(archive),revision,version,
+    archive_sha256=archive_hash,manifest_sha256=manifest_hash)
+'''
+        subprocess.run([sys.executable, '-B', '-I', '-c', program, str(source),
+                        str(Path(directory).resolve()), str(Path(archive).resolve()),
+                        bundle['source'], bundle['version'], archive_sha256, manifest_sha256], check=True)
+        return
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import windows_consumer_release as native
+    native.verify_packaged(directory, archive, bundle['source'], bundle['version'],
+                          archive_sha256=archive_sha256, manifest_sha256=manifest_sha256)
+
+
 def _embed_windows_setup(directory: Path, archive: Path, destination: Path, bundle: dict,
-                         archive_sha256: str, manifest_sha256: str) -> dict:
+                         archive_sha256: str, manifest_sha256: str,
+                         producer_source: Path | None = None) -> dict:
     """Reuse the canonical native setup producer and its complete receipt."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import windows_consumer_release as native
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError("The selected native setup build must be a directory.")
-    native.verify_packaged(directory, archive, bundle["source"], bundle["version"],
-                          archive_sha256=archive_sha256, manifest_sha256=manifest_sha256)
+    verify_windows_setup(directory, archive, bundle, archive_sha256, manifest_sha256, producer_source)
     report = json.loads((directory / native.REPORT).read_bytes())
     asset = report["exe"]
     staged = destination / "Setup.exe"
@@ -121,7 +152,7 @@ def _validate_client_tree(root: Path, *, mac: bool) -> None:
 
 def compose(client: Path, client_manifest: Path, host_archive: Path, output: Path, *, target: str,
             expected_host_sha256: str, expected_archive_sha256: str, kind: str = "desktop",
-            windows_setup: Path | None = None) -> dict:
+            windows_setup: Path | None = None, windows_producer_source: Path | None = None) -> dict:
     """Create a fresh staging directory, retaining the host payload byte-for-byte.
 
     The client build provides schema_version/product/version/source/targets and
@@ -140,7 +171,7 @@ def compose(client: Path, client_manifest: Path, host_archive: Path, output: Pat
     _validate_client_tree(client, mac=mac)
     if not mac and (target != "windows-x86_64" or windows_setup is None):
         raise ValueError("A full Windows package needs the selected x64 native host setup build.")
-    if mac and windows_setup is not None:
+    if mac and (windows_setup is not None or windows_producer_source is not None):
         raise ValueError("Windows host setup cannot be included in a Mac package.")
     entrypoint = client.joinpath(*_relative(metadata["entrypoint"]).parts)
     if not entrypoint.is_file():
@@ -187,7 +218,7 @@ def compose(client: Path, client_manifest: Path, host_archive: Path, output: Pat
         setup = None
         if windows_setup is not None:
             setup = _embed_windows_setup(Path(windows_setup), host_archive, staged_archive.parent,
-                                         bundle, expected_archive_sha256, expected_host_sha256)
+                                         bundle, expected_archive_sha256, expected_host_sha256, windows_producer_source)
         receipt = {
             "schema_version": 1,
             "product": "amplifier-host-installer" if kind == "host-setup" else "amplifier-desktop",
@@ -228,11 +259,13 @@ def main() -> None:
                         help="Expected bundle.json SHA256 from the selected host release")
     parser.add_argument("--host-archive-sha256", required=True, help="Selected standalone archive SHA256")
     parser.add_argument("--windows-setup", type=Path, help="Exact canonical build-packaged output directory for Windows")
+    parser.add_argument("--windows-producer-source", type=Path, help="Clean exact source checkout for a retained Windows setup")
     args = parser.parse_args()
     try:
         receipt = compose(args.client, args.client_manifest, args.host_archive, args.output, target=args.target,
                           kind=args.kind,
                           windows_setup=args.windows_setup,
+                          windows_producer_source=args.windows_producer_source,
                           expected_host_sha256=args.host_manifest_sha256,
                           expected_archive_sha256=args.host_archive_sha256)
     except (ValueError, OSError, KeyError) as exc:
