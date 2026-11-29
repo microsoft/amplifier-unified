@@ -230,3 +230,25 @@ def test_host_release_is_copied_without_archive_writer(tmp_path, monkeypatch):
         return original(file, mode, *a, **kw)
     monkeypatch.setattr(zipfile, "ZipFile", read_only)
     desktop.compose(**args)
+
+
+def test_standalone_mac_installer_uses_the_identical_host_payload_and_distinct_product(tmp_path):
+    args = make_inputs(tmp_path)
+    metadata = json.loads(args["client_manifest"].read_text())
+    metadata["product"] = "amplifier-host-setup-macos"
+    args["client_manifest"].write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="manifest"):
+        desktop.compose(**args)
+    receipt = desktop.compose(**args, kind="host-setup")
+    assert receipt["product"] == "amplifier-host-installer"
+    assert receipt["client"]["product"] == "amplifier-host-setup-macos"
+    assert (args["output"] / receipt["host"]["path"]).read_bytes() == args["host_archive"].read_bytes()
+    assert receipt["signing_required_after_composition"] is True
+
+
+@pytest.mark.parametrize("target", ["darwin-aarch64", "windows-x86_64"])
+def test_full_client_cannot_be_presented_as_a_standalone_host_installer(tmp_path, target):
+    args = make_inputs(tmp_path, target)
+    with pytest.raises(ValueError):
+        desktop.compose(**args, kind="host-setup")
+    assert not args["output"].exists()

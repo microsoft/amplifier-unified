@@ -38,7 +38,7 @@ def _relative(value: object) -> PurePosixPath:
     return path
 
 
-def _client_metadata(path: Path, target: str) -> dict:
+def _client_metadata(path: Path, target: str, kind: str = "desktop") -> dict:
     if path.is_symlink() or not path.is_file():
         raise ValueError("A regular native client build manifest is required.")
     metadata = json.loads(path.read_text(encoding="utf-8"))
@@ -46,6 +46,12 @@ def _client_metadata(path: Path, target: str) -> dict:
     expected_product = {
         "darwin": "amplifier-client-macos", "windows": "amplifier-client-windows"
     }.get(platform)
+    if kind == "host-setup":
+        if platform != "darwin":
+            raise ValueError("Standalone setup presentation is currently supplied only for macOS.")
+        expected_product = "amplifier-host-setup-macos"
+    elif kind != "desktop":
+        raise ValueError("Unknown native package kind.")
     if expected_product is None:
         raise ValueError("Desktop packages are supported for macOS and Windows only.")
     if not isinstance(metadata, dict) or metadata.get("schema_version") != 1 or metadata.get("product") != expected_product:
@@ -93,7 +99,7 @@ def _validate_client_tree(root: Path, *, mac: bool) -> None:
 
 
 def compose(client: Path, client_manifest: Path, host_archive: Path, output: Path, *, target: str,
-            expected_host_sha256: str, expected_archive_sha256: str) -> dict:
+            expected_host_sha256: str, expected_archive_sha256: str, kind: str = "desktop") -> dict:
     """Create a fresh staging directory, retaining the host payload byte-for-byte.
 
     The client build provides schema_version/product/version/source/targets and
@@ -101,7 +107,7 @@ def compose(client: Path, client_manifest: Path, host_archive: Path, output: Pat
     execution or signing qualification. No internet or package installer is used.
     """
     client, client_manifest, host_archive, output = map(Path, (client, client_manifest, host_archive, output))
-    metadata = _client_metadata(client_manifest, target)
+    metadata = _client_metadata(client_manifest, target, kind)
     stage_archive = _host_validator()
     for checksum in (expected_host_sha256, expected_archive_sha256):
         if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
@@ -154,7 +160,7 @@ def compose(client: Path, client_manifest: Path, host_archive: Path, output: Pat
         (staged_archive.parent / "host.manifest.json").write_bytes(original_bytes)
         receipt = {
             "schema_version": 1,
-            "product": "amplifier-desktop",
+            "product": "amplifier-host-installer" if kind == "host-setup" else "amplifier-desktop",
             "target": target,
             "client": {**metadata, "path": native_name},
             "host": {
@@ -184,12 +190,15 @@ def main() -> None:
     parser.add_argument("--host-archive", type=Path, required=True, help="Original canonical standalone host ZIP")
     parser.add_argument("--output", type=Path, required=True, help="New unsigned desktop staging directory")
     parser.add_argument("--target", required=True)
+    parser.add_argument("--kind", choices=("desktop", "host-setup"), default="desktop",
+                        help="Full native client or standalone Mac host setup presentation")
     parser.add_argument("--host-manifest-sha256", required=True,
                         help="Expected bundle.json SHA256 from the selected host release")
     parser.add_argument("--host-archive-sha256", required=True, help="Selected standalone archive SHA256")
     args = parser.parse_args()
     try:
         receipt = compose(args.client, args.client_manifest, args.host_archive, args.output, target=args.target,
+                          kind=args.kind,
                           expected_host_sha256=args.host_manifest_sha256,
                           expected_archive_sha256=args.host_archive_sha256)
     except (ValueError, OSError, KeyError) as exc:

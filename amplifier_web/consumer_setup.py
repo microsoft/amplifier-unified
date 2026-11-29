@@ -145,6 +145,35 @@ async def _start(launcher):
         raise RuntimeError("The installed setup did not return a valid readiness result.") from error
 
 
+async def observe_installed(root):
+    """Reopen native setup without reinstalling, updating or restarting a host.
+
+    The installed launcher has already validated its payload and binding. Use
+    the ordinary service identity and authenticated health reader; a saved
+    registration alone never establishes that this installation is ready.
+    """
+    from . import consumer_installation as setup, deployment, deployment_service as services, tls
+    from .installation_health import status
+    root = setup._root(root)
+    home = root / "app"
+    value = setup.installed_target(home)["record"]
+    registered = await asyncio.to_thread(services.managed, home)
+    health = await status(home, wait=10)
+    ready = registered is True and health.get("ok") is True
+    config = deployment.load_server_config(home)
+    origin = deployment.validate_origin(f"https://localhost:{config['port']}")
+    fingerprint = tls.ca_fingerprint(home)
+    if origin not in config["public_origins"] or fingerprint is None:
+        raise ValueError("This host's secure local address needs attention; its settings were kept.")
+    return {"schemaVersion": 1, "ok": ready, "status": "current",
+            "root": str(root), "home": str(home), "version": value["version"],
+            "revision": value["revision"], "launcher": value["launcher"],
+            "service": {"requested": True, "registered": registered, "ready": ready,
+                        "health": health, "message": health.get("message")},
+            "network": {"origin": origin, "caFingerprint": fingerprint},
+            "browserTrustVerified": False}
+
+
 async def install(value):
     """Shared headless/native-client setup API, with no browser or trust prompts."""
     selected = request(value)

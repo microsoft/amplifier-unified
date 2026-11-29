@@ -161,3 +161,26 @@ async def test_unreadable_consumer_binding_never_falls_back_to_path(tmp_path, de
     with pytest.raises(ValueError):
         service.install(root / "app", root / "workspace")
     assert not background and not service.unit_path().exists()
+
+
+@pytest.mark.parametrize("healthy,registered", [(True, True), (False, True), (True, False)])
+async def test_observe_existing_installation_never_reinstalls_or_restarts(
+        tmp_path, delivery, background, monkeypatch, healthy, registered):
+    root, _ = await install(tmp_path, delivery)
+    from amplifier_web import installation_health
+    before = (root / setup.RECORD).read_bytes()
+
+    async def health(home, *, wait):
+        assert home == root / "app" and wait == 10
+        return {"ok": healthy, "message": "ready" if healthy else "not ready"}
+
+    monkeypatch.setattr(installation_health, "status", health)
+    monkeypatch.setattr(service, "managed", lambda home: registered)
+    monkeypatch.setattr(service, "install", lambda *a, **k: pytest.fail("Observation must not restart"))
+    monkeypatch.setattr(setup, "prepare", lambda *a, **k: pytest.fail("Observation must not install"))
+    result = await entry.observe_installed(root)
+    assert result["ok"] is (healthy and registered)
+    assert result["service"]["ready"] is (healthy and registered)
+    assert result["status"] == "current" and result["network"]["origin"].startswith("https://localhost:")
+    assert (root / setup.RECORD).read_bytes() == before
+    assert not background
