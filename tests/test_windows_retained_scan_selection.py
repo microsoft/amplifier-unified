@@ -370,3 +370,36 @@ def test_automatic_fixture_acknowledges_only_after_real_start_and_observes_host_
         with pytest.raises(AssertionError):
             asyncio.run(call)
         assert 'acknowledged' not in calls and 'observe-only' not in calls
+
+
+@pytest.mark.parametrize('outcome', ['success', 'wrong-source', 'worker-still-running', 'original-error'])
+def test_updated_chat_uses_replacement_python_keeps_failure_and_requires_exact_source(tmp_path, monkeypatch, outcome):
+    import sys
+    import amplifier_web
+    from types import SimpleNamespace
+    subject, saved, calls = automatic_subject(), {}, []
+    receipt = {'revision': 'b' * 40, 'delivery': {'manifestSha256': 'c' * 64}}
+    native = SimpleNamespace(read=lambda root: receipt)
+    monkeypatch.setitem(sys.modules, 'amplifier_web.windows_consumer_payload', native)
+    monkeypatch.setattr(amplifier_web, 'windows_consumer_payload', native, raising=False)
+    error = RuntimeError('original worker failure')
+    def call(argv, **options):
+        calls.append(argv)
+        assert argv[:3] == [tmp_path / 'host/python/python.exe', '-B', '-I']
+        assert argv[argv.index('--manifest-sha256') + 1] == 'c' * 64
+        assert argv[-2:] == ['--windows-firewall-group', 'owned-firewall']
+        output = tmp_path / 'updated-first-chat-proof'; output.mkdir()
+        value = {'ok': True, 'workersExited': outcome != 'worker-still-running', 'payloadUnchanged': True,
+                 'completedGenerations': 1, 'source': 'a' * 40 if outcome == 'wrong-source' else 'b' * 40}
+        (output / 'first-chat-result.json').write_text(json.dumps(value))
+        if outcome == 'original-error':
+            raise error
+    fixture = SimpleNamespace(call=call, save=lambda path, value: saved.__setitem__(path.name, value))
+    if outcome == 'success':
+        assert subject.candidate_first_chat(tmp_path, tmp_path, 'owned-firewall', fixture)['ok']
+    else:
+        with pytest.raises(RuntimeError if outcome == 'original-error' else AssertionError) as caught:
+            subject.candidate_first_chat(tmp_path, tmp_path, 'owned-firewall', fixture)
+        if outcome == 'original-error':
+            assert caught.value is error
+    assert len(calls) == 1 and 'updated-first-chat-result.json' in saved

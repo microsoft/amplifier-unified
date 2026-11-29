@@ -276,6 +276,27 @@ async def automatic_refresh(root, selected, baseline, evidence, group, fixture):
     return result
 
 
+def candidate_first_chat(root, evidence, group, fixture):
+    """Qualify the final installed payload, even when its build stopped at scan."""
+    from amplifier_web import windows_consumer_payload as native
+    output = root / 'updated-first-chat-proof'
+    chat = None
+    try:
+        fixture.call([root / 'host/python/python.exe', '-B', '-I',
+            ROOT / 'tests/fixtures/consumer_first_chat.py', '--payload', root / 'host',
+            '--manifest-sha256', native.read(root)['delivery']['manifestSha256'],
+            '--output', output, '--windows-firewall-group', group], cwd=root, timeout=420)
+    finally:
+        path = output / 'first-chat-result.json'
+        if path.is_file():
+            chat = json.loads(path.read_bytes())
+            fixture.save(evidence / 'updated-first-chat-result.json', chat)
+    assert chat and all(chat.get(key) is True for key in ('ok', 'workersExited', 'payloadUnchanged'))
+    assert chat['completedGenerations'] == 1
+    assert chat['source'] == native.read(root)['revision']
+    return {key: value for key, value in chat.items() if key not in {'events', 'workerStderr'}}
+
+
 async def refresh(root, evidence, group, fixture, *, automatic=False):
     from amplifier_web import application_generations as generations
     from amplifier_web import consumer_updates, windows_consumer_payload as native, windows_launcher_refresh as owner
@@ -347,6 +368,10 @@ async def refresh(root, evidence, group, fixture, *, automatic=False):
         assert rebound['bootstrap'] == generations.bootstrap_identity(root / 'host/python')
         assert marker.read_bytes() == original_data
         assert owner.unfinished(home) is None
+        if automatic:
+            result['stage'] = 'updated Work first chat'
+            fixture.save(evidence / 'update-result.json', result)
+            result['updatedFirstChat'] = candidate_first_chat(root, evidence, group, fixture)
         result.update(ok=True, stage='complete', refresh=completed, dataPreserved=True,
                       distinctSourcePayloads=True, realTask=True,
                       limits=['Readiness failure was injected; restoration and subsequent readiness are real.',
