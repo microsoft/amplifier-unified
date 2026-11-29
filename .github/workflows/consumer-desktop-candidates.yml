@@ -43,6 +43,14 @@ on:
         description: Exercise ordinary user certificate import and exact cleanup on the disposable Mac
         type: boolean
         default: false
+      signed_host_source:
+        description: Optional exact Mac signing producer revision
+        type: string
+        default: ''
+      signed_host_run:
+        description: Original successful Mac signed-host producer run
+        type: string
+        default: ''
 permissions:
   contents: read
   actions: read
@@ -77,6 +85,8 @@ jobs:
       BASELINE_SOURCE: ${{ inputs.baseline_host_source }}
       BASELINE_RUN: ${{ inputs.baseline_host_run }}
       VERIFY_MAC_USER_TRUST: ${{ inputs.verify_mac_user_trust }}
+      SIGNED_HOST_SOURCE: ${{ inputs.signed_host_source }}
+      SIGNED_HOST_RUN: ${{ inputs.signed_host_run }}
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -89,12 +99,13 @@ jobs:
         id: inputs
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/consumer_desktop_inputs.py --target "$TARGET" --host-source "$HOST_SOURCE" --host-run "$HOST_RUN" --client-source "$CLIENT_SOURCE" --client-run "$CLIENT_RUN" --baseline-source "$BASELINE_SOURCE" --baseline-run "$BASELINE_RUN"
+        run: python scripts/consumer_desktop_inputs.py --target "$TARGET" --host-source "$HOST_SOURCE" --host-run "$HOST_RUN" --client-source "$CLIENT_SOURCE" --client-run "$CLIENT_RUN" --baseline-source "$BASELINE_SOURCE" --baseline-run "$BASELINE_RUN" --signed-source "$SIGNED_HOST_SOURCE" --signed-run "$SIGNED_HOST_RUN"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: consumer-host-${{ inputs.target }}
+          repository: ${{ steps.inputs.outputs.host_repository }}
+          name: ${{ steps.inputs.outputs.host_artifact }}
           path: original-host
-          run-id: ${{ inputs.host_run }}
+          run-id: ${{ steps.inputs.outputs.host_run }}
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: inputs.baseline_host_run != ''
@@ -134,7 +145,9 @@ jobs:
           from consumer_desktop_inputs import selected_host
           from package_consumer_desktop import compose
           target = os.environ['TARGET']; mac = target.startswith('darwin-')
-          host = selected_host(Path('original-host'), target=target, source=os.environ['HOST_SOURCE'])
+          host = selected_host(Path('original-host'), target=target, source=os.environ['HOST_SOURCE'],
+                               signed_source=os.environ['SIGNED_HOST_SOURCE'], signed_run=os.environ['SIGNED_HOST_RUN'],
+                               original_run=os.environ['HOST_RUN'])
           choices = [(Path('native-client/Amplifier.app') if mac else Path('native-client'),
                       Path('original-client/CLIENT-INFO.json' if mac else 'original-client/client-win-x64.json'), 'desktop')]
           if mac:
@@ -175,7 +188,9 @@ jobs:
           sys.path.insert(0, 'scripts')
           from consumer_desktop_inputs import selected_host
           from amplifier_web.consumer_bundles import stage_archive
-          host = selected_host(Path('original-host'), target=os.environ['TARGET'], source=os.environ['HOST_SOURCE'])
+          host = selected_host(Path('original-host'), target=os.environ['TARGET'], source=os.environ['HOST_SOURCE'],
+                               signed_source=os.environ['SIGNED_HOST_SOURCE'], signed_run=os.environ['SIGNED_HOST_RUN'],
+                               original_run=os.environ['HOST_RUN'])
           payload = Path(os.environ['RUNNER_TEMP']).resolve() / 'native-test-runtime'
           staged = stage_archive(host['archive'], payload, expected_archive_sha256=host['sha256'],
                                  expected_sha256=host['manifestSha256'], target=os.environ['TARGET'])
@@ -195,7 +210,9 @@ jobs:
           sys.path.insert(0, 'scripts')
           from consumer_desktop_inputs import selected_host
           target = os.environ['TARGET']
-          current = selected_host(Path('original-host'), target=target, source=os.environ['HOST_SOURCE'])
+          current = selected_host(Path('original-host'), target=target, source=os.environ['HOST_SOURCE'],
+                                  signed_source=os.environ['SIGNED_HOST_SOURCE'], signed_run=os.environ['SIGNED_HOST_RUN'],
+                                  original_run=os.environ['HOST_RUN'])
           baseline = selected_host(Path('original-baseline'), target=target, source=os.environ['BASELINE_SOURCE'])
           temporary = Path(os.environ['RUNNER_TEMP']).resolve()
           payload = temporary / 'native-test-runtime'

@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 
@@ -47,3 +48,46 @@ def test_selected_native_target_requires_its_real_pass_not_other_architectures()
                                      source="a" * 40, target="windows-x86_64")
     with pytest.raises(ValueError):
         inputs.validate_host_run({**run, "conclusion": "cancelled"}, jobs, source="a" * 40, target="windows-x86_64")
+
+
+def signed_fixture(folder):
+    archive = folder / "archive/amplifier-unified-1.2.3-darwin-aarch64.zip"
+    archive.parent.mkdir()
+    archive.write_bytes(b"original signed host; canonical bundle verifier checks contents")
+    manifest = archive.with_suffix('.manifest.json')
+    identity = {"product": "amplifier-unified", "version": "1.2.3", "source": "a" * 40, "target": "darwin-aarch64"}
+    manifest.write_text(json.dumps(identity))
+    receipt = {"schema_version": 1, **identity,
+               "producer": {"repository": "microsoft/amplifier-client-macos", "revision": "b" * 40, "run_id": "123"},
+               "original_inputs": {"repository": "microsoft/amplifier-unified", "source": "a" * 40, "run_id": "456"},
+               "signing": {"kind": "DeveloperID", "nativeSignaturesVerified": True, "notarized": True, "archiveUnchanged": True},
+               "qualification": {"firstChatNetworkBlocked": True},
+               "archive": {"name": archive.name, "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(), "bytes": archive.stat().st_size},
+               "manifest": {"name": manifest.name, "sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()}}
+    return receipt, archive
+
+
+@pytest.mark.parametrize("change", ["none", "archive", "source", "producer", "original", "notary", "qualification"])
+def test_signed_host_binds_original_bytes_source_and_both_completed_runs(tmp_path, change):
+    receipt, archive = signed_fixture(tmp_path)
+    if change == 'archive':
+        archive.write_bytes(b'resealed different bytes')
+    elif change == 'source':
+        receipt['source'] = 'c' * 40
+    elif change == 'producer':
+        receipt['producer']['run_id'] = '999'
+    elif change == 'original':
+        receipt['original_inputs']['run_id'] = '999'
+    elif change == 'notary':
+        receipt['signing']['notarized'] = False
+    elif change == 'qualification':
+        receipt['qualification']['firstChatNetworkBlocked'] = False
+    (tmp_path / 'SIGNED-HOST-INFO.json').write_text(json.dumps(receipt))
+    def select():
+        return inputs.selected_host(tmp_path, target='darwin-aarch64', source='a' * 40,
+                                    signed_source='b' * 40, signed_run='123', original_run='456')
+    if change == 'none':
+        assert select()['archive'] == str(archive.resolve())
+    else:
+        with pytest.raises(ValueError):
+            select()

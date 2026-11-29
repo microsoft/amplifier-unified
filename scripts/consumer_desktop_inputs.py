@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -36,9 +37,14 @@ def validate_host_run(run: dict, jobs: list[dict], *, source: str, target: str) 
         raise ValueError("This exact host target and its source collection have not passed.")
 
 
-def selected_host(folder: Path, *, target: str, source: str) -> dict:
+def selected_host(folder: Path, *, target: str, source: str, signed_source: str = "",
+                  signed_run: str = "", original_run: str = "") -> dict:
     if target not in CLIENTS or not re.fullmatch(r"[a-f0-9]{40}", source):
         raise ValueError("Choose a supported native target and exact host source.")
+    if signed_source or signed_run:
+        return selected_signed_host(folder, target=target, source=source,
+                                    producer_source=signed_source, producer_run=signed_run,
+                                    original_run=original_run)
     candidate = json.loads((folder / "candidate.json").read_bytes())
     version = candidate.get("version", "")
     if (candidate.get("target") != target or candidate.get("revision") != source
@@ -53,6 +59,59 @@ def selected_host(folder: Path, *, target: str, source: str) -> dict:
     return {**candidate, "archive": str(archive.resolve())}
 
 
+def selected_signed_host(folder: Path, *, target: str, source: str, producer_source: str,
+                         producer_run: str, original_run: str) -> dict:
+    """Use the original signed ZIP, never sign or reseal an inventoried payload.
+
+    The caller verifies the producer run through GitHub before downloading. This
+    binds that run's finite receipt to its original inputs and actual bytes; the
+    canonical bundle verifier still checks the complete payload at composition.
+    """
+    if (target not in {"darwin-aarch64", "darwin-x86_64"}
+            or not all(re.fullmatch(r"[a-f0-9]{40}", value) for value in (source, producer_source))
+            or not all(re.fullmatch(r"[0-9]+", value) for value in (producer_run, original_run))):
+        raise ValueError("Select the exact signed producer and original host build.")
+    receipt = json.loads((folder / "SIGNED-HOST-INFO.json").read_bytes())
+    version = receipt.get("version", "")
+    original = receipt.get("original_inputs", {})
+    signing = receipt.get("signing", {})
+    qualification = receipt.get("qualification", {})
+    if (receipt.get("schema_version") != 1 or receipt.get("product") != "amplifier-unified"
+            or receipt.get("source") != source or receipt.get("target") != target
+            or not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version)
+            or receipt.get("producer") != {"repository": "microsoft/amplifier-client-macos",
+                                           "revision": producer_source, "run_id": producer_run}
+            or original.get("repository") != "microsoft/amplifier-unified"
+            or original.get("source") != source or original.get("run_id") != original_run
+            or signing.get("kind") != "DeveloperID"
+            or any(signing.get(key) is not True for key in
+                   ("nativeSignaturesVerified", "notarized", "archiveUnchanged"))
+            or qualification.get("firstChatNetworkBlocked") is not True):
+        raise ValueError("The signed host receipt differs from its selected, qualified producer.")
+    chosen = {}
+    for key, suffix in (("archive", ".zip"), ("manifest", ".manifest.json")):
+        item = receipt.get(key, {})
+        name = f"amplifier-unified-{version}-{target}{suffix}"
+        checksum = item.get("sha256", "")
+        path = folder / "archive" / name
+        if (item.get("name") != name or not isinstance(checksum, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", checksum)
+                or path.is_symlink() or not path.is_file()):
+            raise ValueError("The signed host's original asset is missing or substituted.")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != checksum:
+                raise ValueError("The signed host's original asset bytes changed.")
+        chosen[key] = (path, checksum)
+    manifest = json.loads(chosen["manifest"][0].read_bytes())
+    if any(manifest.get(key) != receipt[key] for key in ("product", "version", "source", "target")):
+        raise ValueError("The signed manifest differs from its selected host.")
+    if receipt["archive"].get("bytes") != chosen["archive"][0].stat().st_size:
+        raise ValueError("The signed host archive size changed.")
+    return {"version": version, "revision": source, "target": target,
+            "archive": str(chosen["archive"][0].resolve()), "sha256": chosen["archive"][1],
+            "manifestSha256": chosen["manifest"][1], "signedProducer": receipt["producer"]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=CLIENTS, required=True)
@@ -62,15 +121,22 @@ def main():
     parser.add_argument("--client-run", required=True)
     parser.add_argument("--baseline-source", default="")
     parser.add_argument("--baseline-run", default="")
+    parser.add_argument("--signed-source", default="")
+    parser.add_argument("--signed-run", default="")
     args = parser.parse_args()
     if bool(args.baseline_source) != bool(args.baseline_run):
         raise ValueError("Select both the baseline source and its original build run.")
+    if (bool(args.signed_source) != bool(args.signed_run)
+            or args.signed_run and not args.target.startswith("darwin-")):
+        raise ValueError("Select both the original Mac signing source and its passing run.")
     token = os.environ["GH_TOKEN"]
     client, artifact = CLIENTS[args.target]
     selections = [("microsoft/amplifier-unified", args.host_source, args.host_run),
                   (client, args.client_source, args.client_run)]
     if args.baseline_run:
         selections.append(("microsoft/amplifier-unified", args.baseline_source, args.baseline_run))
+    if args.signed_run:
+        selections.append(("microsoft/amplifier-client-macos", args.signed_source, args.signed_run))
     for repository, source, run in selections:
         if not re.fullmatch(r"[0-9]+", run):
             raise ValueError("Choose a numeric original build run.")
@@ -91,6 +157,9 @@ def main():
             validate_run(observed, repository=repository, source=source)
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write(f"client_repository={client}\nclient_artifact={artifact}\n")
+        output.write("host_repository=" + ("microsoft/amplifier-client-macos" if args.signed_run else "microsoft/amplifier-unified") + "\n")
+        output.write("host_artifact=" + ("amplifier-unified-signed-host-" if args.signed_run else "consumer-host-") + args.target + "\n")
+        output.write("host_run=" + (args.signed_run or args.host_run) + "\n")
 
 
 if __name__ == "__main__":
