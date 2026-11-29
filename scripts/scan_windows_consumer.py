@@ -51,7 +51,8 @@ if($status.AntivirusSignatureLastUpdated){$signatureUpdated=$status.AntivirusSig
 
 def identity(path: Path) -> dict:
     info = path.stat(follow_symlinks=False)
-    if not stat.S_ISREG(info.st_mode) or path.is_symlink():
+    if (not stat.S_ISREG(info.st_mode) or path.is_symlink()
+            or getattr(info, "st_file_attributes", 0) & 0x400):
         raise ValueError("Scan input must be an existing regular file.")
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -80,6 +81,57 @@ def selected_assets(directory: Path, archive: Path) -> tuple[dict, list[tuple[Pa
         assets.append((path.resolve(), item))
     return {"version": version, "source": source, "compiler": compiler,
             "buildReceiptSha256": identity(report_path)["sha256"]}, assets
+
+
+def selected_desktop_assets(directory: Path, composition: Path) -> tuple[dict, list[tuple[Path, dict]]]:
+    """Bind the new outer EXE independently from its embedded host's scan.
+
+    The native client producer owns packaging/inventory validation. Its original
+    receipt and Unified composition are immutable inputs here, not a new build.
+    """
+    report_path = directory / "installer.json"
+    report_identity, composition_identity = identity(report_path), identity(composition)
+    if report_identity["bytes"] > 1024 * 1024 or composition_identity["bytes"] > 128 * 1024:
+        raise ValueError("Oversized desktop installer selection.")
+    report, composed = json.loads(report_path.read_bytes()), json.loads(composition.read_bytes())
+    client, host, setup = report.get("client", {}), composed.get("host", {}), composed.get("host_setup", {})
+    version, source = client.get("version", ""), client.get("source", "")
+    digest = lambda value: isinstance(value, str) and bool(re.fullmatch("[a-f0-9]{64}", value))
+    if (report.get("schema_version") != 1 or report.get("product") != "amplifier-client-windows-installer"
+            or report.get("kind") != "full" or client.get("product") != "amplifier-client-windows"
+            or client.get("schema_version") != 1 or client.get("targets") != ["windows-x86_64"]
+            or client.get("entrypoint") != "Amplifier.exe"
+            or not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?", version)
+            or not re.fullmatch("[a-f0-9]{40}", source)
+            or report.get("artifact") != f"Amplifier-{version}-full-windows-x64.exe"
+            or composed.get("schema_version") != 1 or composed.get("product") != "amplifier-desktop"
+            or composed.get("target") != "windows-x86_64"
+            or composed.get("client") != {**client, "path": "Amplifier"}
+            or report.get("composition_sha256") != composition_identity["sha256"]
+            or not digest(report.get("compiler_sha256"))
+            or not isinstance(report.get("compiler_version"), str) or not report["compiler_version"].strip()
+            or set(report.get("build_tools", {})) != {"scripts/package-installer.py", "installer/Amplifier.iss"}
+            or not all(digest(value) for value in report["build_tools"].values())
+            or not re.fullmatch(r"\d+\.\d+\.\d+", host.get("version", ""))
+            or not re.fullmatch("[a-f0-9]{40}", host.get("source", ""))
+            or not digest(host.get("archive_sha256")) or not digest(host.get("manifest_sha256"))
+            or host.get("path") != "Amplifier/support/host/host.zip"
+            or host.get("format") != "zip"
+            or host.get("asset_name") != f"amplifier-unified-{host.get('version')}-windows-x86_64.zip"
+            or setup.get("schema_version") != 1 or setup.get("version") != host["version"]
+            or setup.get("source") != host["source"] or not digest(setup.get("sha256"))
+            or setup.get("asset_name") != f"AmplifierUnifiedSetup-{host['version']}-windows-x64.exe"
+            or type(setup.get("bytes")) is not int or setup["bytes"] <= 0):
+        raise ValueError("Select the original full Windows installer and exact composition receipt.")
+    artifact = directory / report["artifact"]
+    selected = identity(artifact)
+    if selected["sha256"] != report.get("sha256") or selected["bytes"] != report.get("bytes"):
+        raise ValueError("Outer installer differs from its selected build receipt.")
+    return {"version": version, "source": source, "host": host, "hostSetup": setup,
+            "compiler": {"sha256": report["compiler_sha256"], "fileVersion": report["compiler_version"],
+                         "buildTools": report["build_tools"]},
+            "compositionSha256": composition_identity["sha256"],
+            "buildReceiptSha256": report_identity["sha256"]}, [(artifact.resolve(), selected)]
 
 
 class Defender:
@@ -131,14 +183,24 @@ def ready(observation: dict) -> bool:
 
 
 def scan(directory: Path, archive: Path, output: Path, *, defender=None) -> dict:
+    return _scan(lambda: selected_assets(directory, archive), output,
+                 kind="windows-consumer-defender-scan", defender=defender)
+
+
+def scan_desktop(directory: Path, composition: Path, output: Path, *, defender=None) -> dict:
+    return _scan(lambda: selected_desktop_assets(directory, composition), output,
+                 kind="windows-desktop-defender-scan", defender=defender)
+
+
+def _scan(select, output: Path, *, kind: str, defender=None) -> dict:
     if output.exists():
         raise ValueError("Retain the previous scan result; choose a new output file.")
     defender = defender or Defender()
-    record = {"schema": 1, "kind": "windows-consumer-defender-scan", "status": "inconclusive",
+    record = {"schema": 1, "kind": kind, "status": "inconclusive",
               "startedAt": datetime.now(timezone.utc).isoformat(), "assets": [],
               "policyChanged": False, "remediationRequested": False}
     try:
-        selected, assets = selected_assets(directory, archive)
+        selected, assets = select()
         record.update(selected)
         before = defender.observe()
         record["before"] = before
@@ -193,14 +255,23 @@ def scan(directory: Path, archive: Path, output: Path, *, defender=None) -> dict
 
 def verify(directory: Path, archive: Path, receipt: Path) -> dict:
     """Publication rechecks the exact bytes, never executes or reruns the scan."""
-    selected, assets = selected_assets(directory, archive)
+    return _verify(*selected_assets(directory, archive), receipt,
+                   kind="windows-consumer-defender-scan")
+
+
+def verify_desktop(directory: Path, composition: Path, receipt: Path) -> dict:
+    return _verify(*selected_desktop_assets(directory, composition), receipt,
+                   kind="windows-desktop-defender-scan")
+
+
+def _verify(selected, assets, receipt: Path, *, kind: str) -> dict:
     if receipt.is_symlink() or receipt.stat().st_size > 128 * 1024:
         raise ValueError("Unsafe or oversized Microsoft Defender receipt.")
     value = json.loads(receipt.read_bytes())
     started = datetime.fromisoformat(value["startedAt"])
     finished = datetime.fromisoformat(value["finishedAt"])
     if (type(value.get("schema")) is not int or value["schema"] != 1
-            or value.get("kind") != "windows-consumer-defender-scan"
+            or value.get("kind") != kind
             or value.get("status") != "clean" or value.get("policyChanged") is not False
             or value.get("remediationRequested") is not False
             or any(value.get(k) != v for k, v in selected.items())
@@ -217,12 +288,19 @@ def verify(directory: Path, archive: Path, receipt: Path) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("scan", "verify"))
+    parser.add_argument("command", choices=("scan", "verify", "scan-desktop", "verify-desktop"))
     parser.add_argument("--producer", type=Path, required=True)
-    parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--archive", type=Path)
+    parser.add_argument("--composition", type=Path)
     parser.add_argument("--receipt", type=Path, required=True)
     args = parser.parse_args()
-    result = (scan if args.command == "scan" else verify)(args.producer, args.archive, args.receipt)
+    desktop = args.command.endswith("-desktop")
+    selection = args.composition if desktop else args.archive
+    if selection is None:
+        parser.error("--composition is required for desktop scans; --archive for host scans.")
+    operation = {"scan": scan, "verify": verify, "scan-desktop": scan_desktop,
+                 "verify-desktop": verify_desktop}[args.command]
+    result = operation(args.producer, selection, args.receipt)
     print(json.dumps({key: result.get(key) for key in ("status", "source", "version", "error")}))
     return 0 if result["status"] == "clean" else 1
 

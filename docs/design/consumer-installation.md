@@ -59,6 +59,16 @@ private-preview label nor a signature settles an antivirus detection. Retain
 scanner results and resolve the detected or inconclusive outcome before another
 installer attempt. The signed/notarized Mac path remains separate.
 
+The full Windows desktop installer is a new executable, so the embedded host's
+scan does not qualify it. The composition workflow uses the same Defender owner
+to scan that exact outer installer before running it, and verifies its unchanged
+bytes again before candidate handoff. Its separate `windows-desktop-defender-scan.json`
+binds the client and host selections, original installer/composition receipts,
+compiler and build inputs, and scanner/definition observations. Missing, changed,
+detected, unavailable or inconclusive results do not qualify delivery. Retained
+failed artifacts remain diagnostic evidence; neither this scan nor a clean
+private preview establishes signing, reputation or Windows 11 UI acceptance.
+
 ## Installation, updates and extensions
 
 The host setup entrypoint returns a bounded machine-readable receipt:
