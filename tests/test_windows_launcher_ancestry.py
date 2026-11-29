@@ -24,6 +24,7 @@ class Ancestry:
         self.parents = {10: 20, 20: 77}
         self.running = True
         self.opened, self.closed, self.walked = [], [], []
+        self.capabilities = []
         self.active = {}
         spec = SimpleNamespace(python=str(tmp_path / "tools/amplifier-unified/Scripts/pythonw.exe"),
                                tool_path="tools", launch_roots={}, github_access="auto",
@@ -36,14 +37,18 @@ class Ancestry:
         self.adapter = refresh.TaskService(tmp_path / "app")
 
     @contextmanager
-    def process(self, pid):
+    def process(self, pid, *, query_only=False):
         self.opened.append(pid)
+        self.capabilities.append((pid, query_only))
         self.active[pid] = self.active.get(pid, 0) + 1
         try:
             node = self.nodes.get(pid)
             if isinstance(node, Exception):
                 raise node
-            yield None if node is None else {**node, "exited": lambda: node.get("exited", False)}
+            identity = None if node is None else dict(node)
+            if identity is not None and not query_only:
+                identity["exited"] = lambda: node.get("exited", False)
+            yield identity
         finally:
             self.active[pid] -= 1
             self.closed.append(pid)
@@ -91,6 +96,7 @@ def test_verified_ancestor_older_than_host_proves_caller_is_outside(tmp_path, mo
     tree.parents[20] = 77  # Recycled parent field cannot override native birth.
     assert tree.adapter.inside_host() is False
     assert tree.walked == [10]
+    assert tree.capabilities == [(77, False), (10, True), (20, True)]
     tree.settled()
 
 

@@ -1126,7 +1126,7 @@ class TaskService:
                 if not matches(record, host) or host["exited"]():
                     raise Refused(reason)
                 operation, process_id = "opening-caller", os.getpid()
-                current = held.enter_context(process(os.getpid()))
+                current = held.enter_context(process(os.getpid(), query_only=True))
                 seen = set()
                 for _ in range(64):
                     operation = "checking-ancestor"
@@ -1144,7 +1144,7 @@ class TaskService:
                     if not parent:
                         return False
                     operation, process_id = "opening-parent", parent
-                    older = held.enter_context(process(parent))
+                    older = held.enter_context(process(parent, query_only=True))
                     operation = "checking-parent"
                     if older is None or int(older["created"]) > int(current["created"]):
                         # An unrelated reused intermediate ID does not establish

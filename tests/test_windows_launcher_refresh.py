@@ -700,8 +700,8 @@ def test_task_service_reads_the_owned_task_and_uses_the_normal_stop(tmp_path, mo
     def identity(pid):
         return {"pid": pid, "created": births[pid], "image": r"C:\Python\pythonw.exe"}
     @contextmanager
-    def process(pid):
-        yield {**identity(pid), "exited": lambda: False}
+    def process(pid, *, query_only=False):
+        yield {**identity(pid), **({} if query_only else {"exited": lambda: False})}
     monkeypatch.setattr(windows_task_runtime, "process", process)
     monkeypatch.setattr(windows_task_runtime, "read", lambda value: identity(77))
     monkeypatch.setattr(windows_task_runtime, "parent_pid", lambda pid: parents[pid])

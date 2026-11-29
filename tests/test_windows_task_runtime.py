@@ -8,6 +8,7 @@ from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -612,6 +613,96 @@ def test_native_failure_record_round_trip_through_the_real_private_files(tmp_pat
     runtime.record_failure(value, WindowsServiceError("General reason."), "launcher",
                            unless_since=time.time() - 60)
     assert runtime.last_failure(value)["errorType"] == "FileNotFoundError"
+
+
+@pytest.fixture
+def process_api(monkeypatch):
+    """Native call boundary only; no real Windows process is queried here."""
+    creation = 134000000000000001
+
+    def times(handle, created, *other):
+        assert handle == 71
+        created._obj.dwHighDateTime, created._obj.dwLowDateTime = creation >> 32, creation & 0xffffffff
+        return True
+
+    def image(handle, flags, buffer, size):
+        assert handle == 71 and flags == 0
+        buffer.value = r"C:\Windows\System32\svchost.exe"
+        return True
+
+    api = SimpleNamespace(OpenProcess=Mock(return_value=71), CloseHandle=Mock(return_value=True),
+                          GetProcessTimes=Mock(side_effect=times), QueryFullProcessImageNameW=Mock(side_effect=image),
+                          WaitForSingleObject=Mock(return_value=258))
+    monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(runtime.C, "WinDLL", Mock(return_value=api), raising=False)
+    monkeypatch.setattr(runtime.C, "get_last_error", lambda: 5, raising=False)
+
+    def error(code):
+        value = PermissionError(13, "synthetic native denial")
+        value.winerror = code
+        return value
+
+    monkeypatch.setattr(runtime.C, "WinError", error, raising=False)
+    return api
+
+
+@pytest.mark.parametrize("query_only, access", [(False, 0x101000), (True, 0x1000)])
+def test_retained_process_handle_requests_only_its_explicit_capability(process_api, query_only, access):
+    with runtime.process(123, query_only=query_only) as identity:
+        assert identity["pid"] == 123 and identity["created"] == "134000000000000001"
+        assert identity["image"] == r"C:\Windows\System32\svchost.exe"
+        if query_only:
+            assert "exited" not in identity
+            process_api.WaitForSingleObject.assert_not_called()
+        else:
+            assert identity["exited"]() is False
+            process_api.WaitForSingleObject.assert_called_once_with(71, 0)
+        process_api.CloseHandle.assert_not_called()
+    process_api.OpenProcess.assert_called_once_with(access, False, 123)
+    process_api.CloseHandle.assert_called_once_with(71)
+
+
+@pytest.mark.parametrize("query_only", [False, True])
+def test_denied_process_identity_does_not_retry_or_become_absent(process_api, query_only):
+    process_api.OpenProcess.return_value = None
+    with pytest.raises(PermissionError) as error:
+        with runtime.process(123, query_only=query_only):
+            pytest.fail("Access denial cannot yield an identity")
+    assert error.value.winerror == 5
+    process_api.OpenProcess.assert_called_once_with(0x1000 if query_only else 0x101000, False, 123)
+    process_api.GetProcessTimes.assert_not_called()
+    process_api.CloseHandle.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["times", "image", "caller"])
+def test_query_identity_closes_retained_handle_after_failure(process_api, failure):
+    if failure != "caller":
+        method = process_api.GetProcessTimes if failure == "times" else process_api.QueryFullProcessImageNameW
+        method.side_effect, method.return_value = None, False
+    with pytest.raises(PermissionError):
+        with runtime.process(123, query_only=True):
+            assert failure == "caller"
+            raise PermissionError("synthetic caller failure")
+    process_api.CloseHandle.assert_called_once_with(71)
+    process_api.WaitForSingleObject.assert_not_called()
+
+
+@pytest.mark.parametrize("value", [None, "yes", 1])
+def test_query_capability_requires_an_explicit_boolean(process_api, value):
+    with pytest.raises(ValueError, match="explicit process-handle"):
+        with runtime.process(123, query_only=value):
+            pytest.fail("Invalid capability cannot yield a handle")
+    process_api.OpenProcess.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Native passive Windows process handle required")
+def test_native_query_identity_matches_retained_host_identity_without_liveness_capability():
+    with runtime.process(os.getpid()) as host:
+        assert not host["exited"]()
+        with runtime.process(os.getpid(), query_only=True) as identity:
+            assert runtime.matches(host, identity)
+            assert set(identity) == {"pid", "created", "image"}
+        assert not host["exited"]()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Native passive Windows process handle required")
