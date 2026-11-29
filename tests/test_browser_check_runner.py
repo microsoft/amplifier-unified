@@ -24,6 +24,55 @@ def current_plan():
     return runner.load_plan(ROOT, ROOT / 'tests/web/browser-checks.json')[0]
 
 
+def suggestion_readiness_browser_addition(rows, readiness_scripts=()):
+    """Prove the actual host journey before subtracting historical coverage."""
+    script = 'tests/web/suggestion-readiness-browser.mjs'
+    expected = {'id': 'suggestion-readiness', 'command': ['node', script]}
+    owners = [row for row in rows if row['id'] == expected['id']
+              or any(Path(part).name == Path(script).name for part in row['command'])]
+    assert owners == [expected], 'suggestion-readiness: expected one exact host owner'
+    assert not any(Path(part).name == Path(script).name for part in readiness_scripts), (
+        'suggestion-readiness: duplicate readiness owner')
+    return {expected['id']}
+
+
+@pytest.mark.parametrize('fault', ['missing', 'duplicate', 'renamed-duplicate',
+                                  'command', 'cwd', 'environment', 'readiness'])
+def test_suggestion_readiness_owner_refuses_missing_duplicate_or_changed_journey(fault):
+    row = {'id': 'suggestion-readiness',
+           'command': ['node', 'tests/web/suggestion-readiness-browser.mjs']}
+    rows = [row]
+    readiness = ()
+    assert suggestion_readiness_browser_addition(rows) == {'suggestion-readiness'}
+    if fault == 'missing':
+        rows.clear()
+    elif fault == 'duplicate':
+        rows.append(dict(row))
+    elif fault == 'renamed-duplicate':
+        rows.append({**row, 'id': 'another-name'})
+    elif fault == 'command':
+        row['command'].append('--skip-installed')
+    elif fault == 'cwd':
+        row['cwd'] = '.build/web-client'
+    elif fault == 'environment':
+        row['env'] = {'UNEXPECTED': '1'}
+    else:
+        readiness = ('tests/suggestion-readiness-browser.mjs',)
+    with pytest.raises(AssertionError, match='suggestion-readiness'):
+        suggestion_readiness_browser_addition(rows, readiness)
+
+
+def test_suggestion_readiness_keeps_all_prior_registry_rows_and_order():
+    host = json.loads((ROOT / 'tests/web/browser-checks.json').read_text())
+    plan = current_plan()
+    assert suggestion_readiness_browser_addition(host['scenarios']) == {'suggestion-readiness'}
+    assert suggestion_readiness_browser_addition(plan['scenarios']) == {'suggestion-readiness'}
+    assert [row['id'] for row in plan['scenarios']] == host['scenarioOrder']
+    assert host['scenarioOrder'][-3:] == [
+        'transcript-suggestion-mounted', 'transcript-suggestion-boot', 'suggestion-readiness']
+    assert 'suggestion-readiness' not in {row['id'] for row in coverage_plan()['scenarios']}
+
+
 def coverage_paths(value):
     """Compare frozen coverage identities independently of their new directories."""
     return value.replace('../../tests/web/', 'tests/').replace('.build/web-client/tests/', 'tests/').replace('tests/web/', 'tests/')
@@ -1109,11 +1158,11 @@ def test_linked_instances_has_one_client_owner_and_preserves_prior_order():
     index = host['scenarioOrder'].index('linked-instances')
     assert host['scenarioOrder'][index - 1:index + 2] == [
         'device-pairing', 'linked-instances', 'standard-ux-keyboard-reflow']
-    previous = [name for name in host['scenarioOrder'] if name not in {'linked-instances', 'session-health-retry-preparation', 'peer-rollup'}]
+    previous = [name for name in host['scenarioOrder'] if name not in {'linked-instances', 'session-health-retry-preparation', 'peer-rollup'} | suggestion_readiness_browser_addition(plan['scenarios'])]
     assert len(previous) == len(set(previous)) == 179
     assert hashlib.sha256(json.dumps(previous).encode()).hexdigest() == (
         '162ea1e700375b94b7ef9123f738c5475451f8e93374b9d660dd2a425d1ad9c8')
-    assert len(plan['scenarios']) == len({row['id'] for row in plan['scenarios']}) == 182
+    assert len(plan['scenarios']) == len({row['id'] for row in plan['scenarios']}) == 182 + len(suggestion_readiness_browser_addition(plan['scenarios']))
     assert 'linked-instances' not in {row['id'] for row in coverage_plan()['scenarios']}
     assert proof['registrySha256'] == {'unified': runner.digest(host_path),
                                       'client': runner.digest(client_path)}
@@ -1205,7 +1254,8 @@ def browser_additions_after_update_configuration_hold(rows, readiness_scripts=()
     return ({name, *extra} | model_change_history_browser_addition(rows, readiness_scripts)
             | grouped_work_browser_addition(rows, readiness_scripts)
             | transcript_suggestion_browser_addition(rows, readiness_scripts)
-            | linked_instances_browser_addition(rows, readiness_scripts))
+            | linked_instances_browser_addition(rows, readiness_scripts)
+            | suggestion_readiness_browser_addition(rows, readiness_scripts))
 
 
 def grouped_work_browser_addition(rows, readiness_scripts=()):
@@ -1557,7 +1607,8 @@ def test_transcript_suggestion_is_composed_once_without_reordering_prior_owners(
     plan, proof = runner.load_plan(ROOT, ROOT / 'tests/web/browser-checks.json')
     names = TRANSCRIPT_SUGGESTION_BROWSER_IDS
     assert transcript_suggestion_browser_addition(plan['scenarios']) == set(names)
-    assert host['scenarioOrder'][-2:] == list(names)
+    assert [name for name in host['scenarioOrder']
+            if name not in suggestion_readiness_browser_addition(plan['scenarios'])][-2:] == list(names)
     client_path = source_test('tests/transcript-suggestion-boot-browser.mjs').with_name('browser-checks.json')
     client = json.loads(client_path.read_text())
     for name in names:
@@ -1615,7 +1666,7 @@ def test_shared_room_is_composed_once_from_selected_client_owner():
     changelog_ids = changelog_days_browser_addition(plan['scenarios'])
     activity_ids = retained_activity_browser_addition(plan['scenarios'])
     suggestion_ids = transcript_suggestion_browser_addition(plan['scenarios'])
-    preceding_order = [identity for identity in host['scenarioOrder'] if identity not in pass2_ids | changelog_ids | activity_ids | suggestion_ids | {'external-approval', 'attachment-preview'}]
+    preceding_order = [identity for identity in host['scenarioOrder'] if identity not in pass2_ids | changelog_ids | activity_ids | suggestion_ids | suggestion_readiness_browser_addition(plan['scenarios']) | {'external-approval', 'attachment-preview'}]
     assert preceding_order[-2:] == ['external-multiparty', name]
     assert shared_room_browser_addition(plan['scenarios']) == {name}
     assert [row['id'] for row in plan['scenarios']] == host['scenarioOrder']
@@ -2227,7 +2278,7 @@ def test_attachment_focus_workflow_retains_failures_and_default_coverage():
     assert workflow['on']['workflow_dispatch']['inputs']['attachment_consumption']['default'] == 'false'
     assert 'attachment_consumption' not in workflow['on']['workflow_call']['inputs']
     job = workflow['jobs']['browser']
-    assert job['if'] == '${{ !inputs.permissions_history && !inputs.readiness_trio && !inputs.canvas_qualification && !inputs.peer_messages && !inputs.mcp_boundary && !inputs.compact_composer && !inputs.destination_history && !inputs.settings_close_diagnostic && !inputs.attachment_experience }}'
+    assert job['if'] == '${{ !inputs.suggestion_readiness && !inputs.permissions_history && !inputs.readiness_trio && !inputs.canvas_qualification && !inputs.peer_messages && !inputs.mcp_boundary && !inputs.compact_composer && !inputs.destination_history && !inputs.settings_close_diagnostic && !inputs.attachment_experience }}'
     runs = [step for step in job['steps'] if 'python scripts/browser_check_runner.py --plan' in step.get('run', '')]
     assert len(runs) == 2
     flag = "${{ inputs.attachment_consumption && '--attachment-consumption' || '' }}"
@@ -2281,9 +2332,9 @@ def test_destination_history_manual_route_is_fixed_and_preserves_default_coverag
     option = workflow['on']['workflow_dispatch']['inputs']['destination_history']
     assert option['type'] == 'boolean' and option['default'] == 'false'
     assert workflow['permissions'] == {'contents': 'read'}
-    assert workflow['jobs']['browser']['if'] == '${{ !inputs.permissions_history && !inputs.readiness_trio && !inputs.canvas_qualification && !inputs.peer_messages && !inputs.mcp_boundary && !inputs.compact_composer && !inputs.destination_history && !inputs.settings_close_diagnostic && !inputs.attachment_experience }}'
+    assert workflow['jobs']['browser']['if'] == '${{ !inputs.suggestion_readiness && !inputs.permissions_history && !inputs.readiness_trio && !inputs.canvas_qualification && !inputs.peer_messages && !inputs.mcp_boundary && !inputs.compact_composer && !inputs.destination_history && !inputs.settings_close_diagnostic && !inputs.attachment_experience }}'
     focused = workflow['jobs']['destination-history']
-    assert focused['if'] == '${{ !inputs.permissions_history && !inputs.readiness_trio && !inputs.peer_messages && !inputs.compact_composer && (inputs.destination_history || inputs.settings_close_diagnostic) }}'
+    assert focused['if'] == '${{ !inputs.suggestion_readiness && !inputs.permissions_history && !inputs.readiness_trio && !inputs.peer_messages && !inputs.compact_composer && (inputs.destination_history || inputs.settings_close_diagnostic) }}'
     assert workflow['on']['workflow_dispatch']['inputs']['settings_close_diagnostic']['default'] == 'false'
     assert focused['runs-on'] == 'ubuntu-latest' and focused['timeout-minutes'] == '30'
     steps = focused['steps']
@@ -2320,7 +2371,7 @@ def test_attachment_experience_route_is_fixed_and_installs_the_exact_wheel():
     assert option == {'description': 'Fixed attachment modal/drop and consumption checks, source and installed wheel',
                       'type': 'boolean', 'default': 'false'}
     job = workflow['jobs']['attachment-experience']
-    assert job['if'] == '${{ !inputs.permissions_history && !inputs.readiness_trio && inputs.attachment_experience }}'
+    assert job['if'] == '${{ !inputs.suggestion_readiness && !inputs.permissions_history && !inputs.readiness_trio && inputs.attachment_experience }}'
     assert job['timeout-minutes'] == '30'
     runs = '\n'.join(step.get('run', '') for step in job['steps'])
     assert "wanted = ('attachment-experience', 'attachment-consumption')" in runs

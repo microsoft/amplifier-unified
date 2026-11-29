@@ -1249,6 +1249,10 @@
         "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
         "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/external-approval"
       }
+    },
+    {
+      "id": "suggestion-readiness",
+      "command": ["node", "tests/web/suggestion-readiness-browser.mjs"]
     }
   ],
   "scenarioOrder": [
@@ -1433,6 +1437,7 @@
     "external-approval",
     "attachment-preview",
     "transcript-suggestion-mounted",
-    "transcript-suggestion-boot"
+    "transcript-suggestion-boot",
+    "suggestion-readiness"
   ]
 }
