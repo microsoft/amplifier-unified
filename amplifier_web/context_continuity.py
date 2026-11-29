@@ -19,6 +19,7 @@ _REFUSAL_CODES = {
     "recovery_source_changed", "recovery_evidence_required", "native_checkpoint_invalid",
     "recovery_no_eligible_work", "recovery_retention_changed", "native_measurement_unavailable",
     "recovery_request_changed", "native_no_reduction", "native_input_oversized",
+    "recovery_budget_exhausted", "summary_work_paused",
 }
 
 
@@ -72,6 +73,9 @@ class ContextRecoveryError(RuntimeError):
                 "The saved checkpoint cannot establish a model transition. Preserve the original history "
                 "and use a compatible validated source. Choosing a model does not repair corruption or changed source."),
             "transition_unsupported": _UNSUPPORTED_TRANSITION_GUIDANCE,
+            "native_recovery_unsupported": (
+                "Update Managed Context before requesting native recovery. This version cannot "
+                "reserve and limit paid recovery calls; no recovery was started."),
         }.get(code, "Inspect the retained recovery receipt; no automatic retry is permitted.")
         super().__init__(f"Context recovery stopped [{code}]. {guidance}")
 
@@ -446,6 +450,18 @@ class ContextContinuity:
                                        or call["report"].get("sourceCheckpointSha256") != row.get("sourceCheckpointSha256")
                                        for call in calls)):
                             raise ValueError()
+                    elif row.get("kind") == "native-recovery":
+                        calls = row.get("calls")
+                        if (type(row.get("maxCalls")) is not int or row["maxCalls"] < 1
+                                or not isinstance(calls, list) or len(calls) > row["maxCalls"]
+                                or any(not isinstance(call, dict)
+                                       or call.get("state") not in {"reserved", "completed"}
+                                       or not isinstance(call.get("report"), dict)
+                                       or call["report"].get("method") != "native"
+                                       or call["report"].get("targetIdentity") != row["identity"]
+                                       or call["report"].get("sourceCheckpointSha256") is not None
+                                       for call in calls)):
+                            raise ValueError()
             except FileNotFoundError:
                 journal = {"version": 1, "current": None, "attempts": {}}
             except (ValueError, OSError, TypeError, AttributeError, KeyError):
@@ -567,6 +583,10 @@ class ContextContinuity:
                     if "cacheMove" in grant:
                         result["additionalAllowance"]["cacheMove"] = {
                             key: grant["cacheMove"][key] for key in ("fromGeneration", "toGeneration", "cacheMoveId")}
+            elif record.get("kind") == "native-recovery":
+                result.update(kind="native-recovery", outcome=record.get("outcome"),
+                              logicalCalls=len(record["calls"]), maxCalls=record["maxCalls"],
+                              unconfirmedCalls=transition_allowance.unconfirmed_calls(record))
             result["verification"] = {key: value for key, value in record.get("verification", {}).items()
                                       if key in {"before", "after", "limit", "throughMessage"} and type(value) is int}
         return result
@@ -646,6 +666,12 @@ class ContextContinuity:
             raise ContextRecoveryError(self._foreign_rejection)
         if self._recovery_busy or current and current["state"] in {"pending", "running", "installing", "unknown"}:
             raise ContextRecoveryError("recovery_unreconciled")
+        bounded = self.coordinator.get_capability("context.recovery.bounded_native")
+        if not callable(bounded) or _sync(bounded) != 1:
+            raise ContextRecoveryError("native_recovery_unsupported")
+        maximum = getattr(self.coordinator.get("context"), "config", {}).get("summary_max_calls", 16)
+        if type(maximum) is not int or maximum < 1:
+            raise ContextRecoveryError("recovery_budget_unavailable")
         self._recovery_busy = True
         record = None
         try:
@@ -662,6 +688,8 @@ class ContextContinuity:
             self._check_manual_source()
             guard()
             record = {"commandId": command_id, "state": "pending", "code": None,
+                      "kind": "native-recovery", "calls": [], "maxCalls": maximum,
+                      "sourceCheckpointSha256": None,
                       "interruptionRevision": interruption_revision, "targetBytes": target_bytes,
                       "contract": configuration, "identity": copy.deepcopy(self._identity),
                       "sourceRevision": source, "progress": None, "completedParts": 0}
@@ -1092,17 +1120,23 @@ class ContextContinuity:
                 guard()
                 if record.get("originalsOnly"):
                     raise ContextRecoveryError("transition_budget_exhausted")
-                self._check_transition_file(record)
+                if transition:
+                    self._check_transition_file(record)
                 calls = record["calls"]
-                if (transition_allowance.invocation(record)["max_calls"] <= 0
+                remaining = (transition_allowance.invocation(record)["max_calls"] if transition
+                             else record["maxCalls"] - len(calls))
+                if (remaining <= 0
                         or transition_allowance.unconfirmed_calls(record)):
-                    raise ContextRecoveryError("transition_budget_exhausted")
+                    raise ContextRecoveryError("transition_budget_exhausted" if transition
+                                               else "recovery_budget_exhausted")
                 if (not isinstance(report, dict) or report.get("targetIdentity") != record["identity"]
                         or report.get("sourceCheckpointSha256") != record["sourceCheckpointSha256"]
                         or report.get("method") not in {"native", "semantic"}
                         or type(report.get("maxOutputTokens")) is not int or report["maxOutputTokens"] < 1
                         or not isinstance(report.get("requestSha256"), str) or len(report["requestSha256"]) != 64):
                     raise ContextRecoveryError("transition_call_invalid")
+                if not transition and report["method"] != "native":
+                    raise ContextRecoveryError("recovery_call_invalid")
                 grant = record.get("additionalAllowance")
                 if grant and grant["authorizationId"] == record["foreground"]["inputId"]:
                     if report["method"] != "native":
@@ -1117,7 +1151,8 @@ class ContextContinuity:
 
             def save_progress(progress, _metadata):
                 guard()
-                if transition:
+                journaled = transition or record.get("kind") == "native-recovery"
+                if journaled:
                     calls = record["calls"]
                     if (not calls or calls[-1]["state"] != "reserved"
                             or _metadata.get("disposition") != "completed"
@@ -1125,12 +1160,12 @@ class ContextContinuity:
                         raise ContextRecoveryError("transition_call_unconfirmed")
                 record["progress"] = copy.deepcopy(progress)
                 record["completedParts"] += 1
-                if transition:
+                if journaled:
                     calls[-1]["state"] = "completed"
                 try:
                     self._write_recovery()
                 except BaseException:
-                    if transition:
+                    if journaled:
                         calls[-1]["state"] = "reserved"
                     raise  # In-memory intent is not a persistence acknowledgement.
                 guard()
@@ -1196,7 +1231,9 @@ class ContextContinuity:
                        if record is self._reconciling else {}),
                     "admit_call": admit_call,
                     **({"max_calls": 0} if record.get("originalsOnly") else transition_allowance.invocation(record))}
-                   if transition else {}))
+                   if transition else {"admit_call": admit_call,
+                       "max_calls": max(0, record["maxCalls"] - len(record["calls"]))}
+                   if record.get("kind") == "native-recovery" else {}))
             await check_stop()
             verification = result.get("recovery", {})
             fitted_originals = transition and result.get("outcome") == "transition_fitted"
@@ -1242,7 +1279,7 @@ class ContextContinuity:
             if (entered and not self._suppress_save and isinstance(exc, compaction_error)
                     and exc.code in _REFUSAL_CODES):
                 state, code = "refused", exc.code
-            if transition and not record.get("candidateSha256"):
+            if (transition or entered and record.get("kind") == "native-recovery") and not record.get("candidateSha256"):
                 uncertain = transition_allowance.unconfirmed_calls(record)
                 state = "unknown" if uncertain else "refused"
                 code = (exc.code if isinstance(exc, ContextRecoveryError) or isinstance(exc, compaction_error)

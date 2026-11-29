@@ -4,11 +4,117 @@ import json
 import os
 import sys
 import threading
+from contextlib import contextmanager
+import hashlib
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from amplifier_web import loaded_provenance, runtime_worker
 from amplifier_foundation.session.activation import ActivationGate
+
+
+def test_source_hash_uses_real_platform_reader(tmp_path):
+    path = tmp_path / 'source.py'
+    data = b'VALUE = 1\n'
+    path.write_bytes(data)
+    row = loaded_provenance.hashes([{'module': 'source', 'loaded': True, 'origin': str(path)}])[0]
+    assert row['fileStatus'] == 'observed'
+    assert row['currentFileSha256'] == hashlib.sha256(data).hexdigest()
+    assert row['importedBytesVerified'] is False
+
+
+def test_windows_hashes_use_existing_native_reader_without_posix_flags(tmp_path, monkeypatch):
+    from amplifier_web import windows_read_files
+
+    path = tmp_path / 'loaded.py'
+    data = b'VALUE = 1\r\n'
+    path.write_bytes(data)
+    observed = []
+    # Keep the real native handle contract on Windows. An ordinary CRT open is
+    # only the portable stand-in when this adapter test runs on POSIX.
+    selected_reader = windows_read_files.open_file if os.name == 'nt' else lambda path: path.open('rb')
+    selected_address = windows_read_files.address if os.name == 'nt' else Path
+
+    @contextmanager
+    def native_reader(selected):
+        observed.append(('open', selected))
+        with selected_reader(selected) as stream:
+            yield stream
+        observed.append(('closed', selected))
+
+    def address(origin):
+        observed.append(('address', origin))
+        return selected_address(origin)
+
+    # Match Windows: these flags do not merely have value zero; they are absent.
+    monkeypatch.setattr(loaded_provenance, 'os', SimpleNamespace(name='nt', fstat=os.fstat))
+    monkeypatch.setattr(windows_read_files, 'address', address)
+    monkeypatch.setattr(windows_read_files, 'open_file', native_reader)
+    row = loaded_provenance.hashes([{'module': 'loaded', 'loaded': True, 'origin': str(path)}])[0]
+    assert observed[:2] == [('address', str(path)), ('open', path)]
+    assert observed[-1] == ('closed', path)
+    assert all(operation == 'address' for operation, _ in observed[2:-1])
+    assert row['fileStatus'] == 'observed'
+    assert row['currentFileSha256'] == hashlib.sha256(data).hexdigest()
+    assert row['bytes'] == len(data) and row['importedBytesVerified'] is False
+
+
+async def test_windows_native_reader_refusal_preserves_loaded_identity(tmp_path, monkeypatch):
+    from amplifier_web import windows_read_files
+
+    path = tmp_path / 'refused.py'
+    module = ModuleType('refused_windows_source')
+    module.__file__ = str(path)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(loaded_provenance, 'os', SimpleNamespace(name='nt', fstat=os.fstat))
+    monkeypatch.setattr(windows_read_files, 'address', lambda value: Path(value))
+    refused = Mock(side_effect=PermissionError('reparse or changed file'))
+    monkeypatch.setattr(windows_read_files, 'open_file', refused)
+    result = await loaded_provenance.observe(None, [module.__name__])
+    row = next(row for row in result['modules'] if row['module'] == module.__name__)
+    assert result['status'] == 'observed' and result['identityStable'] is True
+    assert row['loaded'] is True and row['origin'] == str(path)
+    assert row['fileStatus'] == 'unknown' and 'currentFileSha256' not in row
+    assert row['importedBytesVerified'] is False
+    assert refused.called
+
+
+def test_windows_path_refusal_does_not_open_or_resolve(tmp_path, monkeypatch):
+    from amplifier_web import windows_read_files
+
+    monkeypatch.setattr(loaded_provenance, 'os', SimpleNamespace(name='nt', fstat=os.fstat))
+    monkeypatch.setattr(windows_read_files, 'address', Mock(side_effect=ValueError('namespace alias')))
+    opened = Mock(side_effect=AssertionError('Rejected address must not be opened'))
+    monkeypatch.setattr(windows_read_files, 'open_file', opened)
+    monkeypatch.setattr(Path, 'resolve', Mock(side_effect=AssertionError('Do not resolve before validation')))
+    row = loaded_provenance.hashes([{'module': 'loaded', 'loaded': True, 'origin': 'unsafe-source'}])[0]
+    assert row['fileStatus'] == 'unknown' and 'currentFileSha256' not in row
+    opened.assert_not_called()
+
+
+def test_windows_post_read_refusal_still_consumes_byte_budget(tmp_path, monkeypatch):
+    from amplifier_web import windows_read_files
+
+    path = tmp_path / 'changed.py'
+    path.write_bytes(b'VALUE = 1\n')
+    opened = []
+
+    @contextmanager
+    def changed_file(selected):
+        opened.append(selected)
+        with selected.open('rb') as stream:
+            yield stream
+        raise PermissionError('Native identity changed after reading')
+
+    monkeypatch.setattr(loaded_provenance, 'os', SimpleNamespace(name='nt', fstat=os.fstat))
+    monkeypatch.setattr(loaded_provenance, 'MAX_TOTAL', path.stat().st_size)
+    monkeypatch.setattr(windows_read_files, 'address', lambda value: Path(value))
+    monkeypatch.setattr(windows_read_files, 'open_file', changed_file)
+    rows = loaded_provenance.hashes([{'module': name, 'loaded': True, 'origin': str(path)}
+                                     for name in ('first', 'second')])
+    assert opened == [path]
+    assert all(row['fileStatus'] == 'unknown' and 'currentFileSha256' not in row for row in rows)
 
 
 def test_mount_snapshot_only_reads_bounded_in_memory_identities(tmp_path, monkeypatch):

@@ -1,5 +1,6 @@
 """Passive evidence from the current worker. Never imports requested modules."""
 import asyncio
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -13,6 +14,22 @@ MAX_TOTAL = 16 * 1024 * 1024
 MAX_MODULES = 64
 MAX_SECONDS = 6
 MODULE = re.compile(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\Z')
+
+
+@contextmanager
+def source_file(origin):
+    """Keep native no-follow checks; never replace them with an ordinary open."""
+    if os.name == 'nt':
+        from .windows_read_files import address, open_file
+        # Validate the lexical path before any resolve could conceal a reparse.
+        path = Path(address(origin))
+        with open_file(path) as stream:
+            yield path, stream
+    else:
+        path = Path(origin).resolve()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            yield path, stream
 
 
 def identities(session, requested):
@@ -67,15 +84,13 @@ def hashes(rows):
         try:
             if not row['origin'] or total >= MAX_TOTAL or time.monotonic() - started > 5:
                 raise ValueError('No bounded file evidence.')
-            path = Path(row['origin']).resolve()
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, 'rb') as stream:
+            with source_file(row['origin']) as (path, stream):
                 before = os.fstat(stream.fileno())
                 if not stat.S_ISREG(before.st_mode) or before.st_size > min(MAX_FILE, MAX_TOTAL - total):
                     raise ValueError('Source outside inspection limits.')
                 data = stream.read(MAX_FILE + 1)
+                total += len(data)
                 after = os.fstat(stream.fileno())
-            total += len(data)
             current = path.stat(follow_symlinks=False)
             fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
             if len(data) != before.st_size or any(getattr(before, key) != getattr(after, key) or getattr(after, key) != getattr(current, key) for key in fields):
