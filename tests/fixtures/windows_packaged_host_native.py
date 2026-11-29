@@ -132,6 +132,19 @@ def child(root, output, cleanup=False, firewall_group=None):
             native.runtime(root)
             report.update(status='PASS', stage='complete', payloadUnchanged=True)
         finally:
+            from amplifier_web import windows_task_runtime
+            try:
+                task, spec = windows_service._read(home)
+                service = {'task': task}
+                if spec is not None:
+                    service['failure'] = windows_task_runtime.last_failure(spec)
+                    try:
+                        service['output'] = windows_task_runtime.read_log(spec)
+                    except FileNotFoundError:
+                        service['output'] = None
+                save(output / 'task-startup.json', service)
+            except (OSError, ValueError, RuntimeError) as error:
+                save(output / 'task-startup.json', {'errorType': type(error).__name__, 'detail': str(error)[:500]})
             # Preserve finite preparation facts before the fixture removes its
             # synthetic app state. These canonical receipts contain phases and
             # sanitized failure classes, never account/configuration contents.
