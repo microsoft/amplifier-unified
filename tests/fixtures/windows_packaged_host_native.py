@@ -230,8 +230,11 @@ def run(args):
         baseline_producer = args.baseline_artifact / 'windows-setup'
         baseline_plan = json.loads((baseline_producer / 'windows-consumer-plan.json').read_bytes())
         assert baseline_plan['source'] != current_plan['source']
+        assert baseline_plan['version'] != current_plan['version']
         selected = argparse.Namespace(**vars(args))
-        selected.producer = baseline_producer
+        selected.producer = args.baseline_producer or baseline_producer
+        selected.producer_source = args.baseline_producer_source
+        selected.current_verifier = args.baseline_current_verifier
         selected.archive = args.baseline_artifact / 'archive' / f"amplifier-unified-{baseline_plan['version']}-windows-x86_64.zip"
         selected.archive_sha256 = baseline_plan['delivery']['sha256']
         selected.manifest_sha256 = baseline_plan['delivery']['manifestSha256']
@@ -240,10 +243,11 @@ def run(args):
         assert candidate['delivery']['sha256'] == args.archive_sha256
         assert candidate['delivery']['manifestSha256'] == args.manifest_sha256
         sys.path.insert(0, str(ROOT / 'scripts'))
-        import windows_consumer_release as producer
+        from package_consumer_desktop import verify_windows_setup
         for supplied, plan in ((selected, baseline_plan), (args, current_plan)):
-            producer.verify_packaged(supplied.producer, supplied.archive, plan['source'], plan['version'],
-                archive_sha256=supplied.archive_sha256, manifest_sha256=supplied.manifest_sha256)
+            verify_windows_setup(supplied.producer, supplied.archive, plan,
+                supplied.archive_sha256, supplied.manifest_sha256, supplied.producer_source,
+                current_verifier=supplied.current_verifier)
         report['baselineSource'] = baseline_plan['source']
         report['candidateSource'] = current_plan['source']
     try:
@@ -332,9 +336,14 @@ def main():
     parser.add_argument('--archive-sha256')
     parser.add_argument('--manifest-sha256')
     parser.add_argument('--producer', type=Path)
+    parser.add_argument('--producer-source', type=Path)
+    parser.add_argument('--current-verifier', action='store_true')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--baseline-artifact', type=Path,
                         help='Earlier nominated workflow artifact directory for distinct-payload update/rollback')
+    parser.add_argument('--baseline-producer', type=Path)
+    parser.add_argument('--baseline-producer-source', type=Path)
+    parser.add_argument('--baseline-current-verifier', action='store_true')
     parser.add_argument('--child', type=Path)
     parser.add_argument('--windows-firewall-group')
     parser.add_argument('--cleanup-child', type=Path)

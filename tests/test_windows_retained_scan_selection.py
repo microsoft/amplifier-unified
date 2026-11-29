@@ -50,7 +50,8 @@ def test_explicit_later_clean_receipt_qualifies_copy_and_keeps_original(inputs, 
 
 
 @pytest.mark.parametrize('fault', ['digest', 'run', 'status', 'source', 'compiler', 'setup', 'archive',
-                                   'original-detected', 'asset-detected', 'receipt-link', 'producer-link'])
+                                   'original-detected', 'asset-detected', 'asset-detected-or-error',
+                                   'asset-exit-error', 'receipt-link', 'producer-link'])
 def test_missing_unqualified_changed_or_detected_proof_cannot_admit_installation(inputs, tmp_path, fault):
     args = list(qualification(inputs, tmp_path))
     if fault == 'digest': args[3] = 'e' * 64
@@ -64,10 +65,11 @@ def test_missing_unqualified_changed_or_detected_proof_cannot_admit_installation
     elif fault == 'setup':
         next(inputs[0].glob('AmplifierUnifiedSetup-*.exe')).write_bytes(b'changed setup')
     elif fault == 'archive': args[1].write_bytes(b'changed archive')
-    elif fault in {'original-detected', 'asset-detected'}:
+    elif fault in {'original-detected', 'asset-detected', 'asset-detected-or-error', 'asset-exit-error'}:
         value = json.loads(inputs[2].read_bytes())
         if fault == 'original-detected': value['status'] = 'detected'
-        else: value['assets'] = [{'status': 'detected'}]
+        elif fault == 'asset-exit-error': value['assets'] = [{'status': 'inconclusive', 'exitCode': 2}]
+        else: value['assets'] = [{'status': fault.removeprefix('asset-')}]
         inputs[2].write_text(json.dumps(value))
     elif fault == 'receipt-link':
         link = tmp_path / 'receipt-link'; link.symlink_to(args[2]); args[2] = link
@@ -94,3 +96,71 @@ def test_later_scan_workflow_uses_explicit_download_and_never_scan_replay():
     assert install['if'] == 'inputs.scan_only != true && inputs.refresh_definitions != true'
     scan = next(row for row in steps if row.get('name') == 'Scan unchanged artifacts without installing or changing protection')
     assert scan['if'] == 'inputs.scan_only == true'
+
+
+def baseline_fixture(inputs, tmp_path):
+    producer, archive, later, digest, run_id, _ = qualification(inputs, tmp_path)
+    artifact = tmp_path / 'baseline'
+    (artifact / 'archive').mkdir(parents=True)
+    producer.rename(artifact / 'windows-setup')
+    archive.rename(artifact / 'archive' / archive.name)
+    plan = {'kind': 'windows-consumer-packaged', 'version': '1.2.3', 'source': 'a' * 40,
+            'delivery': {'sha256': scans.identity(artifact / 'archive' / archive.name)['sha256'],
+                         'manifestSha256': 'f' * 64}}
+    (artifact / 'windows-setup/windows-consumer-plan.json').write_text(json.dumps(plan))
+    source = tmp_path / 'retained-source'; source.mkdir()
+    return artifact, source, tmp_path / 'baseline-verification', later, digest, run_id
+
+
+def test_prior_source_and_later_scan_stay_bound_independently_from_candidate(inputs, tmp_path, monkeypatch):
+    import package_consumer_desktop as desktop
+    artifact, source, output, later, digest, run = baseline_fixture(inputs, tmp_path)
+    original = (artifact / 'windows-setup' / scans.REPORT).read_bytes()
+    calls = []
+    def verify(producer, archive, plan, archive_hash, manifest_hash, selected_source, *, current_verifier):
+        assert selected_source == source and current_verifier is True
+        assert plan['source'] == 'a' * 40 and plan['version'] == '1.2.3'
+        assert archive.parent == artifact / 'archive'
+        assert scans.identity(archive)['sha256'] == archive_hash
+        assert manifest_hash == 'f' * 64
+        calls.append(scans.verify(producer, archive, producer / scans.REPORT))
+    monkeypatch.setattr(desktop, 'verify_windows_setup', verify)
+    producer, plan, scan = fixture.qualify_baseline(artifact, source, output,
+        later_receipt=later, later_sha256=digest, later_run_id=run)
+    assert len(calls) == 1 and producer != artifact / 'windows-setup'
+    assert scan['originalStatus'] == 'inconclusive' and scan['laterStatus'] == 'clean'
+    assert (artifact / 'windows-setup' / scans.REPORT).read_bytes() == original
+    receipt = json.loads((output / 'evidence/baseline-selection.json').read_bytes())
+    assert receipt['source'] == plan['source'] and receipt['laterScanQualification'] == scan
+
+
+@pytest.mark.parametrize('fault', ['missing-source', 'missing-receipt', 'wrong-hash', 'wrong-source'])
+def test_baseline_refusal_happens_before_any_subject_launch(inputs, tmp_path, monkeypatch, fault):
+    import package_consumer_desktop as desktop
+    artifact, source, output, later, digest, run = baseline_fixture(inputs, tmp_path)
+    if fault == 'missing-source': source = None
+    elif fault == 'missing-receipt': later = None
+    elif fault == 'wrong-hash': digest = '0' * 64
+    else:
+        plan_path = artifact / 'windows-setup/windows-consumer-plan.json'
+        plan = json.loads(plan_path.read_bytes()); plan['source'] = '../not-a-revision'
+        plan_path.write_text(json.dumps(plan))
+    monkeypatch.setattr(desktop, 'verify_windows_setup', lambda *a, **kw: pytest.fail('Invalid baseline reached verifier'))
+    with pytest.raises(ValueError):
+        fixture.qualify_baseline(artifact, source, output, later_receipt=later,
+                                 later_sha256=digest, later_run_id=run)
+
+
+def test_baseline_workflow_retains_separate_source_scan_and_diagnostics():
+    workflow = yaml.load((Path(__file__).parents[1] / '.github/workflows/consumer-windows-acceptance.yml').read_text(), Loader=yaml.BaseLoader)
+    assert len(workflow['on']['workflow_dispatch']['inputs']) <= 10
+    steps = workflow['jobs']['native']['steps']
+    checkout = next(row for row in steps if row.get('with', {}).get('path') == 'retained-baseline-producer')
+    assert checkout['with']['ref'] == '${{ steps.baseline.outputs.source }}'
+    scan = next(row for row in steps if row.get('with', {}).get('run-id') == '${{ inputs.baseline_scan_run_id }}')
+    assert scan['with']['path'] == '${{ runner.temp }}/selected-baseline-scan'
+    install = next(row for row in steps if row.get('name') == 'Verify unchanged input and exercise installed native owner')
+    for argument in ('--baseline-producer-source', '--baseline-later-scan-receipt', '--baseline-later-scan-sha256', '--baseline-later-scan-run-id'):
+        assert argument in install['run']
+    assert steps.index(checkout) < steps.index(install) and steps.index(scan) < steps.index(install)
+    assert any('host-acceptance/baseline-verification/evidence' in row.get('with', {}).get('path', '') for row in steps)

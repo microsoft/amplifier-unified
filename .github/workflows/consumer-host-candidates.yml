@@ -221,6 +221,20 @@ jobs:
           path: ${{ runner.temp }}/windows-baseline
           run-id: ${{ inputs.windows_baseline_run_id }}
           github-token: ${{ github.token }}
+      - name: Read the retained baseline compiler source
+        if: matrix.target == 'windows-x86_64' && inputs.windows_baseline_run_id != ''
+        id: baseline
+        shell: pwsh
+        run: |
+          $plan = Get-Content -Raw (Join-Path $env:RUNNER_TEMP 'windows-baseline/windows-setup/windows-consumer-plan.json') | ConvertFrom-Json
+          if ($plan.kind -ne 'windows-consumer-packaged' -or $plan.source -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid retained baseline producer identity' }
+          "source=$($plan.source)" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: matrix.target == 'windows-x86_64' && inputs.windows_baseline_run_id != ''
+        with:
+          ref: ${{ steps.baseline.outputs.source }}
+          path: retained-baseline-producer
+          persist-credentials: false
       - name: Materialize native wheels and seal the complete payload
         env:
           EXPECTED_TARGET: ${{ matrix.target }}
@@ -252,7 +266,7 @@ jobs:
           $candidate = Get-Content -LiteralPath (Join-Path $root 'candidate.json') -Raw | ConvertFrom-Json
           $controller = Join-Path $root 'host/python/python.exe'
           $baseline = @()
-          if ($env:BASELINE_RUN_ID) { $baseline = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'windows-baseline')) }
+          if ($env:BASELINE_RUN_ID) { $baseline = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'windows-baseline'), '--baseline-producer-source', (Join-Path $env:GITHUB_WORKSPACE 'retained-baseline-producer')) }
           & $controller -B -I tests/fixtures/windows_packaged_host_native.py --archive $candidate.archive --archive-sha256 $candidate.sha256 --manifest-sha256 $candidate.manifestSha256 --producer (Join-Path $root 'windows-setup') --output (Join-Path $root 'native-install-evidence') @baseline
           if ($LASTEXITCODE -ne 0) { throw 'Native packaged host acceptance failed; inspect exact cleanup and result receipts.' }
       - name: Run actual Work first chat under macOS loopback-only policy

@@ -11,6 +11,14 @@ on:
         description: Optional earlier qualified Windows host run for distinct-payload update and rollback
         type: string
         required: false
+      baseline_scan_run_id:
+        description: Optional later clean scan of the unchanged baseline artifacts
+        type: string
+        required: false
+      baseline_scan_receipt_sha256:
+        description: Exact SHA256 of the selected baseline's later clean scan receipt
+        type: string
+        required: false
       later_scan_run_id:
         description: Optional completed scan-only run of the same unchanged producer artifacts
         type: string
@@ -62,12 +70,19 @@ jobs:
         env:
           LATER_RUN: ${{ inputs.later_scan_run_id }}
           LATER_SHA256: ${{ inputs.later_scan_receipt_sha256 }}
+          BASELINE_RUN: ${{ inputs.baseline_run_id }}
+          BASELINE_SCAN_RUN: ${{ inputs.baseline_scan_run_id }}
+          BASELINE_SCAN_SHA256: ${{ inputs.baseline_scan_receipt_sha256 }}
           SCAN_ONLY: ${{ inputs.scan_only }}
           REFRESH: ${{ inputs.refresh_definitions }}
         run: |
           if ($env:LATER_RUN -or $env:LATER_SHA256) {
             if ($env:LATER_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:LATER_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Select both the exact later scan run and receipt hash.' }
             if ($env:SCAN_ONLY -eq 'true' -or $env:REFRESH -eq 'true') { throw 'A retained later scan is for installed qualification only; no scan replay.' }
+          }
+          if ($env:BASELINE_SCAN_RUN -or $env:BASELINE_SCAN_SHA256) {
+            if ($env:BASELINE_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:BASELINE_SCAN_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:BASELINE_SCAN_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Select the exact baseline run, later scan run and receipt hash.' }
+            if ($env:SCAN_ONLY -eq 'true' -or $env:REFRESH -eq 'true') { throw 'Baseline scan selection qualifies installation only; no scan replay.' }
           }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -94,6 +109,27 @@ jobs:
           path: ${{ runner.temp }}/selected-baseline
           run-id: ${{ inputs.baseline_run_id }}
           github-token: ${{ github.token }}
+      - name: Read the exact baseline producer revision
+        if: inputs.baseline_run_id != ''
+        id: baseline
+        shell: pwsh
+        run: |
+          $plan = Get-Content -Raw (Join-Path $env:RUNNER_TEMP 'selected-baseline/windows-setup/windows-consumer-plan.json') | ConvertFrom-Json
+          if ($plan.kind -ne 'windows-consumer-packaged' -or $plan.source -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid baseline producer identity' }
+          "source=$($plan.source)" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: inputs.baseline_run_id != ''
+        with:
+          ref: ${{ steps.baseline.outputs.source }}
+          path: retained-baseline-producer
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.baseline_scan_run_id != ''
+        with:
+          name: windows-host-acceptance
+          path: ${{ runner.temp }}/selected-baseline-scan
+          run-id: ${{ inputs.baseline_scan_run_id }}
+          github-token: ${{ github.token }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         if: inputs.later_scan_run_id != ''
         with:
@@ -108,9 +144,12 @@ jobs:
           BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
           LATER_RUN: ${{ inputs.later_scan_run_id }}
           LATER_SHA256: ${{ inputs.later_scan_receipt_sha256 }}
+          BASELINE_SCAN_RUN: ${{ inputs.baseline_scan_run_id }}
+          BASELINE_SCAN_SHA256: ${{ inputs.baseline_scan_receipt_sha256 }}
         run: |
           $extra = @()
-          if ($env:BASELINE_RUN_ID) { $extra = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'selected-baseline')) }
+          if ($env:BASELINE_RUN_ID) { $extra = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'selected-baseline'), '--baseline-producer-source', (Join-Path $env:GITHUB_WORKSPACE 'retained-baseline-producer')) }
+          if ($env:BASELINE_SCAN_RUN) { $extra += @('--baseline-later-scan-receipt', (Join-Path $env:RUNNER_TEMP 'selected-baseline-scan/evidence/windows-defender-scan.json'), '--baseline-later-scan-sha256', $env:BASELINE_SCAN_SHA256, '--baseline-later-scan-run-id', $env:BASELINE_SCAN_RUN) }
           if ($env:LATER_RUN) { $extra += @('--later-scan-receipt', (Join-Path $env:RUNNER_TEMP 'selected-later-scan/evidence/windows-defender-scan.json'), '--later-scan-sha256', $env:LATER_SHA256, '--later-scan-run-id', $env:LATER_RUN) }
           python -B tests/fixtures/windows_packaged_artifact_native.py --artifact (Join-Path $env:RUNNER_TEMP 'selected-host') --producer-source (Join-Path $env:GITHUB_WORKSPACE 'retained-producer') --output (Join-Path $env:RUNNER_TEMP 'host-acceptance') @extra
       - name: Refresh definitions for the pinned scan-only qualification
@@ -155,4 +194,5 @@ jobs:
           path: |
             ${{ runner.temp }}/host-acceptance/selection.json
             ${{ runner.temp }}/host-acceptance/evidence
+            ${{ runner.temp }}/host-acceptance/baseline-verification/evidence
           if-no-files-found: warn

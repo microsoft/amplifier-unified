@@ -25,7 +25,8 @@ def select_later_scan(producer, archive, receipt, expected_sha256, run_id, outpu
     original = (producer / REPORT).read_bytes()
     original_value = json.loads(original)
     if (original_value.get('status') not in {'clean', 'inconclusive', 'unavailable'}
-            or any(row.get('status') == 'detected' for row in original_value.get('assets', []))):
+            or any(row.get('status') in {'detected', 'detected-or-error'}
+                   or row.get('exitCode', 0) != 0 for row in original_value.get('assets', []))):
         raise ValueError('A later clean scan does not resolve an earlier detection.')
     selected = receipt.read_bytes()
     if hashlib.sha256(selected).hexdigest() != expected_sha256:
@@ -66,12 +67,48 @@ def select_later_scan(producer, archive, receipt, expected_sha256, run_id, outpu
     return destination, qualification
 
 
+def qualify_baseline(artifact, producer_source, output, *, later_receipt=None,
+                     later_sha256=None, later_run_id=None):
+    """Keep the prior candidate's source and scan policy independent of the new one."""
+    if producer_source is None:
+        raise ValueError('A retained baseline requires its exact producer source.')
+    plan = json.loads((artifact / 'windows-setup/windows-consumer-plan.json').read_bytes())
+    if (plan.get('kind') != 'windows-consumer-packaged'
+            or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', plan.get('version', ''))
+            or not re.fullmatch('[a-f0-9]{40}', plan.get('source', ''))):
+        raise ValueError('Select an exact prior complete Windows host artifact.')
+    archive = artifact / 'archive' / f"amplifier-unified-{plan['version']}-windows-x86_64.zip"
+    producer, scan = artifact / 'windows-setup', None
+    if later_receipt is not None:
+        producer, scan = select_later_scan(producer, archive, later_receipt,
+                                           later_sha256, later_run_id, output)
+    elif later_sha256 or later_run_id:
+        raise ValueError('A baseline later scan requires its retained receipt.')
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
+    from package_consumer_desktop import verify_windows_setup
+    delivery = plan['delivery']
+    verify_windows_setup(producer, archive, plan, delivery['sha256'], delivery['manifestSha256'],
+                         producer_source, current_verifier=scan is not None)
+    evidence = output / 'evidence'; evidence.mkdir(parents=True, exist_ok=True)
+    record = {'source': plan['source'], 'version': plan['version'], 'delivery': delivery,
+              'laterScanQualification': scan,
+              'fixtureSource': subprocess.check_output(['git', 'rev-parse', 'HEAD'],
+                  cwd=Path(__file__).resolve().parents[2], text=True).strip(),
+              'policy': 'Current verifier and retained compiler inputs' if scan else 'Original selected-source verifier'}
+    (evidence / 'baseline-selection.json').write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
+    return producer, plan, scan
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--artifact', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--producer-source', type=Path, required=True)
     parser.add_argument('--baseline-artifact', type=Path)
+    parser.add_argument('--baseline-producer-source', type=Path)
+    parser.add_argument('--baseline-later-scan-receipt', type=Path)
+    parser.add_argument('--baseline-later-scan-sha256')
+    parser.add_argument('--baseline-later-scan-run-id')
     parser.add_argument('--later-scan-receipt', type=Path)
     parser.add_argument('--later-scan-sha256')
     parser.add_argument('--later-scan-run-id')
@@ -118,9 +155,22 @@ def main():
     command = [controller / 'python/python.exe', '-B', '-I', Path(__file__).with_name('windows_packaged_host_native.py'),
                '--archive', archive, '--archive-sha256', delivery['sha256'],
                '--manifest-sha256', delivery['manifestSha256'], '--producer', producer,
+               '--producer-source', args.producer_source,
                '--output', args.output / 'evidence']
+    if scan_qualification is not None:
+        command += ['--current-verifier']
     if args.baseline_artifact:
-        command += ['--baseline-artifact', args.baseline_artifact]
+        baseline_producer, baseline_plan, baseline_scan = qualify_baseline(
+            args.baseline_artifact, args.baseline_producer_source, args.output / 'baseline-verification',
+            later_receipt=args.baseline_later_scan_receipt,
+            later_sha256=args.baseline_later_scan_sha256, later_run_id=args.baseline_later_scan_run_id)
+        if baseline_plan['version'] == plan['version'] or baseline_plan['source'] == plan['source']:
+            raise ValueError('Update qualification requires distinct original versions and sources.')
+        command += ['--baseline-artifact', args.baseline_artifact,
+                    '--baseline-producer', baseline_producer,
+                    '--baseline-producer-source', args.baseline_producer_source]
+        if baseline_scan is not None:
+            command += ['--baseline-current-verifier']
     raise SystemExit(subprocess.run(list(map(str, command)), cwd=source).returncode)
 
 
