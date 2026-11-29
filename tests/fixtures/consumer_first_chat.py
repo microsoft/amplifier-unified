@@ -7,6 +7,7 @@ parser.add_argument('--payload',type=Path,required=True)
 parser.add_argument('--manifest-sha256',required=True)
 parser.add_argument('--output',type=Path,required=True)
 parser.add_argument('--windows-firewall-group',help='Existing exact group owned by the native installation fixture')
+parser.add_argument('--linux-host-network-namespace',help='Original namespace observed before unshare by the owning fixture')
 args=parser.parse_args()
 payload=args.payload.resolve(); digest=args.manifest_sha256; task=args.output.resolve()
 # Prove the maintained platform boundary, not just one failed website request.
@@ -14,12 +15,9 @@ payload=args.payload.resolve(); digest=args.manifest_sha256; task=args.output.re
 # Windows proves active rules for every shipped executable and states that
 # narrower per-program boundary explicitly in the result.
 if sys.platform=='linux':
-    if os.readlink('/proc/self/ns/net')==os.readlink('/proc/1/ns/net'):
-        raise RuntimeError('Run only inside a dedicated Linux network namespace')
-    interfaces=json.loads(subprocess.check_output(['ip','-j','link','show'],text=True))
-    if any(row['ifname']!='lo' for row in interfaces):
-        raise RuntimeError('The first-chat namespace must contain only loopback')
-    isolation='linux-loopback-network-namespace'
+    import runpy
+    proof=runpy.run_path(str(Path(__file__).with_name('consumer_linux_network.py')))['prove']
+    isolation=proof(args.linux_host_network_namespace)
 elif sys.platform=='darwin':
     isolation='macos-seatbelt-loopback-only'
     for family,address in ((socket.AF_INET,'1.1.1.1'),(socket.AF_INET6,'2606:4700:4700::1111')):

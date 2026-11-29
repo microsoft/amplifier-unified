@@ -111,11 +111,13 @@ with p.open('w') as stream: c.write(stream)
         # disabled. The installed user owns it, and its synthetic state is kept
         # separate from the actual scheduled host's app state.
         fixtures = Path(__file__).parent
-        for filename in ("consumer_first_chat.py", "consumer_fixture_diagnostics.py"):
+        for filename in ("consumer_first_chat.py", "consumer_fixture_diagnostics.py", "consumer_linux_network.py"):
             source = decoded(linux(["wslpath", "-a", str(fixtures / filename)], "host-source-" + filename).stdout)
             linux(["cp", source, home + "/" + filename], "host-copy-" + filename)
+        original_namespace = decoded(linux(["readlink", "/proc/self/ns/net"], "host-original-network-namespace").stdout)
         chat_args = ["runuser", "--user", user, "--", private_python, "-B", "-I", home + "/consumer_first_chat.py",
                      "--payload", payload, "--manifest-sha256", receipt["delivery"]["manifestSha256"],
+                     "--linux-host-network-namespace", original_namespace,
                      "--output", home + "/first-chat"]
         # Pass argv separately to the fixed shell prologue; no path is shell code.
         try:
