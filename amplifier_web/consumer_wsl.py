@@ -45,10 +45,10 @@ try {
   $receipt=Join-Path $folder 'startup.json'
   $helper=Join-Path $folder 'AmplifierWSL.ps1'
   for($item=$folder; $item; $item=[IO.Path]::GetDirectoryName($item)) {
-    if((Test-Path -LiteralPath $item) -and ((Get-Item -LiteralPath $item).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Startup path is linked; preserved' }
+    if((Test-Path -LiteralPath $item) -and ((Get-Item -Force -LiteralPath $item).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Startup path is linked; preserved' }
   }
   foreach($item in @($receipt,$helper)) {
-    if((Test-Path -LiteralPath $item) -and ((Get-Item -LiteralPath $item).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Startup file is linked; preserved' }
+    if((Test-Path -LiteralPath $item) -and ((Get-Item -Force -LiteralPath $item).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Startup file is linked; preserved' }
   }
   $phase='task-inspection'
   $scheduler=New-Object -ComObject Schedule.Service; $scheduler.Connect()
@@ -59,7 +59,7 @@ try {
   }
   $saved=$null
   if(Test-Path -LiteralPath $receipt) {
-    if((Get-Item -LiteralPath $receipt).Length -gt 131072) { throw 'Startup receipt too large' }
+    if((Get-Item -Force -LiteralPath $receipt).Length -gt 131072) { throw 'Startup receipt too large' }
     $saved=Get-Content -Raw -LiteralPath $receipt | ConvertFrom-Json
     if($saved.sid -cne $sid -or $saved.installationId -cne $p.installationId) { throw 'Startup receipt differs' }
   }
