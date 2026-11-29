@@ -31,6 +31,8 @@ on:
       - tests/fixtures/windows_standard_account_native.py
       - tests/fixtures/windows_lifetime_cost.py
       - tests/fixtures/windows_scheduler_rights.py
+      - tests/fixtures/windows_recovery_removal.py
+      - amplifier_web/windows_recovery_task.py
       - tests/test_windows_standard_account.py
       - tests/fixtures/windows_start_again_native.py
       - tests/fixtures/windows_setup_native.py

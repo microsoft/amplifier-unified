@@ -238,7 +238,7 @@ def accepted_host(monkeypatch):
     records, effects = {}, []
 
     @contextmanager
-    def store(_):
+    def store(_, **kw):
         yield SimpleNamespace()
 
     def read(*a):
@@ -247,6 +247,7 @@ def accepted_host(monkeypatch):
         return records["value"]
 
     monkeypatch.setattr(lifetime, "store", store)
+    monkeypatch.setattr(service, "_read", lambda _: ({"state": 4, "instances": 1}, main()))
     monkeypatch.setattr(lifetime, "read", read)
     monkeypatch.setattr(lifetime, "write", lambda p, s, v: records.update(value=v))
     monkeypatch.setattr(task, "ensure", lambda *a: effects.append("register"))
@@ -288,3 +289,134 @@ def test_unfinished_refresh_cannot_enroll_even_after_capable_files_are_copied(ac
     monkeypatch.setattr(lifetime, "hold_reason", lambda _: "An update is finishing.")
     assert task.enroll(main().data_dir) == "unavailable"
     assert effects == [] and records == {}
+
+
+@pytest.fixture
+def removal(monkeypatch):
+    monkeypatch.setattr(lifetime, "SELECTED", True)
+    state = {"helper": spec(), "record": {
+        "schema": 1, "registration": main().registration_id, "ownerSid": SID,
+        "enrolled": True, "intent": "f" * 32, "stopped": False, "manual": False,
+        "starts": [100], "lastTime": 100}, "events": [], "locked": False}
+
+    @contextmanager
+    def store(_, **kw):
+        assert not state["locked"]
+        state["locked"] = True
+        try:
+            yield SimpleNamespace()
+        finally:
+            state["locked"] = False
+
+    monkeypatch.setattr(lifetime, "store", store)
+    monkeypatch.setattr(lifetime, "read", lambda *a: dict(state["record"]))
+    monkeypatch.setattr(lifetime, "write", lambda p, s, v:
+                        (state["events"].append("suppress"), state.update(record=v)))
+    monkeypatch.setattr(task, "query", lambda _: ({"xml": "owned", "exists": state["helper"] is not None,
+                                                  "instances": 1}, state["helper"]))
+    monkeypatch.setattr(service, "_read", lambda _: ({"xml": "main", "instances": 1}, main()))
+
+    def scheduler(op, sid, **kw):
+        if kw.get("name") == task.task_name(sid):
+            assert state["locked"] and state["record"]["stopped"]
+            assert op == "retire" and kw["previous"] == "owned"
+            state["events"].append("remove-recovery")
+            if state.get("unknown"):
+                raise TimeoutError("retire unknown")
+            state["helper"] = None
+            return {"exists": False}
+        assert op == "remove"
+        assert state["helper"] is None and state["record"]["stopped"]
+        state["events"].append("remove-main")
+        return {"exists": False}
+
+    monkeypatch.setattr(service, "_scheduler", scheduler)
+    monkeypatch.setattr(service, "_stop", lambda value, spec:
+                        state["events"].append("stop-main") or value)
+    from amplifier_web import windows_launcher_task
+    monkeypatch.setattr(windows_launcher_task, "remove_task", lambda _: True)
+    return state
+
+
+def test_uninstall_removes_recovery_before_main_and_keeps_stop(removal):
+    service.uninstall(main().data_dir)
+    assert removal["events"] == ["suppress", "remove-recovery", "stop-main", "remove-main"]
+    assert removal["helper"] is None and removal["record"]["stopped"] is True
+    assert removal["record"]["manual"] is False and removal["record"]["starts"] == [100]
+    assert not removal["locked"]
+
+
+def test_failed_shutdown_keeps_recovery_removed_and_main_untouched(removal, monkeypatch):
+    def failed(*a):
+        removal["events"].append("stop-failed")
+        raise RuntimeError("normal shutdown not confirmed")
+    monkeypatch.setattr(service, "_stop", failed)
+    with pytest.raises(RuntimeError, match="not confirmed"):
+        service.uninstall(main().data_dir)
+    assert removal["events"] == ["suppress", "remove-recovery", "stop-failed"]
+    assert removal["helper"] is None and removal["record"]["stopped"]
+
+
+def test_unknown_helper_removal_retains_suppression_and_never_removes_main(removal):
+    removal["unknown"] = True
+    with pytest.raises(TimeoutError):
+        service.uninstall(main().data_dir)
+    assert removal["events"] == ["suppress", "remove-recovery"]
+    assert removal["record"]["stopped"]
+
+
+def test_uninstall_collision_changes_neither_choice_nor_main(removal, monkeypatch):
+    monkeypatch.setattr(task, "query", lambda _: (_ for _ in ()).throw(ValueError("foreign")))
+    with pytest.raises(ValueError, match="foreign"):
+        service.uninstall(main().data_dir)
+    assert removal["events"] == [] and not removal["record"]["stopped"]
+
+
+def test_orphan_removal_requires_complete_definition_and_same_home(monkeypatch):
+    monkeypatch.setattr(service, "_owner", lambda: SID)
+    monkeypatch.setattr(service, "_scheduler", lambda *a, **k:
+                        {"exists": True, "xml": task.task_xml(spec())})
+    assert task._removal_main(main().data_dir, None) == main()
+    with pytest.raises(ValueError, match="another installation"):
+        task._removal_main(r"C:\other", None)
+
+
+def test_switch_off_uninstall_scope_adds_no_read_or_write(monkeypatch):
+    monkeypatch.setattr(lifetime, "SELECTED", False)
+    monkeypatch.setattr(task, "_removal_main", lambda *a: pytest.fail("unselected work"))
+    with task.uninstalling(main().data_dir, main()):
+        pass
+
+
+def test_enrollment_waiting_for_uninstall_cannot_recreate_helper(accepted_host, monkeypatch):
+    records, effects = accepted_host
+    monkeypatch.setattr(service, "_read", lambda _: ({"exists": False}, None))
+    assert task.enroll(main().data_dir) == "unavailable"
+    assert records == {} and effects == []
+
+
+def test_orphan_helper_can_be_removed_without_recreating_deleted_data(monkeypatch):
+    monkeypatch.setattr(lifetime, "SELECTED", True)
+    monkeypatch.setattr(task, "_removal_main", lambda *a: main())
+    monkeypatch.setattr(task, "query", lambda _: ({"exists": True}, spec()))
+    monkeypatch.setattr(service, "_read", lambda _: ({"exists": False}, None))
+    effects = []
+
+    @contextmanager
+    def missing(_, *, create):
+        assert create is False
+        raise FileNotFoundError("data already removed")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(lifetime, "store", missing)
+    monkeypatch.setattr(task, "remove", lambda actual: effects.append(actual))
+    with task.uninstalling(main().data_dir, None):
+        effects.append("main-already-absent")
+    assert effects == [main(), "main-already-absent"]
+
+
+def test_selected_uninstall_never_disables_or_rewrites_main(removal):
+    before = service.task_xml(main())
+    service.uninstall(main().data_dir)
+    assert service.task_xml(main()) == before
+    assert not any("disable" in name or "replace" in name for name in removal["events"])

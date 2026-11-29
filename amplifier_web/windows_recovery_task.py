@@ -6,6 +6,7 @@ The main launch gate alone spends automatic start reservations.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager, ExitStack
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import json
@@ -230,7 +231,15 @@ def enroll(home):
                             (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(timespec="seconds"))
         if not binding(spec):
             return "unavailable"
-        with lifetime.store(main) as pinned:
+        with lifetime.store(main, create=False) as pinned:
+            # Uninstall may have completed after the acceptance checks above
+            # while this operation waited for the same choice lock.
+            current, current_main = service._read(home)
+            current_run = read(main)
+            if (current_main != main or current.get("state") != 4 or current.get("instances") != 1
+                    or not current_run or current_run["pid"] != os.getpid()
+                    or current_run["phase"] != "listening" or lifetime.hold_reason(main)):
+                return "unavailable"
             initialize = False
             try:
                 choice = lifetime.read(pinned, main)
@@ -267,6 +276,71 @@ def remove(main):
         result = service._scheduler("retire", main.sid, previous=value["xml"], name=task_name(main.sid))
         if result["exists"] or query(main)[1] is not None:
             raise ValueError("The recovery task could not be removed.")
+
+
+def _removal_main(home, main):
+    """Also reconcile our orphan helper after an earlier main-task removal."""
+    if main is not None:
+        return main
+    sid = service._owner()
+    value = service._scheduler("query", sid, name=task_name(sid))
+    if not value["exists"]:
+        return None
+    root = ET.fromstring(value["xml"])
+    description = root.findtext(f"{service._q('RegistrationInfo')}/{service._q('Description')}", "")
+    if not description.startswith(SOURCE + ":"):
+        raise ValueError("The recovery task belongs to another program.")
+    candidate = service.TaskSpec.decode(RecoverySpec.decode(description[len(SOURCE) + 1:]).main)
+    if (candidate.sid != sid
+            or PureWindowsPath(candidate.data_dir) != PureWindowsPath(str(home))):
+        raise ValueError("The recovery task belongs to another installation.")
+    owned(value["xml"], candidate)  # Complete definition, not description alone.
+    return candidate
+
+
+@contextmanager
+def uninstalling(home, main):
+    """Suppress and retire recovery before main Stop/removal. Never force exit.
+
+    The choice lock also serializes enrollment and explicit Start. A tick
+    already past its last check can only request the now-stopped main gate.
+    Keep the private Stop on a failed normal shutdown; preserve native entries.
+    """
+    if not lifetime.SELECTED:
+        yield
+        return
+    actual = _removal_main(home, main)
+    if actual is None:
+        yield
+        return
+    value, helper = query(actual)  # Reject a collision before any choice change.
+    if helper is None and not lifetime.enrolled(actual):
+        yield
+        return
+    with ExitStack() as stack:
+        try:
+            pinned = stack.enter_context(lifetime.store(actual, create=False))
+        except FileNotFoundError:
+            if main is not None or service._read(home)[1] is not None:
+                raise
+            # An earlier delete already removed data and main. No state is
+            # recreated just to remove our exact orphan registration.
+            remove(actual)
+            yield
+            return
+        try:
+            previous = lifetime.read(pinned, actual)
+        except Exception:
+            previous = None
+        now = int(time.time())
+        lifetime.write(pinned, actual, {
+            "schema": 1, "registration": actual.registration_id, "ownerSid": actual.sid,
+            "enrolled": True, "intent": uuid.uuid4().hex, "stopped": True, "manual": False,
+            "starts": previous["starts"] if previous else [],
+            "lastTime": max(now, previous["lastTime"] if previous else 0),
+        })
+        remove(actual)
+        yield
 
 
 if __name__ == "__main__":

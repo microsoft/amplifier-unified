@@ -80,10 +80,10 @@ def validate(value, spec):
 
 
 @contextmanager
-def store(spec, *, writing=True):
+def store(spec, *, writing=True, create=True):
     from .windows_files import address, directory
     root = address(spec.data_dir)
-    with directory(root / "config/services", owned_root=root, create=writing) as pinned:
+    with directory(root / "config/services", owned_root=root, create=writing and create) as pinned:
         if writing:
             from filelock import FileLock
             with FileLock(pinned.path / LOCK, timeout=5, mode=0o600):

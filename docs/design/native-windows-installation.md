@@ -5041,6 +5041,33 @@ recovery unavailable. Full maintenance/uninstall and that status/repair path are
 the next slices. Multiple desktops of one owner remain unsupported and unmeasured;
 there is no new sign-in lookup or gate.
 
+**Slice D1: uninstall first (still off).** The common service-uninstall path
+serves CLI, keep-data and delete-data removal. For selected recovery it validates
+the exact helper, saves persistent Stop, and retires that helper before normal
+main Stop/removal. The choice lock spans this transition, so accepted-start
+enrollment cannot reinstall the helper between those steps. Enrollment uses an
+existing-only private folder and rechecks the main registration, instance and
+host after acquiring that lock. No deleted folder is recreated. A stopped
+installation cannot be enrolled by a delayed host check.
+
+A helper already running when its registration is retired may finish. It never
+installs a task or creates storage. A late Run request meets the saved Stop at
+the main launch gate. No task is force-stopped. If main's normal shutdown fails,
+the recovery helper stays removed, Stop stays saved, main and useful native
+entries stay for another ordinary removal. An exact orphan helper can also be
+removed when main is already absent; that path never recreates deleted data.
+Collisions or unknown outcomes stop removal before deleting main or user data.
+The main task is not disabled or rewritten.
+
+The standard-user fixture adds both consumer uninstall choices with a real
+exact-owned recovery registration due near the removal. It checks helper
+absence and saved Stop before the main Stop call, then reads absence again
+afterwards. The action's interpreter is a disposable fixture venv; the scheduled
+action itself keeps production selection off. This isolates native removal and
+does not replace F's fully enrolled in-flight tick acceptance. Internal
+refresh/update resumes, finishing their holds, native repair/status and the
+full old-install recovery journey are later D2/E/F work. Do not enable D1 alone.
+
 **D+ two-task mechanisms (hosted standard user, November 28, 2026).**
 The maintained standard-account job runs two random exact-name synthetic tasks,
 not the installation's task. In run

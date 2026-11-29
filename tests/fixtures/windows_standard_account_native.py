@@ -84,6 +84,7 @@ MARK = "Amplifier standard-account check, run "
 FILES = ("tests/fixtures/windows_standard_account_native.py", "tests/fixtures/windows_start_again_native.py",
          "tests/fixtures/windows_lifetime_cost.py",
          "tests/fixtures/windows_scheduler_rights.py",
+         "tests/fixtures/windows_recovery_removal.py",
          "amplifier_web/windows_files.py")
 # One line for each step. FIRST runs after the first sign-in, SECOND after the
 # sign-out and the new sign-in.
@@ -1636,6 +1637,7 @@ def cleanup():
                          "The synthetic task name is not this fixture's name")
                     part("schedulerProbeMain", lambda: gone(probe + "-main"))
                     part("schedulerProbeHelper", lambda: gone(probe + "-helper"))
+                    part("recoveryTask", lambda: by_sid(lambda sid: gone("AmplifierUnifiedRecovery-" + sid)))
                 part("amplifierTask", lambda: by_sid(lambda sid: gone("AmplifierUnified-" + sid)))
                 part("profile", lambda: by_sid(remove_profile))
                 if state == "this run's":
@@ -1651,7 +1653,7 @@ def cleanup():
     print(json.dumps(result), flush=True)
     # The runner is deleted after the job. What `cleaned` names must be done before it ends.
     return cleaned(result, owned) and all(result.get(key, "absent") == "absent"
-        for key in ("schedulerProbeMain", "schedulerProbeHelper"))
+        for key in ("schedulerProbeMain", "schedulerProbeHelper", "recoveryTask"))
 
 
 # ---- As the standard user, in the user's own desktop session.
@@ -2798,8 +2800,10 @@ def second(stage, exchange, account, token):
         steps.begin(SECOND[1])
         watch.mark("the uninstall that keeps the folder")
         notices, asked = [], []
-        with answering(steps, asked, "delete", "no", marks):
-            removed = again.uninstall(root, notices)
+        removal_probe = load("selected_recovery_removal", stage / "tests/fixtures/windows_recovery_removal.py")
+        with removal_probe.prepared(home, steps.report, "recoveryKeepUninstall"):
+            with answering(steps, asked, "delete", "no", marks):
+                removed = again.uninstall(root, notices)
         need(again.kept_folder_question(notices), "Uninstall did not ask its one question", notices)
         need("Windows asks whether to delete the certificate" in notices[0]["message"],
              "The uninstall question did not say that Windows asks about the certificate", notices)
@@ -2851,8 +2855,9 @@ def second(stage, exchange, account, token):
         # the installation for the record: its folder goes. A thread that still runs then opens no file of it.
         steps.report["listener"], steps.evidence = attempt(watch.stop), None
         notices, asked = [], []
-        with answering(steps, asked, "delete", "yes", marks):
-            removed = delete_everything(again, root, notices)
+        with removal_probe.prepared(home, steps.report, "recoveryDeleteUninstall"):
+            with answering(steps, asked, "delete", "yes", marks):
+                removed = delete_everything(again, root, notices)
         # From here this program starts nothing from the installation: its files are gone.
         need(delete_questions(notices, root), "Uninstall did not ask its two questions of the delete choice", notices)
         need(removed.get("ok") is True and removed.get("userDataRetained") is False and removed.get("kept") == []
@@ -2925,6 +2930,10 @@ def third(stage, exchange, account, token):
             time.sleep(3)
         left = sorted(child.name for child in root.iterdir())[:40] if root.exists() else None
         need(left is None, "The installation folder still exists. It holds", left)
+        # This phase runs with prepared runner Python and the user's ordinary
+        # temp folder, not the deleted installation's Python/TEMP binding.
+        need(not task("state", "AmplifierUnifiedRecovery-" + token["sid"])["exists"],
+             "The recovery task is left after the delete choice")
         reads = setup_reads(stage, exchange)
         # What setup reads on a PC that never had Amplifier: it would install.
         need(reads.get("folder") == "absent" and reads.get("signInTask") == "absent",
