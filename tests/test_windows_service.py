@@ -1488,6 +1488,25 @@ def test_supervised_update_owner_preserves_stable_bootstrap(monkeypatch):
     assert len(seen) == 1
 
 
+@pytest.mark.parametrize('packaged', [False, True])
+def test_update_owner_uses_the_verified_native_payload_prefix(tmp_path, monkeypatch, packaged):
+    from types import SimpleNamespace
+    from amplifier_web import application_generations, windows_task_runtime, windows_consumer_payload
+    home = tmp_path / 'app'
+    prefix = tmp_path / ('host/python' if packaged else 'tools/amplifier-unified')
+    python = prefix / ('pythonw.exe' if packaged else 'Scripts/pythonw.exe')
+    value = SimpleNamespace(supervised=True, python=str(python), data_dir=str(home))
+    monkeypatch.setattr(service, '_read', lambda home: ({'state': 4, 'instances': 1}, value))
+    monkeypatch.setattr(windows_task_runtime, 'observe', lambda spec: {'pid': os.getpid(), 'phase': 'listening'})
+    receipts = []
+    monkeypatch.setattr(windows_consumer_payload, 'read', lambda root: receipts.append(root) or {})
+    seen = []
+    monkeypatch.setattr(application_generations, 'supports', lambda path: seen.append(path) or True)
+    assert service.update_owner(home) == value
+    assert seen == [prefix]
+    assert receipts == ([tmp_path] if packaged else [])
+
+
 def test_supervised_release_admission_is_enabled_not_inferred_from_registration():
     assert service.SUPERVISED_UPDATES_QUALIFIED is True
 

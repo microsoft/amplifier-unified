@@ -698,7 +698,8 @@ def update_owner(data_dir):
         return None
     # The task's stable bootstrap must support qualified immutable generations.
     from .application_generations import supports
-    if not supports(Path(spec.python).parent.parent):
+    from .windows_consumer_payload import bootstrap as task_bootstrap
+    if not supports(task_bootstrap(spec.python, spec.data_dir)):
         return None
     return spec
 
