@@ -21,6 +21,12 @@ REPOSITORY = "https://github.com/microsoft/vcpkg"
 REVISION = "ba33ef1a2fb3c6519e819cd767bb8fd1677f1323"
 TRIPLET = "arm64-windows-static-md"
 TARGET = "windows-aarch64"
+BUILD_VARIABLES = frozenset({
+    "PATH", "INCLUDE", "LIB", "LIBPATH", "VCINSTALLDIR", "VCTOOLSINSTALLDIR",
+    "VCTOOLSVERSION", "VSINSTALLDIR", "VISUALSTUDIOVERSION", "WINDOWSSDKDIR",
+    "WINDOWSSDKVERSION", "WINDOWSSDKBINPATH", "WINDOWSSDKVERBINPATH",
+    "UNIVERSALCRTSDKDIR", "UCRTVERSION", "VSCMD_ARG_HOST_ARCH", "VSCMD_ARG_TGT_ARCH",
+})
 
 
 def digest(path):
@@ -66,6 +72,68 @@ def run(command, *, cwd, env):
                           check=True, stdout=sys.stderr)
 
 
+def developer_environment(output, base):
+    """Select installed ARM64 tools without guessing a Visual Studio generator.
+
+    The locked primp build uses cmake-rs 0.1.54, whose automatic VS discovery
+    predates the hosted runner's VS 18. Its documented CMAKE_GENERATOR override
+    supports Ninja; the installed developer script supplies the matching SDK
+    and compiler environment. This affects producer subprocesses only.
+    """
+    vswhere = Path(base.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    if not vswhere.is_file():
+        raise ValueError("The native runner has no installed Visual Studio locator")
+    selected = json.loads(subprocess.check_output(
+        [str(vswhere), "-latest", "-products", "*", "-format", "json", "-utf8"],
+        encoding="utf-8", env=base, cwd=output, timeout=30))
+    if len(selected) != 1:
+        raise ValueError("Select one installed Visual Studio build environment")
+    installation = Path(selected[0]["installationPath"]).resolve()
+    script = installation / "Common7/Tools/VsDevCmd.bat"
+    if not script.is_file():
+        raise ValueError("The selected Visual Studio has no developer environment script")
+    # The shell text is constant. Only the installed script path is passed via
+    # the environment, never concatenated into a command or printed with SET.
+    capture_env = dict(base, CONSUMER_VSDEV=str(script))
+    result = subprocess.run(
+        [base.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c",
+         'call "%CONSUMER_VSDEV%" -no_logo -arch=arm64 -host_arch=arm64 >nul && set'],
+        env=capture_env, cwd=output, capture_output=True, text=True, timeout=120,
+        errors="replace")
+    if result.returncode:
+        raise ValueError("The installed Visual Studio could not select native ARM64 tools")
+    environment = {}
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key.upper() in BUILD_VARIABLES:
+            environment[key.upper()] = value
+    if environment.get("VSCMD_ARG_TGT_ARCH", "").lower() != "arm64" or environment.get("VSCMD_ARG_HOST_ARCH", "").lower() != "arm64":
+        raise ValueError("The selected developer environment is not native ARM64")
+    tools = Path(environment.get("VCTOOLSINSTALLDIR", ""))
+    compiler = tools / "bin/Hostarm64/arm64/cl.exe"
+    if not compiler.is_file() or not compiler.resolve().is_relative_to(installation):
+        raise ValueError("The ARM64 compiler is missing from the selected Visual Studio")
+    ninja = shutil.which("ninja", path=environment.get("PATH"))
+    if not ninja:
+        bundled = installation / "Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe"
+        if bundled.is_file():
+            ninja = str(bundled)
+    if not ninja:
+        raise ValueError("The native ARM64 producer requires installed Ninja")
+    ninja = Path(ninja).resolve()
+    environment["PATH"] = str(ninja.parent) + os.pathsep + environment["PATH"]
+    environment["CMAKE_GENERATOR"] = "Ninja"
+    probe = dict(base, **environment)
+    version = subprocess.check_output([str(ninja), "--version"], env=probe,
+                                      cwd=output, text=True, timeout=30).strip()
+    receipt = {"generator": "Ninja", "hostArchitecture": "arm64", "targetArchitecture": "arm64",
+               "visualStudioVersion": selected[0].get("installationVersion"),
+               "compilerVersion": environment.get("VCTOOLSVERSION"),
+               "compilerSha256": digest(compiler), "developerScriptSha256": digest(script),
+               "ninjaVersion": version, "ninjaSha256": digest(ninja)}
+    return environment, receipt
+
+
 def prepare(output):
     if sys.platform != "win32" or platform.machine().lower() not in {"arm64", "aarch64"}:
         raise ValueError("Use the native ARM64 Windows release runner")
@@ -73,9 +141,11 @@ def prepare(output):
     if output.exists():
         raise ValueError("Use a new private prerequisite build directory")
     output.mkdir(parents=True)
+    developer, toolchain = developer_environment(output, os.environ)
     tree = output / "vcpkg"
     env = dict(os.environ, VCPKG_DISABLE_METRICS="1", VCPKG_BINARY_SOURCES="clear",
                VCPKG_ROOT=str(tree), CONSUMER_VCPKG_ROOT=str(tree), GIT_TERMINAL_PROMPT="0")
+    env.update(developer)
     git = shutil.which("git")
     if not git:
         raise ValueError("The native release runner needs Git")
@@ -106,12 +176,12 @@ def prepare(output):
     notice = prefix / "share/openssl/copyright"
     if not notice.is_file() or not notice.read_text().strip():
         raise ValueError("OpenSSL prerequisite has no redistributable license notice")
-    environment = {"OPENSSL_DIR": str(prefix), "OPENSSL_STATIC": "1",
+    environment = {**developer, "OPENSSL_DIR": str(prefix), "OPENSSL_STATIC": "1",
                    "VCPKG_ROOT": str(tree), "VCPKGRS_TRIPLET": TRIPLET}
     receipt = {"schema_version": 1, "target": TARGET, "repository": REPOSITORY,
                "revision": REVISION, "triplet": TRIPLET, "libraries": libraries,
                "notice": {"path": notice.relative_to(output).as_posix(), "sha256": digest(notice)},
-               "toolSha256": digest(executable), "environment": environment}
+               "toolSha256": digest(executable), "toolchain": toolchain, "environment": environment}
     path = output / "native-prerequisites.json"
     path.write_text(json.dumps(receipt, indent=2) + "\n")
     if os.environ.get("GITHUB_ENV"):

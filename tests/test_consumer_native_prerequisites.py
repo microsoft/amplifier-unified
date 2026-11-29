@@ -2,6 +2,7 @@ import importlib.util
 import json
 from pathlib import Path
 import struct
+import subprocess
 
 import pytest
 
@@ -68,3 +69,65 @@ def test_modified_native_library_or_notice_cannot_enter_payload(tmp_path, change
     with pytest.raises(ValueError, match="bytes changed"):
         native.capture(path, payload, native.TARGET)
     assert not list(payload.iterdir())
+
+
+def developer_fixture(tmp_path, monkeypatch, *, target="arm64", compiler=True):
+    program_files = tmp_path / "Program Files (x86)"
+    locator = program_files / "Microsoft Visual Studio/Installer/vswhere.exe"
+    locator.parent.mkdir(parents=True); locator.write_bytes(b"locator")
+    installation = tmp_path / "Visual Studio/18/Enterprise"
+    script = installation / "Common7/Tools/VsDevCmd.bat"
+    script.parent.mkdir(parents=True); script.write_bytes(b"installed developer setup")
+    tools = installation / "VC/Tools/MSVC/14.52"
+    cl = tools / "bin/Hostarm64/arm64/cl.exe"
+    if compiler:
+        cl.parent.mkdir(parents=True); cl.write_bytes(b"selected compiler")
+    ninja = installation / "Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe"
+    ninja.parent.mkdir(parents=True); ninja.write_bytes(b"selected ninja")
+    calls = []
+
+    def check_output(command, **kwargs):
+        calls.append(command)
+        if command[0] == str(locator):
+            return json.dumps([{"installationPath": str(installation), "installationVersion": "18.0.1"}])
+        assert command == [str(ninja), "--version"]
+        assert kwargs["env"]["CMAKE_GENERATOR"] == "Ninja"
+        return "1.13.1\n"
+
+    def run(command, **kwargs):
+        calls.append(command)
+        assert command[-1] == 'call "%CONSUMER_VSDEV%" -no_logo -arch=arm64 -host_arch=arm64 >nul && set'
+        assert str(script) not in command[-1]
+        assert kwargs["env"]["CONSUMER_VSDEV"] == str(script)
+        return subprocess.CompletedProcess(command, 0, stdout=(
+            f"Path={tools}\nVCToolsInstallDir={tools}\nVCToolsVersion=14.52\n"
+            f"VSCMD_ARG_TGT_ARCH={target}\nVSCMD_ARG_HOST_ARCH=arm64\n"
+            "INCLUDE=selected sdk\nLIB=selected libs\nVisualStudioVersion=18.0\n"
+            "UNRELATED_SECRET=must not be copied\n"), stderr="")
+
+    monkeypatch.setattr(native.subprocess, "check_output", check_output)
+    monkeypatch.setattr(native.subprocess, "run", run)
+    monkeypatch.setattr(native.shutil, "which", lambda *args, **kwargs: None)
+    return {"ProgramFiles(x86)": str(program_files)}, calls
+
+
+def test_native_developer_environment_uses_installed_tools_and_ninja_without_copying_secrets(tmp_path, monkeypatch):
+    base, calls = developer_fixture(tmp_path, monkeypatch)
+    environment, receipt = native.developer_environment(tmp_path, base)
+    assert environment["CMAKE_GENERATOR"] == "Ninja"
+    assert environment["VISUALSTUDIOVERSION"] == "18.0"
+    assert "UNRELATED_SECRET" not in environment
+    assert receipt["visualStudioVersion"] == "18.0.1"
+    assert receipt["ninjaVersion"] == "1.13.1"
+    assert len(receipt["compilerSha256"]) == 64
+    assert "environment" not in receipt
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("kwargs,match", [({"target": "x64"}, "not native ARM64"),
+                                         ({"compiler": False}, "compiler is missing")])
+def test_wrong_architecture_or_missing_compiler_fails_before_materialization(tmp_path, monkeypatch, kwargs, match):
+    base, calls = developer_fixture(tmp_path, monkeypatch, **kwargs)
+    with pytest.raises(ValueError, match=match):
+        native.developer_environment(tmp_path, base)
+    assert len(calls) == 2
