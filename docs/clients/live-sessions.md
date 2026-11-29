@@ -119,6 +119,37 @@ revision at submission. A stale value refuses fresh admission with `input_stoppe
 it is not a generation/route choice. Exact duplicate receipts still reconcile after
 Stop. The bundled browser preserves this value across uncertain delivery.
 
+The bundled composer offers **Send now** and **Send after this turn** through
+`conversation.send`'s optional `deliveryMode` (`now` or `after_turn`). Send now
+steers a running generation with its mounted settings. A newer saved model,
+effort or bundle choice does not block that steering. Starting a new turn still
+validates the chosen settings. Existing callers without this field retain the
+ordinary conversation-addressed behavior above.
+
+Send after this turn saves the message and its next-turn settings in the service's
+`session.queuedMessages`. Its receipt has `delivery: queued`; it has not entered
+the runtime. Explicit model, effort and bundle choices are retained; an inherited
+default remains a default and is resolved when its turn starts. The queue survives
+browser closure and is displayed at the end of scrolling
+chat history, with one collapsed preview or a collapsed count for multiple items.
+Icon controls expose Edit, Cancel and Send now without requiring expansion;
+expanded messages are rendered normally and ordering supports pointer and keyboard.
+Refresh controls and catalog diagnostics belong in main Settings, not this picker.
+
+`conversation.queue.cancel`, `.edit`, `.sendNow`, `.reorder` and `.resume` use
+`sessionId` and `expectedQueueRevision`; item actions also use `itemId`, while
+reordering supplies the complete ordered `ids`. Edit atomically returns the item
+to the requesting client's empty saved draft, including its documents and files.
+It preserves a nonempty draft and leaves the queued item untouched. Once an input
+enters runtime admission, ordinary delivery receipts own its outcome; these queue
+controls cannot edit, cancel or replay it.
+
+Only completed turns release waiting messages. Delegate waits and presentation
+idle reports do not. Stop holds the queue across reconnect/restart; changing
+settings cannot release it. Explicit Resume authorizes the still-waiting messages
+against the current Stop. Send now on one held item leaves the remaining queue
+held. Unknown delivery is never automatically requeued.
+
 Keep the same command ID and arguments after an uncertain transport failure.
 Persisted receipts deduplicate retries by client, action, arguments, and origin.
 A changed command with the same ID is rejected. Command acceptance is distinct

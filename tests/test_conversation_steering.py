@@ -142,7 +142,7 @@ async def test_pending_file_policy_allows_human_guidance_without_next_turn(activ
     assert session['messages'][-1]['text'] == 'Please find a good pause point.'
 
 
-@pytest.mark.parametrize('state', ['idle', 'terminal', 'remounting', 'wrong_generation'])
+@pytest.mark.parametrize('state', ['idle', 'terminal', 'wrong_generation'])
 async def test_pending_file_policy_does_not_admit_new_or_stale_work(active, state):
     app, runtime, session = active
     session.update(fileAccessPending=True, configurationPending=True)
@@ -151,12 +151,21 @@ async def test_pending_file_policy_does_not_admit_new_or_stale_work(active, stat
         session['workers'] = [{'id':'child', 'persistent':True, 'status':'idle'}]
     elif state == 'terminal':
         session['collaborationGeneration'].update(terminal=True, completed=True)
-    elif state == 'remounting':
-        session['configurationBusy'] = True
     with pytest.raises(AppError):
         await correction(app, expectedGenerationId='other' if state == 'wrong_generation' else 'generation')
     runtime.steer.assert_not_awaited()
     assert not runtime.sent and not runtime.started and not session['messages']
+
+
+async def test_pending_configuration_operation_does_not_block_existing_run_steering(active):
+    app, runtime, session = active
+    session.update(configurationBusy=True, nextMessageRevision=9,
+                   pendingModelSelection={'instance': 'future', 'model': 'next-model'})
+    result = await correction(app, deliveryMode='now', expectedConfigurationRevision=1)
+    assert result['steering']['disposition'] == 'queued'
+    runtime.steer.assert_awaited_once()
+    assert not runtime.sent and not runtime.started
+    assert session['configurationBusy'] and session['nextMessageRevision'] == 9
 
 
 @pytest.mark.parametrize('failure', ['ended', 'unsupported', 'lost'])

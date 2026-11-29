@@ -10,6 +10,8 @@ SESSION_ACTIONS = {
     'session.markUnread', 'session.rename', 'session.naming', 'session.inspect', 'session.warm',
     'session.history', 'session.takeover', 'conversation.send', 'conversation.configure',
     'conversation.delivery', 'conversation.retry', 'conversation.stop',
+    'conversation.queue.cancel', 'conversation.queue.edit', 'conversation.queue.reorder',
+    'conversation.queue.sendNow', 'conversation.queue.resume',
     'worker.spawn', 'worker.stop', 'worker.steer', 'worker.message',
     'approval.respond', 'attachment.add', 'attachment.remove',
     'question.create', 'question.answer', 'question.cancel', 'question.supersede', 'question.dismiss',
