@@ -221,6 +221,13 @@ def launch(root, args):
     # The existing service installer records this stable public command rather
     # than a previous uv installation found elsewhere on the person's PATH.
     os.environ["PATH"] = os.pathsep.join((str(root / "bin"), os.environ.get("PATH", "")))
+    if args == ["--consumer-setup-service"]:
+        # Native setup enters through the installed launcher, so this operation
+        # uses the verified bootstrap and the ordinary service/readiness owners.
+        import asyncio
+        from .consumer_setup import start_installed
+        print(json.dumps(asyncio.run(start_installed(root)), sort_keys=True))
+        return
     sys.argv = [value["launcher"], "--data-dir", str(root / "app"),
                 "--workspace", str(root / "workspace"), *args]
     from .cli import main

@@ -159,7 +159,8 @@ class InstalledTargetTests(unittest.IsolatedAsyncioTestCase):
         self.files.setUp()
         self.addCleanup(self.files.doCleanups)
 
-    async def target(self, *, platform="nt", running=None, generation=None, supports=True):
+    async def target(self, *, platform="nt", running=None, generation=None, supports=True,
+                     packaged=None, consumer=None):
         """Execute the maintained async owner without importing the whole service."""
         import ast
         import builtins
@@ -175,6 +176,8 @@ class InstalledTargetTests(unittest.IsolatedAsyncioTestCase):
             "host.config": SimpleNamespace(app_home=lambda: f.root / "unused"),
             "windows_uv_tool": windows_uv_tool,
             "windows_service": SimpleNamespace(installed_target=lambda home: None),
+            "consumer_updates": SimpleNamespace(running_runtime=lambda home: packaged),
+            "consumer_installation": SimpleNamespace(installed_target=lambda home: consumer),
         }
 
         def load(name, *args, **kwargs):
@@ -251,6 +254,22 @@ class InstalledTargetTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "not running from the active uv tool"):
             await self.target(platform="posix")
         self.assertEqual(f.reads, [])
+
+    async def test_packaged_host_requires_the_installers_exact_serving_interpreter(self):
+        from types import SimpleNamespace
+        f = self.files
+        owned = {"python": f.root / "packaged/python/bin/python3.13",
+                 "launcher": f.root / "packaged/bin/amplifier-unified",
+                 "bootstrap": f.root / "packaged/bootstrap/python"}
+        packaged = SimpleNamespace(python=owned["python"])
+        result = await self.target(platform="posix", packaged=packaged, consumer=owned)
+        self.assertIsNone(result[0])  # No uv lookup or receipt adoption.
+        self.assertEqual(result[1], str(owned["launcher"]))
+        self.assertEqual(result[2], owned["python"])
+        self.assertEqual(f.reads, [])
+        with self.assertRaisesRegex(ValueError, "differs from the installer"):
+            await self.target(platform="posix", packaged=packaged,
+                              consumer={**owned, "python": f.root / "another/python"})
 
 
 class WindowsSpellingTests(unittest.TestCase):

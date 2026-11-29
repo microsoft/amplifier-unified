@@ -193,7 +193,18 @@ def _service_values(data_dir: Path, workspace: str | Path | None) -> tuple[list[
         raise ValueError("Shared session state path must not contain control characters.")
     data_dir = Path(data_dir).expanduser().resolve()
     workspace = Path(workspace or Path.cwd()).expanduser().resolve()
-    executable = shutil.which("amplifier-unified")
+    # A packaged setup has a qualified, stable launcher of its own. PATH can
+    # still contain an older developer installation when a native installer
+    # first registers the service; never bind this new host to that command.
+    binding = data_dir / "config/consumer-installation.json"
+    if os.path.lexists(binding):
+        from .consumer_installation import record
+        installed = record(data_dir)
+        executable = installed["launcher"]
+        state_home = str(Path(installed["root"]) / "ownership")
+        service_path = os.pathsep.join((str(Path(executable).parent), service_path))
+    else:
+        executable = shutil.which("amplifier-unified")
     command = [executable] if executable else [sys.executable, "-m", "amplifier_web"]
     command += ["--no-open", "--data-dir", str(data_dir), "--workspace", str(workspace), "serve"]
     return command, service_path, state_home, data_dir, workspace

@@ -22,6 +22,35 @@ including member inventory, hashes and modes. Desktop composition qualifies the
 copied ZIP, then removes its temporary extraction. Source fixtures establish this
 artifact continuity, not native setup, signing or browser trust acceptance.
 
+## Native setup handoff
+
+The packaged module `amplifier_web.consumer_setup` is a structured setup entry
+for POSIX native installers and headless Linux/WSL setup. Run it with the selected
+payload's private Python (`-B -I -m amplifier_web.consumer_setup --request FILE`).
+The bounded JSON request contains `schemaVersion: 1`, absolute `archive` and
+`destination` paths, `version`, exact `revision`, `target`, and the release-selected
+`delivery` (`url`, archive `sha256`, `manifestSha256`, `target`). Optional `startup`
+defaults to true and `port` to 8941. The enclosing signed native installer or
+normal release selection authenticates these inputs; writing a request file does
+not establish publisher authenticity.
+
+Setup calls the existing complete-payload installer, then enters its verified
+stable launcher to register the ordinary systemd user service or macOS launch
+agent. It never selects an older command from PATH, replaces another service,
+or restarts a matching running service. The result separates file installation,
+service registration, and authenticated HTTPS readiness. A registered process
+without matching authenticated health is not reported ready. Repeated setup
+retains the original network identity and leaves package upgrades to the normal
+application updater.
+
+`startup: false` prepares a foreground/headless installation without service
+registration. If a Linux or WSL account has no usable systemd user manager, setup
+returns `background-unavailable` and the installed foreground command; it does
+not silently enable systemd or introduce another supervisor. WSL configuration,
+native browser trust, and native installer UI remain separate acceptance work.
+Windows retains the existing native bootstrap, `windows_consumer`, and Task
+Scheduler owners; this POSIX handoff does not qualify or replace Windows setup.
+
 ## Building the complete payload
 
 `scripts/package_consumer_host.py` builds the native host payload consumed by the
