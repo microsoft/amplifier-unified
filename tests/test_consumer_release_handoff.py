@@ -107,6 +107,19 @@ def test_legacy_is_unchanged_but_declared_delivery_cannot_fall_back(tmp_path):
         handoff.require_delivery(root, tmp_path)
 
 
+def test_windows_arm_archive_is_not_a_complete_native_delivery(tmp_path):
+    from amplifier_web.consumer_bundles import TARGETS
+    assert 'windows-aarch64' in TARGETS
+    root = policy(tmp_path / 'source', ['windows-aarch64'])
+    with pytest.raises(ValueError, match='required native release targets'):
+        handoff.required_targets(root)
+    policy(root)
+    with pytest.raises(ValueError, match='supported and unique'):
+        handoff.selection(json.dumps(selected('windows-aarch64')), root=root, version=VERSION, source=SOURCE)
+    with pytest.raises(ValueError, match='supported complete installer'):
+        handoff.verify_delivery(tmp_path, {'hosts': [{'target': 'windows-aarch64'}]}, root=root)
+
+
 @pytest.mark.parametrize('change', ['source', 'version', 'duplicate', 'run', 'attempt', 'mac-signing'])
 def test_selection_refuses_ambiguous_or_incomplete_producers(tmp_path, change):
     value = selected(); root = policy(tmp_path / 'source')
@@ -198,6 +211,50 @@ def test_original_application_and_complete_linux_installer_are_reused(tmp_path):
     receipt['nativeDelivery']['assets'] = []
     with pytest.raises(ValueError, match='original installer'):
         handoff.verify_delivery(dist, receipt, root=root)
+
+
+@pytest.mark.parametrize('mutation', ['extra', 'retarget', 'kind', 'duplicate'])
+def test_final_delivery_rejects_noncanonical_or_reassigned_extra_assets(tmp_path, mutation):
+    dist, proof, github = application(tmp_path)
+    root = policy(tmp_path / 'source', ['linux-x86_64'])
+    folder, _ = host(tmp_path, dist)
+    github.originals['consumer-host-linux-x86_64'] = folder
+    work = tmp_path / 'native-work'; work.mkdir()
+    receipt = handoff.assemble(selected(), root=root, dist=dist, work=work, github=github, application_proof=proof)
+    assets = receipt['nativeDelivery']['assets']
+    if mutation == 'extra':
+        unrelated = dist / 'unrelated.exe'; unrelated.write_bytes(b'not a selected installer')
+        assets.append({'name': unrelated.name, 'sha256': handoff.sha(unrelated),
+                       'target': 'linux-x86_64', 'kind': 'linux-setup'})
+    elif mutation == 'retarget':
+        assets[0]['target'] = 'linux-aarch64'
+    elif mutation == 'kind':
+        assets[0]['kind'] = 'mac-setup'
+    else:
+        assets.append(copy.deepcopy(assets[0]))
+    with pytest.raises(ValueError, match='changed after handoff'):
+        handoff.verify_delivery(dist, receipt, root=root)
+
+
+def test_packaged_windows_uses_the_existing_qualification_owner(tmp_path, monkeypatch):
+    import release_qualification
+    graph = [{'name': 'fixture-component', 'url': 'https://github.com/microsoft/fixture', 'revision': 'd' * 40}]
+    report = tmp_path / 'windows-consumer-release.json'
+    report.write_text(json.dumps({'kind': 'windows-consumer-packaged', 'qualification': {'componentGraph': graph}}))
+    calls = []
+
+    def compare(root, evidence, candidate, plan, receipts):
+        calls.append((root, evidence, candidate, json.loads(plan.read_text()), receipts))
+        raise ValueError('Original Windows graph differs from current runtime qualification')
+
+    monkeypatch.setattr(release_qualification, 'verify_consumer', compare)
+    selected = {'evidence': tmp_path / 'host-resolution', 'candidate': 'qualified-candidate', 'receipts': tmp_path / 'receipts'}
+    with pytest.raises(ValueError, match='differs from current runtime'):
+        handoff.qualify_windows(report, root=tmp_path, work=tmp_path, qualification=selected)
+    assert calls == [(tmp_path, selected['evidence'], selected['candidate'], {'graph': graph}, selected['receipts'])]
+    assert handoff.load(report)['qualification']['componentGraph'] == graph
+    with pytest.raises(ValueError, match='host/runtime qualification'):
+        handoff.qualify_windows(report, root=tmp_path, work=tmp_path, qualification=None)
 
 
 @pytest.mark.parametrize('change', ['application', 'candidate', 'installer', 'archive'])

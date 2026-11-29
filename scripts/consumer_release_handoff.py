@@ -22,7 +22,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from amplifier_web.consumer_bundles import TARGETS, _object
+from amplifier_web.consumer_bundles import _object
 
 UNIFIED = 'microsoft/amplifier-unified'
 MAC = 'microsoft/amplifier-client-macos'
@@ -30,6 +30,10 @@ SHA = re.compile(r'[a-f0-9]{64}')
 SOURCE = re.compile(r'[a-f0-9]{40}')
 MAX_JSON = 1024 * 1024
 MAX_ARTIFACT = 16 * 1024**3
+# Archive builders can target additional architectures before a native setup
+# adapter exists. Only these targets have the complete delivery handoff below.
+DELIVERY_TARGETS = frozenset({'linux-x86_64', 'linux-aarch64', 'darwin-x86_64',
+                              'darwin-aarch64', 'windows-x86_64'})
 
 
 def load(path):
@@ -56,7 +60,7 @@ def required_targets(root):
         if targets:
             raise ValueError('Declared native targets require native_delivery = true')
         return set()
-    if not targets or any(not isinstance(t, str) or t not in TARGETS for t in targets) or len(set(targets)) != len(targets):
+    if not targets or any(not isinstance(t, str) or t not in DELIVERY_TARGETS for t in targets) or len(set(targets)) != len(targets):
         raise ValueError('Declare the unique required native release targets')
     return set(targets)
 
@@ -86,11 +90,11 @@ def selection(text, *, root, version, source):
     if app['source'] != source:
         raise ValueError('The original application build must use this release source')
     rows = value.get('hosts')
-    if not isinstance(rows, list) or not 1 <= len(rows) <= len(TARGETS):
+    if not isinstance(rows, list) or not 1 <= len(rows) <= len(DELIVERY_TARGETS):
         raise ValueError('Select a bounded nonempty set of native targets')
     seen = set()
     for row in rows:
-        if not isinstance(row, dict) or row.get('target') not in TARGETS or row['target'] in seen:
+        if not isinstance(row, dict) or row.get('target') not in DELIVERY_TARGETS or row['target'] in seen:
             raise ValueError('Native targets must be supported and unique')
         seen.add(row['target'])
         if run_selection(row.get('host'))['source'] != source:
@@ -279,6 +283,9 @@ def mac_assets(folder, signed, host, producer, signed_producer, dist, assets):
 def verify_delivery(dist, receipt, *, root):
     """Recheck the same handoff before publication; no additional ledger."""
     rows = receipt['hosts']
+    if (not rows or any(row.get('target') not in DELIVERY_TARGETS for row in rows)
+            or len({row['target'] for row in rows}) != len(rows)):
+        raise ValueError('Native delivery targets must have a supported complete installer')
     required = required_targets(root)
     if not required.issubset({r['target'] for r in rows}):
         raise ValueError('The release is missing required complete native targets')
@@ -296,14 +303,31 @@ def verify_delivery(dist, receipt, *, root):
     producers = delivery.get('producers', [])
     if len(producers) != len(rows) or {p.get('target') for p in producers} != {r['target'] for r in rows}:
         raise ValueError('Native producer evidence differs from the selected targets')
+    expected = {}
+    for host in rows:
+        target = host['target']
+        prefix = f"amplifier-unified-{receipt['version']}-{target}"
+        if target.startswith('linux-'):
+            expected[prefix + '.run'] = (target, 'linux-setup')
+            expected[prefix + '.run.json'] = (target, 'linux-setup-receipt')
+        elif target.startswith('darwin-'):
+            for suffix, kind in (('.signing.json', 'mac-host-receipt'), ('.setup.json', 'mac-setup-receipt'),
+                                 ('.notary.json', 'mac-host-notary')):
+                expected[prefix + suffix] = (target, kind)
+            setup = f"amplifier-unified-setup-{receipt['version']}-{target}"
+            for suffix in ('.zip', '.dmg'):
+                expected[setup + suffix] = (target, 'mac-setup')
+                expected[setup + suffix + '.notary.json'] = (target, 'mac-setup-notary')
     files, seen = [], set()
     for asset in delivery.get('assets', []):
         name = asset.get('name', '')
-        if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', name) or name in seen
-                or asset.get('target') not in {r['target'] for r in rows}
+        if (name not in expected or name in seen
+                or (asset.get('target'), asset.get('kind')) != expected[name]
                 or sha(dist / name) != asset.get('sha256')):
             raise ValueError('Native setup artifact changed after handoff')
         seen.add(name); files.append(dist / name)
+    if seen != set(expected):
+        raise ValueError('Native delivery requires its original installer and signing receipt set')
     for host in rows:
         if host['target'].startswith('linux-'):
             name = f"amplifier-unified-{receipt['version']}-{host['target']}.run"
@@ -350,7 +374,20 @@ def require_delivery(root, dist):
         verify_delivery(Path(dist), load(path), root=root)
 
 
-def assemble(value, *, root, dist, work, github, application_proof):
+def qualify_windows(report, *, root, work, qualification):
+    """Keep the existing source comparison for the original packaged graph."""
+    if qualification is None:
+        raise ValueError('Complete Windows delivery needs this release\'s host/runtime qualification')
+    from release_qualification import verify_consumer
+    value = load(report)
+    if value.get('kind') != 'windows-consumer-packaged':
+        raise ValueError('Select the original complete Windows qualification report')
+    plan = work / 'windows-qualification-plan.json'
+    plan.write_text(json.dumps({'graph': value['qualification']['componentGraph']}))
+    verify_consumer(root, qualification['evidence'], qualification['candidate'], plan, qualification['receipts'])
+
+
+def assemble(value, *, root, dist, work, github, application_proof, qualification=None):
     from consumer_desktop_inputs import selected_signed_host
     from consumer_release_assets import assemble as assemble_hosts
     import windows_consumer_release
@@ -392,6 +429,7 @@ def assemble(value, *, root, dist, work, github, application_proof):
                 setup = folder / 'windows-setup'
                 paths = windows_consumer_release.verify_packaged(setup, host['archive'], source, version,
                     archive_sha256=host['sha256'], manifest_sha256=host['manifestSha256'])
+                qualify_windows(setup / 'windows-consumer-release.json', root=root, work=work, qualification=qualification)
                 for path in [*paths, setup / 'amplifier-unified.exe']:
                     shutil.copyfile(path, staged / path.name)
             elif target.startswith('linux-'):
@@ -439,6 +477,9 @@ def main():
     parser.add_argument('--source', required=True)
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--application-proof', type=Path)
+    parser.add_argument('--evidence', type=Path)
+    parser.add_argument('--candidate')
+    parser.add_argument('--receipts', type=Path)
     args = parser.parse_args()
     selected = selection(os.environ.get('CONSUMER_SELECTION', ''), root=args.root, version=args.version, source=args.source)
     if os.environ.get('GITHUB_OUTPUT'):
@@ -455,7 +496,9 @@ def main():
         if args.application_proof is None:
             raise ValueError('Reuse the verified original application handoff from preparation')
         result = assemble(selected, root=args.root, dist=args.dist, work=args.work, github=github,
-                          application_proof=load(args.application_proof))
+                          application_proof=load(args.application_proof),
+                          qualification=({'evidence': args.evidence, 'candidate': args.candidate, 'receipts': args.receipts}
+                                         if args.evidence and args.candidate and args.receipts else None))
     (args.work / 'handoff.json').write_text(json.dumps(result, indent=2) + '\n')
 
 

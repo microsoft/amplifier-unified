@@ -372,6 +372,49 @@ def test_package_smoke_accepts_complete_channel_without_claiming_native_verifica
             checks.verify_downloads(tmp_path, '1.2.3')
 
 
+@pytest.mark.parametrize('mutation', ['none', 'missing-host', 'missing-manifest', 'different-target',
+                                     'other-version', 'unexpected-extension', 'path', 'duplicate', 'wheel-bytes'])
+def test_package_smoke_recognizes_native_setup_receipts_without_testing_native_install(tmp_path, mutation):
+    test_both_published_distributions_must_match_checksums(tmp_path, 'none')
+    host = 'amplifier-unified-1.2.3-'
+    setup = 'amplifier-unified-setup-1.2.3-'
+    names = ['complete-hosts.json']
+    for target in ['linux-x86_64', 'linux-aarch64', 'darwin-x86_64', 'darwin-aarch64']:
+        names.extend([host + target + '.zip', host + target + '.manifest.json'])
+        if target.startswith('linux-'):
+            names.extend([host + target + '.run', host + target + '.run.json'])
+        else:
+            names.extend(host + target + suffix for suffix in ['.signing.json', '.setup.json', '.notary.json'])
+            names.extend(setup + target + suffix for suffix in ['.zip', '.dmg', '.zip.notary.json', '.dmg.notary.json'])
+    if mutation == 'missing-host':
+        names.remove(host + 'darwin-aarch64.zip')
+    elif mutation == 'missing-manifest':
+        names.remove(host + 'linux-x86_64.manifest.json')
+    elif mutation == 'different-target':
+        names.append(host + 'windows-x86_64.run')
+    elif mutation == 'other-version':
+        names[-1] = names[-1].replace('1.2.3', '1.2.4')
+    elif mutation == 'unexpected-extension':
+        names.append(setup + 'darwin-aarch64.sh')
+    elif mutation == 'path':
+        names[-1] = '../' + names[-1]
+    elif mutation == 'duplicate':
+        names.append(names[-1])
+    elif mutation == 'wheel-bytes':
+        (tmp_path / 'amplifier_unified-1.2.3-py3-none-any.whl').write_bytes(b'changed')
+    with (tmp_path / 'SHA256SUMS').open('a') as stream:
+        stream.write(''.join('a' * 64 + '  ' + name + '\n' for name in names))
+    if mutation == 'none':
+        # Native files deliberately are not downloaded by package smoke. Their
+        # original-artifact, signing and native acceptance owners stay separate.
+        result = checks.verify_downloads(tmp_path, '1.2.3')
+        assert len(result['assets']) == 2
+        assert result['nativeAssetsNotCheckedByPackageSmoke'] == sorted(names)
+    else:
+        with pytest.raises(ValueError):
+            checks.verify_downloads(tmp_path, '1.2.3')
+
+
 def results():
     return {name: {'result': 'success'} for name in checks.CHECKS}
 

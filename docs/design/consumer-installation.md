@@ -295,6 +295,9 @@ workflow with `release_revision` and `consumer_selection`. The declaration is
 also enforced inside the canonical publisher, so a nonempty selection missing a
 required platform cannot fall back to the legacy asset set. Sources without the
 declaration and without a selection retain the existing release behavior.
+The native delivery targets above are separate from archive builder targets.
+Windows ARM64 archives remain buildable, but cannot be declared or selected as
+complete native delivery until their native setup adapter exists.
 
 The bounded selection has this form (the example values are placeholders):
 
@@ -327,8 +330,13 @@ status; this handoff does not manufacture Authenticode or installed acceptance.
 Producer facts and native asset hashes extend the existing `complete-hosts.json`;
 there is no additional release owner or publication ledger. Linux installers,
 Mac setup containers and finite signing receipts join the ordinary checksum and
-publication channel. A complete Windows selection skips the older online setup
-job and uses its original packaged setup. Current candidates must never be
+publication channel. The final publisher recheck accepts only the exact canonical
+installer/receipt names and kinds for each selected target; receipt-listed extra
+files cannot expand that set. A complete Windows selection skips the older online setup
+job and uses its original packaged setup. Its original component graph still goes
+through the same comparison with this release's qualified host/runtime sources;
+an independently successful native build does not waive a source mismatch.
+Current candidates must never be
 appended to an already published version, including 0.134.2.
 
 Explicit selection works without automatic cross-repository dispatch. Downloading
