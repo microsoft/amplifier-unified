@@ -15,6 +15,18 @@ on:
         description: Scan the unchanged retained artifacts only; do not install or run them
         type: boolean
         default: false
+      refresh_definitions:
+        description: Normally refresh Defender definitions before scan-only qualification on this disposable runner
+        type: boolean
+        default: false
+      minimum_signature:
+        description: Minimum four-part Defender signature version for the requested refresh qualification
+        type: string
+        required: false
+      expected_scan_selection_sha256:
+        description: SHA256 of the original selected producer identity and all three artifact identities
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -63,7 +75,7 @@ jobs:
           run-id: ${{ inputs.baseline_run_id }}
           github-token: ${{ github.token }}
       - name: Verify unchanged input and exercise installed native owner
-        if: inputs.scan_only != true
+        if: inputs.scan_only != true && inputs.refresh_definitions != true
         shell: pwsh
         env:
           BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
@@ -71,6 +83,20 @@ jobs:
           $extra = @()
           if ($env:BASELINE_RUN_ID) { $extra = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'selected-baseline')) }
           python -B tests/fixtures/windows_packaged_artifact_native.py --artifact (Join-Path $env:RUNNER_TEMP 'selected-host') --producer-source (Join-Path $env:GITHUB_WORKSPACE 'retained-producer') --output (Join-Path $env:RUNNER_TEMP 'host-acceptance') @extra
+      - name: Refresh definitions for the pinned scan-only qualification
+        if: inputs.refresh_definitions == true
+        shell: pwsh
+        env:
+          SCAN_ONLY: ${{ inputs.scan_only }}
+          MINIMUM_SIGNATURE: ${{ inputs.minimum_signature }}
+          EXPECTED_SELECTION: ${{ inputs.expected_scan_selection_sha256 }}
+        run: |
+          if ($env:SCAN_ONLY -ne 'true') { throw 'Definition refresh is only supported for scan-only qualification' }
+          $root = Join-Path $env:RUNNER_TEMP 'selected-host'
+          $plan = Get-Content -Raw (Join-Path $root 'windows-setup/windows-consumer-plan.json') | ConvertFrom-Json
+          $archive = Join-Path $root "archive/amplifier-unified-$($plan.version)-windows-x86_64.zip"
+          python -B -I tests/fixtures/windows_consumer_definitions.py prepare --producer (Join-Path $root 'windows-setup') --archive $archive --receipt (Join-Path $env:RUNNER_TEMP 'host-acceptance/evidence/defender-definition-refresh.json') --minimum-signature "$env:MINIMUM_SIGNATURE" --selection-sha256 "$env:EXPECTED_SELECTION"
+          if ($LASTEXITCODE -ne 0) { throw 'Definition readiness was not established; no scan or installation was requested.' }
       - name: Scan unchanged artifacts without installing or changing protection
         if: inputs.scan_only == true
         shell: pwsh
@@ -80,6 +106,18 @@ jobs:
           $archive = Join-Path $root "archive/amplifier-unified-$($plan.version)-windows-x86_64.zip"
           python -B -I scripts/scan_windows_consumer.py scan --producer (Join-Path $root 'windows-setup') --archive $archive --receipt (Join-Path $env:RUNNER_TEMP 'host-acceptance/evidence/windows-defender-scan.json')
           if ($LASTEXITCODE -ne 0) { throw 'Retained artifact scan was not clean; original artifact and earlier scan evidence are unchanged.' }
+      - name: Verify actual scan met the requested definition and original artifact floor
+        if: inputs.scan_only == true && inputs.refresh_definitions == true
+        shell: pwsh
+        env:
+          MINIMUM_SIGNATURE: ${{ inputs.minimum_signature }}
+          EXPECTED_SELECTION: ${{ inputs.expected_scan_selection_sha256 }}
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'selected-host'
+          $plan = Get-Content -Raw (Join-Path $root 'windows-setup/windows-consumer-plan.json') | ConvertFrom-Json
+          $archive = Join-Path $root "archive/amplifier-unified-$($plan.version)-windows-x86_64.zip"
+          python -B -I tests/fixtures/windows_consumer_definitions.py verify-scan --producer (Join-Path $root 'windows-setup') --archive $archive --receipt (Join-Path $env:RUNNER_TEMP 'host-acceptance/evidence/windows-defender-scan.json') --minimum-signature "$env:MINIMUM_SIGNATURE" --selection-sha256 "$env:EXPECTED_SELECTION"
+          if ($LASTEXITCODE -ne 0) { throw 'The actual scan did not meet the pinned qualification requirements.' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
