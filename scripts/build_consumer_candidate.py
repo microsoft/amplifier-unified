@@ -57,6 +57,31 @@ def collector_overrides(lock, graph):
     return requirements([selected[name] for name in sorted(selected)])
 
 
+def collector_project(wheel, graph, *, seed_lock=None):
+    """Use the normal worker declaration, retaining its non-registry sources."""
+    from amplifier_web.app_component_graph import requirements
+    from amplifier_web.runtime_environment import toml_value
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+    config = tomllib.loads((ROOT / 'amplifier_web/runtime_deps/pyproject.toml').read_text())
+    config['project']['dependencies'].append('amplifier-unified @ ' + wheel.path.as_uri())
+    uv = config['tool']['uv']
+    values = {canonicalize_name(Requirement(row).name): row for row in uv.get('override-dependencies', [])}
+    qualified = collector_overrides(seed_lock, graph) if seed_lock else requirements(graph)
+    for raw in qualified.splitlines():
+        requirement = Requirement(raw)
+        name = canonicalize_name(requirement.name)
+        values[name] = raw
+        if requirement.url:
+            from collect_consumer_inputs import source_parts
+            _base, repository, revision, subdirectory = source_parts(requirement.url)
+            uv['sources'][name] = {'git': repository, 'rev': revision}
+            if subdirectory:
+                uv['sources'][name]['subdirectory'] = subdirectory
+    uv['override-dependencies'] = [values[name] for name in sorted(values)]
+    return '\n'.join(json.dumps(key) + ' = ' + toml_value(value) for key, value in config.items()) + '\n'
+
+
 def application_wheel(distributions, source):
     wheels = list(Path(distributions).glob('*.whl'))
     if len(wheels) != 1:
@@ -72,7 +97,8 @@ def run(command, *, cwd, env):
     subprocess.run([str(value) for value in command], check=True, cwd=cwd, env=env, stdout=sys.stderr)
 
 
-def prepare_collection(*, distributions, host_resolution, source, output, frozen_sources=None, uv='uv'):
+def prepare_collection(*, distributions, host_resolution, source, output, frozen_sources=None,
+                       runtime_lock=None, uv='uv'):
     if sys.version_info[:2] != (3, 13):
         raise ValueError('Native candidate builders require Python 3.13')
     output = Path(output).resolve()
@@ -84,18 +110,17 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
     if uv is None:
         raise ValueError('Native candidate preparation requires uv')
     output.mkdir(parents=True)
-    overrides = output / 'collector-overrides.txt'
-    overrides.write_text(collector_overrides(ROOT / 'uv.lock', graph))
-    roots = tomllib.loads((ROOT / 'amplifier_web/runtime_deps/pyproject.toml').read_text())['project']['dependencies']
-    requirements = output / 'collector-requirements.txt'
-    requirements.write_text('\n'.join(roots) + '\n')
     env = build_environment()
-    collector = output / 'collector-env'
-    run([uv, '--no-config', '--no-python-downloads', 'venv', '--python', sys.executable, collector], cwd=output, env=env)
-    python = collector / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
-    run([uv, '--no-config', '--no-python-downloads', 'pip', 'install', '--python', python,
-         '--only-binary', 'amplifier-core', '--overrides', overrides,
-         '--requirement', requirements, wheel.path], cwd=output, env=env)
+    collector = output / 'collector-project'
+    collector.mkdir()
+    (collector / 'pyproject.toml').write_text(collector_project(wheel, graph, seed_lock=runtime_lock))
+    if runtime_lock is not None:
+        shutil.copyfile(runtime_lock, collector / 'uv.lock')
+    run([uv, '--no-config', '--no-python-downloads', 'lock', '--python', sys.executable,
+         '--project', collector], cwd=output, env=env)
+    run([uv, '--no-config', '--no-python-downloads', 'sync', '--locked', '--no-dev',
+         '--no-install-project', '--python', sys.executable, '--project', collector], cwd=output, env=env)
+    python = collector / ('.venv/Scripts/python.exe' if os.name == 'nt' else '.venv/bin/python')
     command = [python, '-B', '-I', ROOT / 'scripts/collect_consumer_inputs.py', 'collect',
                '--app-wheel', wheel.path, '--source', source, '--target', native_target(),
                '--profile', 'work', '--output', output / 'collection', '--source-overrides',
@@ -106,26 +131,30 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
     receipt = {'schema_version': 1, 'source': source, 'target': native_target(),
                'appWheelSha256': wheel.sha256,
                'hostGraphSha256': json.loads((Path(host_resolution) / 'resolution.json').read_bytes())['graphSha256'],
-               'seedLockSha256': digest(ROOT / 'uv.lock'),
+               'workerDeclarationSha256': digest(ROOT / 'amplifier_web/runtime_deps/pyproject.toml'),
+               'runtimeLockSha256': digest(collector / 'uv.lock'),
+               'sharedRuntimeLockSha256': digest(Path(runtime_lock)) if runtime_lock else None,
                'frozenSourcesSha256': digest(Path(frozen_sources)) if frozen_sources else None}
     (output / 'producer-inputs.json').write_text(json.dumps(receipt, indent=2) + '\n')
     return wheel, output, python, uv
 
 
 def candidate(*, distributions, host_resolution, source, output, frozen_sources=None,
-              uv='uv', freeze_only=False, mac_signing_identity=None):
-    if not freeze_only and frozen_sources is None:
+              runtime_lock=None, uv='uv', freeze_only=False, mac_signing_identity=None):
+    if not freeze_only and (frozen_sources is None or runtime_lock is None):
         raise ValueError('Native payload builds require the shared frozen source receipt')
     wheel, output, collector, uv = prepare_collection(
         distributions=distributions, host_resolution=host_resolution, source=source,
-        output=output, frozen_sources=frozen_sources, uv=uv)
+        output=output, frozen_sources=frozen_sources, runtime_lock=runtime_lock, uv=uv)
     collection = output / 'collection/collection.json'
     if freeze_only:
         frozen = freeze_sources(json.loads(collection.read_bytes()))
         (output / 'frozen-sources.json').write_text(json.dumps(frozen, indent=2) + '\n')
+        shutil.copyfile(output / 'collector-project/uv.lock', output / 'runtime-seed.lock')
         return {'source': source, 'sources': len(frozen), 'frozenSources': str(output / 'frozen-sources.json')}
     project, inputs, host, archive = (output / name for name in ('closure', 'inputs', 'host', 'archive'))
-    prepare_project(collection=collection, seed_lock=ROOT / 'uv.lock', output=project, bootstrap=['pip==26.3'])
+    prepare_project(collection=collection, seed_lock=output / 'collector-project/uv.lock',
+                    output=project, bootstrap=['pip==26.3'])
     materialize(project=project, output=inputs, uv=uv, resolve=True)
     target = native_target()
     if target.startswith('darwin-') and mac_signing_identity is None:
@@ -155,6 +184,7 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--source', required=True)
     parser.add_argument('--frozen-sources', type=Path)
+    parser.add_argument('--runtime-lock', type=Path)
     parser.add_argument('--freeze-only', action='store_true')
     parser.add_argument('--mac-signing-identity')
     parser.add_argument('--uv', default='uv')

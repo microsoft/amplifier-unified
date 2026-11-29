@@ -13,7 +13,10 @@ host. An artifact-reuse invocation never rebuilds or relabels the selected wheel
 job once native qualification is ready to become a required gate.
 
 The first job collects the real Work profile once and freezes every authored
-source selector to its observed commit. Native macOS ARM64/Intel, Windows
+source selector to its observed commit. It also resolves the ordinary worker
+declaration, including its Git-only provider modules, and shares that complete
+runtime lock. The host's development lock alone does not contain every worker
+module. Native macOS ARM64/Intel, Windows
 ARM64/x64 and Linux ARM64/x64 jobs use that same frozen receipt. Unknown authored
 selectors fail before resolution instead of silently following another branch
 head. Linux payloads are also the WSL payload inputs; a Linux archive build does
@@ -46,8 +49,12 @@ only loopback. It creates a real Work session and worker, loads the standard
 OpenAI provider, completes one turn against a synthetic loopback inference
 server, waits for worker shutdown, and rechecks the complete payload inventory.
 Its result explicitly identifies synthetic inference; it is dependency and
-worker-path acceptance, not live-provider behavior. macOS/Windows native first
-chat and WSL integration need their separate platform isolation and acceptance.
+worker-path acceptance, not live-provider behavior. The macOS lane runs the same
+worker fixture under a loopback-only Seatbelt policy and requires explicit OS
+denial of external IPv4/IPv6 TCP and UDP. Windows exercises the existing native
+installation and scheduled-host fixture with program-scoped external firewall
+rules. These are separate receipts: they do not imply Windows first chat,
+browser trust or WSL integration acceptance.
 
 ## One archive for standalone and full native downloads
 

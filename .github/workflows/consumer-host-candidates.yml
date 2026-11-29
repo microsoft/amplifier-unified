@@ -120,6 +120,7 @@ jobs:
           name: consumer-frozen-sources
           path: |
             ${{ runner.temp }}/frozen-consumer/frozen-sources.json
+            ${{ runner.temp }}/frozen-consumer/runtime-seed.lock
             ${{ runner.temp }}/frozen-consumer/producer-inputs.json
             ${{ runner.temp }}/frozen-consumer/collection/collection.json
           if-no-files-found: error
@@ -194,7 +195,7 @@ jobs:
           python -B -c 'import sys; sys.path.insert(0,"scripts"); from package_consumer_host import native_target; import os; assert native_target()==os.environ["EXPECTED_TARGET"]'
           signing=()
           if [[ "$RUNNER_OS" == macOS ]]; then signing=(--mac-signing-identity=-); fi
-          python -B scripts/build_consumer_candidate.py --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --frozen-sources frozen-consumer/frozen-sources.json --output "$RUNNER_TEMP/native-consumer" "${signing[@]}"
+          python -B scripts/build_consumer_candidate.py --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --frozen-sources frozen-consumer/frozen-sources.json --runtime-lock frozen-consumer/runtime-seed.lock --output "$RUNNER_TEMP/native-consumer" "${signing[@]}"
       - name: Run actual Work first chat with all external networking disabled
         if: runner.os == 'Linux'
         run: |
@@ -213,6 +214,13 @@ jobs:
           $candidate = Get-Content -LiteralPath (Join-Path $root 'candidate.json') -Raw | ConvertFrom-Json
           python -B -I tests/fixtures/windows_packaged_host_native.py --archive $candidate.archive --archive-sha256 $candidate.sha256 --manifest-sha256 $candidate.manifestSha256 --producer (Join-Path $root 'windows-setup') --output (Join-Path $root 'native-install-evidence')
           if ($LASTEXITCODE -ne 0) { throw 'Native packaged host acceptance failed; inspect exact cleanup and result receipts.' }
+      - name: Run actual Work first chat under macOS loopback-only policy
+        if: runner.os == 'macOS'
+        run: |
+          payload="$RUNNER_TEMP/native-consumer/host"
+          private_python="$(python -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); print(p/json.loads((p/"bundle.json").read_text())["python"])' "$payload")"
+          manifest="$(python -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "$payload/bundle.json")"
+          /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/native-consumer/first-chat"
       - name: Retain exact candidate assets and finite producer evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -223,7 +231,8 @@ jobs:
             ${{ runner.temp }}/native-consumer/windows-setup
             ${{ runner.temp }}/native-consumer/candidate.json
             ${{ runner.temp }}/native-consumer/producer-inputs.json
-            ${{ runner.temp }}/native-consumer/collector-overrides.txt
+            ${{ runner.temp }}/native-consumer/collector-project/pyproject.toml
+            ${{ runner.temp }}/native-consumer/collector-project/uv.lock
             ${{ runner.temp }}/native-consumer/collection/collection.json
             ${{ runner.temp }}/native-consumer/closure/uv.lock
             ${{ runner.temp }}/native-consumer/closure/consumer-inputs.json

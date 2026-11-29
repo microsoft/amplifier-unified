@@ -1,6 +1,8 @@
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
+import tomllib
 
 import pytest
 
@@ -52,3 +54,13 @@ source = { git = "https://github.com/microsoft/worker?rev=main&subdirectory=modu
 def test_native_candidate_refuses_unfrozen_source_resolution(tmp_path):
     with pytest.raises(ValueError, match='frozen source'):
         candidate.candidate(distributions=tmp_path, host_resolution=tmp_path, source='a' * 40, output=tmp_path / 'new')
+
+
+def test_collector_uses_canonical_worker_sources_missing_from_host_lock(tmp_path):
+    graph = host_receipt(tmp_path)
+    wheel = SimpleNamespace(path=tmp_path / 'app.whl')
+    value = tomllib.loads(candidate.collector_project(wheel, graph))
+    sources = value['tool']['uv']['sources']
+    assert sources['amplifier-module-provider-github-copilot']['git'] == 'https://github.com/microsoft/amplifier-module-provider-github-copilot'
+    assert sources['example-host']['rev'] == 'a' * 40
+    assert 'amplifier-unified @ ' + wheel.path.as_uri() in value['project']['dependencies']
