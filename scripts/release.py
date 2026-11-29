@@ -377,10 +377,27 @@ def consumer_assets(root, dist, version, revision):
     producer = root / "scripts/windows_consumer_release.py"
     if not producer.is_file():
         return []
-    value = json.loads(run(sys.executable, str(producer), "verify",
-                           "--wheel", str(next(dist.glob("*.whl"))),
-                           "--revision", revision, "--version", version,
-                           "--output", str(dist), cwd=root))
+    selection = dist / 'complete-hosts.json'
+    windows = None
+    if selection.exists():
+        owner = complete_host_owner(root)
+        if selection.is_symlink() or selection.stat().st_size > 64 * 1024:
+            raise ValueError('Invalid complete host release receipt')
+        selected = json.loads(selection.read_bytes(), object_pairs_hook=owner._object)
+        rows = owner.selected_rows(selected, version, revision)
+        windows = next((row for row in rows if row['target'] == 'windows-x86_64'), None)
+    if windows is None:
+        arguments = ['verify', '--wheel', str(next(dist.glob('*.whl')))]
+    else:
+        # A complete Windows payload must ship its matching offline setup.
+        # Never silently publish the old dependency-downloading setup beside it.
+        archive = dist / f'amplifier-unified-{version}-windows-x86_64.zip'
+        arguments = ['verify-packaged', '--host-archive', str(archive),
+                     '--archive-sha256', windows['sha256'],
+                     '--manifest-sha256', windows['manifestSha256']]
+    value = json.loads(run(sys.executable, str(producer), *arguments,
+                          '--revision', revision, '--version', version,
+                          '--output', str(dist), cwd=root))
     setup = f"AmplifierUnifiedSetup-{version}-windows-x64.exe"
     rest = ["windows-consumer-plan.json", "windows-consumer-release.json", "WINDOWS_SHA256SUMS"]
     # Selected sources from before the version-less copy keep their original set.
@@ -390,10 +407,7 @@ def consumer_assets(root, dist, version, revision):
     raise ValueError("Consumer publisher received an unexpected asset set.")
 
 
-def complete_host_assets(root, dist, version, revision):
-    """Extend the ordinary checksum channel only with an exact assembled handoff."""
-    if not (dist / 'complete-hosts.json').exists():
-        return []
+def complete_host_owner(root):
     import importlib.util
     producer = root / 'scripts/consumer_release_assets.py'
     if not producer.is_file():
@@ -401,6 +415,14 @@ def complete_host_assets(root, dist, version, revision):
     spec = importlib.util.spec_from_file_location('consumer_release_assets', producer)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def complete_host_assets(root, dist, version, revision):
+    """Extend the ordinary checksum channel only with an exact assembled handoff."""
+    if not (dist / 'complete-hosts.json').exists():
+        return []
+    module = complete_host_owner(root)
     files = module.verify(dist, version=version, revision=revision)
     # verify_dist has just recreated the original wheel/sdist checksums. Native
     # payloads join that same public channel; the package smoke names its scope.

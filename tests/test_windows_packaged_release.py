@@ -1,8 +1,10 @@
 """Native producer proof stays bound to the exact sealed standalone payload."""
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import sys
+import shutil
 import zipfile
 
 import pytest
@@ -66,6 +68,31 @@ def test_native_producer_verifies_real_archive_without_running_or_downloading(bu
     directory, _, _, _, verify = built
     monkeypatch.setattr(release.subprocess, 'run', lambda *a, **kw: pytest.fail('verification must not execute'))
     assert [p.name for p in verify()] == [release.names('1.2.3'), release.STABLE, release.PLAN, release.REPORT, release.SUMS]
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_normal_publisher_requires_packaged_setup_for_a_complete_windows_host(built, changed):
+    directory, archive, report, save, _ = built
+    shutil.copyfile(archive, directory / archive.name)
+    selection = dict(schemaVersion=1, version='1.2.3', source='a' * 40, hosts=[dict(
+        target='windows-x86_64', archive=archive.name, sha256=report['archiveSha256'],
+        manifestSha256=report['manifestSha256'])])
+    (directory / 'complete-hosts.json').write_text(json.dumps(selection))
+    spec = importlib.util.spec_from_file_location('packaged_release_owner', SCRIPTS / 'release.py')
+    owner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(owner)
+    if changed:
+        # The original complete payload cannot bless another setup build.
+        report['archiveSha256'] = 'b' * 64
+        save()
+        with pytest.raises(ValueError, match='Release command failed'):
+            owner.consumer_assets(SCRIPTS.parent, directory, '1.2.3', 'a' * 40)
+    else:
+        # There is deliberately no wheel here: taking the legacy verifier would
+        # fail, and the actual native receipt verifier must accept these bytes.
+        files = owner.consumer_assets(SCRIPTS.parent, directory, '1.2.3', 'a' * 40)
+        assert [path.name for path in files] == [release.names('1.2.3'), release.STABLE,
+                                               release.PLAN, release.REPORT, release.SUMS]
 
 
 def test_verification_canonicalizes_temporary_parent_before_extracting(built, tmp_path, monkeypatch):

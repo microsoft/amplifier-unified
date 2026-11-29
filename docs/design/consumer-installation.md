@@ -230,7 +230,9 @@ preserves the original package qualification checksums and writes
 The canonical publisher rechecks that handoff and publishes the unchanged ZIPs
 and manifest sidecars through its existing `SHA256SUMS` channel. Package smoke
 continues to verify wheel/sdist; its report explicitly lists native assets it has
-not tested. Native signing, installed journeys and browser trust remain their
+not tested. Selecting a complete Windows host also requires the original matching
+packaged setup receipt and compiler inputs; the publisher refuses to pair it with
+the earlier dependency-downloading setup. Native signing, installed journeys and browser trust remain their
 own evidence. The release workflow still needs the selected producers' original
 handoff before public consumer delivery; current candidate artifacts must not
 be appended to an already published version. Windows setup and Mac outer setup
