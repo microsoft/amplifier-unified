@@ -4,11 +4,14 @@ import json
 import os
 import sys
 import threading
+import time
 from contextlib import contextmanager
 import hashlib
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+
+import pytest
 
 from amplifier_web import loaded_provenance, runtime_worker
 from amplifier_foundation.session.activation import ActivationGate
@@ -18,7 +21,7 @@ def hashes_with_diagnostics(rows):
     """Observe the original refusal without another read or a product change."""
     failures = []
     code = loaded_provenance.hashes.__code__
-    fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
+    fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns', 'st_birthtime_ns')
 
     def trace(frame, event, argument):
         if frame.f_code is not code:
@@ -37,7 +40,8 @@ def hashes_with_diagnostics(rows):
                         failure[name] = value
                 for name in ('before', 'after', 'current'):
                     if name in values:
-                        failure[name] = {key: getattr(values[name], key) for key in fields}
+                        failure[name] = {key: getattr(values[name], key) for key in fields
+                                         if hasattr(values[name], key)}
                 if isinstance(values.get('data'), bytes):
                     failure['readBytes'] = len(values['data'])
                 if type(values.get('total')) is int:
@@ -69,6 +73,77 @@ def test_source_hash_uses_real_platform_reader(tmp_path):
     assert row['importedBytesVerified'] is False
 
 
+def test_source_hash_observes_unchanged_file_after_metadata_update(tmp_path):
+    path = tmp_path / 'updated-source.py'
+    data = b'VALUE = 1\n'
+    path.write_bytes(data)
+    before = path.stat()
+    # On NTFS creation and change times need not match. Change the timestamp
+    # before inspection; there is no edit during the observed read.
+    if os.name == 'nt':
+        time.sleep(0.03)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns - 2_000_000_000))
+    if os.name == 'nt':
+        from amplifier_web.windows_read_files import open_file
+        # Independent native metadata control: the old cross-API ctime
+        # comparison would refuse this file although neither read mutates it.
+        with open_file(path) as stream:
+            descriptor = os.fstat(stream.fileno())
+        named = path.stat(follow_symlinks=False)
+        assert descriptor.st_ctime_ns != named.st_ctime_ns
+        assert descriptor.st_birthtime_ns == named.st_birthtime_ns == named.st_ctime_ns
+    rows, failures = hashes_with_diagnostics([{'module': 'source', 'loaded': True, 'origin': str(path)}])
+    assert rows[0]['fileStatus'] == 'observed', failures
+    assert rows[0]['currentFileSha256'] == hashlib.sha256(data).hexdigest()
+
+
+@pytest.mark.parametrize('changed', [None, 'descriptor:st_ctime_ns', 'descriptor:st_birthtime_ns',
+                                     'path:st_birthtime_ns', 'path:st_ino', 'path:st_size', 'path:st_mtime_ns'])
+def test_windows_change_time_and_creation_time_are_distinct_witnesses(tmp_path, monkeypatch, changed):
+    path = tmp_path / 'source.py'
+    data = b'VALUE = 1\n'
+    path.write_bytes(data)
+    original = os.stat(path)
+    fields = {name: getattr(original, name) for name in ('st_mode', 'st_dev', 'st_ino', 'st_size')}
+    # CPython 3.13 Windows fstat exposes ChangeTime as ctime; path stat keeps
+    # its historical creation-time alias. Both expose creation as birthtime.
+    before = SimpleNamespace(**fields, st_mtime_ns=300, st_ctime_ns=200, st_birthtime_ns=100)
+    after = SimpleNamespace(**vars(before))
+    current = SimpleNamespace(**vars(before))
+    current.st_ctime_ns = current.st_birthtime_ns
+    if changed:
+        location, name = changed.split(':')
+        target = after if location == 'descriptor' else current
+        setattr(target, name, getattr(target, name) + 1)
+    observations = iter([before, after])
+    opened = []
+
+    class NamedFile:
+        def stat(self, *, follow_symlinks):
+            assert follow_symlinks is False
+            return current
+
+        def __str__(self):
+            return str(path)
+
+    @contextmanager
+    def source(origin):
+        opened.append(origin)
+        with path.open('rb') as stream:
+            yield NamedFile(), stream
+
+    monkeypatch.setattr(loaded_provenance, 'source_file', source)
+    monkeypatch.setattr(loaded_provenance, 'os', SimpleNamespace(name='nt', fstat=lambda fd: next(observations)))
+    rows, failures = hashes_with_diagnostics([{'module': 'source', 'loaded': True, 'origin': str(path)}])
+    assert opened == [str(path)]
+    if changed:
+        assert rows[0]['fileStatus'] == 'unknown' and 'currentFileSha256' not in rows[0]
+        assert len(failures) == 1
+    else:
+        assert rows[0]['fileStatus'] == 'observed', failures
+        assert rows[0]['currentFileSha256'] == hashlib.sha256(data).hexdigest()
+
+
 def test_windows_hashes_use_existing_native_reader_without_posix_flags(tmp_path, monkeypatch):
     from amplifier_web import windows_read_files
 
@@ -92,8 +167,27 @@ def test_windows_hashes_use_existing_native_reader_without_posix_flags(tmp_path,
         observed.append(('address', origin))
         return selected_address(origin)
 
+    def descriptor_stat(fd):
+        result = os.fstat(fd)
+        if os.name == 'nt':
+            return result
+        # The portable stand-in also supplies the Windows creation-time field.
+        fields = {key: getattr(result, key) for key in
+                  ('st_mode', 'st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')}
+        return SimpleNamespace(**fields, st_birthtime_ns=result.st_ctime_ns)
+
+    if os.name != 'nt':
+        # Match path-stat's Windows birthtime without changing real POSIX I/O.
+        class NamedPath(type(path)):
+            def stat(self, *, follow_symlinks=True):
+                result = super().stat(follow_symlinks=follow_symlinks)
+                fields = {key: getattr(result, key) for key in
+                          ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')}
+                return SimpleNamespace(**fields, st_birthtime_ns=result.st_ctime_ns)
+        monkeypatch.setattr(loaded_provenance, 'Path', NamedPath)
+
     # Match Windows: these flags do not merely have value zero; they are absent.
-    monkeypatch.setattr(loaded_provenance, 'os', SimpleNamespace(name='nt', fstat=os.fstat))
+    monkeypatch.setattr(loaded_provenance, 'os', SimpleNamespace(name='nt', fstat=descriptor_stat))
     monkeypatch.setattr(windows_read_files, 'address', address)
     monkeypatch.setattr(windows_read_files, 'open_file', native_reader)
     rows, failures = hashes_with_diagnostics([{'module': 'loaded', 'loaded': True, 'origin': str(path)}])
