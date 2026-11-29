@@ -95,6 +95,17 @@ def child(root, output, cleanup=False, firewall_group=None):
                 assert all(value.get(key) is True for key in ('ok', 'processVerified', 'responding')), value
                 return value
             report['firstStatus'] = status()
+            report['stage'] = 'installed public connection export'
+            from amplifier_web.consumer_connection import (
+                digest, encode, export_connection, validate_connection)
+            offer = export_connection(home)
+            offer_digest = digest(offer)
+            validate_connection(offer, expected_digest=offer_digest)
+            report['connectionExport'] = {
+                'installationId': offer['installationId'], 'origin': offer['origin'],
+                'sha256': offer_digest, 'publicBytes': len(encode(offer)),
+                'trustImported': False, 'browserAcceptance': False,
+            }
             task = windows_service.task_state(home)
             assert task['instances'] == 1
             report['task'] = task
