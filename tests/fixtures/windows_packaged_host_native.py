@@ -18,6 +18,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -91,7 +92,22 @@ def child(root, output, cleanup=False, firewall_group=None):
             report['firstStart'] = json.loads(call(args, cwd=root / 'workspace', timeout=600))
             assert report['firstStart']['background'] is True
             def status():
-                value = json.loads(call([command, 'service', 'status', '--json'], cwd=root))
+                # Preserve an immediate observation before the owner's bounded
+                # readiness wait. Early background initialization can briefly
+                # delay HTTPS; a recovered wait is not an immediate-ready pass.
+                observations = report.setdefault('statusObservations', [])
+                started = time.monotonic()
+                try:
+                    value = json.loads(call([command, 'service', 'status', '--json'], cwd=root))
+                    observations.append({'kind': 'immediate', 'seconds': time.monotonic() - started,
+                                         'result': value})
+                except RuntimeError as error:
+                    observations.append({'kind': 'immediate', 'seconds': time.monotonic() - started,
+                                         'error': str(error)[:4000]})
+                    started = time.monotonic()
+                    value = json.loads(call([command, 'service', 'status', '--wait', '60', '--json'], cwd=root))
+                    observations.append({'kind': 'bounded-wait', 'seconds': time.monotonic() - started,
+                                         'result': value})
                 assert all(value.get(key) is True for key in ('ok', 'processVerified', 'responding')), value
                 return value
             report['firstStatus'] = status()
