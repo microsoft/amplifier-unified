@@ -1355,6 +1355,7 @@
     "workspace-shortcuts",
     "chat-title",
     "message-outbox",
+    "queued-messages",
     "update-message-delivery",
     "retained-update-recovery",
     "attachment-consumption",
