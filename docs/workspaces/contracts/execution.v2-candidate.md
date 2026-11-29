@@ -770,6 +770,15 @@ Creation preparation and initial input admission still require the exact capture
 task revision. Existing receipts without the epoch keep that stricter boundary;
 this change neither retries old refusals nor changes a blocked task to complete.
 
+A fresh peer input admitted to an agent-dependency-blocked owner may commission
+scoped work while leaving that objective blocked. Only a new plan captured from
+the current transport-bound generation and positively accepted ordinary input
+receipt gains this handling path. Exact task/Stop revisions, input cancellation,
+assignment membership and current permissions remain binding through preparation.
+Finishing the parent turn does not undo its already committed commission; it does
+not permit later unrelated or finished turns to reuse that input for new work.
+Human blocks, pauses, uncertain admission and old suppressed plans remain refused.
+
 Ordinary automatic and idle-queued peer instructions also use their existing
 host-captured reply continuation epoch for intake. Routine progress, reference or
 constraint updates do not invalidate the same saved request; current constraints
