@@ -51,6 +51,61 @@ native browser trust, and native installer UI remain separate acceptance work.
 Windows retains the existing native bootstrap, `windows_consumer`, and Task
 Scheduler owners; this POSIX handoff does not qualify or replace Windows setup.
 
+## Reproducible source and wheel acquisition
+
+The maintained build-only path is `scripts/collect_consumer_inputs.py` followed
+by `scripts/materialize_consumer_inputs.py`. Run each target on its native OS and
+architecture with Python 3.13. Build acquisition may contact GitHub and package
+indexes; installed consumers do not perform this acquisition.
+
+1. In a disposable build interpreter containing the exact stamped application
+   wheel and ordinary runtime dependencies, run the collector. It calls the
+   existing Foundation collect-only preparation for the selected built-in
+   profile. It does not create a conversation, start the host, or install its
+   collected dependencies. The first qualified profile is `work` with the
+   standard OpenAI provider; other profiles still require their own acceptance.
+2. Generate an explicit build project from that collection and an existing
+   accepted `uv.lock`. Profile source choices take precedence over the seed
+   lock; the runtime's remaining Git sources must have matching repository and
+   package identities in that lock. `--bootstrap` names the exact distributions
+   already included by the selected private Python archive (currently
+   `pip==26.3`); they must also appear in the final wheel inventory.
+3. Materialize the project. `--resolve` explicitly permits a new build-time lock
+   resolution; omit it to require the existing lock unchanged. Ordinary uv
+   prepares a disposable build environment from that lock. Registry inputs must
+   have native prebuilt wheels and matching SHA256 values; no registry sdist
+   fallback is allowed. Git packages build from clean exports of exact commits.
+   Reusable `--wheel-cache` content is copied only after its hash matches the
+   selected lock. No consumer or shared application environment is changed.
+
+```sh
+/build/python/bin/python -B -I scripts/collect_consumer_inputs.py collect \
+  --app-wheel /build/app/amplifier_unified-VERSION-py3-none-any.whl \
+  --source FULL_APP_COMMIT --target linux-aarch64 \
+  --profile work --output /build/collection
+python scripts/collect_consumer_inputs.py project \
+  --collection /build/collection/collection.json --seed-lock uv.lock \
+  --bootstrap pip==26.3 --output /build/closure
+python scripts/materialize_consumer_inputs.py \
+  --project /build/closure --output /build/inputs --resolve
+```
+
+The collector records the **actual authored selector** and its resolved commit,
+including authored URLs without a ref. It never manufactures an unversioned
+alias from `@main`. An explicitly selected upstream candidate can be supplied
+with `--source-overrides FILE`, a JSON list of `{uri, revision, reason}` records.
+Only observed selectors may be overridden; an authored immutable commit cannot
+be replaced. These records remain in the acquisition receipt and do not imply
+that a candidate is merged, published, or approved for production.
+
+The materializer emits `wheelhouse/`, `runtime-roots.txt`,
+`source-bindings.json`, and `runtime-sources.json` for the existing host builder,
+plus the resolved `uv.lock` and collection/acquisition hashes. Keep those receipts
+with release evidence. A completed materialization is not first-chat acceptance:
+run the sealed payload with package access blocked and record the actual provider,
+OS, target, and any synthetic inference separately. Signed native installers and
+published release eligibility remain the existing release owners' responsibility.
+
 ## Building the complete payload
 
 `scripts/package_consumer_host.py` builds the native host payload consumed by the
