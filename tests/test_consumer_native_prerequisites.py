@@ -96,8 +96,10 @@ def developer_fixture(tmp_path, monkeypatch, *, target="arm64", compiler=True):
 
     def run(command, **kwargs):
         calls.append(command)
-        assert command[-1] == 'call "%CONSUMER_VSDEV%" -no_logo -arch=arm64 -host_arch=arm64 >nul && set'
-        assert str(script) not in command[-1]
+        command_file = Path(command[-1])
+        assert command_file.name == 'select-developer-tools.cmd'
+        assert 'call "%CONSUMER_VSDEV%" -no_logo -arch=arm64 -host_arch=arm64' in command_file.read_text()
+        assert str(script) not in command_file.read_text()
         assert kwargs["env"]["CONSUMER_VSDEV"] == str(script)
         return subprocess.CompletedProcess(command, 0, stdout=(
             f"Path={tools}\nVCToolsInstallDir={tools}\nVCToolsVersion=14.52\n"

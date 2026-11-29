@@ -94,14 +94,19 @@ def developer_environment(output, base):
         raise ValueError("The selected Visual Studio has no developer environment script")
     # The shell text is constant. Only the installed script path is passed via
     # the environment, never concatenated into a command or printed with SET.
-    capture_env = dict(base, CONSUMER_VSDEV=str(script))
+    log = Path(output) / "developer-environment.log"
+    command_file = Path(output) / "select-developer-tools.cmd"
+    command_file.write_text('@echo off\ncall "%CONSUMER_VSDEV%" -no_logo -arch=arm64 -host_arch=arm64 >"%CONSUMER_VSDEV_LOG%" 2>&1\n'
+                            'if errorlevel 1 exit /b 1\nset\n', encoding="ascii")
+    capture_env = dict(base, CONSUMER_VSDEV=str(script), CONSUMER_VSDEV_LOG=str(log))
     result = subprocess.run(
-        [base.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c",
-         'call "%CONSUMER_VSDEV%" -no_logo -arch=arm64 -host_arch=arm64 >nul && set'],
+        [base.get("COMSPEC", "cmd.exe"), "/d", "/c", str(command_file)],
         env=capture_env, cwd=output, capture_output=True, text=True, timeout=120,
         errors="replace")
     if result.returncode:
-        raise ValueError("The installed Visual Studio could not select native ARM64 tools")
+        # The log contains only the developer command's diagnostic, never SET.
+        detail = log.read_text(errors="replace")[-2048:] if log.is_file() else result.stderr[-2048:]
+        raise ValueError("The installed Visual Studio could not select native ARM64 tools: " + detail)
     environment = {}
     for line in result.stdout.splitlines():
         key, separator, value = line.partition("=")
