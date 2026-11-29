@@ -187,7 +187,7 @@ def test_mac_crypto_source_build_binds_native_static_libraries(tmp_path, monkeyp
     assert environment['OPENSSL_DIR'] == str(prefix)
     assert receipt['target'] == 'darwin-x86_64'
     assert len(receipt['libraries']) == len(calls) == 2
-    assert all(command[1:3] == ['-verify_arch', 'x86_64'] for command in calls)
+    assert all(command[2:] == ['-verify_arch', 'x86_64'] and Path(command[1]).is_file() for command in calls)
     assert {row['sha256'] for row in receipt['libraries']} == {
         sha256(prefix / 'lib/libssl.a'), sha256(prefix / 'lib/libcrypto.a')}
     (prefix / 'lib/libssl.a').unlink()

@@ -65,7 +65,8 @@ def native_source_environment(package):
         path = prefix / 'lib' / name
         if not path.is_file():
             raise ValueError('The release runner has no static OpenSSL archive: ' + name)
-        subprocess.run(['/usr/bin/lipo', '-verify_arch', architecture, str(path)],
+        # -verify_arch consumes all following arguments as architecture names.
+        subprocess.run(['/usr/bin/lipo', str(path), '-verify_arch', architecture],
                        env=environment, check=True, stdout=sys.stderr)
         libraries.append({'name': name, 'sha256': sha256(path), 'architecture': architecture})
     environment.update(OPENSSL_STATIC='1', OPENSSL_DIR=str(prefix))
