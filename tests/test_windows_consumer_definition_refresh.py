@@ -111,3 +111,45 @@ def test_scan_only_refresh_cannot_enter_installer_branch():
     workflow = yaml.safe_load((Path(__file__).parents[1] / ".github/workflows/consumer-windows-acceptance.yml").read_text())
     step = next(s for s in workflow["jobs"]["native"]["steps"] if s.get("name") == "Verify unchanged input and exercise installed native owner")
     assert step["if"] == "inputs.scan_only != true && inputs.refresh_definitions != true"
+
+
+from test_windows_desktop_scan import desktop  # noqa: E402,F401
+
+
+def test_retained_outer_installer_refresh_and_scan_are_independent_from_host_receipt(desktop):
+    directory, composition, original = desktop
+    defender = FakeDefender()
+    defender.observation['signature'] = '1.463.443.0'
+    definitions.scanner.scan_desktop(*desktop, defender=defender)
+    old = original.read_bytes()
+    expected = definitions.selection_digest(directory, composition, desktop=True)
+    output = directory / 'definition-refresh.json'
+    calls = []
+    def refresh(argv, **kwargs):
+        calls.append(argv)
+        defender.observation['signature'] = '1.463.520.0'
+        return subprocess.CompletedProcess(argv, 0, 'Normal update completed', '')
+    result = definitions.prepare(directory, composition, output, '1.463.520.0', expected,
+        defender=defender, run=refresh, desktop=True)
+    assert result['status'] == 'ready' and result['selectionKind'] == 'desktop' and len(calls) == 1
+    current = directory / 'later-scan.json'
+    definitions.scanner.scan_desktop(directory, composition, current, defender=defender)
+    assert definitions.verify_scan(directory, composition, current, '1.463.520.0', expected,
+        desktop=True)['status'] == 'clean'
+    with pytest.raises(ValueError, match='below'):
+        definitions.verify_scan(directory, composition, original, '1.463.520.0', expected, desktop=True)
+    assert original.read_bytes() == old
+
+
+def test_outer_current_definition_workflow_cannot_build_or_install_artifacts():
+    import yaml
+    workflow = yaml.load((Path(__file__).parents[1] / '.github/workflows/consumer-windows-desktop-scan.yml').read_text(),Loader=yaml.BaseLoader)
+    assert workflow['permissions'] == {'contents':'read','actions':'read'}
+    steps=workflow['jobs']['scan']['steps']
+    commands='\n'.join(s.get('run','') for s in steps)
+    assert 'validate_run(run' in commands and "run['path']" in commands
+    assert commands.index('verify-desktop') < commands.index('windows_consumer_definitions.py prepare') < commands.index('scan-desktop')
+    assert '--composition $composition' in commands and '--selection-sha256 $env:SELECTION_SHA256' in commands
+    assert '--minimum-signature $env:MINIMUM_SIGNATURE' in commands
+    assert 'package-installer.py' not in commands and 'test-installer.ps1' not in commands
+    assert 'Start-Process' not in commands and '-FilePath' not in commands

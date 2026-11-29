@@ -28,27 +28,29 @@ def version(value: str) -> tuple[int, ...]:
     return tuple(map(int, value.split(".")))
 
 
-def selection_digest(directory: Path, archive: Path) -> str:
-    selected, assets = scanner.selected_assets(directory, archive)
+def selection_digest(directory: Path, archive: Path, *, desktop: bool = False) -> str:
+    select = scanner.selected_desktop_assets if desktop else scanner.selected_assets
+    selected, assets = select(directory, archive)
     data = {"selection": selected, "assets": [item for _, item in assets]}
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def require_selection(directory: Path, archive: Path, expected: str) -> None:
-    if not re.fullmatch(r"[a-f0-9]{64}", expected) or selection_digest(directory, archive) != expected:
+def require_selection(directory: Path, archive: Path, expected: str, *, desktop: bool = False) -> None:
+    if not re.fullmatch(r"[a-f0-9]{64}", expected) or selection_digest(directory, archive, desktop=desktop) != expected:
         raise ValueError("Retained artifact identity differs from the dispatch-pinned selection.")
 
 
 def prepare(directory: Path, archive: Path, output: Path, minimum: str, expected: str,
-            *, defender=None, run=subprocess.run) -> dict:
+            *, defender=None, run=subprocess.run, desktop: bool = False) -> dict:
     if output.exists():
         raise ValueError("Preserve the previous definition-refresh receipt.")
     record = {"schema": 1, "kind": "hosted-defender-definition-refresh", "status": "inconclusive",
               "startedAt": datetime.now(timezone.utc).isoformat(), "minimumSignature": minimum,
-              "selectionSha256": expected, "policyChanged": False, "remediationRequested": False}
+              "selectionSha256": expected, "policyChanged": False, "remediationRequested": False,
+              "selectionKind": "desktop" if desktop else "host"}
     try:
         floor = version(minimum)
-        require_selection(directory, archive, expected)
+        require_selection(directory, archive, expected, desktop=desktop)
         defender = defender or scanner.Defender()
         before = defender.observe()
         record["before"] = before
@@ -70,7 +72,7 @@ def prepare(directory: Path, archive: Path, output: Path, minimum: str, expected
         elif not scanner.ready(after) or version(after["signature"]) < floor:
             record.update(status="unavailable", error="Requested minimum Defender definitions are unavailable.")
         else:
-            require_selection(directory, archive, expected)
+            require_selection(directory, archive, expected, desktop=desktop)
             record["status"] = "ready"
     except subprocess.TimeoutExpired as error:
         record.update(error="Definition refresh outcome is unknown; do not replay it.",
@@ -86,9 +88,10 @@ def prepare(directory: Path, archive: Path, output: Path, minimum: str, expected
     return record
 
 
-def verify_scan(directory: Path, archive: Path, receipt: Path, minimum: str, expected: str) -> dict:
-    require_selection(directory, archive, expected)
-    result = scanner.verify(directory, archive, receipt)
+def verify_scan(directory: Path, archive: Path, receipt: Path, minimum: str, expected: str, *, desktop: bool = False) -> dict:
+    require_selection(directory, archive, expected, desktop=desktop)
+    verify = scanner.verify_desktop if desktop else scanner.verify
+    result = verify(directory, archive, receipt)
     if version(result["before"]["signature"]) < version(minimum):
         raise ValueError("Actual scan used definitions below the requested minimum.")
     return result
@@ -98,17 +101,21 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("prepare", "verify-scan"))
     parser.add_argument("--producer", type=Path, required=True)
-    parser.add_argument("--archive", type=Path, required=True)
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--archive", type=Path)
+    selection.add_argument("--composition", type=Path)
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--minimum-signature", required=True)
     parser.add_argument("--selection-sha256", required=True)
     args = parser.parse_args()
+    selected = args.composition if args.composition is not None else args.archive
+    desktop = args.composition is not None
     if args.command == "prepare":
         if sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
             raise RuntimeError("Definition refresh is limited to this disposable GitHub-hosted Windows qualification.")
-        result = prepare(args.producer, args.archive, args.receipt, args.minimum_signature, args.selection_sha256)
+        result = prepare(args.producer, selected, args.receipt, args.minimum_signature, args.selection_sha256, desktop=desktop)
     else:
-        result = verify_scan(args.producer, args.archive, args.receipt, args.minimum_signature, args.selection_sha256)
+        result = verify_scan(args.producer, selected, args.receipt, args.minimum_signature, args.selection_sha256, desktop=desktop)
     print(json.dumps({key: result.get(key) for key in ("status", "minimumSignature", "selectionSha256", "error")}))
     return 0 if result["status"] in ("ready", "clean") else 1
 

@@ -119,4 +119,5 @@ def test_workflow_scans_outer_before_execution_and_rechecks_before_handoff():
     assert text.rindex('verify-desktop --producer') > text.index('& native-source/scripts/test-installer.ps1')
     assert text.rindex('verify-desktop --producer') < text.index('- uses: actions/upload-artifact@')
     assert 'tests/test_windows_desktop_scan.py' in text
-    assert 'tests/test_windows_retained_scan_selection.py -q' in text
+    assert 'tests/test_windows_retained_scan_selection.py' in text
+    assert 'tests/test_windows_consumer_definition_refresh.py -q' in text

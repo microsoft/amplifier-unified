@@ -68,6 +68,10 @@ compiler and build inputs, and scanner/definition observations. Missing, changed
 detected, unavailable or inconclusive results do not qualify delivery. Retained
 failed artifacts remain diagnostic evidence; neither this scan nor a clean
 private preview establishes signing, reputation or Windows 11 UI acceptance.
+If the hosted image had older definitions, the retained-desktop scan workflow
+uses the same scanner and normal definition-refresh owner on the unchanged EXE.
+It pins the original successful composition and selection digest, keeps both
+observations, and never rebuilds, installs or launches the artifact.
 
 ## Installation, updates and extensions
 
