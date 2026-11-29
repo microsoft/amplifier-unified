@@ -139,6 +139,22 @@ async def deliver(service, session, item, captured, previous):
 async def drain(service, session_id, explicit_resume=False):
     from .message_queue import take_for_send
     async with service.lock:
+        if not ready(service, service._session(session_id, hydrate=False), explicit_resume):
+            return
+    try:
+        # Delayed input uses the same canonical resume check as ordinary Send.
+        # No item is selected until this read settles and the queue is rechecked.
+        await service.history.ensure_loaded(session_id, hydrate=False)
+    except (ValueError, AppError) as exc:
+        async with service.lock:
+            session = service._session(session_id, hydrate=False)
+            queue = session.get('queuedMessages') or {}
+            if queue.get('items'):
+                queue.update(status='held', reason=str(exc))
+                queue['revision'] += 1
+                service._publish_changes(sessions={session_id})
+        return
+    async with service.lock:
         session = service._session(session_id, hydrate=False)
         if not ready(service, session, explicit_resume):
             return

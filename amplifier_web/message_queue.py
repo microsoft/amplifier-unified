@@ -182,9 +182,10 @@ def restore_after_no_effect(service, session, item, snapshot, index=0):
 def hold(session):
     """Stop holds waiting intent, including when an item is currently in admission."""
     queue = _queue(session)
-    if queue['status'] != 'held':
-        _commit(session, {**queue, 'status': 'held'}, list(queue['items']),
-                dict(session.get('_queuedMessageInputs', {})))
+    # Each new Stop invalidates earlier queue actions even when already held.
+    # Duplicate Stop commands are reconciled by the service before this call.
+    _commit(session, {**queue, 'status': 'held'}, list(queue['items']),
+            dict(session.get('_queuedMessageInputs', {})))
 
 
 def dispatch(service, session, action, args):
@@ -198,7 +199,9 @@ def dispatch(service, session, action, args):
             _, captured = _waiting(session, queue, item['id'])
             _check_source(session, captured)
             private[item['id']]['interruptionRevision'] = session.get('interruptionRevision', 0)
-        _commit(session, {**queue, 'status': 'ready'}, list(queue['items']), private)
+        resumed = {**queue, 'status': 'ready'}
+        resumed.pop('reason', None)
+        _commit(session, resumed, list(queue['items']), private)
         return _result(session)
     if action == 'conversation.queue.reorder':
         ids = args['ids']

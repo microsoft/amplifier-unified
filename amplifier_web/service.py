@@ -2629,14 +2629,14 @@ class AppService:
             return {'accepted': True, 'result': result, **({'state': self.browser_state()} if include_state else {})}
         passive_configuration = action == 'bundle.preview' or (
             action == 'runtime.control' and args.get('operation') in {'configuration.catalog', 'provider.queueSelection'})
-        if not passive_configuration and action in {'question.answer', 'conversation.send', 'conversation.retry', 'conversation.delivery', 'worker.spawn', 'worker.message', 'worker.steer', 'worker.stop', 'call.start', 'message.edit', 'session.fork', 'session.recover', 'session.takeover', 'session.naming', 'runtime.control', 'configuration.inspect', 'configuration.apply', 'bundle.save', 'bundle.export', 'bundle.preview', 'bundle.switch', 'bundle.fork'}:
+        if not passive_configuration and action in {'question.answer', 'conversation.send', 'conversation.queue.sendNow', 'conversation.retry', 'conversation.delivery', 'worker.spawn', 'worker.message', 'worker.steer', 'worker.stop', 'call.start', 'message.edit', 'session.fork', 'session.recover', 'session.takeover', 'session.naming', 'runtime.control', 'configuration.inspect', 'configuration.apply', 'bundle.save', 'bundle.export', 'bundle.preview', 'bundle.switch', 'bundle.fork'}:
             sid = args.get('sessionId') or (args.get('id') if action in {'session.fork', 'session.recover', 'session.takeover', 'session.naming', 'configuration.inspect', 'configuration.apply'} else None) or self.state.get('selectedSessionId')
             if sid:
                 checked_session = sid
                 implicit_session = not (args.get('sessionId') or (args.get('id') if action in {'session.fork', 'session.recover', 'session.takeover', 'session.naming', 'configuration.inspect', 'configuration.apply'} else None))
                 try:
-                    with measure(self, 'input.history', session_id=sid) if action in {'conversation.send', 'conversation.retry'} else nullcontext():
-                        if action in {'conversation.send', 'conversation.retry'}:
+                    with measure(self, 'input.history', session_id=sid) if action in {'conversation.send', 'conversation.retry', 'conversation.queue.sendNow'} else nullcontext():
+                        if action in {'conversation.send', 'conversation.retry', 'conversation.queue.sendNow'}:
                             await self.history.ensure_loaded(sid, hydrate=False)
                         else:
                             await self.history.ensure_loaded(sid)

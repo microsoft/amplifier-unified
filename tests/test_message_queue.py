@@ -235,4 +235,4 @@ async def test_no_arbitrary_waiting_count_limit_and_returned_values_are_detached
     queue.hold(session)
     first_revision = session['queuedMessages']['revision']
     queue.hold(session)
-    assert session['queuedMessages']['revision'] == first_revision
+    assert session['queuedMessages']['revision'] == first_revision + 1
