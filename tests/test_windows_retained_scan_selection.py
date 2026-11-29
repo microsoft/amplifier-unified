@@ -162,6 +162,7 @@ def test_baseline_workflow_retains_separate_source_scan_and_diagnostics():
     install = next(row for row in steps if row.get('name') == 'Verify unchanged input and exercise installed native owner')
     for argument in ('--baseline-producer-source', '--baseline-later-scan-receipt', '--baseline-later-scan-sha256', '--baseline-later-scan-run-id'):
         assert argument in install['run']
+    assert "if ($env:BASELINE_RUN_ID)" in install['run'] and "'--automatic-refresh'" in install['run']
     assert steps.index(checkout) < steps.index(install) and steps.index(scan) < steps.index(install)
     assert any('host-acceptance/baseline-verification/evidence' in row.get('with', {}).get('path', '') for row in steps)
 
@@ -254,3 +255,118 @@ def test_task_observation_does_not_retry_or_replace_native_outcomes(tmp_path, ou
         if outcome != 'success':
             assert records[1]['errorType'] == type(error).__name__
             assert len(records[1]['traceback']) <= 12000
+
+
+def automatic_subject():
+    spec = importlib.util.spec_from_file_location('automatic_packaged_update_native',
+        Path(__file__).parent / 'fixtures/windows_packaged_update_native.py')
+    subject = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(subject)
+    return subject
+
+
+@pytest.mark.parametrize('outcome', ['success', 'refused', 'superseded', 'not-stopped', 'timeout', 'cancelled'])
+def test_automatic_observer_requires_one_completed_actual_request_without_replay(outcome):
+    import asyncio
+    subject = automatic_subject()
+    request = {'id': 'owned-request', 'status': 'open', 'hold': {'run': 'actual-host'}}
+    complete = {'request': {**request, 'status': 'closed', 'result': 'refreshed'},
+                'record': {'request': request['id'], 'state': 'settled',
+                           'result': 'refreshed', 'stoppedApp': True}}
+    if outcome == 'refused':
+        complete['request']['result'] = 'refused'
+    elif outcome == 'superseded':
+        complete['request']['id'] = 'different-request'
+    elif outcome == 'not-stopped':
+        complete['record']['stoppedApp'] = False
+    frames = iter([{'request': None, 'record': None}, {'request': request, 'record': None}, complete])
+    now, reads, writes = [0], [], []
+    def read():
+        reads.append(now[0])
+        return {'request': request, 'record': None} if outcome == 'timeout' else next(frames)
+    async def sleep(seconds):
+        if outcome == 'cancelled':
+            raise asyncio.CancelledError()
+        now[0] += seconds
+    call = subject.wait_automatic(read, writes.append, timeout=10, poll=5,
+                                  clock=lambda: now[0], sleep=sleep)
+    if outcome == 'success':
+        assert asyncio.run(call) == complete
+    else:
+        with pytest.raises(asyncio.CancelledError if outcome == 'cancelled' else AssertionError):
+            asyncio.run(call)
+    assert len(reads) <= 3 and now[0] <= 10
+    assert writes  # Original failure/progress remains evidence; no effect callback exists.
+
+
+@pytest.mark.parametrize('ready', [True, False])
+def test_automatic_fixture_acknowledges_only_after_real_start_and_observes_host_owned_request(tmp_path, monkeypatch, ready):
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+    import amplifier_web
+    # This cheap producer-input suite has no application dependencies. Model
+    # only the external native owners to test fixture ordering; the hosted run
+    # separately exercises the actual installed owners without substitutions.
+    names = ['application_generations', 'windows_app_recovery', 'windows_consumer_payload',
+             'windows_launcher_refresh', 'windows_launcher_task', 'windows_task_runtime', 'windows_installation']
+    modules = []
+    for name in names:
+        module = SimpleNamespace()
+        monkeypatch.setitem(sys.modules, 'amplifier_web.' + name, module)
+        monkeypatch.setattr(amplifier_web, name, module, raising=False)
+        modules.append(module)
+    generations, recovery, native, owner, task, runtime, windows_installation = modules
+    subject = automatic_subject()
+    root, calls, saved = tmp_path, [], {}
+    selected = {'revision': 'b' * 40, 'generation': 'c' * 32}
+    baseline = {'version': '1.0.0', 'revision': 'a' * 40, 'delivery': {'sha256': 'e' * 64}}
+    spec = SimpleNamespace(registration_id='registration')
+    async def healthy(wait):
+        calls.append('readiness')
+        return ready
+    service = SimpleNamespace(spec=spec, stop=lambda: calls.append('stop'),
+        start=lambda: calls.append('start'), ready=healthy)
+    owner.TaskService, owner.REQUEST = lambda home: service, 'request.json'
+    owner._task_environment, owner.read_json, owner.unfinished = lambda *args: None, lambda *args: None, lambda *args: None
+    task.query = lambda home: ({'exists': False}, None)
+    runtime.read = lambda spec: {'phase': 'listening', 'run': 'verified'}
+    native.record = lambda home: {'componentGraph': ['exact-graph'], 'extras': []}
+    native.read = lambda root: {'revision': selected['revision']}
+    generations.bootstrap_identity = lambda path: {'prefix': str(path), 'digest': 'f' * 64}
+    generations.active = lambda home: selected
+    windows_installation.saved_port = lambda home: 29473
+    def prepare(spec, restart, old):
+        assert calls == ['stop'] and all(restart['target'][key] == value for key, value in selected.items())
+        assert len(restart['target']['attemptId']) == 32
+        saved['restart'] = restart
+        assert old['graph'] == ['exact-graph'] and old['pointer'] is None
+        calls.append('prepared')
+    recovery.prepare, recovery.read = prepare, lambda spec: {'status': 'prepared'}
+    def acknowledge(spec, target):
+        assert calls == ['stop', 'prepared', 'start', 'readiness'] and target == saved['restart']['target']
+        calls.append('acknowledged')
+        return True
+    recovery.acknowledge = acknowledge
+    async def wait(read, save):
+        assert calls[-1] == 'acknowledged'
+        calls.append('observe-only')
+        return {'request': {'id': 'actual-request'}, 'record': {'stoppedApp': True}}
+    monkeypatch.setattr(subject, 'wait_automatic', wait)
+    def command(argv, **kwargs):
+        assert argv[:3] == [root / 'host/python/python.exe', '-B', '-I']
+        assert argv[-2:] == [root / 'host', 'owned-firewall']
+        calls.append('installed-firewall-proof')
+        return json.dumps({'programs': 40, 'mechanism': 'actual-firewall-query'})
+    fixture = SimpleNamespace(call=command, save=lambda path, value: saved.__setitem__(path.name, value),
+                              load=lambda *args: SimpleNamespace(app_state=lambda home: {}))
+    call = subject.automatic_refresh(root, selected, baseline, tmp_path, 'owned-firewall', fixture)
+    if ready:
+        result = asyncio.run(call)
+        assert result['ok'] and result['helperRetired'] and result['port'] == 29473
+        assert calls[-3:] == ['observe-only', 'readiness', 'installed-firewall-proof']
+        assert 'automatic-result.json' in saved
+    else:
+        with pytest.raises(AssertionError):
+            asyncio.run(call)
+        assert 'acknowledged' not in calls and 'observe-only' not in calls

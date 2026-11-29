@@ -65,6 +65,17 @@ installation and scheduled-host fixture with program-scoped external firewall
 rules. These are separate receipts: they do not imply Windows first chat,
 browser trust or WSL integration acceptance.
 
+The retained Windows acceptance workflow can select an earlier exact payload.
+It exercises real launcher rollback after an injected readiness failure, then
+lets the running host and its actual scheduled helper refresh the complete
+payload. Active per-program firewall rules cover every shipped executable in
+both generations and every new launcher destination before execution. The
+fixture supplies a local update confirmation only after authenticated readiness;
+the host creates its own refresh request and exact-run hold. The receipt records
+automatic settlement, same-port readiness, helper retirement and final firewall
+verification. This is separate from the legacy 18-case automatic-launcher suite,
+which uses registry access and is not an offline consumer qualification.
+
 The Mac policy also permits local Unix-domain IPC, which Foundation uses for
 same-user session ownership handoff. A bind/connect/request/reply preflight runs
 under the same policy. Permitting that local transport does not relax the four

@@ -67,6 +67,7 @@ def child(root, output, cleanup=False, firewall_group=None):
     home = root / 'app'
     with helper.token_user_default_owner():
         if cleanup:
+            from amplifier_web import windows_launcher_task
             # The normal owner refuses another installation's task.
             state, spec = windows_service._read(home)
             if spec is not None:
@@ -82,7 +83,11 @@ def child(root, output, cleanup=False, firewall_group=None):
                         pass  # Never replace the real uninstall failure with diagnostics.
             state, spec = windows_service._read(home)
             assert spec is None and state['exists'] is False
-            return {'taskRemoved': True}
+            # Automatic acceptance can create only this owned helper. Never
+            # remove the folder while an unsettled helper still owns it.
+            assert windows_launcher_task.remove_task(home)
+            assert windows_launcher_task.query(home)[0]['exists'] is False
+            return {'taskRemoved': True, 'helperRemoved': True}
         os.environ.update(consumer.environment(root, consumer.installation(root)[1]))
         report = {'status': 'FAIL', 'stage': 'audit', 'externalModelRequests': 0, 'windows11UiAcceptance': False}
         try:
@@ -232,6 +237,8 @@ def run(args):
     installed = False
     selected = args
     candidate = None
+    if args.automatic_refresh and args.baseline_artifact is None:
+        raise ValueError('Automatic refresh qualification requires an exact earlier payload.')
     if args.baseline_artifact is not None:
         # The nominated earlier workflow artifact is kept separate from this
         # run's exact candidate. Never alter either source/version to fake an upgrade.
@@ -307,7 +314,8 @@ def run(args):
             # generation throughout both failed and successful transactions.
             report['update'] = json.loads(call([staged['python'], '-B', '-I', subject,
                 '--root', root, '--evidence', output, '--phase', 'refresh',
-                '--firewall-group', group], cwd=root, timeout=900))
+                '--firewall-group', group, *(['--automatic-refresh'] if args.automatic_refresh else [])],
+                cwd=root, timeout=1200 if args.automatic_refresh else 900))
             assert report['update']['ok'] is True
         report.update(status='PASS', stage='complete')
     finally:
@@ -353,6 +361,7 @@ def main():
     parser.add_argument('--baseline-producer', type=Path)
     parser.add_argument('--baseline-producer-source', type=Path)
     parser.add_argument('--baseline-current-verifier', action='store_true')
+    parser.add_argument('--automatic-refresh', action='store_true')
     parser.add_argument('--child', type=Path)
     parser.add_argument('--windows-firewall-group')
     parser.add_argument('--cleanup-child', type=Path)

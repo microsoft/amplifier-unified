@@ -178,7 +178,105 @@ async def stage(root, candidate, group, evidence, fixture):
     return result
 
 
-async def refresh(root, evidence, group, fixture):
+async def wait_automatic(read, save, *, timeout=600, poll=5, clock=time.monotonic, sleep=asyncio.sleep):
+    """Observe one real host request; never submit, retry or repair it."""
+    deadline, identity, previous = clock() + timeout, None, None
+    while True:
+        facts = read()
+        request, record = facts.get('request'), facts.get('record')
+        if request:
+            if identity is None:
+                identity = request['id']
+            assert request['id'] == identity, 'A different automatic request replaced this attempt'
+            if request.get('status') == 'closed':
+                save(facts)
+                assert request.get('result') == 'refreshed', facts
+                assert record and record.get('request') == identity, facts
+                assert record.get('state') == 'settled' and record.get('result') == 'refreshed', facts
+                assert record.get('stoppedApp') is True, facts
+                return facts
+        if facts != previous:
+            save(facts)
+            previous = facts
+        remaining = deadline - clock()
+        assert remaining > 0, 'Automatic sealed-payload refresh did not settle; no replay was attempted'
+        await sleep(min(poll, remaining))
+
+
+async def automatic_refresh(root, selected, baseline, evidence, group, fixture):
+    """Let the actual host and scheduled helper complete one offline refresh.
+
+    The fixture supplies the locally selected update's prepared/acknowledged
+    boundary after real readiness, as the legacy native fixture does. It never
+    writes a refresh request, host hold, helper record or scheduler definition.
+    """
+    from amplifier_web import application_generations as generations
+    from amplifier_web import windows_app_recovery as recovery, windows_consumer_payload as native
+    from amplifier_web import windows_launcher_refresh as owner, windows_launcher_task as task
+    from amplifier_web import windows_task_runtime as runtime
+    from amplifier_web.windows_installation import saved_port
+    home = root / 'app'
+    assert owner.read_json(home, owner.REQUEST) is None
+    assert task.query(home)[0]['exists'] is False
+    service = owner.TaskService(home)
+    owner._task_environment(service, home)
+    old_run = runtime.read(service.spec)
+    assert old_run and old_run['phase'] == 'listening'
+    original_port = saved_port(home)
+    proof = native.record(home)
+    bootstrap = generations.bootstrap_identity(root / 'host/python')
+    target = {**{key: selected[key] for key in ('revision', 'generation')}, 'attemptId': uuid.uuid4().hex}
+    await asyncio.to_thread(service.stop)
+    # Capture the ordinary update confirmation boundary while stopped, never
+    # pretend the real host has already acknowledged or granted a refresh hold.
+    recovery.prepare(service.spec, {'schema': 1, 'run': old_run, 'target': target}, {
+        'pointer': None, 'bootstrap': bootstrap, 'installation': bootstrap,
+        'identity': {'version': baseline['version'], 'revision': baseline['revision'],
+                     'instanceId': uuid.uuid4().hex},
+        'graph': proof['componentGraph'], 'extras': proof['extras'], 'artifact': baseline['delivery']})
+    assert recovery.read(service.spec)['status'] == 'prepared'
+    await asyncio.to_thread(service.start)
+    assert await service.ready(90)
+    assert recovery.read(service.spec)['status'] == 'prepared'
+    assert owner.read_json(home, owner.REQUEST) is None
+    assert recovery.acknowledge(service.spec, target)
+    fixture.save(evidence / 'automatic-confirmation.json', {
+        'target': target, 'status': 'acknowledged-after-real-readiness',
+        'hostRun': runtime.read(service.spec),
+        'limits': 'Fixture-selected update confirmation; no public release discovery or app-generation rollback claim.'})
+    observer = fixture.load('packaged_follow_observer', ROOT / 'tests/fixtures/windows_launcher_follow_native.py')
+    def observation():
+        return {'request': owner.read_json(home, owner.REQUEST),
+                'record': owner.read_json(home, owner.RECORD),
+                'appState': observer.app_state(home)}
+    settled = await wait_automatic(observation,
+        lambda value: fixture.save(evidence / 'automatic-observation.json', value))
+    # Settled host receipt must be followed by real authenticated readiness and
+    # helper retirement. A timeout is evidence, never a request to run it again.
+    current = owner.TaskService(home)
+    assert current.spec == service.spec and saved_port(home) == original_port
+    assert await current.ready(90)
+    deadline = time.monotonic() + 120
+    while task.query(home)[0]['exists']:
+        assert time.monotonic() < deadline, 'The automatic helper did not retire'
+        await asyncio.sleep(5)
+    assert owner.unfinished(home) is None
+    assert native.read(root)['revision'] == selected['revision']
+    assert generations.active(home)['generation'] == selected['generation']
+    # Query the active firewall with the newly installed private interpreter too.
+    code = "import json,runpy,sys; print(json.dumps(runpy.run_path(sys.argv[1])['prove'](sys.argv[2],sys.argv[3])))"
+    network = json.loads(fixture.call([root / 'host/python/python.exe', '-B', '-I', '-c', code,
+        ROOT / 'tests/fixtures/consumer_windows_network.py', root / 'host', group], cwd=root))
+    result = {'ok': True, 'state': 'refreshed', 'ready': True, 'running': True,
+              'mode': 'actual-host-and-scheduled-helper', **settled,
+              'networkBoundaryAfterRefresh': network, 'helperRetired': True, 'port': original_port,
+              'limits': ['Locally selected update with fixture confirmation after actual readiness.',
+                         'No refresh request, hold, helper result or scheduler definition was forged.']}
+    fixture.save(evidence / 'automatic-result.json', result)
+    return result
+
+
+async def refresh(root, evidence, group, fixture, *, automatic=False):
     from amplifier_web import application_generations as generations
     from amplifier_web import consumer_updates, windows_consumer_payload as native, windows_launcher_refresh as owner
     home = root / 'app'
@@ -192,6 +290,12 @@ async def refresh(root, evidence, group, fixture):
     runtime = consumer_updates.selected_runtime(selected['folder'], qualified)
     network = fixture.load('update_network_proof', ROOT / 'tests/fixtures/consumer_windows_network.py')
     network_proof = network.prove(runtime.folder, group)
+    if automatic:
+        # The new launcher uses the same root, but may add executables. Cover
+        # every prospective destination before either refresh can execute it.
+        destinations = [root / 'host' / path.relative_to(runtime.folder)
+                        for path in sorted(runtime.folder.rglob('*.exe'))]
+        assert destinations and int(fixture.firewall('add', group, destinations)) >= len(destinations)
     os.environ.update(runtime.environment())
     service = owner.TaskService(home)
     owner._task_environment(service, home)
@@ -226,8 +330,13 @@ async def refresh(root, evidence, group, fixture):
         result['rollback'] = failed
         result['stage'] = 'successful refresh'
         service.ready = original_ready
-        with observe_payload_refresh(owner, evidence, fixture), observe_task_lifecycle(service, evidence, fixture):
-            completed = await owner.refresh(service, home, wait=90)
+        if automatic:
+            result['stage'] = 'automatic sealed-payload refresh'
+            fixture.save(evidence / 'update-result.json', result)
+            completed = await automatic_refresh(root, selected, baseline, evidence, group, fixture)
+        else:
+            with observe_payload_refresh(owner, evidence, fixture), observe_task_lifecycle(service, evidence, fixture):
+                completed = await owner.refresh(service, home, wait=90)
         result['finalAttempt'] = completed
         assert completed['ok'] is True and completed['state'] == 'refreshed', completed
         assert completed['ready'] is True and completed['running'] is True
@@ -255,6 +364,7 @@ def main():
     parser.add_argument('--phase', choices=('stage', 'refresh'), required=True)
     parser.add_argument('--candidate', type=Path)
     parser.add_argument('--firewall-group')
+    parser.add_argument('--automatic-refresh', action='store_true')
     args = parser.parse_args()
     assert sys.platform == 'win32' and os.environ.get('GITHUB_ACTIONS') == 'true'
     import importlib.util
@@ -269,7 +379,8 @@ def main():
             result = asyncio.run(stage(args.root, json.loads(args.candidate.read_bytes()),
                                        args.firewall_group, args.evidence, fixture))
         else:
-            result = asyncio.run(refresh(args.root, args.evidence, args.firewall_group, fixture))
+            result = asyncio.run(refresh(args.root, args.evidence, args.firewall_group, fixture,
+                                         automatic=args.automatic_refresh))
     print(json.dumps(result))
 
 

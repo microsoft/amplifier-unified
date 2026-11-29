@@ -112,7 +112,10 @@ def main():
     parser.add_argument('--later-scan-receipt', type=Path)
     parser.add_argument('--later-scan-sha256')
     parser.add_argument('--later-scan-run-id')
+    parser.add_argument('--automatic-refresh', action='store_true')
     args = parser.parse_args()
+    if args.automatic_refresh and args.baseline_artifact is None:
+        raise ValueError('Automatic refresh qualification requires an exact earlier payload.')
     if sys.platform != 'win32' or os.environ.get('GITHUB_ACTIONS') != 'true':
         raise RuntimeError('This qualification runs only on its disposable Windows runner')
     source = Path(__file__).resolve().parents[2]
@@ -159,6 +162,8 @@ def main():
                '--output', args.output / 'evidence']
     if scan_qualification is not None:
         command += ['--current-verifier']
+    if args.automatic_refresh:
+        command += ['--automatic-refresh']
     if args.baseline_artifact:
         baseline_producer, baseline_plan, baseline_scan = qualify_baseline(
             args.baseline_artifact, args.baseline_producer_source, args.output / 'baseline-verification',

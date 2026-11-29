@@ -8,7 +8,7 @@ on:
         type: string
         required: true
       baseline_run_id:
-        description: Optional earlier qualified Windows host run for distinct-payload update and rollback
+        description: Optional earlier Windows host run for rollback then automatic sealed-payload refresh with package-network access blocked
         type: string
         required: false
       baseline_scan_run_id:
@@ -148,7 +148,7 @@ jobs:
           BASELINE_SCAN_SHA256: ${{ inputs.baseline_scan_receipt_sha256 }}
         run: |
           $extra = @()
-          if ($env:BASELINE_RUN_ID) { $extra = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'selected-baseline'), '--baseline-producer-source', (Join-Path $env:GITHUB_WORKSPACE 'retained-baseline-producer')) }
+          if ($env:BASELINE_RUN_ID) { $extra = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'selected-baseline'), '--baseline-producer-source', (Join-Path $env:GITHUB_WORKSPACE 'retained-baseline-producer'), '--automatic-refresh') }
           if ($env:BASELINE_SCAN_RUN) { $extra += @('--baseline-later-scan-receipt', (Join-Path $env:RUNNER_TEMP 'selected-baseline-scan/evidence/windows-defender-scan.json'), '--baseline-later-scan-sha256', $env:BASELINE_SCAN_SHA256, '--baseline-later-scan-run-id', $env:BASELINE_SCAN_RUN) }
           if ($env:LATER_RUN) { $extra += @('--later-scan-receipt', (Join-Path $env:RUNNER_TEMP 'selected-later-scan/evidence/windows-defender-scan.json'), '--later-scan-sha256', $env:LATER_SHA256, '--later-scan-run-id', $env:LATER_RUN) }
           python -B tests/fixtures/windows_packaged_artifact_native.py --artifact (Join-Path $env:RUNNER_TEMP 'selected-host') --producer-source (Join-Path $env:GITHUB_WORKSPACE 'retained-producer') --output (Join-Path $env:RUNNER_TEMP 'host-acceptance') @extra
