@@ -15,10 +15,79 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 import traceback
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def task_snapshot(service, *, scheduler=False):
+    """Read bounded native ownership evidence; never send a control request."""
+    from amplifier_web import windows_task_runtime as runtime
+    result = {'at': time.time()}
+    def capture(name, read):
+        try:
+            result[name] = read()
+        except Exception as error:
+            result[name] = {'errorType': type(error).__name__}
+    for name in (runtime.RECEIPT, runtime.STOP, runtime.RECOVERY_STOP):
+        capture(name, lambda name=name: runtime.read(service.spec, name))
+    record = result.get(runtime.RECEIPT)
+    if isinstance(record, dict) and 'pid' in record:
+        def observed_process():
+            with runtime.process(record['pid']) as actual:
+                return None if actual is None else {
+                    **{key: actual[key] for key in ('pid', 'created', 'image')},
+                    'matches': runtime.matches(record, actual), 'exited': actual['exited']()}
+        capture('process', observed_process)
+    if scheduler:
+        capture('task', lambda: {key: value for key, value in
+            service._service._read(service.home)[0].items()
+            if key in {'state', 'instances', 'lastResult', 'exists'}})
+        capture('failure', lambda: runtime.last_failure(service.spec))
+        capture('output', lambda: runtime.read_log(service.spec)[-12000:])
+    return result
+
+
+@contextmanager
+def observe_task_lifecycle(service, evidence, fixture, *, snapshot=task_snapshot):
+    """Observe the installed start/stop outcome without changing or retrying it."""
+    originals = {name: getattr(service, name) for name in ('start', 'stop')}
+    observations = []
+    path = evidence / ('task-lifecycle-diagnostics-' +
+        str(len(list(evidence.glob('task-lifecycle-diagnostics-*.json'))) + 1) + '.json')
+    def safe_snapshot(*, scheduler=False):
+        try:
+            return snapshot(service, scheduler=scheduler)
+        except Exception as error:
+            return {'errorType': type(error).__name__}
+    def wrap(name, original):
+        def observed(*args, **kwargs):
+            row = {'operation': name, 'before': safe_snapshot()}
+            observations.append(row)
+            started = time.monotonic()
+            try:
+                return original(*args, **kwargs)
+            except BaseException as error:
+                row.update(errorType=type(error).__name__,
+                           traceback=traceback.format_exc(limit=16)[-12000:])
+                raise
+            finally:
+                row['seconds'] = time.monotonic() - started
+                row['after'] = safe_snapshot(scheduler='errorType' in row)
+                try:
+                    fixture.save(path, observations)
+                except Exception:
+                    pass
+        return observed
+    for name, original in originals.items():
+        setattr(service, name, wrap(name, original))
+    try:
+        yield
+    finally:
+        for name, original in originals.items():
+            setattr(service, name, original)
 
 
 @contextmanager
@@ -144,7 +213,7 @@ async def refresh(root, evidence, group, fixture):
     result = {'ok': False, 'stage': 'injected readiness failure', 'candidate': staged['candidate'],
               'networkBoundary': network_proof}
     try:
-        with observe_payload_refresh(owner, evidence, fixture):
+        with observe_payload_refresh(owner, evidence, fixture), observe_task_lifecycle(service, evidence, fixture):
             failed = await owner.refresh(service, home, wait=90)
         result['initialAttempt'] = failed
         assert len(injected) == 2, failed
@@ -157,7 +226,7 @@ async def refresh(root, evidence, group, fixture):
         result['rollback'] = failed
         result['stage'] = 'successful refresh'
         service.ready = original_ready
-        with observe_payload_refresh(owner, evidence, fixture):
+        with observe_payload_refresh(owner, evidence, fixture), observe_task_lifecycle(service, evidence, fixture):
             completed = await owner.refresh(service, home, wait=90)
         result['finalAttempt'] = completed
         assert completed['ok'] is True and completed['state'] == 'refreshed', completed

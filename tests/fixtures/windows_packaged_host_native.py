@@ -70,7 +70,16 @@ def child(root, output, cleanup=False, firewall_group=None):
             # The normal owner refuses another installation's task.
             state, spec = windows_service._read(home)
             if spec is not None:
-                windows_service.uninstall(home)
+                from types import SimpleNamespace
+                observer = load('packaged_cleanup_observer', ROOT / 'tests/fixtures/windows_packaged_update_native.py')
+                try:
+                    windows_service.uninstall(home)
+                finally:
+                    try:
+                        save(output / 'task-cleanup-state.json', observer.task_snapshot(
+                            SimpleNamespace(spec=spec, home=home, _service=windows_service), scheduler=True))
+                    except Exception:
+                        pass  # Never replace the real uninstall failure with diagnostics.
             state, spec = windows_service._read(home)
             assert spec is None and state['exists'] is False
             return {'taskRemoved': True}

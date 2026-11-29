@@ -206,3 +206,51 @@ def test_installed_refresh_diagnostics_preserve_original_outcome_and_restore_own
         if outcome != 'success':
             assert record['errorType'] == type(error).__name__
             assert len(record['traceback']) <= 12000
+
+
+@pytest.mark.parametrize('outcome', ['success', 'stop-refused', 'cancelled', 'diagnostic-write-failed', 'snapshot-failed'])
+def test_task_observation_does_not_retry_or_replace_native_outcomes(tmp_path, outcome):
+    import asyncio
+    from types import SimpleNamespace
+    spec = importlib.util.spec_from_file_location('observed_packaged_update_native',
+        Path(__file__).parent / 'fixtures/windows_packaged_update_native.py')
+    subject = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(subject)
+    calls, snapshots = [], []
+    error = asyncio.CancelledError() if outcome == 'cancelled' else RuntimeError('Original owner refusal')
+    def start():
+        calls.append('start')
+        return 'started'
+    def stop():
+        calls.append('stop')
+        if outcome != 'success':
+            raise error
+        return 'stopped'
+    def snapshot(service, *, scheduler):
+        snapshots.append(scheduler)
+        if outcome == 'snapshot-failed':
+            raise OSError('Read-only evidence unavailable')
+        return {'oldRun': 'retained', 'scheduler': scheduler}
+    def save(path, value):
+        if outcome == 'diagnostic-write-failed':
+            raise OSError('Diagnostic write unavailable')
+        path.write_text(json.dumps(value))
+    service = SimpleNamespace(start=start, stop=stop)
+    with subject.observe_task_lifecycle(service, tmp_path, SimpleNamespace(save=save), snapshot=snapshot):
+        assert service.start() == 'started'
+        if outcome == 'success':
+            assert service.stop() == 'stopped'
+        else:
+            with pytest.raises(type(error)) as caught:
+                service.stop()
+            assert caught.value is error
+    assert service.start is start and service.stop is stop
+    assert calls == ['start', 'stop']
+    assert snapshots == [False, False, False, outcome != 'success']
+    if outcome != 'diagnostic-write-failed':
+        records = json.loads((tmp_path / 'task-lifecycle-diagnostics-1.json').read_text())
+        assert [row['operation'] for row in records] == ['start', 'stop']
+        assert 'errorType' not in records[0]
+        if outcome != 'success':
+            assert records[1]['errorType'] == type(error).__name__
+            assert len(records[1]['traceback']) <= 12000
