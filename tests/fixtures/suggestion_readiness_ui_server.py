@@ -89,6 +89,7 @@ async def main():
     seed = {} if PHASE == 'bootstrap' else json.loads((RUN/'seed.json').read_text())
     service = runner = None
     requests, writes = [], []
+    readiness_held = False
     catalog = {'models': [{'id': MODEL_ID}], 'modelsSupported': True, 'modelsProvenance': 'fixture',
                'providerMetadata': {'module': PROVIDER_MODULE,
                                     'info': {'defaults': {'model': MODEL_ID}}, 'configSchema': {'fields': []}}}
@@ -136,6 +137,7 @@ async def main():
 
         @web.middleware
         async def observe(request, handler):
+            nonlocal readiness_held
             row = None
             if request.path == '/api/actions' and request.method == 'POST':
                 body = await request.json()
@@ -145,6 +147,19 @@ async def main():
                                      'conversation.configure', 'conversation.send', 'session.create'}:
                     writes.append(row)
                     raise AssertionError('No setup or conversation mutation in the browser journey')
+                if (PHASE == 'bootstrap' and not readiness_held
+                        and row['action'] == 'session.suggestion.request'
+                        and row['args']['sessionId'] == seed['sessions']['ready']):
+                    # Model the real race: the client observed idle, but work
+                    # starts before its suggestion reaches the host. Withhold
+                    # the publication until the browser has read the genuine
+                    # deferral; then publish working -> idle via control below.
+                    # No receipt, guard, capture, claim or cache is replaced.
+                    async with service.lock:
+                        service._session(seed['sessions']['ready'])['status'] = 'working'
+                        service._save()
+                        readiness_held = True
+                        journal('readiness', status='working', published=False)
             response = await handler(request)
             if row and row['action'].startswith('session.suggestion.'):
                 row['receipt'] = json.loads(response.body).get('result')
@@ -172,7 +187,7 @@ async def main():
                     chat.update(status='idle', historyManaged=False, historyLoaded=True,
                                 deferRuntimeUntilInteraction=True)
                     human = service._message(chat, 'user', 'Plan the next step.', inputOrigin='ui',
-                                             delivery={'status': 'unknown' if name == 'ready' else 'accepted'})
+                                             delivery={'status': 'accepted'})
                     reply = service._message(chat, 'assistant', 'The plan is ready.', sourceMessageId=human['id'])
                     seed['sessions'][name] = chat['id']
                     if name == 'ready':
@@ -200,11 +215,8 @@ async def main():
                 assert request.headers.get('X-Suggestion-Fixture') == 'synthetic-control'
                 body = await request.json()
                 async with service.lock:
-                    if body['kind'] == 'settle':
-                        chat = service._session(seed['sessions']['ready'])
-                        next(row for row in chat['messages'] if row['id'] == seed['humanId'])['delivery'] = {'status': 'accepted'}
-                    elif body['kind'] == 'status':
-                        assert body['session'] in ('paid', 'unknown') and body['status'] in ('working', 'idle')
+                    if body['kind'] == 'status':
+                        assert body['session'] in ('ready', 'paid', 'unknown') and body['status'] in ('working', 'idle')
                         chat = service._session(seed['sessions'][body['session']])
                         chat['status'] = body['status']
                     elif body['kind'] == 'release-unknown':
@@ -236,6 +248,8 @@ async def main():
             await stopped.wait()
             assert not writes and not runtime.effects and facts()['settingsUnchanged']
         finally:
+            if service and 'facts' in locals():
+                (RUN/(PHASE+'-facts.json')).write_text(json.dumps(facts(), indent=2))
             if runner:
                 await runner.cleanup()
             elif service:

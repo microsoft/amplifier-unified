@@ -101,12 +101,12 @@ try{
  await showFixtureConversation(page,{navPinned:false});
  await page.getByRole('button',{name:/^Close (panel|settings)$/i}).click();
  const sid=first.ready.seed.sessions.ready;
- await expect(page.getByText('Suggestions are waiting for the latest message to finish.',{exact:true})).toBeVisible();
+ await expect(page.getByText('Suggestions are waiting for this conversation to finish.',{exact:true})).toBeVisible();
  let info=await facts();const held=requests(info,sid)[0];
  assert.equal(held.receipt.status,'deferred');assert.equal(held.receipt.dispatchState,'not_started');
- assert.equal(held.receipt.reason,'input_not_settled');assert.equal(info.claims,0);assert.equal(probes(info).length,0);
+ assert.equal(held.receipt.reason,'conversation_busy');assert.equal(info.claims,0);assert.equal(probes(info).length,0);
  const selected=info.settings;
- await control({kind:'settle'});
+ await busyIdle('ready',sid);
  const ghost=()=>page.getByRole('button',{name:'Use suggested message'});
  await expect(ghost()).toBeVisible();
  info=await facts();const ready=info.records.find(row=>row.sessionId===sid&&row.status==='ready');
@@ -154,7 +154,15 @@ try{
  report.cases.restartRestore={sameGeneration:true,sameSuggestion:true,savedResults:info.saved,newProcess:true,noInferenceReplay:true};
  report.cases.noSetupMutation={settingsUnchanged:info.settingsUnchanged,writes:info.writes,runtimeEffects:info.runtimeEffects};
  report.final=info;assert.deepEqual(report.external,[]);assert.deepEqual(report.pageErrors,[]);
-}catch(error){primary=error;report.error=error.stack||String(error)}
+}catch(error){
+ primary=error;report.error=error.stack||String(error);
+ if(context&&active?.ready){try{report.failureFacts=await facts()}catch(problem){report.failureFactsError=String(problem)}}
+ if(page&&!page.isClosed()){try{report.failureClient=await page.evaluate(()=>{
+  const state=window.amplifier?.getState(),session=state?.sessions?.find(row=>row.id===state.selectedSessionId);
+  return {selectedSessionId:state?.selectedSessionId,status:session?.status,view:state?.view,
+   messages:session?.messages?.map(row=>({id:row.id,role:row.role,delivery:row.delivery,inputStatus:row.inputStatus}))};
+ })}catch(problem){report.failureClientError=String(problem)}}
+}
 finally{
  try{await finishFixture({label:'Suggestion readiness',close:[['Chromium',()=>browser?.close()]],stop,originalError:primary})}
  catch(error){primary??=error;report.cleanupError=error.stack||String(error)}
