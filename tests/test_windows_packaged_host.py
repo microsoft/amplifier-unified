@@ -92,7 +92,10 @@ async def installed(tmp_path, monkeypatch):
     monkeypatch.setattr(windows_files, "directory", directory)
     monkeypatch.setattr(windows_read_files, "open_file", lambda path: open(path, "rb"))
     from amplifier_web import consumer_installation
-    monkeypatch.setattr(consumer_installation, "baseline_runtime", lambda home: native.runtime(Path(home).parent))
+    # Keep the shared baseline validator intact. Its platform dispatch is the
+    # only difference on this POSIX runner; replacing baseline_runtime itself
+    # concealed a missing target in the native record during real refresh.
+    monkeypatch.setattr(consumer_installation, "record", native.record)
     import subprocess
     def probe_graph(command, **options):
         assert command[1:4] == ["-B", "-I", "-c"]
@@ -168,6 +171,17 @@ async def test_native_setup_selection_is_private_and_bound_to_inventory(installe
     (t.root / "host/python/python.exe").write_bytes(b"MZ tampered")
     with pytest.raises(ValueError, match="inventory"):
         native.runtime(t.root)
+
+
+async def test_shared_baseline_reads_complete_native_installation_binding(installed):
+    from amplifier_web import consumer_installation
+    t = installed
+    record = native.record(t.home)
+    selected = consumer_installation.baseline_runtime(t.home)
+    assert record['target'] == record['delivery']['target'] == 'windows-x86_64'
+    assert selected.python == t.root / 'host/python/python.exe'
+    assert selected.manifest['source'] == t.old[1]
+    assert selected.sha256 == record['delivery']['manifestSha256']
 
 
 @pytest.mark.parametrize("mutation", ["launcher", "platform", "manifest", "qualification"])

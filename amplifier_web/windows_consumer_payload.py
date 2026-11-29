@@ -142,7 +142,8 @@ def record(home):
     return {**proof["qualification"], "root": str(root), "home": str(home),
             "payload": str(root / "host"),
             "bootstrap": str(prefix(root)), "launcher": str(root / "bin/amplifier-unified.exe"),
-            "delivery": value["delivery"], "installation": proof["installation"]}
+            "delivery": value["delivery"], "target": value["delivery"]["target"],
+            "installation": proof["installation"]}
 
 
 def installed_target(home):
