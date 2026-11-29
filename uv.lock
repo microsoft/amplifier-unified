@@ -362,7 +362,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-provider-openai"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-module-provider-openai?rev=main#74052e82c7b4eef3d70b1d4405bb93b14afa9156" }
+source = { git = "https://github.com/microsoft/amplifier-module-provider-openai?rev=main#59ac059279788569160b6ef0972e54cd385c0b4a" }
 dependencies = [
     { name = "httpx" },
     { name = "openai" },
