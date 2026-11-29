@@ -87,9 +87,13 @@ class Defender:
         if sys.platform != "win32":
             raise RuntimeError("Microsoft Defender requires a Windows validation runner.")
         executable = Path(os.environ["WINDIR"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        # A pwsh-launched build can export PowerShell 7's module search path.
+        # Let this inbox Windows PowerShell child discover its own inbox modules;
+        # do not alter machine/user configuration or script execution policy.
+        environment = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
         result = subprocess.run([str(executable), "-NoProfile", "-NonInteractive", "-Command", OBSERVE],
                                 capture_output=True, text=True, encoding="utf-8",
-                                timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+                                timeout=30, creationflags=subprocess.CREATE_NO_WINDOW, env=environment)
         if result.returncode:
             raise ObservationFailure(result.returncode, (result.stdout + result.stderr)[-MAX_DETAIL:])
         return json.loads(result.stdout)
@@ -115,7 +119,9 @@ def ready(observation: dict) -> bool:
     scanner = observation.get("scanner", {})
     return (observation.get("serviceEnabled") is True
             and observation.get("antivirusEnabled") is True
-            and observation.get("realTimeProtectionEnabled") is True
+            # On-demand custom scanning is distinct from real-time scanning.
+            # Preserve the runner's existing real-time policy, including False.
+            and type(observation.get("realTimeProtectionEnabled")) is bool
             and observation.get("mode") == "Normal"
             and scanner.get("signatureStatus") == "Valid"
             and "O=Microsoft Corporation" in scanner.get("signer", "")
@@ -138,7 +144,7 @@ def scan(directory: Path, archive: Path, output: Path, *, defender=None) -> dict
         record["before"] = before
         if not ready(before):
             record["status"] = "unavailable"
-            record["error"] = "Active Microsoft Defender with a verified scanner is unavailable."
+            record["error"] = "Microsoft Defender custom scanning with a verified scanner is unavailable."
             return record
         record["status"] = "clean"
         for path, expected in assets:

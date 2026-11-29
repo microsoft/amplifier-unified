@@ -108,11 +108,19 @@ def test_failed_or_unknown_scan_is_recorded_and_never_retried(inputs, failure):
 
 
 @pytest.mark.parametrize("field,value", [("serviceEnabled", False), ("antivirusEnabled", False),
-    ("realTimeProtectionEnabled", False), ("mode", "Passive"), ("signature", "")])
+    ("realTimeProtectionEnabled", None), ("mode", "Passive"), ("signature", "")])
 def test_unavailable_protection_is_not_enabled_or_silently_skipped(inputs, field, value):
     defender = FakeDefender(); defender.observation[field] = value
     assert scans.scan(*inputs, defender=defender)["status"] == "unavailable"
     assert not defender.calls
+
+
+def test_custom_scan_keeps_the_runners_existing_real_time_policy(inputs):
+    defender = FakeDefender(); defender.observation["realTimeProtectionEnabled"] = False
+    record = scans.scan(*inputs, defender=defender)
+    assert record["status"] == "clean" and len(defender.calls) == 3
+    assert record["before"]["realTimeProtectionEnabled"] is False
+    assert scans.verify(*inputs)["after"]["realTimeProtectionEnabled"] is False
 
 
 def test_scan_uses_only_custom_no_remediation_mode(monkeypatch, tmp_path):
@@ -129,10 +137,12 @@ def test_scan_uses_only_custom_no_remediation_mode(monkeypatch, tmp_path):
 def test_native_observation_failure_preserves_bounded_exit_and_stderr(inputs, monkeypatch):
     monkeypatch.setattr(scans.sys, "platform", "win32")
     monkeypatch.setenv("WINDIR", r"C:\Windows")
+    monkeypatch.setenv("PSModulePath", r"C:\Program Files\PowerShell\7\Modules")
     monkeypatch.setattr(scans.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
     calls = []
     def refused(argv, **kwargs):
         calls.append(argv)
+        assert not any(key.upper() == "PSMODULEPATH" for key in kwargs["env"])
         return subprocess.CompletedProcess(argv, 1, "", "Get-MpComputerStatus: original capability error")
     monkeypatch.setattr(scans.subprocess, "run", refused)
     record = scans.scan(*inputs)
