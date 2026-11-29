@@ -31,24 +31,30 @@ def test_windows_hashes_use_existing_native_reader_without_posix_flags(tmp_path,
     data = b'VALUE = 1\r\n'
     path.write_bytes(data)
     observed = []
+    # Keep the real native handle contract on Windows. An ordinary CRT open is
+    # only the portable stand-in when this adapter test runs on POSIX.
+    selected_reader = windows_read_files.open_file if os.name == 'nt' else lambda path: path.open('rb')
+    selected_address = windows_read_files.address if os.name == 'nt' else Path
 
     @contextmanager
     def native_reader(selected):
         observed.append(('open', selected))
-        with selected.open('rb') as stream:
+        with selected_reader(selected) as stream:
             yield stream
         observed.append(('closed', selected))
 
     def address(origin):
         observed.append(('address', origin))
-        return Path(origin)
+        return selected_address(origin)
 
     # Match Windows: these flags do not merely have value zero; they are absent.
     monkeypatch.setattr(loaded_provenance, 'os', SimpleNamespace(name='nt', fstat=os.fstat))
     monkeypatch.setattr(windows_read_files, 'address', address)
     monkeypatch.setattr(windows_read_files, 'open_file', native_reader)
     row = loaded_provenance.hashes([{'module': 'loaded', 'loaded': True, 'origin': str(path)}])[0]
-    assert observed == [('address', str(path)), ('open', path), ('closed', path)]
+    assert observed[:2] == [('address', str(path)), ('open', path)]
+    assert observed[-1] == ('closed', path)
+    assert all(operation == 'address' for operation, _ in observed[2:-1])
     assert row['fileStatus'] == 'observed'
     assert row['currentFileSha256'] == hashlib.sha256(data).hexdigest()
     assert row['bytes'] == len(data) and row['importedBytesVerified'] is False

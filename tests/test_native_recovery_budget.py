@@ -6,6 +6,7 @@ import json
 import pytest
 
 from amplifier_web.context_continuity import ContextRecoveryError
+from amplifier_web.host.config import app_home
 from test_context_continuity import (
     bind_continuity_recovery_guards,
     native_fixture,
@@ -14,7 +15,11 @@ from test_context_continuity import (
 
 
 async def recovery_case(path, source, maximum=1):
-    values = await native_fixture(path, source)
+    # Use the per-test app home supplied by conftest. On Windows the real
+    # private writer must create and validate its own directory/ACL boundary.
+    # A sibling pytest temporary directory is deliberately outside that owner.
+    directory = app_home() / 'sessions' / path.name
+    values = await native_fixture(directory, source)
     coordinator, raw, _, adapter, _, _, prepare = values
     coordinator.context.config['summary_max_calls'] = maximum
     bind_continuity_recovery_guards(coordinator, adapter, {'selection': 'unchanged'})
