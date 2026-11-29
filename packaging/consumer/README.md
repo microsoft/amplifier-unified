@@ -56,6 +56,24 @@ installation and scheduled-host fixture with program-scoped external firewall
 rules. These are separate receipts: they do not imply Windows first chat,
 browser trust or WSL integration acceptance.
 
+`tests/fixtures/consumer_installed_lifecycle.py` accepts two exact archives and
+their source/version/digest selections. In a fresh loopback-only Linux namespace,
+it installs the earlier package, verifies repeat setup, stages the newer package
+through the ordinary updater, and injects one readiness failure after promotion.
+It requires rollback to restore the earlier package and reopen work admission.
+It also verifies that the stable launcher follows a qualified newer generation.
+Local archive delivery and generation selection do not qualify public update
+discovery or an operating-system service restart.
+
+`tests/fixtures/consumer_systemd_install.py` separately exercises the actual
+installed service: authenticated IPv4/IPv6 HTTPS readiness, repeat setup without
+a process restart, ordinary restart with the same TLS identity, and the immutable
+payload inventory afterward. Run it only in a disposable account whose user
+service manager already has a separate loopback-only network namespace. Its
+resource receipt binds the account, home and namespace; it refuses root or a
+shared host namespace. The fixture stops its service and retains finite evidence;
+the caller then removes its owned service, account, manager override and payloads.
+
 ## One archive for standalone and full native downloads
 
 After the native payload is signed where required and its inventory is final,
@@ -145,6 +163,11 @@ indexes; installed consumers do not perform this acquisition.
    wheel-only. Native build prerequisites belong to the release runner; consumer
    devices need no compiler or source build. Git packages build from clean
    exports of exact commits.
+   macOS payloads additionally inspect native loader commands before signing:
+   imports must use macOS system libraries or relocatable files inside the
+   payload. A build-runner Homebrew library is not an accepted consumer runtime
+   dependency. Optional runtime-discovered libraries still need native feature
+   acceptance; the load-command audit does not claim that coverage.
    Reusable `--wheel-cache` content is copied only after its hash matches the
    selected lock. No consumer or shared application environment is changed.
 
