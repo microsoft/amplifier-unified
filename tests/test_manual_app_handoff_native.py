@@ -83,7 +83,7 @@ def test_native_fixture_has_one_observation_deadline_not_nested_reconcile_timeou
     flow = ast.parse(inspect.getsource(fixture_module.controlled_flow))
     assert not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                    and node.func.attr in {'timeout', 'wait_for'} for node in ast.walk(flow))
-    assert 'await asyncio.wait_for(job.wait(), 600)' in inspect.getsource(fixture_module.contained)
+    assert 'await asyncio.wait_for(job.wait(), 900)' in inspect.getsource(fixture_module.contained)
     assert "assert result['status'] == 'succeeded'" in inspect.getsource(fixture_module.controlled_flow)
     assert "assert await handoff.verify_current(manager, full=True)" in inspect.getsource(fixture_module.controlled_flow)
 
