@@ -88,6 +88,7 @@ def main():
     parser.add_argument('--archive', type=Path, required=True)
     parser.add_argument('--archive-sha256', required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--verify-user-trust', action='store_true')
     args = parser.parse_args()
     if (sys.platform != 'darwin' or os.getuid() == 0
             or os.environ.get('GITHUB_ACTIONS') != 'true'
@@ -174,6 +175,10 @@ def main():
             restarted = invoke([launcher, 'service', 'restart', '--json'], 'restart')
             assert restarted['responding'] is True and pid() != initial_pid, 'Restart did not return a new authenticated process'
             assert hashlib.sha256(ca.read_bytes()).hexdigest() == identity, 'Restart changed TLS identity'
+            if args.verify_user_trust:
+                report['nativeUserTrust'] = invoke([sys.executable, '-B', '-I',
+                    Path(__file__).with_name('consumer_macos_trust.py'), '--home', root / 'app',
+                    '--output', output / 'native-user-trust'], 'native-user-trust')
             validate_bundle(root / 'bootstrap', expected_sha256=args.manifest_sha256, target=bundle['target'])
             report.update(ok=True, firstInstall=first['status'], repeatInstall=second['status'],
                           authenticatedHealth=health, restart='new process; same TLS identity',
