@@ -30,12 +30,15 @@ def flush_dns():
 
 
 @contextmanager
-def blocked_pypi(report):
+def blocked_pypi(report, *, owned_local_name=None):
     names = ('pypi.org', 'files.pythonhosted.org', 'pypi.python.org')
+    if owned_local_name is not None and not re.fullmatch(r'amplifier-[a-f0-9]{32}\.local', owned_local_name):
+        raise ValueError('Only this synthetic installation can receive a local fixture route')
+    mapped = (*names, *([owned_local_name] if owned_local_name else []))
     marker = 'consumer-qualification-' + uuid.uuid4().hex
     block = ('\n# BEGIN ' + marker + '\n'
-             + '127.0.0.1 ' + ' '.join(names) + '\n'
-             + '::1 ' + ' '.join(names) + '\n# END ' + marker + '\n')
+             + '127.0.0.1 ' + ' '.join(mapped) + '\n'
+             + '::1 ' + ' '.join(mapped) + '\n# END ' + marker + '\n')
     # Use the system interpreter only for the privileged, fixed-path fixture
     # operation. Product installation and service execution use packaged Python.
     edit = """import fcntl,json,sys
@@ -89,6 +92,7 @@ def main():
     parser.add_argument('--archive-sha256', required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--verify-user-trust', action='store_true')
+    parser.add_argument('--trust-route', choices=('native-lan', 'isolated-certificate'), default='native-lan')
     args = parser.parse_args()
     if (sys.platform != 'darwin' or os.getuid() == 0
             or os.environ.get('GITHUB_ACTIONS') != 'true'
@@ -176,9 +180,20 @@ def main():
             assert restarted['responding'] is True and pid() != initial_pid, 'Restart did not return a new authenticated process'
             assert hashlib.sha256(ca.read_bytes()).hexdigest() == identity, 'Restart changed TLS identity'
             if args.verify_user_trust:
-                report['nativeUserTrust'] = invoke([sys.executable, '-B', '-I',
+                trust_command = [sys.executable, '-B', '-I',
                     Path(__file__).with_name('consumer_macos_trust.py'), '--home', root / 'app',
-                    '--output', output / 'native-user-trust'], 'native-user-trust')
+                    '--output', output / 'native-user-trust']
+                report['trustRoute'] = args.trust_route
+                if args.trust_route == 'isolated-certificate':
+                    from amplifier_web.consumer_connection import export_connection
+                    from urllib.parse import urlsplit
+                    hostname = urlsplit(export_connection(root / 'app')['origin']).hostname
+                    local_route = {'scope': 'Synthetic loopback route for OS certificate acceptance only; no LAN discovery claim'}
+                    report['certificateFixtureRoute'] = local_route
+                    with blocked_pypi(local_route, owned_local_name=hostname):
+                        report['nativeUserTrust'] = invoke(trust_command, 'native-user-trust')
+                else:
+                    report['nativeUserTrust'] = invoke(trust_command, 'native-user-trust')
             validate_bundle(root / 'bootstrap', expected_sha256=args.manifest_sha256, target=bundle['target'])
             report.update(ok=True, firstInstall=first['status'], repeatInstall=second['status'],
                           authenticatedHealth=health, restart='new process; same TLS identity',

@@ -122,9 +122,17 @@ def _probe(value: dict) -> None:
     """Prove current reachability with the confirmed root, before changing trust."""
     origin = urlsplit(value["origin"])
     context = ssl.create_default_context(cadata=value["rootCertificate"])
-    with socket.create_connection((origin.hostname, origin.port), timeout=10) as connection:
-        with context.wrap_socket(connection, server_hostname=origin.hostname):
-            pass
+    try:
+        with socket.create_connection((origin.hostname, origin.port), timeout=10) as connection:
+            with context.wrap_socket(connection, server_hostname=origin.hostname):
+                pass
+    except ssl.SSLError as error:
+        raise RuntimeError("The connection does not match the host you chose. "
+                           "Get a fresh connection file from that host and try again.") from error
+    except OSError as error:
+        raise RuntimeError("This computer could not reach that Amplifier host. "
+                           "Check that both computers are online and on the same network, then try again. "
+                           "For another network, use the secure remote address shown on the host.") from error
 
 
 def install_browser_trust(value: dict, *, expected_digest: str) -> dict:

@@ -154,6 +154,22 @@ def test_failed_reachability_changes_no_os_trust(host, monkeypatch):
         connection.install_browser_trust(offer, expected_digest=connection.digest(offer))
 
 
+@pytest.mark.parametrize('failure,message', [
+    (connection.socket.gaierror(8, 'nodename nor servname provided'), 'could not reach'),
+    (ConnectionRefusedError('refused'), 'could not reach'),
+    (connection.ssl.SSLError('certificate verify failed'), 'does not match the host'),
+])
+def test_native_network_failure_gives_recovery_without_changing_trust(host, monkeypatch, failure, message):
+    _, offer = host
+    monkeypatch.setattr(connection.sys, 'platform', 'darwin')
+    def fail(*args, **kwargs):
+        raise failure
+    monkeypatch.setattr(connection.socket, 'create_connection', fail)
+    monkeypatch.setattr(connection.subprocess, 'run', lambda *a, **k: pytest.fail('Unreachable host must not change trust'))
+    with pytest.raises(RuntimeError, match=message):
+        connection.install_browser_trust(offer, expected_digest=connection.digest(offer))
+
+
 @pytest.mark.parametrize("outcome", ["added", "present", "declined", "blocked"])
 def test_windows_setup_preserves_operating_system_decision(host, monkeypatch, outcome):
     from amplifier_web import windows_trust

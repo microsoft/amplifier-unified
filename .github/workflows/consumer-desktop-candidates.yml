@@ -40,9 +40,10 @@ on:
         type: string
         default: ''
       verify_mac_user_trust:
-        description: Exercise ordinary user certificate import and exact cleanup on the disposable Mac
-        type: boolean
-        default: false
+        description: Separate ordinary LAN resolution from isolated OS certificate acceptance
+        type: choice
+        options: [none, native-lan, isolated-certificate]
+        default: none
       signed_host_source:
         description: Optional exact Mac signing producer revision
         type: string
@@ -206,7 +207,8 @@ jobs:
                           '--payload', str(payload), '--manifest-sha256', host['manifestSha256'],
                           '--archive', host['archive'], '--archive-sha256', host['sha256'],
                           '--output', str(output),
-                          *(['--verify-user-trust'] if os.environ['VERIFY_MAC_USER_TRUST'] == 'true' else [])], check=True)
+                          *(['--verify-user-trust', '--trust-route', os.environ['VERIFY_MAC_USER_TRUST']]
+                            if os.environ['VERIFY_MAC_USER_TRUST'] in {'native-lan', 'isolated-certificate'} else [])], check=True)
           PY
       - name: Verify distinct installed Mac payload update and readiness rollback offline
         if: runner.os == 'macOS' && inputs.baseline_host_run != ''
