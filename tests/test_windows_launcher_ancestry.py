@@ -207,6 +207,15 @@ def automatic_request(tree, monkeypatch):
     # Portable private-file stand-in; actual native ancestry is qualified by
     # the separately retained hosted helper trial.
     monkeypatch.setattr(refresh, "_WINDOWS", False)
+    def write_fixture(owner, path, raw):
+        # _WINDOWS selects this unit test's ordinary reader/lock setup. The
+        # production writer independently knows the real OS and must not be
+        # asked to make a Windows private file without an ownership root.
+        assert Path(owner) == tree.adapter.home
+        assert Path(path).parent == refresh._services(tree.adapter.home)
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(raw, encoding="utf-8")
+    monkeypatch.setattr(refresh, "_write", write_fixture)
     request = {"schema": 1, "id": "b" * 32, "status": "open",
                "registration": tree.adapter.registration,
                "target": {"version": "1.2.3", "revision": "c" * 40}}
