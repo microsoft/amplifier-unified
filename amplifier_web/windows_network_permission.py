@@ -77,7 +77,9 @@ foreach($expected in $request.plan.rules) {
   if($rows.Count -gt 1) { throw 'Network permission identity is ambiguous' }
   if($rows.Count -eq 1) {
     $facts=Facts $rows[0]
-    if(-not (Matches $facts $expected)) { throw 'An existing network permission changed; it was preserved' }
+    if($request.operation -ne 'inspect' -and -not (Matches $facts $expected)) {
+      throw 'An existing network permission changed; it was preserved'
+    }
     $found+=@($rows[0]);$observed+=@($facts)
   }
 }
@@ -276,6 +278,8 @@ def remove(root, *, consent=None):
     if any(prior[key] != selected[key] for key in ("installationId", "sid")):
         raise ValueError("The saved network permission belongs to another installation.")
     facts = _readback(prior)
+    if any(not any(_matches(row, rule) for rule in prior['rules']) for row in facts['rules']):
+        raise ValueError('An existing network permission changed; it was preserved.')
     if not facts["rules"]:
         _save(root, prior, "removed")
         return {"state": "removed"}

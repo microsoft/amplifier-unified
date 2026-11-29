@@ -59,6 +59,14 @@ def main():
             report['cleanup'] = {'rulesRemoved': not network._readback(selected)['rules']}
         except Exception as error:
             report['cleanup'] = {'rulesRemoved': False, 'error': str(error)[-1500:]}
+            # These random, fixture-created identities never belong to a real
+            # installation. Record the canonical refusal, then reclaim only
+            # the exact names whose absence was proved before this test.
+            names = [row['name'] for row in selected['rules']]
+            script = "$ErrorActionPreference='Stop'; foreach($name in @(" + ','.join("'" + name + "'" for name in names) + ")) {Get-NetFirewallRule -PolicyStore PersistentStore -Name $name -ErrorAction SilentlyContinue | Remove-NetFirewallRule}"
+            cleanup = subprocess.run([_powershell(), '-NoProfile', '-NonInteractive', '-Command', script], capture_output=True)
+            report['fixtureCleanup'] = {'returnCode': cleanup.returncode,
+                                        'rulesRemoved': not network._readback(selected)['rules']}
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2) + '\n')
     assert report['cleanup']['rulesRemoved']
