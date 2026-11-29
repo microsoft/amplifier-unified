@@ -29,6 +29,27 @@ def _host_validator():
     return stage_archive
 
 
+def _embed_windows_setup(directory: Path, archive: Path, destination: Path, bundle: dict,
+                         archive_sha256: str, manifest_sha256: str) -> dict:
+    """Reuse the canonical native setup producer and its complete receipt."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import windows_consumer_release as native
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("The selected native setup build must be a directory.")
+    native.verify_packaged(directory, archive, bundle["source"], bundle["version"],
+                          archive_sha256=archive_sha256, manifest_sha256=manifest_sha256)
+    report = json.loads((directory / native.REPORT).read_bytes())
+    asset = report["exe"]
+    staged = destination / "Setup.exe"
+    shutil.copyfile(directory / asset["name"], staged)
+    if staged.stat().st_size != asset["bytes"] or hashlib.sha256(staged.read_bytes()).hexdigest() != asset["sha256"]:
+        raise ValueError("The native setup changed during composition.")
+    selection = {"schema_version": 1, "asset_name": asset["name"], "version": bundle["version"],
+                 "source": bundle["source"], "sha256": asset["sha256"], "bytes": asset["bytes"]}
+    (destination / "setup.json").write_text(json.dumps(selection, indent=2) + "\n", encoding="utf-8")
+    return selection
+
+
 def _relative(value: object) -> PurePosixPath:
     if not isinstance(value, str) or not value or "\\" in value or ":" in value:
         raise ValueError("Native client entrypoint must be a relative POSIX path.")
@@ -99,7 +120,8 @@ def _validate_client_tree(root: Path, *, mac: bool) -> None:
 
 
 def compose(client: Path, client_manifest: Path, host_archive: Path, output: Path, *, target: str,
-            expected_host_sha256: str, expected_archive_sha256: str, kind: str = "desktop") -> dict:
+            expected_host_sha256: str, expected_archive_sha256: str, kind: str = "desktop",
+            windows_setup: Path | None = None) -> dict:
     """Create a fresh staging directory, retaining the host payload byte-for-byte.
 
     The client build provides schema_version/product/version/source/targets and
@@ -116,6 +138,10 @@ def compose(client: Path, client_manifest: Path, host_archive: Path, output: Pat
         raise ValueError("The selected host archive must be a regular file.")
     mac = target.startswith("darwin-")
     _validate_client_tree(client, mac=mac)
+    if not mac and (target != "windows-x86_64" or windows_setup is None):
+        raise ValueError("A full Windows package needs the selected x64 native host setup build.")
+    if mac and windows_setup is not None:
+        raise ValueError("Windows host setup cannot be included in a Mac package.")
     entrypoint = client.joinpath(*_relative(metadata["entrypoint"]).parts)
     if not entrypoint.is_file():
         raise ValueError("Native client entrypoint is missing.")
@@ -158,6 +184,10 @@ def compose(client: Path, client_manifest: Path, host_archive: Path, output: Pat
                     "archive_sha256": expected_archive_sha256, "manifest_sha256": expected_host_sha256}
         (staged_archive.parent / "delivery.json").write_text(json.dumps(delivery, indent=2) + "\n")
         (staged_archive.parent / "host.manifest.json").write_bytes(original_bytes)
+        setup = None
+        if windows_setup is not None:
+            setup = _embed_windows_setup(Path(windows_setup), host_archive, staged_archive.parent,
+                                         bundle, expected_archive_sha256, expected_host_sha256)
         receipt = {
             "schema_version": 1,
             "product": "amplifier-host-installer" if kind == "host-setup" else "amplifier-desktop",
@@ -173,6 +203,8 @@ def compose(client: Path, client_manifest: Path, host_archive: Path, output: Pat
             "stage": "unsigned",
             "signing_required_after_composition": True,
         }
+        if setup is not None:
+            receipt["host_setup"] = setup
         (stage / "desktop.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         if output.exists() or output.is_symlink():
             raise ValueError("Desktop output appeared during composition.")
@@ -195,10 +227,12 @@ def main() -> None:
     parser.add_argument("--host-manifest-sha256", required=True,
                         help="Expected bundle.json SHA256 from the selected host release")
     parser.add_argument("--host-archive-sha256", required=True, help="Selected standalone archive SHA256")
+    parser.add_argument("--windows-setup", type=Path, help="Exact canonical build-packaged output directory for Windows")
     args = parser.parse_args()
     try:
         receipt = compose(args.client, args.client_manifest, args.host_archive, args.output, target=args.target,
                           kind=args.kind,
+                          windows_setup=args.windows_setup,
                           expected_host_sha256=args.host_manifest_sha256,
                           expected_archive_sha256=args.host_archive_sha256)
     except (ValueError, OSError, KeyError) as exc:

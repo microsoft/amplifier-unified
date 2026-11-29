@@ -9,6 +9,7 @@ from pathlib import Path
 import zipfile
 
 import pytest
+from test_windows_packaged_release import built  # canonical producer receipt fixture
 
 
 spec = importlib.util.spec_from_file_location(
@@ -76,7 +77,7 @@ def write_archive(args, host):
     args["expected_host_sha256"] = digest((host / "bundle.json").read_bytes())
 
 
-@pytest.mark.parametrize("target", ["darwin-aarch64", "darwin-x86_64", "windows-x86_64", "windows-aarch64"])
+@pytest.mark.parametrize("target", ["darwin-aarch64", "darwin-x86_64"])
 def test_host_embedded_unchanged_and_receipt_requires_later_signing(tmp_path, target):
     args = make_inputs(tmp_path, target)
     receipt = desktop.compose(**args)
@@ -251,4 +252,48 @@ def test_full_client_cannot_be_presented_as_a_standalone_host_installer(tmp_path
     args = make_inputs(tmp_path, target)
     with pytest.raises(ValueError):
         desktop.compose(**args, kind="host-setup")
+    assert not args["output"].exists()
+
+
+def windows_inputs(tmp_path, built):
+    directory, archive, report, _, _ = built
+    args = make_inputs(tmp_path / "desktop-inputs", "windows-x86_64")
+    args.update(host_archive=archive, windows_setup=directory,
+                output=tmp_path.parent / (tmp_path.name + "-desktop-output"),
+                expected_archive_sha256=report["archiveSha256"], expected_host_sha256=report["manifestSha256"])
+    return args
+
+
+def test_full_windows_package_reuses_verified_native_setup_and_original_archive(tmp_path, built):
+    args = windows_inputs(tmp_path, built)
+    receipt = desktop.compose(**args)
+    support = args["output"] / "Amplifier/support/host"
+    directory, archive, report, _, _ = built
+    assert (support / "host.zip").read_bytes() == archive.read_bytes()
+    assert (support / "Setup.exe").read_bytes() == (directory / report["exe"]["name"]).read_bytes()
+    setup = json.loads((support / "setup.json").read_bytes())
+    assert setup == receipt["host_setup"]
+    assert setup["asset_name"] == report["exe"]["name"]
+    assert setup["source"] == receipt["host"]["source"]
+    assert receipt["stage"] == "unsigned"
+
+
+@pytest.mark.parametrize("change", ["setup", "plan", "archive", "source"])
+def test_windows_composition_rejects_changed_or_unrelated_native_setup(tmp_path, built, change):
+    args = windows_inputs(tmp_path, built)
+    directory, archive, report, save, _ = built
+    if change == "setup": (directory / report["exe"]["name"]).write_bytes(b"MZchanged")
+    elif change == "plan": (directory / "windows-consumer-plan.json").write_text("{}")
+    elif change == "archive": archive.write_bytes(archive.read_bytes() + b"changed")
+    else: report["source"] = "c" * 40; save()
+    with pytest.raises((ValueError, KeyError)):
+        desktop.compose(**args)
+    assert not args["output"].exists()
+
+
+@pytest.mark.parametrize("target", ["windows-x86_64", "windows-aarch64"])
+def test_windows_host_zip_alone_is_not_a_full_native_installation(tmp_path, target):
+    args = make_inputs(tmp_path, target)
+    with pytest.raises(ValueError, match="native host setup"):
+        desktop.compose(**args)
     assert not args["output"].exists()
