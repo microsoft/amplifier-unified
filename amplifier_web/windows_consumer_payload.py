@@ -257,6 +257,11 @@ def main(argv=None):
         operation = observe_installed if arguments == ["--consumer-setup-observe"] else start_installed
         print(json.dumps(asyncio.run(operation(root)), sort_keys=True))
         return
+    if arguments == ["--consumer-network-permission"]:
+        from .windows_network_permission import request
+        from .windows_installation import owner_notice
+        print(json.dumps(request(root, repair=True, confirm=lambda text: owner_notice(text, confirm=True))))
+        return
     for index, argument in enumerate(arguments):
         if argument == "--data-dir" and (index + 1 >= len(arguments) or Path(arguments[index + 1]) != root / "app"):
             raise ValueError("This command belongs to another data folder.")

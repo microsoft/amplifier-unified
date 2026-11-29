@@ -4,6 +4,15 @@ Status: implementation design and qualification record. The README offers the
 consumer setup file for Windows 11 as an unsigned preview. This document is
 **not a native Windows support claim**.
 
+The complete-payload consumer installer adds the optional, OS-consented
+[network-permission contract](consumer-installation.md#windows-network-permission).
+Its fixed firewall operation is the narrow exception to older blanket
+no-elevation statements below. Setup, scheduled host, updates, certificate trust
+and user files keep their existing per-user authority. Refusing network consent
+must not prevent local use; no component changes global network policy or
+overrides an existing block. Native packet/UAC qualification is independent of
+the existing local installer and service qualification.
+
 ## Consumer lifecycle completion
 
 ### Windows app username and password

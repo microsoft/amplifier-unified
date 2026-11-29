@@ -103,6 +103,38 @@ An isolated Wi-Fi network or firewall can prevent direct reachability; the UI
 must detect that accurately and offer supported remote-access choices rather than
 pretend discovery makes the network reachable.
 
+### Windows network permission
+
+Consumer setup offers one optional Windows-owned administrator confirmation to
+allow access from other devices. This narrowly supersedes earlier Windows design
+statements that prohibited every elevation request: installing the app, its
+service and user data remains non-elevated and per-user. The isolated permission
+operation changes only the exact recorded inbound rules; it never changes the
+machine's network profiles, execution policy, firewall enablement or existing
+user/managed block rules. Declining keeps local use available and is remembered.
+The Start-menu status entry offers an explicit review action for a later change.
+
+The rules bind this installation's saved HTTPS port and Windows user SID, rather
+than a changing application-generation executable. LAN scope is `LocalSubnet`
+on all Windows profiles, including Public Wi-Fi; the native explanation says so.
+A separate HTTPS rule permits the standard Tailscale IPv4/IPv6 source ranges,
+while the Tailscale owner still decides eligible actual routes and certificate
+names. Discovery permits only UDP5353 from `LocalSubnet` for that same user.
+No stable address, interface name or per-update consent is required. A port rule
+does not reserve a port: another process belonging to the same user could reuse
+it while Amplifier is stopped. Actual task/listener ownership and authenticated
+local HTTPS are checked before requesting permission.
+
+Private receipts bind the exact rules and outcomes. Readback uses both persistent
+and active Windows policy, including the SID filter. Existing changed rules are
+preserved; an indeterminate operation is inspected on subsequent starts, not
+repeated automatically. A changed saved port needs explicit removal/review of
+its old rule. Uninstall removes only those exact rules through Windows consent;
+if Windows retains them, the installation and its receipt remain for recovery.
+Rule readback is not evidence that a remote packet can arrive. Hosted native
+policy checks, actual cross-account filtering, UAC interaction and real-device
+LAN/Tailscale reachability remain separate qualification evidence.
+
 Existing draft Unified #2525 / client #126 supply useful installation identity,
 pairing and route verification. Their peer listener is Linux IPv4, uses an exact
 saved interface/address and serves peer APIs, not the PWA. Their manual temporary

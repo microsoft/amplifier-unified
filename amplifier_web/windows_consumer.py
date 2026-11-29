@@ -312,6 +312,19 @@ async def _start(root, value, open_browser, progress):
             result = await prepare_background(root, launcher, env, identity=identity, progress=progress,
                                               **({"network": network} if network else {}))
     if open_browser:
+        if value.get("kind") == "windows-consumer-packaged":
+            from . import windows_network_permission
+            try:
+                result["networkPermission"] = await asyncio.to_thread(
+                    windows_network_permission.request, root,
+                    confirm=lambda text: owner_notice(text, confirm=True))
+            except (OSError, ValueError, RuntimeError, TimeoutError):
+                # Local readiness remains real even when Windows cannot grant
+                # network access. Do not restart/reinstall a healthy local host.
+                result["networkPermission"] = {"state": "review-needed", "permissionVerified": False}
+            if result["networkPermission"].get("permissionVerified") is not True:
+                owner_notice("Amplifier is ready on this PC. Access from other devices was not enabled. "
+                             "To review it later, open Amplifier status from the Start menu.")
         # Never silently import a CA or tell a user to bypass a browser warning.
         from . import browser_entry
         from .deployment import load_server_config
@@ -655,7 +668,7 @@ def _certificate_left(certificate, trust):
             + " Each works only for Amplifier on this PC.")
 
 
-async def _uninstall(root):
+async def _uninstall(root, *, packaged=False):
     """Stop the app and remove its sign-in task first; remove the Windows entries last.
 
     A failed step leaves every entry that the person needs to open, stop or
@@ -758,6 +771,14 @@ async def _uninstall(root):
             "Select No to keep Amplifier installed. Uninstall again when the work has finished.",
             confirm=True):
         return unchanged
+    if packaged:
+        from . import windows_network_permission
+        permission = await asyncio.to_thread(windows_network_permission.remove, root)
+        if permission["state"] not in {"removed", "absent"}:
+            owner_notice("Windows kept Amplifier's network permission. Amplifier remains installed so that "
+                         "you can review or remove that permission. Try uninstall again when you are ready.")
+            return {"ok": False, "operation": "uninstall", "networkPermission": permission,
+                    "userDataRetained": True, "installationFilesRetained": True}
     if delete:
         return await _delete(root, certificate, resumed=resumed)
 
@@ -960,12 +981,20 @@ async def maintenance(root, operation):
                 entry = result.get("entry")
                 owner_notice(entry_notice("status", entry["name"], entry["retry"]) if entry
                              else result["message"])
+            if value.get("kind") == "windows-consumer-packaged":
+                from . import windows_network_permission
+                result["networkPermission"] = await asyncio.to_thread(windows_network_permission.observe, checked)
+                if (sys.stdout is None and result.get("ok") is True
+                        and result["networkPermission"].get("permissionVerified") is not True
+                        and owner_notice("Review access to Amplifier from your other devices?", confirm=True)):
+                    result["networkPermission"] = await asyncio.to_thread(windows_network_permission.request, checked,
+                        confirm=lambda text: owner_notice(text, confirm=True), repair=True)
             return result
         if operation == "uninstall":
             # The installation is checked. A step or a question of the uninstall that fails leaves it as
             # `Unfinished`, with its own text. Any other failure in it has no name of its own.
             step = "uninstall"
-            return await _uninstall(checked)
+            return await _uninstall(checked, **({"packaged": True} if value.get("kind") == "windows-consumer-packaged" else {}))
         if not owner_notice("Stop Amplifier's background app?", confirm=True):
             return {"ok": True, "cancelled": True}
         await asyncio.to_thread(command, "stop", checked / "app")
