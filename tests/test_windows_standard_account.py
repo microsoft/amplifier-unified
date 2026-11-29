@@ -2137,7 +2137,7 @@ def test_the_jobs_time_limit_holds_every_step_and_the_run_step_holds_its_phases(
     source = FIXTURE.read_text(encoding="utf-8")
     run = source[source.index("def run():"):source.index("PROFILE = ")]
     phases = [int(minutes) for minutes in re.findall(r"timeout=(\d+) \* 60\)", run)]
-    assert phases == [40, 15, 8]
+    assert phases == [40, 30, 15, 8]  # Includes the new selected maintenance phase.
     # Beside the phases: two sign-ins (3 minutes each at most) and the sign-out (3 minutes at most).
     assert sum(phases) + 2 * 3 + 3 <= int(job["steps"][-3]["timeout-minutes"])
 

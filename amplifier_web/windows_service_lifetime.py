@@ -17,6 +17,7 @@ LOCK = "task-lifetime.lock"
 LIMIT = 4096
 WINDOW = 6 * 60 * 60
 STARTS = 3
+MAINTENANCE_PROTOCOL = 1
 SELECTED = False  # Only controlled fixtures select D+ until native acceptance.
 STOPPED = "Amplifier is stopped by you. Use Amplifier's Start to start it again."
 BUDGET = "Amplifier paused after three automatic starts in six hours. Use Amplifier's Start to try again."
@@ -155,20 +156,42 @@ def status(spec):
         return UNREADABLE
 
 
-def hold_reason(spec, *, handoff=None):
+def capture(spec):
+    """Capture current choice, never turn maintenance into owner Start."""
+    if not enrolled(spec):
+        return None
+    with store(spec, writing=False) as pinned:
+        value = read(pinned, spec)
+        return value["intent"] if not value["stopped"] else ""
+
+
+def protocol(prefix):
+    """Read a capability without importing code from another installation."""
+    import ast
+    from .windows_launcher_files import _site
+    site, _ = _site(prefix)
+    tree = ast.parse((site / "amplifier_web/windows_service_lifetime.py").read_text(encoding="utf-8"))
+    return any(isinstance(n, ast.Assign) and any(isinstance(t, ast.Name)
+        and t.id == "MAINTENANCE_PROTOCOL" for t in n.targets)
+        and isinstance(n.value, ast.Constant) and n.value.value == MAINTENANCE_PROTOCOL for n in tree.body)
+
+
+def hold_reason(spec, *, handoff=None, refresh=None):
     """Existing owners keep repair authority. A fresh launcher cannot replay it."""
     from .windows_app_recovery import read as app_recovery
     recovery = app_recovery(spec)
     if recovery and recovery["status"] in {"prepared", "restoring", "restored"}:
         # Only the same supervisor's exact handoff may finish its own restore.
-        if (handoff is None or recovery["restart"] != handoff
-                or recovery["status"] == "restoring"):
+        if (handoff is None or recovery["restart"] != handoff or recovery["status"] == "restoring"
+                or recovery.get("ownerIntent") != capture(spec)):
             return "Amplifier is finishing an update."
-    from .windows_launcher_refresh import unfinished, read_json, REQUEST
-    if unfinished(spec.data_dir) is not None:
-        return "Amplifier is finishing a launcher update."
+    from .windows_launcher_refresh import unfinished, read_json, REQUEST, resume_current
+    journal = unfinished(spec.data_dir)
     request = read_json(spec.data_dir, REQUEST)
-    if request and request.get("status") == "open":
+    permitted = refresh is not None and resume_current(spec, refresh)
+    if journal is not None and not permitted:
+        return "Amplifier is finishing a launcher update."
+    if request and request.get("status") == "open" and not permitted:
         return "Amplifier is finishing a launcher update."
     from .windows_files import address, directory
     from .windows_uninstall import JOURNAL
@@ -181,12 +204,13 @@ def hold_reason(spec, *, handoff=None):
     return "Amplifier is being removed."
 
 
-def admit(spec, *, reserve=True, expected=None, handoff=None):
+def admit(spec, *, reserve=True, expected=None, handoff=None, refresh=None):
     """Read a paused tick without a lock write. Recheck under lock before reserve."""
     try:
         if not enrolled(spec):
             return None
-        held = hold_reason(spec, handoff=handoff)
+        held = hold_reason(spec, **({"handoff": handoff, "refresh": refresh}
+                                  if refresh is not None else {"handoff": handoff}))
         if held:
             raise Paused(held)
         with store(spec, writing=False) as pinned:

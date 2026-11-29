@@ -32,6 +32,8 @@ on:
       - tests/fixtures/windows_lifetime_cost.py
       - tests/fixtures/windows_scheduler_rights.py
       - tests/fixtures/windows_recovery_removal.py
+      - tests/fixtures/windows_maintenance_native.py
+      - tests/fixtures/windows_selected_maintenance.py
       - amplifier_web/windows_recovery_task.py
       - tests/test_windows_standard_account.py
       - tests/fixtures/windows_start_again_native.py
@@ -63,7 +65,7 @@ jobs:
   windows-standard-account:
     name: Consumer journey as a standard user
     runs-on: windows-latest
-    timeout-minutes: 115
+    timeout-minutes: 155
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUTF8: '1'
@@ -94,7 +96,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Preparation failed; inspect preparation.json.' }
       # A failed step fails the job. Nothing here can skip.
       - name: Create a standard user, sign it in, and run the journey as that user
-        timeout-minutes: 75
+        timeout-minutes: 115
         shell: pwsh
         run: |
           python -I -B tests/fixtures/windows_standard_account_native.py run

@@ -4,6 +4,7 @@ on:
     paths:
       - amplifier_web/windows_recovery_task.py
       - tests/test_windows_recovery_task.py
+      - tests/test_windows_recovery_resume.py
       - .github/workflows/windows-recovery-task.yml
 permissions:
   contents: read
@@ -23,4 +24,4 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install pytest
-      - run: python -B -m pytest -q -p no:cacheprovider tests/test_windows_recovery_task.py
+      - run: python -B -m pytest -q -p no:cacheprovider tests/test_windows_recovery_task.py tests/test_windows_recovery_resume.py

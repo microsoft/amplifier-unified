@@ -657,6 +657,11 @@ def command(name: str, data_dir=None, *, internal=False):
     if spec is None:
         raise WindowsServiceError("Amplifier Unified's owner-logon task is not installed.")
     intent = None
+    if internal and name in {"start", "restart"}:
+        from .windows_service_lifetime import capture
+        intent = capture(spec)
+        if intent == "":
+            return  # Maintenance cannot clear a saved Stop, even while down.
     if not internal:
         if name in {"start", "restart"}:
             intent = _owner_choice(spec, stop=False,
@@ -817,9 +822,13 @@ def _run(encoded: str) -> None:
     os.environ["AMPLIFIER_WEB_HOME"] = spec.data_dir
     os.environ.update(spec.launch_roots)
     os.chdir(spec.workspace)
-    from .windows_service_lifetime import admit, Paused
+    from .windows_service_lifetime import admit, Paused, SELECTED
+    refresh = None
     try:
-        intent = admit(spec, reserve=False)
+        if SELECTED:
+            from .windows_launcher_refresh import claim_resume
+            refresh = claim_resume(spec)
+        intent = admit(spec, reserve=False, **({"refresh": refresh} if refresh else {}))
     except Paused:
         # Stop and the rolling allowance are choices, not new app failures.
         raise SystemExit(0) from None
@@ -828,7 +837,8 @@ def _run(encoded: str) -> None:
         contain_current_host()
         started = time.time()
         try:
-            code = _supervise(spec, intent=intent) if intent is not None else _supervise(spec)
+            code = (_supervise(spec, intent=intent, **({"refresh": refresh} if refresh else {}))
+                    if intent is not None else _supervise(spec))
             if code:
                 # The host ended with an error. Keep its own saved reason if it
                 # wrote one; otherwise save this general one for the status command.
@@ -859,7 +869,10 @@ def _launch_python(spec):
     """Select only this installation's canonical verified app generation."""
     from .application_generations import active, bootstrap_identity, verify_candidate
     bootstrap = Path(spec.python).parent.parent
+    from .windows_service_lifetime import enrolled, protocol
     target = active(spec.data_dir)
+    if enrolled(spec) and not protocol(target["prefix"] if target else bootstrap):
+        raise WindowsServiceError("This app version cannot keep your Stop choice. Amplifier was not started.")
     if target is None:
         return spec.python, None
     if target.get("bootstrap") != bootstrap_identity(bootstrap):
@@ -871,21 +884,22 @@ def _launch_python(spec):
     return str(python), target
 
 
-def _supervise(spec, *, intent=None):
+def _supervise(spec, *, intent=None, refresh=None):
     """Scheduler owns one stable launcher; each app host has its own run.
 
     This is not a detached restart helper. The launcher remains within the
     owner's Scheduler lifetime and waits for each exact child to exit. A normal
     close stops here. Only an exact private restart receipt selects another app.
     """
-    return asyncio.run(_supervise_owned(spec, intent=intent))
+    return asyncio.run(_supervise_owned(spec, intent=intent, **({"refresh": refresh} if refresh else {})))
 
 
-async def _supervise_owned(spec, *, intent=None):
+async def _supervise_owned(spec, *, intent=None, refresh=None):
     from .windows_task_runtime import read_restart, stop_requested, RESTART_EXIT
     requested = None
     restart = None
     stop_runs = ()
+    restored_handoff = None
     def stopped():
         from .windows_service_lifetime import allowed
         return (not allowed(spec, intent)
@@ -909,7 +923,7 @@ async def _supervise_owned(spec, *, intent=None):
             await asyncio.to_thread(restore, spec, restart)
             if stopped():
                 return 0
-            requested = restart = None
+            restored_handoff, requested, restart = restart, None, None
             continue
         if requested is not None:
             if stopped():
@@ -923,7 +937,9 @@ async def _supervise_owned(spec, *, intent=None):
             return 0
         record, code, failed_start = await _launch_owned_host(
             spec, python, restart, stop_runs=stop_runs,
-            **({"intent": intent} if intent is not None else {}))
+            **({"intent": intent, **({"refresh": refresh} if refresh else {}),
+                **({"handoff": restored_handoff} if restored_handoff else {})}
+               if intent is not None else {}))
         if code != RESTART_EXIT:
             if failed_start and requested is not None:
                 if record:
@@ -934,7 +950,7 @@ async def _supervise_owned(spec, *, intent=None):
                 await asyncio.to_thread(restore, spec, restart)
                 if stopped():
                     return 0
-                requested = restart = None
+                restored_handoff, requested, restart = restart, None, None
                 continue
             return code
         request = read_restart(spec)
@@ -943,8 +959,17 @@ async def _supervise_owned(spec, *, intent=None):
             raise WindowsServiceError("No exact completed host restart was recorded.")
         if stop_requested(spec, record):
             return 0
+        from .windows_service_lifetime import SELECTED, enrolled, capture
+        if SELECTED and enrolled(spec):
+            from .windows_app_recovery import read as recovery_read
+            saved = recovery_read(spec) or {}
+            captured = saved.get("ownerIntent")
+            if not captured or capture(spec) != captured:
+                return 0
+            intent = captured  # Enrollment may have occurred after outer start.
         requested = request["target"]
         restart = request
+        restored_handoff = None
         # A new accepted restart starts a fresh handoff. During its recovery,
         # retain both the old host and any failed successor as Stop targets.
         stop_runs = (record,)
@@ -952,7 +977,7 @@ async def _supervise_owned(spec, *, intent=None):
             raise WindowsServiceError("The host requested its unchanged application generation.")
 
 
-async def _launch_owned_host(spec, python, restart, *, stop_runs=(), intent=None):
+async def _launch_owned_host(spec, python, restart, *, stop_runs=(), intent=None, refresh=None, handoff=None):
     """Reuse the canonical launch guard, including pre-identity tree settlement."""
     from .windows_jobs import WindowsOwnedProcess
     from . import windows_task_runtime as runtime
@@ -966,7 +991,8 @@ async def _launch_owned_host(spec, python, restart, *, stop_runs=(), intent=None
         try:
             # One reservation owner, immediately before each actual app child.
             # The outer launcher and the periodic checker never spend another.
-            admit(spec, expected=intent, handoff=restart)
+            admit(spec, expected=intent, handoff=handoff or restart,
+                  **({"refresh": refresh} if refresh else {}))
         except Paused:
             return None, 0, False
     owner = await WindowsOwnedProcess.start(
@@ -1115,6 +1141,8 @@ def _serve_host(spec, *, intent=None):
     from . import cli
     prepare_environment()
     runner = Runner(spec)
+    if not allowed(spec, intent):
+        return 0  # Stop during imports: do not enter the serving CLI.
     with PrivateLog(spec) as log, redirect_stdout(log), redirect_stderr(log):
         print("Windowless console for child programs: " + console["status"] + "".join(
             f" {key}={value}" for key, value in console.items()

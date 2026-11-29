@@ -5068,6 +5068,32 @@ does not replace F's fully enrolled in-flight tick acceptance. Internal
 refresh/update resumes, finishing their holds, native repair/status and the
 full old-install recovery journey are later D2/E/F work. Do not enable D1 alone.
 
+**Slice D2: maintenance resume (still off).** App-recovery records and the
+existing launcher-refresh request/journal retain the intent captured before the
+stop. No maintenance path restores the choice record or calls an owner Start.
+Internal service starts recheck that choice even while down. App successors and
+rollback retain the exact in-process handoff for admission; a fresh outer start
+does not acquire that authority. An enrolled app version must carry the
+maintenance protocol before it can be launched as a successor or rollback.
+
+A refresh owner can arm one main entry in its existing request or journal. The
+entry claims it once under the choice lock and records its exact native process
+identity. The claim names the current launcher and qualified app binding. Only
+that claimed launcher can use it at the child gate while the matching refresh
+hold remains. A timer neither arms nor claims it; its ordinary admission stays
+held. Stop or a new owner choice invalidates the captured intent. A cut before
+claim leaves the claim available for the same saved operation, not a fresh
+owner decision. A cut after claim needs the existing refresh recovery owner to
+reconcile and arm again. No separate resume journal or main-task XML is added.
+
+The standard-user fixture uses a local test wheel stamped with a distinct
+fixture revision, a test-only selection input and local artifact acquisition.
+The real update stage/activate functions, task transport, app acknowledgement,
+normal refresh installer, binding and health checks remain. Automatic enrollment
+is held out for F; this case seeds its explicit fixture enrollment. It is not a
+test of adoption from an old installation or of Windows 11 presentation.
+E's native repair/status and F's full installed recovery remain later work.
+
 **D+ two-task mechanisms (hosted standard user, November 28, 2026).**
 The maintained standard-account job runs two random exact-name synthetic tasks,
 not the installation's task. In run
