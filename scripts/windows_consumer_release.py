@@ -23,6 +23,7 @@ from windows_bootstrap_native import consumer_plan, prepare, sources
 REPORT = "windows-consumer-release.json"
 PLAN = "windows-consumer-plan.json"
 SUMS = "WINDOWS_SHA256SUMS"
+COMMAND_SOURCE = "build-command/ConsumerCommand.cs"
 # The same setup bytes under a name without a version, so that one link always
 # gives the current file: releases/latest/download/<STABLE>. It is a copy, not
 # another build: it still embeds exactly its own release's plan.
@@ -55,6 +56,18 @@ print(json.dumps({'python':platform.python_version(),'graph':graph,'payloadVerif
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def command_source(script_dir):
+    """One compiler input regardless of the checkout's newline convention."""
+    return (Path(script_dir) / "windows_consumer_command.cs").read_text(encoding="utf-8").encode("utf-8")
+
+
+def stage_command_source(script_dir, output):
+    path = Path(output) / COMMAND_SOURCE
+    path.parent.mkdir()
+    path.write_bytes(command_source(script_dir))
+    return path
 
 
 def names(version):
@@ -147,8 +160,9 @@ def build_packaged(archive, revision, version, output, *, archive_sha256, manife
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     script_dir = Path(__file__).resolve().parent
     command = output / "amplifier-unified.exe"
+    command_input = stage_command_source(script_dir, output)
     subprocess.run([str(compiler), "/nologo", "/target:exe", "/platform:x64", "/optimize+",
-                    "/out:" + str(command), str(script_dir / "windows_consumer_command.cs")],
+                    "/out:" + str(command), str(command_input)],
                    capture_output=True, text=True, timeout=120, check=True,
                    creationflags=subprocess.CREATE_NO_WINDOW)
     from amplifier_web.windows_consumer_payload import MAX_LAUNCHER_BYTES
@@ -191,7 +205,7 @@ print(json.dumps(result))
     report = {"schema": 2, "kind": "windows-consumer-packaged", "source": revision, "version": version,
               "archiveSha256": archive_sha256, "manifestSha256": manifest_sha256,
               "planSha256": sha(output / PLAN), "buildInputs": inputs["sources"],
-              "commandSourceSha256": sha(script_dir / "windows_consumer_command.cs"),
+              "commandSourceSha256": sha(command_input),
               "commandSha256": sha(command), "qualification": qualification,
               "exe": {"name": executable.name, "bytes": executable.stat().st_size, "sha256": sha(executable)},
               "installedPayloadVerified": True, "signed": False, "publicAcceptance": False}
@@ -247,10 +261,13 @@ def verify_packaged(directory, archive, revision, version, *, archive_sha256, ma
                 "name": "amplifier-unified", "version": version, "url": "https://github.com/microsoft/amplifier-unified", "revision": revision}]):
         raise ValueError("The native setup qualification differs from the selected host.")
     command = directory / "amplifier-unified.exe"
+    command_input = directory / COMMAND_SOURCE
     from amplifier_web.windows_consumer_payload import MAX_LAUNCHER_BYTES
     if (command.is_symlink() or not 0 < command.stat().st_size <= MAX_LAUNCHER_BYTES
             or sha(command) != report["commandSha256"]
-            or sha(script_dir / "windows_consumer_command.cs") != report["commandSourceSha256"]):
+            or command_input.is_symlink() or command_input.parent.is_symlink()
+            or command_input.read_bytes() != command_source(script_dir)
+            or sha(command_input) != report["commandSourceSha256"]):
         raise ValueError("The native command differs from its selected build.")
     inputs = sources(script_dir, consumer=plan, command=command.read_bytes())
     if report["buildInputs"] != {name: {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}

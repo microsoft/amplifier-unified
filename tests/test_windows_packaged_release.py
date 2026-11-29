@@ -33,6 +33,7 @@ def built(tmp_path):
     directory.mkdir()
     command = directory / 'amplifier-unified.exe'
     command.write_bytes(b'MZfixture compiled command')
+    command_input = release.stage_command_source(SCRIPTS, directory)
     plan = dict(schema=2, kind='windows-consumer-packaged', source=revision, version=version,
                 delivery=delivery, bytes=archive.stat().st_size)
     (directory / release.PLAN).write_bytes(consumer_plan(plan))
@@ -48,7 +49,7 @@ def built(tmp_path):
     report = dict(schema=2, kind=plan['kind'], source=revision, version=version,
                   archiveSha256=delivery['sha256'], manifestSha256=delivery['manifestSha256'],
                   planSha256=release.sha(directory / release.PLAN),
-                  commandSourceSha256=release.sha(SCRIPTS / 'windows_consumer_command.cs'),
+                  commandSourceSha256=release.sha(command_input),
                   commandSha256=release.sha(command), qualification=qualification,
                   exe=dict(name=executable.name, bytes=executable.stat().st_size, sha256=release.sha(executable)),
                   buildInputs={name: dict(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest()) for name, raw in inputs.items()},
@@ -109,7 +110,7 @@ def test_verification_canonicalizes_temporary_parent_before_extracting(built, tm
     assert not list(canonical.iterdir())
 
 
-@pytest.mark.parametrize('change', ['archive', 'manifest', 'probe', 'features', 'graph', 'compiler', 'command', 'setup', 'stable', 'claim'])
+@pytest.mark.parametrize('change', ['archive', 'manifest', 'probe', 'features', 'graph', 'compiler', 'command', 'command-source', 'setup', 'stable', 'claim'])
 def test_changed_native_build_is_rejected_even_with_regenerated_checksums(built, change):
     directory, archive, report, save, verify = built
     if change == 'archive': archive.write_bytes(archive.read_bytes() + b'changed')
@@ -119,9 +120,38 @@ def test_changed_native_build_is_rejected_even_with_regenerated_checksums(built,
     elif change == 'graph': report['qualification']['componentGraph'][0]['revision'] = 'b' * 40
     elif change == 'compiler': report['buildInputs'] = {}
     elif change == 'command': (directory / 'amplifier-unified.exe').write_bytes(b'MZchanged')
+    elif change == 'command-source':
+        source = directory / release.COMMAND_SOURCE
+        source.write_bytes(source.read_bytes() + b'// changed compiler input\n')
+        report['commandSourceSha256'] = release.sha(source)
     elif change == 'setup': (directory / report['exe']['name']).write_bytes(b'MZchanged')
     elif change == 'stable': (directory / release.STABLE).write_bytes(b'MZchanged')
     elif change == 'claim': report['publicAcceptance'] = True
     save()
     with pytest.raises(ValueError):
         verify()
+
+
+@pytest.mark.parametrize('newline', [b'\n', b'\r\n'])
+def test_staged_command_compiler_input_is_canonical_utf8_lf(tmp_path, newline):
+    source, output = tmp_path / 'scripts', tmp_path / 'output'
+    source.mkdir()
+    output.mkdir()
+    canonical = '// café\nclass C { }\n'.encode('utf-8')
+    (source / 'windows_consumer_command.cs').write_bytes(canonical.replace(b'\n', newline))
+    staged = release.stage_command_source(source, output)
+    assert staged.read_bytes() == canonical
+    assert release.sha(staged) == hashlib.sha256(canonical).hexdigest()
+
+
+def test_selected_crlf_checkout_verifies_original_canonical_input(built, tmp_path, monkeypatch):
+    # Retain all selected source contents, changing only Git checkout newlines.
+    selected = tmp_path / 'selected-scripts'
+    shutil.copytree(SCRIPTS, selected)
+    source = selected / 'windows_consumer_command.cs'
+    source.write_bytes(source.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
+    monkeypatch.setattr(release, '__file__', str(selected / 'windows_consumer_release.py'))
+    built[-1]()
+    source.write_bytes(source.read_bytes() + b'// different selected source\r\n')
+    with pytest.raises(ValueError, match='native command'):
+        built[-1]()
