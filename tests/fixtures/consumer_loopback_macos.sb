@@ -8,3 +8,8 @@
 (allow network-outbound (remote ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
 (allow network-bind (local ip "localhost:*"))
+; Foundation's same-user session handoff uses a filesystem Unix socket.
+; These local IPC rules do not permit any external IPv4 or IPv6 route.
+(allow network-bind (local unix-socket))
+(allow network-inbound (local unix-socket))
+(allow network-outbound (remote unix-socket))

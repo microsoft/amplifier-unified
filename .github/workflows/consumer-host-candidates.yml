@@ -187,6 +187,13 @@ jobs:
         with:
           name: consumer-frozen-sources
           path: frozen-consumer
+      - name: Build exact static ARM64 crypto prerequisites on the release runner
+        if: matrix.target == 'windows-aarch64'
+        run: python -B scripts/prepare_consumer_native_prerequisites.py --output "$RUNNER_TEMP/consumer-native-prerequisites"
+      - name: Observe hosted WSL capabilities without changing Windows or distributions
+        if: matrix.target == 'windows-x86_64'
+        shell: pwsh
+        run: pwsh -NoProfile -File tests/fixtures/wsl_capability.ps1 -Output (Join-Path $env:RUNNER_TEMP 'wsl-capabilities.json')
       - name: Materialize native wheels and seal the complete payload
         env:
           EXPECTED_TARGET: ${{ matrix.target }}
@@ -195,7 +202,9 @@ jobs:
           python -B -c 'import sys; sys.path.insert(0,"scripts"); from package_consumer_host import native_target; import os; assert native_target()==os.environ["EXPECTED_TARGET"]'
           signing=()
           if [[ "$RUNNER_OS" == macOS ]]; then signing=(--mac-signing-identity=-); fi
-          python -B scripts/build_consumer_candidate.py --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --frozen-sources frozen-consumer/frozen-sources.json --runtime-lock frozen-consumer/runtime-seed.lock --output "$RUNNER_TEMP/native-consumer" "${signing[@]}"
+          native=()
+          if [[ "$EXPECTED_TARGET" == windows-aarch64 ]]; then native=(--native-prerequisites "$RUNNER_TEMP/consumer-native-prerequisites/native-prerequisites.json"); fi
+          python -B scripts/build_consumer_candidate.py --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --frozen-sources frozen-consumer/frozen-sources.json --runtime-lock frozen-consumer/runtime-seed.lock --output "$RUNNER_TEMP/native-consumer" "${signing[@]}" "${native[@]}"
       - name: Run actual Work first chat with all external networking disabled
         if: runner.os == 'Linux'
         run: |
@@ -220,6 +229,7 @@ jobs:
           payload="$RUNNER_TEMP/native-consumer/host"
           private_python="$(python -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); print(p/json.loads((p/"bundle.json").read_text())["python"])' "$payload")"
           manifest="$(python -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "$payload/bundle.json")"
+          /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_macos_network.py"
           /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/native-consumer/first-chat"
       - name: Retain exact candidate assets and finite producer evidence
         if: always()
@@ -241,4 +251,22 @@ jobs:
             ${{ runner.temp }}/native-consumer/inputs/wheel-receipts.json
             ${{ runner.temp }}/native-consumer/first-chat/first-chat-result.json
             ${{ runner.temp }}/native-consumer/native-install-evidence
+          if-no-files-found: warn
+      - name: Retain finite native prerequisite evidence
+        if: always() && matrix.target == 'windows-aarch64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: consumer-native-prerequisites-windows-aarch64
+          path: |
+            ${{ runner.temp }}/consumer-native-prerequisites/native-prerequisites.json
+            ${{ runner.temp }}/consumer-native-prerequisites/vcpkg.json
+            ${{ runner.temp }}/consumer-native-prerequisites/installed/vcpkg/status
+            ${{ runner.temp }}/consumer-native-prerequisites/buildtrees/openssl/*.log
+          if-no-files-found: warn
+      - name: Retain read-only WSL capability evidence
+        if: always() && matrix.target == 'windows-x86_64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: consumer-wsl-capabilities
+          path: ${{ runner.temp }}/wsl-capabilities.json
           if-no-files-found: warn

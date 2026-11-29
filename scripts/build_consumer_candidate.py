@@ -140,7 +140,8 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
 
 
 def candidate(*, distributions, host_resolution, source, output, frozen_sources=None,
-              runtime_lock=None, uv='uv', freeze_only=False, mac_signing_identity=None):
+              runtime_lock=None, uv='uv', freeze_only=False, mac_signing_identity=None,
+              native_prerequisites=None):
     if not freeze_only and (frozen_sources is None or runtime_lock is None):
         raise ValueError('Native payload builds require the shared frozen source receipt')
     wheel, output, collector, uv = prepare_collection(
@@ -162,7 +163,8 @@ def candidate(*, distributions, host_resolution, source, output, frozen_sources=
     manifest = build(app_wheel=wheel.path, wheelhouse=inputs / 'wheelhouse',
                      runtime_requirements=inputs / 'runtime-roots.txt', source_bindings=inputs / 'source-bindings.json',
                      runtime_sources=inputs / 'runtime-sources.json', source=source, target=target,
-                     cache=output / 'python-cache', output=host, uv=uv, mac_signing_identity=mac_signing_identity)
+                     cache=output / 'python-cache', output=host, uv=uv, mac_signing_identity=mac_signing_identity,
+                     native_prerequisites=native_prerequisites)
     sealed = seal(host, archive, expected_sha256=digest(host / 'bundle.json'), target=target)
     result = {**sealed, 'schema_version': 1, 'candidate': True, 'published': False,
               'firstChatQualified': False, 'nativeInstallQualified': False,
@@ -187,6 +189,7 @@ def main():
     parser.add_argument('--runtime-lock', type=Path)
     parser.add_argument('--freeze-only', action='store_true')
     parser.add_argument('--mac-signing-identity')
+    parser.add_argument('--native-prerequisites', type=Path)
     parser.add_argument('--uv', default='uv')
     print(json.dumps(candidate(**vars(parser.parse_args()))))
 

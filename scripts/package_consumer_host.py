@@ -270,7 +270,8 @@ def record_wheel_provenance(site_packages: Path, wheels: dict[str, Wheel]) -> No
 def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
           source_bindings: Path, source: str, target: str, cache: Path,
           output: Path, uv: str = "uv", runtime_sources: Path | None = None,
-          features: list[str] | None = None, mac_signing_identity: str | None = None) -> dict:
+          features: list[str] | None = None, mac_signing_identity: str | None = None,
+          native_prerequisites: Path | None = None) -> dict:
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from amplifier_web.app_optional_features import OPTIONAL_EXTRAS
@@ -336,6 +337,10 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
                                       environment, lock["python_version"])
         payload = work / "payload"
         payload.mkdir()
+        prerequisite_receipt = None
+        if native_prerequisites is not None:
+            from prepare_consumer_native_prerequisites import capture
+            prerequisite_receipt = capture(native_prerequisites, payload, target)
         runtime_descriptor = None
         if runtime_sources is not None:
             if str(ROOT / "scripts") not in sys.path:
@@ -394,6 +399,8 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
             manifest["build_inputs"]["signing"] = signing
         if native_dependencies is not None:
             manifest["build_inputs"]["native_dependencies"] = native_dependencies
+        if prerequisite_receipt is not None:
+            manifest["build_inputs"]["native_prerequisites"] = prerequisite_receipt
         if runtime_descriptor is not None:
             runtime_descriptor["local_roots"] = ["python/Lib/site-packages" if target.startswith("windows-")
                                                  else "python/lib/python3.13/site-packages"]
@@ -420,6 +427,8 @@ def main() -> None:
                         help="Exact source snapshot/package selections for packaged first-chat preparation")
     parser.add_argument("--mac-signing-identity",
                         help="Sign native runtime before inventory; '-' is explicitly ad-hoc candidate signing")
+    parser.add_argument("--native-prerequisites", type=Path,
+                        help="Verified build-only native library receipt and redistributable notice")
     from amplifier_web.app_optional_features import OPTIONAL_EXTRAS
     parser.add_argument("--feature", dest="features", action="append", choices=sorted(OPTIONAL_EXTRAS),
                         help="Explicit packaged capability; transitive packages do not select optional features")
