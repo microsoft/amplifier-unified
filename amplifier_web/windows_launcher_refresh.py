@@ -680,6 +680,10 @@ async def _undo(service, home, journal, wait, *, earlier=False):
                     elif _current(root / name) != raw:
                         await _settled(_write, root, root / name, raw)
                 if previous.exists():
+                    if getattr(service, "intent", None) is not None:
+                        from .windows_service_lifetime import protocol
+                        if not protocol(previous):
+                            raise Refused("This earlier program cannot keep your Stop choice. It was not restored.")
                     if prefix.exists():
                         await _move(prefix, unused)
                     await _move(previous, prefix)
