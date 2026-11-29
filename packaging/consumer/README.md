@@ -66,6 +66,16 @@ native container also carries `delivery.json` and the exact `host.manifest.json`
 beside it for first-run setup. A native updater and a standalone installation
 therefore select the same host payload and recorded dependency closure.
 
+Mac standalone setup uses the native owner's `Amplifier Host Setup.app` template
+and `--kind host-setup`; the full package uses its regular app template. Both
+reuse the same host archive. Windows full composition additionally requires
+`--windows-setup` pointing to the exact `build-packaged` outputs. The compositor
+calls the canonical native producer's verifier, then embeds unchanged setup
+bytes as `support/host/Setup.exe` alongside `host.zip`, with a bounded
+`setup.json` selection. Source/version, both host digests, producer qualification
+and executable checksum must agree. A Windows host ZIP alone is not a full
+native installer; the current setup producer supports x64.
+
 The archive checks exercise consumer extraction against the completed ZIP,
 including member inventory, hashes and modes. Desktop composition qualifies the
 copied ZIP, then removes its temporary extraction. Source fixtures establish this

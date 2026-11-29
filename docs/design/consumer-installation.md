@@ -148,10 +148,17 @@ their replacement rules remain intact. POSIX leaf renewal preserves the root and
 stable names. A replacement root needs a fresh verified connection flow. Name or
 DHCP changes alone must not ask the person to install another certificate.
 
-The current implementation provides offer validation, verified TLS reachability,
-and native trust-call seams. It does not yet provide signed helper downloads,
-the confirmation UI, discovery, saved connection ownership/Forget, or qualified
-native browser acceptance. Unit tests of OS decisions are not native acceptance.
+The current candidate exports a public connection file from the authenticated
+host. Its setup page shows a comparison code. The Mac app and standalone Host
+Setup share a native file chooser and comparison screen: only an explicit match
+confirmation enters the operating system's trust owner. They use the included
+interpreter and canonical offer validator; a remote connection does not install
+a local host. The full Mac app keeps this flow available in Connection settings
+after first launch. The public file contains no private keys or sign-in tokens.
+Windows has the same canonical validation/trust seam; native presentation is
+being integrated. Signed helper downloads, saved connection ownership/Forget,
+and real native browser acceptance remain pending. Unit tests of OS decisions
+and a successful native build are not browser acceptance.
 
 ## Implementation status
 
@@ -161,25 +168,32 @@ POSIX setup. Setup records the exact bootstrap and stable launcher and enters
 the ordinary CLI. The app generation owner supports sealed payload qualification,
 promotion and rollback; the normal updater selects the platform archive and exact
 manifest through the existing GitHub release/checksum channel. These mechanisms
-are not yet delivered by released native installers or qualified on all targets. HTTPS preparation reports that it
-has not installed OS trust or enabled discovery. Its prepared configuration uses
+are not yet delivered by released native installers or qualified on all targets.
+Its prepared configuration uses
 wildcard listeners plus localhost and a stable installation-name origin/certificate.
-That name is not discoverable until discovery is implemented. It refuses to overwrite an
-existing nonconsumer host configuration.
+Prepared consumer hosts publish that stable name after HTTPS listeners attach,
+refresh changing interface addresses and withdraw unavailable routes. Real
+isolated multicast and HTTPS checks cover DHCP replacement, multiple interfaces,
+loss of every interface and IPv6-only return with the same identity and certificate.
+This does not establish browser trust or DNS across a tailnet. Setup refuses to
+overwrite an existing nonconsumer host configuration.
 
 Remaining delivery work, in order:
 
-1. Finish actual Work first-chat qualification with external networking disabled;
-   the Linux ARM64 payload already assembles private Python, 136 distributions
-   and selected Work source snapshots. Produce and qualify other native targets.
-2. Complete the installed updater/rollback journey and release asset publication.
+1. Carry the measured Linux ARM64 Work first-chat qualification onto the current
+   six-target matrix. The retained payload completes a real Work/worker turn with
+   all external networking unavailable, synthetic loopback inference, private
+   Python, 136 distributions and selected source snapshots. Native Mac/Windows
+   and WSL first chat remain separate checks.
+2. Carry the measured Linux installed update/failure rollback and service lifecycle
+   checks onto the new native payloads, then complete release asset publication.
    Payload dependencies do not imply enabled optional features: the manifest
    declares selected capabilities explicitly and qualification checks those.
 3. Implement native host setup, browser trust and certificate renewal on all
    supported targets, including headless and WSL service lifecycle.
-4. Extend canonical discovery/listener/client handling for changing routes,
-   automatic known-host rediscovery and browser-trusted stable origins.
-5. Wire full-client first run and package composition in the Mac/Windows owners;
+4. Complete automatic Tailscale route selection, known-host discovery presentation,
+   browser-trusted stable origins and native network-change acceptance.
+5. Qualify full-client first run and package composition in the Mac/Windows owners;
    complete signing, distribution, update and uninstall journeys.
 
 Acceptance uses clean machines with PyPI and files.pythonhosted.org blocked:

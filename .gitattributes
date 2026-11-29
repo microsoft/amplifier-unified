@@ -123,4 +123,6 @@ package-lock.json source-context=locks
 # Complete host payload assembly; canonical runtime support is selected upstream.
 /packaging/consumer/README.md source-context=documentation
 /packaging/consumer/python-source.json source-context=configuration
+/packaging/consumer/source-overrides.json source-context=configuration
+/packaging/consumer/lan-qualification.json source-context=evidence
 /packaging/consumer/python/** source-context=generated linguist-vendored=true linguist-generated=true -text -whitespace
