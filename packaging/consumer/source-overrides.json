@@ -1,0 +1,7 @@
+[
+  {
+    "uri": "git+https://github.com/microsoft/amplifier-bundle-skills@main",
+    "revision": "5f05f98c60b5a1b3d17b7f6038014ab4df858c77",
+    "reason": "Accepted Skills PR89 routes skill sources through Foundation source admission. Accepted merge and tested candidate df79493d45d7b7af7c508eb2b750b140d46a53a5 have identical tree4b7dcc23b232e1f152c054a369ae92b85ecabb3b."
+  }
+]

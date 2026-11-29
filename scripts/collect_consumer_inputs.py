@@ -78,7 +78,7 @@ def validate_overrides(document):
 
 
 @contextmanager
-def observe_sources(overrides, records):
+def observe_sources(overrides, records, *, frozen=False):
     """Instrument the actual resolver in this one-purpose build subprocess."""
     from amplifier_foundation.sources.resolver import SimpleSourceResolver
     original = SimpleSourceResolver.resolve
@@ -87,6 +87,8 @@ def observe_sources(overrides, records):
         selected = uri
         if uri.startswith('git+https://'):
             base, repository, _ref, _sub = source_parts(uri)
+            if frozen and base not in overrides:
+                raise ValueError('Native collection encountered a source outside the frozen selection: ' + base)
             if base in overrides:
                 selected = 'git+' + repository + '@' + overrides[base]['revision']
                 if '#' in uri:
@@ -116,7 +118,7 @@ def observe_sources(overrides, records):
         SimpleSourceResolver.resolve = original
 
 
-async def collect(*, app_wheel, source, target, output, profile='work', overrides=None):
+async def collect(*, app_wheel, source, target, output, profile='work', overrides=None, frozen=False):
     import amplifier_web
     from amplifier_web.app_release_artifacts import validate_stamp
     from amplifier_web.host.config import load_config
@@ -163,14 +165,14 @@ config:
             os.environ.pop(key, None)
         os.environ.update(AMPLIFIER_WEB_HOME=str(state), AMPLIFIER_HOME=str(shared), PYTHONDONTWRITEBYTECODE='1')
         sys.dont_write_bytecode = True
-        with observe_sources(override_rows, observed):
+        with observe_sources(override_rows, observed, frozen=frozen):
             await prepare_dependencies(workspace, bundle=profile, dependency_batch=batch,
                 global_only=True, profile_catalog=catalog, source_policy_collector=collector)
         report = await collector.report(batch, load_config(workspace, global_only=True), allow_generated=True)
         if batch.installed or batch.install_count:
             raise ValueError('Collection unexpectedly installed dependencies')
         unused = set(override_rows) - {source_parts(uri)[0] for uri in observed}
-        if unused:
+        if unused and not frozen:
             raise ValueError('Candidate override did not match an actually authored source: ' + ', '.join(sorted(unused)))
         packages = []
         for name, path in sorted(batch.names.items()):
@@ -186,7 +188,7 @@ config:
         runtime = tomllib.loads((installed / 'runtime_deps/pyproject.toml').read_text())
         record = {'schema_version': 1, 'app': {**expected, 'wheel': str(app_wheel), 'wheel_sha256': sha256(app_wheel)},
                   'target': target, 'profiles': [profile], 'authored_sources': sorted(observed.values(), key=lambda r: r['uri']),
-                  'source_overrides': list(override_rows.values()), 'packages': packages,
+                  'source_overrides': list(override_rows.values()), 'frozen_sources': frozen, 'packages': packages,
                   'runtime_roots': runtime['project']['dependencies'],
                   'runtime_sources': runtime.get('tool', {}).get('uv', {}).get('sources', {}),
                   'profile_catalog': catalog, 'policy_report': report}
@@ -200,6 +202,23 @@ config:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+
+def freeze_sources(record):
+    """Portable exact authored selections shared by all native release builders."""
+    result = {}
+    for row in record['authored_sources']:
+        base = source_parts(row['uri'])[0]
+        selected = {'uri': base, 'revision': row['revision'],
+                    'reason': 'Frozen authored source from the qualified application build collection.'}
+        if base in result and result[base]['revision'] != row['revision']:
+            raise ValueError('One authored source resolved differently within collection: ' + base)
+        result[base] = selected
+    rows = [result[key] for key in sorted(result)]
+    validate_overrides(rows)
+    if not rows:
+        raise ValueError('A frozen native build needs actual authored source selections')
+    return rows
 
 
 def prepare_project(*, collection, seed_lock, output, bootstrap):
@@ -262,6 +281,10 @@ def main():
     c.add_argument('--profile', default='work')
     c.add_argument('--output', type=Path, required=True)
     c.add_argument('--source-overrides', type=Path)
+    c.add_argument('--frozen', action='store_true', help='Require every authored Git selector to be present in the shared exact selection')
+    f = commands.add_parser('freeze')
+    f.add_argument('--collection', type=Path, required=True)
+    f.add_argument('--output', type=Path, required=True)
     p = commands.add_parser('project')
     p.add_argument('--collection', type=Path, required=True)
     p.add_argument('--seed-lock', type=Path, required=True)
@@ -273,6 +296,12 @@ def main():
         args['overrides'] = json.loads(path.read_bytes()) if path else []
         result = asyncio.run(collect(**args))
         print(json.dumps({'sources': len(result['authored_sources']), 'packages': len(result['packages']), 'output': str(args['output'])}))
+    elif command == 'freeze':
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        rows = freeze_sources(json.loads(args['collection'].read_bytes()))
+        with args['output'].open('x') as stream:
+            stream.write(json.dumps(rows, indent=2) + '\n')
+        print(json.dumps({'sources': len(rows), 'output': str(args['output'])}))
     else:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         prepare_project(**args)

@@ -1,0 +1,56 @@
+{
+  "status": "PASS",
+  "syntheticNetwork": true,
+  "externalNetworkDisabled": true,
+  "sourceModuleSha256": "d952e8c068d706760cccb281a67d94ad91ee51dc394ed3b8a1e96937d04569b1",
+  "installedModule": false,
+  "stages": [
+    {
+      "addresses": [
+        "192.168.82.2",
+        "10.82.0.2",
+        "fd12:3456::2"
+      ],
+      "status": "advertised",
+      "multicastLookup": true,
+      "verifiedTLSRoutes": 3
+    },
+    {
+      "addresses": [
+        "192.168.82.3",
+        "10.82.0.2",
+        "fd12:3456::2"
+      ],
+      "status": "advertised",
+      "multicastLookup": true,
+      "verifiedTLSRoutes": 3
+    },
+    {
+      "addresses": [],
+      "status": "offline",
+      "multicastLookup": false,
+      "verifiedTLSRoutes": 0
+    },
+    {
+      "addresses": [
+        "fd12:3456::4"
+      ],
+      "status": "advertised",
+      "multicastLookup": true,
+      "verifiedTLSRoutes": 1
+    }
+  ],
+  "elapsedSeconds": 6.405,
+  "installationId": "abc4758da8754b46a8fcabd58ca80766",
+  "certificateUnchanged": true,
+  "publisherClosed": true,
+  "sourceRevision": "544f552ca",
+  "appBaselineRevision": "2fdba567bf48adc8dced8f3c8e22d9342d0a0e0b",
+  "scope": "Actual multicast and TLS mechanism in an isolated DTU Linux network namespace; not native browser/PWA or final installed package acceptance.",
+  "interpreter": "CPython 3.13.18 linux-aarch64",
+  "dependencies": {
+    "zeroconf": "0.154.0",
+    "ifaddr": "0.2.0"
+  },
+  "cleanup": "Fresh namespace exited; task-owned publisher and TLS listeners closed. Synthetic state/evidence retained inside task-owned DTU subtree."
+}

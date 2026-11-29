@@ -13,7 +13,7 @@ from packaging.tags import Tag
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
-from collect_consumer_inputs import git_spec, observe_sources, prepare_project, sha256, validate_overrides
+from collect_consumer_inputs import freeze_sources, git_spec, observe_sources, prepare_project, sha256, validate_overrides
 from materialize_consumer_inputs import acquire_checkout, binding_inputs, download_wheel, materialize, native_wheel, select_packages
 
 SHA = 'a' * 40
@@ -36,6 +36,29 @@ def test_overrides_preserve_authored_commit_and_allow_exact_unversioned_selector
         validate_overrides([{'uri': 'git+' + URL + '@' + 'b' * 40, 'revision': SHA, 'reason': 'candidate'}])
     with pytest.raises(ValueError, match='reason'):
         validate_overrides([{'uri': URI, 'revision': SHA, 'reason': ''}])
+
+
+def test_freeze_keeps_authored_aliases_and_rejects_inconsistent_revision():
+    rows = [{'uri': URI + '#subdirectory=one', 'revision': SHA},
+            {'uri': URI + '#subdirectory=two', 'revision': SHA},
+            {'uri': 'git+' + URL, 'revision': SHA}]
+    frozen = freeze_sources({'authored_sources': rows})
+    assert {row['uri'] for row in frozen} == {URI, 'git+' + URL}
+    assert {row['revision'] for row in frozen} == {SHA}
+    rows[1]['revision'] = 'b' * 40
+    with pytest.raises(ValueError, match='resolved differently'):
+        freeze_sources({'authored_sources': rows})
+
+
+@pytest.mark.asyncio
+async def test_frozen_collection_refuses_new_moving_source_before_resolution(monkeypatch):
+    resolver = pytest.importorskip('amplifier_foundation.sources.resolver')
+    async def unexpected(self, uri):
+        pytest.fail('Frozen native build must not resolve an unknown source')
+    monkeypatch.setattr(resolver.SimpleSourceResolver, 'resolve', unexpected)
+    with observe_sources({}, {}, frozen=True), pytest.raises(ValueError, match='outside the frozen selection'):
+        await resolver.SimpleSourceResolver.resolve(None, URI)
+    assert resolver.SimpleSourceResolver.resolve is unexpected
 
 
 @pytest.mark.asyncio
