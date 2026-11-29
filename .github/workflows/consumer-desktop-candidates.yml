@@ -5,6 +5,7 @@ on:
       - .github/workflows/consumer-desktop-candidates.yml
       - scripts/consumer_desktop_inputs.py
       - tests/test_consumer_desktop_inputs.py
+      - tests/fixtures/consumer_launchd_install.py
   workflow_dispatch:
     inputs:
       target:
@@ -141,10 +142,31 @@ jobs:
         shell: pwsh
         run: |
           & native-source/scripts/test-installer.ps1 -InstallerReceipt candidate-downloads/windows-setup/installer.json -Output candidate-downloads/native-installer-checks
+      - name: Verify the Mac host setup and launchd restart with PyPI blocked
+        if: runner.os == 'macOS'
+        run: |
+          python - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from consumer_desktop_inputs import selected_host
+          from amplifier_web.consumer_bundles import stage_archive
+          host = selected_host(Path('original-host'), target=os.environ['TARGET'], source=os.environ['HOST_SOURCE'])
+          payload = Path(os.environ['RUNNER_TEMP']).resolve() / 'native-test-runtime'
+          staged = stage_archive(host['archive'], payload, expected_archive_sha256=host['sha256'],
+                                 expected_sha256=host['manifestSha256'], target=os.environ['TARGET'])
+          output = Path(os.environ['RUNNER_TEMP']).resolve() / 'native-mac-install-evidence'
+          subprocess.run([staged['python'], '-B', '-I', 'tests/fixtures/consumer_launchd_install.py',
+                          '--payload', str(payload), '--manifest-sha256', host['manifestSha256'],
+                          '--archive', host['archive'], '--archive-sha256', host['sha256'],
+                          '--output', str(output)], check=True)
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: consumer-desktop-${{ inputs.target }}
-          path: candidate-downloads
+          path: |
+            candidate-downloads
+            ${{ runner.temp }}/native-mac-install-evidence
           retention-days: 7
           if-no-files-found: error
