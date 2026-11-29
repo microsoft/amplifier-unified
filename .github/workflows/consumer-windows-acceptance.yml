@@ -11,6 +11,14 @@ on:
         description: Optional earlier qualified Windows host run for distinct-payload update and rollback
         type: string
         required: false
+      later_scan_run_id:
+        description: Optional completed scan-only run of the same unchanged producer artifacts
+        type: string
+        required: false
+      later_scan_receipt_sha256:
+        description: Exact SHA256 of that run's clean windows-defender-scan.json receipt
+        type: string
+        required: false
       scan_only:
         description: Scan the unchanged retained artifacts only; do not install or run them
         type: boolean
@@ -49,6 +57,18 @@ jobs:
           python-version: '3.13'
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
       - run: python -m pip install 'packaging==25.0'
+      - name: Validate explicit later-scan selection
+        shell: pwsh
+        env:
+          LATER_RUN: ${{ inputs.later_scan_run_id }}
+          LATER_SHA256: ${{ inputs.later_scan_receipt_sha256 }}
+          SCAN_ONLY: ${{ inputs.scan_only }}
+          REFRESH: ${{ inputs.refresh_definitions }}
+        run: |
+          if ($env:LATER_RUN -or $env:LATER_SHA256) {
+            if ($env:LATER_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:LATER_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Select both the exact later scan run and receipt hash.' }
+            if ($env:SCAN_ONLY -eq 'true' -or $env:REFRESH -eq 'true') { throw 'A retained later scan is for installed qualification only; no scan replay.' }
+          }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: consumer-host-windows-x86_64
@@ -74,14 +94,24 @@ jobs:
           path: ${{ runner.temp }}/selected-baseline
           run-id: ${{ inputs.baseline_run_id }}
           github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.later_scan_run_id != ''
+        with:
+          name: windows-host-acceptance
+          path: ${{ runner.temp }}/selected-later-scan
+          run-id: ${{ inputs.later_scan_run_id }}
+          github-token: ${{ github.token }}
       - name: Verify unchanged input and exercise installed native owner
         if: inputs.scan_only != true && inputs.refresh_definitions != true
         shell: pwsh
         env:
           BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
+          LATER_RUN: ${{ inputs.later_scan_run_id }}
+          LATER_SHA256: ${{ inputs.later_scan_receipt_sha256 }}
         run: |
           $extra = @()
           if ($env:BASELINE_RUN_ID) { $extra = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'selected-baseline')) }
+          if ($env:LATER_RUN) { $extra += @('--later-scan-receipt', (Join-Path $env:RUNNER_TEMP 'selected-later-scan/evidence/windows-defender-scan.json'), '--later-scan-sha256', $env:LATER_SHA256, '--later-scan-run-id', $env:LATER_RUN) }
           python -B tests/fixtures/windows_packaged_artifact_native.py --artifact (Join-Path $env:RUNNER_TEMP 'selected-host') --producer-source (Join-Path $env:GITHUB_WORKSPACE 'retained-producer') --output (Join-Path $env:RUNNER_TEMP 'host-acceptance') @extra
       - name: Refresh definitions for the pinned scan-only qualification
         if: inputs.refresh_definitions == true

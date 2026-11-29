@@ -1,11 +1,69 @@
 """Qualify an exact retained host artifact without rebuilding its installed bytes."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
 import sys
+
+
+def select_later_scan(producer, archive, receipt, expected_sha256, run_id, output):
+    """Qualify an explicit later observation without rewriting producer history."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
+    from scan_windows_consumer import REPORT, verify
+    if not re.fullmatch(r'[a-f0-9]{64}', expected_sha256 or '') or not re.fullmatch(r'[1-9][0-9]*', run_id or ''):
+        raise ValueError('A later scan requires its exact run and receipt SHA256.')
+    if producer.is_symlink() or not producer.is_dir():
+        raise ValueError('Select a regular original producer directory.')
+    for path in (producer / REPORT, receipt):
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 128 * 1024:
+            raise ValueError('Retain bounded regular original and later scan receipts.')
+    original = (producer / REPORT).read_bytes()
+    original_value = json.loads(original)
+    if (original_value.get('status') not in {'clean', 'inconclusive', 'unavailable'}
+            or any(row.get('status') == 'detected' for row in original_value.get('assets', []))):
+        raise ValueError('A later clean scan does not resolve an earlier detection.')
+    selected = receipt.read_bytes()
+    if hashlib.sha256(selected).hexdigest() != expected_sha256:
+        raise ValueError('The selected later scan receipt changed.')
+    value = verify(producer, archive, receipt)
+    destination = output / 'later-scan-verified-producer'
+    if destination.exists():
+        raise ValueError('Preserve the previous verification attempt; do not replay it.')
+    for path in producer.rglob('*'):
+        if path.is_symlink() or not (path.is_dir() or stat.S_ISREG(path.stat().st_mode)):
+            raise ValueError('Producer verification inputs cannot contain links or special files.')
+    evidence = output / 'evidence'
+    evidence.mkdir(parents=True, exist_ok=True)
+    if any((evidence / name).exists() for name in ('original-windows-defender-scan.json',
+            'later-windows-defender-scan.json', 'later-scan-selection.json')):
+        raise ValueError('Preserve the previous scan selection evidence; do not replay it.')
+    (evidence / 'original-windows-defender-scan.json').write_bytes(original)
+    (evidence / 'later-windows-defender-scan.json').write_bytes(selected)
+    try:
+        shutil.copytree(producer, destination)
+        # Only the private verification copy receives the later observation.
+        # The executables, compiler input, build report and original archive stay
+        # byte-for-byte the same and the selected-source verifier still runs.
+        (destination / REPORT).write_bytes(selected)
+        verify(destination, archive, destination / REPORT)
+        if (producer / REPORT).read_bytes() != original or receipt.read_bytes() != selected:
+            raise ValueError('Scan inputs changed while qualifying the private copy.')
+    except BaseException:
+        shutil.rmtree(destination, ignore_errors=True)
+        raise
+    qualification = {'runId': run_id, 'receiptSha256': expected_sha256,
+                     'originalReceiptSha256': hashlib.sha256(original).hexdigest(),
+                     'originalStatus': original_value['status'],
+                     'laterStatus': value['status'], 'source': value['source'],
+                     'compiler': value['compiler'], 'assets': value['assets'],
+                     'scope': 'Later exact-artifact observation; original producer result is unchanged'}
+    (evidence / 'later-scan-selection.json').write_text(json.dumps(qualification, indent=2) + '\n', encoding='utf-8')
+    return destination, qualification
 
 
 def main():
@@ -14,6 +72,9 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--producer-source', type=Path, required=True)
     parser.add_argument('--baseline-artifact', type=Path)
+    parser.add_argument('--later-scan-receipt', type=Path)
+    parser.add_argument('--later-scan-sha256')
+    parser.add_argument('--later-scan-run-id')
     args = parser.parse_args()
     if sys.platform != 'win32' or os.environ.get('GITHUB_ACTIONS') != 'true':
         raise RuntimeError('This qualification runs only on its disposable Windows runner')
@@ -26,21 +87,28 @@ def main():
     from package_consumer_desktop import verify_windows_setup
     delivery = plan['delivery']
     archive = args.artifact / 'archive' / f"amplifier-unified-{plan['version']}-windows-x86_64.zip"
-    verify_windows_setup(args.artifact / 'windows-setup', archive, plan,
+    args.output.mkdir(parents=True, exist_ok=False)
+    producer, scan_qualification = args.artifact / 'windows-setup', None
+    if args.later_scan_receipt is not None:
+        producer, scan_qualification = select_later_scan(producer, archive, args.later_scan_receipt,
+            args.later_scan_sha256, args.later_scan_run_id, args.output)
+    elif args.later_scan_sha256 or args.later_scan_run_id:
+        raise ValueError('A later scan identity requires its retained receipt.')
+    verify_windows_setup(producer, archive, plan,
                          delivery['sha256'], delivery['manifestSha256'], args.producer_source)
     sys.path.insert(0, str(source))
     from amplifier_web.consumer_bundles import stage_archive
-    args.output.mkdir(parents=True, exist_ok=False)
     controller = args.output / 'controller-payload'
     stage_archive(archive, controller, expected_archive_sha256=delivery['sha256'],
                   expected_sha256=delivery['manifestSha256'], target='windows-x86_64')
     (args.output / 'selection.json').write_text(json.dumps({
         'source': plan['source'], 'producerSource': plan['source'], 'version': plan['version'], 'delivery': delivery,
-        'fixtureSource': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip()
+        'fixtureSource': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip(),
+        'laterScanQualification': scan_qualification,
     }, indent=2) + '\n', encoding='utf-8')
     command = [controller / 'python/python.exe', '-B', '-I', Path(__file__).with_name('windows_packaged_host_native.py'),
                '--archive', archive, '--archive-sha256', delivery['sha256'],
-               '--manifest-sha256', delivery['manifestSha256'], '--producer', args.artifact / 'windows-setup',
+               '--manifest-sha256', delivery['manifestSha256'], '--producer', producer,
                '--output', args.output / 'evidence']
     if args.baseline_artifact:
         command += ['--baseline-artifact', args.baseline_artifact]
