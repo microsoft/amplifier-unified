@@ -29,6 +29,7 @@ param([ValidateSet('request','status','start')][string]$Action='request', [strin
 $ErrorActionPreference='Stop'
 [Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$phase='identity'
 try {
   $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
   $system=[Environment]::GetFolderPath('System')
@@ -49,6 +50,7 @@ try {
   foreach($item in @($receipt,$helper)) {
     if((Test-Path -LiteralPath $item) -and ((Get-Item -LiteralPath $item).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Startup file is linked; preserved' }
   }
+  $phase='task-inspection'
   $scheduler=New-Object -ComObject Schedule.Service; $scheduler.Connect()
   $tasks=$scheduler.GetFolder('\'); $task=$null
   try { $task=$tasks.GetTask($name) } catch {
@@ -62,6 +64,7 @@ try {
     if($saved.sid -cne $sid -or $saved.installationId -cne $p.installationId) { throw 'Startup receipt differs' }
   }
   if($p.op -eq 'register') {
+    $phase='registration'
     if($saved) {
       if($saved.binding -cne $p.binding -or -not $task -or $task.Xml -cne $saved.xml) { throw 'Existing startup differs; preserved' }
       if([IO.File]::ReadAllText($helper) -cne $p.helper) { throw 'Existing helper differs; preserved' }
@@ -78,16 +81,20 @@ try {
   if($task -and (-not $saved -or $task.Xml -cne $saved.xml)) { throw 'Task changed; preserved' }
   if($saved) { $binding=$saved.binding | ConvertFrom-Json } else { $binding=$null }
   if($p.op -eq 'remove') {
+    $phase='removal'
     # The Linux owner first ends only its keepalive. Never terminate a distro,
     # task or useful host work to remove a registration.
     if($task -and $task.GetInstances(0).Count -ne 0) { throw 'Keepalive still running; inspect before retrying' }
     if($task) { $tasks.DeleteTask($name,0); $task=$null }
     if($saved) { Remove-Item -LiteralPath $receipt; Remove-Item -LiteralPath $helper; Remove-Item -LiteralPath $folder }
   } elseif($p.op -eq 'start') {
+    $phase='start'
     if(-not $task -or -not $saved) { throw 'Sign-in startup is not registered' }
     if($task.GetInstances(0).Count -eq 0) { $null=$task.Run($null) }
   } elseif($p.op -notin @('register','status')) { throw 'Unsupported operation' }
+  $phase='registered-inventory'
   $registered=@(& $wsl --list --quiet); if($LASTEXITCODE -ne 0) { throw 'WSL inventory unavailable' }
+  $phase='running-inventory'
   $running=@(& $wsl --list --running --quiet); if($LASTEXITCODE -ne 0) { throw 'WSL running inventory unavailable' }
   $registered=@($registered | ForEach-Object { ($_ -replace "`0",'').Trim() } | Where-Object { $_ })
   $running=@($running | ForEach-Object { ($_ -replace "`0",'').Trim() } | Where-Object { $_ })
@@ -99,7 +106,9 @@ try {
     keeperRunning=($null -ne $task -and $task.GetInstances(0).Count -gt 0);
     helper=$helper; distro=$binding.distro; hostReady=$false; startsAt='windows-sign-in'; alwaysOn=$false} | ConvertTo-Json -Compress
 } catch {
-  @{schemaVersion=1; error='WSL startup could not be confirmed. Existing registration and host work were preserved.'} | ConvertTo-Json -Compress
+  $failure=$_.Exception; while($failure.InnerException) { $failure=$failure.InnerException }
+  @{schemaVersion=1; error='WSL startup could not be confirmed. Inspect retained registration before retrying.';
+    phase=$phase; hresult=$failure.HResult; detail=$failure.Message.Substring(0,[Math]::Min(1024,$failure.Message.Length))} | ConvertTo-Json -Compress
   exit 1
 }
 '''
@@ -112,10 +121,14 @@ def call(payload):
     result = subprocess.run([executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
                              base64.b64encode(SCRIPT.encode("utf-16-le")).decode("ascii")],
                             input=json.dumps(payload).encode(), capture_output=True, timeout=30, check=False)
-    if result.returncode or len(result.stdout) > 131072:
+    if len(result.stdout) > 131072:
         raise RuntimeError("Windows startup outcome is not confirmed; inspect its status before retrying.")
     value = json.loads(result.stdout.decode("utf-8-sig"))
-    if not isinstance(value, dict) or value.get("error"):
+    if isinstance(value, dict) and value.get("error"):
+        # Keep the bounded native failure with its operation. Never turn a
+        # failed observation into permission to replace or restart anything.
+        raise RuntimeError("Windows startup could not be confirmed: " + json.dumps(value))
+    if result.returncode or not isinstance(value, dict):
         raise RuntimeError("Windows startup could not be confirmed.")
     return value
 

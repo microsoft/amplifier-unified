@@ -16,6 +16,19 @@ from amplifier_web import consumer_setup, deployment_service as services
 pytestmark = pytest.mark.skipif(os.name == 'nt', reason='Linux-side WSL owner; Windows COM has a separate native trial')
 
 
+def test_native_failure_retains_operation_and_exact_error_without_retry(monkeypatch):
+    calls = []
+    monkeypatch.setattr(wsl.shutil, 'which', lambda name: '/mnt/c/Windows/powershell.exe')
+    def run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=1, stdout=json.dumps({'schemaVersion': 1, 'error': 'not confirmed',
+            'phase': 'registration', 'hresult': -2147024894, 'detail': 'Fixture native failure'}).encode())
+    monkeypatch.setattr(wsl.subprocess, 'run', run)
+    with pytest.raises(RuntimeError, match='registration') as failure:
+        wsl.call({'op': 'register'})
+    assert 'Fixture native failure' in str(failure.value) and len(calls) == 1
+
+
 @pytest.fixture
 def installed(tmp_path, monkeypatch):
     (tmp_path / 'ownership').mkdir()
