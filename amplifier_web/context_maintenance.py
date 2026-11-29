@@ -1,4 +1,5 @@
 """Passive, finite maintenance metadata from an already mounted context manager."""
+from uuid import UUID
 
 TIMEOUT = 5
 _MODES = {"waiting", "settled"}
@@ -29,6 +30,15 @@ def unavailable(reason="no_ready_worker"):
 
 def _number(value):
     return type(value) in (int, float) and 0 <= value <= 2**53 - 1
+
+
+def _count_id(value):
+    if type(value) is not str or len(value) != 36:
+        return None
+    try:
+        return value if str(UUID(value)) == value else None
+    except ValueError:
+        return None
 
 
 def _fields(value, *, numbers=(), booleans=(), choices=None):
@@ -62,11 +72,15 @@ def project(value):
             status = source["failure"].get("statusCode")
             if type(status) is int and 100 <= status <= 599:
                 row["failure"]["statusCode"] = status
+            if identity := _count_id(source["failure"].get("countId")):
+                row["failure"]["countId"] = identity
         for key, names in (("reportedCount", ("estimated_input_tokens", "input_limit_tokens", "measured_input_tokens")),
                            ("budget", ("semantic_input_tokens", "semantic_policy_budget", "semantic_trigger", "source_messages",
                                        "eligible_through_message", "checkpoint_through_message", "retained_tail_messages"))):
             if type(source.get(key)) is dict:
                 row[key] = _fields(source[key], numbers=names)
+                if key == "reportedCount" and (identity := _count_id(source[key].get("countId"))):
+                    row[key]["countId"] = identity
         result[name] = row
     return ({"version": 1, "status": "observed", "maintenance": result}
             if any(result.values()) else unavailable("not_reported"))

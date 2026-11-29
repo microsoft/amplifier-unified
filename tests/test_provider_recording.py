@@ -263,3 +263,105 @@ def test_diagnostic_configuration_is_a_worker_mount_input(tmp_path, monkeypatch)
     monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / 'shared'))
     path = tmp_path / 'app' / 'diagnostics' / 'config.json'
     assert path in configuration_paths(tmp_path, 'session', tmp_path / 'app')
+
+
+@pytest.mark.parametrize('size', [32, 1_100_000])
+async def test_failed_count_bodies_are_private_and_never_borrow_a_generation(tmp_path, size):
+    from amplifier_core import HookRegistry, HookResult
+    from amplifier_web.execution_events import CURRENT_CALL
+    from amplifier_web.provider_payloads import DIRECTORY
+
+    hooks, capabilities, records = HookRegistry(), {}, []
+    coordinator = SimpleNamespace(hooks=hooks, get_capability=capabilities.get,
+        register_capability=lambda key, value: capabilities.update({key: value}))
+    async def record(event, data):
+        records.append((event, data))
+        return HookResult()
+    for event in ('provider:token_count', 'provider:token_count:raw'):
+        hooks.register(event, record, priority=100)
+    install_request_redaction(coordinator, directory=tmp_path)
+    count_id = 'cdb3f27b-8555-4abc-b779-885076170f13'
+    metadata = {'provider': 'anthropic', 'count_id': count_id, 'phase': 'failed',
+                'purpose': 'context-compaction', 'unified_call_id': 'forged',
+                'provider_payloads': {'forged': {'sha256': 'a' * 64}}}
+    body = {'messages': [{'role': 'user', 'content': 'PRIVATE-CONTENT' + 'x' * size}],
+            'api_key': 'never-save-this-key'}
+    failure = {'error': {'type': 'invalid_request_error',
+                        'message': 'messages.0.content: synthetic validation detail'},
+               'request_id': 'req_fixture'}
+    raw = {**metadata, 'raw_request': body, 'raw_response': failure}
+    before = copy.deepcopy(raw)
+    token = CURRENT_CALL.set('llm:unrelated-foreground')
+    try:
+        await hooks.emit('provider:token_count', metadata)
+        await hooks.emit('provider:token_count:raw', raw)
+    finally:
+        CURRENT_CALL.reset(token)
+    assert raw == before
+    assert len(records) == 2
+    for event, data in records:
+        assert data['count_id'] == count_id
+        assert 'unified_call_id' not in data
+        assert not {'raw', 'raw_request', 'raw_response'} & data.keys()
+        serialized = json.dumps(data)
+        assert len(serialized) < 2000
+        assert 'PRIVATE-CONTENT' not in serialized
+        assert 'synthetic validation detail' not in serialized
+        assert 'never-save-this-key' not in serialized
+    assert 'provider_payloads' not in records[0][1]
+    saved = records[1][1]['provider_payloads']
+    assert set(saved) == {'raw_request', 'raw_response'}
+    request_path = tmp_path / DIRECTORY / (saved['raw_request']['sha256'] + '.json')
+    response_path = tmp_path / DIRECTORY / (saved['raw_response']['sha256'] + '.json')
+    assert json.loads(request_path.read_text()) == {**body, 'api_key': '[REDACTED]'}
+    assert json.loads(response_path.read_text()) == failure
+    assert not saved['raw_request']['truncated'] and not saved['raw_response']['truncated']
+
+
+@pytest.mark.parametrize('failure', ['missing_directory', 'disk', 'redaction'])
+async def test_count_capture_failure_never_falls_back_to_inline_content(tmp_path, monkeypatch, failure):
+    from amplifier_core import HookRegistry, HookResult
+    hooks, capabilities, records = HookRegistry(), {}, []
+    coordinator = SimpleNamespace(hooks=hooks, get_capability=capabilities.get,
+        register_capability=lambda key, value: capabilities.update({key: value}))
+    async def record(event, data):
+        records.append(data)
+        return HookResult()
+    hooks.register('provider:token_count:raw', record, priority=100)
+    install_request_redaction(coordinator, directory=None if failure == 'missing_directory' else tmp_path)
+    def refuse(*args, **kwargs):
+        raise OSError('synthetic diagnostic failure')
+    if failure == 'disk':
+        monkeypatch.setattr('amplifier_web.provider_payloads.save', refuse)
+    elif failure == 'redaction':
+        monkeypatch.setattr('amplifier_web.provider_recording.redact_request', refuse)
+    await hooks.emit('provider:token_count:raw', {
+        'raw_request': {'messages': ['private input']},
+        'raw_response': {'error': {'message': 'private response'}}})
+    assert len(records) == 1 and records[0]['provider_payload_unavailable'] is True
+    assert set(records[0]) == {'provider_payload_unavailable', 'timestamp'}
+
+
+async def test_count_metadata_does_not_traverse_or_store_bodies(tmp_path, monkeypatch):
+    from amplifier_core import HookRegistry, HookResult
+    hooks, capabilities, records = HookRegistry(), {}, []
+    coordinator = SimpleNamespace(hooks=hooks, get_capability=capabilities.get,
+        register_capability=lambda key, value: capabilities.update({key: value}))
+    async def record(event, data):
+        records.append(data)
+        return HookResult()
+    hooks.register('provider:token_count', record, priority=100)
+    install_request_redaction(coordinator, directory=tmp_path)
+    def forbidden(*args, **kwargs):
+        pytest.fail('Metadata must not traverse, redact or save a body')
+    monkeypatch.setattr('amplifier_web.provider_recording.redact_request', forbidden)
+    monkeypatch.setattr('amplifier_web.provider_payloads.save', forbidden)
+    # An accidentally supplied body on the metadata event is dropped in O(1),
+    # even when large. Only the separate opted-in failure event can store it.
+    for size in (32, 4_000_000):
+        await hooks.emit('provider:token_count', {'phase': 'completed',
+            'raw_request': {'input': 'x' * size}, 'raw_response': {'input': 'x' * size}})
+    assert len(records) == 2
+    assert all(row['phase'] == 'completed' and set(row) == {'phase', 'timestamp'}
+               for row in records)
+    assert not list(tmp_path.iterdir())

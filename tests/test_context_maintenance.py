@@ -265,3 +265,28 @@ async def test_public_read_without_runtime_is_unavailable(tmp_path):
             'sessionId': sid, **context_maintenance.unavailable()}
     finally:
         await service.close()
+
+
+def test_count_correlation_is_passed_without_confusing_success_and_failure():
+    successful = "f17d2b46-86b0-46f9-8edc-cb1f0ce2c19f"
+    failed = "0549909e-f3d0-45a6-9269-afba13c603fd"
+    status = context_maintenance.project({"lastAttempt": {
+        "phase": "counting", "outcome": "failed",
+        "reportedCount": {"countId": successful, "measured_input_tokens": 123},
+        "failure": {"kind": "count_unavailable", "countId": failed, "statusCode": 400,
+                    "request_id": "private", "message": "private"}}})
+    record = status['maintenance']['lastAttempt']
+    assert record['reportedCount'] == {'countId': successful, 'measured_input_tokens': 123}
+    assert record['failure'] == {'kind': 'count_unavailable', 'countId': failed, 'statusCode': 400}
+    assert 'private' not in json.dumps(status)
+
+
+@pytest.mark.parametrize('identity', [None, True, [], 'private',
+    'F17D2B46-86B0-46F9-8EDC-CB1F0CE2C19F', 'f17d2b4686b046f98edccb1f0ce2c19f',
+    '{f17d2b46-86b0-46f9-8edc-cb1f0ce2c19f}', 'f17d2b46-86b0-46f9-8edc-cb1f0ce2c19f\n', 'x' * 100000],
+    ids=['missing', 'boolean', 'list', 'prose', 'uppercase', 'compact', 'braces', 'newline', 'oversized'])
+def test_invalid_provider_ids_do_not_escape_the_worker_or_host_projection(identity):
+    status = {'lastAttempt': {'reportedCount': {'countId': identity},
+        'failure': {'kind': 'count_unavailable', 'countId': identity}}}
+    record = context_maintenance.project(status)['maintenance']['lastAttempt']
+    assert record['reportedCount'] == {} and record['failure'] == {'kind': 'count_unavailable'}

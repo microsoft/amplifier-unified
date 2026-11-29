@@ -35,7 +35,8 @@ async def test_public_read_reports_real_active_count_then_failure_without_turn(t
     entered, release = asyncio.Event(), asyncio.Event()
     error = RuntimeError("PRIVATE-REQUEST-DETAIL")
     error.context_count_unavailable = False
-    error.count_failure = {"category": "request_error", "httpStatus": 400}
+    count_id = "f17d2b46-86b0-46f9-8edc-cb1f0ce2c19f"
+    error.count_failure = {"category": "request_error", "httpStatus": 400, "count_id": count_id}
     async def count(view):
         entered.set()
         await release.wait()
@@ -68,7 +69,8 @@ async def test_public_read_reports_real_active_count_then_failure_without_turn(t
         assert await asyncio.gather(task, return_exceptions=True) == [error]
         failed = await read()
         attempt = failed['maintenance']['lastAttempt']
-        assert attempt['failure'] == {'kind': 'count_unavailable', 'category': 'request_error', 'statusCode': 400}
+        assert attempt['failure'] == {'kind': 'count_unavailable', 'category': 'request_error',
+                                      'statusCode': 400, 'countId': count_id}
         assert attempt['countCalls'] == 1 and attempt['paidCalls'] == 0
         assert coordinator.session_state == before and await context.get_messages() == original
         assert worker.stop_revision == 7 and not row['pending'] and not row['inflight']
