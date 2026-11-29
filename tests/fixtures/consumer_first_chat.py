@@ -1,5 +1,5 @@
 """Actual packaged Work worker; real OpenAI provider against synthetic loopback inference."""
-import argparse,asyncio,json,os,socket,subprocess,sys,threading,time,uuid
+import argparse,asyncio,errno,json,os,socket,subprocess,sys,threading,time,uuid
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 parser=argparse.ArgumentParser(description=__doc__)
@@ -9,12 +9,30 @@ parser.add_argument('--output',type=Path,required=True)
 args=parser.parse_args()
 payload=args.payload.resolve(); digest=args.manifest_sha256; task=args.output.resolve()
 # This fixture proves real kernel isolation, not a failed request to one site.
-# Hosted Linux and task-owned DTU execution both enter a new network namespace.
-if sys.platform!='linux' or os.readlink('/proc/self/ns/net')==os.readlink('/proc/1/ns/net'):
-    raise RuntimeError('Run only inside a dedicated Linux network namespace')
-interfaces=json.loads(subprocess.check_output(['ip','-j','link','show'],text=True))
-if any(row['ifname']!='lo' for row in interfaces):
-    raise RuntimeError('The first-chat namespace must contain only loopback')
+# Linux uses a fresh namespace. Mac uses the checked-in Seatbelt profile around
+# this process and all its descendants, with positive EPERM checks below.
+if sys.platform=='linux':
+    if os.readlink('/proc/self/ns/net')==os.readlink('/proc/1/ns/net'):
+        raise RuntimeError('Run only inside a dedicated Linux network namespace')
+    interfaces=json.loads(subprocess.check_output(['ip','-j','link','show'],text=True))
+    if any(row['ifname']!='lo' for row in interfaces):
+        raise RuntimeError('The first-chat namespace must contain only loopback')
+    isolation='linux-loopback-network-namespace'
+elif sys.platform=='darwin':
+    isolation='macos-seatbelt-loopback-only'
+    for family,address in ((socket.AF_INET,'1.1.1.1'),(socket.AF_INET6,'2606:4700:4700::1111')):
+        for kind in (socket.SOCK_STREAM,socket.SOCK_DGRAM):
+            with socket.socket(family,kind) as probe:
+                probe.settimeout(1)
+                try:
+                    if kind==socket.SOCK_STREAM: probe.connect((address,443))
+                    else: probe.sendto(b'consumer-isolation-probe',(address,443))
+                except OSError as error:
+                    if error.errno!=errno.EPERM:
+                        raise RuntimeError('External IP access was not positively denied by macOS') from error
+                else: raise RuntimeError('Run under the consumer loopback-only macOS profile')
+else:
+    raise RuntimeError('No qualified process network isolation for this platform')
 task.mkdir(parents=True,exist_ok=False)
 from amplifier_web.consumer_bundles import validate_bundle
 initial=validate_bundle(payload,expected_sha256=digest)
@@ -91,7 +109,7 @@ async def main():
         finished=[e for e in events if e['type']=='runtime.generation' and e.get('event')=='generation.finished']
         replies=[e for e in events if e['type']=='assistant.message']
         if not finished or not any(MARKER in e.get('text','') for e in replies): raise RuntimeError('Worker did not report the synthetic response and completed generation')
-        result.update(ok=True,elapsedSeconds=round(time.monotonic()-start,3),source=json.loads((payload/'bundle.json').read_text())['source'],profile='work',provider='provider-openai',inference='synthetic OpenAI-protocol fixture on loopback',externalNetworkBlocked=True,workerIdentity=manager.workers[session['id']].get('native_worker_pid'),readyReports=[e.get('report') for e in events if e['type']=='runtime.status' and e.get('status')=='ready'],requests=requests,completedGenerations=len(finished),assistantTexts=[e['text'] for e in replies],sessionId=session['id'])
+        result.update(ok=True,elapsedSeconds=round(time.monotonic()-start,3),source=json.loads((payload/'bundle.json').read_text())['source'],profile='work',provider='provider-openai',inference='synthetic OpenAI-protocol fixture on loopback',externalNetworkBlocked=True,isolation=isolation,workerIdentity=manager.workers[session['id']].get('native_worker_pid'),readyReports=[e.get('report') for e in events if e['type']=='runtime.status' and e.get('status')=='ready'],requests=requests,completedGenerations=len(finished),assistantTexts=[e['text'] for e in replies],sessionId=session['id'])
     except BaseException as exc:
         result.update(ok=False,errorType=type(exc).__name__,error=str(exc),requests=requests)
         raise

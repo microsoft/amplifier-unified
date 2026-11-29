@@ -184,3 +184,27 @@ async def test_observe_existing_installation_never_reinstalls_or_restarts(
     assert result["status"] == "current" and result["network"]["origin"].startswith("https://localhost:")
     assert (root / setup.RECORD).read_bytes() == before
     assert not background
+
+
+@pytest.mark.parametrize("changed_during_probe", [False, True])
+async def test_observation_reuses_newer_active_generation_without_replacing_it(
+        tmp_path, delivery, background, monkeypatch, changed_during_probe):
+    root, _ = await install(tmp_path, delivery)
+    from amplifier_web import application_generations as generations, installation_health
+    before = (root / setup.RECORD).read_bytes()
+    identity = setup.record(root / "app")["installation"]
+    selected = {"bootstrap": identity, "version": "9.9.9", "revision": "c" * 40}
+    monkeypatch.setattr(generations, "bootstrap_identity", lambda prefix: identity)
+    monkeypatch.setattr(generations, "active", lambda home: selected)
+    monkeypatch.setattr(service, "managed", lambda home: True)
+    monkeypatch.setattr(service, "install", lambda *a, **k: pytest.fail("No restart"))
+    async def health(home, *, wait):
+        if changed_during_probe:
+            selected.update(version="9.9.10", revision="d" * 40)
+        return {"ok": True}
+    monkeypatch.setattr(installation_health, "status", health)
+    result = await entry.observe_installed(root)
+    assert result["version"] == "9.9.9" and result["revision"] == "c" * 40
+    assert result["ok"] is (not changed_during_probe)
+    assert (root / setup.RECORD).read_bytes() == before
+    assert not background

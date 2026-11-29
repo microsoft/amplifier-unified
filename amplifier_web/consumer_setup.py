@@ -153,21 +153,24 @@ async def observe_installed(root):
     registration alone never establishes that this installation is ready.
     """
     from . import consumer_installation as setup, deployment, deployment_service as services, tls
-    from .installation_health import status
+    from .installation_health import status, started_identity
     root = setup._root(root)
     home = root / "app"
     value = setup.installed_target(home)["record"]
+    baseline = {"version": value["version"], "revision": value["revision"]}
+    selected = started_identity(home, baseline)
     registered = await asyncio.to_thread(services.managed, home)
     health = await status(home, wait=10)
-    ready = registered is True and health.get("ok") is True
+    ready = (registered is True and health.get("ok") is True
+             and started_identity(home, baseline) == selected)
     config = deployment.load_server_config(home)
     origin = deployment.validate_origin(f"https://localhost:{config['port']}")
     fingerprint = tls.ca_fingerprint(home)
     if origin not in config["public_origins"] or fingerprint is None:
         raise ValueError("This host's secure local address needs attention; its settings were kept.")
     return {"schemaVersion": 1, "ok": ready, "status": "current",
-            "root": str(root), "home": str(home), "version": value["version"],
-            "revision": value["revision"], "launcher": value["launcher"],
+            "root": str(root), "home": str(home), "version": selected["version"],
+            "revision": selected["revision"], "launcher": value["launcher"],
             "service": {"requested": True, "registered": registered, "ready": ready,
                         "health": health, "message": health.get("message")},
             "network": {"origin": origin, "caFingerprint": fingerprint},

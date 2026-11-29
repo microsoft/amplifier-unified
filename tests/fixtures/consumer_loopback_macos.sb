@@ -1,0 +1,10 @@
+; Qualification process and descendants only, never a live user's host.
+; Package installation and Work's first chat must need no external IP route.
+(version 1)
+(allow default)
+(deny network-outbound)
+(deny network-inbound)
+(deny network-bind)
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
+(allow network-bind (local ip "localhost:*"))
