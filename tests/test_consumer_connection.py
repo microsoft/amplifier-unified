@@ -32,6 +32,54 @@ def test_read_does_not_initialize_missing_host(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def test_native_inspection_requires_no_trust_and_confirmation_is_bound(host, tmp_path, monkeypatch, capsys):
+    _, offer = host
+    path = tmp_path / "connection.amplifier-connection"
+    path.write_bytes(connection.encode(offer))
+    monkeypatch.setattr(connection, "install_browser_trust", lambda *a, **k: pytest.fail("Inspection is not confirmation"))
+    assert connection.main(["--offer-file", str(path)]) == 0
+    import json
+    result = json.loads(capsys.readouterr().out)
+    assert result["trust"] == "not_requested"
+    assert result["digest"] == connection.digest(offer)
+    assert len(result["comparisonCode"].split("-")) == 6
+    assert result["comparisonCode"] == connection.comparison_code(offer)
+    changed = {**offer, "origin": offer["origin"].replace(":8941", ":8942")}
+    assert connection.comparison_code(changed) != result["comparisonCode"]
+
+
+def test_native_confirmation_of_a_changed_file_does_not_probe_or_import(host, tmp_path, monkeypatch, capsys):
+    _, offer = host
+    path = tmp_path / "connection.amplifier-connection"
+    changed = {**offer, "origin": offer["origin"].replace(":8941", ":8942")}
+    path.write_bytes(connection.encode(changed))
+    monkeypatch.setattr(connection, "_probe", lambda *a: pytest.fail("Changed file must not reach network"))
+    assert connection.main(["--offer-file", str(path), "--confirmed-digest", connection.digest(offer)]) == 1
+    assert 'does not match the host' in capsys.readouterr().out
+
+
+async def test_guided_download_keeps_auth_and_matches_the_original_computer(aiohttp_client, tmp_path):
+    from amplifier_web.server import create_app
+    from test_service import Runtime
+    consumer_network.prepare_consumer_network(tmp_path)
+    app = await create_app(tmp_path, workspace=tmp_path, runtime=Runtime(), voice=False,
+                           preload_providers=False, background_updates=False, background_work=False)
+    client = await aiohttp_client(app)
+    offer = connection.export_connection(tmp_path)
+    assert (await client.get("/api/consumer-connection")).status == 401
+    page = await client.get("/setup")
+    assert page.status == 200
+    content = await page.text()
+    assert connection.comparison_code(offer) in content
+    assert "openssl" not in content and "Terminal" not in content
+    response = await client.get("/api/consumer-connection", headers={"Authorization": "Bearer " + app["control_token"]})
+    assert response.status == 200
+    assert await response.json() == offer
+    assert response.headers["Cache-Control"] == "no-store"
+    assert "Amplifier.amplifier-connection" in response.headers["Content-Disposition"]
+    assert b"PRIVATE KEY" not in await response.read()
+
+
 @pytest.mark.parametrize("change", [
     {"origin": "http://localhost:8941"}, {"origin": "https://elsewhere.local:8941"},
     {"origin": "https://localhost:8941/#secret"}, {"installationId": "b" * 32},

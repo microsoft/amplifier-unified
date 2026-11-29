@@ -517,6 +517,12 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
                             headers={"Content-Disposition": 'attachment; filename="amplifier-unified-ca.crt"'})
 
     async def setup(request):
+        if (data_dir / "config/consumer-network.json").exists():
+            from .consumer_connection import export_connection, comparison_code
+            from .setup_page import render_consumer_setup_page
+            offer = await asyncio.to_thread(export_connection, data_dir)
+            return web.Response(text=render_consumer_setup_page(comparison_code(offer)), content_type="text/html",
+                headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"})
         certificate = ca_bytes(data_dir)
         from .tls import ca_fingerprint
         return web.Response(
@@ -528,6 +534,17 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
             content_type="text/html",
             headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"},
         )
+
+    async def consumer_connection_file(request):
+        from .consumer_connection import export_connection, encode
+        try:
+            offer = await asyncio.to_thread(export_connection, data_dir)
+        except (OSError, ValueError):
+            raise web.HTTPNotFound(text="Guided connection setup is unavailable for this installation.")
+        # This route retains ordinary authentication; the anonymous setup page
+        # is not an alternate source of app credentials or sign-in authority.
+        return web.Response(body=encode(offer), content_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="Amplifier.amplifier-connection"'})
 
     async def events(request):
         from .browser_events import serve
@@ -723,6 +740,7 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     app.router.add_get(browser_entry.PASSWORD_PATH, browser_entry.password_page, allow_head=False)
     app.router.add_post(browser_entry.PASSWORD_PATH, browser_entry.password_page)
     app.router.add_get("/setup", setup)
+    app.router.add_get("/api/consumer-connection", consumer_connection_file, allow_head=False)
     app.router.add_get("/api/ca", certificate)
     app.router.add_get("/ca.crt", certificate)
     app.router.add_get("/api/canvas/{identity}/download", canvas_download)

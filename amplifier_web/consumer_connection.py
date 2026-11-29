@@ -8,6 +8,7 @@ prompt. This module never transfers private keys or signs a browser in.
 from __future__ import annotations
 
 import hashlib
+import base64
 import ipaddress
 import json
 import os
@@ -33,6 +34,12 @@ def encode(value: dict) -> bytes:
 
 def digest(value: dict) -> str:
     return hashlib.sha256(encode(value)).hexdigest()
+
+
+def comparison_code(value: dict) -> str:
+    """120-bit comparison shown on the original host and receiving computer."""
+    text = base64.b32encode(bytes.fromhex(digest(value))[:15]).decode("ascii")
+    return "-".join(text[index:index + 4] for index in range(0, len(text), 4))
 
 
 def export_connection(home: Path) -> dict:
@@ -162,3 +169,37 @@ def install_browser_trust(value: dict, *, expected_digest: str) -> dict:
     return {"installationId": value["installationId"], "origin": value["origin"],
             "rootSha256": hashlib.sha256(der).hexdigest(), "trust": outcome,
             "browserVerified": False}
+
+
+def main(argv=None):
+    """Bounded public-file adapter for native setup's included interpreter."""
+    import argparse
+    parser = argparse.ArgumentParser(description="Set up a verified Amplifier browser connection.")
+    parser.add_argument("--offer-file", type=Path, required=True)
+    parser.add_argument("--confirmed-digest", help="Exact offer digest after the person compares both computers")
+    args = parser.parse_args(argv)
+    try:
+        from .consumer_bundles import _object
+        with args.offer_file.open("rb") as stream:
+            raw = stream.read(LIMIT + 1)
+        if len(raw) > LIMIT:
+            raise ValueError("This connection file is too large.")
+        value = json.loads(raw, object_pairs_hook=_object)
+        selected = digest(value)
+        # Inspection validates material but grants no trust. Only the later
+        # explicit comparison confirmation enters the OS trust owner.
+        validate_connection(value, expected_digest=selected)
+        result = {"ok": True, "origin": value["origin"], "digest": selected,
+                  "comparisonCode": comparison_code(value), "trust": "not_requested"}
+        if args.confirmed_digest is not None:
+            result.update(install_browser_trust(value, expected_digest=args.confirmed_digest))
+            result["ok"] = result["trust"] in {"added", "present"}
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["ok"] else 1
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as error:
+        print(json.dumps({"ok": False, "message": str(error)}))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
