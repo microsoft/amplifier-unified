@@ -215,6 +215,124 @@ async def test_only_root_completion_releases_first_item_with_captured_settings(a
     assert receipt(app, 'first')['delivery'] == 'accepted'
 
 
+@pytest.mark.parametrize('manual', [False, True])
+async def test_delayed_input_validates_canonical_history_before_materialization(active, monkeypatch, manual):
+    app, runtime, session = active
+    await queued(app)
+    await settle(app)
+    original = app.history.ensure_loaded
+    calls = []
+
+    async def validate(sid, *, hydrate=True):
+        assert not app.lock.locked()  # Native history may need asynchronous I/O.
+        assert [row['id'] for row in session['queuedMessages']['items']] == ['queued-first']
+        assert not any(row.get('inputId') == 'queued-first' for row in session['messages'])
+        assert runtime.sent == runtime.steered == runtime.started == []
+        calls.append((sid, hydrate))
+        return await original(sid, hydrate=hydrate)
+
+    monkeypatch.setattr(app.history, 'ensure_loaded', validate)
+    if manual:
+        await action(app, 'sendNow', itemId='queued-first')
+    else:
+        await lifecycle(app, 'generation.finished')
+    await settle(app)
+    assert calls == [(session['id'], False)]
+    delivered = runtime.steered if manual else runtime.sent
+    assert [row[2] for row in delivered] == ['queued-first']
+    assert receipt(app, 'queued-first')['delivery'] == 'accepted'
+
+
+@pytest.mark.parametrize('manual', [False, True])
+async def test_unavailable_saved_source_keeps_queued_input_and_files_without_effects(active, manual):
+    app, runtime, session = active
+    with app.clients.bind('browser'):
+        app.clients.attachments(session).append({'id': 'kept-file', 'name': 'saved.txt'})
+        await queued(app, attachmentIds=['kept-file'])
+    await settle(app)
+    before = copy.deepcopy(session['queuedMessages']['items'])
+    captured = copy.deepcopy(session['_queuedMessageInputs'])
+    # The canonical history owner now knows this native source is unavailable.
+    # Exercise its real refusal; do not replace it with a synthetic exception.
+    session.update(nativeProject='unavailable-native-project', workspaceAvailable=False)
+    if manual:
+        with pytest.raises(AppError, match='project folder is unavailable') as refused:
+            await action(app, 'sendNow', itemId='queued-first')
+        assert refused.value.status == 409
+    else:
+        await lifecycle(app, 'generation.finished')
+        await settle(app)
+        assert session['queuedMessages']['status'] == 'held'
+        assert 'project folder is unavailable' in session['queuedMessages']['reason']
+    assert session['queuedMessages']['items'] == before
+    assert session['_queuedMessageInputs'] == captured
+    assert receipt(app, 'queued-first')['delivery'] == 'queued'
+    assert not any(row.get('inputId') == 'queued-first' for row in session['messages'])
+    assert runtime.sent == runtime.steered == runtime.started == runtime.stopped == []
+
+
+@pytest.mark.parametrize('held', [False, True])
+async def test_unready_queue_does_not_read_native_history(active, monkeypatch, held):
+    from amplifier_web.queued_delivery import drain
+    app, runtime, session = active
+    await queued(app)
+    await settle(app)
+    if held:
+        await app.dispatch('conversation.stop', {'sessionId': session['id']})
+        await settle(app)
+    validate = AsyncMock(side_effect=AssertionError('Unready queue must not read history'))
+    monkeypatch.setattr(app.history, 'ensure_loaded', validate)
+    await drain(app, session['id'])
+    validate.assert_not_awaited()
+    assert [row['id'] for row in session['queuedMessages']['items']] == ['queued-first']
+    assert runtime.sent == runtime.steered == runtime.started == []
+
+
+@pytest.mark.parametrize('intervention', ['stop', 'reorder'])
+async def test_queue_rechecks_current_intent_after_async_history_validation(active, monkeypatch, intervention):
+    app, runtime, session = active
+    await queued(app, 'first')
+    await queued(app, 'second')
+    await settle(app)
+    original = app.history.ensure_loaded
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def validate(sid, *, hydrate=True):
+        assert not app.lock.locked()
+        calls.append((sid, hydrate))
+        await original(sid, hydrate=hydrate)
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(app.history, 'ensure_loaded', validate)
+    await lifecycle(app, 'generation.finished')
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        assert runtime.sent == runtime.steered == runtime.started == []
+        if intervention == 'stop':
+            await app.dispatch('conversation.stop', {'sessionId': session['id']})
+            stop = session['interruptionRevision']
+        else:
+            await action(app, 'reorder', ids=['second', 'first'])
+    finally:
+        release.set()
+        await settle(app)
+    assert calls == [(session['id'], False)]
+    if intervention == 'stop':
+        assert session['interruptionRevision'] == stop
+        assert session['queuedMessages']['status'] == 'held'
+        assert [row['id'] for row in session['queuedMessages']['items']] == ['first', 'second']
+        assert runtime.sent == runtime.steered == runtime.started == []
+        assert all(receipt(app, identity)['delivery'] == 'queued' for identity in ('first', 'second'))
+    else:
+        # Validation chose no item. The later order is the current user intent.
+        assert [row[2] for row in runtime.sent] == ['second']
+        assert [row['id'] for row in session['queuedMessages']['items']] == ['first']
+        assert receipt(app, 'second')['delivery'] == 'accepted'
+        assert receipt(app, 'first')['delivery'] == 'queued'
+
+
 async def test_duplicate_completion_cannot_drain_next_item_before_new_generation_observed(active):
     app, runtime, session = active
     await queued(app, 'first')
