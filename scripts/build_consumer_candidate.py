@@ -94,7 +94,7 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
     run([uv, '--no-config', '--no-python-downloads', 'venv', '--python', sys.executable, collector], cwd=output, env=env)
     python = collector / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
     run([uv, '--no-config', '--no-python-downloads', 'pip', 'install', '--python', python,
-         '--no-build-package', 'amplifier-core', '--overrides', overrides,
+         '--only-binary', 'amplifier-core', '--overrides', overrides,
          '--requirement', requirements, wheel.path], cwd=output, env=env)
     command = [python, '-B', '-I', ROOT / 'scripts/collect_consumer_inputs.py', 'collect',
                '--app-wheel', wheel.path, '--source', source, '--target', native_target(),
