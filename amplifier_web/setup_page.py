@@ -53,7 +53,7 @@ a {{ color:#0758a8; }} @media(max-width:40rem) {{ main {{ margin:0; padding:1.25
 </style></head><body><main><h1>Connect another computer</h1>
 <p>Keep this page open on the computer already running Amplifier.</p>
 {remote}
-<ol><li><a href="/api/consumer-connection">Download the connection file</a> and send it to your other computer using your usual file-sharing method. It contains only public connection information.</li>
+<ol><li><a href="/setup/connection">Download the connection file</a> and send it to your other computer using your usual file-sharing method. It contains only public connection information.</li>
 <li>On that computer, open Amplifier or Amplifier Host Setup, choose <strong>Connect to another computer</strong>, and select the file.</li>
 <li>Check that the code below matches the one in setup, then allow the secure connection when your computer asks.</li></ol>
 <p><strong>Connection code</strong></p><p><code>{escape(code)}</code></p>

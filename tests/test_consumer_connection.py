@@ -78,6 +78,9 @@ def test_native_confirmation_of_a_changed_file_does_not_probe_or_import(host, tm
 
 
 async def test_guided_download_keeps_auth_and_matches_the_original_computer(aiohttp_client, tmp_path):
+    from html.parser import HTMLParser
+    from urllib.parse import parse_qs, urlsplit
+    from amplifier_web.auth import new_session, SESSION_COOKIE
     from amplifier_web.server import create_app
     from test_service import Runtime
     consumer_network.prepare_consumer_network(tmp_path)
@@ -91,6 +94,32 @@ async def test_guided_download_keeps_auth_and_matches_the_original_computer(aioh
     content = await page.text()
     assert connection.comparison_code(offer) in content
     assert "openssl" not in content and "Terminal" not in content
+    class Download(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.links = []
+        def handle_starttag(self, tag, attrs):
+            if tag == 'a':
+                self.links.append(dict(attrs).get('href'))
+    page_links = Download()
+    page_links.feed(content)
+    download = next(link for link in page_links.links if link != '/')
+    # Follow the actual page link without inventing a bearer header that a
+    # normal browser navigation cannot send. Sign-in retains the download.
+    signed_out = await client.get(download, allow_redirects=False)
+    assert signed_out.status == 307
+    redirect = urlsplit(signed_out.headers['Location'])
+    assert redirect.path == '/login'
+    assert parse_qs(redirect.query) == {'next': [download]}
+    cookie = {'Cookie': SESSION_COOKIE + '=' + new_session(app['session_secret'])}
+    downloaded = await client.get(download, headers=cookie)
+    assert downloaded.status == 200
+    assert await downloaded.json() == offer
+    assert downloaded.headers['Cache-Control'] == 'no-store'
+    assert 'Amplifier.amplifier-connection' in downloaded.headers['Content-Disposition']
+    foreign = await client.get(download, headers={**cookie, 'Sec-Fetch-Site': 'cross-site'},
+                               allow_redirects=False)
+    assert foreign.status == 403
     response = await client.get("/api/consumer-connection", headers={"Authorization": "Bearer " + app["control_token"]})
     assert response.status == 200
     assert await response.json() == offer
