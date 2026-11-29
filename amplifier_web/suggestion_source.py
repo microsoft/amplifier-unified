@@ -44,7 +44,8 @@ def speaker(row):
     if origin in {'agent', 'peer', 'scheduler', 'approval', 'observation', 'system'}:
         return {'kind': 'agent' if origin in {'agent', 'peer'} else 'system',
                 'id': origin}
-    if row.get('scheduledRunId') or row.get('approvalId') or row.get('questionId') or row.get('taskInput'):
+    if any(row.get(key) for key in ('scheduledRunId', 'approvalId', 'questionId', 'taskInput',
+                                    'observation', 'observation_id')):
         return {'kind': 'system'}
     metadata = row.get('metadata') or {}
     marker = metadata.get('amplifier_input') if isinstance(metadata, dict) else None
@@ -159,39 +160,60 @@ def text_of(row):
     return text if isinstance(text, str) and text.strip() else ''
 
 
-def public_rows(rows):
+def public_rows(rows, *, evidence=None):
     """Classify in source order. Exact reply linkage outranks adjacency."""
     result = []
     anchors = {}
-    previous_human = False
-    for row in rows:
+    adjacency = (None, -1)
+    latest_user = -1
+    latest_reply = -1
+    for index, row in enumerate(rows):
         role = row.get('role')
         if role not in {'user', 'assistant'}:
             continue
         actor = speaker(row)
-        visible = public_text(row) and not unsettled(row)
+        stable = not unsettled(row)
+        public = public_text(row)
+        visible = public and stable
         if role == 'user':
             human = visible and actor['kind'] == 'human'
             # Even an excluded input breaks adjacency. Without an exact link,
             # a reply must not inherit a human label from an older input.
-            previous_human = human
+            kind = ('human' if human else actor['kind']
+                    if stable and actor['kind'] in {'agent', 'system'} else None)
+            adjacency = (kind, index)
+            if not stable or actor['kind'] in {'human', 'unknown'}:
+                latest_user = index
         else:
             source = row.get('sourceMessageId')
             exact_input = row.get('inputId')
             if isinstance(source, str) and source:
-                human = anchors.get(('message', source), False)
+                linkage, parent = anchors.get(('message', source), (None, -1))
             elif isinstance(exact_input, str) and exact_input:
-                human = anchors.get(('input', exact_input), False)
+                linkage, parent = anchors.get(('input', exact_input), (None, -1))
+                # Some saved assistant continuations use the parent message ID
+                # as inputId. Accept that exact assistant target only when no
+                # user-input identity (including an ambiguous one) competes.
+                if (('input', exact_input) not in anchors
+                        and anchors.get(('message', exact_input), (None, -1))[0] == 'assistant'):
+                    linkage = 'assistant'
             else:
-                human = previous_human
+                linkage, parent = adjacency
+            human = linkage == 'human'
             human = human and visible and actor['kind'] not in {'system', 'unknown'}
+            if human and text_of(row):
+                latest_reply = parent
+            if evidence is not None and visible and text_of(row):
+                evidence['fallback'] = (latest_reply >= latest_user and latest_reply >= 0
+                                        and linkage in {'agent', 'system', 'assistant'})
         keys = [('message', row.get('id'), role == 'user')]
         if role == 'user':
             keys.extend(('input', identity, True) for identity in
                         (row.get('inputId'), row.get('nativeInputId')) if identity)
         for scope, identity, is_input in set(key for key in keys if isinstance(key[1], str)):
             key = scope, identity
-            anchors[key] = key not in anchors and is_input and human
+            anchors[key] = ((None, -1) if key in anchors else
+                            adjacency if is_input else ('assistant' if visible else None, index))
         if not human or not (text := text_of(row)):
             continue
         item = {key: row[key] for key in ('id', 'role', 'agentId', 'agentLabel')
@@ -237,11 +259,11 @@ def select(rows, budget):
     return list(reversed(selected)) if selected and selected[0]['role'] == 'assistant' else []
 
 
-def witness(service, sid, config=None, *, components=None):
-    return _snapshot(service, sid, config, components=components)[2]
+def witness(service, sid, config=None, *, components=None, evidence=None):
+    return snapshot(service, sid, config, components=components, evidence=evidence)[2]
 
 
-def _snapshot(service, sid, config, *, components=None):
+def snapshot(service, sid, config, *, components=None, evidence=None):
     """One authorized bounded suffix, with identical capture/currentness selection."""
     windows = service.history.windows
     session = service._session(sid, hydrate=False)
@@ -294,25 +316,31 @@ def _snapshot(service, sid, config, *, components=None):
     rows = display_inputs(service, session, rows)
     tail = next((row for row in reversed(rows) if row.get('role') in {'user', 'assistant'}
                  and public_text(row) and not unsettled(row) and text_of(row)), None)
-    projected = public_rows(rows)
-    # Keep the true selected display tail separate from eligibility and payload.
-    # A peer-only/latest ineligible reply cannot be replaced by an older reply.
-    matching_tail = (tail and tail['role'] == 'assistant' and projected
-                     and projected[-1]['id'] == tail['id'])
+    attribution = {}
+    projected = public_rows(rows, evidence=attribution)
+    same_tail = tail and projected and projected[-1]['id'] == tail['id']
+    fallback = bool(tail and tail['role'] == 'assistant' and projected
+                    and not same_tail and attribution.get('fallback'))
     config = config or {}
     budget = config.get('_inputBudget')
     if budget is None:
         budget = transcript_budget(config.get('prompt', INSTRUCTION))
-    selected = select(projected, budget) if matching_tail else []
+    selected = select(projected, budget) if (same_tail or fallback) else []
     if gaps and not any(row['role'] == 'user' for row in projected):
         raise Unavailable('transcript_unavailable')
     observed(projected=selected, cold=cold, stamp=stamp)
-    return selected, tail and tail['id'], digest([owner, tail and (tail['id'], tail['role']), selected])
+    tail_id = tail and tail['id']
+    tail_key = (tail_id, tail['role']) if tail else None
+    fallback_key = digest([tail_key, text_of(tail), speaker(tail), tail.get('sourceMessageId'),
+                           tail.get('inputId')]) if fallback else None
+    if evidence is not None:
+        evidence.update(fallbackKey=fallback_key)
+    return selected, tail_id, digest([owner, (*tail_key, fallback_key) if fallback else tail_key, selected])
 
 
 async def capture(service, sid, config, expected_last):
     async with service.lock:
-        rows, tail, key = _snapshot(service, sid, config)
+        rows, tail, key = snapshot(service, sid, config)
     if tail is not None and tail != expected_last:
         raise Unavailable('source_changed')
     return rows, key
