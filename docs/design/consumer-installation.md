@@ -49,6 +49,16 @@ outer signing cannot rewrite the compressed host files. Windows composition
 precedes installer signing. Both archive and manifest digests are retained.
 Consumer signing is not established by a successful composition test.
 
+Windows distribution remains an unsigned private preview under the user's
+November 28 decision. No Windows signing certificate or account is configured;
+paid enrollment is deferred. Microsoft's Artifact Signing lists a $9.99 monthly
+Basic tier and requires identity validation. SignPath Foundation offers free
+signing for eligible open-source projects, subject to its admission and project
+conditions; eligibility or immediate availability is not assumed. Neither a
+private-preview label nor a signature settles an antivirus detection. Retain
+scanner results and resolve the detected or inconclusive outcome before another
+installer attempt. The signed/notarized Mac path remains separate.
+
 ## Installation, updates and extensions
 
 The host setup entrypoint returns a bounded machine-readable receipt:
