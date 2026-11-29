@@ -368,11 +368,37 @@ def fresh_user_environment():
         assert user.CreateEnvironmentBlock(C.byref(block), token, False)
         try:
             text = C.cast(block, C.POINTER(C.c_wchar))
-            return environment_values(text)
+            env = environment_values(text)
+            # Use only the two saved PATH values of a new terminal, not the
+            # launcher's or this workflow's process PATH.
+            path_name = next(name for name in env if name.casefold() == "path")
+            env[path_name] = registry_terminal_path(env)
+            return env
         finally:
             user.DestroyEnvironmentBlock(block)
     finally:
         kernel.CloseHandle(token)
+
+
+def registry_terminal_path(env):
+    """Machine Path, then user Path. Read only; expand with the fresh environment."""
+    import re
+    import winreg
+    values = {name.casefold(): value for name, value in env.items()}
+    parts = []
+    for hive, name in ((winreg.HKEY_LOCAL_MACHINE,
+                        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                       (winreg.HKEY_CURRENT_USER, "Environment")):
+        try:
+            with winreg.OpenKey(hive, name) as key:
+                value, kind = winreg.QueryValueEx(key, "Path")
+        except FileNotFoundError:
+            continue
+        assert isinstance(value, str) and kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ)
+        if kind == winreg.REG_EXPAND_SZ:
+            value = re.sub(r"%([^%]+)%", lambda match: values.get(match[1].casefold(), match[0]), value)
+        parts.append(value)
+    return ";".join(parts)
 
 
 def command_path_proof(root, *, phase="first setup"):
@@ -437,9 +463,38 @@ def command_path_proof(root, *, phase="first setup"):
     assert bash["exitCode"] == 0 and "usage:" in bash["stdout"], bash
     proof["GitBash"] = "PASS: Git Bash with the command folder prepended to PATH ran --help and returned 0"
     assert windows_cli_path.doctor(home)["ok"] is True
-    diagnostic = execute([cmd, "/d", "/c", "amplifier-unified doctor"], env=env, cwd=root)
-    assert "Command folder is on your user PATH." in diagnostic["stdout"], diagnostic
-    proof["doctor"] = "PASS: the public doctor command reported the command folder on user PATH"
+    # Do not let the workflow's UTF-8 setting hide a Windows pipe failure.
+    doctor_env = {**env, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252:strict"}
+    # The command must find setup's own helper, not rely on the test adding it.
+    assert (root / "uv/uv.exe").is_file()
+    path_name = next(name for name in doctor_env if name.casefold() == "path")
+    assert doctor_env[path_name] == registry_terminal_path(env)
+    assert str(root / "uv").casefold() not in doctor_env[path_name].casefold().split(";")
+    proof["doctorPath"] = "PASS: doctor used machine Path plus user Path from the registry; no folder added"
+    print(f"{phase}: {proof['doctorPath']}", flush=True)
+    diagnostic = execute([cmd, "/d", "/c", "amplifier-unified doctor"], env=doctor_env, cwd=root)
+    rows = ("Setup helper is available", "Component download support is available", "Settings are valid",
+            "Command folder is on your user PATH.", "No Amplifier password is set.",
+            "Secure connection is configured")
+    assert diagnostic["exitCode"] == 0, diagnostic
+    assert all(row in diagnostic["stdout"] for row in rows), diagnostic
+    assert "[ok]" in diagnostic["stdout"] and "Traceback" not in diagnostic["stderr"], diagnostic
+    print(diagnostic["stdout"], end="", flush=True)
+    proof["doctor"] = "PASS: public doctor returned 0 through cmd.exe with cp1252:strict; all six rows present"
+    report = root / "doctor-report.txt"
+    # /c consumes a raw command, not a CRT-quoted argument (as above).
+    redirect_line = subprocess.list2cmdline([str(cmd), "/d", "/v:off", "/c"])
+    redirected = execute(redirect_line + f' amplifier-unified doctor > "{report}"',
+                         env=doctor_env, cwd=root)
+    text = report.read_text(encoding="cp1252")
+    assert redirected["exitCode"] == 0, redirected
+    assert all(row in text for row in rows) and "[ok]" in text, text
+    assert "Traceback" not in text + redirected["stdout"] + redirected["stderr"], redirected
+    proof["doctorFile"] = "PASS: public doctor > file through cmd.exe returned 0; all six rows present; no Traceback"
+    structured = execute([cmd, "/d", "/c", "amplifier-unified doctor --json"], env=doctor_env, cwd=root)
+    assert structured["exitCode"] == 0 and structured["json"]["ok"] is True, structured
+    assert len(structured["json"]["checks"]) == 6 and all(row["ok"] for row in structured["json"]["checks"])
+    proof["doctorJson"] = "PASS: public doctor --json returned 0; valid JSON; all six checks passed"
     for line in proof.values():
         print(f"{phase}: {line}", flush=True)
     return proof

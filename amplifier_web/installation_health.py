@@ -21,7 +21,10 @@ def doctor(home):
     from .host_dependencies import MissingHostDependency, require_uv, tool_path
     import shutil
     try:
-        require_uv()
+        if sys.platform == 'win32':
+            require_uv(home)
+        else:
+            require_uv()
         checks.append({'ok': True, 'message': 'Setup helper is available'})
     except MissingHostDependency as error:
         checks.append({'ok': False, 'message': str(error)})
@@ -40,8 +43,24 @@ def doctor(home):
     if sys.platform == 'win32':
         from .windows_cli_path import doctor as command_path
         checks.append(command_path(home))
-        checks.append({"ok": False, "message": "Windows owner-browser sign-in and task/host identity "
-                       "qualification remain pending. PAM is not used on Windows."})
+        from .auth import read_sign_in_key, saved_sign_out
+        try:
+            record = read_sign_in_key(home)
+            if record is not None and record[0] <= saved_sign_out(home):
+                record = None
+            if record is None:
+                message = ("No Amplifier password is set. Open Amplifier on this PC with: amplifier-unified open. "
+                           "To set a password, run: amplifier-unified browsers password.")
+            else:
+                kind = "password" if record[1].startswith("scrypt ") else "sign-in key"
+                message = f"An Amplifier {kind} is set."
+            checks.append({"ok": True, "message": message})
+        except (OSError, ValueError, RuntimeError):
+            # Includes NotImplementedError from the Windows private-file reader.
+            checks.append({"ok": False, "message": "Amplifier could not read the saved sign-in record. "
+                           "Run: amplifier-unified browsers sign-out. "
+                           "Then run: amplifier-unified browsers password. "
+                           "If a step fails, ask for help with this report."})
     else:
         try:
             import pam
@@ -114,7 +133,7 @@ async def status(home, wait=0):
     deadline = asyncio.get_running_loop().time() + wait
     while True:
         result = await _status_once(home)
-        if result['ok'] or result.get('qualificationPending') or result.get('service') in {'not configured', 'unavailable'}:
+        if result['ok'] or result.get('service') in {'not configured', 'unavailable'}:
             return result
         if asyncio.get_running_loop().time() >= deadline:
             return result
@@ -370,12 +389,17 @@ async def windows_working(home, *, wait=15.0):
 
 def display(result, *, as_json=False, verbose=False):
     if as_json:
-        print(json.dumps(result))
+        print(json.dumps(result, ensure_ascii=True))
         return
     if 'checks' in result:
-        print('Amplifier Unified · Installation check')
+        separator, passed, failed = '·', '✓', '•'
+        try:
+            '·✓•'.encode(getattr(sys.stdout, 'encoding', None) or 'utf-8')
+        except UnicodeEncodeError:
+            separator, passed, failed = '-', '[ok]', '[!]'
+        print(f'Amplifier Unified {separator} Installation check')
         for row in result['checks']:
-            print(('✓ ' if row['ok'] else '• ') + row['message'])
+            print((passed if row['ok'] else failed) + ' ' + row['message'])
             if verbose and row.get('detail'):
                 print('  ' + row['detail'])
     else:
