@@ -171,6 +171,11 @@ def candidate(*, distributions, host_resolution, source, output, frozen_sources=
               'distributions': len(manifest['build_inputs']['wheels']),
               'runtimeSources': len(manifest.get('runtime', {}).get('sources', []))}
     (output / 'candidate.json').write_text(json.dumps(result, indent=2) + '\n')
+    if target.startswith('linux-'):
+        from package_consumer_linux import compose
+        compose(archive=sealed['archive'], output=output / 'linux-setup',
+                archive_sha256=sealed['sha256'], manifest_sha256=sealed['manifestSha256'],
+                target=target, cache=output / 'python-cache')
     if target == 'windows-x86_64':
         command = [collector, '-B', '-I', ROOT / 'scripts/windows_consumer_release.py', 'build-packaged',
                    '--host-archive', sealed['archive'], '--archive-sha256', sealed['sha256'],

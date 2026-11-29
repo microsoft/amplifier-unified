@@ -16,6 +16,10 @@ on:
         type: choice
         default: all
         options: [all, linux-x86_64, linux-aarch64, darwin-x86_64, darwin-aarch64, windows-x86_64, windows-aarch64]
+      windows_baseline_run_id:
+        description: Optional earlier Windows x64 candidate run for actual installed update/rollback qualification
+        type: string
+        required: false
   workflow_call:
     inputs:
       source:
@@ -27,6 +31,9 @@ on:
       target:
         type: string
         default: all
+      windows_baseline_run_id:
+        type: string
+        default: ''
 
 # This reuses the ordinary release's wheel and host dependency selection. It
 # produces candidates only: native consumer acceptance and signed publication
@@ -206,6 +213,14 @@ jobs:
         if: matrix.target == 'windows-x86_64'
         shell: pwsh
         run: pwsh -NoProfile -File tests/fixtures/wsl_capability.ps1 -Output (Join-Path $env:RUNNER_TEMP 'wsl-capabilities.json')
+      - name: Acquire the exact earlier Windows candidate for a fresh baseline trial
+        if: matrix.target == 'windows-x86_64' && inputs.windows_baseline_run_id != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: consumer-host-windows-x86_64
+          path: ${{ runner.temp }}/windows-baseline
+          run-id: ${{ inputs.windows_baseline_run_id }}
+          github-token: ${{ github.token }}
       - name: Materialize native wheels and seal the complete payload
         env:
           EXPECTED_TARGET: ${{ matrix.target }}
@@ -229,11 +244,16 @@ jobs:
       - name: Exercise native Windows installation and owned scheduled host
         if: matrix.target == 'windows-x86_64'
         shell: pwsh
+        env:
+          BASELINE_RUN_ID: ${{ inputs.windows_baseline_run_id }}
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP 'native-consumer'
           $candidate = Get-Content -LiteralPath (Join-Path $root 'candidate.json') -Raw | ConvertFrom-Json
-          python -B -I tests/fixtures/windows_packaged_host_native.py --archive $candidate.archive --archive-sha256 $candidate.sha256 --manifest-sha256 $candidate.manifestSha256 --producer (Join-Path $root 'windows-setup') --output (Join-Path $root 'native-install-evidence')
+          $controller = Join-Path $root 'host/python/python.exe'
+          $baseline = @()
+          if ($env:BASELINE_RUN_ID) { $baseline = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'windows-baseline')) }
+          & $controller -B -I tests/fixtures/windows_packaged_host_native.py --archive $candidate.archive --archive-sha256 $candidate.sha256 --manifest-sha256 $candidate.manifestSha256 --producer (Join-Path $root 'windows-setup') --output (Join-Path $root 'native-install-evidence') @baseline
           if ($LASTEXITCODE -ne 0) { throw 'Native packaged host acceptance failed; inspect exact cleanup and result receipts.' }
       - name: Run actual Work first chat under macOS loopback-only policy
         if: runner.os == 'macOS'
@@ -251,6 +271,7 @@ jobs:
           path: |
             ${{ runner.temp }}/native-consumer/archive
             ${{ runner.temp }}/native-consumer/windows-setup
+            ${{ runner.temp }}/native-consumer/linux-setup
             ${{ runner.temp }}/native-consumer/candidate.json
             ${{ runner.temp }}/native-consumer/producer-inputs.json
             ${{ runner.temp }}/native-consumer/collector-project/pyproject.toml

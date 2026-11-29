@@ -90,6 +90,30 @@ the caller then removes its owned service, account, manager override and payload
 
 ## One archive for standalone and full native downloads
 
+Native candidate builds are manual or reusable workflow calls. Select one target
+while correcting a native failure, or `all` for complete qualification. The
+original failed run and its exact receipts remain evidence; another platform’s
+unchanged passing artifact does not need a diagnostic rebuild.
+
+Linux jobs additionally compose an executable `.run` installer using
+`package_consumer_linux.py`. It carries the unchanged canonical host ZIP and
+the bare pinned private Python as its extraction bootstrap, without a duplicate
+unpacked host graph. POSIX shell, GNU tar and coreutils are required; system
+Python, Git, uv, compilers and Python package downloads are not. It runs as the
+actual account and calls the ordinary `consumer_setup` entry, including existing
+service ownership, qualification and authenticated readiness. It refuses root.
+`--headless` suppresses browser/shortcut creation; `--foreground` uses the
+installed launcher in the current terminal without service registration;
+`--no-start` prepares only. It never enables systemd, WSL or networking features.
+
+Desktop setup adds a per-user shortcut that opens the stable installed command.
+It preserves an edited shortcut, and exports only the host’s public CA into a
+local HTML setup guide with its fingerprint. Browser trust stays unverified and
+no system trust store is changed. A Linux browser must accept that identity (or
+an eligible public Tailscale certificate) before PWA readiness can be claimed.
+`consumer_systemd_install.py --installer PATH` exercises the actual self-extracting
+entry for first and repeat setup while retaining the service/TLS/cleanup checks.
+
 After the native payload is signed where required and its inventory is final,
 `scripts/package_consumer_archive.py --host /build/host-payload --output
 /build/host-release --target TARGET --manifest-sha256 DIGEST` seals it once.

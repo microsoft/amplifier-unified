@@ -15,6 +15,7 @@ parser.add_argument('--input', type=Path, required=True)
 parser.add_argument('--output', type=Path, required=True)
 parser.add_argument('--resource', type=Path, required=True)
 parser.add_argument('--port', type=int, default=18461)
+parser.add_argument('--installer', type=Path, help='Actual self-extracting installer entry instead of direct setup API')
 args = parser.parse_args()
 BASE = args.output.resolve()
 INPUT = args.input.resolve()
@@ -77,20 +78,38 @@ try:
     module = importlib.util.spec_from_file_location('consumer_bundles', INPUT / 'consumer_bundles.py')
     bundles = importlib.util.module_from_spec(module)
     module.loader.exec_module(bundles)
-    seed = INPUT / 'seed'
-    staged = bundles.stage_archive(INPUT / 'host.zip', seed,
-                                  expected_archive_sha256=artifact['delivery']['sha256'],
-                                  expected_sha256=artifact['delivery']['manifestSha256'],
-                                  target=artifact['delivery']['target'])
-    report['phases'].append('canonical archive staged and fully verified')
+    if args.installer is None:
+        seed = INPUT / 'seed'
+        staged = bundles.stage_archive(INPUT / 'host.zip', seed,
+                                      expected_archive_sha256=artifact['delivery']['sha256'],
+                                      expected_sha256=artifact['delivery']['manifestSha256'],
+                                      target=artifact['delivery']['target'])
+        report['phases'].append('canonical archive staged and fully verified')
     selected = {'schemaVersion': 1, 'archive': str(INPUT / 'host.zip'),
                 'destination': str(ROOT), 'version': artifact['version'],
                 'revision': artifact['revision'], 'target': artifact['delivery']['target'],
                 'delivery': artifact['delivery'], 'startup': True, 'port': PORT}
     request = BASE / 'setup-request.json'
     request.write_text(json.dumps(selected))
-    command = [staged['python'], '-B', '-I', '-m', 'amplifier_web.consumer_setup', '--request', request]
-    first = read_result(run(command, timeout=420), 'first-setup')
+    command = ([staged['python'], '-B', '-I', '-m', 'amplifier_web.consumer_setup', '--request', request]
+               if args.installer is None else None)
+    def setup_run(label, timeout):
+        if args.installer is None:
+            return read_result(run(command, timeout=timeout), label)
+        selected_result = BASE / (label + '.json')
+        completed = run(['sh', args.installer.resolve(), '--headless', '--no-open',
+                         '--destination', ROOT, '--port', str(PORT), '--result', selected_result], timeout=timeout)
+        (BASE / (label + '.stdout')).write_text(completed.stdout)
+        (BASE / (label + '.stderr')).write_text(completed.stderr)
+        if completed.returncode:
+            raise RuntimeError(label + ' installer failed: ' + completed.stdout[-5000:] + completed.stderr[-2000:])
+        value = json.loads(selected_result.read_text())
+        assert value['ok'] is True
+        assert value['installer'] == 'linux-user-self-extracting'
+        assert value['browserSetup']['trustChanged'] is False
+        assert value['browserTrustVerified'] is False
+        return value
+    first = setup_run('first-setup', 600)
     assert first['status'] == 'installed'
     assert first['service']['registered'] is True and first['service']['ready'] is True
     assert first['service']['health']['service'] == 'running'
@@ -105,7 +124,7 @@ try:
     assert int(pid) > 0
     ca = ROOT / 'app/config/tls/ca.crt'
     ca_hash = hashlib.sha256(ca.read_bytes()).hexdigest()
-    second = read_result(run(command, timeout=180), 'repeat-setup')
+    second = setup_run('repeat-setup', 420)
     assert second['status'] == 'current'
     assert second['service']['registration']['status'] == 'current'
     assert systemctl('show', 'amplifier-unified.service', '--property=MainPID', '--value') == pid
@@ -137,8 +156,11 @@ finally:
     (BASE / 'service-journal.log').write_text(logs.stdout + logs.stderr)
     report['elapsedSeconds'] = round(time.monotonic() - started, 3)
     report['limits'] = ['Linux ARM64 private DTU, not native Mac/Windows/WSL acceptance.',
-                        'No OS/browser trust import or native installer UI.',
+                        'No OS/browser trust import or graphical installer UI.',
                         'No model request, user credential, production state, or published artifact.']
+    if args.installer:
+        report['installerEntry'] = {'sha256': hashlib.sha256(args.installer.read_bytes()).hexdigest(),
+                                    'kind': 'linux-user-self-extracting', 'actualEntryExercised': True}
     (BASE / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report, indent=2))
 sys.exit(0 if report['ok'] else 1)

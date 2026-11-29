@@ -3,6 +3,9 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import tomllib
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -64,3 +67,21 @@ def test_collector_uses_canonical_worker_sources_missing_from_host_lock(tmp_path
     assert sources['amplifier-module-provider-github-copilot']['git'] == 'https://github.com/microsoft/amplifier-module-provider-github-copilot'
     assert sources['example-host']['rev'] == 'a' * 40
     assert 'amplifier-unified @ ' + wheel.path.as_uri() in value['project']['dependencies']
+
+
+@pytest.mark.parametrize('target,expected', [('darwin-aarch64', 1), ('all', 6), ('unknown-target', 0)])
+def test_workflow_selects_only_requested_native_targets(tmp_path, target, expected):
+    import yaml
+    workflow = yaml.safe_load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text())
+    command = workflow['jobs']['select-targets']['steps'][0]['run']
+    script = command.split("python3 - <<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+    output = tmp_path / 'outputs'
+    result = subprocess.run([sys.executable, '-c', script], capture_output=True,
+                            env=dict(os.environ, SELECTED_TARGET=target, GITHUB_OUTPUT=str(output)))
+    if not expected:
+        assert result.returncode != 0 and not output.exists()
+    else:
+        assert result.returncode == 0
+        rows = json.loads(output.read_text().split('=', 1)[1])['include']
+        assert len(rows) == expected
+        assert target == 'all' or rows[0]['target'] == target
