@@ -350,6 +350,28 @@ def test_both_published_distributions_must_match_checksums(tmp_path, mutation):
         assert not (tmp_path / 'verification.json').exists()
 
 
+@pytest.mark.parametrize('mutation', ['none', 'missing-sidecar', 'missing-receipt', 'other-version'])
+def test_package_smoke_accepts_complete_channel_without_claiming_native_verification(tmp_path, mutation):
+    test_both_published_distributions_must_match_checksums(tmp_path, 'none')
+    names = ['complete-hosts.json', 'amplifier-unified-1.2.3-darwin-aarch64.zip',
+             'amplifier-unified-1.2.3-darwin-aarch64.manifest.json']
+    if mutation == 'missing-sidecar':
+        names.pop()
+    elif mutation == 'missing-receipt':
+        names.pop(0)
+    elif mutation == 'other-version':
+        names = [name.replace('1.2.3', '1.2.4') for name in names]
+    with (tmp_path / 'SHA256SUMS').open('a') as stream:
+        stream.write(''.join('a' * 64 + '  ' + name + '\n' for name in names))
+    if mutation == 'none':
+        result = checks.verify_downloads(tmp_path, '1.2.3')
+        assert len(result['assets']) == 2
+        assert result['nativeAssetsNotCheckedByPackageSmoke'] == sorted(names)
+    else:
+        with pytest.raises(ValueError):
+            checks.verify_downloads(tmp_path, '1.2.3')
+
+
 def results():
     return {name: {'result': 'success'} for name in checks.CHECKS}
 

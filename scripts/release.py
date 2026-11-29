@@ -390,6 +390,26 @@ def consumer_assets(root, dist, version, revision):
     raise ValueError("Consumer publisher received an unexpected asset set.")
 
 
+def complete_host_assets(root, dist, version, revision):
+    """Extend the ordinary checksum channel only with an exact assembled handoff."""
+    if not (dist / 'complete-hosts.json').exists():
+        return []
+    import importlib.util
+    producer = root / 'scripts/consumer_release_assets.py'
+    if not producer.is_file():
+        raise ValueError('This selected source has no complete host release owner')
+    spec = importlib.util.spec_from_file_location('consumer_release_assets', producer)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    files = module.verify(dist, version=version, revision=revision)
+    # verify_dist has just recreated the original wheel/sdist checksums. Native
+    # payloads join that same public channel; the package smoke names its scope.
+    with (dist / 'SHA256SUMS').open('a') as sums:
+        for path in files:
+            sums.write(f'{module.sha(path)}  {path.name}\n')
+    return files
+
+
 def publish(root, repository, tag, revision, dist):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("Invalid release repository")
@@ -399,6 +419,7 @@ def publish(root, repository, tag, revision, dist):
         raise ValueError("Release commit changed after validation")
     verify_dist(root, dist, tag[1:], repository, revision)
     windows = consumer_assets(root, dist, tag[1:], revision)
+    complete_hosts = complete_host_assets(root, dist, tag[1:], revision)
     # Recheck remote immediately before mutation. Tags are never moved or deleted.
     remote = run("git", "ls-remote", "origin", "refs/tags/" + tag, "refs/tags/" + tag + "^{}", cwd=root)
     rows = [line.split() for line in remote.splitlines()]
@@ -427,7 +448,7 @@ def publish(root, repository, tag, revision, dist):
             "Amplifier Unified " + tag[1:], *(['--notes-file', str(notes_file)] if notes else ['--generate-notes']))
     elif notes:
         run('gh', 'release', 'edit', tag, '--repo', repository, '--notes-file', str(notes_file))
-    assets = [*sorted(dist.glob("*.whl")), *sorted(dist.glob("*.tar.gz")), dist / "SHA256SUMS", *windows]
+    assets = [*sorted(dist.glob("*.whl")), *sorted(dist.glob("*.tar.gz")), dist / "SHA256SUMS", *windows, *complete_hosts]
     run("gh", "release", "upload", tag, *map(str, assets), "--repo", repository, "--clobber")
     # Do not make an older repair release latest over an already published newer version.
     newer = any(VERSION.fullmatch(item["tagName"].removeprefix("v"))

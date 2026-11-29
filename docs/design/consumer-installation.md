@@ -195,13 +195,16 @@ overwrite an existing nonconsumer host configuration.
 
 Remaining delivery work, in order:
 
-1. Carry the measured Linux ARM64 Work first-chat qualification onto the current
-   six-target matrix. The retained payload completes a real Work/worker turn with
-   all external networking unavailable, synthetic loopback inference, private
-   Python, 136 distributions and selected source snapshots. Native Mac/Windows
-   and WSL first chat remain separate checks.
-2. Carry the measured Linux installed update/failure rollback and service lifecycle
-   checks onto the new native payloads, then complete release asset publication.
+1. Finish native Windows installed-host acceptance. Linux ARM64/x64, Mac ARM64/x64
+   and actual WSL Work first-chat checks now pass with external networking denied
+   and synthetic loopback inference. These are actual packaged runtimes, not live
+   provider or browser acceptance. Windows ARM64 remains an unqualified optional
+   target, not a supported installer claim.
+2. Complete Windows installed update/failure rollback, then release asset
+   publication. Linux and Mac installed two-version updates and failure rollback
+   pass; Linux systemd, Mac launchd and WSL distro-restart checks preserve the
+   existing certificate. WSL's observed address did not change during its restart,
+   so that check does not prove DHCP migration or unattended Windows startup.
    Payload dependencies do not imply enabled optional features: the manifest
    declares selected capabilities explicitly and qualification checks those.
 3. Implement native host setup, browser trust and certificate renewal on all
@@ -212,6 +215,26 @@ Remaining delivery work, in order:
    tailnet, OS certificate store, browser or changed-origin continuity.
 5. Qualify full-client first run and package composition in the Mac/Windows owners;
    complete signing, distribution, update and uninstall journeys.
+
+### Release asset handoff
+
+`scripts/consumer_release_assets.py` assembles explicitly selected original host
+ZIPs beside the original release wheel/sdist. Its bounded selection names the
+exact source, version, targets, archive paths and both SHA256 digests. It exercises
+the canonical extraction/inventory verifier and requires each payload's included
+application wheel to match the original release wheel byte for byte. Rebuilding a
+wheel from the same source is not a substitute for that input. The operation
+preserves the original package qualification checksums and writes
+`complete-hosts.json` only after every selected payload passes.
+
+The canonical publisher rechecks that handoff and publishes the unchanged ZIPs
+and manifest sidecars through its existing `SHA256SUMS` channel. Package smoke
+continues to verify wheel/sdist; its report explicitly lists native assets it has
+not tested. Native signing, installed journeys and browser trust remain their
+own evidence. The release workflow still needs the selected producers' original
+handoff before public consumer delivery; current candidate artifacts must not
+be appended to an already published version. Windows setup and Mac outer setup
+containers retain their native signing/verification owners.
 
 Acceptance uses clean machines with PyPI and files.pythonhosted.org blocked:
 install, first chat, host update, packaged capability update, failed-update
