@@ -189,7 +189,7 @@ and the [architecture guide](docs/architecture/README.md).
 <!-- ecosystem-map:start -->
 ## Where this fits
 
-A complete AI workspace with its own web host, selected browser client, and configurable Amplifier execution.
+The host and conversation owner, serving its selected web client and PWA; optional complete native packages reuse this same host.
 
 Roles: Experience, Conversation. Supports: Agent Instance, Tool, Connection.
 
