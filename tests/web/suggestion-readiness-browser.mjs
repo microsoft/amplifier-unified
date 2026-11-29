@@ -105,7 +105,7 @@ try{
  let info=await facts();const held=requests(info,sid)[0];
  assert.equal(held.receipt.status,'deferred');assert.equal(held.receipt.dispatchState,'not_started');
  assert.equal(held.receipt.reason,'conversation_busy');assert.equal(info.claims,0);assert.equal(probes(info).length,0);
- const selected=info.settings;
+ const selected=info.settings,savedPreferences=info.savedPreferences,selectionBinding=info.selectionBinding;
  await busyIdle('ready',sid);
  const ghost=()=>page.getByRole('button',{name:'Use suggested message'});
  await expect(ghost()).toBeVisible();
@@ -136,8 +136,9 @@ try{
  info=await facts();assert.equal(probes(info,unknownId).length,1);assert.equal(requests(info,unknownId).length,1);
  report.cases.unknownAcknowledgement={acknowledgementLostAfterAdmission:true,completionAttempts:1,notReplayed:true};
 
- // Keep cookies and the original request ID, but replace the actual host
- // process. The reopened service starts with an empty volatile receipt map.
+ // Keep cookies, replace the actual host process, then open a fresh page.
+ // This proves durable restoration, not mounted-controller old-ID continuity.
+ // The reopened service starts with an empty volatile receipt map.
  await act('session.select',{id:sid});
  await page.close();await stop();
  const reopened=await start('reopen');assert.notEqual(reopened.ready.pid,first.ready.pid);
@@ -149,10 +150,15 @@ try{
  info=await facts();const restored=info.records.find(row=>row.sessionId===sid&&row.status==='ready');
  assert.equal(restored.generationId,ready.generationId);assert.equal(restored.suggestion,ready.suggestion);
  assert.equal(probes(info).length,3,'Actual restart/cache restoration must not dispatch another completion');
- assert.deepEqual(info.settings,selected);assert.deepEqual(info.writes,[]);assert.deepEqual(info.runtimeEffects,[]);
+ // Discovery revisions bind this process's catalog and may change on restart.
+ // Compare actual saved intent and stable configured connection instead.
+ const {revision:beforeRevision,...beforeSelection}=selected;
+ const {revision:afterRevision,...afterSelection}=info.settings;
+ assert.deepEqual(afterSelection,beforeSelection);assert.deepEqual(info.savedPreferences,savedPreferences);
+ assert.deepEqual(info.selectionBinding,selectionBinding);assert.deepEqual(info.writes,[]);assert.deepEqual(info.runtimeEffects,[]);
  assert.equal(await page.evaluate(()=>window.amplifier.getState().view?.draft||''),'');
- report.cases.restartRestore={sameGeneration:true,sameSuggestion:true,savedResults:info.saved,newProcess:true,noInferenceReplay:true};
- report.cases.noSetupMutation={settingsUnchanged:info.settingsUnchanged,writes:info.writes,runtimeEffects:info.runtimeEffects};
+ report.cases.restartRestore={sameGeneration:true,sameSuggestion:true,savedResults:info.saved,newProcess:true,freshPage:true,noInferenceReplay:true};
+ report.cases.noSetupMutation={settingsUnchanged:info.settingsUnchanged,savedPreferencesUnchanged:true,selectionBindingUnchanged:true,discoveryRevisions:{before:beforeRevision,after:afterRevision},writes:info.writes,runtimeEffects:info.runtimeEffects};
  report.final=info;assert.deepEqual(report.external,[]);assert.deepEqual(report.pageErrors,[]);
 }catch(error){
  primary=error;report.error=error.stack||String(error);

@@ -203,6 +203,8 @@ async def main():
             def facts():
                 return {'seed': seed, 'events': events(), 'requests': requests, 'writes': writes,
                         'runtimeEffects': runtime.effects, 'settings': service.prompt_suggestions.settings()[0],
+                        'savedPreferences': manager.config(str(home/'app')).settings.get('prompt_suggestions'),
+                        'selectionBinding': manager.catalog_key({'id': PROVIDER_ID}, str(home/'app'), binding=True),
                         'settingsUnchanged': settings_before == service.prompt_suggestions.settings()[0],
                         'records': [service.prompt_suggestions.wire(row) for row in service.prompt_suggestions.records.values()],
                         'claims': service.db.execute('SELECT COUNT(*) FROM suggestion_requests').fetchone()[0],
