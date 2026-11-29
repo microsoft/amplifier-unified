@@ -68,6 +68,7 @@ on:
       - tests/test_browser_entry.py
       - tests/test_conftest.py
       - tests/test_effective_behavior_updates.py
+      - tests/test_history_save_retry.py
       - tests/test_host_dependencies.py
       - tests/test_installation_health.py
       - tests/test_provider_selection_lifecycle.py
@@ -158,6 +159,7 @@ jobs:
           tests/test_browser_entry.py
           tests/test_conftest.py
           tests/test_effective_behavior_updates.py
+          tests/test_history_save_retry.py
           tests/test_host_dependencies.py
           tests/test_installation_health.py
           tests/test_provider_selection_lifecycle.py
