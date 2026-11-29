@@ -101,10 +101,13 @@ try{
  await showFixtureConversation(page,{navPinned:false});
  await page.getByRole('button',{name:/^Close (panel|settings)$/i}).click();
  const sid=first.ready.seed.sessions.ready;
- await expect(page.getByText('Suggestions are waiting for this conversation to finish.',{exact:true})).toBeVisible();
+ // A snapshot may show working before the HTTP deferral arrives. Assistance
+ // is correctly hidden then; prove the receipt, not transient waiting copy.
+ await expect.poll(async()=>requests(await facts(),sid)[0]?.receipt?.status,{timeout:15000}).toBe('deferred');
  let info=await facts();const held=requests(info,sid)[0];
  assert.equal(held.receipt.status,'deferred');assert.equal(held.receipt.dispatchState,'not_started');
  assert.equal(held.receipt.reason,'conversation_busy');assert.equal(info.claims,0);assert.equal(probes(info).length,0);
+ report.readinessReceipt=held.receipt;
  const selected=info.settings,savedPreferences=info.savedPreferences,selectionBinding=info.selectionBinding;
  await busyIdle('ready',sid);
  const ghost=()=>page.getByRole('button',{name:'Use suggested message'});

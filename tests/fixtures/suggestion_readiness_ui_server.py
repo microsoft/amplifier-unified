@@ -151,9 +151,9 @@ async def main():
                         and row['action'] == 'session.suggestion.request'
                         and row['args']['sessionId'] == seed['sessions']['ready']):
                     # Model the real race: the client observed idle, but work
-                    # starts before its suggestion reaches the host. Withhold
-                    # the publication until the browser has read the genuine
-                    # deferral; then publish working -> idle via control below.
+                    # starts before its suggestion reaches the host. Publish
+                    # working -> idle through control below; other real state
+                    # reads may also observe working before the deferral arrives.
                     # No receipt, guard, capture, claim or cache is replaced.
                     async with service.lock:
                         service._session(seed['sessions']['ready'])['status'] = 'working'
