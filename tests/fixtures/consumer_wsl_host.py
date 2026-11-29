@@ -36,6 +36,7 @@ def qualify(*, artifact, output, distro, command, linux, python, decoded):
 
     def selected_user(args, label, timeout=120, check=True):
         return command(["--distribution", distro, "--user", user, "--exec", "env",
+                        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                         "XDG_RUNTIME_DIR=/run/user/" + str(uid),
                         "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + str(uid) + "/bus", *args],
                        label, timeout=timeout, check=check)

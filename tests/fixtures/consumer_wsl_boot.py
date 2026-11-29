@@ -79,7 +79,10 @@ def main(output, host_artifact=None):
         return registered_names(command(["--list", "--quiet"], label, check=False))
 
     def linux(args, label, **kwargs):
-        return command(["--distribution", distro, "--user", "root", "--exec", *args], label, **kwargs)
+        # wsl --exec does not start a login shell; its inherited PATH can omit
+        # /usr/sbin or include Windows tools. Use this distro's standard tools.
+        return command(["--distribution", distro, "--user", "root", "--exec", "/usr/bin/env",
+                        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", *args], label, **kwargs)
 
     def python(code, label):
         encoded = base64.b64encode(code.encode()).decode()
