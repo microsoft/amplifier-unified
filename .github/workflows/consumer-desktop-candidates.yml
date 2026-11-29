@@ -1,0 +1,124 @@
+name: Compose native consumer candidates
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Native download target
+        type: choice
+        options: [darwin-aarch64, darwin-x86_64, windows-x86_64]
+        required: true
+      host_source:
+        description: Exact host source from its passing six-platform candidate build
+        type: string
+        required: true
+      host_run:
+        description: Original passing host build run
+        type: string
+        required: true
+      client_source:
+        description: Exact native client source from its passing build
+        type: string
+        required: true
+      client_run:
+        description: Original passing native client build run
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compose:
+    runs-on: ${{ inputs.target == 'windows-x86_64' && 'windows-2025' || 'macos-15' }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ inputs.target }}
+      HOST_SOURCE: ${{ inputs.host_source }}
+      CLIENT_SOURCE: ${{ inputs.client_source }}
+      HOST_RUN: ${{ inputs.host_run }}
+      CLIENT_RUN: ${{ inputs.client_run }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Verify original build identities before downloading
+        id: inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/consumer_desktop_inputs.py --target "$TARGET" --host-source "$HOST_SOURCE" --host-run "$HOST_RUN" --client-source "$CLIENT_SOURCE" --client-run "$CLIENT_RUN"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: consumer-host-${{ inputs.target }}
+          path: original-host
+          run-id: ${{ inputs.host_run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          repository: ${{ steps.inputs.outputs.client_repository }}
+          name: ${{ steps.inputs.outputs.client_artifact }}
+          path: original-client
+          run-id: ${{ inputs.client_run }}
+          github-token: ${{ github.token }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ steps.inputs.outputs.client_repository }}
+          ref: ${{ inputs.client_source }}
+          path: native-source
+          persist-credentials: false
+      - name: Extract the original native templates
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            ditto -x -k original-client/Amplifier-macOS.zip native-client
+            ditto -x -k original-client/Amplifier-Host-Setup-template.zip native-setup
+          else
+            python -m zipfile -e original-client/amplifier-windows-preview-x64.zip native-client
+          fi
+      - name: Compose through the canonical host and setup verifiers
+        run: |
+          python -m pip install 'packaging==25.0'
+          python - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from consumer_desktop_inputs import selected_host
+          from package_consumer_desktop import compose
+          target = os.environ['TARGET']; mac = target.startswith('darwin-')
+          host = selected_host(Path('original-host'), target=target, source=os.environ['HOST_SOURCE'])
+          choices = [(Path('native-client/Amplifier.app') if mac else Path('native-client'),
+                      Path('original-client/CLIENT-INFO.json' if mac else 'original-client/client-win-x64.json'), 'desktop')]
+          if mac:
+              choices.append((Path('native-setup/HostSetup/Amplifier Host Setup.app'), Path('native-setup/HostSetup/HOST-SETUP-INFO.json'), 'host-setup'))
+          for app, metadata, kind in choices:
+              if json.loads(metadata.read_bytes())['source'] != os.environ['CLIENT_SOURCE']:
+                  raise ValueError('The native artifact was built from another source')
+              compose(app, metadata, Path(host['archive']), Path('composed') / kind, target=target,
+                      expected_host_sha256=host['manifestSha256'], expected_archive_sha256=host['sha256'],
+                      kind=kind, windows_setup=None if mac else Path('original-host/windows-setup'))
+          PY
+      - name: Package explicit development candidates
+        run: |
+          mkdir candidate-downloads
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            for kind in desktop host-setup; do
+              app="$(python -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); print((p/json.loads((p/"desktop.json").read_text())["client"]["path"]).resolve())' "composed/$kind")"
+              bash native-source/sign-app.sh "$app" "$kind"
+              bash native-source/scripts/package-dmg.sh "$app" "$GITHUB_WORKSPACE/candidate-downloads/Amplifier-$kind-$TARGET.dmg" "$kind"
+              cp "composed/$kind/desktop.json" "candidate-downloads/$kind.json"
+            done
+          else
+            python -m zipfile -c "candidate-downloads/Amplifier-desktop-$TARGET.zip" composed/desktop/Amplifier
+            cp composed/desktop/desktop.json candidate-downloads/desktop.json
+          fi
+          printf '%s\n' 'Development candidates only. Not signed for public distribution, not native UI or browser-trust acceptance.' > candidate-downloads/READ-ME.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: consumer-desktop-${{ inputs.target }}
+          path: candidate-downloads
+          retention-days: 7
+          if-no-files-found: error
