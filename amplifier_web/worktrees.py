@@ -887,16 +887,23 @@ class Worktrees:
                     and record['target'] == record['source']):
                 from .runtime import RuntimeManager
                 if isinstance(self.app.runtime, RuntimeManager):
-                    recovered_worker = self.app.runtime.workers.get(record['sessionId'])
-                    try:
-                        # An exited worker cannot answer another checkpoint request.
-                        # Use the existing settled-owner and exclusive writer-lease
-                        # proof; choosing a folder alone never clears uncertainty.
-                        with self.app.runtime.stopped_boundary(session, allow_fenced=True) as proof:
-                            record['recoveryBoundary'] = proof
-                            recovered_boundary = True
-                    except (RuntimeError, ValueError, OSError):
-                        pass  # Live/unsettled/foreign writers retain the normal boundary.
+                    async with self.app.lock:
+                        current = self.app._session(record['sessionId'])
+                        if reason := self.authority_changed(record):
+                            raise HandoffSuperseded(reason)
+                        if (current.get('executionRevision', 0) != record['executionRevision']
+                                or (current.get('workingDirectory') or current['workspace']) != record['source']):
+                            raise HandoffSuperseded('The source placement changed before recovery.')
+                        recovered_worker = self.app.runtime.workers.get(record['sessionId'])
+                        try:
+                            # An exited worker cannot answer another checkpoint request.
+                            # Use the existing settled-owner and exclusive writer-lease
+                            # proof; choosing a folder alone never clears uncertainty.
+                            with self.app.runtime.stopped_boundary(current, allow_fenced=True) as proof:
+                                record['recoveryBoundary'] = proof
+                                recovered_boundary = True
+                        except (RuntimeError, ValueError, OSError):
+                            pass  # Live/unsettled/foreign writers retain the normal boundary.
             if callable(boundary) and not released and not recovered_boundary:
                 record['step'] = 'waiting'
                 record['detail'] = 'Waiting for the current turn, tool replies and children to finish saving.'
