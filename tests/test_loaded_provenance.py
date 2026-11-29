@@ -51,6 +51,10 @@ def hashes_with_diagnostics(rows):
         result = loaded_provenance.hashes(rows)
     finally:
         sys.settrace(previous)
+    if failures:
+        # Pytest abbreviates a list used as an assertion message. Captured
+        # stdout retains the complete finite witness from this original call.
+        print('SOURCE_HASH_WITNESS ' + json.dumps(failures, sort_keys=True))
     return result, failures
 
 
@@ -102,7 +106,7 @@ def test_windows_hashes_use_existing_native_reader_without_posix_flags(tmp_path,
     assert row['bytes'] == len(data) and row['importedBytesVerified'] is False
 
 
-def test_hash_diagnostics_keep_original_refusal_and_do_not_retry(tmp_path, monkeypatch):
+def test_hash_diagnostics_keep_original_refusal_and_do_not_retry(tmp_path, monkeypatch, capsys):
     path = tmp_path / 'private-source.py'
     data = b'private source bytes must stay out of failure evidence'
     path.write_bytes(data)
@@ -132,6 +136,9 @@ def test_hash_diagnostics_keep_original_refusal_and_do_not_retry(tmp_path, monke
     encoded = json.dumps(failures)
     assert str(path) not in encoded and data.decode() not in encoded
     assert 'private native error text' not in encoded
+    output = capsys.readouterr().out
+    assert output == 'SOURCE_HASH_WITNESS ' + json.dumps(failures, sort_keys=True) + '\n'
+    assert len(output) < 4096
 
 
 def test_hash_diagnostics_capture_different_path_identity_without_second_open(tmp_path, monkeypatch):

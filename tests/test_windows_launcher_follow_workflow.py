@@ -414,6 +414,27 @@ def given_to_pytest(program):
     return files, cases, left_out
 
 
+@pytest.mark.parametrize('focused,windows', [(False, False), (False, True), (True, True), (True, False)])
+def test_manual_provenance_selection_preserves_default_and_requires_windows(monkeypatch, focused, windows):
+    document = yaml.safe_load(LISTED.read_text(encoding='utf-8'))
+    program = document['jobs']['cases']['steps'][-1]['run']
+    branch, = [node for node in ast.parse(program).body if isinstance(node, ast.If)
+               and 'PROVENANCE_ONLY' in ast.unparse(node.test)]
+    monkeypatch.setenv('PROVENANCE_ONLY', 'true' if focused else 'false')
+    original = ['tests/test_one.py', 'tests/test_two.py']
+    omitted = {'tests/test_three.py': 'platform-specific'}
+    scope = {'os': os, 'windows': windows, 'files': original, 'left_out': omitted}
+    selected = compile(ast.Module(body=[branch], type_ignores=[]), str(LISTED), 'exec')
+    if focused and not windows:
+        with pytest.raises(AssertionError, match='native Windows'):
+            exec(selected, scope)
+        assert scope['files'] is original and scope['left_out'] is omitted
+    else:
+        exec(selected, scope)
+        assert scope['files'] == (['tests/test_loaded_provenance.py'] if focused else original)
+        assert scope['left_out'] == ({} if focused else omitted)
+
+
 def test_a_pull_request_runs_every_launcher_case_file():
     """A name in a path filter starts a workflow. Only a pytest command runs a file.
 
@@ -434,7 +455,9 @@ def test_a_pull_request_runs_every_launcher_case_file():
         "group": "other-test-files-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}",
         "cancel-in-progress": True}
     (job,) = document["jobs"].values()
-    assert job["strategy"]["matrix"] == {"os": ["ubuntu-latest", "windows-latest"]} and "if" not in job
+    assert job["strategy"]["matrix"] == {"os": "${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.provenance_only && '[\"windows-latest\"]' || '[\"ubuntu-latest\",\"windows-latest\"]') }}"} and "if" not in job
+    assert triggers["workflow_dispatch"]["inputs"]["provenance_only"]["default"] is False
+    assert job["env"]["PROVENANCE_ONLY"] == "${{ github.event_name == 'workflow_dispatch' && inputs.provenance_only && 'true' || 'false' }}"
     (step,) = [step for step in job["steps"] if "pytest" in step.get("run", "")]
     assert step == job["steps"][-1] and "if" not in step
     # The step ends with a failure for a failed case, an unexpected skip and a file with no passed case.

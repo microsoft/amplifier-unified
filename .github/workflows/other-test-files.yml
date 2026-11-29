@@ -29,6 +29,11 @@ name: Test files that no other check runs
 # and no chat.
 on:
   workflow_dispatch:
+    inputs:
+      provenance_only:
+        description: Run only native Windows loaded-source provenance checks; not the full listed suite
+        type: boolean
+        default: false
   pull_request:
     paths: &inputs
       - .github/workflows/other-test-files.yml
@@ -114,13 +119,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.provenance_only && '["windows-latest"]' || '["ubuntu-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
       # The product gives its own processes this setting on Windows.
       PYTHONUTF8: '1'
       UV_PYTHON_DOWNLOADS: never
+      PROVENANCE_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.provenance_only && 'true' || 'false' }}
     steps:
       # Some cases compare a file of the repository byte for byte. Git on a
       # Windows runner would give the files Windows line ends.
@@ -140,6 +146,7 @@ jobs:
       # One case of tests/test_browser_entry.py compares the app's sign-in
       # files with the selected client source.
       - name: Prepare selected client source for host checks
+        if: ${{ env.PROVENANCE_ONLY != 'true' }}
         run: python scripts/web_client_build.py prepare
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - name: Install the locked application and test dependencies (CI setup only)
@@ -282,6 +289,11 @@ jobs:
           for name, reason in left_out.items():
               print(f"left out on this runner: {name}: {reason}")
           files = [file for file in [*FILES, *CASES] if file not in left_out]
+          if os.environ.get("PROVENANCE_ONLY") == "true":
+              assert windows, "The focused provenance owner is native Windows."
+              files = ["tests/test_loaded_provenance.py"]
+              left_out = {}
+              print("Focused native provenance only; other listed files were not run.")
           sys.stdout.flush()  # Before pytest writes, so that the log keeps the order.
           with owner:
               status = subprocess.run([
