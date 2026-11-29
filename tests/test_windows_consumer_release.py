@@ -9,6 +9,7 @@ import sys
 import zipfile
 
 import pytest
+from test_windows_consumer_scan import compiler_fixture
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -46,7 +47,7 @@ def built(tmp_path, monkeypatch):
               "planSha256": release.sha(directory / release.PLAN),
               "exe": {"name": exe.name, "sha256": release.sha(exe), "bytes": exe.stat().st_size},
               "buildInputs": {n: {"sha256": sha(v), "bytes": len(v)} for n, v in inputs.items()},
-              "installedPayloadVerified": True, "signed": False, "publicAcceptance": False}
+              "installedPayloadVerified": True, "compiler": compiler_fixture(), "signed": False, "publicAcceptance": False}
     def save_report():
         (directory / release.REPORT).write_text(json.dumps(report))
         assets = [exe, directory / release.STABLE, directory / release.PLAN, directory / release.REPORT]

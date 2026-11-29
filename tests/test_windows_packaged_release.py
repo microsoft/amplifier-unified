@@ -11,6 +11,7 @@ import pytest
 
 from amplifier_web.app_component_graph import digest
 from test_windows_packaged_host import payload
+from test_windows_consumer_scan import compiler_fixture, clean_scan
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
@@ -50,7 +51,7 @@ def built(tmp_path):
                   archiveSha256=delivery['sha256'], manifestSha256=delivery['manifestSha256'],
                   planSha256=release.sha(directory / release.PLAN),
                   commandSourceSha256=release.sha(command_input),
-                  commandSha256=release.sha(command), qualification=qualification,
+                  commandSha256=release.sha(command), qualification=qualification, compiler=compiler_fixture(),
                   exe=dict(name=executable.name, bytes=executable.stat().st_size, sha256=release.sha(executable)),
                   buildInputs={name: dict(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest()) for name, raw in inputs.items()},
                   installedPayloadVerified=True, signed=False, publicAcceptance=False)
@@ -59,6 +60,7 @@ def built(tmp_path):
         paths = [executable, directory / release.STABLE, directory / release.PLAN, directory / release.REPORT]
         (directory / release.SUMS).write_text(''.join(f'{release.sha(path)}  {path.name}\n' for path in paths))
     save()
+    clean_scan(directory, archive)
     def verify():
         return release.verify_packaged(directory, archive, revision, version,
             archive_sha256=delivery['sha256'], manifest_sha256=delivery['manifestSha256'])

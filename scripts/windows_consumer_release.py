@@ -58,6 +58,36 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def validate_compiler(value):
+    if (not isinstance(value, dict) or set(value) != {"path", "sha256", "bytes", "fileVersion", "productVersion"}
+            or not isinstance(value["path"], str) or not value["path"].lower().endswith("\\csc.exe")
+            or not isinstance(value["sha256"], str) or not re.fullmatch("[a-f0-9]{64}", value["sha256"])
+            or type(value["bytes"]) is not int or not 0 < value["bytes"] <= 32 * 1024 * 1024
+            or any(not isinstance(value[key], str) or not re.fullmatch(r"[ -~]{1,160}", value[key])
+                   for key in ("fileVersion", "productVersion"))):
+        raise ValueError("The native build requires its exact compiler hash and version.")
+    return value
+
+
+def compiler_identity(compiler):
+    """Observe the build runner's inbox compiler before using it, without executing it."""
+    compiler = Path(compiler)
+    before = sha(compiler)
+    path = str(compiler).replace("'", "''")
+    command = ("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
+               "$v=[Diagnostics.FileVersionInfo]::GetVersionInfo('" + path + "'); "
+               "@{fileVersion=$v.FileVersion;productVersion=$v.ProductVersion}|ConvertTo-Json -Compress")
+    powershell = Path(os.environ["WINDIR"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", command],
+                            check=True, capture_output=True, text=True, encoding="utf-8", timeout=30,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    value = {**json.loads(result.stdout), "path": str(compiler), "sha256": before,
+             "bytes": compiler.stat().st_size}
+    if sha(compiler) != before:
+        raise ValueError("The compiler changed while its identity was observed.")
+    return validate_compiler(value)
+
+
 def command_source(script_dir):
     """One compiler input regardless of the checkout's newline convention."""
     return (Path(script_dir) / "windows_consumer_command.cs").read_text(encoding="utf-8").encode("utf-8")
@@ -116,6 +146,7 @@ def build(wheel, python, revision, output):
     (output / PLAN).write_bytes(raw_plan)
     inputs = prepare(Path(__file__).resolve().parent, output / "build", consumer=plan)
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    compiler_proof = compiler_identity(compiler)
     executable = output / names(stamp["version"])
     subprocess.run([str(compiler), *inputs["compilerOptions"], "/out:" + str(executable),
                     *["/reference:" + name for name in inputs["references"]],
@@ -123,10 +154,12 @@ def build(wheel, python, revision, output):
                    capture_output=True, text=True, timeout=120, check=True,
                    creationflags=subprocess.CREATE_NO_WINDOW)
     (output / STABLE).write_bytes(executable.read_bytes())
+    if sha(compiler) != compiler_proof["sha256"]:
+        raise ValueError("The compiler changed during native setup compilation.")
     report = {"schema": 1, "source": revision, "version": stamp["version"],
               "wheelSha256": sha(wheel), "planSha256": sha(output / PLAN),
               "exe": {"name": executable.name, "bytes": executable.stat().st_size, "sha256": sha(executable)},
-              "buildInputs": inputs["sources"], "installedPayloadVerified": True,
+              "buildInputs": inputs["sources"], "compiler": compiler_proof, "installedPayloadVerified": True,
               "signed": False, "publicAcceptance": False}
     (output / REPORT).write_text(json.dumps(report, indent=2) + "\n")
     (output / SUMS).write_text("".join(f"{sha(path)}  {path.name}\n" for path in
@@ -158,6 +191,7 @@ def build_packaged(archive, revision, version, output, *, archive_sha256, manife
                                   "target": "windows-x86_64"}, version=version, target="windows-x86_64")
     output.mkdir(parents=True)
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    compiler_proof = compiler_identity(compiler)
     script_dir = Path(__file__).resolve().parent
     command = output / "amplifier-unified.exe"
     command_input = stage_command_source(script_dir, output)
@@ -202,9 +236,11 @@ print(json.dumps(result))
                    capture_output=True, text=True, timeout=120, check=True,
                    creationflags=subprocess.CREATE_NO_WINDOW)
     (output / STABLE).write_bytes(executable.read_bytes())
+    if sha(compiler) != compiler_proof["sha256"]:
+        raise ValueError("The compiler changed during native setup compilation.")
     report = {"schema": 2, "kind": "windows-consumer-packaged", "source": revision, "version": version,
               "archiveSha256": archive_sha256, "manifestSha256": manifest_sha256,
-              "planSha256": sha(output / PLAN), "buildInputs": inputs["sources"],
+              "planSha256": sha(output / PLAN), "buildInputs": inputs["sources"], "compiler": compiler_proof,
               "commandSourceSha256": sha(command_input),
               "commandSha256": sha(command), "qualification": qualification,
               "exe": {"name": executable.name, "bytes": executable.stat().st_size, "sha256": sha(executable)},
@@ -212,6 +248,10 @@ print(json.dumps(result))
     (output / REPORT).write_text(json.dumps(report, indent=2) + "\n")
     (output / SUMS).write_text("".join(f"{sha(path)}  {path.name}\n" for path in
                                       [executable, output / STABLE, output / PLAN, output / REPORT]))
+    from scan_windows_consumer import REPORT as SCAN_REPORT, scan
+    scanned = scan(output, archive, output / SCAN_REPORT)
+    if scanned["status"] != "clean":
+        raise ValueError("Complete Windows delivery did not pass its exact-artifact Defender scan; retain the scan receipt.")
     verify_packaged(output, archive, revision, version, archive_sha256=archive_sha256,
                     manifest_sha256=manifest_sha256)
     return report
@@ -244,13 +284,14 @@ def verify_packaged(directory, archive, revision, version, *, archive_sha256, ma
             raise ValueError("The selected archive differs from the native setup identity.")
     report = json.loads((directory / REPORT).read_bytes())
     fields = {"schema", "kind", "source", "version", "archiveSha256", "manifestSha256", "planSha256", "buildInputs",
-              "commandSourceSha256", "commandSha256", "qualification", "exe", "installedPayloadVerified", "signed", "publicAcceptance"}
+              "commandSourceSha256", "commandSha256", "qualification", "exe", "compiler", "installedPayloadVerified", "signed", "publicAcceptance"}
     if (not isinstance(report, dict) or set(report) != fields or type(report["schema"]) is not int or report["schema"] != 2
             or any(report[key] != plan[key] for key in ("kind", "source", "version"))
             or report["archiveSha256"] != archive_sha256 or report["manifestSha256"] != manifest_sha256
             or report["planSha256"] != sha(directory / PLAN) or report["installedPayloadVerified"] is not True
             or report["signed"] is not False or report["publicAcceptance"] is not False):
         raise ValueError("The native setup build receipt differs from the selected host.")
+    validate_compiler(report["compiler"])
     qualified = report["qualification"]
     graph = validate_graph(qualified["componentGraph"])
     flags = ("ok", "isolated", "packageInEnvironment", "frontendPresent", "loginAvailable", "workerImportsAvailable")
@@ -286,6 +327,8 @@ def verify_packaged(directory, archive, revision, version, *, archive_sha256, ma
     assets = [executable, stable, directory / PLAN, directory / REPORT]
     if (directory / SUMS).read_text() != "".join(f"{sha(item)}  {item.name}\n" for item in assets):
         raise ValueError("The native setup checksums changed.")
+    from scan_windows_consumer import REPORT as SCAN_REPORT, verify as verify_scan
+    verify_scan(directory, archive, directory / SCAN_REPORT)
     return [*assets, directory / SUMS]
 
 
@@ -298,12 +341,13 @@ def verify(directory, wheel, revision, version, *, script_dir=None):
     report = json.loads((directory / REPORT).read_bytes())
     if (not isinstance(report, dict) or set(report) != {
             "schema", "source", "version", "wheelSha256", "planSha256", "exe", "buildInputs",
-            "installedPayloadVerified", "signed", "publicAcceptance"}
+            "installedPayloadVerified", "compiler", "signed", "publicAcceptance"}
             or type(report["schema"]) is not int or report["schema"] != 1
             or report["source"] != revision or report["version"] != version
             or report["wheelSha256"] != sha(wheel) or report["installedPayloadVerified"] is not True
             or report["signed"] is not False or report["publicAcceptance"] is not False):
         raise ValueError("Consumer build receipt differs from the selected package.")
+    validate_compiler(report["compiler"])
     plan_path = directory / PLAN
     plan = json.loads(plan_path.read_bytes())
     canonical = consumer_plan(plan)
