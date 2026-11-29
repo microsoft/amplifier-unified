@@ -1,0 +1,319 @@
+import copy
+import importlib.util
+import json
+from pathlib import Path
+import plistlib
+import shutil
+import stat
+import zipfile
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).parents[1]
+spec = importlib.util.spec_from_file_location('consumer_release_handoff_test', ROOT / 'scripts/consumer_release_handoff.py')
+handoff = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(handoff)
+SOURCE = 'a' * 40
+VERSION = '1.2.3'
+
+
+def policy(root, targets=()):
+    root.mkdir(exist_ok=True)
+    text = '[project]\nversion = "1.2.3"\n'
+    if targets:
+        text += '\n[tool.amplifier.release]\nnative_delivery = true\nnative_targets = ' + json.dumps(list(targets)) + '\n'
+    (root / 'pyproject.toml').write_text(text)
+    return root
+
+
+def selected(target='linux-x86_64'):
+    return {'schemaVersion': 1, 'version': VERSION, 'source': SOURCE,
+            'application': {'runId': '100', 'source': SOURCE},
+            'hosts': [{'target': target, 'host': {'runId': '101', 'source': SOURCE}}]}
+
+
+def run(chosen=None):
+    chosen = chosen or selected()['application']
+    return {'id': int(chosen['runId']), 'head_sha': chosen['source'], 'run_attempt': 1,
+            'repository': {'full_name': handoff.UNIFIED}, 'head_repository': {'full_name': handoff.UNIFIED},
+            'path': '.github/workflows/consumer-host-candidates.yml', 'status': 'completed', 'conclusion': 'success'}
+
+
+class Github:
+    def __init__(self, originals):
+        self.originals, self.reads = originals, []
+
+    def artifact(self, repository, chosen, *, workflows, name, destination):
+        self.reads.append((repository, chosen, workflows, name))
+        shutil.copytree(self.originals[name], destination)
+        return {'repository': repository, 'source': chosen['source'], 'runId': chosen['runId'],
+                'attempt': chosen.get('attempt', 1), 'workflow': '.github/workflows/' + workflows[0],
+                'artifact': name, 'artifactId': 123, 'transportSha256': 'f' * 64}
+
+
+def application(tmp_path):
+    original = tmp_path / 'original-application'; original.mkdir()
+    wheel = original / f'amplifier_unified-{VERSION}-py3-none-any.whl'; wheel.write_bytes(b'original qualified wheel')
+    sdist = original / f'amplifier_unified-{VERSION}.tar.gz'; sdist.write_bytes(b'original source distribution')
+    (original / 'SHA256SUMS').write_text(''.join(f'{handoff.sha(path)}  {path.name}\n' for path in (wheel, sdist)))
+    github = Github({'release-distributions': original})
+    work = tmp_path / 'app-work'; work.mkdir()
+    dist = tmp_path / 'dist'
+    proof = handoff.application(selected(), dist=dist, work=work, github=github)
+    return dist, proof, github
+
+
+def host(tmp_path, dist, target='linux-x86_64'):
+    folder = tmp_path / target; folder.mkdir()
+    payload = folder / 'payload'; payload.mkdir()
+    python = payload / 'python/bin/python3.13'; python.parent.mkdir(parents=True)
+    python.write_bytes(b'not executed'); python.chmod(0o755)
+    manifest = {'schema_version': 1, 'product': 'amplifier-unified', 'version': VERSION,
+                'source': SOURCE, 'target': target, 'python': 'python/bin/python3.13',
+                'build_inputs': {'wheels': [{'name': 'amplifier-unified', 'version': VERSION,
+                    'sha256': handoff.sha(dist / f'amplifier_unified-{VERSION}-py3-none-any.whl')}]},
+                'files': [{'path': 'python/bin/python3.13', 'sha256': handoff.sha(python),
+                           'size': python.stat().st_size, 'mode': 0o755}]}
+    (payload / 'bundle.json').write_text(json.dumps(manifest))
+    archives = folder / 'archive'; archives.mkdir()
+    archive = archives / f'amplifier-unified-{VERSION}-{target}.zip'
+    with zipfile.ZipFile(archive, 'w') as zipped:
+        for path in payload.rglob('*'):
+            if path.is_file():
+                zipped.write(path, path.relative_to(payload).as_posix())
+    row = {'target': target, 'revision': SOURCE, 'version': VERSION, 'sha256': handoff.sha(archive),
+           'manifestSha256': handoff.sha(payload / 'bundle.json'), 'archive': '/do/not/use/build/machine/path.zip'}
+    (folder / 'candidate.json').write_text(json.dumps(row))
+    if target.startswith('linux-'):
+        setup = folder / 'linux-setup'; setup.mkdir()
+        installer = setup / f'amplifier-unified-{VERSION}-{target}.run'; installer.write_bytes(b'original installer')
+        receipt = {'kind': 'linux-user-installer', 'version': VERSION, 'revision': SOURCE, 'target': target,
+                   'hostArchiveUnchanged': True, 'installer': installer.name, 'sha256': handoff.sha(installer),
+                   'delivery': {'sha256': row['sha256'], 'manifestSha256': row['manifestSha256']}}
+        (setup / 'linux-installer.json').write_text(json.dumps(receipt))
+    return folder, row
+
+
+def test_legacy_is_unchanged_but_declared_delivery_cannot_fall_back(tmp_path):
+    root = policy(tmp_path / 'source')
+    assert handoff.selection('', root=root, version=VERSION, source=SOURCE) is None
+    policy(root, ['linux-x86_64', 'darwin-aarch64'])
+    with pytest.raises(ValueError, match='Finish its native producers'):
+        handoff.selection('', root=root, version=VERSION, source=SOURCE)
+    with pytest.raises(ValueError, match='missing required'):
+        handoff.selection(json.dumps(selected()), root=root, version=VERSION, source=SOURCE)
+    with pytest.raises(ValueError, match='select successful original producers'):
+        handoff.require_delivery(root, tmp_path)
+
+
+@pytest.mark.parametrize('change', ['source', 'version', 'duplicate', 'run', 'attempt', 'mac-signing'])
+def test_selection_refuses_ambiguous_or_incomplete_producers(tmp_path, change):
+    value = selected(); root = policy(tmp_path / 'source')
+    if change == 'source': value['source'] = 'b' * 40
+    elif change == 'version': value['version'] = '1.2.4'
+    elif change == 'duplicate': value['hosts'].append(copy.deepcopy(value['hosts'][0]))
+    elif change == 'run': value['application']['runId'] = 'latest'
+    elif change == 'attempt': value['application']['attempt'] = 0
+    else: value['hosts'][0]['target'] = 'darwin-aarch64'
+    with pytest.raises(ValueError):
+        handoff.selection(json.dumps(value), root=root, version=VERSION, source=SOURCE)
+
+
+@pytest.mark.parametrize('change', ['repository', 'fork', 'workflow', 'source', 'run', 'attempt', 'status', 'failure'])
+def test_run_identity_requires_successful_original_allowlisted_workflow(change):
+    value = run(); chosen = selected()['application']
+    handoff.validate_run(value, chosen, repository=handoff.UNIFIED, workflows=['consumer-host-candidates.yml'])
+    if change == 'repository': value['repository']['full_name'] = 'elsewhere/repo'
+    elif change == 'fork': value['head_repository']['full_name'] = 'elsewhere/repo'
+    elif change == 'workflow': value['path'] = '.github/workflows/other.yml'
+    elif change == 'source': value['head_sha'] = 'b' * 40
+    elif change == 'run': value['id'] = 200
+    elif change == 'attempt': value['run_attempt'] = 2
+    elif change == 'status': value['status'] = 'in_progress'
+    else: value['conclusion'] = 'failure'
+    with pytest.raises(ValueError, match='has not succeeded'):
+        handoff.validate_run(value, chosen, repository=handoff.UNIFIED, workflows=['consumer-host-candidates.yml'])
+
+
+@pytest.mark.parametrize('name,mode', [('../outside', 0), ('/absolute', 0), ('folder\\other', 0), ('link', stat.S_IFLNK | 0o777)])
+def test_transport_zip_cannot_escape_or_follow_links(tmp_path, name, mode):
+    archive = tmp_path / 'artifact.zip'
+    with zipfile.ZipFile(archive, 'w') as zipped:
+        info = zipfile.ZipInfo(name); info.external_attr = mode << 16
+        zipped.writestr(info, b'bad')
+    with pytest.raises(ValueError, match='Unsafe'):
+        handoff.extract_artifact(archive, tmp_path / 'extracted')
+    assert not (tmp_path / 'outside').exists()
+
+
+@pytest.mark.parametrize('change', ['none', 'expired', 'ambiguous', 'digest'])
+def test_github_download_is_bound_to_one_original_artifact(tmp_path, monkeypatch, change):
+    archive = tmp_path / 'input.zip'
+    with zipfile.ZipFile(archive, 'w') as zipped:
+        zipped.writestr('original.txt', b'original')
+    item = {'id': 42, 'name': 'release-distributions', 'expired': False,
+            'size_in_bytes': archive.stat().st_size, 'digest': 'sha256:' + handoff.sha(archive)}
+    if change == 'expired': item['expired'] = True
+    if change == 'digest': item['digest'] = 'sha256:' + 'e' * 64
+    items = [item, item.copy()] if change == 'ambiguous' else [item]
+    github = handoff.Github()
+    monkeypatch.setattr(github, 'json', lambda endpoint: {'total_count': len(items), 'artifacts': items}
+                        if '/artifacts?' in endpoint else run())
+    downloaded = []
+
+    def download(args, *, stdout, check):
+        downloaded.append(args)
+        assert args == ['gh', 'api', f'repos/{handoff.UNIFIED}/actions/artifacts/42/zip']
+        stdout.write(archive.read_bytes())
+
+    monkeypatch.setattr(handoff.subprocess, 'run', download)
+    arguments = dict(workflows=['consumer-host-candidates.yml'], name='release-distributions', destination=tmp_path / 'download')
+    if change == 'none':
+        proof = github.artifact(handoff.UNIFIED, selected()['application'], **arguments)
+        assert proof['artifactId'] == 42 and proof['transportSha256'] == handoff.sha(archive)
+        assert (tmp_path / 'download/original.txt').read_bytes() == b'original'
+    else:
+        with pytest.raises(ValueError):
+            github.artifact(handoff.UNIFIED, selected()['application'], **arguments)
+        if change in {'expired', 'ambiguous'}:
+            assert not downloaded
+
+
+def test_original_application_and_complete_linux_installer_are_reused(tmp_path):
+    dist, proof, github = application(tmp_path)
+    root = policy(tmp_path / 'source', ['linux-x86_64'])
+    folder, row = host(tmp_path, dist)
+    github.originals['consumer-host-linux-x86_64'] = folder
+    before = {p.name: p.read_bytes() for p in dist.iterdir()}
+    work = tmp_path / 'native-work'; work.mkdir()
+    value = handoff.selection(json.dumps(selected()), root=root, version=VERSION, source=SOURCE)
+    receipt = handoff.assemble(value, root=root, dist=dist, work=work, github=github, application_proof=proof)
+    assert {name: (dist / name).read_bytes() for name in before} == before
+    assert handoff.sha(dist / f'amplifier-unified-{VERSION}-linux-x86_64.zip') == row['sha256']
+    assert len(handoff.verify_delivery(dist, receipt, root=root)) == 2
+    assert receipt['nativeDelivery']['application'] == proof
+    assert (dist / f'amplifier-unified-{VERSION}-linux-x86_64.run').read_bytes() == b'original installer'
+    handoff.require_delivery(root, dist)
+    receipt['nativeDelivery']['assets'] = []
+    with pytest.raises(ValueError, match='original installer'):
+        handoff.verify_delivery(dist, receipt, root=root)
+
+
+@pytest.mark.parametrize('change', ['application', 'candidate', 'installer', 'archive'])
+def test_failed_native_handoff_preserves_qualified_application_bytes(tmp_path, change):
+    dist, proof, github = application(tmp_path); root = policy(tmp_path / 'source')
+    folder, row = host(tmp_path, dist); github.originals['consumer-host-linux-x86_64'] = folder
+    if change == 'application': proof['source'] = 'b' * 40
+    elif change == 'candidate':
+        row['revision'] = 'b' * 40; (folder / 'candidate.json').write_text(json.dumps(row))
+    elif change == 'installer': (folder / 'linux-setup' / f'amplifier-unified-{VERSION}-linux-x86_64.run').write_bytes(b'changed')
+    else: (folder / 'archive' / f'amplifier-unified-{VERSION}-linux-x86_64.zip').write_bytes(b'changed')
+    before = {p.name: p.read_bytes() for p in dist.iterdir()}
+    work = tmp_path / 'native-work'; work.mkdir()
+    with pytest.raises((ValueError, zipfile.BadZipFile)):
+        handoff.assemble(selected(), root=root, dist=dist, work=work, github=github, application_proof=proof)
+    assert {p.name: p.read_bytes() for p in dist.iterdir()} == before
+
+
+def mac(tmp_path):
+    folder = tmp_path / 'setup'; folder.mkdir()
+    signed = tmp_path / 'signed'; signed.mkdir()
+    host_zip, manifest = b'original signed host', b'original manifest'
+    import hashlib
+    host = {'target': 'darwin-aarch64', 'version': VERSION, 'source': SOURCE,
+            'sha256': hashlib.sha256(host_zip).hexdigest(), 'manifestSha256': hashlib.sha256(manifest).hexdigest()}
+    producer = {'source': 'b' * 40, 'runId': '200'}
+    signed_producer = {'source': 'c' * 40, 'runId': '201'}
+    (signed / 'SIGNED-HOST-INFO.json').write_text(json.dumps({'signing': {'notary_request_id': 'host-request'}}))
+    (signed / 'NOTARY-HOST.json').write_text(json.dumps({'status': 'Accepted', 'archiveUnchanged': True,
+        'request_id': 'host-request', 'archive_sha256': host['sha256']}))
+    base = f'amplifier-unified-setup-{VERSION}-darwin-aarch64'
+    receipt = {'schema_version': 1, 'product': 'amplifier-host-installer', 'target': host['target'],
+               'host': {'target': host['target'], 'source': SOURCE, 'version': VERSION,
+                        'archive_sha256': host['sha256'], 'manifest_sha256': host['manifestSha256']},
+               'native': {'repository': handoff.MAC, 'source': producer['source'], 'version': '2.0.0', 'build': '42',
+                          'bundleIdentifier': 'com.microsoft.amplifier.host-setup'},
+               'producer': {'repository': handoff.MAC, 'revision': producer['source'], 'run_id': producer['runId']},
+               'hostRun': signed_producer['runId'], 'hostReceiptSha256': handoff.sha(signed / 'SIGNED-HOST-INFO.json'),
+               'signing': {'kind': 'DeveloperID', 'notarized': True, 'diskImageNotarized': True}}
+    with zipfile.ZipFile(folder / (base + '.zip'), 'w') as zipped:
+        prefix = 'Amplifier Host Setup.app/Contents/'
+        zipped.writestr(prefix + 'Info.plist', plistlib.dumps({'CFBundleIdentifier': 'com.microsoft.amplifier.host-setup',
+            'CFBundleExecutable': 'AmplifierHostSetup', 'CFBundleShortVersionString': '2.0.0', 'CFBundleVersion': '42'}))
+        zipped.writestr(prefix + 'Resources/Host/host.zip', host_zip)
+        zipped.writestr(prefix + 'Resources/Host/host.manifest.json', manifest)
+    (folder / (base + '.dmg')).write_bytes(b'final signed and stapled disk image')
+    receipt['assets'] = {base + suffix: handoff.sha(folder / (base + suffix)) for suffix in ('.zip', '.dmg')}
+    (folder / 'HOST-SETUP-CANDIDATE.json').write_text(json.dumps(receipt))
+    (folder / 'notary').mkdir()
+    for index, name in enumerate(receipt['assets']):
+        (folder / 'notary' / f'{index}.json').write_text(json.dumps({'archive_name': name, 'status': 'Accepted',
+            'exit_code': 0, 'archive_sha256': 'e' * 64, 'request_id': f'setup-{index}'}))
+    return folder, signed, host, producer, signed_producer, receipt
+
+
+def test_signed_mac_originals_and_pre_staple_notary_receipts_are_preserved(tmp_path):
+    folder, signed, host, producer, signed_producer, receipt = mac(tmp_path)
+    dist = tmp_path / 'dist'; dist.mkdir(); assets = []
+    handoff.mac_assets(folder, signed, host, producer, signed_producer, dist, assets)
+    assert len(assets) == 7
+    for name, digest in receipt['assets'].items():
+        assert handoff.sha(dist / name) == digest
+        assert handoff.load(dist / (name + '.notary.json'))['archive_sha256'] == 'e' * 64
+
+
+@pytest.mark.parametrize('change', ['unsigned', 'notary', 'host', 'producer', 'receipt', 'container', 'inner'])
+def test_mac_refuses_missing_signing_and_substituted_originals(tmp_path, change):
+    folder, signed, host, producer, signed_producer, receipt = mac(tmp_path)
+    if change == 'unsigned': receipt['signing']['kind'] = 'adhoc'
+    elif change == 'notary': receipt['signing']['diskImageNotarized'] = False
+    elif change == 'host': receipt['hostRun'] = '300'
+    elif change == 'producer': receipt['native']['source'] = 'd' * 40
+    elif change == 'receipt': receipt['hostReceiptSha256'] = 'd' * 64
+    elif change == 'container': next(folder.glob('*.dmg')).write_bytes(b'substitution')
+    else:
+        receipt['host']['archive_sha256'] = host['sha256'] = 'e' * 64
+    (folder / 'HOST-SETUP-CANDIDATE.json').write_text(json.dumps(receipt))
+    dist = tmp_path / 'dist'; dist.mkdir()
+    with pytest.raises(ValueError):
+        handoff.mac_assets(folder, signed, host, producer, signed_producer, dist, [])
+
+
+def test_workflow_reuses_originals_and_cannot_publish_an_implicit_legacy_fallback():
+    workflow = yaml.load((ROOT / '.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)
+    jobs = workflow['jobs']; prepare = jobs['prepare']['steps']; release = jobs['release']['steps']
+    assert 'consumer_selection' in workflow['on']['workflow_dispatch']['inputs']
+    original = next(step for step in prepare if step.get('id') == 'native-inputs')
+    assert 'consumer_release_handoff.py application' in original['run']
+    build = next(step for step in prepare if step.get('name') == 'Build and verify distributions')
+    assert 'if [ "$NATIVE_DELIVERY" != true ]; then' in build['run']
+    assert build['env']['NATIVE_DELIVERY'] == '${{ steps.native-inputs.outputs.enabled }}'
+    assert jobs['windows-consumer']['if'] == "needs.prepare.outputs.windows_complete != 'true'"
+    assert "needs.prepare.result == 'success'" in jobs['release']['if']
+    assert "needs.windows-consumer.result == 'skipped'" in jobs['release']['if']
+    checked = next(i for i, step in enumerate(release) if 'verify-receipts' in step.get('run', ''))
+    native = next(i for i, step in enumerate(release) if 'consumer_release_handoff.py assets' in step.get('run', ''))
+    publish = next(i for i, step in enumerate(release) if 'publish --tag' in step.get('run', ''))
+    assert checked < native < publish
+    assert release[publish]['env']['GH_TOKEN'] == '${{ github.token }}'
+
+
+def test_canonical_publish_refuses_missing_native_delivery_before_external_effects(tmp_path, monkeypatch):
+    root = policy(tmp_path / 'source', ['linux-x86_64'])
+    (root / 'scripts').mkdir()
+    shutil.copyfile(ROOT / 'scripts/consumer_release_handoff.py', root / 'scripts/consumer_release_handoff.py')
+    specification = importlib.util.spec_from_file_location('release_handoff_guard_test', ROOT / 'scripts/release.py')
+    release = importlib.util.module_from_spec(specification); specification.loader.exec_module(release)
+    monkeypatch.setattr(release, 'version_at', lambda _: VERSION)
+    calls = []
+
+    def command(*args, **kwargs):
+        calls.append(args)
+        assert args == ('git', 'rev-parse', 'HEAD')
+        return SOURCE
+
+    monkeypatch.setattr(release, 'run', command)
+    with pytest.raises(ValueError, match='select successful original producers'):
+        release.publish(root, handoff.UNIFIED, 'v' + VERSION, SOURCE, tmp_path / 'dist')
+    assert calls == [('git', 'rev-parse', 'HEAD')]

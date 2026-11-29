@@ -154,6 +154,10 @@ def verify(dist: Path, *, version: str, revision: str):
             if zipped.getinfo('bundle.json').file_size > MAX_MANIFEST_BYTES or zipped.read('bundle.json') != raw:
                 raise ValueError('Complete archive differs from its manifest sidecar')
         files.extend((archive, sidecar))
+    if 'nativeDelivery' in value:
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        from consumer_release_handoff import verify_delivery
+        files.extend(verify_delivery(dist, value, root=ROOT))
     return files
 
 

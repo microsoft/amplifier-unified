@@ -264,11 +264,83 @@ and manifest sidecars through its existing `SHA256SUMS` channel. Package smoke
 continues to verify wheel/sdist; its report explicitly lists native assets it has
 not tested. Selecting a complete Windows host also requires the original matching
 packaged setup receipt and compiler inputs; the publisher refuses to pair it with
-the earlier dependency-downloading setup. Native signing, installed journeys and browser trust remain their
-own evidence. The release workflow still needs the selected producers' original
-handoff before public consumer delivery; current candidate artifacts must not
-be appended to an already published version. Windows setup and Mac outer setup
+the earlier dependency-downloading setup. Native signing, installed journeys and
+browser trust remain their own evidence. Windows setup and Mac outer setup
 containers retain their native signing/verification owners.
+
+The maintained producer handoff is `scripts/consumer_release_handoff.py`, called
+by the existing `release.yml`. Its optional `consumer_selection` dispatch input
+names original successful runs, full source commits and run attempts; it never
+chooses a latest artifact or rebuilds a selected installer. GitHub repository,
+workflow path, source, attempt, completion and unique unexpired artifact identity
+are checked before download. The application wheel/sdist are reused from their
+original producer and pass the normal release checks. The package receipt is
+verified before any native files are added. Complete payloads must contain that
+same original application wheel, not a fresh wheel from nominally the same source.
+
+Before preparing the first consumer release, its source must explicitly declare
+the complete supported platform set in the existing project configuration:
+
+```toml
+[tool.amplifier.release]
+native_delivery = true
+native_targets = ["linux-x86_64", "linux-aarch64", "darwin-x86_64", "darwin-aarch64", "windows-x86_64"]
+```
+
+This declaration is intentionally **not enabled in the current draft**. With it
+enabled, a version push without the complete producer selection stops before
+publication and explains how to resume. Build and qualify the native targets from
+that exact merged application commit, then dispatch the same canonical release
+workflow with `release_revision` and `consumer_selection`. The declaration is
+also enforced inside the canonical publisher, so a nonempty selection missing a
+required platform cannot fall back to the legacy asset set. Sources without the
+declaration and without a selection retain the existing release behavior.
+
+The bounded selection has this form (the example values are placeholders):
+
+```json
+{
+  "schemaVersion": 1,
+  "version": "1.2.3",
+  "source": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "application": {"runId": "100", "source": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "attempt": 1},
+  "hosts": [
+    {"target": "linux-x86_64", "host": {"runId": "101", "source": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+    {"target": "windows-x86_64", "host": {"runId": "102", "source": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+    {"target": "darwin-aarch64", "host": {"runId": "103", "source": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+     "signedHost": {"runId": "104", "source": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+     "setup": {"runId": "105", "source": "cccccccccccccccccccccccccccccccccccccccc"}}
+  ]
+}
+```
+
+The application run owns `release-distributions` in Unified's normal release or
+native host candidate workflow. Host runs use `consumer-host-candidates.yml`.
+Each Mac target additionally selects the Mac owner's `signed-host-candidate.yml`
+run and standalone `full-candidate.yml` run. Their original signed host, final
+setup ZIP/DMG, Apple submission receipts and embedded host hashes are retained.
+Apple submission hashes can precede stapling; they are preserved separately from
+the final container hashes. Unsigned or mismatched Mac setup is refused. The
+Windows complete-payload producer remains explicit about its current unsigned
+status; this handoff does not manufacture Authenticode or installed acceptance.
+
+Producer facts and native asset hashes extend the existing `complete-hosts.json`;
+there is no additional release owner or publication ledger. Linux installers,
+Mac setup containers and finite signing receipts join the ordinary checksum and
+publication channel. A complete Windows selection skips the older online setup
+job and uses its original packaged setup. Current candidates must never be
+appended to an already published version, including 0.134.2.
+
+Explicit selection works without automatic cross-repository dispatch. Downloading
+private Mac producer artifacts requires the configured
+`CONSUMER_ARTIFACTS_READ_TOKEN` with read access to Actions artifacts in Unified
+and the Mac client repository; the same-repository token remains the fallback.
+This token is used only for artifact reads. Future automatic dispatch needs a
+separately scoped GitHub App or equivalent authorization for the selected producer
+workflows, plus their configured signing environments. This change creates no
+credential and dispatches no producer. Mac signing secrets stay entirely in the
+Mac signing environment; the canonical publisher receives only original outputs
+and finite receipts.
 
 Acceptance uses clean machines with PyPI and files.pythonhosted.org blocked:
 install, first chat, host update, packaged capability update, failed-update

@@ -439,6 +439,13 @@ def publish(root, repository, tag, revision, dist):
         raise ValueError("Release identity does not match validated checkout")
     if run("git", "rev-parse", "HEAD", cwd=root) != revision:
         raise ValueError("Release commit changed after validation")
+    handoff = root / 'scripts/consumer_release_handoff.py'
+    if handoff.is_file():
+        import importlib.util
+        specification = importlib.util.spec_from_file_location('consumer_release_handoff', handoff)
+        owner = importlib.util.module_from_spec(specification)
+        specification.loader.exec_module(owner)
+        owner.require_delivery(root, dist)
     verify_dist(root, dist, tag[1:], repository, revision)
     windows = consumer_assets(root, dist, tag[1:], revision)
     complete_hosts = complete_host_assets(root, dist, tag[1:], revision)
