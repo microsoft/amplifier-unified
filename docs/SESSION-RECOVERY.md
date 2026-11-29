@@ -44,16 +44,53 @@ foreground reply. Saving and reopening the app state, or retiring the source
 worker before the change, also retains the chosen target and admits only the
 new input. These results do not promise success for a different history.
 
-Merely restarting on every change is not a safe repair. On a connection without
-an exact request counter, new summary work in this cross-model rebuild is not
-saved between workers. An interrupted rebuild's next worker sent the same
-request as an earlier completed summary call. The old saved summary remained
-intact. The synthetic successful reply lacks the provider's completed-response
-marker needed to publish an eligible rebuilt summary; it does not establish
-whether a live successful reply would save that final summary. This change adds
-neither automatic resend nor durable continuation of unfinished rebuild work.
+With a Context module that registers `context.summary_journal.version`, an
+uncounted cold rebuild saves each summary reservation and validated result in
+the existing recovery journal. Confirmed note pieces are reused locally for free.
+Their identity binds the exact piece text, canonical source records, partition,
+instructions, previous note, options and selected connection. Journaled source is
+rendered canonically before partitioning, so JSON key order is not new work.
+Its request text can differ from the old rendering; no-journal text is unchanged.
 
-`summary_work_paused` has two distinct meanings. The loop's notice reports this
+A reserved request without a confirmed result stops that message. Nothing sends
+it again without a new ordinary message from the person. That new message may
+buy one more attempt of the unknown call; the service may count both attempts.
+The allowance is per admitted message (16 new summary calls by default), not a
+lifetime cap on the rebuild. Free cached pieces do not consume it. A worker
+change for the same input ID does not renew the allowance or retry an unknown
+request. Unknown saves use the same rule. A message that was admitted before
+never gets a second allowance, also after other saved work replaced its record:
+it gets `uncounted_rebuild_changed`, and a new message is needed.
+If the saved admissions of an earlier rebuild cannot be read (a damaged or
+hand-edited journal row), no message buys summary calls for the new model in
+that chat: unreadable accounting refuses. The previous model and connection
+still work.
+
+The notices `uncounted_rebuild_unknown`, `uncounted_rebuild_save_unconfirmed`
+and `uncounted_rebuild_paused` name that next message and its possible cost.
+`uncounted_rebuild_unknown` is also raised for an answer that was cut at the
+output limit or had no text; a new message then pays for that call again.
+Incompatible source, model, connection, policy or journal-version work stays
+on disk but is set aside on a new message. A fresh rebuild then starts from the
+accepted source. Saved work for another model never fences the chat: a change
+to a connection with an exact size counter works as it did before this journal.
+Selecting the previous model and connection restores use of
+its old summary without replacement summary calls. No file deletion is needed.
+A change back to the previous model and then to the new model again sets the
+saved work aside and pays the whole rebuild again. Set-aside work is kept
+without a size limit: each such model change adds one row to the journal.
+An ordinary chat with no model change does not read this journal here, so a
+journal file that cannot be read does not stop it.
+The source is not replaced by partial target work. Final target installation and
+warm transition admission remain separate work; this is not an automatic restart.
+Without the callback, the earlier unjournaled behavior remains unchanged.
+Accepted Context `1626d548` can refuse to resume saved journal pieces in the same
+context manager after interruption (`summary_progress_incompatible`); Unified closes the
+worker for these stops, but a host that keeps it needs the canonical `old_source`
+resume fix before memo step 3 can use that path.
+
+`summary_work_paused` still has two distinct meanings outside this new journal.
+The loop's notice reports this
 attempt's limit of model calls. The original history and saved summary are kept,
 but some new summary work may need to be done again. A larger synthetic
 uncounted rebuild reached the default limit of 16 summary calls with no

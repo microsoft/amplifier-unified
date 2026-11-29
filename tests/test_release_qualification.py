@@ -1,9 +1,11 @@
 """Release checks must qualify and publish one immutable candidate."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import sys
+from unittest import mock
 
 import pytest
 import yaml
@@ -846,7 +848,7 @@ def test_manual_python_selection_is_fixed_and_preserves_full_and_core_modes():
     workflow = yaml.load((ROOT / '.github/workflows/python-checks.yml').read_text(), Loader=yaml.BaseLoader)
     selection = workflow['on']['workflow_dispatch']['inputs']['suite']
     assert selection['type'] == 'choice' and selection['default'] == 'full'
-    assert selection['options'] == ['full', 'inline-chat-card', 'queued-configuration', 'security-redaction', 'patch-placement-recovery', 'patch-placement-native', 'managed-removal-recovery', 'fresh-cleanup-native', 'prepared-runtime-native', 'shared-work-continuity', 'manager-exception-boundary', 'remote-test-origins', 'shared-work-native', 'cold-control-restore', 'goal-peer-publisher-0410', 'updater-omitted-ref', 'updater-public-selected-source', 'updater-synthetic-acquisition', 'updater-expanded-lock', 'native-child-fixtures', 'question-answer-resume', 'question-answer-installed', 'live-first-send', 'live-first-accepted-graph', 'model-request-recovery']
+    assert selection['options'] == ['full', 'inline-chat-card', 'queued-configuration', 'security-redaction', 'patch-placement-recovery', 'patch-placement-native', 'managed-removal-recovery', 'fresh-cleanup-native', 'prepared-runtime-native', 'shared-work-continuity', 'manager-exception-boundary', 'remote-test-origins', 'shared-work-native', 'cold-control-restore', 'goal-peer-publisher-0410', 'updater-omitted-ref', 'updater-public-selected-source', 'updater-synthetic-acquisition', 'updater-expanded-lock', 'native-child-fixtures', 'question-answer-resume', 'question-answer-installed', 'live-first-send', 'live-first-accepted-graph', 'model-request-recovery', 'uncounted-rebuild-journal']
     assert workflow['on']['workflow_call']['inputs'] == {'revision': {'type': 'string', 'required': 'true'}}
     assert workflow['on']['workflow_call']['secrets'] == {'LOOP_LIVE_CI_READ_KEY': {'required': 'true'}}
     assert workflow['permissions'] == {'contents': 'read'}
@@ -1327,6 +1329,7 @@ def test_offline_preflight_does_not_run_import_or_independent_install_probes():
     ('full', []),
     ('inline-chat-card', ['tests/test_chat_references.py']),
     ('model-request-recovery', ['tests/test_request_recovery.py', 'tests/test_prompt_completion_scope.py', 'tests/test_provider_capture_production.py']),
+    ('uncounted-rebuild-journal', ['tests/test_uncounted_rebuild_journal.py', 'tests/test_context_continuity.py', 'tests/test_model_change_failure.py']),
     ('queued-configuration', ['tests/test_queued_configuration_boundary.py', 'tests/test_configuration_recovery_ui.py']),
     ('security-redaction', ['tests/test_agent_state.py', 'tests/test_provider_environment.py', 'tests/test_runtime_controls.py']),
     ('patch-placement-recovery', ['tests/test_patch_placement_recovery.py', 'tests/test_file_source_guard.py', 'tests/test_file_source_native_children.py', 'tests/test_workspace_writer_modules.py']),
@@ -1387,17 +1390,37 @@ def test_python_selection_rejects_arbitrary_input_before_commands(tmp_path, monk
     assert not (tmp_path / 'output').exists()
 
 
-def test_manager_boundary_uses_locked_live_runtime(monkeypatch, capsys):
+@pytest.mark.parametrize('suite', ['manager-exception-boundary', 'uncounted-rebuild-journal'])
+def test_manager_boundary_uses_locked_live_runtime(monkeypatch, capsys, suite):
     import tomllib
     workflow = yaml.load((ROOT / '.github/workflows/python-checks.yml').read_text(), Loader=yaml.BaseLoader)
     step, = [row for row in workflow['jobs']['python']['steps'] if row.get('id') == 'runtime-dependency']
     script = '\n'.join(step['run'].splitlines()[1:-1])
     monkeypatch.chdir(ROOT)
-    monkeypatch.setenv('CHECK_SUITE', 'manager-exception-boundary')
+    monkeypatch.setenv('CHECK_SUITE', suite)
     exec(compile(script, 'workflow-runtime-selection', 'exec'), {})
     locked = tomllib.loads((ROOT / 'uv.lock').read_text())
     loop, = [row for row in locked['package'] if row['name'] == 'amplifier-module-loop-live']
     assert capsys.readouterr().out == 'revision=' + loop['source']['git'].rsplit('#', 1)[1] + '\n'
+
+
+def test_journal_suite_has_no_candidate_install_or_optional_skip():
+    source = (ROOT / '.github/workflows/python-checks.yml').read_text()
+    workflow = yaml.load(source, Loader=yaml.BaseLoader)
+    inputs = workflow['on']['workflow_dispatch']['inputs']
+    assert 'context_candidate_ref' not in inputs
+    assert 'CONTEXT_CANDIDATE_REF' not in source
+    steps = workflow['jobs']['python']['steps']
+    prerequisites = next(step for step in steps
+                         if step.get('name') == 'Install runtime prerequisites for host and child tests')
+    assert "env.CHECK_SUITE != 'uncounted-rebuild-journal'" in prerequisites['if']
+    verify = next(step for step in steps if step.get('name') == 'Verify the locked journal modules')
+    assert verify['if'] == "${{ env.CHECK_SUITE == 'uncounted-rebuild-journal' }}"
+    assert 'uv pip install' not in verify['run']
+    assert "actual['vcs_info']['commit_id'] == expected" in verify['run']
+    assert "actual.get('dir_info', {}).get('editable')" in verify['run']
+    tests = (ROOT / 'tests/test_uncounted_rebuild_journal.py').read_text()
+    assert 'pytest.skip' not in tests
 
 
 def native_child_workflow():
@@ -1728,7 +1751,7 @@ def test_canvas_qualification_is_fixed_manual_and_installed_not_a_release_gate()
     workflow = yaml.load((ROOT / '.github/workflows/browser-checks.yml').read_text(), Loader=yaml.BaseLoader)
     job = workflow['jobs']['canvas-qualification']
     job['steps'] = [step for step in job['steps'] if step.get('name') != 'Reject mixed captured delivery selection']
-    assert job['if'] == "${{ !inputs.permissions_history && !inputs.readiness_trio && github.event_name == 'workflow_dispatch' && inputs.canvas_qualification }}"
+    assert job['if'] == "${{ !inputs.suggestion_readiness && !inputs.permissions_history && !inputs.readiness_trio && github.event_name == 'workflow_dispatch' && inputs.canvas_qualification }}"
     assert job['runs-on'] == 'ubuntu-latest' and job['timeout-minutes'] == '20'
     assert workflow['permissions'] == {'contents': 'read'}
     assert 'secrets.' not in str(job)
@@ -1814,7 +1837,7 @@ def test_app004_opt_in_is_fixed_manual_only_and_keeps_default_browser_budget():
     assert set(inputs) == {'app004_qualification', 'mcp_boundary', 'attachment_consumption',
                            'canvas_qualification', 'destination_history', 'settings_close_diagnostic',
                            'multi_quote', 'attachment_experience', 'compact_composer', 'peer_messages',
-                           'readiness_trio', 'permissions_history', 'canvas_scope', 'captured_message_delivery'}
+                           'readiness_trio', 'permissions_history', 'canvas_scope', 'captured_message_delivery', 'suggestion_readiness'}
     assert inputs['canvas_qualification']['type'] == 'boolean'
     assert inputs['canvas_qualification']['default'] == 'false'
     assert inputs['multi_quote']['type'] == 'boolean'
@@ -1839,14 +1862,14 @@ def test_app004_opt_in_is_fixed_manual_only_and_keeps_default_browser_budget():
     assert workflow['on']['workflow_call'] == {
         'inputs': {'revision': {'type': 'string', 'required': 'true'}}}
     job = workflow['jobs']['browser']
-    assert job['if'] == '${{ !inputs.permissions_history && !inputs.readiness_trio && !inputs.canvas_qualification && !inputs.peer_messages && !inputs.mcp_boundary && !inputs.compact_composer && !inputs.destination_history && !inputs.settings_close_diagnostic && !inputs.attachment_experience }}'
+    assert job['if'] == '${{ !inputs.suggestion_readiness && !inputs.permissions_history && !inputs.readiness_trio && !inputs.canvas_qualification && !inputs.peer_messages && !inputs.mcp_boundary && !inputs.compact_composer && !inputs.destination_history && !inputs.settings_close_diagnostic && !inputs.attachment_experience }}'
     assert job['timeout-minutes'] == '45'
     mcp = workflow['jobs']['mcp-boundary']
-    assert mcp['if'] == "${{ !inputs.permissions_history && !inputs.readiness_trio && github.event_name == 'workflow_dispatch' && !inputs.canvas_qualification && !inputs.peer_messages && inputs.mcp_boundary && !inputs.compact_composer && !inputs.destination_history && !inputs.settings_close_diagnostic }}"
+    assert mcp['if'] == "${{ !inputs.suggestion_readiness && !inputs.permissions_history && !inputs.readiness_trio && github.event_name == 'workflow_dispatch' && !inputs.canvas_qualification && !inputs.peer_messages && inputs.mcp_boundary && !inputs.compact_composer && !inputs.destination_history && !inputs.settings_close_diagnostic }}"
     history = workflow['jobs']['destination-history']
     history['steps'] = [step for step in history['steps'] if step.get('name') != 'Reject mixed captured delivery selection']
     mcp['steps'] = [step for step in mcp['steps'] if step.get('name') != 'Reject mixed captured delivery selection']
-    assert history['if'] == '${{ !inputs.permissions_history && !inputs.readiness_trio && !inputs.peer_messages && !inputs.compact_composer && (inputs.destination_history || inputs.settings_close_diagnostic) }}'
+    assert history['if'] == '${{ !inputs.suggestion_readiness && !inputs.permissions_history && !inputs.readiness_trio && !inputs.peer_messages && !inputs.compact_composer && (inputs.destination_history || inputs.settings_close_diagnostic) }}'
     assert history['steps'][0] == {
         'name': 'Require the fixed navigation selection for diagnostic mode',
         'if': '${{ inputs.settings_close_diagnostic && !inputs.destination_history }}',
@@ -1964,19 +1987,19 @@ def test_readiness_trio_is_exclusive_manual_fixed_and_not_a_default_gate():
         'peer-messages': "github.event_name == 'workflow_dispatch' && inputs.peer_messages",
     }
     jobs = workflow['jobs']
-    assert set(jobs) == {*previous_conditions, 'readiness-trio', 'permissions-history'}
+    assert set(jobs) == {*previous_conditions, 'readiness-trio', 'permissions-history', 'suggestion-readiness'}
     for name, condition in previous_conditions.items():
-        assert jobs[name]['if'] == '${{ !inputs.permissions_history && !inputs.readiness_trio && ' + condition + ' }}'
+        assert jobs[name]['if'] == '${{ !inputs.suggestion_readiness && !inputs.permissions_history && !inputs.readiness_trio && ' + condition + ' }}'
         assert 'needs' not in jobs[name], 'Manual qualification cannot gate existing jobs'
     job = jobs['readiness-trio']
-    assert job['if'] == "${{ !inputs.permissions_history && github.event_name == 'workflow_dispatch' && inputs.readiness_trio == true }}"
+    assert job['if'] == "${{ !inputs.suggestion_readiness && !inputs.permissions_history && github.event_name == 'workflow_dispatch' && inputs.readiness_trio == true }}"
     assert job['runs-on'] == 'ubuntu-latest' and job['timeout-minutes'] == '15'
     assert 'needs' not in job and 'continue-on-error' not in job
     steps = [step for step in job['steps'] if step.get('name') != 'Reject mixed captured delivery selection']
     mixed = ('attachment_experience', 'peer_messages', 'destination_history', 'settings_close_diagnostic',
              'mcp_boundary', 'app004_qualification', 'attachment_consumption', 'canvas_qualification',
              'multi_quote', 'compact_composer')
-    assert set(inputs) == {'readiness_trio', 'permissions_history', 'canvas_scope', 'captured_message_delivery', *mixed}
+    assert set(inputs) == {'readiness_trio', 'permissions_history', 'canvas_scope', 'captured_message_delivery', 'suggestion_readiness', *mixed}
     assert steps[0] == {
         'name': 'Reject mixed readiness trio selections before setup',
         'if': '${{ ' + ' || '.join('inputs.' + name for name in mixed) + ' }}',
@@ -2031,15 +2054,15 @@ def test_permissions_history_is_exclusive_manual_fixed_and_preserves_default_job
     assert workflow['permissions'] == {'contents': 'read'}
     jobs = workflow['jobs']
     job = jobs['permissions-history']
-    assert job['if'] == "${{ github.event_name == 'workflow_dispatch' && inputs.permissions_history == true }}"
+    assert job['if'] == "${{ !inputs.suggestion_readiness && github.event_name == 'workflow_dispatch' && inputs.permissions_history == true }}"
     assert job['runs-on'] == 'ubuntu-latest' and job['timeout-minutes'] == '15'
     assert 'needs' not in job and 'continue-on-error' not in job
     for name, other in jobs.items():
-        if name != 'permissions-history':
-            assert other['if'].startswith('${{ !inputs.permissions_history && ')
+        if name not in {'permissions-history', 'suggestion-readiness'}:
+            assert other['if'].startswith('${{ !inputs.suggestion_readiness && !inputs.permissions_history && ')
             assert 'needs' not in other
     steps = [step for step in job['steps'] if step.get('name') != 'Reject mixed captured delivery selection']
-    assert set(re.findall(r'inputs\.([a-z_0-9]+)', steps[0]['if'])) == set(inputs) - {'permissions_history', 'canvas_scope', 'captured_message_delivery'}
+    assert set(re.findall(r'inputs\.([a-z_0-9]+)', steps[0]['if'])) == set(inputs) - {'permissions_history', 'canvas_scope', 'captured_message_delivery', 'suggestion_readiness'}
     assert steps[0]['run'].endswith('exit 1\n')
     assert steps[1]['with'] == {'ref': '${{ github.sha }}', 'persist-credentials': 'false'}
     assert steps[2]['run'].startswith('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"\n')
@@ -2310,12 +2333,65 @@ def test_permissions_browser_requires_full_report_and_normal_fixture_exit(permis
         assert permissions_checks.verify_approval(folder, package, modules)['checks'] == 17
 
 
+def test_suggestion_readiness_is_exclusive_manual_and_requires_both_package_modes():
+    workflow = yaml.load((ROOT / '.github/workflows/browser-checks.yml').read_text(), Loader=yaml.BaseLoader)
+    inputs = workflow['on']['workflow_dispatch']['inputs']
+    assert inputs['suggestion_readiness']['type'] == 'boolean'
+    assert inputs['suggestion_readiness']['default'] == 'false'
+    assert 'suggestion_readiness' not in workflow['on']['workflow_call']['inputs']
+    assert workflow['permissions'] == {'contents': 'read'}
+    job = workflow['jobs']['suggestion-readiness']
+    assert job['if'] == "${{ github.event_name == 'workflow_dispatch' && inputs.suggestion_readiness }}"
+    assert job['runs-on'] == 'ubuntu-24.04' and job['timeout-minutes'] == '20'
+    assert job['defaults']['run']['shell'] == 'bash'
+    assert 'needs' not in job and 'continue-on-error' not in job
+    for name, other in workflow['jobs'].items():
+        if name != 'suggestion-readiness':
+            assert other['if'].startswith('${{ !inputs.suggestion_readiness && ')
+    steps = job['steps']
+    assert steps[0] == {'name': 'Reject mixed captured delivery selection',
+                        'if': '${{ inputs.captured_message_delivery }}', 'run': 'exit 1'}
+    refusal = steps[1]
+    assert refusal['env'] == {'INPUTS': '${{ toJSON(inputs) }}'}
+    source = refusal['run'].split("python - <<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+    # Exercise the real pre-setup guard, not just its spelling. Every other
+    # enabled scope fails before checkout/build; defaults remain admissible.
+    defaults = {name: (False if option['type'] == 'boolean' else option['default'])
+                for name, option in inputs.items()}
+    defaults['suggestion_readiness'] = True
+    with mock.patch.dict(os.environ, {'INPUTS': json.dumps(defaults)}):
+        exec(compile(source, '<suggestion-selection-guard>', 'exec'), {})
+    for name, option in inputs.items():
+        if name == 'suggestion_readiness' or option['type'] != 'boolean':
+            continue
+        with mock.patch.dict(os.environ, {'INPUTS': json.dumps({**defaults, name: True})}):
+            with pytest.raises(AssertionError):
+                exec(compile(source, '<suggestion-selection-guard>', 'exec'), {})
+    checkout = next(step for step in steps if step.get('uses', '').startswith('actions/checkout@'))
+    assert checkout['with'] == {'ref': '${{ github.sha }}', 'persist-credentials': 'false'}
+    commands = '\n'.join(step.get('run', '') for step in steps)
+    assert 'secrets.' not in str(job)
+    assert 'python scripts/web_client_build.py build' in commands
+    assert commands.count('python scripts/web_client_build.py build') == 1
+    assert "assert rows == [{'id': 'suggestion-readiness', 'command': ['node', 'tests/web/suggestion-readiness-browser.mjs']}]" in commands
+    assert 'uv pip install --python .venv/bin/python --no-deps --reinstall output/suggestion-readiness/wheels/*.whl' in commands
+    assert "assert 'site-packages' in package.parts and '.venv' in package.parts" in commands
+    assert "stage_web_test_harness(root, harness)" in commands
+    assert "for mode in ('source', 'installed'):" in commands
+    assert "assert report['passed'] and report['installed'] == (mode == 'installed')" in commands
+    assert all('continue-on-error' not in step for step in steps)
+    upload = steps[-1]
+    assert upload['if'] == 'always()'
+    assert upload['with']['if-no-files-found'] == 'error'
+    assert 'amplifier_web/static' in upload['with']['path']
+
+
 def test_compact_composer_is_fixed_manual_only_with_independent_failure_evidence():
     workflow = yaml.load((ROOT / '.github/workflows/browser-checks.yml').read_text(), Loader=yaml.BaseLoader)
     assert workflow['permissions'] == {'contents': 'read'}
     assert 'compact_composer' not in workflow['on']['workflow_call']['inputs']
     job = workflow['jobs']['compact-composer']
-    assert job['if'] == "${{ !inputs.permissions_history && !inputs.readiness_trio && github.event_name == 'workflow_dispatch' && inputs.compact_composer }}"
+    assert job['if'] == "${{ !inputs.suggestion_readiness && !inputs.permissions_history && !inputs.readiness_trio && github.event_name == 'workflow_dispatch' && inputs.compact_composer }}"
     assert job['timeout-minutes'] == '30'
     steps = [step for step in job['steps'] if step.get('name') != 'Reject mixed captured delivery selection']
     assert steps[0]['with'] == {'ref': '${{ github.sha }}', 'persist-credentials': 'false'}

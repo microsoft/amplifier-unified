@@ -154,8 +154,19 @@ class Parent(ScriptedProvider):
                          if m.get("inputId") == self.continuation_id and m.get("inputOrigin") == "peer")
             assert peer == saved["peerEnvelope"]
             assert text == peer_input(saved["peerEnvelope"], saved["text"])
+        else:
+            # Generated evaluator feedback must be typed controller context,
+            # while exact peer envelopes retain their separate admission path.
+            framed = json.loads(text.split("\n\n", 1)[1])
+            active = worker.session.coordinator.session_state["goal"]
+            assert framed == {
+                "kind": "automatic_goal_continuation", "objective": active["condition"],
+                "task_id": active.get("task_id"), "task_revision": active.get("task_revision"),
+                "evaluator_feedback": REASON,
+            }
+            assert text != REASON and "not a new user request" in text
         self.boundaries.append({
-            "kind": "peer" if peer else "goal" if text == REASON else "unexpected",
+            "kind": "peer" if peer else "goal",
             "generationId": worker.runtime.generation["id"],
             "inputIds": list(worker.runtime.generation["input_ids"]),
             "goal": copy.deepcopy(worker.session.coordinator.session_state.get("goal")),
@@ -170,7 +181,6 @@ class Parent(ScriptedProvider):
         if len(self.boundaries) == 1:
             self.next_request.set()
             await asyncio.wait_for(self.release_next.wait(), 15)
-        assert peer or text == REASON, text
         return self.final("Peer processed." if peer else "Synthetic goal work continued.")
 
 
@@ -738,9 +748,16 @@ async def test_finite_generic_goal_without_peer_capability_is_unchanged():
         await controls.perform("task.create", {
             "commandId": "finite-task", "expectedRevision": 0,
             "objective": "Synthetic finite objective", "maxTurns": 4})
+        original_goal = copy.deepcopy(session.coordinator.session_state["goal"])
         async with asyncio.timeout(10):
             assert await session.execute("Explicit synthetic input") == "Synthetic finite answer"
-        assert seen == ["Explicit synthetic input", REASON]
+        assert len(seen) == 2 and seen[0] == "Explicit synthetic input"
+        assert seen[1] != REASON and "not a new user request" in seen[1]
+        assert json.loads(seen[1].split("\n\n", 1)[1]) == {
+            "kind": "automatic_goal_continuation", "objective": original_goal["condition"],
+            "task_id": original_goal.get("task_id"), "task_revision": original_goal.get("task_revision"),
+            "evaluator_feedback": REASON,
+        }
         assert len(evaluations) == 2
         assert session.coordinator.get_capability("web.peer_continuation_ready") is None
         assert controls.tasks.record()["status"] == "active"

@@ -70,6 +70,22 @@ from every conversation participant and execution runtime.
   the last completed public assistant fences that older tail even though the
   input is excluded from the utility prompt. This uses the same bounded suffix,
   not a new history scan, delivery owner or retry permission.
+- A fresh request deferred before provider dispatch reports its finite readiness
+  reason and `dispatchState: not_started`. This is different from an unsupported
+  connection/model or an attempted completion. The interested client may make
+  one new request after a relevant conversation/history/update-readiness transition,
+  with the same explicit account/model and fresh ordinary admission. Rerenders,
+  focus, navigation and timers alone do not grant a retry. Stop and withdrawal
+  still revoke interest. Another positive deferral waits for another relevant
+  transition; each positive receipt can be consumed once and unchanged state
+  never creates a retry loop. Retention
+  expiry does not turn positive no-dispatch proof into an unknown model outcome.
+  The client keeps bounded private receipts and always re-enters current
+  authentication, selected-chat and configuration admission. Paid claims, provider
+  failures, timeouts, unknown outcomes and historical hash-only records never
+  acquire this proof or have their deduplication records removed. Finite status,
+  reason and dispatch stage may use existing metadata diagnostics, without
+  transcript, prompt, provider response or credentials.
 - The host obtains its own authorized display transcript. It never accepts
   transcript text, native model context, private files, system/developer blocks,
   reasoning, tool payloads, recovery/service inputs or unsent drafts from a client.
@@ -85,14 +101,17 @@ from every conversation participant and execution runtime.
   model may increase the conservative unknown-model budget. Smaller windows and
   input limits reduce the budget with room for instructions, framing and output.
   This is an estimate, not a tokenizer, cost guarantee or discovery request.
-  Keep the latest whole reply with a human exchange; do not clip a message,
-  replace it with older text, summarize, or jump across unvalidated gaps. An
+  Keep the latest usable whole reply with a human exchange; do not clip it,
+  replace an oversized usable reply with older text, summarize, or jump across unvalidated gaps. An
   omitted older prefix is not itself a failure. Peer inputs and replies known to
   answer only nonhuman inputs are excluded, as are private/control envelopes
   and encoded media. If there is no usable exchange, or it cannot fit, return
-  `empty` without contacting a provider. The selected chat's visible latest
-  text message must still match the request; a newer visible message cannot
-  leave a candidate from an earlier exchange current.
+  `empty` (`no_usable_exchange`) without contacting a provider. A settled
+  nonhuman continuation may be excluded while using the latest verified human
+  exchange; do not cross newer human, unattributed, or unsettled input.
+  The true visible tail still fences the result, even if excluded from inference.
+  `busy` with `input_not_settled` is temporary; `unsupported` with
+  `transcript_unavailable` describes unreadable history, not a provider failure.
   Internal/worker/scheduled-only sources and update-activation pauses are ineligible.
 - One tool-free utility `provider.complete` call uses the selected account/model,
   requests 512 output tokens and is subject to a 15-second overall host deadline
@@ -180,8 +199,9 @@ that the setting write was rolled back.
 
 Once Off commits, the host refuses new suggestion requests even if a stale
 client still thinks it is on. Pending utility cancellation retains physical
-occupancy until cleanup settles. Off does not delete the durable successful
-assistance cache or paid/uncertain claims; re-enabling does not authorize replay.
+occupancy until cleanup settles. Off hides saved assistance and denies restore
+without deleting that assistance or the paid/uncertain claims. Re-enabling does
+not authorize replay.
 Private candidate access remains cookie/client/selected-chat bound. Sharing a
 nonsecret preference between the owner's sign-ins does not share private
 request IDs or weaken candidate authorization.
@@ -272,11 +292,24 @@ rewritten or retried.
 
 `session.suggestion.request {sessionId,requestId,expectedLastMessageId}` returns
 promptly with `pending` or a typed terminal result.
+`session.suggestion.restore {sessionId,requestId,expectedLastMessageId}` only
+reads a matching saved READY or model-EMPTY under the current selected-chat
+authority. A hit binds that browser's request ID for status/cancel, with
+`reused:true` and the original `generationId`. A miss returns `empty` with
+`restore_no_match` and no generation. It does not claim work or permit retry.
+Readiness failures from this cache-only action never carry `not_started` retry
+proof. Ordinary requests resolve their durable request-ID claim before any
+readiness deferral, including when the old transient receipt is unavailable.
+For an expired known attempt, use restore with a **fresh request ID**, not a
+replacement generation request. Restore cannot overwrite an existing inference
+receipt or reuse a claimed request ID after its receipt is retired. Repeating
+restore on an existing restore binding reads that same binding with fresh
+authorization and source checks, without replacing it or extending its expiry.
 `session.suggestion.status|cancel {sessionId,requestId}` targets that exact private
 request. All return `{requestId,sessionId,status,suggestion,sourceKey,
-configRevision,usage,cost,reason,expiresAt,retention,reused,generationId}`;
+configRevision,usage,cost,reason,expiresAt,retention,reused,generationId,dispatchState}`;
 unavailable fields are null. `reused` is a boolean on admitted request records.
-Request/status require that browser to display the intended chat. Cancellation
+Request/restore/status require that browser to display the intended chat. Cancellation
 alone may target its exact authenticated principal/device/client/session/request
 owner after navigation selects another chat. A foreign owner or unknown request
 gets only an empty `expired` receipt and cannot cancel another request, start a
@@ -284,7 +317,7 @@ call, expose a candidate or create a new claim. It does not bypass authenticatio
 For pending and ordinary terminal records, `expiresAt` is admission wall time
 plus 60 seconds, expressed as epoch **milliseconds**, and `retention` is null.
 Successful READY instead has exactly `retention:"source", expiresAt:null`: no
-short wall-clock validity limit. Successful results also have a bounded private
+short wall-clock validity limit. Successful results also have a private
 SQLite cache, described below, independently of request-memory retention.
 Null without this explicit READY retention mode is not a validity grant.
 Pending work still has its independent 15-second overall deadline; clients do
@@ -300,8 +333,16 @@ clients suppress its presentation after source/config/principal/Stop changes.
 
 Statuses: `pending`, `ready`, `empty`, `disabled`, `missing_selection`,
 `unsupported`, `stale`, `failed`, `timeout`, `cancelled`, `expired`,
-`duplicate_source`, `busy`. Only ready carries candidate text. Usage contains
+`duplicate_source`, `busy`, `deferred`. Only ready carries candidate text. Usage contains
 reported finite token counters only; missing usage and unknown cost stay null.
+`deferred` requires fresh `dispatchState:"not_started"` proof and one of the
+finite reasons `conversation_unavailable`, `conversation_busy`,
+`transcript_unavailable`, `input_not_settled`, or `capture_source_changed`.
+An admitted paid-source claim uses `dispatchState:"claimed"`, including refusal
+or an unknown outcome after that boundary; it never authorizes a new attempt.
+Null/absent state, prior hash-only claims and old `unsupported` outcomes do not
+establish that no inference started. Ineligible internal/scheduled conversations
+retain terminal `unsupported` with `conversation_ineligible`, not a model error.
 Cancellation requests process cleanup but never claim to undo provider effects.
 Only a still-PENDING owned request transitions to `cancelled`; repeated
 cancellation does not interrupt its already-running cleanup. Late provider
@@ -442,11 +483,14 @@ The existing private `app.sqlite3` storage owner (directory mode 0700, database
 `state_records`. It stores only READY/EMPTY, the <=240-code-point candidate or
 null, reported scalar usage/cost, opaque original generation ID, and hashed
 principal/input identity. No raw transcript, model prompt or credential is saved.
-Limits are one latest result per principal/conversation, 32 per principal,
-128 total, and <=4096 UTF-8 bytes per result; least-recently-used entries retire.
+Storage is limited to one latest result (READY or model-EMPTY) per
+principal/conversation and <=4096 UTF-8 bytes per result. Visiting other chats
+or recording their abstentions does not evict still-current assistance.
 Fresh capture and current authorization precede cache lookup and publication.
-Corrupt/oversized or mismatched entries are removed, never shown or repaired by
-another model call. A successful result commits before READY/EMPTY is published;
+Corrupt/oversized or confirmed superseded entries are removed, never shown or
+repaired by another model call. Temporary busy, unreadable history, or a
+changed catalog input estimate alone does not remove a saved result.
+A successful result commits before READY/EMPTY is published;
 a failed storage commit does not pretend success or repeat inference.
 
 Cache validity uses canonical public input, stable logical session identity,

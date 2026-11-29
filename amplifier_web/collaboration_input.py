@@ -101,7 +101,8 @@ def _steering_capability(controls):
     return None
 
 
-async def deliver(controls, runtime, args, activation, authorize, stop_epoch=lambda: 0):
+async def deliver(controls, runtime, args, activation, authorize, stop_epoch=lambda: 0,
+                  *, configuration_if_idle=False):
     """Select a native boundary for one host-owned automatic input.
 
     Only a refusal before submit may be reconsidered. Once accepted, anchored
@@ -144,6 +145,11 @@ async def deliver(controls, runtime, args, activation, authorize, stop_epoch=lam
         if not isinstance(outcome, dict) or type(outcome.get("accepted")) is not bool:
             raise RuntimeError("Automatic steering admission is unknown; do not replay.")
         return {**outcome, "mode": "steer", "completed": False}
+    if configuration_if_idle and args['inputId'] not in runtime.accepted:
+        # The host may now prepare the saved settings before a new idle turn.
+        # This refusal follows the awaited authority/Stop checks and precedes
+        # any task reservation or native submission.
+        return {"accepted": False, "effect": "none", "configurationRequired": True}
     try:
         controls.require_idle()
     except ValueError:

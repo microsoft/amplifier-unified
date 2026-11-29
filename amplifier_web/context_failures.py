@@ -12,6 +12,18 @@ def context_code(value):
 
 # Codes with equivalent recovery steps share wording, not recovery authority.
 _GROUPS = (
+    (("uncounted_rebuild_unknown",),
+     "A preparation call for the new model has no confirmed result.",
+     "Send a new message to continue. Amplifier may send that one call again; the service may count it twice. Or select the previous model and connection, then send a new message."),
+    (("uncounted_rebuild_paused",),
+     "Amplifier saved part of this chat's preparation for the new model.",
+     "This message reached its limit of new summary calls. Send a new message to continue from the saved work. Or select the previous model and connection, then send a new message."),
+    (("uncounted_rebuild_save_unconfirmed",),
+     "Amplifier could not confirm that its preparation work was saved.",
+     "Send a new message to continue. Amplifier uses saved results where it can. A call with no saved result may be sent again and counted twice. Or select the previous model and connection, then send a new message."),
+    (("uncounted_rebuild_changed",),
+     "The saved preparation no longer matches this chat.",
+     "Send a new message to start preparation again. Amplifier keeps the earlier work but does not use it. Or select the previous model and connection, then send a new message."),
     (("transition_unsupported",),
      "Managed Context needs an update to switch models in this chat.",
      "Select the previous model and connection, or update Managed Context in Settings and send again."),
