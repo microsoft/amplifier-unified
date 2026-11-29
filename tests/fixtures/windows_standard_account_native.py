@@ -2930,6 +2930,10 @@ def third(stage, exchange, account, token):
             time.sleep(3)
         left = sorted(child.name for child in root.iterdir())[:40] if root.exists() else None
         need(left is None, "The installation folder still exists. It holds", left)
+        # This phase runs with prepared runner Python and the user's ordinary
+        # temp folder, not the deleted installation's Python/TEMP binding.
+        need(not task("state", "AmplifierUnifiedRecovery-" + token["sid"])["exists"],
+             "The recovery task is left after the delete choice")
         reads = setup_reads(stage, exchange)
         # What setup reads on a PC that never had Amplifier: it would install.
         need(reads.get("folder") == "absent" and reads.get("signInTask") == "absent",

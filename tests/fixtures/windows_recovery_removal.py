@@ -56,13 +56,15 @@ def prepared(home, report, label):
         # Overlap the due boundary with the ordinary consumer's uninstall work.
         with patch.object(lifetime, "SELECTED", True), patch.object(service, "_stop", verify_stop):
             yield checks
-        assert recovery.query(main)[1] is None
         assert checks["helperRemovedBeforeMainStop"]
         checks["helperConfirmedAbsent"] = True
+        checks["absenceObservedAt"] = "before main Stop; no child is started after data deletion"
         checks["finishedAt"] = time.time()
         report[label] = checks
         print("Recovery removal: " + json.dumps(checks), flush=True)
     finally:
-        # Exact helper cleanup also runs after a failed consumer assertion.
-        # Product suppression was saved by uninstall before removal.
-        recovery.remove(main)
+        # Once observed absent before main Stop, no query/cleanup subprocess is
+        # needed. Starting PowerShell after delete can recreate this process's
+        # installation-bound TEMP folder and obstruct the after-exit removal.
+        if not checks["helperRemovedBeforeMainStop"]:
+            recovery.remove(main)
