@@ -591,11 +591,15 @@ namespace UnifiedBootstrap {
         }
         static string ConsumerPython(string root, bool windowless) {
             string receipt=Path.Combine(root,"consumer-install.json");
+            string legacy=Path.Combine(root,"tools","amplifier-unified","Scripts",windowless?"pythonw.exe":"python.exe");
+            // Retained folders predate the packaged selector. Keep their existing
+            // program lookup and missing-program diagnostic; PinInstalled still
+            // proves the completed private folder before either program starts.
+            if(!File.Exists(receipt)) return legacy;
             Need(new FileInfo(receipt).Length<=1048576,"Consumer receipt exceeds limit.");
             var value=Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(receipt));
             bool packaged=Text(value,"kind")=="windows-consumer-packaged";
-            return packaged?Path.Combine(root,"host","python",windowless?"pythonw.exe":"python.exe"):
-                Path.Combine(root,"tools","amplifier-unified","Scripts",windowless?"pythonw.exe":"python.exe");
+            return packaged?Path.Combine(root,"host","python",windowless?"pythonw.exe":"python.exe"):legacy;
         }
         static string InstallConsumer(string encoded, string root, string state) {
             byte[] planBytes=Convert.FromBase64String(encoded);
