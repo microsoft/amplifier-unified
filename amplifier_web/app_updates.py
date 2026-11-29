@@ -200,7 +200,7 @@ async def prepare_browser(manager, python, extras):
         return
     from .app_features import managed_browser_cache, _managed_browser_path
     managed_browser_cache(manager.home).mkdir(parents=True, exist_ok=True, mode=0o700)
-    await manager.diagnostics.run('managed-browser-install', process, python, '-I', '-m',
+    await manager.diagnostics.run('managed-browser-install', process, python, '-B', '-I', '-m',
         'playwright', 'install', 'chromium', **browser_process_options(manager, extras), timeout=900)
     receipt = await qualify_browser(manager, python)
     _managed_browser_path.cache_clear()
@@ -213,7 +213,7 @@ from amplifier_web.app_features import qualify_managed_browser
 print(json.dumps(asyncio.run(asyncio.wait_for(qualify_managed_browser(),timeout=12))))
 '''
     try:
-        output = await manager.diagnostics.run('managed-browser-probe', process, python, '-I', '-c', probe,
+        output = await manager.diagnostics.run('managed-browser-probe', process, python, '-B', '-I', '-c', probe,
             **browser_process_options(manager, ['managed-browser']), timeout=15)
         receipt = json.loads(output)
         if (not isinstance(receipt, dict) or receipt.get('blankLaunchVerified') is not True

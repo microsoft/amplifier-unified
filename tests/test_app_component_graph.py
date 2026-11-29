@@ -30,7 +30,7 @@ def raw_rows(rows):
 async def test_isolated_graph_probe_captures_transitive_and_optional_sources():
     process=AsyncMock(return_value=json.dumps(raw_rows(COMPONENTS)))
     assert await graph.read_graph(process,'/fixture/python')==COMPONENTS
-    assert process.call_args.args[1:3]==('-I','-c')
+    assert process.call_args.args[1:4]==('-B','-I','-c')
     locked=graph.requirements(COMPONENTS)
     assert 'amplifier-core==1.6.1' in locked
     assert '@'+('b'*40)+'#subdirectory=modules/tool-computer-use' in locked

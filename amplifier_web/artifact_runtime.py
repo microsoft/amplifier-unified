@@ -73,7 +73,7 @@ async def _probe(command, *, limit, timeout, stderr=False, cwd=None):
     if os.name != 'posix':
         return None
     result = None
-    start = asyncio.create_task(asyncio.create_subprocess_exec(sys.executable, '-I',
+    start = asyncio.create_task(asyncio.create_subprocess_exec(sys.executable, '-B', '-I',
         str(Path(__file__).with_name('_artifact_probe.py')), cwd=cwd,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, limit=32768, start_new_session=True))
@@ -116,7 +116,7 @@ async def verify_imports(packages):
     observed = {}
     try:
         with tempfile.TemporaryDirectory(prefix='amplifier-artifact-probe-') as cwd:
-            result = await _probe([sys.executable, '-I', '-c', code],
+            result = await _probe([sys.executable, '-B', '-I', '-c', code],
                 cwd=cwd, limit=16384, timeout=15)
             if result and result['status'] == 'completed' and result['returncode'] == 0:
                 line = next((line for line in result['output'].decode('utf-8', 'replace').splitlines()

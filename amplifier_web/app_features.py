@@ -74,7 +74,7 @@ async def main():
 asyncio.run(main())
 '''
     try:
-        result = subprocess.run([python, '-I', '-c', script],
+        result = subprocess.run([python, '-B', '-I', '-c', script],
             env={**os.environ, 'PLAYWRIGHT_BROWSERS_PATH': cache},
             capture_output=True, text=True, timeout=3,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))

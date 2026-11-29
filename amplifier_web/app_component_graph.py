@@ -124,7 +124,7 @@ def requirements(graph, *, extras=None):
 
 
 async def read_graph(process, python, *, artifact=None):
-    return normalized(json.loads(await process(python, '-I', '-c', GRAPH_PROBE, timeout=30)), artifact=artifact)
+    return normalized(json.loads(await process(python, '-B', '-I', '-c', GRAPH_PROBE, timeout=30)), artifact=artifact)
 
 
 def validate_graph(graph):

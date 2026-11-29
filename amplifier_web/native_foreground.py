@@ -32,7 +32,7 @@ class NativeForeground:
         if operation not in {"status", "capture"}:
             raise ValueError("Unsupported native observation operation")
         process = await asyncio.create_subprocess_exec(
-            sys.executable, "-I", str(Path(__file__).with_name("native_foreground_helper.py")), operation,
+            sys.executable, "-B", "-I", str(Path(__file__).with_name("native_foreground_helper.py")), operation,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL, limit=800001,
         )

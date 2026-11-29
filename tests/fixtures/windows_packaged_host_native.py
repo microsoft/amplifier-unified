@@ -133,6 +133,15 @@ def child(root, output, cleanup=False, firewall_group=None):
             report.update(status='PASS', stage='complete', payloadUnchanged=True)
         finally:
             from amplifier_web import windows_task_runtime
+            # Inventory differences are evidence, not permission to remove or
+            # ignore new files. They identify a helper that mutated the payload.
+            manifest = json.loads((root / 'host/bundle.json').read_bytes())
+            expected_paths = {row['path'] for row in manifest['files']} | {'bundle.json'}
+            unlisted = [str(path.relative_to(root / 'host')).replace('\\', '/')
+                        for path in (root / 'host').rglob('*') if path.is_file()
+                        and str(path.relative_to(root / 'host')).replace('\\', '/') not in expected_paths]
+            save(output / 'payload-unlisted.json', {'count': len(unlisted), 'paths': sorted(unlisted)[:200]})
+            service = {}
             try:
                 task, spec = windows_service._read(home)
                 service = {'task': {key: value for key, value in task.items() if key != 'xml'}}
@@ -154,7 +163,8 @@ def child(root, output, cleanup=False, firewall_group=None):
                                 service[name] = None
                 save(output / 'task-startup.json', service)
             except (OSError, ValueError, RuntimeError) as error:
-                save(output / 'task-startup.json', {'errorType': type(error).__name__, 'detail': str(error)[:500]})
+                service['readError'] = {'errorType': type(error).__name__, 'detail': str(error)[:500]}
+                save(output / 'task-startup.json', service)
             # Preserve finite preparation facts before the fixture removes its
             # synthetic app state. These canonical receipts contain phases and
             # sanitized failure classes, never account/configuration contents.
