@@ -72,6 +72,10 @@ def qualified_profile_sources(home, config):
     from .runtime_profiles import configuration_key
     from .updates import active_release, source_key
 
+    # A fresh home has no prepared closure. Keep declaration discovery free
+    # of file-content reads until the update owner has published a generation.
+    if not (Path(home) / 'updates/active.json').is_file():
+        return []
     generation = active_release(home).get('current')
     if not generation:
         return []
