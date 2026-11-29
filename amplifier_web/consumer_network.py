@@ -97,8 +97,8 @@ def prepare_consumer_network(data_dir: Path, *, port: int = 8941) -> dict:
                 raise ValueError("Consumer setup cannot change this installation's saved HTTPS port.")
             # The link ledger owns installation identity. A missing ledger
             # must not silently create a different host behind this saved name.
-            from .linked_instances import LinkStore
-            if _read(root, "config/linked-instances/v1.json", limit=2 * 1024 * 1024) is None:
+            from .linked_instances import LinkStore, state_limit
+            if _read(root, "config/linked-instances/v1.json", limit=state_limit()) is None:
                 raise ValueError("The installation identity ledger is missing; preserve the consumer record for recovery.")
             with LinkStore(root).transaction() as state:
                 matches = state["instanceId"] == record["installationId"]

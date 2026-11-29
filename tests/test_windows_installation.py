@@ -366,6 +366,7 @@ def private_home(tmp_path_factory):
 def test_saved_port_is_the_one_whose_loopback_origin_setup_wrote(private_home):
     home = private_home
     assert setup.saved_port(home) is None  # Defaults are not a setup choice.
+    assert not deployment.config_path(home).exists()  # Observation must not adopt legacy defaults.
     config = deployment.load_server_config(home)
     deployment.save_server_config(home, {
         **config, "port": 23456, "public_origins": ["https://pc.example.ts.net", "https://127.0.0.1:23456"]})

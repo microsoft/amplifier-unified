@@ -244,6 +244,12 @@ def test_windows_config_default_creation_race_retains_winner(tmp_path, windows_c
     assert len(state["publications"]) == 1
 
 
+def test_windows_read_only_config_does_not_publish_defaults(tmp_path, windows_config_io):
+    state = windows_config_io
+    assert load_server_config(tmp_path, create=False) == deployment.validate_server({})
+    assert state["body"] is None and state["publications"] == []
+
+
 @pytest.mark.parametrize("cleanup_fails", [False, True], ids=["clean-race", "failed-cleanup"])
 def test_windows_config_real_publication_collision_cleanup_outcome(tmp_path, monkeypatch, cleanup_fails):
     """Use the real directory/publication and deployment code; inject kernel IO."""

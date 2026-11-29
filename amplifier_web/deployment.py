@@ -187,7 +187,8 @@ def validate_sign_in_username(value: str) -> str:
     return value.strip()
 
 
-def load_server_config(data_dir: Path, *, overrides: dict | None = None) -> dict:
+def load_server_config(data_dir: Path, *, overrides: dict | None = None, create: bool = True) -> dict:
+    """Read validated settings; observation can leave an absent configuration absent."""
     path = config_path(data_dir)
     requested_overrides = overrides
     if _WINDOWS:
@@ -216,7 +217,7 @@ def load_server_config(data_dir: Path, *, overrides: dict | None = None) -> dict
                 loaded = {**loaded, "tls": override_tls}
         loaded = {**loaded, **overrides}
     config = validate_server(loaded)
-    if missing:
+    if missing and create:
         if _WINDOWS:
             try:
                 with windows_files.directory(path.parent, owned_root=data_dir, create=True) as pinned:
@@ -224,7 +225,7 @@ def load_server_config(data_dir: Path, *, overrides: dict | None = None) -> dict
             except FileExistsError:
                 # Another creator won. Read/validate that complete winner;
                 # never replace their settings with our defaults or overrides.
-                return load_server_config(data_dir, overrides=requested_overrides)
+                return load_server_config(data_dir, overrides=requested_overrides, create=create)
         else:
             save_server_config(data_dir, config)
     return config

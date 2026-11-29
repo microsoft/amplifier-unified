@@ -77,7 +77,7 @@ def saved_port(home):
     select again and overwrite that owner's addresses.
     """
     from .deployment import DEFAULT_SERVER, load_server_config
-    config = load_server_config(home)
+    config = load_server_config(home, create=False)
     port = config["port"]
     if (f"https://127.0.0.1:{port}" in config["public_origins"]
             or (port != DEFAULT_SERVER["port"] and config["tls"]["method"] == "ca")):

@@ -34,6 +34,15 @@ def test_new_consumer_host_has_real_local_https_and_stable_identity(tmp_path):
     assert ledger["links"] == ledger["commands"] == {}
 
 
+def test_windows_saved_port_observation_leaves_fresh_host_for_network_owner(tmp_path):
+    from amplifier_web.windows_installation import saved_port
+    assert saved_port(tmp_path) is None
+    assert not deployment.config_path(tmp_path).exists()
+    result = consumer_network.prepare_consumer_network(tmp_path, port=9441)
+    assert result["origin"] == "https://localhost:9441"
+    assert saved_port(tmp_path) == 9441
+
+
 def test_existing_link_identity_is_reused_without_new_grants(tmp_path):
     from amplifier_web.linked_instances import LinkStore
     with LinkStore(tmp_path).transaction() as state:
