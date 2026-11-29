@@ -248,13 +248,15 @@ async def main():
             await stopped.wait()
             assert not writes and not runtime.effects and facts()['settingsUnchanged']
         finally:
-            if service and 'facts' in locals():
-                (RUN/(PHASE+'-facts.json')).write_text(json.dumps(facts(), indent=2))
-            if runner:
-                await runner.cleanup()
-            elif service:
-                await service.close()
-            (RUN/(PHASE+'-final.json')).write_text(json.dumps({'cleaned': True, 'pid': os.getpid()}))
+            try:
+                if service and 'facts' in locals():
+                    (RUN/(PHASE+'-facts.json')).write_text(json.dumps(facts(), indent=2))
+            finally:
+                if runner:
+                    await runner.cleanup()
+                elif service:
+                    await service.close()
+                (RUN/(PHASE+'-final.json')).write_text(json.dumps({'cleaned': True, 'pid': os.getpid()}))
 
 
 if __name__ == '__main__':
