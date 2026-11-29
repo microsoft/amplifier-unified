@@ -701,6 +701,8 @@ class Worktrees:
             record = {'id': identity, 'sessionId': sid, 'signature': signature, 'revision': 1, 'phase': 'pending', 'executionHost': local_host_identity(), 'source': session.get('workingDirectory') or session['workspace'], 'target': target, 'historyHome': session['workspace'], 'executionRevision': session.get('executionRevision', 0), 'createdAt': time.time(), 'inputsReplayed': False, 'origin': origin, 'detail': 'Saving and releasing the old runtime before changing its execution folder.', 'preserved': {'messageIds': [m['id'] for m in session['messages']], 'taskId': session.get('task', {}).get('id') if session.get('task') else None}, 'reconciles': previous['id'] if previous else None, 'evidence': args.get('evidence')}
             record['sourceBinding'] = self.placement_binding(session, record['source'], inherited=True)
             record['targetBinding'] = target_binding
+            if previous:
+                record['reconcileDestination'] = args['destination']
             record['step'] = 'preflight'
             record['boundaryVersion'] = 1
             record['placementVersion'] = 1
@@ -878,7 +880,24 @@ class Worktrees:
             await asyncio.to_thread(self.preflight, record, session)
             if not self.app.runtime or not hasattr(self.app.runtime, 'quiesce_for_handoff'): raise ValueError('This runtime cannot confirm safe handoff')
             boundary = getattr(self.app.runtime, 'handoff_boundary', None)
-            if callable(boundary) and not released:
+            recovered_worker = None
+            recovered_boundary = False
+            if (not released and record.get('reconciles')
+                    and record.get('reconcileDestination') == 'source'
+                    and record['target'] == record['source']):
+                from .runtime import RuntimeManager
+                if isinstance(self.app.runtime, RuntimeManager):
+                    recovered_worker = self.app.runtime.workers.get(record['sessionId'])
+                    try:
+                        # An exited worker cannot answer another checkpoint request.
+                        # Use the existing settled-owner and exclusive writer-lease
+                        # proof; choosing a folder alone never clears uncertainty.
+                        with self.app.runtime.stopped_boundary(session, allow_fenced=True) as proof:
+                            record['recoveryBoundary'] = proof
+                            recovered_boundary = True
+                    except (RuntimeError, ValueError, OSError):
+                        pass  # Live/unsettled/foreign writers retain the normal boundary.
+            if callable(boundary) and not released and not recovered_boundary:
                 record['step'] = 'waiting'
                 record['detail'] = 'Waiting for the current turn, tool replies and children to finish saving.'
                 self.save(record)
@@ -920,6 +939,9 @@ class Worktrees:
                     record['step'] = 'releasing'
                     self.save(record)
             def release_guard():
+                if (recovered_boundary and self.app.runtime.workers.get(record['sessionId'])
+                        is not recovered_worker):
+                    raise HandoffSuperseded('The recovered runtime owner changed before writer release.')
                 if reason := self.authority_changed(record):
                     raise HandoffSuperseded(reason)
                 current = self.app._session(record['sessionId'])
