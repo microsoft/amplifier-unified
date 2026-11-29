@@ -43,7 +43,7 @@ def registered_names(result):
     return {line.strip() for line in text.splitlines() if line.strip()}
 
 
-def main(output, host_artifact=None):
+def main(output, host_artifact=None, network_permission=False):
     if sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise RuntimeError("Use the disposable hosted Windows runner")
     output = Path(output).resolve()
@@ -111,6 +111,10 @@ def main(output, host_artifact=None):
         report["kernel"] = decoded(boot.stdout)
         report["booted"] = True
         report["networkMode"] = decoded(linux(["wslinfo", "--networking-mode"], "network-mode", check=False).stdout)
+        if network_permission:
+            from windows_network_permission_packets import qualify as qualify_packets
+            report['windowsNetworkPermission'] = qualify_packets(
+                output=output, linux=linux, python=python, decoded=decoded)
         with socket.socket() as available:
             available.bind(("127.0.0.1", 0))
             port = available.getsockname()[1]
@@ -212,5 +216,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--host-artifact", type=Path, help="Exact Linux x64 candidate artifact containing linux-setup/*.run")
+    parser.add_argument("--network-permission", action="store_true", help="Test Windows inbound policy using the owned guest")
     args = parser.parse_args()
-    raise SystemExit(main(args.output, args.host_artifact))
+    raise SystemExit(main(args.output, args.host_artifact, args.network_permission))
