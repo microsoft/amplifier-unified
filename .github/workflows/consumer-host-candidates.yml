@@ -234,6 +234,7 @@ jobs:
             ${{ runner.temp }}/native-consumer/collector-project/pyproject.toml
             ${{ runner.temp }}/native-consumer/collector-project/uv.lock
             ${{ runner.temp }}/native-consumer/collection/collection.json
+            ${{ runner.temp }}/native-consumer/collection/private-state.json
             ${{ runner.temp }}/native-consumer/closure/uv.lock
             ${{ runner.temp }}/native-consumer/closure/consumer-inputs.json
             ${{ runner.temp }}/native-consumer/inputs/materialization.json

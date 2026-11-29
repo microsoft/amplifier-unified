@@ -443,6 +443,7 @@ def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=Non
            f"{scheme}://{browser_host}:{config['port']}")
     timer = None
     discovery = None
+    tailscale_route = None
     if secure:
         from .consumer_discovery import ConsumerLanAdvertisement
         try:
@@ -450,6 +451,11 @@ def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=Non
         except (OSError, ValueError, RuntimeError):
             # Discovery is independent of local HTTPS availability. Preserve a
             # malformed identity for recovery; never mint a replacement here.
+            pass
+        from .consumer_tailscale import ConsumerTailscaleRoute
+        try:
+            tailscale_route = ConsumerTailscaleRoute.for_listener(data_dir, config, sockets, secure)
+        except (OSError, ValueError, RuntimeError):
             pass
 
     def listening(_message):
@@ -460,6 +466,8 @@ def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=Non
             task_runner.phase("listening")
         if discovery is not None:
             discovery.start()
+        if tailscale_route is not None:
+            tailscale_route.start()
         print(f"Amplifier Unified · listening on {', '.join(config['bind'])}, port {config['port']} ({scheme})\n"
               f"Workspace: {args.workspace}\nState: {data_dir}")
         if config['public_origins']:
@@ -483,13 +491,16 @@ def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=Non
             app = await create_app(data_dir, **options)
             if discovery is not None:
                 app.on_cleanup.append(discovery.close)
+            if tailscale_route is not None:
+                tailscale_route.attach(app)
+                app.on_cleanup.append(tailscale_route.close)
             if task_runner is not None:
                 task_runner.attach(app)
                 # The definition of the Windows task that started this host. The
                 # host compared it with the Task Scheduler's before it served.
                 app["owner_task"] = task_runner.spec
             return app
-        app = (create_app(data_dir, **options) if discovery is None and task_runner is None
+        app = (create_app(data_dir, **options) if discovery is None and task_runner is None and tailscale_route is None
                else managed_app())
         web.run_app(app,
                     sock=sockets, ssl_context=secure, print=listening, access_log_class=SafeAccessLogger, access_log_format='%a %t "%r" %s %b')

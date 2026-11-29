@@ -521,7 +521,9 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
             from .consumer_connection import export_connection, comparison_code
             from .setup_page import render_consumer_setup_page
             offer = await asyncio.to_thread(export_connection, data_dir)
-            return web.Response(text=render_consumer_setup_page(comparison_code(offer)), content_type="text/html",
+            route = app.get('consumer_tailscale')
+            return web.Response(text=render_consumer_setup_page(comparison_code(offer),
+                    tailscale=route.public() if route is not None else None), content_type="text/html",
                 headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"})
         certificate = ca_bytes(data_dir)
         from .tls import ca_fingerprint

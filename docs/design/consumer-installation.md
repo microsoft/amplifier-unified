@@ -112,6 +112,21 @@ second peer/grant ledger or claim its existing test as DHCP acceptance.
 
 For supplied domains, private/enterprise CAs and reverse proxies, preserve exact
 origins and verified HTTPS through the proxy to Unified. Tailscale is optional.
+The consumer listener now observes an installed, logged-in Tailscale node and
+offers its exact HTTPS-enabled MagicDNS name on the same port. Tailscale issues
+and caches that name's public certificate; Unified reloads a renewed certificate
+through SNI without changing its local CA or restarting the host. Exact Host and
+Origin admission follows the currently eligible route. Login, enabling tailnet
+HTTPS, Serve/Funnel and global network configuration remain Tailscale-owned;
+missing permission or an unavailable tailnet leaves local and LAN access intact.
+The guided setup page can show the resulting secure address without requiring
+someone to enter an IP. A valid certificate and observed node do not prove remote
+reachability. A changed MagicDNS name is a changed browser origin; existing PWA
+storage and pending native-client deliveries still require the authenticated
+installation-continuity flow described above, not an automatic origin rewrite.
+This uses Tailscale's documented [certificate command and renewal ownership](https://tailscale.com/docs/reference/tailscale-cli#cert)
+and [HTTPS enablement](https://tailscale.com/docs/how-to/set-up-https-certificates);
+it does not replace those owners with a local certificate for a public name.
 For WSL, configure reachability from Windows and trust in the Windows browser,
 not only inside Linux. Distinguish startup at sign-in from always-on unattended
 operation and behavior when the WSL distribution is stopped.
@@ -191,8 +206,10 @@ Remaining delivery work, in order:
    declares selected capabilities explicitly and qualification checks those.
 3. Implement native host setup, browser trust and certificate renewal on all
    supported targets, including headless and WSL service lifecycle.
-4. Complete automatic Tailscale route selection, known-host discovery presentation,
-   browser-trusted stable origins and native network-change acceptance.
+4. Complete known-host discovery presentation and native network-change/browser
+   acceptance for the implemented Tailscale route/SNI renewal path. Source tests
+   and a real TLS handshake using synthetic public roots do not qualify a real
+   tailnet, OS certificate store, browser or changed-origin continuity.
 5. Qualify full-client first run and package composition in the Mac/Windows owners;
    complete signing, distribution, update and uninstall journeys.
 
