@@ -210,6 +210,25 @@ selected explicitly here. The resulting payload keeps its Python notices.
 
 ## Evidence boundary
 
+Prepared consumer hosts publish their existing installation name through bundled
+Zeroconf after their HTTPS listeners attach. Publication refreshes current
+interface addresses, withdraws disappeared routes, and retries when networking
+returns; it does not configure an interface, firewall, OS resolver or daemon.
+The existing LinkStore identity and certificate remain unchanged. Ordinary
+nonconsumer installations do not acquire this publication policy. LAN discovery
+is a reachability hint, not peer permission or browser trust. A `.local` name
+does not supply DNS across a remote Tailscale connection.
+
+`tests/fixtures/consumer_lan_namespace.py` qualifies actual multicast queries and
+verified HTTPS over two synthetic interfaces, IPv4/IPv6, an address replacement,
+complete disappearance and IPv6-only return, retaining the same certificate. Run
+it with the packaged interpreter only in an owned DTU's fresh `unshare -n`
+namespace; it refuses the DTU's normal network or existing nonloopback devices.
+The result records whether the module came from the package or an explicit
+source candidate. This is network-mechanism evidence, not native browser/PWA or
+tailnet acceptance. IPv6 link-local-only and multicast-isolated networks remain
+outside that qualified path.
+
 The focused tests exercise real offline installation of fixture wheels, closure
 errors, source binding and payload inventory. They do not qualify a real Unified
 release or first model turn. A complete runtime graph being present does not by

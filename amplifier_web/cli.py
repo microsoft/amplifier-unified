@@ -442,6 +442,15 @@ def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=Non
     url = (config["public_origins"][0] if config["public_origins"] else
            f"{scheme}://{browser_host}:{config['port']}")
     timer = None
+    discovery = None
+    if secure:
+        from .consumer_discovery import ConsumerLanAdvertisement
+        try:
+            discovery = ConsumerLanAdvertisement.for_listener(data_dir, config, sockets)
+        except (OSError, ValueError, RuntimeError):
+            # Discovery is independent of local HTTPS availability. Preserve a
+            # malformed identity for recovery; never mint a replacement here.
+            pass
 
     def listening(_message):
         # aiohttp calls this only after every held socket has attached.
@@ -449,6 +458,8 @@ def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=Non
         nonlocal timer
         if task_runner is not None:
             task_runner.phase("listening")
+        if discovery is not None:
+            discovery.start()
         print(f"Amplifier Unified · listening on {', '.join(config['bind'])}, port {config['port']} ({scheme})\n"
               f"Workspace: {args.workspace}\nState: {data_dir}")
         if config['public_origins']:
@@ -468,17 +479,18 @@ def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=Non
         options = {'workspace': args.workspace, 'server_config': config}
         if getattr(args, 'candidate_wheel', None):
             options['candidate_wheel'] = args.candidate_wheel
-        if task_runner is None:
-            app = create_app(data_dir, **options)
-        else:
-            async def managed_app():
-                app = await create_app(data_dir, **options)
+        async def managed_app():
+            app = await create_app(data_dir, **options)
+            if discovery is not None:
+                app.on_cleanup.append(discovery.close)
+            if task_runner is not None:
                 task_runner.attach(app)
                 # The definition of the Windows task that started this host. The
                 # host compared it with the Task Scheduler's before it served.
                 app["owner_task"] = task_runner.spec
-                return app
-            app = managed_app()
+            return app
+        app = (create_app(data_dir, **options) if discovery is None and task_runner is None
+               else managed_app())
         web.run_app(app,
                     sock=sockets, ssl_context=secure, print=listening, access_log_class=SafeAccessLogger, access_log_format='%a %t "%r" %s %b')
     except PublishingError as exc:
