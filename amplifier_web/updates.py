@@ -879,7 +879,7 @@ class UpdateManager:
             raise ValueError('App behavior selection changed during inventory')
         return classify(self.home, rows, selection=selection)
 
-    async def command(self, action, args=None, command_id=None):
+    async def command(self, action, args=None, command_id=None, safe_update_retry=None):
         if getattr(self, '_manual_handoff_commit_unknown', False):
             return  # Saved commit is unreadable; reload observes it, never replay.
         if action == 'reconcileManualHandoff':
@@ -889,6 +889,24 @@ class UpdateManager:
         previous_error=self.service.state['updates'].get('error')
         previous_event=self.diagnostics.state.get('latest',{}).get('id')
         try:
+            if safe_update_retry is not None:
+                from .safe_update import retry_proof
+                # Admission snapshots this exact failure and target. Recheck
+                # before claiming it; a second queued click cannot duplicate it.
+                if action != 'install' or retry_proof(self) != safe_update_retry:
+                    await self.publish(safeUpdateRetryResult={'requestId': command_id,
+                        'status': 'rejected', 'detail': 'The failed safe-update target changed before retry.'})
+                    return
+                async with self.lock:
+                    # Lock acquisition above does not await when free. Record
+                    # the claim before any external validation can yield.
+                    self.diagnostics.record('safe-update-retry', 'started')
+                    await self.publish(phase='app-staged', error=None,
+                        detail='Retrying the prepared safe update after an earlier admission refusal.',
+                        safeUpdateRetryResult={'requestId': command_id, 'status': 'started',
+                                               'target': safe_update_retry})
+                await self.app()  # Reuses normal qualification and idle guards.
+                return
             if action == 'forceRestart':
                 from .app_updates import activate
                 await activate(self, force=args)
