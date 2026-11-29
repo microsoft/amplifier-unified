@@ -153,3 +153,5 @@ def test_outer_current_definition_workflow_cannot_build_or_install_artifacts():
     assert '--minimum-signature $env:MINIMUM_SIGNATURE' in commands
     assert 'package-installer.py' not in commands and 'test-installer.ps1' not in commands
     assert 'Start-Process' not in commands and '-FilePath' not in commands
+    assert '$receipts.Count -ne 1' in commands
+    assert "$producer = Join-Path (Split-Path $composition) 'windows-setup'" in commands

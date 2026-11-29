@@ -66,8 +66,12 @@ jobs:
       - name: Refresh definitions and scan only the unchanged outer installer
         run: |
           $ErrorActionPreference = 'Stop'
-          $producer = Join-Path $env:GITHUB_WORKSPACE 'original-desktop/windows-setup'
-          $composition = Join-Path $env:GITHUB_WORKSPACE 'original-desktop/desktop.json'
+          # The original upload's common ancestor can include the runner's
+          # workspace prefix. Select one receipt, never guess or rewrite it.
+          $receipts = @(Get-ChildItem -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'original-desktop') -Filter 'desktop.json' -File -Recurse)
+          if ($receipts.Count -ne 1) { throw 'The selected artifact must contain one original composition receipt.' }
+          $composition = $receipts[0].FullName
+          $producer = Join-Path (Split-Path $composition) 'windows-setup'
           $output = Join-Path $env:RUNNER_TEMP 'desktop-scan-evidence'
           New-Item -ItemType Directory -Path $output -ErrorAction Stop | Out-Null
           python -B -I scripts/scan_windows_consumer.py verify-desktop --producer $producer --composition $composition --receipt (Join-Path $producer 'windows-desktop-defender-scan.json')
