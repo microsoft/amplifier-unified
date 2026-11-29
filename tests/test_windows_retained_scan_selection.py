@@ -164,3 +164,45 @@ def test_baseline_workflow_retains_separate_source_scan_and_diagnostics():
         assert argument in install['run']
     assert steps.index(checkout) < steps.index(install) and steps.index(scan) < steps.index(install)
     assert any('host-acceptance/baseline-verification/evidence' in row.get('with', {}).get('path', '') for row in steps)
+
+
+@pytest.mark.parametrize('outcome', ['success', 'key-error', 'cancelled', 'diagnostic-write-failed'])
+def test_installed_refresh_diagnostics_preserve_original_outcome_and_restore_owner(tmp_path, outcome):
+    import asyncio
+    from types import SimpleNamespace
+    spec = importlib.util.spec_from_file_location('windows_packaged_update_native',
+        Path(__file__).parent / 'fixtures/windows_packaged_update_native.py')
+    subject = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(subject)
+    calls = []
+    error = asyncio.CancelledError() if outcome == 'cancelled' else KeyError('original-receipt-key')
+    async def original(*args):
+        calls.append(args)
+        if outcome != 'success':
+            raise error
+        return 'original-result'
+    owner = SimpleNamespace(__file__=__file__, _refresh_payload=original)
+    def save(path, value):
+        if outcome == 'diagnostic-write-failed':
+            raise OSError('diagnostic destination unavailable')
+        path.write_text(json.dumps(value))
+    arguments = (SimpleNamespace(launcher=tmp_path / 'host/python'), tmp_path / 'app', {},
+                 tmp_path / 'previous', tmp_path, {'consumer-install.json': b'private fixture'},
+                 None, None, {'step': "updating setup's records"})
+    with subject.observe_payload_refresh(owner, tmp_path, SimpleNamespace(save=save)):
+        if outcome == 'success':
+            assert asyncio.run(owner._refresh_payload(*arguments)) == 'original-result'
+        else:
+            with pytest.raises(type(error)) as caught:
+                asyncio.run(owner._refresh_payload(*arguments))
+            assert caught.value is error
+    assert owner._refresh_payload is original and calls == [arguments]
+    if outcome != 'diagnostic-write-failed':
+        record = json.loads((tmp_path / 'payload-refresh-diagnostics-1.json').read_text())[0]
+        assert record['receiptKeys'] == ['consumer-install.json']
+        assert record['receiptBytes'] == {'consumer-install.json': len(b'private fixture')}
+        assert 'private fixture' not in json.dumps(record)
+        assert record['ownerSha256'] == hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        if outcome != 'success':
+            assert record['errorType'] == type(error).__name__
+            assert len(record['traceback']) <= 12000

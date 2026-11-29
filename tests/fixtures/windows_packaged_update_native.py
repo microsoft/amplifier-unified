@@ -9,13 +9,57 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
 import sys
+import traceback
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@contextmanager
+def observe_payload_refresh(owner, evidence, fixture):
+    """Retain the original installed failure without altering its outcome."""
+    original = owner._refresh_payload
+    observations = []
+    path = evidence / ('payload-refresh-diagnostics-' +
+                       str(len(list(evidence.glob('payload-refresh-diagnostics-*.json'))) + 1) + '.json')
+
+    async def observed(service, home, selected, previous, root, receipts,
+                       process, stopped, state):
+        observation = {
+            'ownerFile': str(owner.__file__),
+            'ownerSha256': hashlib.sha256(Path(owner.__file__).read_bytes()).hexdigest(),
+            'home': str(home), 'root': None if root is None else str(root),
+            'launcher': str(service.launcher),
+            'receiptKeys': sorted(receipts),
+            'receiptBytes': {key: None if value is None else len(value)
+                             for key, value in receipts.items()},
+        }
+        observations.append(observation)
+        try:
+            return await original(service, home, selected, previous, root,
+                                  receipts, process, stopped, state)
+        except BaseException as error:
+            observation.update(errorType=type(error).__name__,
+                               traceback=traceback.format_exc(limit=16)[-12000:])
+            raise
+        finally:
+            observation['step'] = state.get('step')
+            try:
+                fixture.save(path, observations)
+            except Exception:
+                pass  # Diagnostic storage must not replace the original outcome.
+
+    owner._refresh_payload = observed
+    try:
+        yield
+    finally:
+        owner._refresh_payload = original
 
 
 async def stage(root, candidate, group, evidence, fixture):
@@ -100,7 +144,9 @@ async def refresh(root, evidence, group, fixture):
     result = {'ok': False, 'stage': 'injected readiness failure', 'candidate': staged['candidate'],
               'networkBoundary': network_proof}
     try:
-        failed = await owner.refresh(service, home, wait=90)
+        with observe_payload_refresh(owner, evidence, fixture):
+            failed = await owner.refresh(service, home, wait=90)
+        result['initialAttempt'] = failed
         assert len(injected) == 2, failed
         assert failed['ok'] is False and failed['state'] == 'rolled-back', failed
         assert failed['settled'] is True and await original_ready(90)
@@ -111,7 +157,9 @@ async def refresh(root, evidence, group, fixture):
         result['rollback'] = failed
         result['stage'] = 'successful refresh'
         service.ready = original_ready
-        completed = await owner.refresh(service, home, wait=90)
+        with observe_payload_refresh(owner, evidence, fixture):
+            completed = await owner.refresh(service, home, wait=90)
+        result['finalAttempt'] = completed
         assert completed['ok'] is True and completed['state'] == 'refreshed', completed
         assert completed['ready'] is True and completed['running'] is True
         assert native.read(root)['revision'] == staged['candidate']['source']
