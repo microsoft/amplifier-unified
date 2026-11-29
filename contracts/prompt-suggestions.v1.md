@@ -297,6 +297,9 @@ reads a matching saved READY or model-EMPTY under the current selected-chat
 authority. A hit binds that browser's request ID for status/cancel, with
 `reused:true` and the original `generationId`. A miss returns `empty` with
 `restore_no_match` and no generation. It does not claim work or permit retry.
+Readiness failures from this cache-only action never carry `not_started` retry
+proof. Ordinary requests resolve their durable request-ID claim before any
+readiness deferral, including when the old transient receipt is unavailable.
 For an expired known attempt, use restore with a **fresh request ID**, not a
 replacement generation request. Restore cannot overwrite an existing inference
 receipt or reuse a claimed request ID after its receipt is retired. Repeating

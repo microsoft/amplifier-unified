@@ -161,6 +161,66 @@ class Requests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result['status'], result['reason'], result['dispatchState']),
                          ('deferred', 'conversation_busy', 'not_started'))
         self.assertEqual(self.calls, [])
+        self.app.session['status'] = 'idle'
+        with patch('amplifier_web.prompt_suggestions.capture',
+                   new=AsyncMock(side_effect=Unavailable('transcript_unavailable'))):
+            self.assertEqual((await self.terminal_request('unknown-before-busy'))['status'], 'deferred')
+        await self.host.close()
+        self.host = PromptSuggestions(self.app)
+        self.host.settings = lambda: (self.config, {'id': 'explicit-account'}, self.revision)
+        self.host.complete = AsyncMock(side_effect=AssertionError('An old claim cannot replay'))
+        self.app.session['status'] = 'working'
+        unknown = await self.request('unknown-before-busy')
+        self.assertEqual((unknown['status'], unknown['reason'], unknown['dispatchState']),
+                         ('expired', 'prior_attempt_unavailable', None))
+        self.host.complete.assert_not_awaited()
+
+    async def test_cache_only_readiness_failures_never_grant_inference_retry_proof(self):
+        original = await self.terminal_request('original')
+        claims = list(self.app.db.execute('SELECT * FROM suggestion_requests'))
+        cache = list(self.app.db.execute('SELECT * FROM suggestion_success_cache'))
+        for reason, status in (('transcript_unavailable', 'unsupported'),
+                               ('input_not_settled', 'busy'), ('source_changed', 'stale')):
+            with self.subTest(reason=reason), patch('amplifier_web.prompt_suggestions.snapshot',
+                                                  side_effect=Unavailable(reason)):
+                denied = await self.restore('read-' + reason)
+                self.assertEqual(denied['status'], status)
+                self.assertIsNone(denied['dispatchState'])
+                self.assertIsNone(denied['generationId'])
+        self.app.session['status'] = 'working'
+        denied = await self.restore('read-busy')
+        self.assertEqual((denied['status'], denied['reason'], denied['dispatchState']),
+                         ('busy', 'conversation_busy', None))
+        self.app.session['status'] = 'idle'
+        with patch('amplifier_web.prompt_suggestions.eligible', return_value=False):
+            denied = await self.restore('read-held')
+        self.assertEqual((denied['status'], denied['reason'], denied['dispatchState']),
+                         ('unsupported', 'conversation_unavailable', None))
+        restored = await self.restore('ready-again')
+        self.assertEqual(restored['status'], 'ready')
+        self.assertTrue(restored['reused'])
+        self.assertEqual(restored['generationId'], original['generationId'])
+        self.assertIsNone(restored['dispatchState'])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(list(self.app.db.execute('SELECT * FROM suggestion_requests')), claims)
+        self.assertEqual(list(self.app.db.execute('SELECT * FROM suggestion_success_cache')), cache)
+
+    async def test_long_wait_allows_new_admission_without_reclassifying_old_tombstone(self):
+        with patch('amplifier_web.prompt_suggestions.capture',
+                   new=AsyncMock(side_effect=Unavailable('transcript_unavailable'))):
+            held = await self.terminal_request('long-wait')
+        self.assertEqual(held['dispatchState'], 'not_started')
+        receipt = next(row for row in self.host.records.values() if row['requestId'] == 'long-wait')
+        receipt['created'] -= 180
+        self.host._expire(receipt)
+        ready = await self.terminal_request('fresh-after-readiness')
+        self.assertEqual((ready['status'], ready['dispatchState']), ('ready', 'claimed'))
+        self.assertEqual(len(self.calls), 1)
+        restored = await self.restore('cache-read-after-wait')
+        self.assertEqual(restored['generationId'], ready['generationId'])
+        self.assertTrue(restored['reused'])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual((await self.status('long-wait'))['status'], 'expired')
 
     async def test_request_is_private_and_never_changes_history(self):
         original = copy.deepcopy(self.app.session)
@@ -1260,7 +1320,8 @@ class Requests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result['status'], result['reason']), ('empty', 'no_usable_exchange'))
         self.app.session['messages'].pop()  # A truly unsettled visible tail is a temporary fence.
         result = await self.terminal_request('unsettled-tail', expectedLastMessageId='assistant')
-        self.assertEqual((result['status'], result['reason']), ('busy', 'input_not_settled'))
+        self.assertEqual((result['status'], result['reason'], result['dispatchState']),
+                         ('deferred', 'input_not_settled', 'not_started'))
         self.assertEqual(len(self.calls), 1)
 
     async def test_readiness_manager_tail_shape_cold_and_public_unknown_fails_closed(self):
