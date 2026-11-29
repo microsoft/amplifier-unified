@@ -132,11 +132,17 @@ jobs:
               cp "composed/$kind/desktop.json" "candidate-downloads/$kind.json"
             done
           else
-            python -m zipfile -c "candidate-downloads/Amplifier-desktop-$TARGET.zip" composed/desktop/Amplifier
+            python native-source/scripts/package-installer.py --client composed/desktop/Amplifier --client-manifest original-client/client-win-x64.json --composition composed/desktop/desktop.json --output candidate-downloads/windows-setup
             cp composed/desktop/desktop.json candidate-downloads/desktop.json
           fi
           printf '%s\n' 'Development candidates only. Not signed for public distribution, not native UI or browser-trust acceptance.' > candidate-downloads/READ-ME.txt
+      - name: Verify the full Windows client installer preserves saved state
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & native-source/scripts/test-installer.ps1 -InstallerReceipt candidate-downloads/windows-setup/installer.json -Output candidate-downloads/native-installer-checks
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
         with:
           name: consumer-desktop-${{ inputs.target }}
           path: candidate-downloads

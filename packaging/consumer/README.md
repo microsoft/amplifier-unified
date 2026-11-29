@@ -30,6 +30,15 @@ wheel acquisition receipts and archive hashes. Windows x64 additionally invokes
 the existing `build-packaged` native producer; its current ARM64 native setup
 wrapper is not implemented, so ARM64 produces a host archive only.
 
+The ARM64 Windows producer builds its missing crypto prerequisite from the
+exact vcpkg commit declared in `prepare_consumer_native_prerequisites.py` and
+the maintained `arm64-windows-static-md` triplet. The task-owned install tree
+stays on the release runner. Before sealing, the producer verifies ARM64 static
+COFF libraries, binds their hashes and source identity, and includes the OpenSSL
+license notice. This is a native build input; it does not add a compiler,
+package manager, or download operation to consumer installation. A successful
+build is still required before that target is qualified.
+
 Mac runtime files are signed **before** immutable inventory and archive sealing.
 `--mac-signing-identity` names the identity already available to the native build
 owner; `-` means explicit ad-hoc candidate signing. `consumer_codesign.py` signs
@@ -55,6 +64,11 @@ denial of external IPv4/IPv6 TCP and UDP. Windows exercises the existing native
 installation and scheduled-host fixture with program-scoped external firewall
 rules. These are separate receipts: they do not imply Windows first chat,
 browser trust or WSL integration acceptance.
+
+The Mac policy also permits local Unix-domain IPC, which Foundation uses for
+same-user session ownership handoff. A bind/connect/request/reply preflight runs
+under the same policy. Permitting that local transport does not relax the four
+external IP denial probes required by the actual Work fixture.
 
 `tests/fixtures/consumer_installed_lifecycle.py` accepts two exact archives and
 their source/version/digest selections. In a fresh loopback-only Linux namespace,
@@ -90,6 +104,15 @@ bytes as `host.zip`; it does not regenerate a second host archive. The signed
 native container also carries `delivery.json` and the exact `host.manifest.json`
 beside it for first-run setup. A native updater and a standalone installation
 therefore select the same host payload and recorded dependency closure.
+
+The native-composition workflow packages the complete Windows client through
+the selected Windows companion's `scripts/package-installer.py`. Its current-user
+setup installs the client and shortcut; first launch retains the local-host or
+remote-host choice. The original host Setup.exe and host.zip remain unchanged.
+The companion's native fixture verifies installation, repeat installation and
+uninstall with saved client state preserved. It does not establish a two-release
+upgrade, host setup UI, certificate confirmation or browser pairing. Companion
+uninstall leaves the separately managed host and its data intact.
 
 Mac standalone setup uses the native owner's `Amplifier Host Setup.app` template
 and `--kind host-setup`; the full package uses its regular app template. Both
