@@ -171,6 +171,31 @@ def test_missing_native_wheel_is_built_from_hash_bound_source_only(tmp_path, mon
         module.registry_input(package, output, 'uv')
 
 
+def test_mac_crypto_source_build_binds_native_static_libraries(tmp_path, monkeypatch):
+    import materialize_consumer_inputs as module
+    prefix = tmp_path / 'openssl'; (prefix / 'lib').mkdir(parents=True)
+    for name in ('libssl.a', 'libcrypto.a'):
+        (prefix / 'lib' / name).write_bytes(name.encode())
+    monkeypatch.setattr(module.sys, 'platform', 'darwin')
+    monkeypatch.setattr(module, 'native_target', lambda: 'darwin-x86_64')
+    monkeypatch.setattr(module.shutil, 'which', lambda name: '/build/bin/brew')
+    monkeypatch.setattr(module.subprocess, 'check_output', lambda *a, **k: str(prefix))
+    calls = []
+    monkeypatch.setattr(module.subprocess, 'run', lambda command, **kwargs: calls.append(command))
+    environment, receipt = module.native_source_environment({'name': 'cryptography'})
+    assert environment['OPENSSL_STATIC'] == '1'
+    assert environment['OPENSSL_DIR'] == str(prefix)
+    assert receipt['target'] == 'darwin-x86_64'
+    assert len(receipt['libraries']) == len(calls) == 2
+    assert all(command[1:3] == ['-verify_arch', 'x86_64'] for command in calls)
+    assert {row['sha256'] for row in receipt['libraries']} == {
+        sha256(prefix / 'lib/libssl.a'), sha256(prefix / 'lib/libcrypto.a')}
+    (prefix / 'lib/libssl.a').unlink()
+    with pytest.raises(ValueError, match='no static OpenSSL'):
+        module.native_source_environment({'name': 'cryptography'})
+    assert module.native_source_environment({'name': 'other'})[1] is None
+
+
 @pytest.mark.parametrize('changed', ['hash', 'link', 'url'])
 def test_native_source_build_rejects_unverified_archive_before_execution(tmp_path, monkeypatch, changed):
     import hashlib

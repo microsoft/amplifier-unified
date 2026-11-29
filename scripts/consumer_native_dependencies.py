@@ -85,7 +85,10 @@ def audit_macos(root, *, python, target, inspect=subprocess.check_output):
                 if found is None:
                     raise ValueError(f'Native library is not resolved inside the payload: {path.relative_to(root)} -> {name}')
             else:
-                found = expand(name, path, python, root)
+                try:
+                    found = expand(name, path, python, root)
+                except ValueError as error:
+                    raise ValueError(f'{path.relative_to(root)}: {error}') from error
                 if found not in objects:
                     raise ValueError('Native library dependency is missing from payload: ' + name)
             imports.append({'name': name, 'kind': 'payload', 'path': found.relative_to(root).as_posix()})

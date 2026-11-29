@@ -43,6 +43,36 @@ def build_environment():
     return result
 
 
+def native_source_environment(package):
+    """Use static producer crypto libraries when macOS has no locked wheel.
+
+    cryptography's documented static build keeps a consumer independent of the
+    release runner's Homebrew installation. Its original wheel/sdist selection
+    stays unchanged. The complete Mach-O audit still rejects external imports.
+    """
+    environment = build_environment()
+    if sys.platform != 'darwin' or canonicalize_name(package['name']) != 'cryptography':
+        return environment, None
+    brew = shutil.which('brew')
+    if not brew:
+        raise ValueError('Native macOS cryptography source builds need installed static OpenSSL')
+    prefix = Path(subprocess.check_output([brew, '--prefix', 'openssl@3'], text=True,
+                                         env=environment, timeout=30).strip()).resolve()
+    target = native_target()
+    architecture = {'darwin-aarch64': 'arm64', 'darwin-x86_64': 'x86_64'}[target]
+    libraries = []
+    for name in ('libssl.a', 'libcrypto.a'):
+        path = prefix / 'lib' / name
+        if not path.is_file():
+            raise ValueError('The release runner has no static OpenSSL archive: ' + name)
+        subprocess.run(['/usr/bin/lipo', '-verify_arch', architecture, str(path)],
+                       env=environment, check=True, stdout=sys.stderr)
+        libraries.append({'name': name, 'sha256': sha256(path), 'architecture': architecture})
+    environment.update(OPENSSL_STATIC='1', OPENSSL_DIR=str(prefix))
+    return environment, {'kind': 'macos-static-openssl', 'target': target,
+                         'formula': 'openssl@3', 'libraries': libraries}
+
+
 def native_wheel(package, tags=None):
     ranks = {tag: index for index, tag in enumerate(tags or sys_tags())}
     compatible = []
@@ -126,9 +156,10 @@ def build_locked_sdist(package, output, uv):
         if len(directories) != 1 or not directories[0].is_dir():
             raise ValueError('Native source archive must have one source directory')
         wheel_output = root / 'wheels'
+        environment, native_inputs = native_source_environment(package)
         subprocess.run([uv, '--no-config', '--no-python-downloads', 'build', '--wheel', '--no-sources',
                         '--python', sys.executable, '--out-dir', str(wheel_output), str(directories[0])],
-                       check=True, cwd=root, env=build_environment(), stdout=sys.stderr)
+                       check=True, cwd=root, env=environment, stdout=sys.stderr)
         wheels = list(wheel_output.glob('*.whl'))
         if len(wheels) != 1:
             raise ValueError('Native source build did not produce exactly one wheel')
@@ -142,9 +173,11 @@ def build_locked_sdist(package, output, uv):
         if destination.exists():
             raise ValueError('Conflicting native wheel artifact name')
         shutil.copyfile(wheel.path, destination)
-    return {'path': str(destination), 'sha256': sha256(destination),
-            'acquisition': {'sdist': locked['url'], 'sha256': locked['hash'][7:],
-                            'builtFor': native_target(), 'python': sys.version.split()[0]}}
+    acquisition = {'sdist': locked['url'], 'sha256': locked['hash'][7:],
+                   'builtFor': native_target(), 'python': sys.version.split()[0]}
+    if native_inputs is not None:
+        acquisition['nativeInputs'] = native_inputs
+    return {'path': str(destination), 'sha256': sha256(destination), 'acquisition': acquisition}
 
 
 def registry_input(package, output, uv, cache=None):
