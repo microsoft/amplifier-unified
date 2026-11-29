@@ -1014,6 +1014,11 @@ def claim_resume(spec):
     from . import windows_service_lifetime as life
     if not life.enrolled(spec):
         return None
+    with life.store(spec, writing=False) as pinned:
+        if life.read(pinned, spec)["stopped"]:
+            return None
+    if not any((read_json(spec.data_dir, name) or {}).get("resume") for name in (JOURNAL, REQUEST)):
+        return None
     with life.store(spec, create=False) as pinned:
         choice = life.read(pinned, spec)
         for name in (JOURNAL, REQUEST):

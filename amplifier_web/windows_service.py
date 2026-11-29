@@ -827,7 +827,10 @@ def _run(encoded: str) -> None:
     try:
         if SELECTED:
             from .windows_launcher_refresh import claim_resume
-            refresh = claim_resume(spec)
+            try:
+                refresh = claim_resume(spec)
+            except Exception:
+                raise Paused("Amplifier could not check its saved start choice.") from None
         intent = admit(spec, reserve=False, **({"refresh": refresh} if refresh else {}))
     except Paused:
         # Stop and the rolling allowance are choices, not new app failures.

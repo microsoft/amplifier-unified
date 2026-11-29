@@ -129,6 +129,30 @@ def test_internal_start_never_rewrites_stop_or_calls_owner_start(disk, monkeypat
     assert disk["effects"] == [] and disk["choice"]["stopped"]
 
 
+def test_stopped_or_no_resume_entry_does_not_take_write_lock(disk, monkeypatch):
+    @contextmanager
+    def readonly(*a, writing=True, **kw):
+        assert writing is False
+        yield None
+    monkeypatch.setattr(life, "store", readonly)
+    assert refresh.claim_resume(spec()) is None
+    disk["choice"]["stopped"] = True
+    assert refresh.claim_resume(spec()) is None
+
+
+def test_unreadable_resume_is_a_paused_entry_not_a_scheduler_failure(disk, monkeypatch):
+    monkeypatch.setattr(life, "SELECTED", True)
+    monkeypatch.setattr(service, "_require_python", lambda: None)
+    monkeypatch.setattr(service, "_owner", lambda: SID)
+    monkeypatch.setattr(service, "_read", lambda _: ({"state": 4, "instances": 1}, spec()))
+    monkeypatch.setattr(service.os, "chdir", lambda _: None)
+    monkeypatch.setattr(refresh, "claim_resume", lambda _: (_ for _ in ()).throw(PermissionError()))
+    monkeypatch.setattr(service, "_supervise", lambda *a, **k: pytest.fail("no child"))
+    with pytest.raises(SystemExit) as result:
+        service._run(spec().encoded())
+    assert result.value.code == 0
+
+
 @pytest.mark.parametrize("status", ["prepared", "restored"])
 def test_app_handoff_requires_exact_saved_intent_and_not_a_fresh_entry(disk, monkeypatch, status):
     handoff = {"exact": "restart"}
