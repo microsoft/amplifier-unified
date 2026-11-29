@@ -11,6 +11,10 @@ on:
         description: Exercise Windows inbound permission with real TCP packets from this task's guest
         type: boolean
         default: false
+      startup_lifecycle:
+        description: Replay the production Windows sign-in task in this task's distro (not an actual logon)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,10 +46,12 @@ jobs:
         env:
           HOST_RUN_ID: ${{ inputs.host_run_id }}
           NETWORK_PERMISSION: ${{ inputs.network_permission }}
+          STARTUP_LIFECYCLE: ${{ inputs.startup_lifecycle }}
         run: |
           $extra = @()
           if ($env:HOST_RUN_ID) { $extra = @('--host-artifact', (Join-Path $env:RUNNER_TEMP 'wsl-host-input')) }
           if ($env:NETWORK_PERMISSION -eq 'true') { $extra += @('--network-permission') }
+          if ($env:STARTUP_LIFECYCLE -eq 'true') { $extra += @('--startup-lifecycle') }
           python -B tests/fixtures/consumer_wsl_boot.py --output (Join-Path $env:RUNNER_TEMP 'wsl-boot-evidence') @extra
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()

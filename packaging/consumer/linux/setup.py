@@ -85,6 +85,8 @@ def main(argv=None):
     parser.add_argument("--foreground", action="store_true", help="Run in this terminal without background registration")
     parser.add_argument("--no-start", action="store_true", help="Install only; do not start a service or host")
     parser.add_argument("--no-open", action="store_true", help="Do not open the browser")
+    parser.add_argument("--windows-sign-in", action="store_true",
+                        help="In WSL, keep this host available after Windows sign-in; not before sign-in")
     parser.add_argument("--port", type=int, default=8941)
     parser.add_argument("--result", type=Path, help="Write a finite setup result to this new file")
     args = parser.parse_args(argv)
@@ -92,6 +94,8 @@ def main(argv=None):
         raise ValueError("Run the Linux installer as your regular account, without sudo")
     if args.foreground and args.no_start:
         raise ValueError("Choose either foreground operation or installation without starting")
+    if args.windows_sign_in and (args.foreground or args.no_start or not os.environ.get("WSL_DISTRO_NAME")):
+        raise ValueError("Windows sign-in startup requires WSL background operation, not foreground or no-start")
     if not 1 <= args.port <= 65535:
         raise ValueError("Choose a port from 1 to 65535")
     base = Path(__file__).resolve().parent
@@ -128,6 +132,20 @@ def main(argv=None):
     if result.get("ok") is True:
         result["browserSetup"] = browser_guidance(result)
         launcher = Path(result["launcher"])
+        if args.windows_sign_in:
+            try:
+                startup = subprocess.run([str(launcher), "--consumer-wsl-startup", "register"],
+                                         capture_output=True, text=True, timeout=90)
+                if startup.returncode or len(startup.stdout) > 131072:
+                    raise ValueError("Windows startup did not confirm registration")
+                confirmed = json.loads(startup.stdout.splitlines()[-1])
+                if confirmed.get("schemaVersion") != 1 or confirmed.get("registered") is not True:
+                    raise ValueError("Windows startup returned no confirmed registration")
+                result["windowsStartup"] = confirmed
+            except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, AttributeError):
+                result["windowsStartup"] = {"registered": None, "outcome": "unknown"}
+                result["ok"] = False
+                result["message"] = "The host is installed. Windows sign-in startup needs inspection before retrying."
         if not args.headless:
             data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
             if not data.is_absolute():
@@ -142,6 +160,11 @@ def main(argv=None):
         print("Browser trust is a separate operating-system step; this installer has not changed the system trust store.")
         print("Browser setup guide: " + result["browserSetup"]["guide"])
         print("Launch again: " + shlex.quote(str(launcher)))
+        if args.windows_sign_in and result["windowsStartup"].get("registered") is True:
+            print("Windows sign-in startup keeps this WSL host available while you are signed in. It does not run before sign-in.")
+            print("Stopping the distro or Linux service ends that run; Amplifier does not start it again automatically.")
+        elif args.windows_sign_in:
+            print(result["message"], file=sys.stderr)
     else:
         print(result.get("message") or result.get("service", {}).get("message") or "Amplifier setup needs attention.", file=sys.stderr)
         print("Your installed files and setup evidence are preserved.", file=sys.stderr)

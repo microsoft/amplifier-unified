@@ -225,6 +225,14 @@ def launch(root, args):
     # The existing service installer records this stable public command rather
     # than a previous uv installation found elsewhere on the person's PATH.
     os.environ["PATH"] = os.pathsep.join((str(root / "bin"), os.environ.get("PATH", "")))
+    if args == ["--consumer-wsl-keepalive"]:
+        import asyncio
+        from .consumer_wsl import keepalive
+        return asyncio.run(keepalive(root))
+    if len(args) == 2 and args[0] == "--consumer-wsl-startup":
+        from .consumer_wsl import configure
+        print(json.dumps(configure(root, args[1]), sort_keys=True))
+        return
     if args in (["--consumer-setup-service"], ["--consumer-setup-observe"]):
         # Native setup enters through the installed launcher, so this operation
         # uses the verified bootstrap and the ordinary service/readiness owners.

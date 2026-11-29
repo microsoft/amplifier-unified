@@ -24,7 +24,7 @@ def header(target, payload_digest):
     value = '''#!/bin/sh
 set -eu
 umask 077
-case "${1:-}" in --help|-h) echo 'Amplifier Linux installer: [--headless] [--foreground | --no-start] [--no-open] [--destination FOLDER] [--port PORT] [--result FILE]'; exit 0 ;; esac
+case "${1:-}" in --help|-h) echo 'Amplifier Linux installer: [--headless] [--foreground | --no-start] [--no-open] [--windows-sign-in] [--destination FOLDER] [--port PORT] [--result FILE]'; exit 0 ;; esac
 if [ "$(id -u)" = 0 ]; then echo 'Run this installer as your regular account, without sudo.' >&2; exit 1; fi
 if [ "$(uname -s)" != Linux ]; then echo 'Use the installer for this operating system.' >&2; exit 1; fi
 case "$(uname -m)" in aarch64|arm64) arch=aarch64 ;; x86_64|amd64) arch=x86_64 ;; *) arch=unsupported ;; esac

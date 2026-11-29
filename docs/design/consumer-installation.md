@@ -163,6 +163,28 @@ For WSL, configure reachability from Windows and trust in the Windows browser,
 not only inside Linux. Distinguish startup at sign-in from always-on unattended
 operation and behavior when the WSL distribution is stopped.
 
+The Linux installer offers `--windows-sign-in` for an existing WSL distribution
+with its user service manager available. This registers a least-privilege task
+for the current Windows account, bound to the exact distro, Linux account and
+installed launcher. It starts one attached WSL invocation; the existing Linux
+user service remains the sole host owner. The invocation exits if that service
+stops or registration is removed. There is no restart-on-failure, repeated logon
+polling, global WSL setting change or automatic revival of a stopped distro.
+This provides background availability after Windows sign-in, not unattended
+operation before anyone signs in. Ordinary `--headless`, `--foreground` and
+`--no-start` remain available; the latter two do not register Windows startup.
+
+The installed launcher exposes `--consumer-wsl-startup status|start|remove`.
+Its result also identifies the Windows-side status helper, which reads the task
+and WSL inventory without entering or booting the distro. A stopped distro is
+reported as stopped, not healthy. Explicit Start or the next enabled sign-in
+trigger can start it again. Removing registration ends only the attached
+keepalive and removes its exact task/helper; it does not terminate the distro or
+the Linux host. Existing custom tasks or changed bindings are preserved.
+An isolated task replay qualifies that action, not an actual Windows sign-in or
+before-login service. Microsoft documents that
+[systemd services do not keep a WSL instance alive](https://devblogs.microsoft.com/commandline/systemd-support-is-now-available-in-wsl/).
+
 ### Connecting a browser on another computer
 
 Accepted consumer direction, November 28: a Windows-hosted PWA must be easy to
@@ -227,8 +249,12 @@ overwrite an existing nonconsumer host configuration.
 
 Remaining delivery work, in order:
 
-1. Finish native Windows installed-host acceptance. Linux ARM64/x64, Mac ARM64/x64
-   and actual WSL Work first-chat checks now pass with external networking denied
+1. Finish actual Windows 11 setup acceptance. Windows x64 packaged Work first
+   chat, service and public connection export passed the exact `8f930518d`
+   retained-artifact replay `46222784551`. Defender quarantined that unsigned
+   Setup.exe before execution in the Windows 11 attempt; no guest started and
+   no protection was bypassed. Linux ARM64/x64, Mac ARM64/x64 and actual WSL Work
+   first-chat checks also pass with external networking denied
    and synthetic loopback inference. These are actual packaged runtimes, not live
    provider or browser acceptance. Windows ARM64 remains an unqualified optional
    target, not a supported installer claim.

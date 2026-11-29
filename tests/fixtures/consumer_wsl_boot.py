@@ -43,7 +43,7 @@ def registered_names(result):
     return {line.strip() for line in text.splitlines() if line.strip()}
 
 
-def main(output, host_artifact=None, network_permission=False):
+def main(output, host_artifact=None, network_permission=False, startup_lifecycle=False):
     if sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise RuntimeError("Use the disposable hosted Windows runner")
     output = Path(output).resolve()
@@ -172,6 +172,10 @@ server.serve_forever()
             from consumer_wsl_host import qualify
             report["host"] = qualify(artifact=host_artifact, output=output, distro=distro,
                                      command=command, linux=linux, python=python, decoded=decoded)
+        if startup_lifecycle:
+            from consumer_wsl_startup import qualify as qualify_startup
+            report["startup"] = qualify_startup(output=output, distro=distro, command=command,
+                                               linux=linux, python=python, decoded=decoded)
         report["ok"] = True
     except Exception as error:
         report["error"] = type(error).__name__ + ": " + str(error)
@@ -217,5 +221,6 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--host-artifact", type=Path, help="Exact Linux x64 candidate artifact containing linux-setup/*.run")
     parser.add_argument("--network-permission", action="store_true", help="Test Windows inbound policy using the owned guest")
+    parser.add_argument("--startup-lifecycle", action="store_true", help="Replay the production sign-in task with a synthetic keeper in the owned distro")
     args = parser.parse_args()
-    raise SystemExit(main(args.output, args.host_artifact, args.network_permission))
+    raise SystemExit(main(args.output, args.host_artifact, args.network_permission, args.startup_lifecycle))
