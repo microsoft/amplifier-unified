@@ -61,6 +61,10 @@ change for the same input ID does not renew the allowance or retry an unknown
 request. Unknown saves use the same rule. A message that was admitted before
 never gets a second allowance, also after other saved work replaced its record:
 it gets `uncounted_rebuild_changed`, and a new message is needed.
+If the saved admissions of an earlier rebuild cannot be read (a damaged or
+hand-edited journal row), no message buys summary calls for the new model in
+that chat: unreadable accounting refuses. The previous model and connection
+still work.
 
 The notices `uncounted_rebuild_unknown`, `uncounted_rebuild_save_unconfirmed`
 and `uncounted_rebuild_paused` name that next message and its possible cost.

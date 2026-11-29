@@ -72,8 +72,9 @@ async def open_rebuild(host, *, provider, summarizer, through, policy):
 
     def admitted(own=None):
         # One allowance per message, across every saved rebuild of this chat.
+        # A row whose admissions cannot be read refuses: no spending on unknown accounting.
         return any(row is not own and isinstance(row, dict) and "uncountedVersion" in row
-                   and isinstance(row.get("admissions"), dict) and identity in row["admissions"]
+                   and (not isinstance(row.get("admissions"), dict) or identity in row["admissions"])
                    for row in host._journal["attempts"].values())
 
     if record and "uncountedVersion" in record:

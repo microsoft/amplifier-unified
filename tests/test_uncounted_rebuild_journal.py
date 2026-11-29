@@ -476,6 +476,44 @@ async def test_earlier_message_gets_no_second_allowance_after_other_records(tmp_
 
 
 @pytest.mark.asyncio
+async def test_saved_work_with_unreadable_admissions_refuses_spending(tmp_path, monkeypatch):
+    """Accounting that cannot be read is never permission to spend again."""
+    require_journal_context()
+    case = lifecycle(tmp_path, monkeypatch, {'switch', 'rebuild', 'continue', 'fresh', 'previous'})
+    runtime = case.manager('normal')
+    try:
+        await runtime.start(case.session, case.emit)
+        case.session['pendingModelSelection'] = copy.deepcopy(B)
+        await case.message(runtime, 'switch', 'generation.failed')
+        counts = []
+        for mode, input_id in [('limit', 'rebuild'), ('before-second', 'continue')]:
+            await runtime.close()
+            runtime = case.manager(mode)
+            counts.append(await case.message(runtime, input_id, 'generation.failed'))
+        await runtime.close()
+        path = tmp_path / 'native' / 'context-recovery.json'
+        journal = json.loads(path.read_text())
+        aside = [row for row in journal['attempts'].values() if row.get('setAside')]
+        assert len(aside) == 1 and 'rebuild' in aside[0]['admissions']
+        aside[0]['admissions'] = None  # Damaged by hand; no product path writes this.
+        path.write_text(json.dumps(journal))
+        # Neither the earlier message nor a new one buys a call on this model.
+        for mode, input_id in [('changed-policy', 'rebuild'), ('normal', 'fresh')]:
+            runtime = case.manager(mode)
+            counts.append(await case.message(runtime, input_id, 'generation.failed'))
+            await runtime.close()
+        assert counts == [7, 1, 0, 0]
+        assert 'uncounted_rebuild_changed' in json.dumps([
+            payload for kind, payload in case.events if kind == 'runtime.error'])
+        # The previous model and connection still work, with no summary call.
+        runtime = case.manager('normal')
+        case.session['pendingModelSelection'] = copy.deepcopy(A)
+        assert await case.message(runtime, 'previous', 'generation.finished') == 0
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_connection_with_an_exact_counter_works_after_an_uncounted_rebuild(tmp_path, monkeypatch):
     """Saved work for another model is set aside. It never fences the chat."""
     require_journal_context()
