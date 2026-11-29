@@ -276,7 +276,7 @@ async def test_stop_during_browse_observes_latest_stop_without_waking_chat(app,m
     assert session['status']=='stopped' and session['interruptionRevision']==2 and app.runtime is None
 
 
-@pytest.mark.parametrize('previous_catalog',[False,True])
+@pytest.mark.parametrize('previous_catalog',['absent','stale','current'])
 async def test_browse_failure_identifies_current_settings_and_can_retry(app,monkeypatch,previous_catalog):
     from amplifier_web import draft_defaults
     attempts=[]
@@ -291,16 +291,20 @@ async def test_browse_failure_identifies_current_settings_and_can_retry(app,monk
     session.update(status='stopped',interruptionRevision=2,nextMessageRevision=3,
                    selection={'instance':'openai','model':'gpt-6.1-sol'})
     app.state['configurationRevision']=4
-    if previous_catalog:
+    if previous_catalog!='absent':
         app.state.setdefault('runtimeControl',{})[session['id']]={'configuration.catalog':{
-            'phase':'ready','configurationRevision':3,'nextMessageRevision':2,
+            'phase':'ready','configurationRevision':4 if previous_catalog=='current' else 3,
+            'nextMessageRevision':3 if previous_catalog=='current' else 2,
             'providers':[{'id':'openai','sharedCatalogKey':'old-account'}]}}
     await request_browse(app.management,session)
     await asyncio.gather(*app.management.conversation_catalog_requests.values())
     failed=app.state['runtimeControl'][session['id']]['configuration.catalog']
     assert failed['phase']=='error'
     assert failed['configurationRevision']==4 and failed['nextMessageRevision']==3
-    assert 'providers' not in failed  # A failed read does not establish an empty roster.
+    if previous_catalog=='current':
+        assert failed['providers']==[{'id':'openai','sharedCatalogKey':'old-account'}]
+    else:
+        assert 'providers' not in failed  # A failed read does not establish an empty roster.
     assert session['selection']=={'instance':'openai','model':'gpt-6.1-sol'}
     await request_browse(app.management,session)
     await asyncio.gather(*app.management.conversation_catalog_requests.values())
