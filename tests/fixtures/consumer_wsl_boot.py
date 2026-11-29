@@ -112,14 +112,14 @@ def main(output):
             available.bind(("127.0.0.1", 0))
             port = available.getsockname()[1]
         marker = uuid.uuid4().hex
-        python("from pathlib import Path; Path('/tmp/amplifier-tls-probe').mkdir(mode=0o700)", "probe-folder")
+        python("from pathlib import Path; Path('/opt/amplifier-tls-probe').mkdir(mode=0o700)", "probe-folder")
         linux(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
                "-addext", "basicConstraints=critical,CA:TRUE",
                "-addext", "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
-               "-keyout", "/tmp/amplifier-tls-probe/key.pem", "-out", "/tmp/amplifier-tls-probe/cert.pem"],
+               "-keyout", "/opt/amplifier-tls-probe/key.pem", "-out", "/opt/amplifier-tls-probe/cert.pem"],
               "probe-certificate")
-        certificate = decoded(linux(["cat", "/tmp/amplifier-tls-probe/cert.pem"], "public-certificate").stdout)
+        certificate = decoded(linux(["cat", "/opt/amplifier-tls-probe/cert.pem"], "public-certificate").stdout)
         context = ssl.create_default_context(cadata=certificate)
         server_code = f"""import http.server, ssl
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -128,7 +128,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
  def log_message(self,*args): pass
 server=http.server.HTTPServer(('127.0.0.1',{port}),Handler)
 context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-context.load_cert_chain('/tmp/amplifier-tls-probe/cert.pem','/tmp/amplifier-tls-probe/key.pem')
+context.load_cert_chain('/opt/amplifier-tls-probe/cert.pem','/opt/amplifier-tls-probe/key.pem')
 server.socket=context.wrap_socket(server.socket,server_side=True)
 server.serve_forever()
 """
