@@ -27,6 +27,9 @@ CURRENT_REASONS = frozenset('current_' + name for name in (
 STALE_REASONS = CURRENT_REASONS | {'capture_source_changed', 'current_invalidated'}
 PROVIDER_REASONS = frozenset({'custom_source_not_prepared', 'runtime_not_prepared',
                               'qualified_source_mismatch'}) | FAILURE_REASONS | STALE_REASONS
+DEFERRED_REASONS = frozenset({'conversation_unavailable', 'conversation_busy',
+                              'transcript_unavailable', 'input_not_settled', 'capture_source_changed'})
+READINESS_REASONS = DEFERRED_REASONS | {'conversation_ineligible'}
 # Set only by the authenticated HTTP adapter, never action arguments or client
 # registration. The closure rechecks cookie expiry/sign-out after async work.
 BROWSER = ContextVar('suggestion_browser', default=None)
@@ -327,7 +330,27 @@ class PromptSuggestions:
         return {key: record.get(key) for key in
                 ('requestId', 'sessionId', 'status', 'suggestion', 'sourceKey',
                  'configRevision', 'usage', 'cost', 'reason', 'expiresAt',
-                 'retention', 'reused', 'generationId')}
+                 'retention', 'reused', 'generationId', 'dispatchState')}
+
+    def _defer(self, record, reason):
+        # Only a fresh, positively undispatched request can carry retry proof.
+        # Historical hash-only claims and paid claims keep their original meaning.
+        if record.get('_cacheOnly') or record.get('_paidKey') or record.get('generationId'):
+            self._finish(record, 'expired', reason='prior_attempt_unavailable')
+            return
+        self._finish(record, 'deferred', reason=reason, dispatchState='not_started')
+
+    def _diagnose(self, record):
+        status, reason = record.get('status'), record.get('reason')
+        reason = reason if reason in PROVIDER_REASONS | READINESS_REASONS else None
+        state = record.get('dispatchState')
+        key = status, reason, state
+        diagnostics = getattr(self.service, 'diagnostics', None)
+        if diagnostics is not None and record.get('_diagnosed') != key:
+            record['_diagnosed'] = key
+            diagnostics.record('app', {'event': 'app:suggestion', 'data': {
+                'status': status, 'errorCode': reason, 'stage': state,
+                'sessionId': record['sessionId']}}, session_id=record['sessionId'])
 
     def _finish(self, record, status, **values):
         if status == 'stale' and 'reason' not in values:
@@ -335,6 +358,7 @@ class PromptSuggestions:
             values['reason'] = observed if observed in CURRENT_REASONS else 'capture_source_changed'
         record.update(status=status, suggestion=None, retention=None,
                       expiresAt=record.get('_expiresAt', record.get('expiresAt')), **values)
+        self._diagnose(record)
 
     def _ready(self, record):
         record.update(retention='source', expiresAt=None)
@@ -529,12 +553,15 @@ class PromptSuggestions:
                 self._finish(record, 'missing_selection')
             else:
                 session = self.service._session(sid, hydrate=False)
-                if not eligible(self.service, session):
-                    self._finish(record, 'unsupported', reason='conversation_unavailable')
+                from .session_navigation import is_top_level
+                if not is_top_level(session) or session.get('scheduledRunId'):
+                    self._finish(record, 'unsupported', reason='conversation_ineligible')
+                elif not eligible(self.service, session):
+                    self._defer(record, 'conversation_unavailable')
                 elif session.get('archived') or session.get('_deleting'):
                     self._finish(record, 'stale')
                 elif session.get('status') not in {'idle', 'ready'}:
-                    self._finish(record, 'busy')
+                    self._defer(record, 'conversation_busy')
                 elif len(self.jobs) >= 2 or any(row['principal'] == record['principal'] and row['sessionId'] == sid
                                                and row.get('task') and not row['task'].done()
                                                for row in self.records.values()):
@@ -550,8 +577,10 @@ class PromptSuggestions:
                         components = {}
                         record['sourceKey'] = witness(self.service, sid, config, components=components)
                         record['_sourceComponents'] = components
+                    except Unavailable as exc:
+                        self._defer(record, str(exc) if str(exc) in DEFERRED_REASONS else 'transcript_unavailable')
                     except (ValueError, OSError):
-                        self._finish(record, 'unsupported', reason='transcript_unavailable')
+                        self._defer(record, 'transcript_unavailable')
             self._retire(reserve=True)
             if record['status'] == 'pending':
                 # Exact request tombstone precedes capture and every effect.
@@ -634,6 +663,7 @@ class PromptSuggestions:
                         self.service.db.execute('UPDATE suggestion_requests SET source=? WHERE identity=?',
                                                 (source, record['identity']))
                     record['generationId'] = uuid.uuid4().hex
+                    record['dispatchState'] = 'claimed'
                 provider_started = True
                 result = await self.complete(record, config, rows)
                 if record['status'] == 'pending':
@@ -648,6 +678,7 @@ class PromptSuggestions:
                         record['reason'] = reason if isinstance(reason, str) and reason in PROVIDER_REASONS else None
                         if record['status'] == 'ready':
                             self._ready(record)
+                        self._diagnose(record)
                     else:
                         self._finish(record, 'stale')
         except asyncio.CancelledError:
@@ -658,8 +689,12 @@ class PromptSuggestions:
                 self._finish(record, 'timeout')
         except Unavailable as exc:
             if record['status'] == 'pending':
-                self._finish(record, 'stale' if str(exc) == 'source_changed' else 'unsupported',
-                             reason='capture_source_changed' if str(exc) == 'source_changed' else str(exc))
+                reason = 'capture_source_changed' if str(exc) == 'source_changed' else str(exc)
+                if not provider_started and reason in DEFERRED_REASONS:
+                    self._defer(record, reason)
+                else:
+                    self._finish(record, 'stale' if str(exc) == 'source_changed' else 'unsupported',
+                                 reason=reason if reason in PROVIDER_REASONS | READINESS_REASONS else None)
         except Exception as exc:
             if record['status'] == 'pending':
                 # Do not retain exception strings: SDK errors may quote bodies,
@@ -668,6 +703,7 @@ class PromptSuggestions:
                     record.update(failure(exc, 'construction'))
                     if record.get('_currentFailure') in CURRENT_REASONS:
                         record['reason'] = record['_currentFailure']
+                    self._diagnose(record)
                 else:
                     self._finish(record, 'failed')
 

@@ -101,6 +101,62 @@ class Requests(unittest.IsolatedAsyncioTestCase):
         return await self.host.dispatch('session.suggestion.cancel',
                                        {'sessionId': 'chat', 'requestId': request_id}, 'ui')
 
+    async def test_readiness_deferral_proves_no_dispatch_and_preserves_selection(self):
+        original = copy.deepcopy(self.config)
+        self.app.diagnostics = SimpleNamespace(record=Mock())
+        with patch('amplifier_web.prompt_suggestions.witness', side_effect=Unavailable('input_not_settled')):
+            held = await self.request('held')
+        self.assertEqual((held['status'], held['reason'], held['dispatchState']),
+                         ('deferred', 'input_not_settled', 'not_started'))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(list(self.app.db.execute('SELECT * FROM suggestion_requests')), [])
+        ready = await self.terminal_request('now-ready')
+        self.assertEqual(ready['status'], 'ready')
+        self.assertEqual(ready['dispatchState'], 'claimed')
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.config, original)
+        event = self.app.diagnostics.record.call_args_list[0]
+        self.assertEqual(event.args[1]['data'], {'status': 'deferred', 'errorCode': 'input_not_settled',
+                                               'stage': 'not_started', 'sessionId': 'chat'})
+        duplicate = await self.terminal_request('another-ready')
+        self.assertEqual(duplicate['status'], 'ready')
+        self.assertTrue(duplicate['reused'])
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_capture_deferral_does_not_reclassify_retained_unknown_request(self):
+        with patch('amplifier_web.prompt_suggestions.capture', new=AsyncMock(side_effect=Unavailable('transcript_unavailable'))):
+            result = await self.terminal_request('capture-held')
+        self.assertEqual(result['status'], 'deferred')
+        self.assertEqual(result['dispatchState'], 'not_started')
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.app.db.execute('SELECT count(*) FROM suggestion_requests').fetchone()[0], 1)
+        # A restarted owner sees only the durable request hash, not this fresh
+        # process's proof. It must not invent a no-dispatch receipt.
+        await self.host.close()
+        self.host = PromptSuggestions(self.app)
+        self.host.settings = lambda: (self.config, {'id': 'explicit-account'}, self.revision)
+        with patch('amplifier_web.prompt_suggestions.witness', side_effect=Unavailable('transcript_unavailable')):
+            unknown = await self.request('capture-held')
+        self.assertEqual(unknown['status'], 'expired')
+        self.assertEqual(unknown['reason'], 'prior_attempt_unavailable')
+        self.assertIsNone(unknown['dispatchState'])
+
+    async def test_provider_outcome_cannot_gain_readiness_retry_proof(self):
+        self.host.complete = AsyncMock(side_effect=Unavailable('input_not_settled'))
+        result = await self.terminal_request('paid-refusal')
+        self.assertEqual(result['status'], 'unsupported')
+        self.assertEqual(result['dispatchState'], 'claimed')
+        second = await self.terminal_request('same-paid-source')
+        self.assertEqual(second['status'], 'duplicate_source')
+        self.host.complete.assert_awaited_once()
+
+    async def test_busy_conversation_defers_but_unknown_old_request_does_not(self):
+        self.app.session['status'] = 'working'
+        result = await self.request('busy')
+        self.assertEqual((result['status'], result['reason'], result['dispatchState']),
+                         ('deferred', 'conversation_busy', 'not_started'))
+        self.assertEqual(self.calls, [])
+
     async def test_request_is_private_and_never_changes_history(self):
         original = copy.deepcopy(self.app.session)
         pending = await self.request()
@@ -133,7 +189,8 @@ class Requests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.host.current(record))
                 self.assertEqual(record['_currentFailure'], 'current_eligibility')
                 result = await self.request('during-' + phase)
-                self.assertEqual(result['status'], 'unsupported')
+                self.assertEqual(result['status'], 'deferred')
+                self.assertEqual(result['dispatchState'], 'not_started')
                 self.assertIsNone(result['suggestion'])
         self.assertEqual((await self.status('before-drain'))['status'], 'stale')
         self.assertEqual(list(self.app.db.execute('SELECT * FROM suggestion_requests')), claims)
@@ -156,7 +213,9 @@ class Requests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(status=status):
                     self.assertFalse(self.host.current(record))
                     result = await self.request('after-' + status)
-                    self.assertEqual(result['status'], 'unsupported')
+                    self.assertEqual(result['status'], 'deferred')
+                    self.assertEqual(result['reason'], 'input_not_settled')
+                    self.assertEqual(result['dispatchState'], 'not_started')
                     self.assertIsNone(result['suggestion'])
                     self.assertEqual((await self.status('before-input'))['status'], 'stale')
                     # Native history may not contain this saved input yet.
@@ -643,7 +702,7 @@ class Requests(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_preserves_immediate_terminal_admission_refusals(self):
         cases = (
             ('disabled', patch.dict(self.app.state['settings'], suggestedMessages=False)),
-            ('busy', patch.dict(self.app.session, status='working')),
+            ('deferred', patch.dict(self.app.session, status='working')),
             ('missing_selection', patch.object(self.host, 'settings',
                                                return_value=(self.config, None, self.revision))),
             ('unsupported', patch.dict(self.app.session, sessionKind='internal')),
@@ -1396,7 +1455,7 @@ class Requests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request('off'))['status'], 'disabled')
         self.config['enabled'] = True
         self.app.session['status'] = 'working'
-        self.assertEqual((await self.request('busy'))['status'], 'busy')
+        self.assertEqual((await self.request('busy'))['status'], 'deferred')
         self.app.session['status'] = 'idle'
         self.host.settings = lambda: (self.config, None, self.revision)
         self.assertEqual((await self.request('missing'))['status'], 'missing_selection')
@@ -1411,7 +1470,7 @@ class Requests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request('scheduled'))['status'], 'unsupported')
         self.app.session.pop('scheduledRunId')
         self.app._state = {'settings': {'suggestedMessages': True}, 'updates': {'phase': 'activating'}}
-        self.assertEqual((await self.request('paused'))['status'], 'unsupported')
+        self.assertEqual((await self.request('paused'))['status'], 'deferred')
         self.assertEqual(self.calls, [])
 
     async def test_ttl_and_failures_never_retry(self):
@@ -3900,6 +3959,19 @@ class Integration(unittest.IsolatedAsyncioTestCase):
             response = await client.post('/api/actions', json={'action': 'session.suggestion.request', 'args': args},
                                          headers=headers(cookie_one, bearer=True))
             self.assertEqual(response.status, 403)  # Even valid cookie cannot bless bearer route.
+            session['status'] = 'working'
+            held_args = {**args, 'requestId': 'before-idle'}
+            response = await client.post('/api/actions', json={
+                'action': 'session.suggestion.request', 'args': held_args}, headers=headers(cookie_one))
+            held = (await response.json())['result']
+            self.assertEqual((held['status'], held['reason'], held['dispatchState']),
+                             ('deferred', 'conversation_busy', 'not_started'))
+            host.complete.assert_not_called()
+            response = await client.post('/api/actions', json={
+                'action': 'session.suggestion.status',
+                'args': {'sessionId': session['id'], 'requestId': 'before-idle'}}, headers=headers(cookie_one))
+            self.assertEqual((await response.json())['result'], held)
+            session['status'] = 'idle'
             response = await client.post('/api/actions', json={'action': 'session.suggestion.request', 'args': args},
                                          headers=headers(cookie_one))
             self.assertEqual((await response.json())['result']['status'], 'pending')

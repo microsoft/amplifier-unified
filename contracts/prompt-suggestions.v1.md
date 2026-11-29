@@ -70,6 +70,22 @@ from every conversation participant and execution runtime.
   the last completed public assistant fences that older tail even though the
   input is excluded from the utility prompt. This uses the same bounded suffix,
   not a new history scan, delivery owner or retry permission.
+- A fresh request deferred before provider dispatch reports its finite readiness
+  reason and `dispatchState: not_started`. This is different from an unsupported
+  connection/model or an attempted completion. The interested client may make
+  one new request after a relevant conversation/history/update-readiness transition,
+  with the same explicit account/model and fresh ordinary admission. Rerenders,
+  focus, navigation and timers alone do not grant a retry. Stop and withdrawal
+  still revoke interest. Another positive deferral waits for another relevant
+  transition; each positive receipt can be consumed once and unchanged state
+  never creates a retry loop. Retention
+  expiry does not turn positive no-dispatch proof into an unknown model outcome.
+  The client keeps bounded private receipts and always re-enters current
+  authentication, selected-chat and configuration admission. Paid claims, provider
+  failures, timeouts, unknown outcomes and historical hash-only records never
+  acquire this proof or have their deduplication records removed. Finite status,
+  reason and dispatch stage may use existing metadata diagnostics, without
+  transcript, prompt, provider response or credentials.
 - The host obtains its own authorized display transcript. It never accepts
   transcript text, native model context, private files, system/developer blocks,
   reasoning, tool payloads, recovery/service inputs or unsent drafts from a client.
@@ -274,7 +290,7 @@ rewritten or retried.
 promptly with `pending` or a typed terminal result.
 `session.suggestion.status|cancel {sessionId,requestId}` targets that exact private
 request. All return `{requestId,sessionId,status,suggestion,sourceKey,
-configRevision,usage,cost,reason,expiresAt,retention,reused,generationId}`;
+configRevision,usage,cost,reason,expiresAt,retention,reused,generationId,dispatchState}`;
 unavailable fields are null. `reused` is a boolean on admitted request records.
 Request/status require that browser to display the intended chat. Cancellation
 alone may target its exact authenticated principal/device/client/session/request
@@ -300,8 +316,16 @@ clients suppress its presentation after source/config/principal/Stop changes.
 
 Statuses: `pending`, `ready`, `empty`, `disabled`, `missing_selection`,
 `unsupported`, `stale`, `failed`, `timeout`, `cancelled`, `expired`,
-`duplicate_source`, `busy`. Only ready carries candidate text. Usage contains
+`duplicate_source`, `busy`, `deferred`. Only ready carries candidate text. Usage contains
 reported finite token counters only; missing usage and unknown cost stay null.
+`deferred` requires fresh `dispatchState:"not_started"` proof and one of the
+finite reasons `conversation_unavailable`, `conversation_busy`,
+`transcript_unavailable`, `input_not_settled`, or `capture_source_changed`.
+An admitted paid-source claim uses `dispatchState:"claimed"`, including refusal
+or an unknown outcome after that boundary; it never authorizes a new attempt.
+Null/absent state, prior hash-only claims and old `unsupported` outcomes do not
+establish that no inference started. Ineligible internal/scheduled conversations
+retain terminal `unsupported` with `conversation_ineligible`, not a model error.
 Cancellation requests process cleanup but never claim to undo provider effects.
 Only a still-PENDING owned request transitions to `cancelled`; repeated
 cancellation does not interrupt its already-running cleanup. Late provider
