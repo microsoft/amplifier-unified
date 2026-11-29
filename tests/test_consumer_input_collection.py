@@ -254,3 +254,69 @@ def test_unselected_optional_direct_dependency_needs_no_binding():
     assert not bindings and not sources['sources']
     with pytest.raises(ValueError, match='no exact Git wheel'):
         binding_inputs(collection, {}, [], [Requirement('optional @ git+' + URL + '@main')], {})
+
+
+def test_windows_collection_uses_private_native_owner_under_user_temp_and_retains_sources(tmp_path, monkeypatch):
+    import collect_consumer_inputs as module
+    from amplifier_web import windows_files
+    user_temp, output = tmp_path / 'user-temp', tmp_path / 'runner-work'
+    user_temp.mkdir(); output.mkdir()
+    calls = []
+    @contextmanager
+    def private(path, *, owned_root, create):
+        calls.append((path, owned_root, create))
+        assert path == owned_root or path.parent == owned_root
+        assert owned_root.parent == user_temp
+        assert create and not path.exists()
+        path.mkdir()
+        yield
+    monkeypatch.setattr(module.sys, 'platform', 'win32')
+    monkeypatch.setenv('TEMP', str(user_temp))
+    monkeypatch.setattr(windows_files, 'directory', private)
+    state, shared, workspace = module.collection_state(output)
+    root = state.parent
+    assert [row[0] for row in calls] == [root, state, shared, workspace]
+    assert all(row[1] == root for row in calls)
+    assert not (output / 'shared').exists()
+    receipt = json.loads((output / 'private-state.json').read_text())
+    assert receipt['root'] == str(root) and receipt['owner'] == 'consumer-build-collection'
+    # The returned source cache remains alive for the following materializer.
+    (shared / 'source-checkout').mkdir()
+    assert (shared / 'source-checkout').exists()
+
+
+def test_windows_collection_refuses_linked_temp_before_private_creation(tmp_path, monkeypatch):
+    import collect_consumer_inputs as module
+    from amplifier_web import windows_files
+    actual, alias, output = tmp_path / 'actual', tmp_path / 'alias', tmp_path / 'output'
+    actual.mkdir(); output.mkdir(); alias.symlink_to(actual, target_is_directory=True)
+    monkeypatch.setattr(module.sys, 'platform', 'win32')
+    monkeypatch.setenv('TEMP', str(alias))
+    monkeypatch.setattr(windows_files, 'directory', lambda *a, **k: pytest.fail('Linked TEMP must be rejected before creation'))
+    with pytest.raises(ValueError, match='reparse'):
+        module.collection_state(output)
+    assert not list(actual.iterdir())
+
+
+def test_windows_collection_does_not_fallback_or_repair_if_private_owner_refuses(tmp_path, monkeypatch):
+    import collect_consumer_inputs as module
+    from amplifier_web import windows_files
+    user_temp, output = tmp_path / 'user-temp', tmp_path / 'output'
+    user_temp.mkdir(); output.mkdir()
+    @contextmanager
+    def refused(*args, **kwargs):
+        raise PermissionError('Untrusted ancestor')
+        yield
+    monkeypatch.setattr(module.sys, 'platform', 'win32')
+    monkeypatch.setenv('TEMP', str(user_temp))
+    monkeypatch.setattr(windows_files, 'directory', refused)
+    with pytest.raises(PermissionError, match='Untrusted ancestor'):
+        module.collection_state(output)
+    assert not list(output.iterdir()) and not list(user_temp.iterdir())
+
+
+def test_posix_collection_keeps_existing_output_layout(tmp_path, monkeypatch):
+    import collect_consumer_inputs as module
+    monkeypatch.setattr(module.sys, 'platform', 'linux')
+    assert module.collection_state(tmp_path) == tuple(tmp_path / name for name in ('state', 'shared', 'workspace'))
+    assert not (tmp_path / 'private-state.json').exists()

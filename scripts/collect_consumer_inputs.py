@@ -19,8 +19,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tomllib
+import uuid
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -140,6 +142,46 @@ def collection_owner():
         yield
 
 
+def collection_state(output):
+    """Keep private Windows config off the runner's broadly shared work drive.
+
+    The native private-file owner creates the root and children with explicit
+    protected security. Changing a token's default owner does not establish a
+    private DACL, nor make every existing RUNNER_TEMP ancestor acceptable.
+    These sources remain available until the later materializer has consumed
+    their recorded paths. A receipt records the exact separately-owned root.
+    """
+    output = Path(output)
+    if sys.platform != 'win32':
+        state, shared, workspace = (output / name for name in ('state', 'shared', 'workspace'))
+        for path in (state, shared, workspace):
+            path.mkdir()
+        return state, shared, workspace
+    from amplifier_web.windows_files import directory
+    original = Path(os.environ['TEMP']).absolute()
+    parent = original.resolve(strict=True)
+    for path in (original, parent):
+        for component in (*reversed(path.parents), path):
+            info = component.lstat()
+            if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+                raise ValueError('Windows collection TEMP must not contain links or reparse points')
+    if (original.stat().st_dev, original.stat().st_ino) != (parent.stat().st_dev, parent.stat().st_ino):
+        raise ValueError('Windows collection TEMP changed while selecting its private root')
+    root = parent / ('amplifier-collect-' + uuid.uuid4().hex)
+    if root.exists():
+        raise ValueError('Windows collection requires a new private root')
+    with directory(root, owned_root=root, create=True):
+        pass
+    (output / 'private-state.json').write_text(json.dumps({
+        'schema_version': 1, 'root': str(root), 'owner': 'consumer-build-collection',
+        'retention': 'Keep through source materialization; only this new root is task-owned.'}, indent=2) + '\n')
+    paths = tuple(root / name for name in ('state', 'shared', 'workspace'))
+    for path in paths:
+        with directory(path, owned_root=root, create=True):
+            pass
+    return paths
+
+
 async def collect(**kwargs):
     with collection_owner():
         return await _collect(**kwargs)
@@ -169,9 +211,7 @@ async def _collect(*, app_wheel, source, target, output, profile='work', overrid
     if output.exists():
         raise ValueError('Collection output must be a new task-owned directory')
     output.mkdir(parents=True)
-    state, shared, workspace = (output / name for name in ('state', 'shared', 'workspace'))
-    for path in (state, shared, workspace):
-        path.mkdir()
+    state, shared, workspace = collection_state(output)
     # This configuration has no live account. Preparation does not call it.
     (shared / 'settings.yaml').write_text('bundle:\n  active: ' + profile + '''
 config:
@@ -214,7 +254,9 @@ config:
                              'manifest_sha256': sha256(path / 'pyproject.toml')})
         runtime = tomllib.loads((installed / 'runtime_deps/pyproject.toml').read_text())
         record = {'schema_version': 1, 'app': {**expected, 'wheel': str(app_wheel), 'wheel_sha256': sha256(app_wheel)},
-                  'target': target, 'profiles': [profile], 'authored_sources': sorted(observed.values(), key=lambda r: r['uri']),
+                  'target': target, 'profiles': [profile],
+                  'build_state': {'state': str(state), 'shared': str(shared), 'workspace': str(workspace)},
+                  'authored_sources': sorted(observed.values(), key=lambda r: r['uri']),
                   'source_overrides': list(override_rows.values()), 'frozen_sources': frozen, 'packages': packages,
                   'runtime_roots': runtime['project']['dependencies'],
                   'runtime_sources': runtime.get('tool', {}).get('uv', {}).get('sources', {}),
