@@ -1931,8 +1931,8 @@ def test_installed_graph_public_fields_are_validated(field, value):
         probe.validate_public(result)
 
 
-@pytest.fixture
-def candidate_record_model(tmp_path, monkeypatch):
+@pytest.fixture(params=[False, True], ids=["existing-wheel", "staging-resolve-wheel"])
+def candidate_record_model(tmp_path, monkeypatch, request):
     """Wheel/install bytes only: no package build, installer or imports."""
     prefix = tmp_path / "env"
     site = prefix / "Lib/site-packages"
@@ -1948,6 +1948,11 @@ def candidate_record_model(tmp_path, monkeypatch):
         info + "/entry_points.txt": b"[console_scripts]\namplifier-unified = amplifier_web.cli:main\n"
                                    b"amplifier-unified-status = amplifier_web.status_protocol.cli:main\n",
     })
+    launchers = ["amplifier-unified", "amplifier-unified-status"]
+    if request.param:
+        payloads[info + "/entry_points.txt"] += (
+            b"amplifier-staging-resolve-acp = amplifier_web.staging_resolve_acp:main\n")
+        launchers.append("amplifier-staging-resolve-acp")
     def row(raw):
         return ("sha256=" + base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).decode().rstrip("="),
                 str(len(raw)))
@@ -1973,7 +1978,7 @@ def candidate_record_model(tmp_path, monkeypatch):
     generated = {info + "/INSTALLER": b"uv\n", info + "/REQUESTED": b"",
         info + "/direct_url.json": json.dumps({"url": wheel.as_uri(), "archive_info": {}}).encode(),
         info + "/uv_build.json": b"{}", info + "/uv_cache.json": b'{"timestamp":null}'}
-    for script in ("amplifier-unified", "amplifier-unified-status"):
+    for script in launchers:
         suffix = ".exe" if sys.platform == "win32" else ""
         generated["../../Scripts/" + script + suffix] = b"synthetic installer launcher"
     for name, raw in generated.items():

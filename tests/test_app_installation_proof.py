@@ -27,8 +27,8 @@ def record(files):
     return stream.getvalue().encode()
 
 
-@pytest.fixture
-def installed(tmp_path):
+@pytest.fixture(params=[False, True], ids=["existing-wheel", "staging-resolve-wheel"])
+def installed(tmp_path, request):
     prefix = tmp_path / 'uv-tool'
     root, scripts = prefix / 'Lib/site-packages', prefix / 'Scripts'
     files = {
@@ -38,6 +38,9 @@ def installed(tmp_path):
         INFO + '/entry_points.txt': b'[console_scripts]\namplifier-unified = amplifier_web.cli:main\n'
                                   b'amplifier-unified-status = amplifier_web.status_protocol.cli:main\n',
     }
+    if request.param:
+        files[INFO + '/entry_points.txt'] += (
+            b'amplifier-staging-resolve-acp = amplifier_web.staging_resolve_acp:main\n')
     wheel = tmp_path / f'amplifier_unified-{VERSION}-py3-none-any.whl'
     with zipfile.ZipFile(wheel, 'w') as archive:
         for name, raw in {**files, RECORD: record(files)}.items():
@@ -45,6 +48,8 @@ def installed(tmp_path):
     files.update({INFO + '/INSTALLER': b'uv\n', INFO + '/direct_url.json': b'{}',
                   '../../Scripts/amplifier-unified.exe': b'MZfixture-one',
                   '../../Scripts/amplifier-unified-status.exe': b'MZfixture-two'})
+    if request.param:
+        files['../../Scripts/amplifier-staging-resolve-acp.exe'] = b'MZfixture-three'
     for name, raw in {**files, RECORD: record(files)}.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
