@@ -56,9 +56,24 @@ def make_inputs(tmp_path: Path, target: str = "darwin-aarch64") -> dict:
         "schema_version": 1, "product": "amplifier-unified", "version": "0.134.0",
         "source": "b" * 40, "target": target, "python": python, "files": inventory,
     }))
-    return {"client": client, "client_manifest": metadata, "host": host,
-            "output": tmp_path / "desktop", "target": target,
-            "expected_host_sha256": digest((host / "bundle.json").read_bytes())}
+    archive = tmp_path / "downloads" / f"amplifier-unified-0.134.0-{target}.zip"
+    archive.parent.mkdir()
+    args = {"client": client, "client_manifest": metadata, "host_archive": archive,
+            "output": tmp_path / "desktop", "target": target}
+    write_archive(args, host)
+    return args
+
+
+def write_archive(args, host):
+    # Noncanonical compression/timestamps are intentional: composition must
+    # copy the original selected ZIP, never reconstruct equivalent contents.
+    with zipfile.ZipFile(args["host_archive"], "w", compression=zipfile.ZIP_STORED) as archive:
+        for path in sorted(host.rglob("*")):
+            if path.is_file():
+                archive.write(path, path.relative_to(host).as_posix())
+        archive.comment = b"standalone release artifact"
+    args["expected_archive_sha256"] = digest(args["host_archive"].read_bytes())
+    args["expected_host_sha256"] = digest((host / "bundle.json").read_bytes())
 
 
 @pytest.mark.parametrize("target", ["darwin-aarch64", "darwin-x86_64", "windows-x86_64", "windows-aarch64"])
@@ -66,20 +81,26 @@ def test_host_embedded_unchanged_and_receipt_requires_later_signing(tmp_path, ta
     args = make_inputs(tmp_path, target)
     receipt = desktop.compose(**args)
     embedded = args["output"] / receipt["host"]["path"]
+    assert embedded.read_bytes() == args["host_archive"].read_bytes()
     assert receipt["host"]["format"] == "zip"
     assert receipt["host"]["archive_sha256"] == digest(embedded.read_bytes())
     with zipfile.ZipFile(embedded) as archive:
-        assert archive.read("bundle.json") == (args["host"] / "bundle.json").read_bytes()
-        assert set(archive.namelist()) == {path.relative_to(args["host"]).as_posix()
-                                          for path in args["host"].rglob("*") if path.is_file()}
-        for path in args["host"].rglob("*"):
+        assert archive.read("bundle.json") == ((tmp_path / "standalone-host") / "bundle.json").read_bytes()
+        assert set(archive.namelist()) == {path.relative_to((tmp_path / "standalone-host")).as_posix()
+                                          for path in (tmp_path / "standalone-host").rglob("*") if path.is_file()}
+        for path in (tmp_path / "standalone-host").rglob("*"):
             if path.is_file():
-                name = path.relative_to(args["host"]).as_posix()
+                name = path.relative_to((tmp_path / "standalone-host")).as_posix()
                 assert archive.read(name) == path.read_bytes()
                 assert archive.getinfo(name).external_attr >> 16 & 0o777 == path.stat().st_mode & 0o777
     assert receipt["host"]["manifest_sha256"] == args["expected_host_sha256"]
     assert receipt["signing_required_after_composition"]
     assert receipt["stage"] == "unsigned"
+    selection = json.loads((embedded.parent / "delivery.json").read_bytes())
+    assert selection["archive_sha256"] == args["expected_archive_sha256"]
+    assert selection["manifest_sha256"] == args["expected_host_sha256"]
+    assert selection["asset_name"] == args["host_archive"].name
+    assert (embedded.parent / "host.manifest.json").read_bytes() == (tmp_path / "standalone-host/bundle.json").read_bytes()
     assert json.loads((args["output"] / "desktop.json").read_text()) == receipt
 
 
@@ -87,7 +108,7 @@ def test_host_archive_is_reproducible_despite_input_timestamps(tmp_path):
     args = make_inputs(tmp_path)
     first = desktop.compose(**args)
     original = (args["output"] / first["host"]["path"]).read_bytes()
-    for path in args["host"].rglob("*"):
+    for path in (tmp_path / "standalone-host").rglob("*"):
         if path.is_file():
             os.utime(path, (900000000, 900000000))
     args["output"] = tmp_path / "second-desktop"
@@ -152,9 +173,11 @@ def test_rejects_mismatched_or_changed_input(tmp_path, change):
     elif change == "digest":
         args["expected_host_sha256"] = "c" * 64
     elif change == "payload":
-        (args["host"] / "app/host.txt").write_bytes(b"modified host")
+        ((tmp_path / "standalone-host") / "app/host.txt").write_bytes(b"modified host")
     else:
-        (args["host"] / "unlisted.txt").write_bytes(b"unlisted")
+        ((tmp_path / "standalone-host") / "unlisted.txt").write_bytes(b"unlisted")
+    if change in {"payload", "extra"}:
+        write_archive(args, tmp_path / "standalone-host")
     with pytest.raises(ValueError):
         desktop.compose(**args)
     assert not args["output"].exists()
@@ -162,10 +185,10 @@ def test_rejects_mismatched_or_changed_input(tmp_path, change):
 
 def test_rejects_wrong_host_platform_with_matching_client_metadata(tmp_path):
     args = make_inputs(tmp_path)
-    manifest = json.loads((args["host"] / "bundle.json").read_text())
+    manifest = json.loads(((tmp_path / "standalone-host") / "bundle.json").read_text())
     manifest["target"] = "linux-aarch64"
-    (args["host"] / "bundle.json").write_text(json.dumps(manifest))
-    args["expected_host_sha256"] = digest((args["host"] / "bundle.json").read_bytes())
+    ((tmp_path / "standalone-host") / "bundle.json").write_text(json.dumps(manifest))
+    write_archive(args, tmp_path / "standalone-host")
     with pytest.raises(ValueError):
         desktop.compose(**args)
 
@@ -188,3 +211,22 @@ def test_rejects_preexisting_host_payload(tmp_path):
     (args["client"] / "Contents/Resources/Host").mkdir(parents=True)
     with pytest.raises(ValueError, match="already contains"):
         desktop.compose(**args)
+
+
+def test_archive_digest_change_is_not_accepted_as_equivalent_contents(tmp_path):
+    args = make_inputs(tmp_path)
+    with zipfile.ZipFile(args["host_archive"], "a") as archive:
+        archive.comment = b"changed delivery"
+    with pytest.raises(ValueError, match="selected release"):
+        desktop.compose(**args)
+    assert not args["output"].exists()
+
+
+def test_host_release_is_copied_without_archive_writer(tmp_path, monkeypatch):
+    args = make_inputs(tmp_path)
+    original = zipfile.ZipFile
+    def read_only(file, mode="r", *a, **kw):
+        assert mode == "r", "Desktop composition must not regenerate the standalone host archive"
+        return original(file, mode, *a, **kw)
+    monkeypatch.setattr(zipfile, "ZipFile", read_only)
+    desktop.compose(**args)

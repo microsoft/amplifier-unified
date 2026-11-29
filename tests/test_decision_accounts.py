@@ -17,6 +17,25 @@ SOURCE = "git+https://example.test/fixture@exact"
 REAL_CATALOGS = accounts.catalogs
 
 
+def test_catalog_helper_preserves_parent_no_bytecode_mode(tmp_path, monkeypatch):
+    # Exercise the actual isolated child, rather than asserting command spelling:
+    # -I ignores the environment flag, so missing -B writes into the package tree.
+    (tmp_path / "fixture_catalog.py").write_text("VALUE = {'provider-fixture': 'hooks-fixture'}\n")
+    (tmp_path / "decision_account_catalog.py").write_text(
+        "import json,sys\nfrom pathlib import Path\n"
+        "sys.path.insert(0,str(Path(__file__).parent))\n"
+        "from fixture_catalog import VALUE\nprint(json.dumps(VALUE))\n")
+    monkeypatch.setattr(accounts, "__file__", str(tmp_path / "decision_accounts.py"))
+    monkeypatch.setattr(accounts.sys, "dont_write_bytecode", True)
+    accounts._catalog_snapshot.cache_clear()
+    try:
+        result, error = accounts._catalog_snapshot()
+        assert result == {"provider-fixture": "hooks-fixture"} and error is None
+        assert not list(tmp_path.rglob("*.pyc"))
+    finally:
+        accounts._catalog_snapshot.cache_clear()
+
+
 def account(name="one", *, enabled=True, key="synthetic-secret-one"):
     return {"module": "provider-fixture", "instance_id": name, "source": SOURCE,
             "config": {"api_key": key, "decisions": {"enabled": enabled,

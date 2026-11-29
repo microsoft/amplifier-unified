@@ -1,5 +1,29 @@
 # Complete host payload build inputs
 
+## One archive for standalone and full native downloads
+
+After the native payload is signed where required and its inventory is final,
+`scripts/package_consumer_archive.py --host /build/host-payload --output
+/build/host-release --target TARGET --manifest-sha256 DIGEST` seals it once.
+It emits `amplifier-unified-VERSION-TARGET.zip`, the exact manifest bytes as
+`amplifier-unified-VERSION-TARGET.manifest.json`, and checksum entries for both.
+The ordinary publisher must include both entries in its combined `SHA256SUMS`;
+this build step does not publish or claim a signed installer.
+
+Desktop composition takes that original ZIP through `--host-archive`, with its
+selected `--host-archive-sha256` and `--host-manifest-sha256`. It embeds the same
+bytes as `host.zip`; it does not regenerate a second host archive. The signed
+native container also carries `delivery.json` and the exact `host.manifest.json`
+beside it for first-run setup. A native updater and a standalone installation
+therefore select the same host payload and recorded dependency closure.
+
+The archive checks exercise consumer extraction against the completed ZIP,
+including member inventory, hashes and modes. Desktop composition qualifies the
+copied ZIP, then removes its temporary extraction. Source fixtures establish this
+artifact continuity, not native setup, signing or browser trust acceptance.
+
+## Building the complete payload
+
 `scripts/package_consumer_host.py` builds the native host payload consumed by the
 standalone installer and full desktop packaging. It runs on the matching native
 OS and architecture. WSL uses its Linux architecture's payload; WSL startup and

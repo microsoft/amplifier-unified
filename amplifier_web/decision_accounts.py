@@ -45,7 +45,10 @@ def _catalog_snapshot():
             **({"stdoutBytes": len(output)} if isinstance(output, bytes) else {}), **extra,
         }
     try:
-        result = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("decision_account_catalog.py"))],
+        # -I ignores PYTHONDONTWRITEBYTECODE. Preserve an immutable packaged
+        # interpreter's explicit no-bytecode mode across this process boundary.
+        result = subprocess.run([sys.executable, "-I", *(["-B"] if sys.dont_write_bytecode else []),
+                                 str(Path(__file__).with_name("decision_account_catalog.py"))],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 timeout=_CATALOG_START_SECONDS, check=True,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

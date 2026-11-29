@@ -21,13 +21,12 @@ import shutil
 import stat
 import sys
 import tempfile
-import zipfile
 
 
 def _host_validator():
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from amplifier_web.consumer_bundles import validate_bundle
-    return validate_bundle
+    from amplifier_web.consumer_bundles import stage_archive
+    return stage_archive
 
 
 def _relative(value: object) -> PurePosixPath:
@@ -93,51 +92,22 @@ def _validate_client_tree(root: Path, *, mac: bool) -> None:
                 raise ValueError("Native client contains an unsupported special file.")
 
 
-def _seal_host(host: Path, bundle: dict, archive: Path) -> str:
-    """Create a reproducible archive which outer native signing cannot rewrite."""
-    inventory = {row["path"]: row for row in bundle["files"]}
-    manifest = (host / "bundle.json").read_bytes()
-    inventory["bundle.json"] = {
-        "size": len(manifest), "sha256": hashlib.sha256(manifest).hexdigest(), "mode": 0o644,
-    }
-    archive.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as output:
-        for name, row in sorted(inventory.items()):
-            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-            info.create_system = 3
-            info.external_attr = (stat.S_IFREG | row["mode"]) << 16
-            info.compress_type = zipfile.ZIP_DEFLATED
-            with (host / name).open("rb") as source, output.open(info, "w", force_zip64=True) as destination:
-                shutil.copyfileobj(source, destination)
-    # Check the bytes actually archived, not merely a preceding source snapshot.
-    with zipfile.ZipFile(archive) as result:
-        for name, row in inventory.items():
-            if result.getinfo(name).file_size != row["size"]:
-                raise ValueError("Host bundle changed while composing the desktop package.")
-            with result.open(name) as stream:
-                actual = hashlib.file_digest(stream, "sha256").hexdigest()
-            if actual != row["sha256"]:
-                raise ValueError("Host bundle changed while composing the desktop package.")
-    with archive.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def compose(client: Path, client_manifest: Path, host: Path, output: Path, *, target: str,
-            expected_host_sha256: str) -> dict:
+def compose(client: Path, client_manifest: Path, host_archive: Path, output: Path, *, target: str,
+            expected_host_sha256: str, expected_archive_sha256: str) -> dict:
     """Create a fresh staging directory, retaining the host payload byte-for-byte.
 
     The client build provides schema_version/product/version/source/targets and
     entrypoint in its manifest. Target metadata is a build claim, not native
     execution or signing qualification. No internet or package installer is used.
     """
-    client, client_manifest, host, output = map(Path, (client, client_manifest, host, output))
+    client, client_manifest, host_archive, output = map(Path, (client, client_manifest, host_archive, output))
     metadata = _client_metadata(client_manifest, target)
-    validate_bundle = _host_validator()
-    if not re.fullmatch(r"[0-9a-f]{64}", expected_host_sha256):
-        raise ValueError("A SHA256 digest from the selected host release is required.")
-    bundle = validate_bundle(host, expected_sha256=expected_host_sha256, target=target)
-    if bundle["target"] != target:
-        raise ValueError("Host bundle and native client must target the same platform and architecture.")
+    stage_archive = _host_validator()
+    for checksum in (expected_host_sha256, expected_archive_sha256):
+        if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
+            raise ValueError("Both SHA256 digests from the selected host release are required.")
+    if host_archive.is_symlink() or not host_archive.is_file():
+        raise ValueError("The selected host archive must be a regular file.")
     mac = target.startswith("darwin-")
     _validate_client_tree(client, mac=mac)
     entrypoint = client.joinpath(*_relative(metadata["entrypoint"]).parts)
@@ -153,7 +123,7 @@ def compose(client: Path, client_manifest: Path, host: Path, output: Path, *, ta
     resolved_output = output.resolve()
     if output.exists() or output.is_symlink():
         raise ValueError("Desktop output must be a new directory.")
-    for source in (client, host):
+    for source in (client, host_archive.parent):
         if resolved_output.is_relative_to(source.resolve()):
             raise ValueError("Desktop output cannot be inside an input bundle.")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -164,11 +134,24 @@ def compose(client: Path, client_manifest: Path, host: Path, output: Path, *, ta
         shutil.copytree(client, staged_client, symlinks=True)
         _validate_client_tree(staged_client, mac=mac)
         staged_archive = staged_client / embedded / "host.zip"
-        archive_digest = _seal_host(host, bundle, staged_archive)
-        copied_bundle = validate_bundle(host, expected_sha256=expected_host_sha256, target=target)
-        original_bytes = (host / "bundle.json").read_bytes()
-        if copied_bundle != bundle:
-            raise ValueError("Host bundle changed while composing the desktop package.")
+        staged_archive.parent.mkdir(parents=True)
+        shutil.copyfile(host_archive, staged_archive)
+        verified = stage / "verified-host"
+        stage_archive(staged_archive, verified, expected_archive_sha256=expected_archive_sha256,
+                      expected_sha256=expected_host_sha256, target=target)
+        original_bytes = (verified / "bundle.json").read_bytes()
+        bundle = json.loads(original_bytes)  # stage_archive already checked every payload byte.
+        asset_name = f"amplifier-unified-{bundle['version']}-{target}.zip"
+        if host_archive.name != asset_name:
+            raise ValueError("Select the original canonical host release archive.")
+        shutil.rmtree(verified)
+        # This file is inside the subsequently signed native container. First
+        # run needs no out-of-bundle receipt or dependency download to select it.
+        delivery = {"schema_version": 1, "version": bundle["version"], "source": bundle["source"],
+                    "target": target, "asset_name": asset_name,
+                    "archive_sha256": expected_archive_sha256, "manifest_sha256": expected_host_sha256}
+        (staged_archive.parent / "delivery.json").write_text(json.dumps(delivery, indent=2) + "\n")
+        (staged_archive.parent / "host.manifest.json").write_bytes(original_bytes)
         receipt = {
             "schema_version": 1,
             "product": "amplifier-desktop",
@@ -177,7 +160,8 @@ def compose(client: Path, client_manifest: Path, host: Path, output: Path, *, ta
             "host": {
                 "version": bundle["version"], "source": bundle["source"],
                 "path": (Path(native_name) / embedded / "host.zip").as_posix(),
-                "format": "zip", "archive_sha256": archive_digest,
+                "format": "zip", "archive_sha256": expected_archive_sha256,
+                "asset_name": asset_name,
                 "manifest_sha256": hashlib.sha256(original_bytes).hexdigest(),
             },
             "stage": "unsigned",
@@ -197,15 +181,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", type=Path, required=True, help="Staged .app or Windows client directory")
     parser.add_argument("--client-manifest", type=Path, required=True, help="Native build identity and target metadata")
-    parser.add_argument("--host", type=Path, required=True, help="Canonical complete Unified host bundle")
+    parser.add_argument("--host-archive", type=Path, required=True, help="Original canonical standalone host ZIP")
     parser.add_argument("--output", type=Path, required=True, help="New unsigned desktop staging directory")
     parser.add_argument("--target", required=True)
     parser.add_argument("--host-manifest-sha256", required=True,
                         help="Expected bundle.json SHA256 from the selected host release")
+    parser.add_argument("--host-archive-sha256", required=True, help="Selected standalone archive SHA256")
     args = parser.parse_args()
     try:
-        receipt = compose(args.client, args.client_manifest, args.host, args.output, target=args.target,
-                          expected_host_sha256=args.host_manifest_sha256)
+        receipt = compose(args.client, args.client_manifest, args.host_archive, args.output, target=args.target,
+                          expected_host_sha256=args.host_manifest_sha256,
+                          expected_archive_sha256=args.host_archive_sha256)
     except (ValueError, OSError, KeyError) as exc:
         parser.exit(1, f"Desktop packaging failed: {exc}\n")
     print(json.dumps(receipt, indent=2))

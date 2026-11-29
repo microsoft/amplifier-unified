@@ -104,6 +104,7 @@ class PackagedRuntime:
                     raise ValueError("Source is not included in the selected release")
                 root = self.folder / selected["root"]
                 active = root / suffix if suffix else root
+                source_root = root
             else:
                 parsed = parse_uri(uri)
                 if not parsed.is_file:
@@ -117,6 +118,7 @@ class PackagedRuntime:
                 path = Path(strip_uri_drive_prefix(path_text))
                 if not path.is_absolute():
                     path = Path(base_path) / path
+                requested_root = path.resolve(strict=True)
                 if parsed.subpath:
                     path /= str(_path(parsed.subpath))
                 active = path.resolve(strict=True)
@@ -126,8 +128,24 @@ class PackagedRuntime:
                         next((r for r in self.local_roots if active.is_relative_to(r)), None))
                 if root is None:
                     raise ValueError("Local source is outside the selected release")
+                # Foundation distinguishes the containing verified tree from
+                # a file URI's explicitly requested resource root. Returning
+                # site-packages here loses bundle.yaml namespaces such as the
+                # installed Unified skills/context beneath bundle_data.
+                if parsed.subpath:
+                    source_root = requested_root
+                elif selected:
+                    source_root = root
+                else:
+                    source_root = active if active.is_dir() else active.parent
+                    for candidate in (source_root, *source_root.parents):
+                        if not candidate.is_relative_to(root):
+                            break
+                        if any((candidate / name).is_file() for name in ("bundle.md", "bundle.yaml")):
+                            source_root = candidate
+                            break
             active = active.resolve(strict=True)
-            if not active.is_relative_to(root):
+            if not active.is_relative_to(root) or not source_root.is_relative_to(root):
                 raise ValueError("Source escaped its packaged root")
             # Snapshot modules must have a matching prebuilt distribution. A
             # source tree alone must never become an implicit build request.
@@ -157,7 +175,7 @@ class PackagedRuntime:
                 if checked.is_file():
                     checked = checked.parent
                 self._verify_tree(checked)
-            return ResolvedSource(active_path=active, source_root=root)
+            return ResolvedSource(active_path=active, source_root=source_root)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
             raise SourceResolutionDenied(str(error)) from None
 

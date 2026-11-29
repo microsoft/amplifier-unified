@@ -65,6 +65,10 @@ def bundle(tmp_path, *, unversioned=False):
     site.mkdir(parents=True)
     (site / "host_component").mkdir()
     (site / "host_component/__init__.py").write_text("# host-selected component fixture\n")
+    (site / "host_component/bundle.yaml").write_text("bundle: {name: shipped}\n")
+    (site / "host_component/behaviors").mkdir()
+    (site / "host_component/behaviors/resource.yaml").write_text(
+        "bundle: {name: resource-behavior, namespace_root: '..'}\n")
     descriptor["local_roots"] = [site.relative_to(payload).as_posix()]
     files = []
     for path in sorted(payload.rglob("*")):
@@ -100,6 +104,21 @@ def test_authored_unversioned_selector_needs_its_own_exact_commit_binding(tmp_pa
     versioned_runtime = load_runtime(versioned_payload, expected_sha256=manifest_digest(versioned_payload))
     with pytest.raises(SourceResolutionDenied, match="not included"):
         versioned_runtime.admit(versioned_uri.removesuffix("@main"), base_path=other)
+
+
+@pytest.mark.asyncio
+async def test_installed_file_uri_preserves_resource_namespace_root(tmp_path):
+    from amplifier_foundation.registry import BundleRegistry
+    from amplifier_foundation.sources.policy import source_resolution_policy
+    payload, _ = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    resources = payload / "python/lib/python3.13/site-packages/host_component"
+    uri = resources.as_uri() + "#subdirectory=behaviors/resource.yaml"
+    admitted = runtime.admit(uri, base_path=tmp_path)
+    assert admitted.source_root == resources
+    with source_resolution_policy(runtime.admit):
+        loaded = await BundleRegistry(home=tmp_path / "registry", strict=True).load(uri)
+    assert Path(loaded.source_base_paths["shipped"]) == resources
 
 
 @pytest.mark.parametrize("change", ["dirty", "origin", "binding", "export-ignore"])
