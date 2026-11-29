@@ -96,7 +96,7 @@ def materialize(service, session, item, captured, *, manual=False):
             if key not in {'messages', 'id', 'interruptionRevision'}:
                 snapshot.pop(key, None)
         snapshot.update({key: copy.deepcopy(value) for key, value in captured.items()
-                         if not key.startswith('queue')})
+                         if key != 'messages' and not key.startswith('queue')})
         snapshot['interruptionRevision'] = session.get('interruptionRevision', 0)
     row = service.db.execute('SELECT receipt FROM commands WHERE id=?', (identity,)).fetchone()
     if row:
