@@ -12,7 +12,6 @@ from amplifier_web import staging_resolve_acp as agent
 from amplifier_web.acp_participant import ACPParticipant
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Uses the POSIX stdio transport")
 async def test_external_agent_rediscovers_endpoint_and_resumes(
     aiohttp_server, tmp_path
 ):

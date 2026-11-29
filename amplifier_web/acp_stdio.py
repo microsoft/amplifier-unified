@@ -50,22 +50,32 @@ def connection_options(args, data_dir):
     return server, token, context, host
 
 
-async def relay(ws, reader, writer):
+async def relay(ws, reader, writer, *, prepare_request=None):
     """Forward each frame once. EOF detaches; it does not send cancellation."""
     async def outgoing():
         while line := await reader.readline():
             if len(line) > MAX_MESSAGE_BYTES:
                 raise ValueError('ACP input exceeds the host message limit.')
             text = line.decode('utf-8')
-            if not isinstance(json.loads(text), dict):
+            message = json.loads(text)
+            if not isinstance(message, dict):
                 raise ValueError('ACP input must be a JSON-RPC object.')
-            await ws.send_str(text.rstrip('\r\n'))
+            if prepare_request is None:
+                await ws.send_str(text.rstrip('\r\n'))
+                continue
+            refusal = prepare_request(message)
+            if refusal is None:
+                await ws.send_json(message)
+            else:
+                writer.write((json.dumps(refusal) + '\n').encode('utf-8'))
+                await writer.drain()
 
     async def incoming():
         async for message in ws:
             if message.type != aiohttp.WSMsgType.TEXT:
                 raise ValueError('The Unified ACP connection ended unexpectedly; inspect retained work before retrying.')
-            writer.write((message.data + '\n').encode('utf-8'))
+            text = json.dumps(json.loads(message.data)) if prepare_request is not None else message.data
+            writer.write((text + '\n').encode('utf-8'))
             await writer.drain()
         raise ConnectionError('Unified disconnected; work may continue. No input was replayed.')
 

@@ -7,24 +7,24 @@ import json
 import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from acp.stdio import stdio_streams
 from aiohttp import (
     ClientError,
     ClientSession,
     ClientTimeout,
     TraceConfig,
-    WSMsgType,
     WSServerHandshakeError,
 )
+
+from .acp_stdio import MAX_MESSAGE_BYTES, relay
 
 COMMAND = "amplifier-staging-resolve-acp"
 RESOLVE_AUDIENCE = "api://amplifier-resolve"
 INGRESS_AUDIENCE = "https://auth.adcproxy.io"
-MESSAGE_LIMIT = 4 * 1024 * 1024
 SESSION_METHODS = {"session/new", "session/load", "session/resume"}
 TERMINAL = {"completed", "failed", "cancelled", "crashed", "stopped"}
 
@@ -144,7 +144,9 @@ def launch_settings(args):
     }
 
 
-def session_message(message, workspace):
+def prepare_request(message):
+    if message.get("method") not in SESSION_METHODS:
+        return None
     params = message.get("params")
     if not isinstance(params, dict):
         raise TypeError("Invalid ACP session params")
@@ -157,53 +159,8 @@ def session_message(message, workspace):
                 "message": "Client MCP servers and additional directories are disabled for this workspace",
             },
         }
-    params["cwd"] = workspace
+    params["cwd"] = "/project/workspace"
     return None
-
-
-async def stdio_to_socket(socket, workspace):
-    reader = asyncio.StreamReader(limit=MESSAGE_LIMIT)
-    transport, _ = await asyncio.get_running_loop().connect_read_pipe(
-        lambda: asyncio.StreamReaderProtocol(reader),
-        sys.stdin.buffer,
-    )
-    try:
-        while line := await reader.readline():
-            message = json.loads(line)
-            if message.get("method") in SESSION_METHODS:
-                refusal = session_message(message, workspace)
-                if refusal is not None:
-                    print(json.dumps(refusal), flush=True)
-                    continue
-            await socket.send_json(message)
-    finally:
-        transport.close()
-
-
-async def socket_to_stdio(socket):
-    async for message in socket:
-        if message.type is not WSMsgType.TEXT:
-            raise AttachmentError("Azure ACP sent an invalid WebSocket message")
-        print(json.dumps(json.loads(message.data)), flush=True)
-    raise AttachmentError("Azure ACP connection closed")
-
-
-async def relay(client, endpoint, token, workspace):
-    async with client.ws_connect(
-        endpoint, headers=bearer(token), max_msg_size=MESSAGE_LIMIT
-    ) as socket:
-        tasks = [
-            asyncio.create_task(stdio_to_socket(socket, workspace)),
-            asyncio.create_task(socket_to_stdio(socket)),
-        ]
-        try:
-            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def run(args):
@@ -283,7 +240,16 @@ async def run(args):
             return
 
         token = await access_token(args.azure_cli, INGRESS_AUDIENCE, tenant)
-        await relay(client, endpoint, token, "/project/workspace")
+        async with client.ws_connect(
+            endpoint, headers=bearer(token), max_msg_size=MAX_MESSAGE_BYTES
+        ) as socket:
+            reader, writer = await stdio_streams(limit=MAX_MESSAGE_BYTES)
+            await relay(
+                socket,
+                reader,
+                writer,
+                prepare_request=prepare_request,
+            )
 
 
 def main():
