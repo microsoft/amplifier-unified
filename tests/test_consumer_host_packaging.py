@@ -164,6 +164,9 @@ def test_build_installs_actual_wheels_offline_with_preserved_direct_source_metad
     )
     monkeypatch.setattr(builder, "python_support", lambda: support)
     monkeypatch.setattr(builder, "canonical_runtime_roots", lambda: [Requirement("worker")])
+    # This fixture intentionally copies a venv, not a standalone CPython build;
+    # native relocatability is covered by the audit cases and native matrix.
+    monkeypatch.setattr(builder, "native_dependency_audit", lambda *args: None)
     output = tmp_path / "complete-host"
     monkeypatch.chdir(tmp_path)
     def selected(path):

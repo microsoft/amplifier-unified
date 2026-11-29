@@ -158,6 +158,15 @@ def canonical_runtime_roots() -> list[Requirement]:
     return [Requirement(item) for item in project["project"]["dependencies"]]
 
 
+def native_dependency_audit(payload, python, target):
+    if not target.startswith('darwin-'):
+        return None
+    if str(ROOT / 'scripts') not in sys.path:
+        sys.path.insert(0, str(ROOT / 'scripts'))
+    from consumer_native_dependencies import audit_macos
+    return audit_macos(payload, python=python, target=target)
+
+
 def check_closure(wheels: dict[str, Wheel], roots: list[Requirement], bindings: dict,
                   environment: dict[str, str], python_version: str) -> list[dict]:
     """Validate active dependencies/extras without resolving URLs or executing code."""
@@ -366,6 +375,7 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
                                    else "python/lib/python3.13/site-packages")
         record_wheel_provenance(site_packages, wheels)
         signing = None
+        native_dependencies = native_dependency_audit(payload, python, target)
         if mac_signing_identity is not None:
             if str(ROOT / "scripts") not in sys.path:
                 sys.path.insert(0, str(ROOT / "scripts"))
@@ -382,6 +392,8 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
                     "files": inventory(payload)}
         if signing is not None:
             manifest["build_inputs"]["signing"] = signing
+        if native_dependencies is not None:
+            manifest["build_inputs"]["native_dependencies"] = native_dependencies
         if runtime_descriptor is not None:
             runtime_descriptor["local_roots"] = ["python/Lib/site-packages" if target.startswith("windows-")
                                                  else "python/lib/python3.13/site-packages"]
