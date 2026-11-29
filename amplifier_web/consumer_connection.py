@@ -45,10 +45,10 @@ def comparison_code(value: dict) -> str:
 def export_connection(home: Path) -> dict:
     """Return public material only; do not initialize an absent installation."""
     from .consumer_network import _identity, _read
-    from .linked_instances import LinkStore
+    from .linked_instances import LinkStore, state_limit
     root = Path(home)
     identity = _identity(_read(root, "config/consumer-network.json") or b"")
-    if _read(root, "config/linked-instances/v1.json", limit=2 * 1024 * 1024) is None:
+    if _read(root, "config/linked-instances/v1.json", limit=state_limit()) is None:
         raise ValueError("The host's saved identity is missing.")
     with LinkStore(root).transaction() as state:
         if state["instanceId"] != identity["installationId"]:

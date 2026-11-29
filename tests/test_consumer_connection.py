@@ -32,6 +32,25 @@ def test_read_does_not_initialize_missing_host(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize('capacity', [1024 * 1024, 2 * 1024 * 1024])
+def test_connection_export_uses_the_identity_owners_platform_read_budget(host, monkeypatch, capacity):
+    from amplifier_web import linked_instances
+    home, offer = host
+    read = consumer_network._read
+    reads = []
+    monkeypatch.setattr(linked_instances, 'state_limit', lambda: capacity)
+    def bounded(root, relative, *, limit=8192):
+        if relative == 'config/linked-instances/v1.json':
+            # Windows rejects an oversized requested read bound even for a
+            # small file. Use the same capacity as the ledger's own reader.
+            assert limit == capacity
+            reads.append(relative)
+        return read(root, relative, limit=limit)
+    monkeypatch.setattr(consumer_network, '_read', bounded)
+    assert connection.export_connection(home) == offer
+    assert reads == ['config/linked-instances/v1.json']
+
+
 def test_native_inspection_requires_no_trust_and_confirmation_is_bound(host, tmp_path, monkeypatch, capsys):
     _, offer = host
     path = tmp_path / "connection.amplifier-connection"
