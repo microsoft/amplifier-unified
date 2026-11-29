@@ -46,8 +46,10 @@ def install(worker, marker):
 
         async def request_return(event, data):
             nonlocal hinted
-            if hinted or not child_current(child, entry):
+            if not child_current(child, entry):
                 return HookResult()
+            # Tool results cause another request; they do not consume the
+            # parent's still-current request to save and return control.
             hinted = True
             return HookResult(action='inject_context', ephemeral=True, context_injection_role='system',
                 context_injection='A safe app update is waiting. Finish the current operation, '

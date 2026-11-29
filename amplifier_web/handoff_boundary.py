@@ -114,13 +114,14 @@ async def inspect(worker, request_id, cancel=False, *, update=False, configurati
                 'hadGoal': bool(coordinator.session_state.get('goal')),
                 'saveAndYield': bool(update and (expected or {}).get('saveAndYield'))}
             if update and (expected or {}).get('saveAndYield'):
+                maintenance_marker = worker._handoff_boundary
                 async def request_yield(event, data):
-                    marker = worker._handoff_boundary
-                    if (not marker or marker['id'] != request_id or marker.get('yieldRequested')
-                            or not current_update() or not worker.runtime.generation
+                    current = maintenance_marker.get('maintenanceCurrent')
+                    if (not current or not current() or not worker.runtime.generation
                             or worker.runtime.generation.get('id') != requested_generation):
                         return HookResult()
-                    marker['yieldRequested'] = True
+                    # A request may only choose a tool. Keep emitting this
+                    # reminder while the same maintenance intent is current.
                     return HookResult(action='inject_context', ephemeral=True, context_injection_role='system',
                         context_injection='A safe app update is waiting. Finish the current operation, '
                             'save your progress and remaining steps, then end this turn. '
