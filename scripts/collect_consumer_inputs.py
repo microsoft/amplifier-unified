@@ -23,7 +23,7 @@ import stat
 import sys
 import tomllib
 import uuid
-from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -56,8 +56,25 @@ def git_spec(value):
 
 
 def source_parts(uri):
-    from amplifier_web.consumer_runtime import source_identity
-    base, sub = source_identity(uri)
+    # Collection also serves ordinary released apps which do not contain the
+    # packaged-runtime module. Parse build inputs without importing app policy.
+    if not isinstance(uri, str) or not uri.startswith('git+https://'):
+        raise ValueError('Build sources require credential-free HTTPS Git')
+    base, _, fragment = uri.partition('#')
+    parsed = urlsplit(base[4:])
+    if (not parsed.hostname or parsed.username or parsed.password or parsed.query
+            or not parsed.path or parsed.path == '/'
+            or '@' in parsed.path and not all(parsed.path.rsplit('@', 1))):
+        raise ValueError('Invalid build Git source')
+    sub = ''
+    if fragment:
+        if not fragment.startswith('subdirectory=') or '&' in fragment:
+            raise ValueError('Unsupported build Git fragment')
+        sub = unquote(fragment[len('subdirectory='):])
+        if (not sub or sub.startswith('/') or '\\' in sub or ':' in sub
+                or any(p in {'', '.', '..'} for p in sub.split('/'))
+                or any(ord(c) < 32 or ord(c) == 127 for c in sub)):
+            raise ValueError('Invalid build Git subdirectory')
     repository, separator, ref = base[4:].rpartition('@')
     if not separator:
         repository, ref = base[4:], None

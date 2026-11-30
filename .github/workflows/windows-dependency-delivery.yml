@@ -1,0 +1,137 @@
+name: Qualify local Windows dependency delivery
+on:
+  push:
+    branches: [qualify/arcade-offline-dependencies-20261130]
+    paths:
+      - .github/workflows/windows-dependency-delivery.yml
+      - scripts/windows_dependency_delivery.py
+      - scripts/collect_consumer_inputs.py
+      - scripts/build_consumer_candidate.py
+      - tests/test_windows_dependency_delivery.py
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Exact published Unified source
+        required: true
+        type: string
+      version:
+        description: Published version without v prefix
+        required: true
+        type: string
+      application_run_id:
+        description: Successful original release run with distributions and host-source-resolution
+        required: true
+        type: string
+      context_source:
+        description: Accepted full Context Git revision
+        required: true
+        type: string
+      streaming_source:
+        description: Accepted full Streaming Git revision
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  focused:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - run: python -m pip install pytest packaging
+      - run: python -m pytest --noconftest tests/test_windows_dependency_delivery.py -q
+  native:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      SOURCE: ${{ inputs.source }}
+      VERSION: ${{ inputs.version }}
+      ORIGINAL_RUN: ${{ inputs.application_run_id }}
+      CONTEXT_SOURCE: ${{ inputs.context_source }}
+      STREAMING_SOURCE: ${{ inputs.streaming_source }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: '0.13.7'
+          enable-cache: false
+      - name: Verify published source and original release before downloading
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+          source, version, run = (os.environ[k] for k in ('SOURCE','VERSION','ORIGINAL_RUN'))
+          assert re.fullmatch('[a-f0-9]{40}', source)
+          assert re.fullmatch(r'\d+\.\d+\.\d+', version) and re.fullmatch('[1-9][0-9]*', run)
+          def api(path):
+              return json.loads(subprocess.check_output(['gh','api','repos/microsoft/amplifier-unified/'+path]))
+          original = api('actions/runs/'+run)
+          assert original['head_sha'] == source and original['conclusion'] == 'success'
+          assert original['path'] == '.github/workflows/release.yml'
+          release = api('releases/tags/v'+version)
+          assert not release['draft'] and release['published_at']
+          assert api('commits/v'+version)['sha'] == source
+          wheel = next(a for a in release['assets'] if a['name']=='amplifier_unified-'+version+'-py3-none-any.whl')
+          assert re.fullmatch('sha256:[a-f0-9]{64}',wheel['digest'])
+          Path('published-selection.json').write_text(json.dumps({'source':source,'version':version,
+              'run':run,'wheel':wheel,'publishedAt':release['published_at']},indent=2))
+          PY
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: microsoft/amplifier-unified
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.application_run_id }}
+          name: release-distributions
+          path: original-distributions
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: microsoft/amplifier-unified
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.application_run_id }}
+          name: host-source-resolution
+          path: original-host-resolution
+      - name: Compare original wheel with published bytes
+        run: |
+          python - <<'PY'
+          import hashlib,json
+          from pathlib import Path
+          value=json.loads(Path('published-selection.json').read_text())
+          wheel=Path('original-distributions')/value['wheel']['name']
+          assert 'sha256:'+hashlib.sha256(wheel.read_bytes()).hexdigest()==value['wheel']['digest']
+          PY
+      - name: Prepare only build helper dependencies
+        run: python -m pip install packaging
+      - name: Collect, export and qualify the ordinary no-index install
+        run: |
+          python -B scripts/windows_dependency_delivery.py \
+            --source "$SOURCE" --version "$VERSION" \
+            --context-source "$CONTEXT_SOURCE" --streaming-source "$STREAMING_SOURCE" \
+            --distributions original-distributions --host-resolution original-host-resolution \
+            --output "$RUNNER_TEMP/windows-dependencies" 2>&1 | tee dependency-build.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: windows-local-dependencies
+          if-no-files-found: error
+          path: |
+            published-selection.json
+            dependency-build.log
+            ${{ runner.temp }}/windows-dependencies/delivery
+            ${{ runner.temp }}/windows-dependencies/*.json

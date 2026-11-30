@@ -57,13 +57,14 @@ def collector_overrides(lock, graph):
     return requirements([selected[name] for name in sorted(selected)])
 
 
-def collector_project(wheel, graph, *, seed_lock=None):
+def collector_project(wheel, graph, *, seed_lock=None, runtime_manifest=None):
     """Use the normal worker declaration, retaining its non-registry sources."""
     from amplifier_web.app_component_graph import requirements
     from amplifier_web.runtime_environment import toml_value
     from packaging.requirements import Requirement
     from packaging.utils import canonicalize_name
-    config = tomllib.loads((ROOT / 'amplifier_web/runtime_deps/pyproject.toml').read_text())
+    config = tomllib.loads(runtime_manifest if runtime_manifest is not None else
+                          (ROOT / 'amplifier_web/runtime_deps/pyproject.toml').read_text())
     config['project']['dependencies'].append('amplifier-unified @ ' + wheel.path.as_uri())
     uv = config['tool']['uv']
     values = {canonicalize_name(Requirement(row).name): row for row in uv.get('override-dependencies', [])}
