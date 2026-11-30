@@ -315,16 +315,7 @@ class SurfaceProvider:
             raise ValueError("The request was refused before transport; a new explicit budget/refit is required.")
         if entry is None:
             projection_validate = None
-            project = (self.coordinator.get_capability('computer_use.prepare_request')
-                       if self.coordinator is not None else None)
             prepared_input = request
-            if callable(project):
-                prepared_input, source_validate = project(request)
-                if source_validate is not None:
-                    def projection_validate():
-                        if self.coordinator.get_capability('computer_use.prepare_request') is not project:
-                            raise ValueError('Computer projection owner changed')
-                        source_validate()
             refit = getattr(self.delivery, 'prepare_refit', None)
             from .host.media import request_only_scope, RequestOnlyRegistry
             registry = self.coordinator.get_capability('web.media.request_only') if self.coordinator is not None else None

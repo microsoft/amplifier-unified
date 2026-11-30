@@ -314,17 +314,6 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
             except (AttributeError, ValueError, OSError, RuntimeError, metadata.PackageNotFoundError):
                 return False
         extras = (target.get('qualification') or {}).get('extras')
-        if not successor and not target.get('legacy') and manager.diagnostics.browser_failures(extras):
-            # The outgoing version may predate browser recovery tracking. Prove
-            # the running browser works before retiring its old failure; a
-            # healthy HTTP listener alone is not browser acceptance.
-            from .app_updates import qualify_browser
-            manager.diagnostics.begin('application', target['revision'], target['attemptId'], application_extras=extras)
-            manager.diagnostics.state['batch']['verifiedBrowserFailures'] = {}
-            try:
-                await qualify_browser(manager, sys.executable)
-            except (ValueError, OSError, RuntimeError, TimeoutError):
-                pass  # Preserve browser attention; app health has its own receipt.
         owner = None
         if sys.platform == 'win32' and target.get('generation') and not successor and not target.get('legacy'):
             from .windows_service import update_owner

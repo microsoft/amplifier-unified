@@ -92,10 +92,6 @@ def test_packaging_probe_rejects_broken_login_dependency(tmp_path):
     (package / 'server.py').write_text('def create_app(): pass\n')
     (package / 'static').mkdir()
     (package / 'static/index.html').write_text('')
-    ui_use = tmp_path / 'amplifier_ui_use'
-    ui_use.mkdir()
-    (ui_use / '__init__.py').write_text('')
-    (ui_use / 'browser.py').write_text('def observation_for(*args): pass\n')
     (tmp_path / 'pam.py').write_text('raise ModuleNotFoundError("missing PAM dependency")\n')
     runner = (
         'import sys\n'
@@ -131,10 +127,6 @@ def test_candidate_probe_checks_worker_import_boundary(tmp_path, bootstrap_kind)
     (package / "server.py").write_text("def create_app(): pass\n")
     (package / "static").mkdir()
     (package / "static/index.html").write_text("")
-    ui_use = tmp_path / "amplifier_ui_use"
-    ui_use.mkdir()
-    (ui_use / "__init__.py").write_text("")
-    (ui_use / "browser.py").write_text("def observation_for(*args): pass\n")
     shutil.copy2(source / "runtime_bootstrap.py", package)
     shutil.copy2(source / "collaboration_input.py", package)
     shutil.copy2(source / "task_binding.py", package)

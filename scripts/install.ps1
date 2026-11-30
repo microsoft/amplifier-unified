@@ -1126,7 +1126,7 @@ function Invoke-UnifiedPrototype([string] $ManifestUrl, [string] $ManifestHash, 
         if ($mode -eq 'pinned-vcs') {
             $script:InstallStage = 'prototype exact Git dependencies'
             Write-Host 'Building five frozen Python packages with private Git and pinned isolated backend wheels.'
-            $gitNames = 'amplifier-foundation,amplifier-module-hooks-session-naming,amplifier-memory,amplifier-bundle-ui-use,amplifier-bundle-context-intelligence'
+            $gitNames = 'amplifier-foundation,amplifier-module-hooks-session-naming,amplifier-memory,amplifier-bundle-context-intelligence'
             $null = Invoke-InstallChild $uv @('pip', 'install', '--python', $hostPython,
                 '--no-index', '--no-deps', '--link-mode', 'copy', '--no-require-hashes', '--verify-hashes',
                 '--only-binary', ':all:', '--no-binary', $gitNames,

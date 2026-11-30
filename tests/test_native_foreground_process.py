@@ -5,9 +5,13 @@ import pytest
 
 from amplifier_web.native_foreground import NativeForeground, observation_metadata
 
+@pytest.fixture(autouse=True)
+def packaged_caller(monkeypatch):
+    monkeypatch.setattr('amplifier_web.computers.Computers.executable', lambda: 'amplifier-reach-fixture')
+
 
 @pytest.mark.parametrize('source',[
-    "import sys;sys.stdout.write('x'*900000);sys.stdout.flush()",
+    "import sys;sys.stdout.write('x'*33000000);sys.stdout.flush()",
     "print('not json')",
     "print('[]')",
     "raise SystemExit(3)",
@@ -15,7 +19,7 @@ from amplifier_web.native_foreground import NativeForeground, observation_metada
 async def test_helper_failures_bounded_and_reaped(monkeypatch,source):
     create=asyncio.create_subprocess_exec;processes=[]
     async def fixture(*args,**kwargs):
-        assert args[1]=='-I' and args[-1]=='status'
+        assert args[1:4]==('--local','call','desktop.foreground')
         p=await create(sys.executable,'-I','-c',source,**kwargs);processes.append(p);return p
     monkeypatch.setattr(asyncio,'create_subprocess_exec',fixture)
     with pytest.raises(ValueError):await NativeForeground().run('status')

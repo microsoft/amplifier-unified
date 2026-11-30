@@ -29,9 +29,8 @@ BASELINE = [
     {"name": "amplifier-core", "version": "1.6.1"},
     {"name": "httpx", "version": "0.28.1"},
 ]
-ADDITION = {"name": "amplifier-module-tool-computer-use", "version": "0.1.0",
-            "url": "https://github.com/microsoft/amplifier-bundle-computer-use", "revision": "c" * 40,
-            "subdirectory": "modules/tool-computer-use"}
+ADDITION = {"name": "amplifier-module-provider-openai", "version": "0.1.0",
+            "url": "https://github.com/microsoft/amplifier-module-provider-openai", "revision": "c" * 40}
 CANDIDATE = sorted([*BASELINE, HOST_APP, ADDITION], key=lambda row: row["name"])
 
 
@@ -51,6 +50,7 @@ def packaged_app(monkeypatch):
     distribution = SimpleNamespace(
         metadata={"Name": "amplifier-unified"},
         version=app_updates.__version__,
+        entry_points=[SimpleNamespace(group='amplifier.decision_backends')],
         locate_file=Mock(return_value=Path(app_features.__file__).parent),
         read_text=Mock(side_effect=lambda name: json.dumps(direct)),
     )
@@ -66,11 +66,11 @@ def test_running_application_attests_exact_packaged_microsoft_source(helper_mana
 
 def test_git_suffix_is_canonicalized_across_original_and_successor_app(helper_manager, packaged_app, monkeypatch):
     packaged_app[1]["url"] = app_updates.SOURCE + ".git"
-    selected = app_features.selection(helper_manager, "native-desktop", "request-one")
+    selected = app_features.selection(helper_manager, "decisions-openai", "request-one")
     assert selected["hostApp"] == HOST_APP
     packaged_app[1]["url"] = app_updates.SOURCE
-    monkeypatch.setattr(app_updates, "installed_extras", lambda: ["native-desktop", "tui"])
-    assert app_features.validate_selection(helper_manager, selected, ["native-desktop", "tui"], installing=False) == ["native-desktop", "tui"]
+    monkeypatch.setattr(app_updates, "installed_extras", lambda: ["decisions-openai", "tui"])
+    assert app_features.validate_selection(helper_manager, selected, ["decisions-openai", "tui"], installing=False) == ["decisions-openai", "tui"]
 
 
 def test_app_subdirectory_install_cannot_be_replaced_with_repository_root(helper_manager, packaged_app):
@@ -128,27 +128,27 @@ async def test_status_reports_pending_guard_without_installing(helper_manager, p
     helper_manager.service._publish.assert_not_called()
 
 
-def test_selection_only_adds_native_desktop_and_keeps_existing_extras(helper_manager, packaged_app):
-    selected = app_features.selection(helper_manager, "native-desktop", "request-one")
-    assert selected == {"kind": "add-feature", "feature": "native-desktop", "requestId": "request-one",
-                        "hostApp": HOST_APP, "baselineExtras": ["tui"], "extras": ["native-desktop", "tui"]}
+def test_selection_only_adds_decision_provider_and_keeps_existing_extras(helper_manager, packaged_app):
+    selected = app_features.selection(helper_manager, "decisions-openai", "request-one")
+    assert selected == {"kind": "add-feature", "feature": "decisions-openai", "requestId": "request-one",
+                        "hostApp": HOST_APP, "baselineExtras": ["tui"], "extras": ["decisions-openai", "tui"]}
     assert app_features.validate_selection(helper_manager, selected, selected["extras"]) == selected["extras"]
 
 
 @pytest.mark.parametrize("feature", ["tui", "desktop-control", "", None])
 def test_unrequested_features_cannot_be_installed(helper_manager, packaged_app, feature):
-    with pytest.raises(ValueError, match="native-desktop"):
+    with pytest.raises(ValueError, match="supported optional feature"):
         app_features.selection(helper_manager, feature, "request-one")
 
 
 @pytest.mark.parametrize("change", ["drop-extra", "extra-different", "request-id", "kind", "feature", "host-app", "baseline"])
 def test_selection_receipt_rejects_tampering_and_changed_host(helper_manager, packaged_app, change):
-    selected = app_features.selection(helper_manager, "native-desktop", "request-one")
-    extras = ["native-desktop", "tui"]
+    selected = app_features.selection(helper_manager, "decisions-openai", "request-one")
+    extras = ["decisions-openai", "tui"]
     if change == "drop-extra":
-        selected["extras"] = ["native-desktop"]
+        selected["extras"] = ["decisions-openai"]
     elif change == "extra-different":
-        extras = ["native-desktop"]
+        extras = ["decisions-openai"]
     elif change == "request-id":
         selected["requestId"] = ""
     elif change == "kind":
@@ -159,30 +159,30 @@ def test_selection_receipt_rejects_tampering_and_changed_host(helper_manager, pa
         selected["hostApp"]["revision"] = "d" * 40
     else:
         selected["baselineExtras"] = []
-        selected["extras"] = extras = ["native-desktop"]
+        selected["extras"] = extras = ["decisions-openai"]
     with pytest.raises(ValueError):
         app_features.validate_selection(helper_manager, selected, extras)
 
 
-def test_already_installed_native_extra_is_not_removed_or_duplicated(helper_manager, packaged_app, monkeypatch):
-    monkeypatch.setattr(app_updates, "installed_extras", lambda: ["native-desktop", "tui"])
-    selected = app_features.selection(helper_manager, "native-desktop", "request-one")
-    assert selected["baselineExtras"] == selected["extras"] == ["native-desktop", "tui"]
+def test_already_installed_decision_extra_is_not_removed_or_duplicated(helper_manager, packaged_app, monkeypatch):
+    monkeypatch.setattr(app_updates, "installed_extras", lambda: ["decisions-openai", "tui"])
+    selected = app_features.selection(helper_manager, "decisions-openai", "request-one")
+    assert selected["baselineExtras"] == selected["extras"] == ["decisions-openai", "tui"]
 
 
 @pytest.mark.parametrize("mismatch", ["app-source", "receipt-host-app"])
 def test_successor_validation_still_requires_exact_packaged_app_provenance(helper_manager, packaged_app, monkeypatch, mismatch):
-    selected = app_features.selection(helper_manager, "native-desktop", "request-one")
-    monkeypatch.setattr(app_updates, "installed_extras", lambda: ["native-desktop", "tui"])
+    selected = app_features.selection(helper_manager, "decisions-openai", "request-one")
+    monkeypatch.setattr(app_updates, "installed_extras", lambda: ["decisions-openai", "tui"])
     # The successor has the additional extra, so only the old extras baseline
     # comparison is skipped. Its application identity must still be attested.
-    assert app_features.validate_selection(helper_manager, selected, ["native-desktop", "tui"], installing=False) == ["native-desktop", "tui"]
+    assert app_features.validate_selection(helper_manager, selected, ["decisions-openai", "tui"], installing=False) == ["decisions-openai", "tui"]
     if mismatch == "app-source":
         packaged_app[1]["url"] = "https://github.com/other/amplifier-unified"
     else:
         selected["hostApp"]["revision"] = "d" * 40
     with pytest.raises(ValueError):
-        app_features.validate_selection(helper_manager, selected, ["native-desktop", "tui"], installing=False)
+        app_features.validate_selection(helper_manager, selected, ["decisions-openai", "tui"], installing=False)
 
 
 def test_component_preservation_allows_additions_with_every_baseline_unchanged():
@@ -214,7 +214,7 @@ async def test_feature_result_updates_are_copied_published_and_bounded(helper_ma
     await app_features.record(helper_manager, "request-one", "staging")
     row = helper_manager.service.state["updates"]["featureResults"]["request-one"]
     assert row["phase"] == "staging" and row["receipt"] == {"nested": ["evidence"]}
-    assert row["feature"] == "native-desktop" and row["updatedAt"] > 0
+    assert row["feature"] is None and row["updatedAt"] > 0
     for index in range(25):
         await app_features.record(helper_manager, f"request-{index}", "error")
     assert len(helper_manager.service.state["updates"]["featureResults"]) == 20
@@ -331,7 +331,7 @@ async def managed(tmp_path, monkeypatch):
 
 
 async def stage_feature(installation, request_id="request-one"):
-    await app_updates.stage(installation.manager, feature="native-desktop", request_id=request_id)
+    await app_updates.stage(installation.manager, feature="decisions-openai", request_id=request_id)
     pending = installation.service.state["updates"]["pendingApp"]
     folder = installation.manager.directory / "applications" / pending["revision"] / pending["generation"]
     return folder, json.loads((folder / "validated.json").read_text())
@@ -343,7 +343,7 @@ async def test_feature_staging_uses_current_revision_and_pins_complete_host_grap
     service.state["updates"]["application"] = copy.deepcopy(newer)
     folder, receipt = await stage_feature(managed)
     install, options = managed.calls[0]
-    assert install[-1] == app_updates.install_requirement(REVISION, ["native-desktop", "tui"])
+    assert install[-1] == app_updates.install_requirement(REVISION, ["decisions-openai", "tui"])
     assert "--upgrade" not in install
     assert install[install.index("--overrides") + 1] == str(folder / "host-components.txt")
     assert install[install.index("--with-requirements") + 1] == str(folder / "host-components.txt")
@@ -351,10 +351,10 @@ async def test_feature_staging_uses_current_revision_and_pins_complete_host_grap
     assert options["env"]["UV_TOOL_DIR"] == str(folder / "tools")
     assert receipt["revision"] == REVISION and receipt["version"] == app_updates.__version__
     assert receipt["hostGraph"] == BASELINE and receipt["componentGraph"] == CANDIDATE
-    assert receipt["extras"] == ["native-desktop", "tui"]
+    assert receipt["extras"] == ["decisions-openai", "tui"]
     assert receipt["featureSelection"]["hostApp"] == HOST_APP
     dependency_probe = managed.calls[2][0]
-    assert dependency_probe == (str(folder / "tools/amplifier-unified/bin/python"), "-I", "-c", DEPENDENCY_PROBE, "native-desktop", "tui")
+    assert dependency_probe == (str(folder / "tools/amplifier-unified/bin/python"), "-I", "-c", DEPENDENCY_PROBE, "decisions-openai", "tui")
     assert service.state["updates"]["application"] == newer
     assert service.state["updates"]["featureResults"]["request-one"]["phase"] == "qualified"
     assert not (manager.directory / "previous-app.json").exists()
@@ -389,13 +389,13 @@ async def test_feature_failure_receipt_requires_same_revision_feature_recovery(m
         return await original_process(*args, **kwargs)
     monkeypatch.setattr(app_updates, "process", reject_install)
     with pytest.raises(RuntimeError):
-        await app_updates.stage(manager, feature="native-desktop", request_id="failed-feature")
+        await app_updates.stage(manager, feature="decisions-openai", request_id="failed-feature")
     failure = next(row['latest'] for row in manager.diagnostics.state['activeFailures'].values()
                    if row['kind'] == 'application')
     monkeypatch.setattr(app_updates, "process", original_process)
     if recover_feature:
         await stage_feature(managed, "matching-feature")
-        graph, extras = CANDIDATE, ["native-desktop", "tui"]
+        graph, extras = CANDIDATE, ["decisions-openai", "tui"]
     else:
         graph = sorted([*BASELINE, HOST_APP], key=lambda row: row["name"])
         extras = ["tui"]
@@ -470,19 +470,19 @@ async def test_activation_revalidates_exact_qualified_candidate_and_host_before_
 
 
 async def test_feature_activation_preserves_recovery_record_and_awaits_exact_restart(managed):
-    await managed.manager.featureInstall("native-desktop", managed.service.instance_id, "request-one")
+    await managed.manager.featureInstall("decisions-openai", managed.service.instance_id, "request-one")
     state = managed.service.state["updates"]
     assert state["featureResults"]["request-one"]["phase"] == "restart_pending"
-    assert state["pendingRestart"]["featureSelection"]["extras"] == ["native-desktop", "tui"]
+    assert state["pendingRestart"]["featureSelection"]["extras"] == ["decisions-openai", "tui"]
     assert state["pendingRestart"]["revision"] == REVISION
     assert state["pendingRestart"]["dependencyDigest"] == app_updates.components.digest([row for row in CANDIDATE if row["name"] != "amplifier-unified"])
     assert work_paused(managed.service.state)
     assert json.loads((managed.manager.directory / "previous-app.json").read_text()) == managed.previous
     replacement = managed.calls[3][0]
-    assert replacement[-1] == app_updates.install_requirement(REVISION, ["native-desktop", "tui"])
+    assert replacement[-1] == app_updates.install_requirement(REVISION, ["decisions-openai", "tui"])
     assert "--with-requirements" in replacement and "--overrides" in replacement
     assert "--upgrade" not in replacement
-    assert managed.calls[4][0][-2:] == ("native-desktop", "tui")
+    assert managed.calls[4][0][-2:] == ("decisions-openai", "tui")
     managed.restart.assert_awaited_once_with(managed.manager)
 
 
@@ -499,7 +499,7 @@ async def test_feature_activation_retains_existing_busy_work_guards(managed, gua
         service.state["smartTools"] = {"operations": [{"status": "queued"}]}
     else:
         service.state["feedback"] = {"requests": [{"status": "queued"}]}
-    await managed.manager.featureInstall("native-desktop", service.instance_id, "request-one")
+    await managed.manager.featureInstall("decisions-openai", service.instance_id, "request-one")
     assert service.state["updates"]["featureResults"]["request-one"]["phase"] == "qualified"
     assert service.state["updates"]["pendingApp"]["featureSelection"]["requestId"] == "request-one"
     assert len(managed.calls) == 3
@@ -510,7 +510,7 @@ async def test_feature_activation_retains_existing_busy_work_guards(managed, gua
 @pytest.mark.parametrize("guard", ["host", "feature", "lock", "pendingApp", "pendingRelease", "restart", "closed"])
 async def test_feature_admission_rejects_wrong_host_or_pending_update_before_staging(managed, guard):
     manager, service = managed.manager, managed.service
-    feature, host = "native-desktop", service.instance_id
+    feature, host = "decisions-openai", service.instance_id
     if guard == "host":
         host = "old-host-instance"
     elif guard == "feature":
@@ -535,8 +535,8 @@ async def test_feature_admission_rejects_wrong_host_or_pending_update_before_sta
 
 
 async def test_already_installed_feature_does_not_stage_replace_or_restart(managed, monkeypatch):
-    monkeypatch.setattr(app_updates, "installed_extras", lambda: ["native-desktop", "tui"])
-    await managed.manager.featureInstall("native-desktop", managed.service.instance_id, "request-one")
+    monkeypatch.setattr(app_updates, "installed_extras", lambda: ["decisions-openai", "tui"])
+    await managed.manager.featureInstall("decisions-openai", managed.service.instance_id, "request-one")
     assert managed.service.state["updates"]["featureResults"]["request-one"]["phase"] == "already_installed"
     assert managed.calls == []
     managed.restart.assert_not_awaited()
@@ -574,10 +574,10 @@ async def test_shutdown_lifecycle_guard_blocks_feature_replacement(managed):
 @pytest.mark.parametrize("mismatch", [None, "missing-extra", "changed-graph", "same-process", "changed-app-source", "changed-host-app"])
 async def test_restart_acknowledges_feature_only_after_exact_health_extras_and_graph(managed, monkeypatch, mismatch):
     from amplifier_web.auth import data_identity
-    await managed.manager.featureInstall("native-desktop", managed.service.instance_id, "request-one")
+    await managed.manager.featureInstall("decisions-openai", managed.service.instance_id, "request-one")
     manager = managed.manager
     manager.running_identity = {**manager.running_identity, "instanceId": "old-process" if mismatch == "same-process" else "new-process"}
-    monkeypatch.setattr(app_updates, "installed_extras", lambda: ["tui"] if mismatch == "missing-extra" else ["native-desktop", "tui"])
+    monkeypatch.setattr(app_updates, "installed_extras", lambda: ["tui"] if mismatch == "missing-extra" else ["decisions-openai", "tui"])
     graph = [row for row in CANDIDATE if row["name"] != "amplifier-unified"]
     monkeypatch.setattr(app_updates.components, "installed_graph", lambda: BASELINE if mismatch == "changed-graph" else graph)
     if mismatch == "changed-app-source":
@@ -603,7 +603,7 @@ async def test_rejected_concurrent_feature_keeps_active_update_phase_and_receipt
         state[active] = {"revision": "d" * 40, "attemptId": "e" * 32, "version": "99.0.0"}
     original = copy.deepcopy(state)
     try:
-        await manager.command("featureInstall", {"feature": "native-desktop", "hostInstanceId": service.instance_id}, "rejected-request")
+        await manager.command("featureInstall", {"feature": "decisions-openai", "hostInstanceId": service.instance_id}, "rejected-request")
         assert state["phase"] == original["phase"]
         if active != "staging":
             assert state[active] == original[active]
@@ -615,7 +615,7 @@ async def test_rejected_concurrent_feature_keeps_active_update_phase_and_receipt
 
 
 @pytest.mark.parametrize("caller", ["ui", "agent"])
-@pytest.mark.parametrize("feature", ["native-desktop", "managed-browser", "decisions-openai", "decisions-azure", "decisions-jev", "decisions-local"])
+@pytest.mark.parametrize("feature", ["decisions-openai", "decisions-azure", "decisions-jev", "decisions-local"])
 async def test_shared_action_persists_queued_admission_and_exact_retry_cannot_replay(managed, monkeypatch, caller, feature):
     service = managed.service
     scheduled = []
@@ -663,7 +663,7 @@ async def test_cancelled_feature_qualification_records_interruption_without_rest
         await asyncio.Event().wait()
 
     monkeypatch.setattr(app_updates, "process", blocked)
-    task = asyncio.create_task(managed.manager.featureInstall("native-desktop", managed.service.instance_id, "request-one"))
+    task = asyncio.create_task(managed.manager.featureInstall("decisions-openai", managed.service.instance_id, "request-one"))
     await asyncio.wait_for(entered.wait(), 2)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -677,12 +677,12 @@ async def test_cancelled_feature_qualification_records_interruption_without_rest
 @pytest.mark.parametrize("scenario", ["compatible", "version-conflict", "missing-dependency", "inactive-condition", "inactive-extra", "transitive-extra-conflict"])
 def test_real_dependency_metadata_probe_checks_constraints_and_propagated_extras_without_package_imports(monkeypatch, capsys, scenario):
     rows = {
-        "amplifier-unified": SimpleNamespace(metadata={"Name": "amplifier-unified"}, version="1.0.0", requires=["native_fixture[vision]>=1; extra == 'native-desktop'"]),
+        "amplifier-unified": SimpleNamespace(metadata={"Name": "amplifier-unified"}, version="1.0.0", requires=["native_fixture[vision]>=1; extra == 'decisions-openai'"]),
         "native_fixture": SimpleNamespace(metadata={"Name": "native_fixture"}, version="1.2.0", requires=["transitive_fixture[codec]>=1; extra == 'vision'"]),
         "transitive_fixture": SimpleNamespace(metadata={"Name": "transitive_fixture"}, version="1.1.0", requires=["codec_fixture>=1,<2; extra == 'codec'"]),
         "codec_fixture": SimpleNamespace(metadata={"Name": "codec_fixture"}, version="1.5.0", requires=None),
     }
-    extras = ["native-desktop"]
+    extras = ["decisions-openai"]
     if scenario == "version-conflict":
         rows["native_fixture"].version = "0.9.0"
     elif scenario == "missing-dependency":
@@ -727,7 +727,7 @@ async def test_feature_qualification_rejects_dependency_probe_conflict_before_va
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(app_updates, "process", conflict)
-    await managed.manager.command("featureInstall", {"feature": "native-desktop", "hostInstanceId": managed.service.instance_id}, "request-one")
+    await managed.manager.command("featureInstall", {"feature": "decisions-openai", "hostInstanceId": managed.service.instance_id}, "request-one")
     assert len(dependency_calls) == 1
     assert app_updates.components.installed_graph() == BASELINE
     assert app_updates.components.read_graph.return_value == CANDIDATE
@@ -766,8 +766,8 @@ async def test_feature_activation_rechecks_host_after_awaited_candidate_graph(ma
 def restart_target():
     return {"version": HOST_APP["version"], "revision": REVISION, "attemptId": "e" * 32,
             "sourceInstanceId": "old-process", "dependencyDigest": "f" * 64,
-            "featureSelection": {"kind": "add-feature", "feature": "native-desktop", "requestId": "request-one",
-                                 "hostApp": copy.deepcopy(HOST_APP), "baselineExtras": ["tui"], "extras": ["native-desktop", "tui"]}}
+            "featureSelection": {"kind": "add-feature", "feature": "decisions-openai", "requestId": "request-one",
+                                 "hostApp": copy.deepcopy(HOST_APP), "baselineExtras": ["tui"], "extras": ["decisions-openai", "tui"]}}
 
 
 def test_restart_marker_accepts_valid_feature_and_ordinary_update_shapes():
@@ -807,7 +807,7 @@ async def test_malformed_feature_restart_marker_is_retired_on_startup_without_cr
     elif malformed == "host-app-revision":
         selected["hostApp"]["revision"] = "d" * 40
     elif malformed == "extras":
-        selected["extras"] = ["native-desktop"]
+        selected["extras"] = ["decisions-openai"]
     elif malformed == "digest-missing":
         target.pop("dependencyDigest")
     else:

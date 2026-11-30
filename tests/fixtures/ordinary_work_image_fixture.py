@@ -30,17 +30,17 @@ from test_tool_image_consumer_join import FiniteSourceHost
 # These expectations describe the offline Work fixture, not media admission.
 WORK_TOOLS = (
     "tool-transcript", "tool-skills", "tool-bash", "tool-exec", "tool-web",
-    "tool-ui-use", "tool-filesystem", "tool-apply-patch", "tool-search",
-    "tool-delegate", "tool-image", "tool-computer-use",
+    "tool-filesystem", "tool-apply-patch", "tool-search",
+    "tool-delegate", "tool-image",
     "tool-context-intelligence-transcript", "tool-mode",
     "tool-context-intelligence-set-filters",
 )
 WORK_HOOKS = (
-    "hook-computer-use", "hooks-mode", "hooks-approval",
+    "hooks-mode", "hooks-approval",
     "hook-context-intelligence", "hooks-routing",
 )
 WORK_AGENTS = {
-    "computer-use:computer-operator", "context-intelligence:graph-analyst",
+    "context-intelligence:graph-analyst",
     "context-intelligence:session-navigator", "context-intelligence:server-data-ops",
 }
 
@@ -86,15 +86,7 @@ async def compose_work(tmp_path, monkeypatch, *, actual_provider=False,
         if key.startswith(("AMPLIFIER_CONTEXT_INTELLIGENCE_", "AMPLIFIER_COMPUTER_")) or key in {"DISPLAY", "WAYLAND_DISPLAY"}:
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("AMPLIFIER_CONTEXT_INTELLIGENCE_BASE_PATH", str(tmp_path / "shared" / "projects"))
-    # An empty PATH does not disable Quartz on macOS. Replace only hardware
-    # discovery, never a mounted Work module or the file/media execution path.
-    import amplifier_module_tool_computer_use as computer
-    from amplifier_module_tool_computer_use.registry import NoBackendAvailable
-    def no_desktop(*args, **kwargs):
-        raise NoBackendAvailable([("offline-fixture", "No desktop target")])
-    monkeypatch.setattr(computer, "select_backend", no_desktop)
-    # No remaining local desktop/SSH probes can invoke installed native binaries.
-    monkeypatch.setenv("PATH", str(tmp_path / "no-executables"))
+    # No desktop controller is installed by the host.
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
     monkeypatch.chdir(workspace)
@@ -131,7 +123,7 @@ async def compose_work(tmp_path, monkeypatch, *, actual_provider=False,
     assert {row["module"] for row in plan["tools"]} == set(WORK_TOOLS)
     assert {row["module"] for row in plan["hooks"]} == set(WORK_HOOKS)
     assert set(plan["agents"]) == WORK_AGENTS
-    assert len(config.app_bundles) == 5
+    assert len(config.app_bundles) == 4
     assert next(row for row in plan["tools"] if row["module"] == "tool-web")["config"]["working_dir"] == str(workspace)
     return bundle, plan, roots
 
@@ -258,13 +250,7 @@ async def work_root(tmp_path, monkeypatch, provider, *, store=None, post=None, d
             worker.session, worker.runtime = session, runtime
             worker.bridge = app_bridge
             worker.telemetry = ExecutionEvents(session.session_id, emitted.append)
-            ui_tool = coordinator.get("tools", "ui_use")
-            assert type(ui_tool).__name__ == "WorkCheckedTool"
             assert not coordinator.get_capability("web.media.adapters")
-            worker.computer_episodes.install(coordinator, lambda: None)
-            # The sponsor runs inside the issued Work body, never as an
-            # unrecorded raw replacement of a pending Work edge.
-            assert coordinator.get("tools", "ui_use") is ui_tool
             coordinator.register_capability("live.checkpoint", checkpoint)
             worker.install_collaboration_checkpoint(coordinator)
             worker.install_activity(coordinator)
@@ -284,7 +270,6 @@ async def work_root(tmp_path, monkeypatch, provider, *, store=None, post=None, d
                     worker.install_activity(coordinator)
                     worker.install_collaboration_checkpoint(coordinator)
                     await install_app_access(coordinator, app_bridge, execution_role="root")
-                    worker.computer_episodes.install(coordinator, lambda: None)
                     await media.flush_adapters(coordinator)
                     return result
             host = ObserverSourceHost(coordinator)

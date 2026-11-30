@@ -26,7 +26,7 @@ facts={"ok":False,"stage":"imports","isolated":bool(sys.flags.isolated),"pythonV
 try:
  from pathlib import Path
  extras=sys.argv[1:]
- assert len(extras)==len(set(extras)) and all(extra in {"native-desktop","tui","managed-browser","decisions-openai","decisions-azure","decisions-jev","decisions-local"} for extra in extras)
+ assert len(extras)==len(set(extras)) and all(extra in {"tui","decisions-openai","decisions-azure","decisions-jev","decisions-local"} for extra in extras)
  import amplifier_web
  from amplifier_web import __version__
  from amplifier_web.server import create_app
@@ -38,8 +38,6 @@ try:
  facts["stage"]="assets"
  facts["frontendPresent"]=(p/"static/index.html").is_file()
  assert facts["frontendPresent"]
- from amplifier_ui_use.browser import observation_for
- assert callable(observation_for)
  facts["stage"]="login"
  if sys.platform=="win32":
   from amplifier_web.browser_entry import current_owner_sid
@@ -48,11 +46,6 @@ try:
   import pam
   facts["loginAvailable"]=callable(pam.authenticate)
  assert facts["loginAvailable"]
- if "native-desktop" in extras:
-  facts["stage"]="capabilities"
-  from amplifier_module_tool_computer_use import foreground
-  assert Path(foreground.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
-  assert callable(foreground.local_observer) and issubclass(foreground.ForegroundUnavailable,RuntimeError)
  if "tui" in extras:
   import os
   from amplifier_tui.connected import main
@@ -61,11 +54,6 @@ try:
   binary=executable(None)
   assert callable(main) and binary.is_relative_to(Path(sys.prefix).resolve())
   assert binary.is_file() and os.access(binary,os.X_OK)
- if "managed-browser" in extras:
-  from playwright.sync_api import sync_playwright
-  with sync_playwright() as driver:
-   binary=Path(driver.chromium.executable_path)
-   assert binary.is_file() and os.access(binary,os.X_OK)
  for extra,module in {"decisions-openai":"amplifier_module_provider_openai.decisions", "decisions-azure":"amplifier_module_provider_azure_openai.decisions", "decisions-jev":"amplifier_module_provider_jev.catalog", "decisions-local":"amplifier_module_provider_local_decisions.catalog"}.items():
   if extra in extras:
    import importlib
@@ -187,49 +175,10 @@ def git_environment():
     from .reset import repository_environment
     return repository_environment()
 
-def browser_process_options(manager, extras):
-    if 'managed-browser' not in extras:
-        return {}
-    from .app_features import managed_browser_cache
-    return {'env': {**os.environ, 'PLAYWRIGHT_BROWSERS_PATH': str(managed_browser_cache(manager.home))}}
 
 
-async def prepare_browser(manager, python, extras):
-    """Download this package's browser into this app's cache; install no OS packages."""
-    if 'managed-browser' not in extras:
-        return
-    from .app_features import managed_browser_cache, _managed_browser_path
-    managed_browser_cache(manager.home).mkdir(parents=True, exist_ok=True, mode=0o700)
-    await manager.diagnostics.run('managed-browser-install', process, python, '-I', '-m',
-        'playwright', 'install', 'chromium', **browser_process_options(manager, extras), timeout=900)
-    receipt = await qualify_browser(manager, python)
-    _managed_browser_path.cache_clear()
-    return receipt
 
 
-async def qualify_browser(manager, python):
-    probe = '''import asyncio,json
-from amplifier_web.app_features import qualify_managed_browser
-print(json.dumps(asyncio.run(asyncio.wait_for(qualify_managed_browser(),timeout=12))))
-'''
-    try:
-        output = await manager.diagnostics.run('managed-browser-probe', process, python, '-I', '-c', probe,
-            **browser_process_options(manager, ['managed-browser']), timeout=15)
-        receipt = json.loads(output)
-        if (not isinstance(receipt, dict) or receipt.get('blankLaunchVerified') is not True
-                or receipt.get('selection') not in {'configured', 'owned'}
-                or not all(isinstance(receipt.get(key), str) and Path(receipt[key]).is_absolute()
-                           for key in ('ownedExecutable', 'selectedExecutable'))
-                or not isinstance(receipt.get('launchArgs'), list)
-                or not all(isinstance(arg, str) for arg in receipt['launchArgs'])):
-            raise ValueError('Invalid browser qualification receipt.')
-        manager.diagnostics.browser_qualified()
-        return receipt
-    except (OSError, RuntimeError, TimeoutError, ValueError, TypeError) as error:
-        raise ValueError('The browser could not start in this service. Inspect the managed-browser-probe '
-            'diagnostic; the service owner may need to provide operating-system libraries or fix the '
-            'configured browser executable/launch settings. You can connect an existing browser instead. '
-            'No operating-system packages were installed.') from error
 
 def validated_extras(extras):
     if (not isinstance(extras,list) or
@@ -418,8 +367,7 @@ async def _stage(manager, *, selected=None, extras):
             delivery=selected['hostApp']['delivery'] if selected else None)
     await manager.diagnostics.run('candidate-install',process,uv,'tool','install','--force',*resolution_args,install_requirement(revision,extras,artifact),env=env,timeout=900)
     python=folder/'tools/amplifier-unified'/('Scripts/python.exe' if os.name=='nt' else 'bin/python')
-    browser_receipt = await prepare_browser(manager, python, extras)
-    output=await manager.diagnostics.run('candidate-probe',process,python,'-I','-c',PROBE,*extras,**browser_process_options(manager, extras),timeout=30)
+    output=await manager.diagnostics.run('candidate-probe',process,python,'-I','-c',PROBE,*extras,timeout=30)
     installed=verified_version(manager,output,release['latest'],'candidate-version')
     graph=await manager.diagnostics.run('candidate-components',components.read_graph,process,python,
         **({'artifact': artifact} if artifact is not None else {}))
@@ -446,7 +394,7 @@ async def _stage(manager, *, selected=None, extras):
     if artifact is not None:
         from .application_generations import bootstrap_identity
         artifact_proof = {'artifact': artifact, 'installation': bootstrap_identity(python.parent.parent)}
-    manager.diagnostics.sync('candidate-record',write_private,folder/'validated.json',json.dumps({'revision':revision,'version':installed,'hostVersion':__version__,'attemptId':manager.diagnostics.state['attemptId'],'extras':extras,'generation':generation,'componentGraph':graph,'componentDigest':components.digest(graph),'hostGraph':host_graph,'hostDigest':components.digest(host_graph),'retainedWorker':worker_selection,'retainedWorkerResult':worker_readiness,**artifact_proof,**({'managedBrowser':browser_receipt} if browser_receipt else {}),**({'featureSelection':selected} if selected else {})}))
+    manager.diagnostics.sync('candidate-record',write_private,folder/'validated.json',json.dumps({'revision':revision,'version':installed,'hostVersion':__version__,'attemptId':manager.diagnostics.state['attemptId'],'extras':extras,'generation':generation,'componentGraph':graph,'componentDigest':components.digest(graph),'hostGraph':host_graph,'hostDigest':components.digest(host_graph),'retainedWorker':worker_selection,'retainedWorkerResult':worker_readiness,**artifact_proof,**({'featureSelection':selected} if selected else {})}))
     manager.diagnostics.clear_failure()
     manager.diagnostics.record('stage','succeeded',observedVersion=installed)
     intent = manager.service.state['updates'].get('applicationIntent')
@@ -753,10 +701,6 @@ async def _activate(manager, *, force=None, holds=None):
         # host staged this app. Recheck under the existing lifecycle owner.
         await manager.diagnostics.run('candidate-worker-start', app_worker_qualification.qualify,
             manager.home, helper_python, folder, worker_selection)
-    if 'managed-browser' in extras:
-        current_browser = await qualify_browser(manager, helper_python)
-        if current_browser != validated.get('managedBrowser'):
-            raise ValueError('The selected browser executable or launch settings changed after qualification; prepare the update again.')
     if force is not None:
         if not can_promote:
             raise ValueError('Force restart requires a qualified immutable application generation. Wait for work to finish on this installation.')
@@ -885,7 +829,7 @@ async def _activate(manager, *, force=None, holds=None):
             # The serving interpreter may belong to an older active generation.
             # uv replaced the public bootstrap, so verify that actual destination.
             installed_python = bootstrap / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
-        output=await manager.diagnostics.run('replacement-probe',process,installed_python,'-I','-c',PROBE,*extras,**browser_process_options(manager, extras),timeout=30)
+        output=await manager.diagnostics.run('replacement-probe',process,installed_python,'-I','-c',PROBE,*extras,timeout=30)
         installed=verified_version(manager,output,validated['version'],'replacement-version')
         if graph is not None:
             replacement_graph=await manager.diagnostics.run('replacement-components',components.read_graph,process,installed_python,
@@ -979,7 +923,7 @@ async def restore_promoted_application(manager, promoted, recovery, bootstrap):
     python = recovery['python']
     extras = recovery['extras']
     output = await manager.diagnostics.run('replacement-previous-probe', process,
-        python, '-I', '-c', PROBE, *extras, **browser_process_options(manager, extras), timeout=30)
+        python, '-I', '-c', PROBE, *extras,  timeout=30)
     report = probe_record(output)
     if (not report or report.get('ok') is not True or report.get('stage') != 'complete'
             or report.get('isolated') is not True or report.get('packageInEnvironment') is not True):

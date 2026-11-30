@@ -67,7 +67,7 @@ def fake_install(monkeypatch, *, fail=False, probe_fail=False):
     return calls
 
 
-@pytest.mark.parametrize("extras", [[], ["decisions-openai"], ["managed-browser"]])
+@pytest.mark.parametrize("extras", [[], ["decisions-openai"], ["decisions-jev"]])
 @pytest.mark.parametrize("malformed_metadata", [False, True])
 def test_reset_preserves_installed_optional_features(repair_tree, monkeypatch, extras, malformed_metadata):
     home, tool, bins = repair_tree
@@ -78,13 +78,13 @@ def test_reset_preserves_installed_optional_features(repair_tree, monkeypatch, e
         broken.mkdir(parents=True)
         (broken / "METADATA").write_text("Metadata-Version: 2.1\nVersion: 1.0\n")
     if extras:
-        names = ("playwright",) if extras == ["managed-browser"] else (
+        names = ("amplifier-lib-decisions", "amplifier-module-provider-jev") if extras == ["decisions-jev"] else (
             "amplifier-lib-decisions", "amplifier-module-provider-openai")
         for name in names:
             info = sites / (name.replace("-", "_") + "-1.0.dist-info")
             info.mkdir(parents=True)
             (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n")
-            if name.endswith("provider-openai"):
+            if name.endswith(("provider-openai", "provider-jev")):
                 (info / "entry_points.txt").write_text("[amplifier.decision_backends]\nfixture = unused:backend\n")
     calls = fake_install(monkeypatch)
     probes = []
@@ -93,7 +93,7 @@ def test_reset_preserves_installed_optional_features(repair_tree, monkeypatch, e
     install = next(call for call in calls if call[:3] == ("uv", "tool", "install"))
     assert install[-1] == ("amplifier-unified[" + ",".join(extras) + "] @ trusted.whl" if extras else "trusted.whl")
     assert "--from" not in install
-    expected_env = {"PLAYWRIGHT_BROWSERS_PATH": str(home / "browsers")} if "managed-browser" in extras else {}
+    expected_env = {}
     assert probes == [(extras, expected_env)]
 
 
@@ -101,7 +101,7 @@ def test_reset_preserves_installed_optional_features(repair_tree, monkeypatch, e
 def test_reset_attaches_extras_to_explicit_source(repair_tree, monkeypatch, kind, tmp_path):
     home, tool, bins = repair_tree
     monkeypatch.setenv("TEST_RESET_TOOLS", str(tool))
-    monkeypatch.setattr(reset, "installed_extras", lambda prefix: ["managed-browser"])
+    monkeypatch.setattr(reset, "installed_extras", lambda prefix: ["decisions-jev"])
     if kind in ("wheel", "directory"):
         local = tmp_path / ("candidate with spaces.whl" if kind == "wheel" else "source tree")
         local.touch() if kind == "wheel" else local.mkdir()
@@ -114,10 +114,10 @@ def test_reset_attaches_extras_to_explicit_source(repair_tree, monkeypatch, kind
     reset.repair(home, "uv", tool, bins, source, {}, None, True)
     install = next(call for call in calls if call[:3] == ("uv", "tool", "install"))
     assert install == ("uv", "tool", "install", "--force", "--python", "3.13",
-                       "amplifier-unified[managed-browser] @ " + origin)
+                       "amplifier-unified[decisions-jev] @ " + origin)
 
 
-@pytest.mark.parametrize("discovered", [[], ["managed-browser"], ["decisions-openai", "managed-browser"]])
+@pytest.mark.parametrize("discovered", [[], ["decisions-jev"], ["decisions-openai", "decisions-jev"]])
 @pytest.mark.parametrize("explicit", [[], ["decisions-openai"]])
 def test_reset_combines_named_source_and_discovered_extras(repair_tree, monkeypatch, discovered, explicit):
     home, tool, bins = repair_tree
@@ -134,7 +134,7 @@ def test_reset_combines_named_source_and_discovered_extras(repair_tree, monkeypa
     expected = "amplifier-unified" + ("[" + ",".join(selected) + "]" if selected else "") + " @ " + origin
     assert install[-1] == expected
     assert "--from" not in install
-    assert probes == [(selected, {"PLAYWRIGHT_BROWSERS_PATH": str(home / "browsers")} if "managed-browser" in selected else {})]
+    assert probes == [(selected, {})]
 
 
 def test_verify_passes_preserved_extras_to_probe(monkeypatch, tmp_path):
@@ -303,7 +303,7 @@ def test_real_uv_repairs_modified_packages_and_missing_dependencies(tmp_path, pr
         "amplifier_web/host/config.py": "from pathlib import Path\ndef app_home(): return Path.home() / '.amplifier-unified'\n",
         "amplifier_web/installation_health.py": "import json\ndef doctor(home): return {'ok': True}\nasync def status(home, wait=0): return {'ok': False, 'service': 'stopped'}\ndef display(result, **kw): print(json.dumps(result))\n",
         "amplifier_web/app_updates.py": "PROBE = \"import reset_fixture_dependency; assert reset_fixture_dependency.VALUE == 'fresh'\"\n",
-    }, [f"{dep_name.replace("_", "-")} @ {dep.as_uri()}" + ('; extra == "managed-browser"' if preserve_extra else "")], extras=["managed-browser"] if preserve_extra else [])
+    }, [f"{dep_name.replace("_", "-")} @ {dep.as_uri()}" + ('; extra == "decisions-jev"' if preserve_extra else "")], extras=["decisions-jev"] if preserve_extra else [])
     # uv tool deliberately ignores virtualenv interpreters while resolving 3.13.
     # Keep the already-running standalone Python discoverable after HOME changes.
     interpreter_bin = str(Path(sys._base_executable).resolve().parent)
@@ -312,7 +312,7 @@ def test_real_uv_repairs_modified_packages_and_missing_dependencies(tmp_path, pr
            "AMPLIFIER_WEB_HOME": str(tmp_path / "data")}
     for key in ("AMPLIFIER_SOURCE_STORE", "PYTHONPATH"):
         env.pop(key, None)
-    installed = subprocess.run([uv, "tool", "install", "--no-cache", "--python", "3.13", str(app) + ("[managed-browser]" if preserve_extra else "")], env=env, capture_output=True, text=True)
+    installed = subprocess.run([uv, "tool", "install", "--no-cache", "--python", "3.13", str(app) + ("[decisions-jev]" if preserve_extra else "")], env=env, capture_output=True, text=True)
     assert installed.returncode == 0, installed.stdout + installed.stderr
     prefix = tmp_path / "tools/amplifier-unified"
     sites = next(prefix.glob("lib/python*/site-packages"))
@@ -325,7 +325,7 @@ def test_real_uv_repairs_modified_packages_and_missing_dependencies(tmp_path, pr
     (data / "updates").mkdir(parents=True)
     (data / "updates/application-active.json").write_text("broken receipt")
     (data / "keep").write_text("history sentinel")
-    source = "amplifier-unified" + ("[managed-browser]" if preserve_extra else "") + " @ " + app.as_uri() if named_source else str(app)
+    source = "amplifier-unified" + ("[decisions-jev]" if preserve_extra else "") + " @ " + app.as_uri() if named_source else str(app)
     result = subprocess.run([str(tmp_path / "bin/amplifier-unified"), "reset", "--yes", "--no-start", "--source", source], env=env, capture_output=True, text=True, timeout=180)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Unified is ready." not in result.stdout

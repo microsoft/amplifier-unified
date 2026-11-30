@@ -36,16 +36,12 @@ BUILD_PACKAGES = {
     "hatchling": "1.32.4", "packaging": "26.3", "pathspec": "1.1.1",
     "pluggy": "1.6.0", "tomlkit": "0.15.2", "trove-classifiers": "2026.9.21.13",
 }
-# These are the five accepted production sources, not whatever VCS entries a
+# These are the selected production sources, not whatever VCS entries a
 # supplied lock happens to contain. Only Context Intelligence activates an extra.
 GIT_SOURCES = {
     "amplifier-bundle-context-intelligence": {
         "url": "https://github.com/microsoft/amplifier-bundle-context-intelligence",
         "commit": "a80ce69d0e96e9a343501f238dcd867350dd9aa2", "subdirectory": "", "extra": "client",
-    },
-    "amplifier-bundle-ui-use": {
-        "url": "https://github.com/microsoft/amplifier-bundle-ui-use",
-        "commit": "5e3b08b8e06a6095314200476d387508ddb32f67", "subdirectory": "", "extra": "",
     },
     "amplifier-foundation": {
         "url": "https://github.com/microsoft/amplifier-foundation",
@@ -276,9 +272,9 @@ def frozen_selection(lock_raw: bytes, requirements_raw: bytes) -> tuple[dict, di
                     or item.get("source") != {"registry": "https://pypi.org/simple"}):
                 raise ValueError("Frozen registry version/source mismatch.")
         expected[name] = item["version"]
-    if (len(expected) != 65 or not GIT_SOURCES.keys() <= expected.keys()
+    if (len(expected) != 64 or not GIT_SOURCES.keys() <= expected.keys()
             or expected.get("uv") != "0.13.4"):
-        raise ValueError("Expected exactly 64 production dependencies plus the app.")
+        raise ValueError("Expected exactly 63 production dependencies plus the app.")
     for name, version in BUILD_PACKAGES.items():
         item = locked.get(name, {})
         if item.get("version") != version or item.get("source") != {"registry": "https://pypi.org/simple"}:
@@ -489,7 +485,7 @@ def audit_source(payload: Path, distributions=None) -> None:
             raise ValueError("Duplicate installed distribution.")
         installed[name] = distribution
     if {name: item.version for name, item in installed.items()} != spec["expected"]:
-        raise ValueError("Installed distribution set/versions differ from the 65 production inputs.")
+        raise ValueError("Installed distribution set/versions differ from the 64 production inputs.")
     for name, distribution in installed.items():
         direct_raw = distribution.read_text("direct_url.json")
         if name not in GIT_SOURCES:

@@ -9,7 +9,6 @@ from configuration_admin import authorized_admin
 
 from amplifier_web.builtin_behaviors import (
     APPENDED_DEFAULTS,
-    COMPUTER_USE_BEHAVIOR_URI,
     CONTEXT_INTELLIGENCE_BEHAVIOR_URI,
     DEFAULT_BEHAVIORS,
     IMAGEGEN_BEHAVIOR_URI,
@@ -26,7 +25,6 @@ from amplifier_web.host.config import load_config
 EXPECTED_DEFAULTS = (
     SHELL_BEHAVIOR_URI,
     IMAGEGEN_BEHAVIOR_URI,
-    COMPUTER_USE_BEHAVIOR_URI,
     CONTEXT_INTELLIGENCE_BEHAVIOR_URI,
     ROUTING_BEHAVIOR_URI,
 )
@@ -41,7 +39,7 @@ def test_default_is_visible_without_writing_settings(tmp_path):
     rows = BundleManager.entries(config.settings)
     assert [row["uri"] for row in rows] == list(EXPECTED_DEFAULTS)
     assert [row["name"] for row in rows] == [
-        "Unified shell", "Image generation", "Computer use",
+        "Unified shell", "Image generation",
         "Context intelligence", "Model routing",
     ]
     assert all(row["enabled"] for row in rows)
@@ -50,7 +48,7 @@ def test_default_is_visible_without_writing_settings(tmp_path):
 
 
 @pytest.mark.parametrize("explicit", [[], ["chosen"], [SHELL_BEHAVIOR_URI, "chosen"]])
-def test_existing_lists_append_four_defaults_but_not_shell(explicit):
+def test_existing_lists_append_three_defaults_but_not_shell(explicit):
     settings = {"bundle": {"app": explicit}}
     before = copy.deepcopy(settings)
     assert app_behaviors(settings) == [*explicit, *EXPECTED_APPENDED_DEFAULTS]
@@ -265,3 +263,11 @@ async def test_default_toggle_uses_shared_action_path(tmp_path, origin, uri):
         assert next(row for row in app.state["bundles"] if row["uri"] == uri)["enabled"] is False
     finally:
         await app.close()
+
+
+def test_saved_retired_builtin_stays_inert_without_rewriting_source():
+    from amplifier_web.builtin_behaviors import COMPUTER_USE_BEHAVIOR_URI
+    settings = {'bundle': {'app': [COMPUTER_USE_BEHAVIOR_URI.replace('@main', '@abcdef')]}}
+    before = copy.deepcopy(settings)
+    assert not any('bundle-computer-use' in uri for uri in app_behaviors(settings))
+    assert settings == before

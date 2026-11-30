@@ -15,7 +15,7 @@ from aiohttp import web
 
 from .auth import SESSION_COOKIE, valid_session
 from .deployment import write_private
-from .device_capabilities import GRANTS, action, grants, transient
+from .device_capabilities import ACTIONS, GRANTS, action, grants, transient
 from .terminal_devices import digest
 from .terminal_setup import require_safe_transport
 
@@ -164,9 +164,10 @@ class Connections:
             if row['status'] not in {'queued', 'delivered'}:
                 continue
             removed = row['deviceId'] not in registered
-            if removed or row['deadline'] <= now:
+            retired = row['action'] not in ACTIONS
+            if retired or removed or row['deadline'] <= now:
                 row.update(status='unknown' if row['status'] == 'delivered' else 'cancelled',
-                           detail='Access removed.' if removed else 'Delivery expired before a confirmed result.')
+                           detail='This control capability was retired. Use Amplifier Reach for new work; inspect any unconfirmed prior effects.' if retired else 'Access removed.' if removed else 'Delivery expired before a confirmed result.')
                 changed |= row.get('retention') != 'transient'
         if changed:
             self.save()
@@ -249,7 +250,7 @@ class Connections:
                 raise web.HTTPBadRequest(text='Invalid target description.')
             caps = target.get('capabilities')
             if (not isinstance(caps, list) or not caps or len(caps) > len(GRANTS)
-                    or any(not isinstance(c, str) or c not in device['grants'] for c in caps)
+                    or any(not isinstance(c, str) or (c not in GRANTS or c not in device['grants']) for c in caps)
                     or type(target.get('ready')) is not bool):
                 raise web.HTTPForbidden(text='The target requires access this app has not been granted.')
             clean.append({'id': identifier(target.get('id')), 'revision': identifier(target.get('revision')),
@@ -270,7 +271,7 @@ class Connections:
             ):
                 row.update(status='cancelled', detail='The selected target changed before delivery.')
                 self.save_row(row)
-        return {'status': 'connected', 'grants': device['grants'], 'heartbeatSeconds': 10}
+        return {'status': 'connected', 'grants': [grant for grant in device['grants'] if grant in GRANTS], 'heartbeatSeconds': 10}
 
     def stop(self, identity, reason='Stopped on the device.'):
         presence = self.presence.get(identity)

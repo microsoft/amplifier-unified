@@ -21,7 +21,7 @@ def definitions(schema, string):
 
 class ComputerVisual(VoiceVisual):
     action_prefix = "computer.visual"
-    permission_scope = "Explicit UI or agent snapshots for this chat in this browser, for up to 15 minutes; switching chats, disconnecting or stopping sharing ends access. Text and voice use the same permission. No automatic capture."
+    permission_scope = "Explicit UI or agent snapshots for this chat in this browser, switching chats, disconnecting or stopping sharing ends access. Text and voice use the same permission. No automatic capture."
     message_via = "chat"
 
     def __init__(self, service, client_id, session_id):
@@ -45,7 +45,7 @@ class ComputerVisual(VoiceVisual):
     def current(self, sid, call_id):
         self.active(sid, call_id)
         if not self.grant:
-            self.fail("Choose a source in Chat controls → Computer use first; no screen permission has been granted for this chat.")
+            self.fail("Choose a source in Share screen first; no screen permission has been granted for this chat.")
         return super().current(sid, call_id)
 
     def publish(self):

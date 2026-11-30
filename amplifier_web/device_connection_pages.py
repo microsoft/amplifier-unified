@@ -31,14 +31,6 @@ def page(title, content, *, script=None):
 def setup_routes(app):
     manager = app['device_connections']
 
-    async def connect(request):
-        require_safe_transport(request)
-        browser_cookie(request)
-        from .browser_entry import password_card
-        content = (ASSETS / 'web/connect.html').read_text(encoding='utf-8')
-        # On a Windows host, on the PC itself: the way to the password for a browser on another device.
-        return page('Devices & apps', content.replace('<section class="card">', password_card(request) + '<section class="card">', 1),
-                    script='connect.js')
 
     async def verify(request):
         require_safe_transport(request)
@@ -61,8 +53,8 @@ def setup_routes(app):
             return page('Connection ' + ('approved' if allowed else 'denied'),
                         '<h1>' + ('Connected' if allowed else 'Connection denied') + '</h1><p>'
                         + ('The app will finish connecting automatically. You can close this page.'
-                           if allowed else 'No new access was granted.') + '</p><a class="button" href="/connect">Devices & apps</a>')
-        access = ''.join('<li>' + html.escape(GRANTS[g]) + '</li>' for g in enrollment['grants'])
+                           if allowed else 'No new access was granted.') + '</p><a class="button" href="/">Return to Amplifier</a>')
+        access = ''.join('<li>' + html.escape(GRANTS.get(g, 'Retired access — start a new connection')) + '</li>' for g in enrollment['grants'])
         upgrading = bool(enrollment.get('upgradeDevice'))
         return page('Allow this connection?', '<p class="eyebrow">DEVICE CONNECTION</p><h1>'
             + ('Add access for this app?' if upgrading else 'Connect this app?') + '</h1>'
@@ -70,7 +62,7 @@ def setup_routes(app):
             + html.escape(row['code']) + '</div><p><strong>' + html.escape(row['name']) + '</strong> is asking to connect to <strong>'
             + html.escape(request.host) + '</strong>.</p><p class="muted">App label: '
             + html.escape(enrollment['appId']) + ' · supplied by the app</p><ul>' + access
-            + '</ul><p>You choose the browser document locally. You can stop it there or remove access here at any time.</p>'
+            + '</ul><p>This connection can check availability. Computer control is configured separately in Amplifier Reach.</p>'
             '<form method="post"><input type="hidden" name="csrf" value="' + csrf(request) + '">'
             '<button class="primary" name="decision" value="allow">' + ('Allow added access' if upgrading else 'Allow connection')
             + '</button><button name="decision" value="deny">Deny</button></form>')
@@ -95,29 +87,12 @@ def setup_routes(app):
 
     async def asset(request):
         name = request.match_info['name']
-        types = {'connect.css': 'text/css', 'connect.js': 'text/javascript', 'sample.js': 'text/javascript'}
+        types = {'connect.css': 'text/css'}
         if name not in types:
             raise web.HTTPNotFound()
         return web.Response(text=(ASSETS / 'web' / name).read_text(encoding='utf-8'), content_type=types[name])
 
-    async def download(request):
-        require_safe_transport(request)
-        browser_cookie(request)
-        stream = io.BytesIO()
-        with zipfile.ZipFile(stream, 'w', zipfile.ZIP_DEFLATED) as archive:
-            for path in sorted((ASSETS / 'extension').iterdir()):
-                if path.is_file() and path.suffix in {'.json', '.js', '.html', '.css', '.txt'}:
-                    archive.writestr('amplifier-connect/' + path.name, path.read_bytes())
-        return web.Response(body=stream.getvalue(), content_type='application/zip',
-            headers={'Content-Disposition': 'attachment; filename="amplifier-connect-preview.zip"'})
 
-    async def catalog(request):
-        browser_cookie(request)
-        manifest = json.loads((ASSETS / 'extension/manifest.json').read_text(encoding='utf-8'))
-        import base64, hashlib
-        extension_id = ''.join(chr(ord('a') + int(c, 16)) for c in hashlib.sha256(base64.b64decode(manifest['key'])).hexdigest()[:32])
-        return web.json_response({'extensionId': extension_id, 'download': '/connect/download/extension',
-                                 'referenceClient': '/connect/download/reference', 'distribution': 'development-preview'})
 
     async def reference(request):
         require_safe_transport(request)
@@ -125,22 +100,9 @@ def setup_routes(app):
         return web.Response(body=(ASSETS / 'reference_client.py').read_bytes(), content_type='text/x-python',
             headers={'Content-Disposition': 'attachment; filename="amplifier-connect.py"'})
 
-    async def sample(request):
-        return page('Connection sample', '<p class="eyebrow">BROWSER CONNECTION SAMPLE</p><h1>Save a team selection</h1>'
-            '<p>Open the Amplifier Connect extension and choose <strong>Use this tab</strong>. '
-            'Then return to Devices & apps on any connected screen to try it.</p>'
-            '<form id="sample"><label for="name">Name</label><input id="name" autocomplete="off">'
-            '<fieldset><legend>Team</legend><label><input type="radio" name="team" id="blue" value="blue"> Blue</label>'
-            '<label><input type="radio" name="team" id="green" value="green"> Green</label></fieldset>'
-            '<button id="save" class="primary">Save</button></form><p id="saved" role="status">Nothing saved yet.</p>'
-            '<p>Saved changes: <span id="count">0</span></p>', script='sample.js')
 
-    app.router.add_get('/connect', connect, allow_head=False)
     app.router.add_get('/connect/code', code, allow_head=False)
     app.router.add_get('/connect/verify', verify, allow_head=False)
     app.router.add_post('/connect/verify', verify)
     app.router.add_get('/connect/assets/{name}', asset)
-    app.router.add_get('/connect/catalog', catalog)
-    app.router.add_get('/connect/download/extension', download)
     app.router.add_get('/connect/download/reference', reference)
-    app.router.add_get('/connect/sample', sample)

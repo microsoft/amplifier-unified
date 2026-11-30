@@ -753,8 +753,6 @@ def _repair(home, uv, tool_root, bin_root, source, env, service, no_start, opera
         progress("Fresh copy installed", done=True)
         progress("Checking installed components")
         probe_env = env
-        if "managed-browser" in extras:
-            probe_env = {**env, "PLAYWRIGHT_BROWSERS_PATH": str(home / "browsers")}
         verify(prefix, probe_env, extras)
         progress("Installed components checked", done=True)
         prepare_saved_configurations(prefix, home, backup, env, moves)

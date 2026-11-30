@@ -28,13 +28,10 @@ dependencies = [
     "httpx>=0.28,<1",
     "certifi>=2025.1.31",
     "amplifier-bundle-context-intelligence[client] @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@main",
-    "amplifier-bundle-ui-use @ git+https://github.com/microsoft/amplifier-bundle-ui-use@main",
 ]
 
 [project.optional-dependencies]
 tui = ["amplifier-app-tui @ git+https://github.com/microsoft/amplifier-app-tui@main"]
-native-desktop = ["amplifier-module-tool-computer-use @ git+https://github.com/microsoft/amplifier-bundle-computer-use@main#subdirectory=modules/tool-computer-use"]
-managed-browser = ["amplifier-bundle-ui-use[browser] @ git+https://github.com/microsoft/amplifier-bundle-ui-use@main"]
 decisions-openai = ["amplifier-module-provider-openai[decisions] @ git+https://github.com/microsoft/amplifier-module-provider-openai@main"]
 decisions-azure = ["amplifier-module-provider-azure-openai[decisions] @ git+https://github.com/microsoft/amplifier-module-provider-azure-openai@main"]
 decisions-jev = ["amplifier-module-provider-jev @ git+https://github.com/microsoft/amplifier-module-provider-jev@main"]
@@ -73,6 +70,7 @@ exclude = [
 ]
 
 [tool.hatch.build.targets.wheel.force-include]
+"components/reach.source.json" = "amplifier_web/component_delivery/reach.json"
 "components/shell-sdk.source.json" = "amplifier_web/component_delivery/shell-sdk.json"
 "components/status-emitter.source.json" = "amplifier_web/component_delivery/status-emitter.json"
 "amplifier_web/status_protocol/LICENSE" = "amplifier_web/component_delivery/status-emitter-LICENSE"
@@ -166,8 +164,6 @@ work-media = [
     "amplifier-module-tool-bash @ git+https://github.com/microsoft/amplifier-module-tool-bash@3ca72d04386d2035a4a0f163f1421fa39be8e02e",
     "amplifier-module-tool-web @ git+https://github.com/microsoft/amplifier-module-tool-web@2a58cf71f6f941f5b5ef28d59564f5d47af5f294",
     "amplifier-module-tool-search @ git+https://github.com/microsoft/amplifier-module-tool-search@ccd11795f6bb47853cfd1761b126f3b40d95a517",
-    "amplifier-module-tool-computer-use @ git+https://github.com/microsoft/amplifier-bundle-computer-use@main#subdirectory=modules/tool-computer-use",
-    "amplifier-module-hook-computer-use @ git+https://github.com/microsoft/amplifier-bundle-computer-use@main#subdirectory=modules/hook-computer-use",
     "amplifier-module-tool-context-intelligence-transcript @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@main#subdirectory=modules/tool-context-intelligence-transcript",
     "amplifier-module-tool-context-intelligence-set-filters @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@main#subdirectory=modules/tool-context-intelligence-set-filters",
     "amplifier-module-tool-mode @ git+https://github.com/microsoft/amplifier-bundle-modes@a29ebceb72f02f4340290346d5a4fe0cf486dfec#subdirectory=modules/tool-mode",

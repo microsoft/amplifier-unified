@@ -202,10 +202,10 @@ def test_resolver_cannot_reintroduce_an_override_for_an_owned_sibling():
 
 
 @pytest.mark.parametrize('default_source', [
-    source(repo='desktop', module='tool-computer-use'),
-    '/default/modules/tool-computer-use',
-    'file:///default/modules/tool-computer-use',
-    './modules/tool-computer-use',
+    source(repo='desktop', module='tool-fixture-capability'),
+    '/default/modules/tool-fixture-capability',
+    'file:///default/modules/tool-fixture-capability',
+    './modules/tool-fixture-capability',
 ])
 def test_defaults_do_not_own_unrelated_root_or_late_child_sources(tmp_path, default_source):
     from amplifier_foundation import Bundle
@@ -227,14 +227,14 @@ def test_defaults_do_not_own_unrelated_root_or_late_child_sources(tmp_path, defa
         agents={'worker': {'providers': [row('provider-agent', 'agent-provider-pin')],
                            'tools': [row('tool-agent', 'agent-tool-pin')]}})
     extra = Bundle(name='desktop', base_path=tmp_path / 'default',
-                   tools=[{'module': 'tool-computer-use', 'source': default_source}])
+                   tools=[{'module': 'tool-fixture-capability', 'source': default_source}])
     original = root.to_mount_plan()
     base, behavior = capability_defaults(root, extra, {})
     policy = HostComponents()
     policy.select_defaults(behavior, base, {})
     result = policy.apply(compose_bundles(base, behavior))
     assert [row for row in declarations(result.to_mount_plan())
-            if row['module'] != 'tool-computer-use'] == list(declarations(original))
+            if row['module'] != 'tool-fixture-capability'] == list(declarations(original))
     assert policy.normalize(original) == original
     assert root.to_mount_plan() == original
     for item in declarations(original):
@@ -256,7 +256,7 @@ def test_defaults_do_not_own_unrelated_root_or_late_child_sources(tmp_path, defa
 @pytest.mark.parametrize('nested', [False, True])
 def test_default_collision_pin_survives_removed_duplicate_and_nested_specialist(nested):
     from amplifier_foundation import Bundle
-    module = 'tool-computer-use'
+    module = 'tool-fixture-capability'
     chosen = source(repo='desktop', ref='explicit', module=module)
     default = source(repo='desktop', ref='main', module=module)
     root = Bundle(name='root', tools=[{'module': module, 'source': chosen,
@@ -290,29 +290,29 @@ def test_default_repository_collision_preserves_base_pin_and_aligns_default(sect
     elif section == 'agents':
         plan = {'agents': {'existing': {'tools': [pinned]}}}
     root = Bundle(name='root', **plan)
-    extra = Bundle(name='desktop', tools=[{'module': 'tool-computer-use', 'source': source(
-        repo='desktop', ref='main', module='tool-computer-use')}])
+    extra = Bundle(name='desktop', tools=[{'module': 'tool-fixture-capability', 'source': source(
+        repo='desktop', ref='main', module='tool-fixture-capability')}])
     base, behavior = capability_defaults(root, extra, {})
     policy = HostComponents()
     policy.select_defaults(behavior, base, {})
     result = policy.apply(compose_bundles(base, behavior))
-    added = next(row for row in result.tools if row['module'] == 'tool-computer-use')
-    assert added['source'] == source(repo='desktop', ref='explicit', module='tool-computer-use')
+    added = next(row for row in result.tools if row['module'] == 'tool-fixture-capability')
+    assert added['source'] == source(repo='desktop', ref='explicit', module='tool-fixture-capability')
     assert policy.source('tool-late', source(repo='desktop', ref='main', module='tool-late')) == (
         source(repo='desktop', ref='explicit', module='tool-late'))
     assert policy.normalize(root.to_mount_plan()) == root.to_mount_plan()
 
 
 @pytest.mark.parametrize('chosen', [
-    source(repo='desktop-fork', ref='explicit', module='tool-computer-use'),
-    '/chosen/modules/tool-computer-use',
-    'file:///chosen/modules/tool-computer-use',
-    './modules/tool-computer-use',
+    source(repo='desktop-fork', ref='explicit', module='tool-fixture-capability'),
+    '/chosen/modules/tool-fixture-capability',
+    'file:///chosen/modules/tool-fixture-capability',
+    './modules/tool-fixture-capability',
     'package-source',
 ])
 def test_default_module_collision_preserves_git_and_non_git_base_pins(tmp_path, chosen):
     from amplifier_foundation import Bundle
-    module = 'tool-computer-use'
+    module = 'tool-fixture-capability'
     root = Bundle(name='root', base_path=tmp_path / 'root',
                   tools=[{'module': module, 'source': chosen}])
     extra = Bundle(name='desktop', base_path=tmp_path / 'default',
@@ -328,7 +328,7 @@ def test_default_module_collision_preserves_git_and_non_git_base_pins(tmp_path, 
 
 def test_default_collisions_use_effective_sources_without_owning_unrelated_overrides():
     from amplifier_foundation import Bundle
-    module = 'tool-computer-use'
+    module = 'tool-fixture-capability'
     chosen = source(repo='configured-desktop', ref='explicit', module=module)
     root = Bundle(name='root', tools=[
         {'module': 'tool-sibling', 'source': source(

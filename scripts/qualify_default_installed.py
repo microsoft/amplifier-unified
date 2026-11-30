@@ -40,18 +40,6 @@ GUEST = Path('/opt/defaults')
 LABEL = 'org.amplifier.default-installed'
 SUITES = ('test_default_behaviors_integration.py', 'test_default_runtime_safety.py',
           'test_default_mount_runtime.py', 'test_default_routing_runtime.py')
-DESKTOP_CASES = {
-    'preserved-22': {
-        'test_expanded_desktop_restriction_survives_child_alias': 8,
-        'test_resume_preserves_saved_desktop_ceiling_and_history': 6,
-        'test_runtime_desktop_ceiling_controls': 4,
-        'test_runtime_inherited_desktop_ceiling_survives_representation': 4,
-    },
-    'remote-defaults': {
-        'test_runtime_remote_implicit_restriction_cannot_be_disabled_by_child': 2,
-        'test_runtime_remote_explicit_write_opt_in_control': 1,
-    },
-}
 ROOT_GUEST_CASES = (
     'test_lost_response_repeated_identity_and_fresh_observer_do_not_replay',
     'test_cancel_is_prompt_and_terminal_requires_actual_exit',
@@ -68,11 +56,11 @@ FIXED_CASES = {
 }
 
 
-def selected_stage(desktop_safety=False, root_guest=False, installed_pwa=False):
-    require(sum(map(bool, (desktop_safety, root_guest, installed_pwa))) <= 1,
+def selected_stage(root_guest=False, installed_pwa=False):
+    require(sum(map(bool, (root_guest, installed_pwa))) <= 1,
             'Select only one fixed qualification stage')
     return ('root-guest' if root_guest else 'installed-pwa' if installed_pwa
-            else 'desktop-safety' if desktop_safety else 'ic13')
+            else 'ic13')
 
 
 def client_helpers():
@@ -636,7 +624,7 @@ def guest_prepare():
     download(data['core'], core)
     wheels = sorted((GUEST / 'wheels').glob('*.whl'))
     stage = identity.get('stage', 'ic13')
-    require(stage in ('ic13', 'desktop-safety', *FIXED_CASES), 'Unknown fixed stage')
+    require(stage in ('ic13', *FIXED_CASES), 'Unknown fixed stage')
     original_wheels = wheel_archive_hashes(wheels, GUEST / 'evidence') if stage in FIXED_CASES else None
     wheel_directory = (verify_wheel_directory(GUEST / 'wheels', original_wheels, GUEST / 'evidence')
                        if stage in FIXED_CASES else None)
@@ -731,49 +719,8 @@ def guest_attest():
         save(before, snapshot)
 
 
-def desktop_result(path, group, exit_code):
-    """Count the fixed safety discriminators separately, retaining failed cases."""
-    expected = DESKTOP_CASES[group]
-    root = ET.parse(path).getroot()
-    cases = list(root.iter('testcase'))
-    rows, counts, identities = [], {}, set()
-    for case in cases:
-        name = case.get('name', '')
-        function = name.split('[', 1)[0]
-        require(case.get('classname') == 'tests.test_default_desktop_safety'
-                and function in expected and name not in identities, 'Unexpected or duplicate desktop selector')
-        identities.add(name)
-        counts[function] = counts.get(function, 0) + 1
-        outcome = next((kind for kind in ('error', 'failure', 'skipped') if case.find(kind) is not None), 'passed')
-        rows.append({'name': name, 'outcome': outcome})
-    require(counts == expected, 'Missing desktop cases: ' + repr(counts))
-    clean = not any(n.tag in {'error', 'failure', 'skipped'} for n in root.iter())
-    clean = clean and all(not int(suite.get(key, '0')) for suite in root.iter('testsuite')
-                          for key in ('errors', 'failures', 'skipped'))
-    return {'group': group, 'exitCode': exit_code, 'passed': exit_code == 0 and clean, 'cases': rows}
 
 
-def run_desktop_safety(python, env, evidence):
-    """Fixed optional continuation; never reruns or inflates the IC-13 baseline."""
-    report = {'baselineExecuted': False, 'groups': {}, 'passed': False}
-    for group, functions in DESKTOP_CASES.items():
-        junit = evidence / ('desktop-' + group + '.xml')
-        require(not junit.exists(), 'Existing desktop evidence; reconcile, never replay')
-        try:
-            test = subprocess.run([str(python), '-I', '-B', '-m', 'pytest', '-c', '/dev/null',
-                '-o', 'asyncio_mode=auto', '--import-mode=prepend', '--rootdir=' + str(GUEST / 'qualification'),
-                '-p', 'pytest_asyncio.plugin', '-p', 'pytest_aiohttp.plugin', '-p', 'no:cacheprovider',
-                '--basetemp=' + str(GUEST / 'tmp' / group), '--junitxml=' + str(junit), '-q', '-s', '-rA',
-                *(str(GUEST / 'qualification/tests/test_default_desktop_safety.py') + '::' + name
-                  for name in functions)], env=env, cwd=GUEST / 'run', stdin=subprocess.DEVNULL, timeout=120)
-            report['groups'][group] = desktop_result(junit, group, test.returncode)
-        except (subprocess.TimeoutExpired, OSError, ValueError, ET.ParseError) as error:
-            report['groups'][group] = {'passed': False, 'error': type(error).__name__ + ': ' + str(error)}
-        finally:
-            save(evidence / 'desktop-safety-result.json', report)
-    report['passed'] = all(row['passed'] for row in report['groups'].values())
-    save(evidence / 'desktop-safety-result.json', report)
-    require(report['passed'], 'Desktop safety check failed or incomplete; see separate group evidence')
 
 
 def prerequisite_identity(stage):
@@ -1023,8 +970,8 @@ def run_residual_helpers(python, env, evidence):
         save(evidence / 'helper-contracts-result.json', report)
 
 
-def guest_test(desktop_safety=False, root_guest=False, installed_pwa=False):
-    stage = selected_stage(desktop_safety, root_guest, installed_pwa)
+def guest_test(root_guest=False, installed_pwa=False):
+    stage = selected_stage(root_guest, installed_pwa)
     require(in_container() and os.getuid() == (0 if root_guest else 65532),
             'Stage-specific owned test container required')
     env = clean_env()
@@ -1053,10 +1000,6 @@ def guest_test(desktop_safety=False, root_guest=False, installed_pwa=False):
             run_fixed_stage(python, env, evidence, stage)
             result.update(passed=True, testExit=0, checkExit=0)
             return
-        if desktop_safety:
-            run_desktop_safety(python, env, evidence)
-            result['passed'] = True
-            return  # finally still attests and saves; no IC-13 execution/count change.
         test = subprocess.run([str(python), '-I', '-B', '-m', 'pytest', '-c', '/dev/null',
             '-o', 'asyncio_mode=auto', '--import-mode=prepend', '--rootdir=' + str(GUEST / 'qualification'),
             '-p', 'pytest_asyncio.plugin', '-p', 'pytest_aiohttp.plugin', '-p', 'no:cacheprovider',
@@ -1101,7 +1044,7 @@ def checked_checkout(root, revision=None):
 
 def test_container_options(stage):
     root = stage == 'root-guest'
-    require(stage in ('ic13', 'desktop-safety', *FIXED_CASES), 'Unknown fixed stage')
+    require(stage in ('ic13', *FIXED_CASES), 'Unknown fixed stage')
     options = ['--network=none', '--user=0:0' if root else '--user=65532:65532',
                '--cap-drop=ALL', '--security-opt=no-new-privileges', '--cpus=2', '--memory=4g',
                '--pids-limit=256', '--read-only']
@@ -1146,11 +1089,11 @@ def verify_test_isolation(info, stage):
              'CapDrop', 'CapAdd', 'PidMode', 'SecurityOpt', 'Tmpfs')}
 
 
-def hosted_run(work, output, loop_source, desktop_safety=False, root_guest=False, installed_pwa=False):
+def hosted_run(work, output, loop_source, root_guest=False, installed_pwa=False):
     require(os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted',
             'This manual adapter requires an ordinary GitHub-hosted runner; it cannot provision a host')
     require(sys.platform == 'linux', 'Linux hosted runner required')
-    stage = selected_stage(desktop_safety, root_guest, installed_pwa)
+    stage = selected_stage(root_guest, installed_pwa)
     temporary = Path(os.environ['RUNNER_TEMP']).resolve()
     require(work.is_relative_to(temporary) and output.is_relative_to(temporary)
             and work != temporary and output != temporary
@@ -1329,19 +1272,17 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--loop-source', type=Path)
     stages = parser.add_mutually_exclusive_group()
-    stages.add_argument('--desktop-safety', action='store_true',
-                        help='Run only the separate fixed 22+3 desktop proof, not the IC-13 baseline')
     stages.add_argument('--root-guest', action='store_true', help='Run only eight isolated UID-separated guest checks')
     stages.add_argument('--installed-pwa', action='store_true', help='Run only the headed installed-PWA check')
     args = parser.parse_args()
     if args.command == 'run':
         require(args.work and args.output and args.loop_source, 'run requires --work, --output and --loop-source')
         hosted_run(args.work.resolve(), args.output.resolve(), args.loop_source.resolve(),
-                   args.desktop_safety, args.root_guest, args.installed_pwa)
+                   args.args.root_guest, args.installed_pwa)
     elif args.command == 'guest-test':
-        guest_test(args.desktop_safety, args.root_guest, args.installed_pwa)
+        guest_test(args.args.root_guest, args.installed_pwa)
     elif args.command == 'guest-browser-readiness':
-        require(not (args.desktop_safety or args.root_guest or args.installed_pwa),
+        require(not (args.root_guest or args.installed_pwa),
                 'No stage override for the read-only browser probe')
         raw = sys.stdin.read(2 * 1024 * 1024 + 1)
         require(len(raw) <= 2 * 1024 * 1024, 'Oversized browser readiness input')
@@ -1349,7 +1290,7 @@ def main():
         print(json.dumps(result))
         raise SystemExit(0 if result['passed'] else 1)
     else:
-        require(not (args.desktop_safety or args.root_guest or args.installed_pwa),
+        require(not (args.root_guest or args.installed_pwa),
                 'Stage flags apply only to run/guest-test')
         {'guest-prepare': guest_prepare, 'guest-attest': guest_attest}[args.command]()
 

@@ -158,8 +158,6 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     setup_device_connections(app)
     from .device_connection_pages import setup_routes as setup_connection_pages
     setup_connection_pages(app)
-    from .ui_use import setup_routes as setup_ui_use
-    setup_ui_use(app)
     from .smart_tools import SmartToolsManager
     from .smart_canvas import SmartCanvas
     service.smart_tools = SmartToolsManager(service)

@@ -43,7 +43,6 @@ class WorkerOwnership:
                     "owner_changed", "This runtime no longer owns that acquisition."
                 )
             self.yielding = True
-            worker.computer_episodes.fence()
             request.report_progress("draining")
             publish(
                 {
@@ -61,10 +60,6 @@ class WorkerOwnership:
         try:
             if worker.execution:
                 await asyncio.shield(worker.execution)
-            receipt = await worker.computer_episodes.close()
-            if not receipt["settled"]:
-                from .computer_episodes import SettlementPending
-                raise SettlementPending(receipt)
             if (
                 worker.naming
                 and worker.naming.pending

@@ -2,9 +2,7 @@
 from importlib import metadata
 
 OPTIONAL_EXTRAS={
-    'native-desktop': ('amplifier-module-tool-computer-use',),
     'tui': ('amplifier-app-tui',),
-    'managed-browser': ('playwright',),
     'decisions-openai': ('amplifier-lib-decisions', 'amplifier-module-provider-openai'),
     'decisions-azure': ('amplifier-lib-decisions', 'amplifier-module-provider-azure-openai'),
     'decisions-jev': ('amplifier-lib-decisions', 'amplifier-module-provider-jev'),

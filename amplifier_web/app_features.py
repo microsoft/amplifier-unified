@@ -15,8 +15,6 @@ import sys
 import time
 
 FEATURES = {
-    'native-desktop': 'Native screen observation',
-    'managed-browser': 'Amplifier browser',
     'decisions-openai': 'OpenAI decisions',
     'decisions-azure': 'Microsoft Decision-1',
     'decisions-jev': 'Jev decisions',
@@ -24,79 +22,14 @@ FEATURES = {
 }
 
 
-def managed_browser_cache(home):
-    """Application-owned browser payloads; never use another app's cache."""
-    return Path(home) / 'browsers'
 
 
-def managed_browser_launch_args():
-    """Owner-configured launch flags shared by qualification and live UI use."""
-    if os.environ.get('DTU_CHROMIUM_SINGLE_PROCESS') == '1':
-        return ['--no-sandbox', '--single-process', '--no-zygote', '--disable-gpu']
-    return ['--no-sandbox'] if os.environ.get('AMPLIFIER_UI_BROWSER_NO_SANDBOX') == '1' else []
 
 
-async def qualify_managed_browser():
-    """Explicit installation probe: a fresh blank browser, never user state/sites."""
-    from playwright.async_api import async_playwright
-    async with async_playwright() as driver:
-        owned = Path(driver.chromium.executable_path).resolve()
-        if not owned.is_file() or not os.access(owned, os.X_OK):
-            raise RuntimeError('The downloaded managed browser binary is unavailable.')
-        configured = os.environ.get('AMPLIFIER_UI_BROWSER')
-        selected = shutil.which(configured) if configured else str(owned)
-        if not selected or not Path(selected).is_file() or not os.access(selected, os.X_OK):
-            raise RuntimeError('The explicitly configured browser executable is unavailable.')
-        selected = str(Path(selected).resolve())
-        args = managed_browser_launch_args()
-        browser = await driver.chromium.launch(executable_path=selected, headless=True, args=args, timeout=10000)
-        try:
-            context = await browser.new_context(viewport={'width': 1280, 'height': 900})
-            page = await context.new_page()
-            if page.url != 'about:blank':
-                raise RuntimeError('Browser qualification did not open an empty page.')
-        finally:
-            await browser.close()
-        return {'ownedExecutable': str(owned), 'selectedExecutable': selected,
-                'selection': 'configured' if configured else 'owned',
-                'launchArgs': args, 'blankLaunchVerified': True}
 
 
-@lru_cache(maxsize=8)
-def _managed_browser_path(python, cache, version, interval):
-    # Public Playwright API in a bounded, isolated helper. It starts no browser
-    # and avoids running Playwright's synchronous API on the service event loop.
-    script = '''import asyncio
-from playwright.async_api import async_playwright
-async def main():
- async with async_playwright() as driver:
-  print(driver.chromium.executable_path)
-asyncio.run(main())
-'''
-    try:
-        result = subprocess.run([python, '-I', '-c', script],
-            env={**os.environ, 'PLAYWRIGHT_BROWSERS_PATH': cache},
-            capture_output=True, text=True, timeout=3,
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        if result.returncode == 0 and len(result.stdout) < 4096:
-            path = Path(result.stdout.strip())
-            if path.is_absolute() and path.is_relative_to(Path(cache)):
-                return str(path)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return None
 
 
-def managed_browser_executable(home):
-    """Read-only readiness: support package and this host's executable must exist."""
-    try:
-        version = metadata.version('playwright')
-    except metadata.PackageNotFoundError:
-        return None
-    explicit = os.environ.get('AMPLIFIER_UI_BROWSER')
-    path = shutil.which(explicit) if explicit else _managed_browser_path(
-        sys.executable, str(managed_browser_cache(home).resolve()), version, int(time.monotonic() // 30))
-    return str(Path(path).resolve()) if path and Path(path).is_file() and os.access(path, os.X_OK) else None
 
 
 def running_application(manager):
@@ -128,19 +61,19 @@ def status(manager):
     return {'supported': True, 'appRevision': app['revision'], 'appVersion': app['version'],
         'installedExtras': installed,
         'pending': bool(manager.lock.locked() or manager.awaiting_restart() or state.get('pendingApp') or state.get('pendingRelease')),
-        'action': 'updates.featureInstall', 'feature': 'native-desktop',
+        'action': 'updates.featureInstall', 'feature': 'decisions-openai',
         'features': [{'id': key, 'label': label, 'installed': key in installed,
                       **({'providerModule': OPTIONAL_EXTRAS[key][-1].removeprefix('amplifier-module-')}
                          if key.startswith('decisions-') else {}),
                       'requiresConversationUpdate': key.startswith('decisions-')}
                      for key, label in FEATURES.items()],
-        'detail': 'Add native observation to this same app revision, preserving installed components and optional features. The app restarts when all work is idle. This installs no desktop-control grant and requests no OS permission.'}
+        'detail': 'Add a decision-provider dependency to this app revision. Computer control and its setup belong to Amplifier Reach.'}
 
 
 def selection(manager, feature, request_id):
     from .app_updates import installed_extras, validated_extras
     if not isinstance(feature, str) or feature not in FEATURES:
-        raise ValueError('Choose a supported optional feature, such as native-desktop or managed-browser.')
+        raise ValueError('Choose a supported optional feature, from the available decision providers.')
     require_provider_support(feature)
     baseline = validated_extras(installed_extras())
     return {'kind': 'add-feature', 'feature': feature, 'requestId': request_id,
@@ -215,7 +148,7 @@ async def record(manager, request_id, phase, *, feature=None, **details):
         rows = manager.service.state['updates'].setdefault('featureResults', {})
         previous = rows.get(request_id, {})
         rows[request_id] = {**previous, 'requestId': request_id,
-            'feature': feature or (details.get('selection') or {}).get('feature') or previous.get('feature', 'native-desktop'),
+            'feature': feature or (details.get('selection') or {}).get('feature') or previous.get('feature'),
             'phase': phase, 'updatedAt': time.time(), **copy.deepcopy(details)}
         while len(rows) > 20:
             rows.pop(next(iter(rows)))
@@ -233,7 +166,7 @@ def reconcile_requests(state):
         return
     for identity, row in rows.items():
         if not isinstance(row, dict):
-            row = rows[identity] = {'requestId':identity, 'feature':'native-desktop', 'phase':'queued'}
+            row = rows[identity] = {'requestId':identity, 'feature':None, 'phase':'queued'}
         if row.get('phase') in {'queued', 'staging', 'qualified', 'activating', 'restart_pending'}:
             if identity != request_id:
                 row.update(phase='interrupted', updatedAt=time.time(),

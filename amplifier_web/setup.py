@@ -864,9 +864,6 @@ class SetupManager:
             from .decision_settings import describe
             effective = self.config(workspace)
             return {'decisionModels': describe(effective.settings, effective.providers), 'decisionModelsError': None}
-        if action=='providers.configureDecisions':
-            from .decision_settings import configure
-            return configure(self, args, workspace, scope)
         if action=='providers.suggestionModels':
             from .suggestion_settings import describe, recommendation
             with self.read_snapshot(workspace):

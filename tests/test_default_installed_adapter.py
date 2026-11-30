@@ -51,7 +51,7 @@ def test_selected_ci_client_direct_dependency_must_be_pinned(tmp_path):
 
 
 @pytest.mark.parametrize('omitted', [
-    None, 'amplifier-bundle-ui-use', 'amplifier-bundle-context-intelligence',
+    None, 'amplifier-bundle-context-intelligence',
     'amplifier-foundation', 'amplifier-memory', 'amplifier-module-hooks-session-naming',
 ])
 def test_current_host_direct_dependency_packages_are_in_qualification_manifest(tmp_path, omitted):
@@ -81,15 +81,10 @@ def test_current_host_direct_dependency_packages_are_in_qualification_manifest(t
             adapter.check_direct_requirements([wheel], names, data['python'])
 
 
-def test_ui_use_installed_input_matches_required_host_lock():
-    data = adapter.pins(ROOT / 'scripts/default-installed-pins.json')
-    [baseline] = [row for row in data['repositories'] if row['name'] == 'amplifier-bundle-ui-use']
+def test_retired_control_packages_are_not_installed():
     lock = tomllib.loads((ROOT / 'uv.lock').read_text())
-    [package] = [row for row in lock['package'] if row['name'] == 'amplifier-bundle-ui-use']
-    assert package['source']['git'] == (
-        'https://github.com/microsoft/amplifier-bundle-ui-use?rev=main#' + baseline['commit'])
-    assert baseline['packages'] == ['.']
-    assert package.get('dependencies', []) == []
+    names = {row['name'] for row in lock['package']}
+    assert not names & {'amplifier-bundle-ui-use', 'amplifier-module-tool-computer-use', 'amplifier-module-hook-computer-use'}
 
 
 def test_image_input_matches_host_lock_after_pillow_13_upgrade():
@@ -560,15 +555,6 @@ def test_pins_require_exact_sources(tmp_path):
         adapter.pins(path)
 
 
-def test_computer_use_installed_baseline_matches_optional_host_lock():
-    data = adapter.pins(ROOT / 'scripts/default-installed-pins.json')
-    baseline = next(row for row in data['repositories']
-                    if row['name'] == 'amplifier-bundle-computer-use')
-    lock = tomllib.loads((ROOT / 'uv.lock').read_text())
-    for name in ('amplifier-module-tool-computer-use', 'amplifier-module-hook-computer-use'):
-        [module] = [row for row in lock['package'] if row['name'] == name]
-        assert module['source']['git'].rsplit('#', 1)[1] == baseline['commit']
-    assert baseline['packages'] == ['modules/tool-computer-use', 'modules/hook-computer-use']
 
 
 def test_environment_contains_no_caller_credentials(monkeypatch):
@@ -622,9 +608,6 @@ def test_workflow_is_manual_and_bridge_does_not_change_normal_matrix():
     assert bridge['jobs']['default-installed']['if'] == "github.event_name == 'workflow_dispatch' && (inputs.default_installed || inputs.root_guest || inputs.installed_pwa)"
     assert bridge['jobs']['plan']['if'] == "github.event_name != 'workflow_dispatch' || !(inputs.default_installed || inputs.root_guest || inputs.installed_pwa)"
     assert bridge['jobs']['default-installed']['uses'] == './.github/workflows/default-installed.yml'
-    assert bridge['on']['workflow_dispatch']['inputs']['desktop_safety']['default'] == 'false'
-    assert bridge['jobs']['default-installed']['with']['desktop_safety'] == '${{ inputs.desktop_safety }}'
-    assert workflow['on']['workflow_call']['inputs']['desktop_safety']['default'] == 'false'
 
 
 @pytest.mark.parametrize('name,kind', [('../escape', 'file'), ('link', 'link'), ('/absolute', 'file')])
@@ -668,88 +651,10 @@ def test_container_execution_contract_keeps_evidence_until_collection():
     assert "except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit, OSError):" in source
 
 
-def desktop_junit(path, group, bad=None):
-    root = ET.Element('testsuite')
-    for name, count in adapter.DESKTOP_CASES[group].items():
-        for index in range(count):
-            case = ET.SubElement(root, 'testcase', classname='tests.test_default_desktop_safety',
-                                 name=f'{name}[{index}]')
-    if bad:
-        ET.SubElement(case, bad)
-    ET.ElementTree(root).write(path)
-    return root
-
-
-@pytest.mark.parametrize('bad', [None, 'failure', 'skipped'])
-def test_desktop_group_keeps_original_count_and_failed_verdict(tmp_path, bad):
-    path = tmp_path / 'junit.xml'
-    desktop_junit(path, 'preserved-22', bad)
-    report = adapter.desktop_result(path, 'preserved-22', 0)
-    assert len(report['cases']) == 22
-    assert report['passed'] is (bad is None)
-    if bad:
-        assert report['cases'][-1]['outcome'] == bad
-
-
-@pytest.mark.parametrize('change', ['missing', 'duplicate'])
-def test_desktop_group_requires_every_unique_case(tmp_path, change):
-    path = tmp_path / 'junit.xml'
-    root = desktop_junit(path, 'remote-defaults')
-    if change == 'missing':
-        root.remove(root[-1])
-    else:
-        root.append(ET.fromstring(ET.tostring(root[-1])))
-    ET.ElementTree(root).write(path)
-    with pytest.raises(ValueError, match='Missing desktop|duplicate'):
-        adapter.desktop_result(path, 'remote-defaults', 0)
-
-
-def test_desktop_only_does_not_rerun_baseline(monkeypatch, tmp_path):
-    monkeypatch.setattr(adapter, 'GUEST', tmp_path)
-    monkeypatch.setattr(adapter, 'in_container', lambda: True)
-    monkeypatch.setattr(adapter.os, 'getuid', lambda: 65532)
-    (tmp_path / 'prepared-evidence').mkdir()
-    (tmp_path / 'evidence').mkdir()
-    (tmp_path / 'run').mkdir()
-    monkeypatch.setattr(adapter, 'command', lambda *a, **k: None)
-    monkeypatch.setattr(adapter.subprocess, 'run', lambda *a, **k: pytest.fail('No baseline subprocess'))
-    calls = []
-    monkeypatch.setattr(adapter, 'run_desktop_safety', lambda *a: calls.append(a))
-    adapter.guest_test(desktop_safety=True)
-    result = json.loads((tmp_path / 'evidence/result.json').read_text())
-    assert len(calls) == 1 and result['passed'] and result['attestation']
-    assert result['stage'] == 'desktop-safety' and result['baselineExecuted'] is False
-    assert result['testExit'] is result['checkExit'] is None
-    assert not (tmp_path / 'evidence/junit.xml').exists()
-
-
-def test_failed_preserved_group_does_not_erase_remote_discriminator(monkeypatch, tmp_path):
-    monkeypatch.setattr(adapter, 'GUEST', tmp_path)
-    calls = []
-
-    def run(argv, **kwargs):
-        junit = Path(next(a for a in argv if a.startswith('--junitxml=')).split('=', 1)[1])
-        group = 'preserved-22' if 'preserved-22' in str(junit) else 'remote-defaults'
-        calls.append(group)
-        desktop_junit(junit, group, 'failure' if group == 'preserved-22' else None)
-        return subprocess.CompletedProcess(argv, 1 if group == 'preserved-22' else 0)
-
-    monkeypatch.setattr(adapter.subprocess, 'run', run)
-    with pytest.raises(ValueError, match='Desktop safety check failed'):
-        adapter.run_desktop_safety(Path('/synthetic/python'), {}, tmp_path)
-    report = json.loads((tmp_path / 'desktop-safety-result.json').read_text())
-    assert calls == ['preserved-22', 'remote-defaults']
-    assert report['passed'] is False and report['baselineExecuted'] is False
-    assert not report['groups']['preserved-22']['passed']
-    assert report['groups']['remote-defaults']['passed']
-
-
 @pytest.mark.parametrize('flags,expected', [
-    ({}, 'ic13'), ({'desktop_safety': True}, 'desktop-safety'),
+    ({}, 'ic13'),
     ({'root_guest': True}, 'root-guest'), ({'installed_pwa': True}, 'installed-pwa'),
     ({'root_guest': True, 'installed_pwa': True}, None),
-    ({'desktop_safety': True, 'root_guest': True}, None),
-    ({'desktop_safety': True, 'installed_pwa': True}, None),
 ])
 def test_fixed_stages_are_explicit_and_mutually_exclusive(flags, expected):
     if expected is None:
@@ -805,7 +710,6 @@ def test_container_default_options_remain_unprivileged_and_unchanged():
     for folder in ('home', 'tmp', 'run', 'cache', 'evidence'):
         expected += ['--tmpfs', '/opt/defaults/' + folder + ':rw,uid=65532,gid=65532,mode=0700,size=512m']
     assert adapter.test_container_options('ic13') == expected
-    assert adapter.test_container_options('desktop-safety') == expected
     root = adapter.test_container_options('root-guest')
     assert '--user=0:0' in root
     assert {v for v in root if v.startswith('--cap-add=')} == {
@@ -817,7 +721,7 @@ def test_container_default_options_remain_unprivileged_and_unchanged():
     assert not any('privileged' in v or 'pid=host' in v or v == '--mount' for v in root + pwa)
 
 
-@pytest.mark.parametrize('stage', ['ic13', 'desktop-safety', 'root-guest', 'installed-pwa'])
+@pytest.mark.parametrize('stage', ['ic13', 'root-guest', 'installed-pwa'])
 @pytest.mark.parametrize('change', [
     'none', 'reported-tmpfs', 'privileged', 'host-pid', 'capability', 'bind', 'mount', 'user',
     'missing-tmpfs', 'extra-tmpfs', 'wrong-mode', 'wrong-uid', 'wrong-gid', 'wrong-size',

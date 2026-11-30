@@ -80,7 +80,7 @@ class Lifecycle:
                "args": argv if transport == "stdio" else [], "env": references["env"] if transport == "stdio" else {},
                "cwd": cwd if transport == "stdio" else None, "headers": references["headers"] if transport != "stdio" else {},
                "url": endpoint(args.get("url")) if transport != "stdio" else None, "auth": auth,
-               "installationId": args.get("installationId"), "status": "disconnected", "connectionState": "disconnected",
+               "installationId": args.get("installationId"), **({"integration": "amplifier-reach", **({"reachDevice": args["reachDevice"], "reachLocal": args.get("reachLocal") is True} if isinstance(args.get("reachDevice"), str) else {})} if args.get("integration") == "amplifier-reach" else {}), "status": "disconnected", "connectionState": "disconnected",
                "tools": [], "loadedSchemas": {}, "catalogState": "stale", "uiCapable": False,
                "account": {"status": "unknown"}, "authorization": {"consent": "unknown", "requestedScopes": [], "grantedScopes": None},
                "updatedAt": time.time()}
@@ -277,7 +277,7 @@ class Lifecycle:
         await self._change(lambda _: self._server(identity).update(loadedSchemas={t["name"]:t for t in selected}, loadedSchemaRevision=revision))
         return {"id": identity, "catalogRevision": revision, "tools": selected}
 
-    async def call_tool(self, identity, name, arguments, origin="ui", timeout_seconds=60, allowed_tools=None, expected_configuration=None, expected_catalog=None, dispatch_guard=None):
+    async def call_tool(self, identity, name, arguments, origin="ui", timeout_seconds=60, allowed_tools=None, expected_configuration=None, expected_catalog=None, dispatch_guard=None, independent=False):
         from .smart_tools import _bounded, _visible, configuration_key
         connection = await self._connection(identity)
         if expected_configuration is not None and configuration_key(self._server(identity)) != expected_configuration:
@@ -292,13 +292,23 @@ class Lifecycle:
             jsonschema.validate(arguments, tool.get("inputSchema", {"type": "object"}))
         except (jsonschema.ValidationError, jsonschema.SchemaError) as exc:
             raise ValueError(f"The tool arguments do not match its schema: {exc.message[:300]}") from None
-        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not 0 < timeout_seconds <= 300:
+        from .computers import TOOLS, CALL, INTERRUPT
+        reach = {CALL, INTERRUPT}.issubset({entry.get('name') for entry in self._catalog(identity)}) and name in TOOLS
+        if timeout_seconds is None and not reach:
+            raise ValueError("Only Amplifier Reach operations support an unspecified task duration.")
+        if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not 0 < timeout_seconds <= 300):
             raise ValueError("The request timeout must be between 0 and 300 seconds.")
+        if independent and (not reach or name != INTERRUPT):
+            raise ValueError("Only scoped Amplifier Reach interruption uses the independent control lane.")
         epoch = connection.catalog_epoch
         try:
-            result = await connection.request("call_tool", name, arguments, read_timeout_seconds=timeout_seconds,
-                timeout=timeout_seconds + 1, expected_epoch=epoch, **({"dispatch_guard": dispatch_guard} if dispatch_guard else {}))
-            return self._redact(_bounded(result))
+            if independent:
+                result = await connection.interrupt(name, arguments, timeout=timeout_seconds, expected_epoch=epoch)
+            else:
+                result = await connection.request("call_tool", name, arguments, read_timeout_seconds=timeout_seconds,
+                    timeout=timeout_seconds + 1 if timeout_seconds is not None else None,
+                    expected_epoch=epoch, **({"dispatch_guard": dispatch_guard} if dispatch_guard else {}))
+            return self._redact(bounded_result(result))
         except AuthenticationRequired:
             await self._change(lambda _: self._server(identity).update(status="auth-required", connectionState="auth-required", authorization=connection.challenge, catalogState="stale", loadedSchemas={}))
             raise
@@ -342,3 +352,30 @@ class Lifecycle:
                     raise
             await self._change(lambda state: state.update(installations=[p for p in state["installations"] if p["id"] != identity]))
             return {"id": identity, "status": "uninstalled", "removedPath": str(folder), "externalToolWork": "unchanged"}
+
+
+def bounded_result(result):
+    """Bound JSON metadata separately from actual MCP image blocks.
+
+    Typed images remain intact for the existing model media path. They are not
+    copied into text or silently truncated at the old JSON-envelope boundary.
+    """
+    from .smart_tools import _bounded
+    if not isinstance(result, dict):
+        return _bounded(result)
+    metadata = dict(result)
+    blocks, total = [], 0
+    for item in result.get('content', []):
+        if item.get('type') == 'image':
+            data = item.get('data')
+            if not isinstance(data, str) or item.get('mimeType') not in {'image/png', 'image/jpeg', 'image/webp'}:
+                raise ValueError('The tool returned an invalid typed image.')
+            total += len(data)
+            if total > 32_000_000:
+                raise ValueError('The tool images exceed the 32 MB transport allowance. Request a smaller observation.')
+            blocks.append({**item, 'data': '<typed image>'})
+        else:
+            blocks.append(item)
+    metadata['content'] = blocks
+    _bounded(metadata)
+    return result

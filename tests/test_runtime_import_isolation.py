@@ -48,8 +48,8 @@ def test_apply_settings_does_not_require_server_dependencies():
             providers=[], hooks=[], session={}, agents={},
         )
         result = _apply_settings(configured, config)
-        assert result.tools[0]['config']['browser']['host_adapter'] is True
-        assert result.tools[1]['config']['observed_control'] is True
+        assert result.tools == configured.tools
+        assert all('config' not in row for row in result.tools)
         assert sys.modules['aiohttp'] is None
         assert sys.modules['amplifier_foundation.session.transcript_guard'] is None
         assert 'amplifier_web.ui_use' not in sys.modules
@@ -85,7 +85,7 @@ def test_worker_scripts_do_not_expose_host_site_packages(tmp_path, entrypoint, r
     (foundation / "transcript_guard.py").write_text(
         "class NativeTranscriptGuard: pass\nclass NativeTranscriptConflict(RuntimeError): pass\n"
     )
-    for name in (entrypoint, "runtime_protocol.py", "shell_tool_containment.py", "message_delivery.py", "response_completion.py", "ownership.py", "computer_episodes.py", "__init__.py", "runtime_bootstrap.py", "update_diagnostics.py", "runtime_qualification.py", "runtime_environment.py"):
+    for name in (entrypoint, "runtime_protocol.py", "shell_tool_containment.py", "message_delivery.py", "response_completion.py", "ownership.py", "__init__.py", "runtime_bootstrap.py", "update_diagnostics.py", "runtime_qualification.py", "runtime_environment.py"):
         if (PACKAGE / name).exists():
             shutil.copy2(PACKAGE / name, package / name)
     shutil.copytree(PACKAGE.parent / "amplifier_operations", outer / "amplifier_operations")
@@ -146,8 +146,6 @@ def test_worker_scripts_do_not_expose_host_site_packages(tmp_path, entrypoint, r
             # Construction precedes the process-identity handshake and app
             # bootstrap. It must use only direct sibling/stdlib imports here.
             assert "amplifier_web" not in sys.modules
-            assert type(worker.computer_episodes).__module__ == "computer_episodes"
-            assert not worker.computer_episodes.sponsors
             worker.start.__func__.__globals__["publish"] = lambda event: print(event)
             asyncio.run(worker.start({"id": "test"}))
     """)

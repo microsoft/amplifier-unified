@@ -69,9 +69,6 @@ class HostRegistrationView:
             guard = self.native.get_capability("web.work_guard_tools")
             if callable(guard):
                 value = guard((name or getattr(value, "name", None), value))
-            sponsor = self.native.get_capability("web.computer_episodes")
-            if sponsor is not None:
-                value = sponsor.wrap(name or getattr(value, "name", None), value)
         return await self.participant.mount(kind, value, name=name)
 
     async def mount_adapter(self, kind, value, *, previous, name):
