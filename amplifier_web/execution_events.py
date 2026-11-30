@@ -239,12 +239,14 @@ class ExecutionEvents:
             info = await info
         defaults = (info.get("defaults", {}) if isinstance(info, dict) else getattr(info,"defaults",{})) or {}
         provider_id = info.get("id") if isinstance(info, dict) else getattr(info, "id", type(provider).__name__)
+        from .host.provider_scope import check as check_provider_scope
+        scoped_model = check_provider_scope(provider_id, provider, defaults, request, request_options or {})
         row = {"id":call_id,"parentId":parent,"turnId":turn,"sessionId":sid,
                "admissionInputId":admission_input,
                "generationId":self.generation_id if sid == self.root_id else None,
                "rootSessionId":self.root_id,"producerId":self.producer_id,"kind":"llm","phase":"running","label":label or (purpose["label"] if purpose else "Model call"),
                "provider":str(provider_id)[:160],
-               "model":str(getattr(request,"model",None) or defaults.get("model") or defaults.get("default_model") or "")[:160],
+               "model":str(scoped_model or getattr(request,"model",None) or defaults.get("model") or defaults.get("default_model") or "")[:160],
                "purpose": purpose.get("purpose") if purpose else None,
                "startedAt":time.time(),"lifecycle":"background" if purpose and purpose.get("lifecycle")=="background" else "turn"}
         if run_id is not None:
