@@ -3,7 +3,7 @@
 Foundation owns enforcement and propagation to lazy activators. This is not a
 sandbox for module code or a promise that source resolution is offline.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import os
 
 
@@ -31,8 +31,11 @@ def preparation_scope():
             or not isinstance(DependencyInstallationDenied, type)
             or not issubclass(DependencyInstallationDenied, Exception)):
         raise RuntimeError("Unsupported Foundation dependency-installation policy")
-    from amplifier_web.consumer_runtime import source_scope
-    with dependency_installation_policy(False), source_scope() as packaged:
+    packaged_scope = nullcontext(None)
+    if os.environ.get("AMPLIFIER_CONSUMER_BUNDLE") or os.environ.get("AMPLIFIER_CONSUMER_BUNDLE_SHA256"):
+        from amplifier_web.consumer_runtime import source_scope
+        packaged_scope = source_scope()
+    with dependency_installation_policy(False), packaged_scope as packaged:
         report = {"runtimePreparation": {
             "version": 1, "immutable": True, "dependencyInstallation": False,
             "policy": "foundation-dependency-installation",
