@@ -41,7 +41,7 @@ def test_host_worker_and_retained_locks_exclude_vulnerable_versions():
     pillow = host_requirements["pillow"]
     assert pillow.marker is None
     extras = host["project"]["optional-dependencies"]
-    for group in (extras["native-desktop"], extras["decisions-openai"], host["dependency-groups"]["artifacts"]):
+    for group in (*extras.values(), host["dependency-groups"]["artifacts"]):
         additional = requirements(group).get("pillow")
         effective = pillow.specifier & additional.specifier if additional else pillow.specifier
         assert effective == worker_requirements["pillow"].specifier
