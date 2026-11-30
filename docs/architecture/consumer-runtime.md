@@ -76,12 +76,12 @@ proof. The unsigned preview remains distinct from signed Windows public acceptan
 
 ## Release the original update payload
 
-The ordinary publisher owns the complete immutable release. A source that declares
-`tool.amplifier.release.native_delivery = true` cannot publish without every
-`native_targets` payload. Automatic publication waits for an explicit successful
-producer selection; it cannot publish a wheel-only version and append Mac assets
-later. Existing installations require both the canonical ZIP and manifest digests
-in the initial `SHA256SUMS`.
+The ordinary publisher owns each immutable application release. With
+`tool.amplifier.release.native_delivery = true`, the default complete-release
+policy requires every declared `native_targets` payload before publication.
+Older installed updaters select GitHub's latest release and require the canonical
+ZIP and manifest digests in its initial `SHA256SUMS`. Keep that complete path until
+the compatibility release described below is published.
 
 Dispatch `release.yml` at the exact accepted source with `prepare_only: true` to
 produce the original `release-distributions` and `host-source-resolution` artifacts.
@@ -135,3 +135,64 @@ qualification still compares the packaged producer's actual component graph, and
 the final publisher verifies all original bytes before creating the release.
 The package smoke reports Windows checksums as additional inventory, not as a
 second native installation test.
+
+### Publish platforms independently
+
+The platform-aware updater selects the newest ready delivery for the installation's
+own target. Windows and Linux can therefore advance while a Mac build or signing
+run is still pending. Each platform keeps its existing qualification requirements;
+publication order does not change installation, idle admission, rollback or data
+ownership.
+
+First publish a complete ordinary release containing the platform-aware reader.
+The publisher emits `platform-bridge.json`, bound to that release's version, exact
+source and complete target set. Keep `independent_platforms` disabled for this
+release. Older updaters continue to receive it through GitHub's latest-release
+endpoint and can then discover independently delivered versions on a later check.
+The publisher verifies this complete, reader-capable latest release before allowing
+independent publication; a note saying that a bridge was released is insufficient.
+
+After that bridge is public, a later source may enable
+`tool.amplifier.release.independent_platforms = true`. Its `native_targets` declare
+the supported delivery targets; they no longer require every platform to be ready
+at the same time. Publish the original application wheel and source archive once,
+with their immutable checksums and `application-delivery.json`. Independent
+releases remain `latest=false`, preserving the complete bridge for old updaters.
+Ordinary package installations use the qualified application delivery. Complete
+packaged installations additionally require their own platform readiness record.
+
+Supply an original qualified native producer as it becomes ready. For a platform
+that finishes after application publication, dispatch the existing `release.yml`
+with `platform_only: true`, the exact published `release_revision`, and
+`consumer_selection` identifying the original application and platform producer
+runs. This path reuses those artifacts and verifies them against the existing
+public application; it does not rebuild or replace the application. Mac signing
+and notarization remain with the Mac producer. Windows keeps its native Setup and
+Defender evidence. Linux uses its qualified archive and manifest.
+
+The publisher checks every existing asset before appending missing platform files.
+It refuses conflicting bytes, preserves the global `SHA256SUMS` and other platforms,
+and publishes `amplifier-unified-<version>-<target>.delivery.json` last. That record
+binds the target, version, source, original application wheel, archive, manifest and
+producer evidence. A partial upload without the readiness record is not offered
+as an update. An uncertain publication is inspected before retrying; an identical
+completed upload can be reused without overwriting it. The older online Windows
+preview installer must not occupy the complete installer's asset name.
+
+After verifying the published application or platform, the same publisher appends
+its unique availability advertisement to the complete bridge release. Existing
+bridge assets and checksums remain unchanged. Advertisements identify immutable
+version-release records; they do not supply installation authority or replace the
+original package checks. A target uploaded without its advertisement is not yet
+discoverable. Retry inspects and reuses identical bytes without replacing them.
+
+Discovery pages only these bridge assets, within a fixed metadata budget, and
+checks the advertised asset inventory as well as each readiness record. It does
+not depend on the ordering of GitHub's historical release list. A missing target
+remains pending. A ready different platform
+does not make this installation eligible, and an older candidate cannot downgrade
+the installed version. If discovery cannot establish a result within its bounded
+window, it reports an incomplete check rather than claiming the installation is
+current. Publication checks catalogue capacity before adding an advertisement;
+renew the complete bridge before that budget is exhausted. Source acceptance,
+platform publication and actual installed adoption remain separate evidence.

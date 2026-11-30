@@ -21,6 +21,11 @@ on:
         description: Exact original application and signed native runtime producer runs (JSON)
         required: false
         type: string
+      platform_only:
+        description: Append an original qualified platform to an independently published release
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -28,7 +33,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   prepare:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.platform_only != true
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -39,6 +44,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       candidate: ${{ steps.candidate.outputs.candidate }}
       native: ${{ steps.native-inputs.outputs.enabled }}
+      independent: ${{ steps.native-inputs.outputs.independent }}
       windows_complete: ${{ steps.native-inputs.outputs.windows_complete }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -295,7 +301,7 @@ jobs:
           path: ${{ runner.temp }}/host-resolution
           if-no-files-found: ignore
   windows-consumer:
-    if: inputs.prepare_only != true && needs.prepare.outputs.windows_complete != 'true'
+    if: inputs.prepare_only != true && needs.prepare.outputs.windows_complete != 'true' && needs.prepare.outputs.independent != 'true'
     needs: prepare
     runs-on: windows-latest
     timeout-minutes: 15
@@ -363,7 +369,7 @@ jobs:
             windows-consumer/WINDOWS_SHA256SUMS
           if-no-files-found: ignore
   release:
-    if: always() && inputs.prepare_only != true && needs.prepare.result == 'success' && (needs.windows-consumer.result == 'success' || needs.prepare.outputs.windows_complete == 'true')
+    if: always() && inputs.prepare_only != true && inputs.platform_only != true && needs.prepare.result == 'success' && (needs.windows-consumer.result == 'success' || needs.prepare.outputs.windows_complete == 'true' || needs.prepare.outputs.independent == 'true')
     needs: [prepare, windows-consumer]
     runs-on: ubuntu-latest
     permissions:
@@ -416,7 +422,7 @@ jobs:
       # The package receipt owns exactly wheel/sdist/SHA256SUMS. Preserve that
       # exact-file check before adding separately verified Windows assets.
       - name: Retrieve original consumer build when selected source supports it
-        if: hashFiles('scripts/windows_consumer_release.py') != '' && needs.prepare.outputs.windows_complete != 'true'
+        if: hashFiles('scripts/windows_consumer_release.py') != '' && needs.prepare.outputs.windows_complete != 'true' && needs.prepare.outputs.independent != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: windows-consumer
@@ -424,7 +430,7 @@ jobs:
       # The original native host graph constrains shared selections without
       # installing Linux-only packages on Windows. The actual plan is still checked.
       - name: Require this run's qualified Git commits in the Windows consumer plan
-        if: hashFiles('scripts/windows_consumer_release.py') != '' && needs.prepare.outputs.windows_complete != 'true'
+        if: hashFiles('scripts/windows_consumer_release.py') != '' && needs.prepare.outputs.windows_complete != 'true' && needs.prepare.outputs.independent != 'true'
         run: python "$RUNNER_TEMP/release-tools/release_qualification.py" verify-consumer --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --plan dist/windows-consumer-plan.json --receipts "$RUNNER_TEMP/qualification"
       - name: Publish immutable tag and release
         env:
@@ -433,3 +439,72 @@ jobs:
           RELEASE_REVISION: ${{ needs.prepare.outputs.revision }}
           RELEASE_REPOSITORY: ${{ github.repository }}
         run: python "$RUNNER_TEMP/release-tools/release.py" publish --tag "$RELEASE_TAG" --revision "$RELEASE_REVISION" --repository "$RELEASE_REPOSITORY"
+  platform:
+    if: github.ref == 'refs/heads/main' && inputs.platform_only == true && inputs.prepare_only != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Select the already published immutable source
+        id: selected
+        env:
+          SELECTED_RELEASE_REVISION: ${{ inputs.release_revision }}
+        run: |
+          python - <<'PY'
+          import os, re, subprocess
+          value = os.environ['SELECTED_RELEASE_REVISION']
+          if not re.fullmatch('[a-f0-9]{40}', value):
+              raise ValueError('Platform delivery requires the exact published source')
+          subprocess.run(['git', 'merge-base', '--is-ancestor', value, 'origin/main'], check=True)
+          subprocess.run(['git', 'checkout', '--detach', value], check=True)
+          from scripts.release import version_at
+          from pathlib import Path
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
+              stream.write('version=' + version_at(Path.cwd()) + '\n')
+          PY
+      - name: Reuse original qualified application bytes
+        id: original
+        env:
+          GH_TOKEN: ${{ secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
+          CONSUMER_SELECTION: ${{ inputs.consumer_selection }}
+          RELEASE_VERSION: ${{ steps.selected.outputs.version }}
+          RELEASE_REVISION: ${{ inputs.release_revision }}
+        run: |
+          python scripts/consumer_release_handoff.py application --version "$RELEASE_VERSION" --source "$RELEASE_REVISION" --work "$RUNNER_TEMP/platform-application" --evidence "$RUNNER_TEMP/host-resolution"
+          python scripts/release_qualification.py candidate --evidence "$RUNNER_TEMP/host-resolution" --output "$GITHUB_OUTPUT"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          original = json.loads((Path(os.environ['RUNNER_TEMP']) / 'platform-application/handoff.json').read_text())
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
+              stream.write('run_id=' + original['runId'] + '\n')
+          PY
+      - name: Reuse original runtime qualification without rerunning it
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: runtime-qualification
+          run-id: ${{ steps.original.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/qualification
+      - name: Verify original native platform inputs
+        env:
+          GH_TOKEN: ${{ secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
+          CONSUMER_SELECTION: ${{ inputs.consumer_selection }}
+          RELEASE_VERSION: ${{ steps.selected.outputs.version }}
+          RELEASE_REVISION: ${{ inputs.release_revision }}
+          RELEASE_CANDIDATE: ${{ steps.original.outputs.candidate }}
+        run: python scripts/consumer_release_handoff.py assets --version "$RELEASE_VERSION" --source "$RELEASE_REVISION" --work "$RUNNER_TEMP/platform-assets" --application-proof "$RUNNER_TEMP/platform-application/handoff.json" --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --receipts "$RUNNER_TEMP/qualification"
+      - name: Verify published application and append platform readiness last
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.selected.outputs.version }}
+          RELEASE_REVISION: ${{ inputs.release_revision }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+        run: python scripts/release.py publish-platform --tag "v$RELEASE_VERSION" --revision "$RELEASE_REVISION" --repository "$RELEASE_REPOSITORY"

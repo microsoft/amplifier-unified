@@ -158,7 +158,7 @@ def test_required_darwin_update_cannot_fall_back_to_a_wheel_only_release(tmp_pat
         handoff.selection(json.dumps(value), root=root, version=VERSION, source=SOURCE)
 
 
-@pytest.mark.parametrize('target', ['linux-aarch64', 'windows-aarch64'])
+@pytest.mark.parametrize('target', ['windows-aarch64'])
 def test_runtime_update_policy_does_not_declare_an_unimplemented_native_target(tmp_path, target):
     root = policy(tmp_path / 'source', [target])
     with pytest.raises(ValueError):
@@ -289,9 +289,9 @@ def test_workflow_reuses_originals_and_checks_package_receipts_before_native_ass
     assert inputs['consumer_selection']['type'] == 'string'
     assert inputs['prepare_only']['type'] == 'boolean' and inputs['prepare_only']['default'] == 'false'
     jobs = workflow['jobs']
-    assert set(jobs) == {'prepare', 'windows-consumer', 'release'}
-    assert jobs['windows-consumer']['if'] == "inputs.prepare_only != true && needs.prepare.outputs.windows_complete != 'true'"
-    assert jobs['release']['if'] == "always() && inputs.prepare_only != true && needs.prepare.result == 'success' && (needs.windows-consumer.result == 'success' || needs.prepare.outputs.windows_complete == 'true')"
+    assert set(jobs) == {'prepare', 'windows-consumer', 'release', 'platform'}
+    assert jobs['windows-consumer']['if'] == "inputs.prepare_only != true && needs.prepare.outputs.windows_complete != 'true' && needs.prepare.outputs.independent != 'true'"
+    assert jobs['release']['if'] == "always() && inputs.prepare_only != true && inputs.platform_only != true && needs.prepare.result == 'success' && (needs.windows-consumer.result == 'success' || needs.prepare.outputs.windows_complete == 'true' || needs.prepare.outputs.independent == 'true')"
     assert jobs['prepare']['permissions'] == {'contents': 'read', 'actions': 'read'}
     prepare = jobs['prepare']['steps']
     original = next(step for step in prepare if step.get('id') == 'native-inputs')
@@ -336,3 +336,44 @@ def test_original_host_graph_constrains_windows_without_installing_linux_package
     assert runtime['env']['ORIGINAL_NATIVE_INPUTS'] == '${{ steps.native-inputs.outputs.enabled }}'
     assert 'original_host=(--evidence "$RUNNER_TEMP/host-resolution")' in runtime['run']
     assert 'runtime-project --runtime "$RUNNER_TEMP/surface-runtime" "${original_host[@]}"' in runtime['run']
+
+
+@pytest.mark.parametrize('target', ['linux-x86_64', 'linux-aarch64'])
+def test_linux_original_archive_and_frozen_graph_reach_platform_handoff(tmp_path, target):
+    from test_consumer_release_assets import candidate
+    dist, app, github = application(tmp_path)
+    root = policy(tmp_path / 'source', [target])
+    worker = root / 'amplifier_web/runtime_deps/pyproject.toml'
+    worker.parent.mkdir(parents=True); worker.write_text('original worker declaration')
+    inputs_root = tmp_path / 'linux-original'; inputs_root.mkdir()
+    _, original, _, _ = candidate(inputs_root, dist=dist, source=SOURCE)
+    manifest = json.loads((inputs_root/'payload/bundle.json').read_bytes());manifest['target']=target
+    (inputs_root/'payload/bundle.json').write_text(json.dumps(manifest))
+    producer = tmp_path/'producer';(producer/'archive').mkdir(parents=True)
+    archive = producer/'archive'/f'amplifier-unified-{VERSION}-{target}.zip'
+    with zipfile.ZipFile(archive,'w') as z:
+        for path in (inputs_root/'payload').rglob('*'):
+            if path.is_file():z.write(path,path.relative_to(inputs_root/'payload').as_posix())
+    (producer/'candidate.json').write_text(json.dumps({'source':SOURCE,'version':VERSION,'target':target,
+        'sha256':handoff.sha(archive),'manifestSha256':handoff.sha(inputs_root/'payload/bundle.json')}))
+    frozen=tmp_path/'frozen';frozen.mkdir()
+    (frozen/'frozen-sources.json').write_text('{}');(frozen/'runtime-seed.lock').write_text('original lock')
+    inputs={'schema_version':1,'source':SOURCE,
+        'appWheelSha256':app['distributions'][f'amplifier_unified-{VERSION}-py3-none-any.whl'],
+        'hostGraphSha256':app['graphSha256'],'workerDeclarationSha256':handoff.sha(worker),
+        'runtimeLockSha256':'c'*64,'frozenSourcesSha256':handoff.sha(frozen/'frozen-sources.json'),
+        'sharedRuntimeLockSha256':handoff.sha(frozen/'runtime-seed.lock')}
+    (frozen/'producer-inputs.json').write_text(json.dumps(inputs))
+    (producer/'producer-inputs.json').write_text(json.dumps({**inputs,'target':target}))
+    github.originals.update({'consumer-host-'+target:producer,'consumer-frozen-sources':frozen})
+    value=selected();value['hosts']=[{'target':target,'host':{'runId':'101','source':'b'*40}}]
+    assert handoff.selection(json.dumps(value),root=root,version=VERSION,source=SOURCE)==value
+    work=tmp_path/'handoff';work.mkdir()
+    result=handoff.assemble(value,root=root,dist=dist,work=work,github=github,application_proof=app,
+                            evidence=tmp_path/'app-work/host-resolution')
+    assert (dist/archive.name).read_bytes()==archive.read_bytes()
+    assert result['nativeDelivery']['assets']==[]
+    assert result['nativeDelivery']['producers'][0]['host']['source']=='b'*40
+    assert not any(item[0]==handoff.MAC for item in github.reads)
+    proof=copy.deepcopy(result);proof['nativeDelivery']['producers'][0]['inputs']['frozenSourcesSha256']='e'*64
+    with pytest.raises(ValueError,match='frozen inputs changed'):handoff.verify_delivery(dist,proof,root=root)

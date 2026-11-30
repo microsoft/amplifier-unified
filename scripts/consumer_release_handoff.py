@@ -31,8 +31,8 @@ SHA = re.compile(r'[a-f0-9]{64}')
 SOURCE = re.compile(r'[a-f0-9]{40}')
 MAX_JSON = 1024 * 1024
 MAX_ARTIFACT = 16 * 1024**3
-# This handoff updates an existing native Mac bootstrap; it does not install one.
-DELIVERY_TARGETS = frozenset({'darwin-aarch64', 'darwin-x86_64', 'windows-x86_64'})
+# Existing POSIX installations consume the sealed runtime; Windows also delivers Setup.
+DELIVERY_TARGETS = frozenset({'darwin-aarch64', 'darwin-x86_64', 'windows-x86_64', 'linux-aarch64', 'linux-x86_64'})
 HOST_FILES = ('resolution.json', 'qualified-overrides.txt', 'development.lock')
 WINDOWS_SOURCES = ('install.ps1', 'windows_bootstrap_native.cs', 'windows_consumer_command.cs',
                    'windows_bootstrap_capsule.py', 'windows_private_git.py', 'windows_bootstrap_native.py',
@@ -60,18 +60,28 @@ def sha(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def required_targets(root):
+def delivery_policy(root):
     policy = tomllib.loads((Path(root) / 'pyproject.toml').read_text()).get('tool', {}).get('amplifier', {}).get('release', {})
     enabled, targets = policy.get('native_delivery', False), policy.get('native_targets', [])
-    if type(enabled) is not bool or not isinstance(targets, list):
+    independent = policy.get('independent_platforms', False)
+    if type(enabled) is not bool or type(independent) is not bool or not isinstance(targets, list):
         raise ValueError('Invalid native delivery declaration in pyproject.toml')
     if not enabled:
-        if targets:
+        if targets or independent:
             raise ValueError('Declared native targets require native_delivery = true')
-        return set()
+        return set(), False
     if not targets or any(not isinstance(t, str) or t not in DELIVERY_TARGETS for t in targets) or len(set(targets)) != len(targets):
         raise ValueError('Declare the unique required native release targets')
-    return set(targets)
+    return set(targets), independent
+
+
+def required_targets(root):
+    targets, independent = delivery_policy(root)
+    return set() if independent else targets
+
+
+def independent_platforms(root):
+    return delivery_policy(root)[1]
 
 
 def run_selection(value):
@@ -118,6 +128,8 @@ def selection(text, *, root, version, source):
             raise ValueError('Only the Mac signing owner produces separate signed host/setup runs')
     if not required.issubset(seen):
         raise ValueError('Native selection is missing required release targets: ' + ', '.join(sorted(required - seen)))
+    if independent_platforms(root) and not seen.issubset(delivery_policy(root)[0]):
+        raise ValueError('Platform selection is not declared by this release source')
     return value
 
 
@@ -341,7 +353,7 @@ def verify_delivery(dist, receipt, *, root):
     for row in rows:
         if row['target'] == 'windows-x86_64':
             expected.update({name: (row['target'], 'windows-setup') for name in windows_names(version)})
-        else:
+        elif row['target'].startswith('darwin-'):
             expected.update({f'amplifier-unified-{version}-{row["target"]}.{suffix}': (row['target'], kind)
                              for suffix, kind in [('signing.json', 'mac-host-receipt'), ('notary.json', 'mac-host-notary')]})
     files, seen = [], set()
@@ -379,6 +391,8 @@ def verify_delivery(dist, receipt, *, root):
         if row['target'] == 'windows-x86_64':
             verify_windows(dist, row, proof, version=version, source=source)
             continue
+        if row['target'].startswith('linux-'):
+            continue  # Original archive/inventory and frozen producer inputs were verified.
         prefix = f'amplifier-unified-{version}-{row["target"]}'
         signed = load(dist / (prefix + '.signing.json'))
         # Reuse the same signed-host validator with only the original final assets.
@@ -518,6 +532,13 @@ def assemble(value, *, root, dist, work, github, application_proof, evidence=Non
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(setup / name, destination)
             hosts.append({k: host[k] for k in ('target', 'archive', 'sha256', 'manifestSha256')})
+        elif target.startswith('linux-'):
+            host = load(folder / 'candidate.json')
+            if (host.get('target') != target or host.get('source') != value['source']
+                    or host.get('version') != value['version']):
+                raise ValueError('Linux candidate differs from the original selected application')
+            host['archive'] = str(folder / 'archive' / f'amplifier-unified-{value["version"]}-{target}.zip')
+            hosts.append({k: host[k] for k in ('target', 'archive', 'sha256', 'manifestSha256')})
         else:
             signed = work / (target + '-signed')
             proof['signedHost'] = github.artifact(MAC, row['signedHost'], workflows=['signed-host-candidate.yml'],
@@ -578,6 +599,7 @@ def main():
     selected = selection(os.environ.get('CONSUMER_SELECTION', ''), root=args.root, version=args.version, source=args.source)
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+            output.write('independent=' + str(independent_platforms(args.root)).lower() + '\n')
             output.write('enabled=' + str(selected is not None).lower() + '\n')
             output.write('windows_complete=' + str(bool(selected and any(row['target'] == 'windows-x86_64' for row in selected['hosts']))).lower() + '\n')
     if selected is None: return

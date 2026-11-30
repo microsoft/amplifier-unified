@@ -184,6 +184,7 @@ async def test_release_check_requires_real_tag_revision(monkeypatch):
         return 'a'*40+'\trefs/tags/v99.0.0\n'+'b'*40+'\trefs/tags/v99.0.0^{}'
     monkeypatch.setattr(app_updates,'process',process)
     async def metadata(path, **kwargs):
+        if 'releases?per_page=' in path:return '[]'
         return await app_updates.process('gh', 'api', path)
     monkeypatch.setattr(app_updates, 'github_read', metadata)
     result=await app_updates.check()
@@ -210,6 +211,7 @@ async def test_release_check_keeps_closed_failure_boundary_and_recovery(stage,er
     calls=[]
     failing=True
     async def metadata(*args,**kwargs):
+        if 'releases?per_page=' in args[0]:return '[]'
         calls.append('release_metadata')
         if failing and stage=='release_metadata':raise error
         return json.dumps({'tag_name':'v1.2.3'})
@@ -708,6 +710,7 @@ async def test_installed_ahead_of_release_is_explicit_and_never_tracks_main(monk
     async def component_updates(*args): return []
     monkeypatch.setattr(app_updates.components,'updates',component_updates)
     async def metadata(path, **kwargs):
+        if 'releases?per_page=' in path:return '[]'
         return await app_updates.process('gh', 'api', path)
     monkeypatch.setattr(app_updates, 'github_read', metadata)
     result=await app_updates.check()

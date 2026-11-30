@@ -377,6 +377,11 @@ def consumer_assets(root, dist, version, revision):
     producer = root / "scripts/windows_consumer_release.py"
     if not producer.is_file():
         return []
+    if (root / 'scripts/platform_release.py').is_file():
+        sys.path.insert(0, str(root / 'scripts'))
+        from consumer_release_handoff import independent_platforms
+        if independent_platforms(root):
+            return []  # Complete Windows assets arrive only through their own ready platform.
     receipt = dist / 'complete-hosts.json'
     if receipt.is_file():
         # complete_host_assets already revalidated this original Setup, command,
@@ -415,6 +420,11 @@ def complete_host_assets(root, dist, version, revision):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     paths = module.verify(dist, version=version, revision=revision)
+    if (root / 'scripts/platform_release.py').is_file():
+        from consumer_release_handoff import independent_platforms
+        if independent_platforms(root):
+            from platform_release import platform_assets
+            return platform_assets(root, dist, paths, version, revision)
     # verify_dist owns the fresh wheel/sdist base. Native entries come afterward.
     with (dist / 'SHA256SUMS').open('a') as sums:
         for path in paths:
@@ -432,6 +442,24 @@ def publish(root, repository, tag, revision, dist):
     verify_dist(root, dist, tag[1:], repository, revision)
     native = complete_host_assets(root, dist, tag[1:], revision)
     windows = consumer_assets(root, dist, tag[1:], revision)
+    independent = False
+    application = []
+    if (root / 'scripts/platform_release.py').is_file():
+        sys.path.insert(0, str(root / 'scripts'))
+        from consumer_release_handoff import independent_platforms
+        independent = independent_platforms(root)
+        if independent:
+            from platform_release import application_asset
+            application = application_asset(root, dist, tag[1:], revision)
+            from platform_release import require_bridge, advertisements, check_advertisements
+            from types import SimpleNamespace
+            publication_owner = SimpleNamespace(run=run)
+            bridge = require_bridge(root, repository, tag[1:], owner=publication_owner)
+            ads = advertisements(dist, tag[1:], revision, bridge, [*application, *native])
+            check_advertisements(repository, bridge, ads, owner=publication_owner)
+        else:
+            from platform_release import bridge_asset
+            application = bridge_asset(root, dist, tag[1:], revision)
     # Recheck remote immediately before mutation. Tags are never moved or deleted.
     remote = run("git", "ls-remote", "origin", "refs/tags/" + tag, "refs/tags/" + tag + "^{}", cwd=root)
     rows = [line.split() for line in remote.splitlines()]
@@ -449,6 +477,9 @@ def publish(root, repository, tag, revision, dist):
     if release and release.get("isPrerelease"):
         raise ValueError("Existing release is a prerelease; stable publication requires explicit review")
     if release and not release["isDraft"]:
+        if independent:
+            from platform_release import advertise
+            advertise(root, repository, tag, revision, dist, owner=publication_owner, paths=[*application, *native])
         print("Release already published; immutable tag and assets left unchanged.")
         return
     notes = release_notes(root, tag[1:])
@@ -460,13 +491,16 @@ def publish(root, repository, tag, revision, dist):
             "Amplifier Unified " + tag[1:], *(['--notes-file', str(notes_file)] if notes else ['--generate-notes']))
     elif notes:
         run('gh', 'release', 'edit', tag, '--repo', repository, '--notes-file', str(notes_file))
-    assets = [*sorted(dist.glob("*.whl")), *sorted(dist.glob("*.tar.gz")), dist / "SHA256SUMS", *windows, *native]
+    assets = [*sorted(dist.glob("*.whl")), *sorted(dist.glob("*.tar.gz")), dist / "SHA256SUMS", *windows, *native, *application]
     run("gh", "release", "upload", tag, *map(str, assets), "--repo", repository, "--clobber")
     # Do not make an older repair release latest over an already published newer version.
     newer = any(VERSION.fullmatch(item["tagName"].removeprefix("v"))
                 and tuple(map(int, item["tagName"].removeprefix("v").split("."))) > tuple(map(int, tag[1:].split(".")))
                 and not item["isDraft"] and not item.get("isPrerelease") for item in releases)
-    run("gh", "release", "edit", tag, "--repo", repository, "--draft=false", "--latest=" + str(not newer).lower())
+    run("gh", "release", "edit", tag, "--repo", repository, "--draft=false", "--latest=" + str(not newer and not independent).lower())
+    if independent:
+        from platform_release import advertise
+        advertise(root, repository, tag, revision, dist, owner=publication_owner, paths=[*application, *native])
     print("Published " + tag + " at " + revision)
 
 
@@ -486,7 +520,7 @@ def main():
         '--version X.Y.Z --repository OWNER/REPO --revision FULL_COMMIT_SHA. '
         'The workflow verifies its candidate receipt before staging; the record is not publication proof.'
     ))
-    parser.add_argument("command", choices=["prepare", "import-dates", "plan", "stage-source", "verify", "publish"])
+    parser.add_argument("command", choices=["prepare", "import-dates", "plan", "stage-source", "verify", "publish", "publish-platform"])
     parser.add_argument("--dist", type=Path, default=Path("dist"))
     parser.add_argument("--version")
     parser.add_argument("--notes-file", type=Path, help="One authored release entry as JSON (prepare only)")
@@ -533,6 +567,10 @@ def main():
             verify_dist(root, args.dist, args.version, args.repository, args.revision)
         except (ValueError, OSError) as exc:
             parser.exit(1, f'Release verification failed: {exc}\n')
+    elif args.command == 'publish-platform':
+        from platform_release import publish as publish_platform
+        print(json.dumps(publish_platform(root, args.repository, args.tag, args.revision, args.dist,
+                                         owner=sys.modules[__name__])))
     else:
         publish(root, args.repository, args.tag, args.revision, args.dist)
 

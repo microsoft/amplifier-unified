@@ -182,6 +182,36 @@ A new minimum-updater field cannot change already shipped code that ignores it.
 Spark-1 adoption of the bridge is a separately authorized deployment, not a
 development test or sufficient evidence about all other installations.
 
+### Platform delivery transition (November 30, 2026)
+
+Independent platform delivery uses a complete compatibility release to preserve
+the older updater's actual selection behavior. The initial reader-capable release
+still includes every declared platform and remains GitHub's latest release. Its
+immutable `platform-bridge.json` binds the source, version and targets. A later
+release can enable independent delivery only after the publisher verifies that
+complete bridge. Keeping new independent releases `latest=false` prevents an old
+updater from skipping directly to a version whose platform has not finished.
+
+Each later application version publishes its original wheel and source archive
+once. Windows, Linux and Mac then publish their qualified platform assets as they
+become ready, without replacing shared checksums or another platform's files.
+An immutable readiness record published last binds each platform to that exact
+application and its original production evidence. The publisher then appends a
+unique availability advertisement to the complete bridge. Updated readers use
+that bounded catalogue to select ready deliveries for their own installation;
+they do not scan the project's historical releases or assume their list order.
+Interrupted publication remains unavailable until its matching assets, readiness
+record and discovery advertisement are complete. Existing bridge assets and
+checksums are preserved.
+
+This transition is implemented by the existing release and update owners, with no
+additional channel service or installation registry. The
+[runtime delivery guide](../architecture/consumer-runtime.md#publish-platforms-independently)
+defines the source policy, original-producer handoff and late-platform workflow.
+Publication still requires the affected platform's checks and preserves all
+existing update, history and recovery ownership. This platform transition does
+not itself settle the earlier source-only Git packaging proposal.
+
 ## Build and qualification ownership
 
 The canonical frontend build continues to produce `amplifier_web/static`.
