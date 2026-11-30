@@ -174,6 +174,79 @@ def service_fixture():
     return module
 
 
+async def test_prequeue_baseline_seeds_stop_and_real_native_history_without_newer_api(tmp_path, monkeypatch):
+    from amplifier_web.host.storage import SessionStore
+    from amplifier_foundation.session import SharedSessionStore
+    module = service_fixture()
+    root = tmp_path / "installed"
+    (root / "workspace").mkdir(parents=True)
+    monkeypatch.setenv("AMPLIFIER_HOME", str(root / "shared"))
+    monkeypatch.setenv("AMPLIFIER_SESSION_STATE_HOME", str(root / "ownership"))
+    lookups = []
+    def no_queue(name):
+        lookups.append(name)
+        assert name == "amplifier_web.message_queue"
+        return None
+    monkeypatch.setattr(module.importlib.util, "find_spec", no_queue)
+
+    # Exact .134.2 service seam: create, message, Stop and save exist;
+    # there is no waiting-message module or queue action to call.
+    class Baseline:
+        def __init__(self):
+            self.row, self.actions, self.saved = None, [], set()
+        async def dispatch(self, action, args):
+            self.actions.append(action)
+            if action == "session.create":
+                self.row = {"id": "wsl-update-native-history", "title": args["title"], "messages": [],
+                            "interruptionRevision": 0}
+            elif action == "conversation.stop":
+                assert args == {"sessionId": self.row["id"]}
+                self.row["interruptionRevision"] += 1
+            else:
+                pytest.fail("The old baseline does not offer this action")
+        def _session(self, *, hydrate):
+            assert hydrate is False
+            return self.row
+        def _message(self, session, role, text):
+            session["messages"].append({"role": role, "text": text})
+        def _save_changes(self, *, sessions):
+            self.saved.update(sessions)
+    service = Baseline()
+    result = await module.seed_baseline_state(service, root)
+    assert service.actions == ["session.create", "conversation.stop"]
+    assert service.saved == {result["sessionId"]}
+    assert "queuedMessages" not in service.row
+    assert lookups == ["amplifier_web.message_queue"]
+    assert module.retained_baseline(service.row, result)
+    store = SessionStore.for_app(root / "app", root / "workspace")
+    rows, metadata = store.load(result["sessionId"])
+    assert [row["role"] for row in rows] == ["user", "assistant"]
+    assert metadata["name"] == service.row["title"]
+    assert Path(result["nativeHistory"]) == store.directory(result["sessionId"])
+    # The writer held actual Foundation ownership and released it afterward.
+    held = SharedSessionStore(root / "workspace", result["sessionId"], root=root / "ownership").acquire(app="test")
+    held.release()
+
+
+async def test_prequeue_seed_refuses_unaudited_newer_baseline_before_effects(tmp_path, monkeypatch):
+    module = service_fixture()
+    monkeypatch.setattr(module.importlib.util, "find_spec", lambda name: object())
+    with pytest.raises(ValueError, match="audited pre-queue baseline"):
+        await module.seed_baseline_state(object(), tmp_path / "absent")
+    assert not (tmp_path / "absent").exists()
+
+
+@pytest.mark.parametrize("queue", [{}, {"status": "held", "items": []},
+                                   {"status": "held", "items": [{"id": "unexpected"}]}])
+def test_baseline_absence_witness_rejects_new_queue_state(queue):
+    module = service_fixture()
+    stage = {"waitingQueue": {"support": "absent-in-baseline", "preservation": "absence"}}
+    assert module.retained_baseline({"interruptionRevision": 1}, stage)
+    assert not module.retained_baseline({"interruptionRevision": 0}, stage)
+    assert not module.retained_baseline({"interruptionRevision": 1}, {})
+    assert not module.retained_baseline({"interruptionRevision": 1, "queuedMessages": queue}, stage)
+
+
 @pytest.mark.parametrize("fault", [None, "health-source", "health-version", "not-healthy", "wrong-app", "unacknowledged", "old-attempt",
                                   "old-source", "pendingApp", "pendingRestart", "pendingReplacement"])
 def test_service_success_requires_original_acknowledged_target_without_pending_effects(fault):

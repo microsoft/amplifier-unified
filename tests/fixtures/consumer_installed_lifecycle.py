@@ -115,9 +115,7 @@ async def lifecycle():
         if args.stage_service_update:
             # Preserve the completed rollback above. This separately identified
             # second attempt leaves activation to the actual managed host.
-            from amplifier_web import message_queue
-            from amplifier_web.host.storage import SessionStore
-            from amplifier_foundation.session import SharedSessionStore
+            from consumer_wsl_service_update import seed_baseline_state
             from amplifier_web.shared_settings import atomic_write
             assert manager.running_identity['version']==BASELINE_VERSION
             assert manager.running_identity['revision']==args.baseline_source
@@ -125,23 +123,10 @@ async def lifecycle():
             with (ROOT/'service-update-intent.json').open('x') as stream:
                 intent={'id':'wsl-service-update-'+uuid.uuid4().hex,'scope':'app'}
                 json.dump(intent,stream)
-            shared=ROOT/'installed/shared'; workspace=ROOT/'installed/workspace'
+            shared=ROOT/'installed/shared'
             if not (shared/'settings.yaml').exists():
                 atomic_write(shared/'settings.yaml','providers: []\n',private=True)
-            await service.dispatch('session.create',{'title':'WSL update retained state','bundle':'work'})
-            session=service._session(hydrate=False); sid=session['id']
-            service._message(session,'user','Keep this earlier WSL update message')
-            message_queue.enqueue(service,session,{'text':'Keep this input held'},'wsl-update-held','ui')
-            await service.dispatch('conversation.stop',{'sessionId':sid})
-            service._save_changes(sessions={sid})
-            store=SessionStore.for_app(home,workspace)
-            held=SharedSessionStore(workspace,sid,root=ROOT/'installed/ownership').acquire(app='consumer-wsl-update')
-            try:
-                store.save(sid,[{'role':'user','content':'Earlier WSL update question'},
-                                {'role':'assistant','content':'Earlier synthetic answer'}],
-                           {'working_dir':str(workspace),'name':'WSL update history'})
-            finally:
-                held.release()
+            retained=await seed_baseline_state(service,ROOT/'installed')
             await manager.publish(application={'status':'update','latest':'v'+VERSION,
                 'revision':SOURCE,'consumerBundle':DELIVERY},applicationIntent=intent)
             await app_updates.stage(manager)
@@ -150,10 +135,9 @@ async def lifecycle():
             validated=json.loads((folder/'validated.json').read_text())
             assert validated['probe']['ok'] and not generations.active(home)
             target={'folder':folder,'prefix':folder/'payload/python',**validated}
-            native=store.directory(sid)
             staged={'source':SOURCE,'version':VERSION,'baselineSource':args.baseline_source,
                 'baselineVersion':BASELINE_VERSION,'delivery':DELIVERY,'root':str(ROOT/'installed'),
-                'sessionId':sid,'nativeHistory':str(native),'intent':intent,
+                **retained,'intent':intent,
                 'generation':candidate['generation'],'attemptId':candidate['attemptId'],
                 'python':str(generations.executable(target)),'runningIdentity':manager.running_identity}
             atomic_write(ROOT/'service-update-stage.json',json.dumps(staged,indent=2)+'\n',private=True)
