@@ -1,7 +1,7 @@
 name: Qualify local Windows dependency delivery
 on:
   push:
-    branches: [qualify/arcade-offline-dependencies-20261130, qualify/arcade-offline-dependencies-framing-20261130]
+    branches: [qualify/arcade-offline-dependencies-20261130, qualify/arcade-offline-dependencies-framing-20261130, qualify/arcade-offline-dependencies-closure-20261130]
     paths:
       - .github/workflows/windows-dependency-delivery.yml
       - scripts/windows_dependency_delivery.py

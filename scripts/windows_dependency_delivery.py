@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(1, str(ROOT))
 from build_consumer_candidate import application_wheel, collector_project, qualified_host_inputs
 from collect_consumer_inputs import freeze_sources, prepare_project
-from materialize_consumer_inputs import (build_environment, download_wheel, git_spec,
+from materialize_consumer_inputs import (build_environment, download_wheel, git_spec, native_wheel,
                                         materialize, select_packages)
 from package_consumer_host import digest, native_target
 
@@ -177,6 +177,41 @@ def locked_backend_wheels(uv, inputs, output, app, env):
     shutil.copyfile(project / 'uv.lock', output / 'delivery/build-backends.lock')
 
 
+def locked_resolver_wheels(lock_path, destination):
+    """Retain original registry metadata for every universal-lock branch.
+
+    Materialization exports the installed native runtime. Ordinary uv lock also
+    reads dependencies behind other environment markers, even when sync will
+    not install them here. Acquire those original locked wheels, never invent
+    metadata or narrow the worker's resolution environments to hide a branch.
+    """
+    receipts = []
+    for package in tomllib.loads(Path(lock_path).read_text())['package']:
+        if set(package.get('source', {})) != {'registry'}:
+            continue
+        name, locked = native_wheel(package)
+        path = destination / name
+        retained = path.exists()
+        if retained:
+            if path.is_symlink() or not path.is_file() or digest(path) != locked['hash'][7:]:
+                raise ValueError('Exported registry wheel differs from its acquisition lock')
+        else:
+            download_wheel(package, destination)
+        receipts.append({'name': package['name'], 'version': package['version'],
+                         'file': name, 'sha256': locked['hash'][7:],
+                         'url': locked['url'], 'alreadyMaterialized': retained})
+    return {'lockSha256': digest(lock_path), 'wheels': receipts}
+
+
+def prepare_worker_project(delivery, project):
+    # Match runtime_environment.stage: carry a prior lock, including its registry
+    # URLs, then let ordinary no-index resolution move to the local flat index.
+    # Copy both inputs so qualification never rewrites the exported originals.
+    project.mkdir()
+    shutil.copyfile(delivery / 'worker-project.toml', project / 'pyproject.toml')
+    shutil.copyfile(delivery / 'uv.lock', project / 'uv.lock')
+
+
 def package_guard(output):
     """Finite hosted-runner exact-domain guard, restored byte-for-byte in finally."""
     path = Path(os.environ['SystemRoot']) / 'System32/drivers/etc/hosts'
@@ -297,6 +332,8 @@ def build(args):
     materialize(project=project, output=inputs, uv=uv, resolve=True)
     delivery.mkdir()
     shutil.copytree(inputs / 'wheelhouse', delivery / 'wheelhouse')
+    save(delivery / 'resolver-wheel-receipts.json',
+         locked_resolver_wheels(inputs / 'uv.lock', delivery / 'wheelhouse'))
     shutil.copyfile(wheel.path, delivery / wheel.path.name)
     for name in ('materialization.json', 'source-bindings.json', 'runtime-roots.txt', 'wheel-receipts.json', 'uv.lock'):
         shutil.copyfile(inputs / name, delivery / name)
@@ -345,14 +382,12 @@ print(json.dumps(out))''' % (PACKAGES,)
         rows = json.loads(run([candidate_python, '-B', '-I', '-c', PROBE], env=test_env, capture=True))
         run([uv, 'pip', 'check', '--python', candidate_python], env=test_env)
         save(output / 'ordinary-app-installed.json', rows)
-        # Re-resolve the canonical exact-source declaration against the local
-        # flat index. The acquisition lock's PyPI URLs are not installation
-        # inputs for this no-index proof.
+        # Re-resolve the canonical exact-source declaration and retained prior
+        # lock against the local flat index, as ordinary runtime staging does.
         test_env['UV_CACHE_DIR'] = str(fresh / 'worker-cache')
         test_env['UV_PROJECT_ENVIRONMENT'] = str(fresh / 'worker')
         worker_project = fresh / 'worker-project'
-        worker_project.mkdir()
-        shutil.copyfile(delivery / 'worker-project.toml', worker_project / 'pyproject.toml')
+        prepare_worker_project(delivery, worker_project)
         run([uv, 'lock', '--project', worker_project, '--python', sys.executable], env=test_env)
         run([uv, 'sync', '--locked', '--no-dev', '--no-install-project', '--no-editable',
              '--project', worker_project, '--python', sys.executable], env=test_env)
@@ -376,6 +411,8 @@ print(json.dumps(out))''' % (PACKAGES,)
              'uv': run([uv, '--version'], capture=True).strip(),
              'appWheelSha256': wheel.sha256, 'runtimeDeclarationSha256': hashlib.sha256(runtime.encode()).hexdigest(),
              'selectedComponents': selected, 'ordinaryAppInstall': True, 'lockedWorkerInstall': True,
+             'workerBaselineLockSha256': digest(delivery / 'uv.lock'),
+             'workerResolvedLockSha256': digest(worker_project / 'uv.lock'),
              'freshCaches': True, 'noIndex': True, 'packageDomainInstallationConnections': 0,
              'paidInference': False, 'serviceStarted': False,
              'limits': 'Exact-domain resolver block and no-index install, not arbitrary all-process egress isolation',

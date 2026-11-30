@@ -188,3 +188,73 @@ def test_bad_or_missing_probe_frame_refuses_and_retains_original(tmp_path, monke
     assert len(evidence['stdout']) <= 65536
     assert evidence['exitCode'] == code
     assert evidence['truncated'] == (len(raw) > 65536)
+
+
+def resolver_lock(tmp_path, packages):
+    path = tmp_path / 'uv.lock'
+    text = ''
+    for name, raw, marker in packages:
+        import hashlib
+        text += ('[[package]]\nname=' + json.dumps(name) + '\nversion="1.0"\n'
+                 'source={registry="https://pypi.org/simple"}\n'
+                 'resolution-markers=[' + json.dumps(marker) + ']\n'
+                 'wheels=[{url="https://files.pythonhosted.org/' + name + '-1.0-py3-none-any.whl",hash="sha256:'
+                 + hashlib.sha256(raw).hexdigest() + '"}]\n')
+    text += '[[package]]\nname="source"\nversion="1"\nsource={git="https://github.com/microsoft/source#' + 'a'*40 + '"}\n'
+    path.write_text(text)
+    return path
+
+
+def test_resolver_export_retains_every_locked_marker_branch(tmp_path, monkeypatch):
+    import io
+    import materialize_consumer_inputs
+    packages = [('present', b'original present', "sys_platform == 'win32'"),
+                ('other_impl', b'original other impl', "platform_python_implementation != 'CPython'"),
+                ('other_platform', b'original other platform', "sys_platform == 'emscripten'")]
+    lock = resolver_lock(tmp_path, packages)
+    destination = tmp_path / 'wheels'; destination.mkdir()
+    (destination/'present-1.0-py3-none-any.whl').write_bytes(packages[0][1])
+    downloads = []
+    def original(url, **kwargs):
+        downloads.append(url)
+        name = url.rsplit('/', 1)[-1].split('-')[0]
+        return io.BytesIO(next(raw for key, raw, _marker in packages if key == name))
+    monkeypatch.setattr(materialize_consumer_inputs, 'urlopen', original)
+    result = delivery.locked_resolver_wheels(lock, destination)
+    assert [r['name'] for r in result['wheels']] == [p[0] for p in packages]
+    assert [r['alreadyMaterialized'] for r in result['wheels']] == [True, False, False]
+    assert len(downloads) == 2
+    assert all((destination/(name+'-1.0-py3-none-any.whl')).read_bytes() == raw for name, raw, _ in packages)
+    assert result['lockSha256'] == delivery.digest(lock)
+
+
+@pytest.mark.parametrize('existing', [True, False])
+def test_resolver_export_rejects_changed_original_bytes(tmp_path, monkeypatch, existing):
+    import io
+    import materialize_consumer_inputs
+    lock = resolver_lock(tmp_path, [('example', b'original', "sys_platform == 'win32'")])
+    destination = tmp_path / 'wheels'; destination.mkdir()
+    target = destination/'example-1.0-py3-none-any.whl'
+    if existing:
+        target.write_bytes(b'changed')
+    monkeypatch.setattr(materialize_consumer_inputs, 'urlopen', lambda *a, **k: io.BytesIO(b'changed'))
+    with pytest.raises(ValueError, match='differs from'):
+        delivery.locked_resolver_wheels(lock, destination)
+    assert target.read_bytes() == b'changed' if existing else not target.exists()
+
+
+def test_worker_qualification_carries_prior_registry_lock_without_mutating_export(tmp_path):
+    exported = tmp_path / 'delivery'; exported.mkdir()
+    lock = resolver_lock(exported, [('example', b'original', "sys_platform == 'win32'")])
+    declaration = b'[project]\nname="worker"\nversion="1"\ndependencies=["example"]\n'
+    (exported/'worker-project.toml').write_bytes(declaration)
+    original = lock.read_bytes()
+    candidate = tmp_path/'candidate'
+    delivery.prepare_worker_project(exported, candidate)
+    assert (candidate/'pyproject.toml').read_bytes() == declaration
+    assert (candidate/'uv.lock').read_bytes() == original
+    assert b'https://pypi.org/simple' in original
+    (candidate/'uv.lock').write_bytes(b'local resolution result')
+    assert lock.read_bytes() == original
+    with pytest.raises(FileExistsError):
+        delivery.prepare_worker_project(exported, candidate)
