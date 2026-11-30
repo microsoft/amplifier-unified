@@ -938,10 +938,15 @@ async def test_postpromotion_recovery_verifies_serving_witness_not_new_launch_ta
     validated = {'revision': 'c' * 40, 'generation': 'e' * 32, 'version': '0.71.5',
                  'componentDigest': 'f' * 64}
     folder = generations.directory(manager.home, validated['revision'], validated['generation'])
-    (folder / 'tools/amplifier-unified/Scripts').mkdir(parents=True)
+    (folder / 'tools/amplifier-unified').mkdir(parents=True)
     (folder / 'validated.json').write_text(json.dumps(validated))
-    (folder / 'tools/amplifier-unified/Scripts/pythonw.exe').write_bytes(b'new interpreter')
     promoted = generations.promote(manager.home, validated, prefix)
+    # The real selector uses this test runner's generation layout (bin on
+    # Linux, Scripts on Windows). Supply its windowless sibling so the test
+    # reaches the serving-owner mismatch rather than a missing fixture file.
+    candidate_windowless = generations.executable(promoted).with_name('pythonw.exe')
+    candidate_windowless.parent.mkdir(parents=True, exist_ok=True)
+    candidate_windowless.write_bytes(b'new interpreter')
     # This is the original failing seam: the real target selector now points at
     # a different executable although the old native process is still serving.
     with pytest.raises(windows_service.WindowsServiceError, match='differs'):
