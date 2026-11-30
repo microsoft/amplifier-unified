@@ -401,13 +401,10 @@ def adopt(args):
 
 
 def script_candidate(args, root, output, group, plan, fixture):
-    from amplifier_web import windows_consumer_upgrade as upgrade, windows_launcher_refresh as refresh
     from amplifier_web.deployment import write_private
     from amplifier_web.windows_files import directory
-    # The preceding classic transition has passed. Restore its genuine earlier
-    # task/receipts before exercising the different script-install cutover.
-    journal = refresh.read_json(root / "app", refresh.JOURNAL)
-    assert upgrade._recover(root, journal)["recovered"] is True
+    # Exercise the original stopped legacy installation. The adoption owner
+    # rolls it back before the separate classic upgrade begins.
     program = root.with_name(root.name + "-app")
     save(output / "script-program.json", {"root": str(program), "parent": str(root)})
     for name in ("", "app", "shared", "ownership", "capture", "import", "s", "workspace", "cache",
@@ -504,14 +501,14 @@ def run(args):
             inventory_evidence(root, output, "prepared-retained")
             save(root / "consumer-upgrade-selection.json", {"schema": 2, "kind": plan["kind"],
                  "version": plan["version"], "source": plan["source"], "delivery": plan["delivery"]})
+            if args.script_adoption:
+                # Complete adoption and its public rollback while the original
+                # legacy task and receipts still exist, before classic upgrade.
+                call([python, "-B", "-I", *common, "--phase", "script", "--firewall-group", group], env=env, cwd=root, timeout=900)
             result = json.loads(call([python, "-B", "-I", "-m", "amplifier_web.windows_consumer_upgrade",
                  "--root", root, "--selection", root / "consumer-upgrade-selection.json"], env=env, cwd=root, timeout=600))
             save(output / "upgrade.json", result)
             call([python, "-B", "-I", *common, "--phase", "verify"], env=env, cwd=root)
-            if args.script_adoption:
-                # Execute recovery and native private writes in the installed
-                # candidate, not an ambient controller import.
-                call([python, "-B", "-I", *common, "--phase", "script", "--firewall-group", group], env=env, cwd=root, timeout=900)
     except BaseException as error:
         save(output / "failure.json", {"status": "FAIL", "errorType": type(error).__name__, "detail": str(error)[-8000:]})
         raise

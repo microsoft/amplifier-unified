@@ -1,4 +1,5 @@
 """Portable contracts for the hosted retained-generation fixture, no downloads."""
+from contextlib import contextmanager, nullcontext
 import hashlib
 import importlib.util
 import json
@@ -309,3 +310,120 @@ def test_nominal_success_is_not_enough_to_claim_acceptance(completed, change):
     with pytest.raises(AssertionError):
         fixture.verify(completed.args)
     assert not (completed.output / "result.json").exists()
+
+
+@pytest.fixture
+def legacy_controller(tmp_path, monkeypatch):
+    """Exercise the real controller sequence with installed commands as boundaries."""
+    from amplifier_web import consumer_bundles, windows_files, deployment
+    native, temp = tmp_path / "native", tmp_path / "temp"
+    temp.mkdir()
+    for path in (native / "windows-setup/amplifier-unified.exe", tmp_path / "uv.exe",
+                 tmp_path / "git/cmd/git.exe", tmp_path / "earlier.whl"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"owned fixture input")
+    plan = {"kind": "windows-consumer-packaged", "source": "a" * 40,
+            "version": "0.138.1", "delivery": {"sha256": "b" * 64}}
+    candidate = {"archive": native / "host.zip", "sha256": "b" * 64, "manifestSha256": "c" * 64}
+    state = {"phase": "original", "guardCalls": 0, "failScript": False}
+    calls = []
+
+    def guard():
+        state["guardCalls"] += 1
+
+    helper = SimpleNamespace(require_ci=guard, canonical_temp=lambda: temp,
+                             token_user_default_owner=nullcontext)
+    packaged = SimpleNamespace(firewall=lambda *args: None)
+    monkeypatch.setattr(fixture, "load", lambda name, path:
+                        helper if "setup_helpers" in name or "guard" in name else packaged)
+    monkeypatch.setattr(fixture, "verified_candidate", lambda path: (candidate, plan))
+    monkeypatch.setattr(fixture, "verified_inputs", lambda *args, **kwargs:
+                        {"wheels": [], "wheelhouse": str(tmp_path / "cache")})
+
+    @contextmanager
+    def directory(path, **options):
+        Path(path).mkdir(parents=True, exist_ok=True)
+        yield
+
+    def stage(archive, destination, **options):
+        (destination / "python").mkdir(parents=True)
+        (destination / "python/python.exe").write_bytes(b"candidate interpreter")
+        put(destination / "bundle.json", {})
+
+    monkeypatch.setattr(windows_files, "directory", directory)
+    monkeypatch.setattr(consumer_bundles, "stage_archive", stage)
+    monkeypatch.setattr(fixture, "classic_base", lambda root: root / "python/classic-base/python.exe")
+    monkeypatch.setattr(fixture, "install_classic_tool", lambda *args, **kwargs: None)
+    monkeypatch.setattr(fixture, "inventory_evidence", lambda *args: None)
+
+    def private(path, content, *, owned_root):
+        assert Path(path).is_relative_to(owned_root)
+        Path(path).write_text(content)
+
+    monkeypatch.setattr(deployment, "write_private", private)
+
+    def call(argv, **options):
+        argv = [str(item) for item in argv]
+        if argv == ["git", "--exec-path"]:
+            return str(tmp_path / "git/mingw64/libexec/git-core")
+        if "--phase" in argv:
+            phase = argv[argv.index("--phase") + 1]
+            assert state["guardCalls"]
+            calls.append(phase)
+            if phase in {"script", "adopt"}:
+                assert state["phase"] == "original", "script case must receive the original legacy installation"
+                if state["failScript"]:
+                    raise RuntimeError("script adoption or rollback was not confirmed")
+                state["phase"] = "restored"
+            return "{}"
+        if "amplifier_web.windows_consumer_upgrade" in argv:
+            calls.append("upgrade")
+            assert state["phase"] in {"original", "restored"}
+            state["phase"] = "upgraded"
+            return json.dumps({"ok": True, "committed": True})
+        return ""
+
+    monkeypatch.setattr(fixture, "call", call)
+    args = SimpleNamespace(native_build=native, application_wheel=tmp_path / "earlier.whl",
+                           wheel_cache=None, output=tmp_path / "evidence", uv=tmp_path / "uv.exe",
+                           script_adoption=True)
+    return SimpleNamespace(args=args, state=state, calls=calls, plan=plan, temp=temp)
+
+
+@pytest.mark.parametrize("script_adoption", [False, True])
+def test_script_adoption_and_rollback_precede_classic_upgrade(legacy_controller, script_adoption):
+    t = legacy_controller
+    t.args.script_adoption = script_adoption
+    fixture.run(t.args)
+    assert t.calls == ["classic", "retained", *(["script"] if script_adoption else []),
+                       "upgrade", "verify", "cleanup"]
+    assert json.loads((t.args.output / "cleanup.json").read_bytes())["rootRemoved"] is True
+
+
+def test_unconfirmed_script_case_stops_before_classic_upgrade_and_still_cleans_up(legacy_controller):
+    t = legacy_controller
+    t.state["failScript"] = True
+    with pytest.raises(RuntimeError, match="not confirmed"):
+        fixture.run(t.args)
+    assert t.calls == ["classic", "retained", "script", "cleanup"]
+    assert not (t.args.output / "upgrade.json").exists()
+    assert json.loads((t.args.output / "cleanup.json").read_bytes()) == {
+        "taskRemoved": True, "firewallRemoved": True, "rootRemoved": True}
+
+
+def test_script_case_uses_original_state_without_a_completed_upgrade_journal(legacy_controller):
+    t = legacy_controller
+    root = t.temp / "original"
+    for name in ("host/python/python.exe", "git/cmd/git.exe", "uv/uv.exe", "bin/amplifier-unified.exe"):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"original input")
+    put(root / "consumer-upgrade-selection.json", t.plan)
+    put(root / "consumer-install.json", {"kind": "windows-consumer-preview"})
+    put(root / "app/config/services/original.json", {"registration": "unchanged"})
+    before = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    fixture.script(SimpleNamespace(root=root, output=t.args.output, firewall_group="owned-fixture"))
+    assert t.state["guardCalls"] == 1 and t.calls == ["adopt"]
+    assert {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+    assert json.loads((t.args.output / "script-program.json").read_bytes()) == {
+        "root": str(root.with_name(root.name + "-app")), "parent": str(root)}
