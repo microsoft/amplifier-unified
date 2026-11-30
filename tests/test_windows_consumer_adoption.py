@@ -1,9 +1,11 @@
 """Task-owned native migration keeps original data and fences newer intent."""
 from contextlib import nullcontext
 from copy import deepcopy
+from dataclasses import replace
 import hashlib
 import json
 from types import SimpleNamespace
+from xml.etree import ElementTree as ET
 
 import pytest
 
@@ -38,7 +40,9 @@ async def staged(old_installation, monkeypatch):
     state = {'sessions': [], 'stop': 'held', 'queueRevision': 7, 'configurationRevision': 2}
     monkeypatch.setattr(adoption, '_snapshot', lambda home, paths: deepcopy(state))
     monkeypatch.setattr(reset, 'repair_lock', lambda home: nullcontext())
-    monkeypatch.setattr(deployment, 'load_server_config', lambda home, **kwargs: {'port': 8942, 'public_origins': ['https://localhost:8942']})
+    monkeypatch.setattr(deployment, 'load_server_config', lambda home, **kwargs: {
+        'port': 8942, 'public_origins': ['https://localhost:8942'],
+        'tls': {'method': 'ca', 'cert': 'config/tls/leaf.crt', 'key': 'config/tls/leaf.key'}})
     monkeypatch.setattr(tls, 'ca_fingerprint', lambda home: 'c' * 64)
     monkeypatch.setattr(tls, 'tls_ready', lambda home, config: True)
     monkeypatch.setattr(app_worker_qualification, 'prepared', lambda home: {'readiness': 'prepared', 'generation': 'old'})
@@ -109,12 +113,18 @@ async def test_newer_intent_during_probe_publishes_no_operation(staged, monkeypa
 
 
 @pytest.mark.parametrize('operation', ['remove', 'create'])
-async def test_registration_failure_restores_exact_task(staged, operation):
+async def test_registration_failure_waits_for_explicit_rollback(staged, operation):
     t = staged
     result = await prepare(t)
     t.old.fault[operation] = True
     with pytest.raises(RuntimeError, match='injected'):
         await adoption.activate(result['operation'])
+    calls = list(t.old.calls)
+    assert (await adoption.observe(result['operation']))['status'] == 'unknown'
+    assert (await adoption.activate(result['operation']))['status'] == 'unknown'
+    assert (await adoption.start(result['operation']))['status'] == 'unknown'
+    assert t.old.calls == calls
+    await adoption.rollback(result['operation'])
     assert t.old.task == t.old.original_task
     assert json.loads((t.root / payload.RECEIPT).read_bytes()) == t.receipt
     assert (await adoption.observe(result['operation']))['status'] == 'waiting'
@@ -150,7 +160,8 @@ async def test_running_task_is_not_adopted(staged):
 @pytest.mark.parametrize('origin', ['https://127.0.0.1:8942', 'https://arcade:8942'])
 async def test_saved_secure_address_is_preserved(staged, monkeypatch, origin):
     monkeypatch.setattr(deployment, 'load_server_config', lambda home, **kwargs: {
-        'port': 8942, 'public_origins': [origin]})
+        'port': 8942, 'public_origins': [origin],
+        'tls': {'method': 'ca', 'cert': 'config/tls/leaf.crt', 'key': 'config/tls/leaf.key'}})
     discovery = adoption.discover(staged.root)
     assert discovery['kind'] == 'script'
     assert discovery['selection']['network']['origin'] == origin
@@ -190,4 +201,188 @@ async def test_passive_observation_keeps_service_stopped_and_start_is_not_replay
     assert (await adoption.start(prepared['operation']))['status'] == 'unknown'
     assert (await adoption.activate(prepared['operation']))['status'] == 'unknown'
     assert len(calls) == 1
+    unchanged(t.old)
+
+
+def serialized_scheduler(t, monkeypatch, mode='format', transform=None):
+    """Use the real ownership reader with Scheduler's documented XML changes."""
+    original = service._scheduler
+    returned = []
+    if mode == 'defaults':
+        monkeypatch.setattr(service, '_lookup', lambda name: (t.old.spec.sid, 1))
+    def scheduler(operation, sid, **kwargs):
+        value = original(operation, sid, **kwargs)
+        if operation == 'create':
+            tree = ET.fromstring(value['xml'])
+            ET.SubElement(tree.find(service._q('RegistrationInfo')), service._q('Date')).text = '2026-11-30T22:00:00'
+            if mode == 'defaults':
+                tree.find(f"{service._q('Triggers')}/{service._q('LogonTrigger')}/{service._q('UserId')}").text = 'SYNTHETIC\\Owner'
+                omitted = {'Enabled', 'RunLevel', 'StartWhenAvailable', 'WakeToRun', 'RunOnlyIfIdle',
+                           'RunOnlyIfNetworkAvailable', 'AllowStartOnDemand', 'Priority', 'Hidden', 'AllowHardTerminate'}
+                for parent in tree.iter():
+                    for node in list(parent):
+                        if node.tag.split('}')[-1] in omitted:
+                            parent.remove(node)
+            ET.indent(tree)
+            xml = ET.tostring(tree, encoding='unicode')
+            if transform:
+                xml = transform(xml)
+            t.old.task['xml'] = xml
+            value = dict(t.old.task)
+            returned.append(value)
+        return value
+    monkeypatch.setattr(service, '_scheduler', scheduler)
+    return returned
+
+
+@pytest.mark.parametrize('mode', ['format', 'defaults'])
+async def test_registered_and_restored_scheduler_xml_are_validated_and_bound_exactly(staged, monkeypatch, mode):
+    t = staged
+    returned = serialized_scheduler(t, monkeypatch, mode)
+    prepared = await prepare(t)
+    active = await adoption.activate(prepared['operation'])
+    assert active['status'] == 'installed' and active['canStart']
+    _, row, identity, _ = adoption._operation(prepared['operation'])
+    assert row['registeredTask'] == returned[0]['xml'] == t.old.task['xml']
+    assert row['registeredTask'] != row['newTask']
+    assert service.owned_spec(row['registeredTask'], t.old.spec.sid, t.old.home) == service.owned_spec(row['newTask'], t.old.spec.sid, t.old.home)
+    await adoption.rollback(prepared['operation'])
+    _, row, _, _ = adoption._operation(prepared['operation'])
+    assert row['restoredTask'] == returned[1]['xml'] == t.old.task['xml']
+    assert row['restoredTask'] != identity['task']
+    assert service.owned_spec(row['restoredTask'], t.old.spec.sid, t.old.home) == t.old.spec
+    assert row['phase'] == 'rolled-back' and not (t.old.home / locations.BINDING).exists()
+    unchanged(t.old)
+
+
+@pytest.mark.parametrize('change', ['action', 'principal', 'home', 'python', 'registration'])
+async def test_registration_of_a_different_definition_is_never_bound_or_rolled_back(staged, monkeypatch, change):
+    t = staged
+    def changed(xml):
+        if change in {'home', 'python', 'registration'}:
+            spec = service.owned_spec(xml, t.old.spec.sid, t.old.home)
+            field, value = {'home': ('data_dir', str(t.old.root / 'other-home')),
+                            'python': ('python', str(t.old.root / 'other-program/pythonw.exe')),
+                            'registration': ('registration_id', '2' * 32)}[change]
+            return service.task_xml(replace(spec, **{field: value}))
+        tree = ET.fromstring(xml)
+        path = ('Actions/Exec/Command' if change == 'action' else 'Principals/Principal/UserId')
+        tree.find('/'.join(service._q(part) for part in path.split('/'))).text = 'different authority'
+        return ET.tostring(tree, encoding='unicode')
+    serialized_scheduler(t, monkeypatch, transform=changed)
+    prepared = await prepare(t)
+    with pytest.raises((ValueError, service.TaskNotConfirmed)):
+        await adoption.activate(prepared['operation'])
+    row = json.loads((t.root / adoption.OPERATION).read_bytes())
+    assert row['registeredTask'] is None and row['phase'] == 'activating'
+    effects = [call for call in t.old.calls if call != 'query']
+    assert effects == ['remove', 'create']
+    assert (await adoption.observe(prepared['operation']))['status'] == 'unknown'
+    with pytest.raises((ValueError, service.TaskNotConfirmed)):
+        await adoption.rollback(prepared['operation'])
+    assert [call for call in t.old.calls if call != 'query'] == effects
+    unchanged(t.old)
+
+
+async def test_later_equivalent_serialization_is_still_a_changed_exact_witness(staged, monkeypatch):
+    t = staged
+    serialized_scheduler(t, monkeypatch)
+    prepared = await prepare(t)
+    await adoption.activate(prepared['operation'])
+    before = t.old.task['xml']
+    t.old.task['xml'] = before.replace('2026-11-30T22:00:00', '2026-11-30T22:01:00')
+    assert service.owned_spec(before, t.old.spec.sid, t.old.home) == service.owned_spec(t.old.task['xml'], t.old.spec.sid, t.old.home)
+    async def healthy(root):
+        return {'ok': True, 'service': {'registered': True}, 'network': {}}
+    monkeypatch.setattr(payload, 'observe_installed', healthy)
+    calls = []
+    monkeypatch.setattr(service, 'command', lambda *args: calls.append(args))
+    effects = [call for call in t.old.calls if call != 'query']
+    observed = await adoption.observe(prepared['operation'])
+    assert observed['status'] == 'unknown' and not observed['canStart'] and not observed['serviceStarted']
+    with pytest.raises(ValueError, match='changed'):
+        await adoption.start(prepared['operation'])
+    with pytest.raises(ValueError, match='Another service'):
+        await adoption.rollback(prepared['operation'])
+    assert not calls and [call for call in t.old.calls if call != 'query'] == effects
+    unchanged(t.old)
+
+
+@pytest.mark.parametrize('loss', ['exception', 'receipt', 'journal'])
+async def test_unconfirmed_registration_never_captures_a_later_task_or_replays(staged, monkeypatch, loss):
+    t = staged
+    serialized_scheduler(t, monkeypatch)
+    scheduler = service._scheduler
+    def uncertain(operation, sid, **kwargs):
+        value = scheduler(operation, sid, **kwargs)
+        if operation == 'create':
+            if loss == 'exception':
+                raise RuntimeError('lost registration result')
+            if loss == 'receipt':
+                return {'exists': True}
+        return value
+    monkeypatch.setattr(service, '_scheduler', uncertain)
+    save = adoption._save
+    def interrupted(root, row, before, phase, **changes):
+        if loss == 'journal' and 'registeredTask' in changes:
+            raise KeyboardInterrupt()
+        return save(root, row, before, phase, **changes)
+    monkeypatch.setattr(adoption, '_save', interrupted)
+    prepared = await prepare(t)
+    with pytest.raises((RuntimeError, ValueError, KeyboardInterrupt)):
+        await adoption.activate(prepared['operation'])
+    assert service._read(t.old.home)[1] is not None
+    row = json.loads((t.root / adoption.OPERATION).read_bytes())
+    assert row['registeredTask'] is None and row['phase'] == 'activating'
+    effects = [call for call in t.old.calls if call != 'query']
+    assert (await adoption.observe(prepared['operation']))['status'] == 'unknown'
+    assert (await adoption.activate(prepared['operation']))['status'] == 'unknown'
+    assert (await adoption.start(prepared['operation']))['status'] == 'unknown'
+    with pytest.raises(ValueError, match='Another service'):
+        await adoption.rollback(prepared['operation'])
+    assert [call for call in t.old.calls if call != 'query'] == effects == ['remove', 'create']
+    unchanged(t.old)
+
+
+async def test_interruption_after_durable_registration_allows_exact_explicit_rollback(staged, monkeypatch):
+    t = staged
+    serialized_scheduler(t, monkeypatch)
+    save = adoption._save
+    def interrupted(root, row, before, phase, **changes):
+        if phase == 'active':
+            raise KeyboardInterrupt()
+        return save(root, row, before, phase, **changes)
+    monkeypatch.setattr(adoption, '_save', interrupted)
+    prepared = await prepare(t)
+    with pytest.raises(KeyboardInterrupt):
+        await adoption.activate(prepared['operation'])
+    assert (await adoption.observe(prepared['operation']))['status'] == 'unknown'
+    assert json.loads((t.root / adoption.OPERATION).read_bytes())['registeredTask'] == t.old.task['xml']
+    await adoption.rollback(prepared['operation'])
+    assert service._read(t.old.home)[1] == t.old.spec
+    assert (await adoption.observe(prepared['operation']))['status'] == 'waiting'
+    unchanged(t.old)
+
+
+async def test_lost_rollback_registration_keeps_unknown_state_and_original_data(staged, monkeypatch):
+    t = staged
+    serialized_scheduler(t, monkeypatch)
+    prepared = await prepare(t)
+    await adoption.activate(prepared['operation'])
+    scheduler = service._scheduler
+    def uncertain(operation, sid, **kwargs):
+        value = scheduler(operation, sid, **kwargs)
+        if operation == 'create':
+            raise RuntimeError('lost rollback registration result')
+        return value
+    monkeypatch.setattr(service, '_scheduler', uncertain)
+    with pytest.raises(RuntimeError, match='lost rollback'):
+        await adoption.rollback(prepared['operation'])
+    assert service._read(t.old.home)[1] == t.old.spec
+    assert not (t.old.home / locations.BINDING).exists()
+    effects = [call for call in t.old.calls if call != 'query']
+    assert (await adoption.observe(prepared['operation']))['status'] == 'unknown'
+    with pytest.raises(ValueError, match='Another service'):
+        await adoption.rollback(prepared['operation'])
+    assert [call for call in t.old.calls if call != 'query'] == effects
     unchanged(t.old)
