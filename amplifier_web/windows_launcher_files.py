@@ -26,6 +26,10 @@ FILES = ('amplifier_web/__init__.py',
  'amplifier_web/auth.py',
  'amplifier_web/browser_entry.py',
  'amplifier_web/cli.py',
+ 'amplifier_web/consumer_bundles.py',
+ 'amplifier_web/consumer_installation.py',
+ 'amplifier_web/consumer_runtime.py',
+ 'amplifier_web/consumer_updates.py',
  'amplifier_web/deployment.py',
  'amplifier_web/deployment_service.py',
  'amplifier_web/host/__init__.py',
@@ -75,8 +79,12 @@ FILES = ('amplifier_web/__init__.py',
 PACKAGES = ('aiohappyeyeballs',
  'aiohttp',
  'aiosignal',
+ 'amplifier-core',
+ 'amplifier-foundation',
+ 'annotated-types',
  'attrs',
  'cffi',
+ 'click',
  'cryptography',
  'filelock',
  'frozenlist',
@@ -84,14 +92,21 @@ PACKAGES = ('aiohappyeyeballs',
  'multidict',
  'propcache',
  'pycparser',
+ 'pydantic',
+ 'pydantic-core',
  'pyyaml',
+ 'tomli',
+ 'typing-extensions',
+ 'typing-inspection',
  'yarl')
 
 DYNAMIC = {
-    'amplifier_web/application_generations.py::delegate::-m::hand_over(python, ["-I", "-m", "amplifier_web", *args])': (),  # Runs the app generation.
+    'amplifier_web/application_generations.py::delegate::-m::hand_over(python, [*(["-B"] if packaged else []), "-I", "-m", "amplifier_web", *args])': (),  # Runs the app generation.
     'amplifier_web/application_generations.py::delegate::__file__::if not Path(__file__).resolve().is_relative_to(Path(sys.prefix).resolve()):': (),  # Compares the package path.
     "amplifier_web/application_generations.py::verify_candidate::-c::result = subprocess.run([str(python), '-I', '-c', GRAPH_PROBE],": (),  # Reads metadata in the app generation.
     'amplifier_web/cli.py::_parse::-m::command.add_argument("--model", "-m")': (),  # A command-line option, not a program.
+    'amplifier_web/consumer_installation.py::_launcher::-m::command = [str(python), "-B", "-I", "-m", "amplifier_web.consumer_installation",': (),  # Describes the installed POSIX bootstrap.
+    'amplifier_web/consumer_updates.py::verify_candidate::-c::result = subprocess.run([str(runtime.python), "-B", "-I", "-c", components.GRAPH_PROBE],': (),  # Reads metadata in the app generation.
     'amplifier_web/deployment_service.py::_generated_unit_matches::-m::elif re.fullmatch(r"python(?:\\d+(?:\\.\\d+)*)?", executable) and args[1:3] == ["-m", "amplifier_web"]:': (),  # Compares saved arguments.
     "amplifier_web/host/config.py::<module>::__file__::_KNOWN_PROVIDER_SOURCES = json.loads((Path(__file__).parents[1] / 'provider_sources.json').read_text())": ('amplifier_web/provider_sources.json',),  # Reads bundled provider names.
     'amplifier_web/reset.py::<module>::__file__::_spec = importlib.util.spec_from_file_location("app_optional_features", Path(__file__).with_name("app_optional_features.': ('amplifier_web/app_optional_features.py',),  # Loads the standalone metadata-only feature helper.

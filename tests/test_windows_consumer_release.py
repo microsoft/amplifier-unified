@@ -1,4 +1,5 @@
 """Consumer build/publication binding controls; native compilation is separate."""
+import ast
 import copy
 import hashlib
 import importlib.util
@@ -122,7 +123,10 @@ def test_only_the_application_release_can_become_latest():
     upload = application.index('run("gh", "release", "upload", tag')
     publish = application.index('"--draft=false", "--latest=" + str(not newer).lower()')
     assert application.index('"--verify-tag", "--draft"') < upload < publish
-    assert "*windows]" in application[application.rindex("assets = [", 0, upload):upload]
+    assets = ast.parse(application[application.rindex("assets = [", 0, upload):upload].strip()).body[0].value
+    included = {item.value.id for item in assets.elts
+                if isinstance(item, ast.Starred) and isinstance(item.value, ast.Name)}
+    assert {"windows", "native"} <= included
 
 
 def test_producer_is_build_only_no_target_compiler_or_trust_mutation():
