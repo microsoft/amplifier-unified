@@ -27,6 +27,7 @@ def subject(tmp_path, monkeypatch):
     (payload / 'bundle.json').write_bytes(raw)
     output = tmp_path / 'first-chat'
     control = tmp_path / 'first-chat-control'
+    native_temp = tmp_path / 'ordinary-user-temp'; native_temp.mkdir()
     calls, mode = [], {'value': 'success'}
 
     def save(path, value):
@@ -37,7 +38,8 @@ def subject(tmp_path, monkeypatch):
             raise AssertionError('hosted Windows required')
 
     helpers = SimpleNamespace(require_ci=require_ci, save=save,
-                              token_user_default_owner=nullcontext)
+                              token_user_default_owner=nullcontext,
+                              canonical_temp=lambda: native_temp)
 
     def firewall(action, group, programs=()):
         calls.append((action, group, list(programs)))
@@ -59,21 +61,26 @@ def subject(tmp_path, monkeypatch):
             raise RuntimeError('worker exited nonzero')
         if mode['value'] == 'timeout':
             raise TimeoutError('owned tree closed after deadline')
-        output.mkdir()
+        subject = Path(argv[argv.index('--output') + 1])
+        assert subject.parent == native_temp and subject != output
+        subject.mkdir()
+        (subject / 'settings.yaml').write_text('private synthetic connection, not an artifact')
+        (subject / 'payload-before.json').write_text('[]')
+        (subject / 'payload-after.json').write_text('[]')
         result = {'ok': True, 'externalNetworkBlocked': True, 'workersExited': True,
                   'payloadUnchanged': True, 'source': manifest['source']}
         if mode['value'] == 'partial-proof':
             result['workersExited'] = False
         if mode['value'] == 'wrong-source':
             result['source'] = 'b' * 40
-        save(output / 'first-chat-result.json', result)
+        save(subject / 'first-chat-result.json', result)
 
     helpers.owned_command = owned_command
     native = SimpleNamespace(firewall=firewall)
     monkeypatch.setattr(module, 'load', lambda name, filename: helpers if filename == 'manual_app_handoff_native.py' else native)
     monkeypatch.setattr(module.sys, 'executable', str(python))
     return SimpleNamespace(module=module, payload=payload, digest=hashlib.sha256(raw).hexdigest(),
-                           output=output, control=control, calls=calls, mode=mode)
+                           output=output, control=control, calls=calls, mode=mode, native_temp=native_temp)
 
 
 def test_success_runs_real_fixture_in_owned_job_and_removes_only_its_rule_group(subject):
@@ -90,6 +97,10 @@ def test_success_runs_real_fixture_in_owned_job_and_removes_only_its_rule_group(
     assert worker[1][-2:] == ['--windows-firewall-group', add[1]]
     assert worker[2]['timeout'] == 420
     assert worker[2]['diagnostics'] is True
+    assert Path(result['subjectRoot']).parent == s.native_temp
+    assert set(result['retainedReceipts']) == {'first-chat-result.json', 'payload-before.json', 'payload-after.json'}
+    assert {path.name for path in s.output.iterdir()} == set(result['retainedReceipts'])
+    assert not (s.output / 'settings.yaml').exists()
     assert json.loads((s.control / 'result.json').read_text()) == result
 
 
@@ -113,6 +124,34 @@ def test_unsettled_tree_keeps_network_containment_and_cannot_report_cleanup(subj
     assert result['status'] == 'FAIL' and result['rulesRemoved'] is False
     assert result['jobsSettled'] is False and 'cleanupErrorType' in result
     assert [call[0] for call in s.calls] == ['add', 'worker']
+    assert not s.output.exists()
+
+
+def test_receipt_failure_after_worker_settlement_still_removes_owned_firewall(subject, monkeypatch):
+    s = subject
+    def refuse(*args):
+        raise ValueError('unsafe receipt')
+    monkeypatch.setattr(s.module, 'retain_receipts', refuse)
+    with pytest.raises(ValueError, match='unsafe receipt'):
+        s.module.run(s.payload, s.digest, s.output)
+    report = json.loads((s.control / 'result.json').read_text())
+    assert report['jobsSettled'] and report['rulesRemoved'] and report['status'] == 'FAIL'
+    assert s.calls[-1] == ('remove', s.calls[0][1], [])
+
+
+@pytest.mark.parametrize('kind', ['link', 'oversized'])
+def test_receipt_export_refuses_links_and_oversized_results(subject, kind):
+    s = subject
+    root = s.native_temp / 'owned'; root.mkdir()
+    path = root / 'first-chat-result.json'
+    if kind == 'link':
+        private = root / 'private'; private.write_text('not evidence')
+        path.hardlink_to(private)
+    else:
+        path.write_bytes(b' ' * (1024 * 1024 + 1))
+    with pytest.raises(ValueError, match='bounded regular'):
+        s.module.retain_receipts(root, s.output)
+    assert not s.output.exists()
 
 
 def test_cleanup_failure_cannot_turn_a_completed_worker_into_pass(subject):
