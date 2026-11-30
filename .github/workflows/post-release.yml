@@ -39,6 +39,7 @@ jobs:
     outputs:
       publication_run_id: ${{ steps.release.outputs.publication_run_id }}
       publication_run_attempt: ${{ steps.release.outputs.publication_run_attempt }}
+      publication_status: ${{ steps.release.outputs.publication_status }}
       revision: ${{ steps.release.outputs.revision }}
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
@@ -56,8 +57,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/post_release_checks.py resolve --output "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        if: steps.release.outputs.publication_status == 'published'
       - name: Verify and install the published assets outside the checkout
         id: install
+        if: steps.release.outputs.publication_status == 'published'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
@@ -85,6 +88,7 @@ jobs:
   readiness:
     if: >-
       ${{ !cancelled() && needs.resolve.outputs.identity_result == 'success' &&
+          needs.resolve.outputs.publication_status == 'published' &&
           (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.broad)) }}
     needs: resolve
     uses: ./.github/workflows/public-readiness.yml
@@ -93,6 +97,7 @@ jobs:
   python:
     if: >-
       ${{ !cancelled() && needs.resolve.outputs.identity_result == 'success' &&
+          needs.resolve.outputs.publication_status == 'published' &&
           (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.broad)) }}
     needs: resolve
     permissions:
@@ -106,6 +111,7 @@ jobs:
   browser:
     if: >-
       ${{ !cancelled() && needs.resolve.outputs.identity_result == 'success' &&
+          needs.resolve.outputs.publication_status == 'published' &&
           (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.broad)) }}
     needs: resolve
     uses: ./.github/workflows/browser-checks.yml
@@ -114,6 +120,7 @@ jobs:
   integrations:
     if: >-
       ${{ !cancelled() && needs.resolve.outputs.identity_result == 'success' &&
+          needs.resolve.outputs.publication_status == 'published' &&
           (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.broad)) }}
     needs: resolve
     uses: ./.github/workflows/integration-checks.yml
@@ -124,6 +131,7 @@ jobs:
   report:
     if: >-
       always() &&
+      needs.resolve.outputs.publication_status != 'not-published' &&
       (needs.resolve.result != 'success' || github.event_name != 'workflow_run') &&
       ((github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||

@@ -286,6 +286,7 @@ def test_broad_checks_are_nightly_or_explicit_and_keep_distinct_package_boundari
         # the installed-package smoke fails; cancelled/unresolved runs do not.
         assert ' '.join(post['jobs'][lane]['if'].split()) == (
             "${{ !cancelled() && needs.resolve.outputs.identity_result == 'success' && "
+            "needs.resolve.outputs.publication_status == 'published' && "
             "(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.broad)) }}")
         assert post['jobs'][lane]['needs'] == 'resolve'
         assert post['jobs'][lane]['with']['revision'] == '${{ needs.resolve.outputs.revision }}'
@@ -304,7 +305,10 @@ def test_broad_checks_are_nightly_or_explicit_and_keep_distinct_package_boundari
     assert identity['run'] == 'python scripts/post_release_checks.py resolve --output "$GITHUB_OUTPUT"'
     assert identity['env'] == {'GH_TOKEN': '${{ github.token }}'}
     assert resolve['steps'][-1]['run'] == 'python scripts/post_release_checks.py report --summary-only'
-    assert any(s.get('id') == 'install' for s in resolve['steps'])
+    install = next(s for s in resolve['steps'] if s.get('id') == 'install')
+    assert install['if'] == "steps.release.outputs.publication_status == 'published'"
+    setup_uv = next(s for s in resolve['steps'] if s.get('uses', '').startswith('astral-sh/setup-uv@'))
+    assert setup_uv['if'] == install['if']
     assert 'installed-package' not in post['jobs']
     assert release['jobs']['prepare']['steps'][-1]['with']['name'] == 'host-source-resolution'
     assert post['jobs']['report']['permissions'] == {'contents': 'read', 'issues': 'write'}
@@ -356,11 +360,13 @@ def test_post_release_manual_guard_and_report_share_verified_identity():
     nightly = "github.event_name == 'schedule' && github.ref == 'refs/heads/main'"
     assert ' '.join(resolve['if'].split()) == f'({nightly}) || ({manual}) || ({automatic})'
     assert ' '.join(report['if'].split()) == (
-        f"always() && (needs.resolve.result != 'success' || github.event_name != 'workflow_run') && "
+        "always() && needs.resolve.outputs.publication_status != 'not-published' && "
+        "(needs.resolve.result != 'success' || github.event_name != 'workflow_run') && "
         f'(({nightly}) || ({manual}) || ({automatic}))')
     assert resolve['outputs'] == {
         **{name: '${{ steps.release.outputs.' + name + ' }}'
-           for name in ('publication_run_id', 'publication_run_attempt', 'revision', 'tag', 'version')},
+           for name in ('publication_run_id', 'publication_run_attempt', 'publication_status',
+                        'revision', 'tag', 'version')},
         'identity_result': '${{ steps.release.outcome }}',
         'install_result': '${{ steps.install.outcome }}'}
     assert post['concurrency'] == {

@@ -667,6 +667,7 @@ def test_workflow_keeps_independent_artifacts_and_one_full_python_owner():
     assert caller['with'] == {'revision': '${{ needs.resolve.outputs.revision }}'}
     assert ' '.join(caller['if'].split()) == (
         "${{ !cancelled() && needs.resolve.outputs.identity_result == 'success' && "
+        "needs.resolve.outputs.publication_status == 'published' && "
         "(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.broad)) }}")
     python = yaml.load((workflows / 'python-checks.yml').read_text(), Loader=yaml.BaseLoader)
     job = python['jobs']['python']
