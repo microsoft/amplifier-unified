@@ -151,7 +151,6 @@ def bridge_asset(root, dist, version, revision):
 
 def require_bridge(root, repository, version, *, owner):
     """Check the complete legacy latest before any independent publication effect."""
-    from consumer_release_handoff import delivery_policy
     latest = json.loads(owner.run('gh', 'api', f'repos/{repository}/releases/latest'))
     if latest.get('immutable') is True:
         raise ValueError('GitHub has locked the compatibility bridge; availability cannot be appended')
@@ -172,10 +171,10 @@ def require_bridge(root, repository, version, *, owner):
     targets = record.get('targets')
     if (record.get('schemaVersion') != 1 or record.get('kind') != 'independent-platform-bridge'
             or record.get('version') != tag[1:] or not isinstance(record.get('source'), str)
-            or not re.fullmatch('[a-f0-9]{40}', record['source']) or not isinstance(targets, list)
-            or any(t not in availability.TARGETS for t in targets) or len(targets) != len(set(targets))
-            or not delivery_policy(root)[0].issubset(set(targets))):
-        raise ValueError('Compatibility bridge does not cover the declared platforms')
+            or not re.fullmatch('[a-f0-9]{40}', record['source']) or not isinstance(targets, list) or not targets
+            or any(not isinstance(t, str) or t not in availability.TARGETS for t in targets)
+            or len(targets) != len(set(targets))):
+        raise ValueError('Compatibility bridge has an invalid original platform selection')
     remote = owner.run('git', 'ls-remote', 'origin', 'refs/tags/' + tag, 'refs/tags/' + tag + '^{}', cwd=root)
     rows = [r.split() for r in remote.splitlines()]
     resolved = next((r[0] for r in rows if len(r) == 2 and r[1].endswith('^{}')),
@@ -184,6 +183,8 @@ def require_bridge(root, repository, version, *, owner):
         raise ValueError('Compatibility bridge differs from its immutable tag')
     required = ['SHA256SUMS', f'amplifier_unified-{tag[1:]}-py3-none-any.whl',
                 f'amplifier_unified-{tag[1:]}.tar.gz']
+    # The bridge stays complete for its own original platforms. New targets
+    # arrive through separately qualified delivery records and advertisements.
     required += [f'amplifier-unified-{tag[1:]}-{target}.{suffix}'
                  for target in targets for suffix in ('zip', 'manifest.json')]
     if any(names.count(name) != 1 for name in required):
