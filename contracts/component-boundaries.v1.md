@@ -176,6 +176,17 @@ recovery remain supported. Selection moves no user data, enables no policy and
 replays no effect. Historical publication receipts remain valid; source acceptance,
 standalone publication, app selection and live adoption are distinct.
 
+## Computer control delivery
+
+[Amplifier Reach](https://github.com/bkrabach/amplifier-smart-tool-reach) owns the
+standalone caller, helpers, browser extension, actions and optional intelligence.
+Unified consumes its public interfaces and selects a qualified released caller;
+native packaging reuses its installation identity and owner. Unified keeps only
+conversation selection, presentation and thin tool/setup wiring. Its Core/Foundation
+execution does not import Amplifier Reach's optional agent runtime. Exact default
+selection and helper compatibility are recorded independently of source publication.
+See [Computers](computers.v1.md) for setup, interruption, fallback and retirement.
+
 ## Not in v1
 
 Mandatory microservices or a new central runtime framework; promote only when a

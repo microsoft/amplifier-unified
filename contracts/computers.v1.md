@@ -1,0 +1,103 @@
+# Computers through Amplifier Reach — v1
+
+Parent: [Unified family vision](../docs/architecture/VISION.md). Approved direction:
+replace Unified's browser and desktop controller with Amplifier Reach. This
+contract describes the intended behavior; recorded package and host checks establish
+which versions and platforms have demonstrated it.
+
+## One execution owner
+
+Amplifier Reach owns device connections, browser profiles, desktop/browser actions,
+access modes, human-activity handling, setup and optional decision inference. Unified
+uses its public interfaces and does not copy its controller, extension, installer,
+permission model or action catalog. Ordinary operations require no model provider.
+Optional intelligence runs in Amplifier Reach's caller over those same operations;
+provider credentials stay caller-side, outside the model and browser client.
+
+Unified owns the conversation's selected computer, compact activity presentation,
+optional preview and the connection to its existing tool system. A computer selected
+in one conversation does not retarget another. Selection is a preference, not proof
+that a device is ready or an input effect occurred. Changing it never silently
+redirects already accepted work. Unavailable targets remain identified and recoverable.
+
+## Setup and settings
+
+A ready installation is reused without another dashboard or permission ceremony.
+When setup is needed, Unified opens Amplifier Reach's existing setup for the selected
+computer. Native installers share the selected released component and installation
+owner. They preserve app identity and existing grants; they do not launch competing
+helpers or register a second owner of the same browser extension.
+
+**Settings → Computers** lists connections and their observed readiness, with a
+single Manage handoff. The composer selects among those computers. Setup reports the
+specific unfinished OS step or unavailable session rather than exposing internal
+transports, credentials or test evidence. A setup handoff is authenticated and
+short-lived; bearer credentials never appear in browser URLs, transcript or tool
+arguments. A linked Unified instance is not implicitly a control connection.
+
+## Work, interruption and recovery
+
+The chat shows what is being used and offers **Interrupt**; preview is optional and
+collapsed initially. Screenshots and observations preserve source identity, geometry,
+timestamps and partial results through the model/tool boundary. Visible indicators
+must not obscure the pixels the agent needs. An agent's requested target remains
+bound to its device/window/tab; UI presentation does not grant broader access.
+
+Amplifier Reach yields when the person uses the computer and can retry after idle.
+Interrupt cancels current work and fences its queued input. It does not create a
+persistent stopped state or require human Resume before a new attempt. A later
+attempt observes current state and uses a fresh work identity. It never revives
+old input or blindly repeats effects whose outcomes are unknown.
+
+Interrupt has an independent delivery path while a long operation or model call is
+pending. Cancellation preserves completed effects and reports uncertainty about an
+already dispatched effect. Long useful tasks are not cut off by generic short
+request timeouts; connection failures and genuinely stalled transport still produce
+recoverable errors. Neither success prose nor an accepted dispatch proves the
+application result: observation/readback does.
+
+Browser content is data, not authority. Model-specific tool results, image geometry,
+action order and requested confirmation signals survive the adapter. An actual
+required decision is asked concretely in the conversation; there is no additional
+Unified approval ritual for ordinary authorized computer work. Browser-only and full
+computer access follow Amplifier Reach's selected mode through every fallback.
+
+## View-only fallback
+
+**Share screen** remains available in a browser without a helper. It shares pictures
+for the conversation, not keyboard, mouse, DOM or machine access. The browser's own
+source chooser and sharing indicator remain authoritative. Sharing ends when the
+person stops it, its source ends, or its owning client/conversation closes; no
+application timer requires renewal every fifteen minutes. Switching to control
+uses Amplifier Reach, never an alternate built-in controller.
+
+## Delivery and retirement
+
+Unified selects a tested released Amplifier Reach caller and uses capability/version
+readiness to describe its compatible helpers. A new independent Amplifier Reach
+release is usable through that public boundary without copying its behavior into
+Unified. Packaging selects exact defaults and preserves independent update ownership.
+
+The old UI-use tools, computer-use bundle, browser-control extension, controller
+hooks and their setup/settings routes are removed from Unified's default runtime and
+package. Retained generic accounts, chat/native-client pairing and non-control
+capability delivery do not imply old control access or become Amplifier Reach grants.
+Old browser grants do not migrate silently. Existing independently configured bundles
+remain user configuration; Unified does not rewrite their source or replay old work.
+
+## Acceptance
+
+- A fresh installed Unified package selects and operates Amplifier Reach through its
+  actual agent connection; listing tools alone is insufficient.
+- Mac, Windows and Linux checks record the installed artifacts, connection, selected
+  target and observed browser/native result. Headless/private Linux coverage is
+  distinguished from a physical desktop; unsupported OS/session surfaces stay explicit.
+- An existing installation is reused; unfinished setup opens only the needed step.
+  Two conversations keep distinct targets, including reconnect and unavailable devices.
+- Human activity yields, idle permits fresh work, and Interrupt reaches a pending
+  operation without reviving queued input. Unknown effects are inspected before retry.
+- Preview and model responses retain real images; browser-only access cannot gain
+  desktop/file/program authority through a fallback. Shared-screen fallback stays
+  view-only and does not expire solely because fifteen minutes passed.
+- Installed dependency/import and frontend checks prove the retired controller is
+  absent. Package smoke uses the published artifacts; source-only success is separate.

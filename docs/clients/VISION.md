@@ -151,7 +151,9 @@ vision through the shared desktop contract. The Mac companion preview is release
 the integrated workspace and Windows implementation remain future work. This
 consumer record does not change the AHP/ACP destination or claim current parity.
 
-The optional [device connection PoC contract](../../contracts/device-connections.v1.md)
-applies these boundaries to enrollment and local capability providers in the
-current host. It does not require the future AHP/ACP replacement, Tempo or
-new CLI onboarding. The bundled web client supplies one setup experience.
+[Computers through Amplifier Reach](../../contracts/computers.v1.md) provides browser
+and desktop control through one independent capability owner. The composer selects a
+computer; Settings lists connections and hands setup to Amplifier Reach. Existing
+ready installations need no additional dashboard. Browser screen sharing remains
+an optional view-only alternative. This replaces the old control extension and
+UI-use settings rather than adding another control stack beside them.
