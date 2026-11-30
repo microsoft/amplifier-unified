@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import shutil
+import sys
 import zipfile
 
 import pytest
@@ -179,6 +180,38 @@ def test_offline_preparation_does_not_inherit_live_homes_or_network_settings(tmp
     assert env["UV_OFFLINE"] == env["UV_NO_INDEX"] == "1"
     assert env["UV_PYTHON_DOWNLOADS"] == "never"
     assert not {"AMPLIFIER_CONSUMER_BUNDLE", "UV_INDEX_URL", "HTTPS_PROXY", "PYTHONPATH"} & env.keys()
+
+
+def test_real_uv_tool_install_uses_local_constraints_for_git_dependency(tmp_path):
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is required for the native fixture command contract")
+    cache = tmp_path / "wheels"
+    cache.mkdir()
+    def installable(name, requirement=""):
+        package = name.replace("-", "_")
+        dist = package + "-1.0.0.dist-info"
+        path = cache / (package + "-1.0.0-py3-none-any.whl")
+        files = {
+            dist + "/METADATA": "Metadata-Version: 2.1\nName: " + name + "\nVersion: 1.0.0\n" + requirement,
+            dist + "/WHEEL": "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            package + ".py": "def main(): return None\n",
+            dist + "/entry_points.txt": "[console_scripts]\n" + name + "=" + package + ":main\n",
+        }
+        files[dist + "/RECORD"] = "".join(key + ",,\n" for key in [*files, dist + "/RECORD"])
+        with zipfile.ZipFile(path, "w") as archive:
+            for key, value in files.items():
+                archive.writestr(key, value)
+        return path
+    installable("fixture-support")
+    app = installable("fixture-classic", "Requires-Dist: fixture-support @ git+https://invalid.example/no-network\n")
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("fixture-support==1.0.0\n")
+    env = fixture.offline_environment(tmp_path)
+    (tmp_path / "temp").mkdir()
+    fixture.install_classic_tool(uv, sys.executable, app, requirements, cache, env=env, root=tmp_path)
+    installed = tmp_path / "tools/fixture-classic"
+    assert any(installed.rglob("fixture_support-1.0.0.dist-info/METADATA"))
 
 
 @pytest.fixture

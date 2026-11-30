@@ -170,6 +170,15 @@ def offline_environment(root):
     return env
 
 
+def install_classic_tool(uv, python, wheel, requirements, wheelhouse, *, env, root):
+    # tool install resolves its environment; --no-deps is a pip-only option.
+    # The complete exact constraints replace Git requirements with the already
+    # verified local wheel bytes, without fetching or changing their versions.
+    call([uv, "tool", "install", "--offline", "--no-index", "--python", python,
+          "--find-links", wheelhouse, "--overrides", requirements,
+          "--with-requirements", requirements, wheel], env=env, cwd=root)
+
+
 def preserved_files(root, project):
     """Hash private synthetic contents; never include their data in receipts."""
     paths = []
@@ -332,11 +341,11 @@ def run(args):
             shutil.copyfile(args.application_wheel, root / args.application_wheel.name)
             fixture.firewall("add", group, sorted(root.rglob("*.exe")))
             uv, python = root / "uv/uv.exe", root / "host/python/python.exe"
-            call([uv, "tool", "install", "--offline", "--no-index", "--no-deps", "--python", python,
-                  root / args.application_wheel.name], env=env, cwd=root)
             requirement_file = root / "dependencies.txt"
             requirement_file.write_text("".join(row["name"] + "==" + row["version"] + "\n" for row in bound["wheels"]))
             wheelhouse = Path(bound["wheelhouse"])
+            install_classic_tool(uv, python, root / args.application_wheel.name,
+                                 requirement_file, wheelhouse, env=env, root=root)
             classic_python = root / "tools/amplifier-unified/Scripts/python.exe"
             project_name, generation = "q-" + uuid.uuid4().hex, uuid.uuid4().hex
             project = root / "app/runtime" / project_name
@@ -345,9 +354,9 @@ def run(args):
             dependencies = [row["name"] + "==" + row["version"] for row in bound["wheels"]]
             (project / "pyproject.toml").write_text('[project]\nname="retained-native-fixture"\nversion="0.0.0"\nrequires-python=">=3.13"\ndependencies=' + json.dumps(dependencies) + '\n')
             call([uv, "venv", "--offline", "--python", python, project / ".venv"], env=env, cwd=root)
+            call([uv, "pip", "install", "--offline", "--no-index", "--no-deps", "--find-links", wheelhouse,
+                  "--python", project / ".venv/Scripts/python.exe", "--requirements", requirement_file], env=env, cwd=root)
             for selected_python in (classic_python, project / ".venv/Scripts/python.exe"):
-                call([uv, "pip", "install", "--offline", "--no-index", "--no-deps", "--find-links", wheelhouse,
-                      "--python", selected_python, "--requirements", requirement_file], env=env, cwd=root)
                 call([uv, "pip", "check", "--python", selected_python], env=env, cwd=root)
             # The newly created venv executables are now covered too. Existing
             # native rule verifier proves exact active rules, not just flags.
