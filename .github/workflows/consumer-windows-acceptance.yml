@@ -7,6 +7,14 @@ on:
         description: Exact host-matrix run containing the selected Windows x64 sealed payload
         type: string
         required: true
+      retained_worker_only:
+        description: Replay only classic Setup and retained worker against the unchanged original host artifact
+        type: boolean
+        default: false
+      wheel_cache_run_id:
+        description: Exact original windows-local-dependencies run for hash-matched retained-worker wheels
+        type: string
+        required: false
       baseline_run_id:
         description: Optional earlier Windows host run for rollback then automatic sealed-payload refresh with package-network access blocked
         type: string
@@ -75,7 +83,15 @@ jobs:
           BASELINE_SCAN_SHA256: ${{ inputs.baseline_scan_receipt_sha256 }}
           SCAN_ONLY: ${{ inputs.scan_only }}
           REFRESH: ${{ inputs.refresh_definitions }}
+          RETAINED_ONLY: ${{ inputs.retained_worker_only }}
+          WHEEL_CACHE_RUN: ${{ inputs.wheel_cache_run_id }}
+          MINIMUM_SIGNATURE: ${{ inputs.minimum_signature }}
+          EXPECTED_SELECTION: ${{ inputs.expected_scan_selection_sha256 }}
         run: |
+          if ($env:RETAINED_ONLY -eq 'true') {
+            if ($env:WHEEL_CACHE_RUN -cnotmatch '^[1-9][0-9]*$') { throw 'Retained-worker replay requires the exact original wheel-cache run.' }
+            if ($env:BASELINE_RUN -or $env:BASELINE_SCAN_RUN -or $env:BASELINE_SCAN_SHA256 -or $env:LATER_RUN -or $env:LATER_SHA256 -or $env:MINIMUM_SIGNATURE -or $env:EXPECTED_SELECTION -or $env:SCAN_ONLY -eq 'true' -or $env:REFRESH -eq 'true') { throw 'Retained-worker replay does not repeat baseline, fresh-install or scan qualification.' }
+          } elseif ($env:WHEEL_CACHE_RUN) { throw 'A wheel-cache run is only used by retained-worker replay.' }
           if ($env:LATER_RUN -or $env:LATER_SHA256) {
             if ($env:LATER_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:LATER_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Select both the exact later scan run and receipt hash.' }
             if ($env:SCAN_ONLY -eq 'true' -or $env:REFRESH -eq 'true') { throw 'A retained later scan is for installed qualification only; no scan replay.' }
@@ -89,6 +105,13 @@ jobs:
           name: consumer-host-windows-x86_64
           path: ${{ runner.temp }}/selected-host
           run-id: ${{ inputs.host_run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.retained_worker_only == true
+        with:
+          name: windows-local-dependencies
+          path: ${{ runner.temp }}/retained-wheel-cache
+          run-id: ${{ inputs.wheel_cache_run_id }}
           github-token: ${{ github.token }}
       - name: Read the exact retained producer revision
         id: retained
@@ -138,7 +161,7 @@ jobs:
           run-id: ${{ inputs.later_scan_run_id }}
           github-token: ${{ github.token }}
       - name: Verify unchanged input and exercise installed native owner
-        if: inputs.scan_only != true && inputs.refresh_definitions != true
+        if: inputs.scan_only != true && inputs.refresh_definitions != true && inputs.retained_worker_only != true
         shell: pwsh
         env:
           BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
@@ -152,6 +175,89 @@ jobs:
           if ($env:BASELINE_SCAN_RUN) { $extra += @('--baseline-later-scan-receipt', (Join-Path $env:RUNNER_TEMP 'selected-baseline-scan/evidence/windows-defender-scan.json'), '--baseline-later-scan-sha256', $env:BASELINE_SCAN_SHA256, '--baseline-later-scan-run-id', $env:BASELINE_SCAN_RUN) }
           if ($env:LATER_RUN) { $extra += @('--later-scan-receipt', (Join-Path $env:RUNNER_TEMP 'selected-later-scan/evidence/windows-defender-scan.json'), '--later-scan-sha256', $env:LATER_SHA256, '--later-scan-run-id', $env:LATER_RUN) }
           python -B tests/fixtures/windows_packaged_artifact_native.py --artifact (Join-Path $env:RUNNER_TEMP 'selected-host') --producer-source (Join-Path $env:GITHUB_WORKSPACE 'retained-producer') --output (Join-Path $env:RUNNER_TEMP 'host-acceptance') @extra
+      - name: Replay only retained worker using original package and wheel bytes
+        if: inputs.retained_worker_only == true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORIGINAL_HOST_RUN: ${{ inputs.host_run_id }}
+          ORIGINAL_WHEEL_RUN: ${{ inputs.wheel_cache_run_id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import hashlib, json, os, re, shutil, subprocess, sys
+          from pathlib import Path
+          source = Path(os.environ['GITHUB_WORKSPACE'])
+          sys.path.insert(0, str(source / 'tests/fixtures'))
+          sys.path.insert(1, str(source))
+          from windows_packaged_legacy_native import verified_candidate
+          from amplifier_web.consumer_bundles import stage_archive
+          root = Path(os.environ['RUNNER_TEMP']) / 'selected-host'
+          output = Path(os.environ['RUNNER_TEMP']) / 'host-acceptance'
+          output.mkdir()
+          def digest(path):
+              with path.open('rb') as stream:
+                  return hashlib.file_digest(stream, 'sha256').hexdigest()
+          def api(path):
+              return json.loads(subprocess.check_output(['gh', 'api', 'repos/microsoft/amplifier-unified/' + path]))
+          host_run, wheel_run = (os.environ[name] for name in ('ORIGINAL_HOST_RUN', 'ORIGINAL_WHEEL_RUN'))
+          assert all(re.fullmatch('[1-9][0-9]*', value) for value in (host_run, wheel_run))
+          candidate, plan = verified_candidate(root)
+          inputs = json.loads((root / 'producer-inputs.json').read_bytes())
+          original = api('actions/runs/' + host_run)
+          assert original['status'] == 'completed' and original['head_sha'] == inputs['producerSource']
+          assert original['path'] == '.github/workflows/consumer-host-candidates.yml'
+          jobs = api('actions/runs/' + host_run + '/jobs')['jobs']
+          native = next(job for job in jobs if job['name'] == 'native (windows-x86_64, windows-2025, x64)')
+          steps = {step['name']: step for step in native['steps']}
+          assert steps['Materialize native wheels and seal the complete payload']['conclusion'] == 'success'
+          assert steps['Exercise native Windows installation and owned scheduled host']['conclusion'] == 'success'
+          failed = [step['name'] for step in native['steps'] if step['conclusion'] == 'failure']
+          assert failed in ([], ['Qualify existing classic Setup and retained worker without package-network access'])
+          controller = json.loads((root / 'native-install-evidence/controller.json').read_bytes())
+          cleanup = json.loads((root / 'native-install-evidence/cleanup.json').read_bytes())
+          assert controller['status'] == 'PASS' and controller['candidateSource'] == candidate['revision']
+          assert all(cleanup.get(name) is True for name in ('taskRemoved', 'rulesRemoved', 'folderRemoved'))
+          assert not cleanup.get('errors')
+          cache = api('actions/runs/' + wheel_run)
+          assert cache['status'] == 'completed' and cache['conclusion'] == 'success'
+          artifacts = api('actions/runs/' + host_run + '/artifacts')['artifacts']
+          artifact = next(item for item in artifacts if item['name'] == 'consumer-host-windows-x86_64')
+          evidence = output / 'evidence'
+          shutil.copytree(root / 'native-install-evidence', evidence / 'original-native')
+          original_files = ['candidate.json', 'producer-inputs.json', 'application-run.json',
+                            'windows-setup/windows-defender-scan.json', 'windows-setup/windows-consumer-plan.json',
+                            'windows-setup/windows-consumer-release.json']
+          for name in original_files:
+              target = evidence / 'original-producer' / name
+              target.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(root / name, target)
+          files = [root / 'candidate.json', root / 'producer-inputs.json', Path(candidate['archive']),
+                   *sorted((root / 'windows-setup').glob('*.exe'))]
+          selection = {'scope': 'retained-worker-only', 'source': candidate['revision'], 'version': candidate['version'],
+                       'originalRun': {'id': original['id'], 'attempt': original['run_attempt'],
+                                       'source': original['head_sha'], 'conclusion': original['conclusion'], 'failedSteps': failed},
+                       'originalArtifact': {name: artifact[name] for name in ('id', 'name', 'digest', 'size_in_bytes')},
+                       'wheelCacheRun': {'id': cache['id'], 'attempt': cache['run_attempt'], 'source': cache['head_sha']},
+                       'inputs': {str(path.relative_to(root)).replace('\\', '/'): digest(path) for path in files},
+                       'manifestSha256': candidate['manifestSha256'],
+                       'priorProof': 'Original baseline Work first chat and current activation, rollback and data preservation passed; original workflow conclusion is unchanged.',
+                       'limits': 'No rebuild, repeated fresh-install qualification or model-turn claim.'}
+          (output / 'selection.json').write_text(json.dumps(selection, indent=2) + '\n', encoding='utf-8')
+          stage_archive(candidate['archive'], root / 'host', expected_archive_sha256=candidate['sha256'],
+                        expected_sha256=candidate['manifestSha256'], target='windows-x86_64')
+          '@ | python -B -
+          if ($LASTEXITCODE -ne 0) { throw 'Original retained-worker replay inputs did not verify.' }
+          $root = Join-Path $env:RUNNER_TEMP 'selected-host'
+          $cache = Join-Path $env:RUNNER_TEMP 'retained-wheel-cache'
+          $wheels = @(Get-ChildItem -LiteralPath $cache -Filter 'amplifier_unified-0.137.3-py3-none-any.whl' -File -Recurse)
+          $materializations = @(Get-ChildItem -LiteralPath $cache -Filter 'materialization.json' -File -Recurse)
+          if ($wheels.Count -ne 1 -or $materializations.Count -ne 1) { throw 'Select the one original earlier app wheel and dependency materialization.' }
+          $wheelhouse = Join-Path $materializations[0].Directory.FullName 'wheelhouse'
+          $controller = Join-Path $root 'host/python/python.exe'
+          $uv = (Get-Command uv.exe -ErrorAction Stop).Source
+          & $controller -B -I tests/fixtures/windows_packaged_legacy_native.py --native-build $root --previous-wheel $wheels[0].FullName --wheel-cache $wheelhouse --uv $uv --output (Join-Path $env:RUNNER_TEMP 'host-acceptance/evidence')
+          if ($LASTEXITCODE -ne 0) { throw 'Retained-worker replay failed; original package and prior results remain unchanged.' }
       - name: Refresh definitions for the pinned scan-only qualification
         if: inputs.refresh_definitions == true
         shell: pwsh

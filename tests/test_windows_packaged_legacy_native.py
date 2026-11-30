@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
+import shutil
 import zipfile
 
 import pytest
@@ -60,6 +61,67 @@ def test_verified_reuse_binds_original_wheels_and_actual_configured_commit(input
     assert value["configuredPin"]["revision"] == "a" * 40
     assert value["earlier"]["source"] == fixture.PRIOR_SOURCE
     assert all(Path(row["path"]).is_file() for row in value["wheels"])
+
+
+def test_retained_artifact_uses_only_exact_original_wheel_bytes_after_relocation(inputs, tmp_path):
+    cache = tmp_path / "cache"
+    shutil.copytree(inputs.native / "inputs/wheelhouse", cache)
+    original_receipt = (inputs.native / "inputs/wheel-receipts.json").read_bytes()
+    shutil.rmtree(inputs.native / "inputs/wheelhouse")
+    for name in ("runtime-sources.json", "source-bindings.json"):
+        (inputs.native / "inputs" / name).unlink()
+    value = fixture.verified_inputs(inputs.native, inputs.earlier, wheel_cache=cache)
+    assert value["retainedArtifactReplay"] is True
+    assert value["configuredPin"]["revision"] == "a" * 40
+    assert all(Path(row["path"]).parent == cache for row in value["wheels"])
+    assert (inputs.native / "inputs/wheel-receipts.json").read_bytes() == original_receipt
+    next(cache.iterdir()).write_bytes(b"different same-name wheel")
+    with pytest.raises(ValueError, match="Materialized wheel changed"):
+        fixture.verified_inputs(inputs.native, inputs.earlier, wheel_cache=cache)
+
+
+@pytest.fixture
+def sealed_candidate(tmp_path):
+    from test_consumer_desktop_packaging import make_inputs
+    from test_consumer_archive import archive
+    native = tmp_path / "native"
+    args = make_inputs(tmp_path, "windows-x86_64")
+    sealed = archive.seal(tmp_path / "standalone-host", native / "archive",
+                          expected_sha256=args["expected_host_sha256"], target="windows-x86_64")
+    put(native / "candidate.json", sealed)
+    put(native / "producer-inputs.json", {"applicationSource": sealed["revision"]})
+    plan = {"kind": "windows-consumer-packaged", "source": sealed["revision"],
+            "version": sealed["version"], "delivery": {
+                "sha256": sealed["sha256"], "manifestSha256": sealed["manifestSha256"]}}
+    put(native / "windows-setup/windows-consumer-plan.json", plan)
+    return native, sealed, plan
+
+
+def test_original_sealer_revision_field_is_bound_to_manifest_not_invented_source(sealed_candidate):
+    native, sealed, plan = sealed_candidate
+    assert "source" not in sealed
+    original = (native / "candidate.json").read_bytes()
+    value, actual_plan = fixture.verified_candidate(native)
+    assert value["revision"] == plan["source"] and actual_plan == plan
+    assert (native / "candidate.json").read_bytes() == original
+
+
+@pytest.mark.parametrize("change", ["revision", "archive", "manifest", "application"])
+def test_mismatched_retained_candidate_is_refused_before_installation(sealed_candidate, change):
+    native, sealed, plan = sealed_candidate
+    if change == "revision":
+        sealed["revision"] = "f" * 40
+        put(native / "candidate.json", sealed)
+    elif change == "archive":
+        Path(sealed["archive"]).write_bytes(b"changed")
+    elif change == "manifest":
+        sealed["manifestSha256"] = plan["delivery"]["manifestSha256"] = "f" * 64
+        put(native / "candidate.json", sealed)
+        put(native / "windows-setup/windows-consumer-plan.json", plan)
+    else:
+        put(native / "producer-inputs.json", {"applicationSource": "f" * 40})
+    with pytest.raises(ValueError):
+        fixture.verified_candidate(native)
 
 
 @pytest.mark.parametrize("change", ["wheel", "receipt", "sources", "earlier"])

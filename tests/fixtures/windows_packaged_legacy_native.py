@@ -14,7 +14,7 @@ import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -69,7 +69,7 @@ def wheel_identity(path):
     return name, version
 
 
-def verified_inputs(native, earlier):
+def verified_inputs(native, earlier, *, wheel_cache=None):
     """Bind reuse to the original producer receipt, not a folder of same names."""
     native, earlier = Path(native).resolve(), Path(earlier).resolve()
     if (earlier.name != f"amplifier_unified-{PRIOR_VERSION}-py3-none-any.whl"
@@ -83,14 +83,26 @@ def verified_inputs(native, earlier):
     materialization = json.loads((inputs / "materialization.json").read_bytes())
     if materialization.get("target") != "windows-x86_64":
         raise ValueError("Use the original native Windows materialization")
-    for name in ("wheel-receipts.json", "runtime-sources.json", "source-bindings.json"):
+    # Retained artifacts omit disposable source checkouts. The replay consumes
+    # only wheels bound to the original receipt and its exact configured Git pin.
+    names = ("wheel-receipts.json",) if wheel_cache is not None else (
+        "wheel-receipts.json", "runtime-sources.json", "source-bindings.json")
+    for name in names:
         if sha(inputs / name) != materialization["files"][name]:
             raise ValueError("Materialized source or wheel receipt changed")
     receipts = json.loads((inputs / "wheel-receipts.json").read_bytes())
     wheels = []
     for name, row in sorted(receipts.items()):
-        path = Path(row["path"]).resolve(strict=True)
-        if path.parent != (inputs / "wheelhouse").resolve() or sha(path) != row["sha256"]:
+        original = PureWindowsPath(row["path"])
+        if wheel_cache is not None:
+            if original.parent.name != "wheelhouse" or original.name in {"", ".", ".."}:
+                raise ValueError("Original wheel receipt has no wheelhouse identity")
+            wheelhouse = Path(wheel_cache).resolve(strict=True)
+            path = (wheelhouse / original.name).resolve(strict=True)
+        else:
+            wheelhouse = (inputs / "wheelhouse").resolve()
+            path = Path(row["path"]).resolve(strict=True)
+        if path.parent != wheelhouse or sha(path) != row["sha256"]:
             raise ValueError("Materialized wheel changed or left its original wheelhouse")
         actual, version = wheel_identity(path)
         if actual != name or name == "amplifier-unified":
@@ -106,8 +118,39 @@ def verified_inputs(native, earlier):
         raise ValueError("The configured retained pin must have an exact original source")
     return {"earlier": {"version": PRIOR_VERSION, "source": PRIOR_SOURCE, "sha256": PRIOR_SHA256},
             "materializationSha256": sha(inputs / "materialization.json"), "wheels": wheels,
+            "wheelReceiptSha256": sha(inputs / "wheel-receipts.json"),
+            "wheelhouse": str(wheelhouse), "retainedArtifactReplay": wheel_cache is not None,
             "configuredPin": {"package": "amplifier-module-provider-openai",
                               "repository": selected["repository"], "revision": selected["revision"]}}
+
+
+def verified_candidate(native):
+    """Read the sealer's revision field and bind it to the original manifest."""
+    native = Path(native)
+    candidate = json.loads((native / "candidate.json").read_bytes())
+    plan = json.loads((native / "windows-setup/windows-consumer-plan.json").read_bytes())
+    inputs = json.loads((native / "producer-inputs.json").read_bytes())
+    if (not re.fullmatch(r"[a-f0-9]{40}", candidate.get("revision", ""))
+            or not re.fullmatch(r"\d+\.\d+\.\d+", candidate.get("version", ""))
+            or plan["kind"] != "windows-consumer-packaged" or plan["source"] != candidate["revision"]
+            or inputs["applicationSource"] != candidate["revision"]
+            or plan["version"] != candidate["version"] or plan["version"] == PRIOR_VERSION
+            or candidate["target"] != "windows-x86_64"
+            or plan["delivery"]["sha256"] != candidate["sha256"]
+            or plan["delivery"]["manifestSha256"] != candidate["manifestSha256"]):
+        raise ValueError("Original candidate, setup and application identities differ")
+    archive = native / "archive" / f"amplifier-unified-{candidate['version']}-windows-x86_64.zip"
+    if sha(archive) != candidate["sha256"]:
+        raise ValueError("Original candidate archive changed")
+    with zipfile.ZipFile(archive) as bundle:
+        raw = bundle.read("bundle.json")
+    manifest = json.loads(raw)
+    if (hashlib.sha256(raw).hexdigest() != candidate["manifestSha256"]
+            or manifest["source"] != candidate["revision"]
+            or manifest["version"] != candidate["version"]
+            or manifest["target"] != candidate["target"]):
+        raise ValueError("Original bundle manifest differs from candidate identity")
+    return {**candidate, "archive": str(archive.resolve())}, plan
 
 
 def offline_environment(root):
@@ -262,7 +305,8 @@ def run(args):
     helper = load("legacy_setup_helpers", ROOT / "tests/fixtures/manual_app_handoff_native.py")
     fixture = load("legacy_packaged_helpers", ROOT / "tests/fixtures/windows_packaged_host_native.py")
     helper.require_ci()
-    bound = verified_inputs(args.native_build, args.application_wheel)
+    candidate, plan = verified_candidate(args.native_build)
+    bound = verified_inputs(args.native_build, args.application_wheel, wheel_cache=args.wheel_cache)
     output = args.output.resolve()
     save(output / "inputs.json", bound)
     root = helper.canonical_temp() / ("leg-" + uuid.uuid4().hex[:8])
@@ -271,12 +315,6 @@ def run(args):
     sys.path.insert(0, str(ROOT))  # Controller only; every subject is installed and isolated.
     from amplifier_web.consumer_bundles import stage_archive
     from amplifier_web.windows_files import directory
-    candidate = json.loads((args.native_build / "candidate.json").read_bytes())
-    plan = json.loads((args.native_build / "windows-setup/windows-consumer-plan.json").read_bytes())
-    assert plan["kind"] == "windows-consumer-packaged" and plan["source"] == candidate["source"]
-    assert plan["version"] == candidate["version"] and plan["version"] != PRIOR_VERSION
-    assert plan["delivery"]["sha256"] == candidate["sha256"]
-    assert plan["delivery"]["manifestSha256"] == candidate["manifestSha256"]
     env = offline_environment(root)
     cleanup_facts = {"taskRemoved": False, "firewallRemoved": False, "rootRemoved": False}
     try:
@@ -298,7 +336,7 @@ def run(args):
                   root / args.application_wheel.name], env=env, cwd=root)
             requirement_file = root / "dependencies.txt"
             requirement_file.write_text("".join(row["name"] + "==" + row["version"] + "\n" for row in bound["wheels"]))
-            wheelhouse = args.native_build.resolve() / "inputs/wheelhouse"
+            wheelhouse = Path(bound["wheelhouse"])
             classic_python = root / "tools/amplifier-unified/Scripts/python.exe"
             project_name, generation = "q-" + uuid.uuid4().hex, uuid.uuid4().hex
             project = root / "app/runtime" / project_name
@@ -351,6 +389,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--phase", choices=("run", "classic", "retained", "verify", "cleanup"), default="run")
     parser.add_argument("--native-build", type=Path)
+    parser.add_argument("--wheel-cache", type=Path, help="Reuse only wheel bytes matching the retained producer receipt")
     parser.add_argument("--application-wheel", "--previous-wheel", dest="application_wheel", type=Path)
     parser.add_argument("--uv", type=Path)
     parser.add_argument("--output", type=Path, required=True)
