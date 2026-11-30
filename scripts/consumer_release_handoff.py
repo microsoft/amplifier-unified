@@ -400,7 +400,8 @@ def verify_delivery(dist, receipt, *, root):
                 raise ValueError('Native graph qualification inputs changed after assembly')
             original = load(folder / 'manifest.json', limit=MAX_MANIFEST_BYTES)
             shipped = load(dist / row['manifest'], limit=MAX_MANIFEST_BYTES)
-            if (any(original.get(key) != shipped.get(key) for key in ('source', 'version', 'target'))
+            if (sha(folder / 'manifest.json') != row['manifestSha256']
+                    or any(original.get(key) != shipped.get(key) for key in ('source', 'version', 'target'))
                     or original['build_inputs']['wheels'] != shipped['build_inputs']['wheels']):
                 raise ValueError('Delivered payload differs from the qualified native selection')
             verify_native_graph(graph_proof['record'], manifest=original,
@@ -544,12 +545,7 @@ def assemble(value, *, root, dist, work, github, application_proof, evidence=Non
         host, native_graph = qualify_native(folder, source=value['source'], version=value['version'], target=target)
         if qualification is None:
             raise ValueError('Native delivery requires the original application qualification')
-        from release_qualification import verify_native_consumer
-        proof['graphQualification'] = {
-            'record': host['qualification'],
-            'files': retain_native_inputs(folder, staged, target=target, version=value['version']),
-            'scope': verify_native_consumer(root, qualification['evidence'], qualification['candidate'],
-                                           native_graph, qualification['receipts'])}
+        qualified_folder, qualified_host = folder, host
         if target == 'windows-x86_64':
             import windows_consumer_release
             from scan_windows_consumer import REPORT as scan_report
@@ -609,12 +605,29 @@ def assemble(value, *, root, dist, work, github, application_proof, evidence=Non
                 original_run=row['host']['runId'])
             if host['version'] != value['version']:
                 raise ValueError('Signed native version differs from selected application')
+            signed_candidate, signed_graph = qualify_native(signed, source=value['source'],
+                version=value['version'], target=target)
+            if any(signed_candidate.get(key) != host[key] for key in ('sha256', 'manifestSha256')):
+                raise ValueError('Signed native qualification differs from the selected signed archive')
+            # Signing rebuilds from the frozen selection. Git/sdist wheel bytes
+            # may differ, but both independently locked and probed graphs must
+            # retain every package version and source pin.
+            if signed_graph != native_graph:
+                raise ValueError('Signed native graph differs from the original qualified selection')
+            qualified_folder, qualified_host = signed, signed_candidate
+            native_graph = signed_graph
             hosts.append({k: host[k] for k in ('target', 'archive', 'sha256', 'manifestSha256')})
             for original, suffix, kind in [('SIGNED-HOST-INFO.json', 'signing.json', 'mac-host-receipt'),
                                            ('NOTARY-HOST.json', 'notary.json', 'mac-host-notary')]:
                 name = f'amplifier-unified-{value["version"]}-{target}.{suffix}'
                 shutil.copyfile(signed / original, staged / name)
                 extras.append({'name': name, 'sha256': sha(staged / name), 'target': target, 'kind': kind})
+        from release_qualification import verify_native_consumer
+        proof['graphQualification'] = {
+            'record': qualified_host['qualification'],
+            'files': retain_native_inputs(qualified_folder, staged, target=target, version=value['version']),
+            'scope': verify_native_consumer(root, qualification['evidence'], qualification['candidate'],
+                                           native_graph, qualification['receipts'])}
         producers.append(proof)
     chosen = work / 'hosts.json'
     chosen.write_text(json.dumps({'schemaVersion': 1, 'source': value['source'], 'version': value['version'], 'hosts': hosts}))

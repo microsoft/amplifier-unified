@@ -124,6 +124,13 @@ original lock, materialization record, wheel receipts and manifest. Native insta
 offline first chat and real-provider acceptance remain separate results. Earlier
 omission exceptions retain their original scope; they are not upgraded to passes.
 
+For Mac, the signed producer supplies its own final `candidate.json` and locked
+materialized inputs. The handoff qualifies that signed payload and retains its
+probe, manifest and inputs. Its complete package versions and source pins must
+match the unsigned candidate; rebuilt Git/source wheels need not have identical
+bytes across the two producers. Within each producer the wheel hashes remain
+exact, and publication rechecks the final signed manifest against its own probe.
+
 A published update is not proof that an existing Mac has adopted it. Installed
 acceptance still uses the retained bootstrap and ordinary safe update owner, then
 checks the original data identity, health, served assets and a real chat operation.
