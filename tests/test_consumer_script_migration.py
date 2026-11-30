@@ -113,12 +113,14 @@ def test_script_baseline_uses_ordinary_stopped_tls_setup_before_api(tmp_path):
 
     def run(command, label, **options):
         assert ownership.is_dir()
+        if label == "baseline-stop-for-tls":
+            assert not options.get("json_result")
         calls.append((command, label))
         return {"ok": True}
 
     result = fixture.prepare_script_baseline(run, launcher, ownership)
     assert [command[1:] for command, _ in calls] == [
-        ["service", "stop", "--json"], ["setup-tls", "default"], ["service", "start", "--json"]]
+        ["service", "stop"], ["setup-tls", "default"], ["service", "start", "--json"]]
     assert result["emptyScriptDiscovery"] == "Not exercised"
     assert ownership.stat().st_mode & 0o777 == 0o700
     with pytest.raises(FileExistsError):
@@ -139,8 +141,8 @@ def test_script_baseline_requires_confirmed_stop_before_tls_setup(tmp_path):
 
     def run(command, label, **options):
         calls.append(label)
-        return {"ok": False}
+        raise RuntimeError("normal stop did not complete")
 
-    with pytest.raises(RuntimeError, match="did not stop"):
+    with pytest.raises(RuntimeError, match="did not complete"):
         fixture.prepare_script_baseline(run, tmp_path / "amplifier-unified", tmp_path / "ownership")
     assert calls == ["baseline-stop-for-tls"]

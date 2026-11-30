@@ -71,9 +71,9 @@ def prepare_script_baseline(run, launcher, ownership):
     # explicitly owned fixture is about retaining a saved chat, not discovery
     # of an unused script installation with missing folders.
     ownership.mkdir(mode=0o700, parents=True, exist_ok=False)
-    stopped = run([launcher, "service", "stop", "--json"], "baseline-stop-for-tls", json_result=True)
-    if stopped.get("ok") is not True:
-        raise RuntimeError("The ordinary script service did not stop before local HTTPS setup")
+    # Unlike start/status, the normal stop command confirms completion by exit
+    # status and emits no JSON, even with --json.
+    run([launcher, "service", "stop"], "baseline-stop-for-tls")
     run([launcher, "setup-tls", "default"], "baseline-local-tls")
     started = run([launcher, "service", "start", "--json"], "baseline-https-start", json_result=True)
     if started.get("ok") is not True:
@@ -196,7 +196,7 @@ def main(args):
         legacy_python = launcher.resolve().parent / "python"
         if api:
             report["apiBefore"] = model("api-before")
-        run([launcher, "service", "stop", "--json"], "script-normal-stop", json_result=True)
+        run([launcher, "service", "stop"], "script-normal-stop")
         before = state(legacy_python, "retained-before", seed=True)
         assert before["state"]["interruptionRevision"] > 0
         assert before["state"]["queuedMessages"]["status"] == "held"
