@@ -429,7 +429,7 @@ jobs:
           if ($wheels.Count -ne 1) { throw 'Select the one original qualified earlier app wheel; do not reacquire dependencies.' }
           $controller = Join-Path $root 'host/python/python.exe'
           $uv = (Get-Command uv.exe -ErrorAction Stop).Source
-          & $controller -B -I tests/fixtures/windows_packaged_legacy_native.py --native-build $root --previous-wheel $wheels[0].FullName --uv $uv --output (Join-Path $root 'legacy-install-evidence')
+          & $controller -B -I tests/fixtures/windows_packaged_legacy_native.py --native-build $root --previous-wheel $wheels[0].FullName --uv $uv --output (Join-Path $root 'legacy-install-evidence') --script-adoption
           if ($LASTEXITCODE -ne 0) { throw 'Retained legacy worker qualification failed; inspect original result and cleanup.' }
       - name: Run actual Work first chat under macOS loopback-only policy
         if: runner.os == 'macOS'
