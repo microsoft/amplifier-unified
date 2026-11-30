@@ -300,6 +300,32 @@ jobs:
           ref: ${{ steps.baseline.outputs.source }}
           path: retained-baseline-producer
           persist-credentials: false
+      - name: Refresh hosted Defender definitions before building the scanned artifacts
+        if: matrix.target == 'windows-x86_64'
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $receipt = Join-Path $env:RUNNER_TEMP 'windows-defender-readiness.json'
+          if (Test-Path -LiteralPath $receipt) { throw 'Preserve the original definition readiness receipt.' }
+          $record = [ordered]@{schema=1; status='inconclusive'; minimumSignature='1.463.542.0'; policyChanged=$false; remediationRequested=$false; startedAt=[DateTime]::UtcNow.ToString('o')}
+          $fields = @('AMServiceEnabled','AntivirusEnabled','RealTimeProtectionEnabled','AMRunningMode','AMEngineVersion','AMProductVersion','AntivirusSignatureVersion','AntivirusSignatureLastUpdated')
+          try {
+            $record.before = Get-MpComputerStatus | Select-Object -Property $fields
+            Update-MpSignature -ErrorAction Stop
+            $record.after = Get-MpComputerStatus | Select-Object -Property $fields
+            foreach ($field in @('AMServiceEnabled','AntivirusEnabled','RealTimeProtectionEnabled','AMRunningMode')) {
+              if ($record.before.$field -ne $record.after.$field) { $record.policyChanged=$true; throw 'Protection state changed during normal definition refresh.' }
+            }
+            if (-not $record.after.AMServiceEnabled -or -not $record.after.AntivirusEnabled -or [version]$record.after.AntivirusSignatureVersion -lt [version]$record.minimumSignature) { throw 'Current Defender definitions are unavailable.' }
+            $record.status='ready'
+          } catch {
+            $record.errorType=$_.Exception.GetType().Name
+            throw
+          } finally {
+            $record.finishedAt=[DateTime]::UtcNow.ToString('o')
+            $record | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $receipt -Encoding utf8
+          }
       - name: Materialize native wheels and seal the complete payload
         env:
           EXPECTED_TARGET: ${{ matrix.target }}
@@ -363,6 +389,16 @@ jobs:
           manifest="$(python -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "$payload/bundle.json")"
           /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_macos_network.py"
           /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/native-consumer/first-chat"
+      - name: Retain original hosted definition readiness
+        if: always() && matrix.target == 'windows-x86_64'
+        shell: pwsh
+        run: |
+          $receipt = Join-Path $env:RUNNER_TEMP 'windows-defender-readiness.json'
+          if (Test-Path -LiteralPath $receipt) {
+            $root = Join-Path $env:RUNNER_TEMP 'native-consumer'
+            New-Item -ItemType Directory -Path $root -Force | Out-Null
+            Copy-Item -LiteralPath $receipt -Destination (Join-Path $root 'defender-readiness.json')
+          }
       - name: Retain exact candidate assets and finite producer evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -373,6 +409,7 @@ jobs:
             ${{ runner.temp }}/native-consumer/windows-setup
             ${{ runner.temp }}/native-consumer/producer-scripts
             ${{ runner.temp }}/native-consumer/producer-scripts.json
+            ${{ runner.temp }}/native-consumer/defender-readiness.json
             ${{ runner.temp }}/native-consumer/linux-setup
             ${{ runner.temp }}/native-consumer/candidate.json
             ${{ runner.temp }}/native-consumer/producer-inputs.json
