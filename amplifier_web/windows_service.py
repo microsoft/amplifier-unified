@@ -935,9 +935,8 @@ async def _launch_owned_host(spec, python, restart, *, stop_runs=()):
     if any(runtime.stop_requested(spec, run) for run in stop_runs):
         return None, 0, False
     previous = runtime.read(spec)
-    immutable = (Path(python).parent.parent / "bundle.json").is_file()
     owner = await WindowsOwnedProcess.start(
-        [python, *(["-B"] if immutable else []), "-I", "-m", "amplifier_web.windows_service", "--host", spec.encoded()],
+        [python, "-B", "-I", "-m", "amplifier_web.windows_service", "--host", spec.encoded()],
         cwd=spec.workspace, env=dict(os.environ), trusted_python=sys._base_executable)
     owner.stdin.close()
     # The host owns task-output.log. Drain startup output separately so neither

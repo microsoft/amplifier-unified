@@ -133,7 +133,7 @@ DYNAMIC = {
     'amplifier_web/windows_jobs.py::WindowsOwnedProcess::__file__::str(Path(__file__).resolve().with_name("windows_launch_guard.py")),': ('amplifier_web/windows_launch_guard.py',),  # Starts the standalone process guard.
     'amplifier_web/windows_launcher_task.py::helper_xml::-m::"-I", "-m", "amplifier_web.windows_launcher_refresh", "--automatic", payload])': (),  # The helper task's action. It runs with the app generation's Python.
     'amplifier_web/windows_service.py::TaskSpec::-m::command = subprocess.list2cmdline([*(["-B"] if packaged else []), "-I", "-m",': ('amplifier_web/windows_service.py',),  # Starts the existing launcher supervisor.
-    'amplifier_web/windows_service.py::_launch_owned_host::-m::[python, *(["-B"] if immutable else []), "-I", "-m", "amplifier_web.windows_service", "--host", spec.encoded()],': (),  # Runs the separately qualified app generation.
+    'amplifier_web/windows_service.py::_launch_owned_host::-m::[python, "-B", "-I", "-m", "amplifier_web.windows_service", "--host", spec.encoded()],': (),  # Runs the separately qualified app generation.
 }
 # END LAUNCHER FILE LISTS
 

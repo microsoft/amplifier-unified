@@ -133,7 +133,7 @@ def _attach(timeout, rollback):
     # CREATE_NO_WINDOW gives a console program a console without a window.
     # This process then joins that console; it lives while any process uses it.
     helper = subprocess.Popen(
-        [str(python), "-I", "-S", "-c", _HELPER], executable=str(python), cwd=str(python.parent),
+        [str(python), "-B", "-I", "-S", "-c", _HELPER], executable=str(python), cwd=str(python.parent),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW)
     attached = False
