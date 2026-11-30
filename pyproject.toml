@@ -188,6 +188,6 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 
 [tool.amplifier.release]
-# This version must include the update ZIP for the existing Mac bootstrap.
+# Include the Mac update and complete Windows Setup from their native producers.
 native_delivery = true
-native_targets = ["darwin-aarch64"]
+native_targets = ["darwin-aarch64", "windows-x86_64"]
