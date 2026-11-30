@@ -360,9 +360,9 @@ async def available_release(read, legacy, target=None):
     async with httpx.AsyncClient(timeout=30) as client:
         raw = await _small_asset(client, bridge_base + marker, 65536)
     availability.listed(initial, {marker: hashlib.sha256(raw).hexdigest()})
-    targets = availability.bridge(json.loads(raw, object_pairs_hook=_object), bridge_version, bridge_source)
-    if target is not None and target not in targets:
-        return legacy, None, None
+    # The bridge describes its original coverage. Later qualified platforms can
+    # advertise through the same catalogue without changing those original bytes.
+    availability.bridge(json.loads(raw, object_pairs_hook=_object), bridge_version, bridge_source)
 
     async def listing():
         assets = []

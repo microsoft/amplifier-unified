@@ -9,7 +9,8 @@ from amplifier_web import consumer_updates as updates, release_availability as r
 
 
 @pytest.fixture
-def channel(monkeypatch):
+def channel(monkeypatch,request):
+    original_targets=getattr(request,'param',('darwin-aarch64','windows-x86_64','linux-x86_64'))
     legacy={'id':7,'tag_name':'v1.2.3','draft':False,'prerelease':False,'assets':[]}
     newer={'tag_name':'v2.0.0','draft':False,'prerelease':False,'assets':[]}
     releases={'1.2.3':legacy,'2.0.0':newer}
@@ -59,12 +60,12 @@ def channel(monkeypatch):
     for name in ('amplifier_unified-1.2.3-py3-none-any.whl','amplifier_unified-1.2.3.tar.gz'):
         digest=save('1.2.3',name,('original bridge '+name).encode())
         sums.append(f'{digest}  {name}')
-    for name in ('darwin-aarch64','windows-x86_64','linux-x86_64'):
+    for name in original_targets:
         row=target('1.2.3',name,independent=False)
         sums.extend([f'{row["sha256"]}  {row["archive"]}',f'{row["manifestSha256"]}  {row["manifest"]}'])
     save('1.2.3','SHA256SUMS',('\n'.join(sums)+'\n').encode())
     save('1.2.3',readiness.BRIDGE,{'schemaVersion':1,'kind':'independent-platform-bridge',
-         'version':'1.2.3','source':'a'*40,'targets':['windows-x86_64','darwin-aarch64','linux-x86_64']})
+         'version':'1.2.3','source':'a'*40,'targets':list(original_targets)})
     application('2.0.0','b'*40)
     target('2.0.0','windows-x86_64',independent=True)
     async def read(path,**kwargs):
@@ -104,6 +105,41 @@ async def test_late_mac_becomes_ready_without_replacing_earlier_assets(channel):
     assert row==channel.newer and source=='b'*40 and delivery['target']=='darwin-aarch64'
     assert all(channel.files[name]==raw for name,raw in before.items())
     assert len([call for call in channel.calls if call.endswith('releases/7/assets?per_page=100')])==2
+
+
+@pytest.mark.parametrize('channel',[('darwin-aarch64','windows-x86_64')],indirect=True)
+@pytest.mark.parametrize('target',['linux-aarch64','linux-x86_64','darwin-x86_64'])
+async def test_new_platform_is_discovered_without_expanding_original_bridge(channel,target):
+    before=dict(channel.files)
+    assert (await updates.available_release(channel.read,channel.legacy,target))==(channel.legacy,None,None)
+    original=channel.target('2.0.0',target,independent=True)
+    row,source,delivery=await updates.available_release(channel.read,channel.legacy,target)
+    assert row==channel.newer and source=='b'*40
+    assert delivery=={'target':target,'url':updates.artifacts.SOURCE+'/releases/download/v2.0.0/'+original['archive'],
+                      'sha256':original['sha256'],'manifestSha256':original['manifestSha256']}
+    assert all(channel.files[name]==raw for name,raw in before.items())
+    assert (await updates.available_release(channel.read,channel.legacy,'windows-x86_64'))[0]==channel.newer
+    assert (await updates.available_release(channel.read,channel.legacy,'darwin-aarch64'))==(channel.legacy,None,None)
+
+
+@pytest.mark.parametrize('channel',[('darwin-aarch64','windows-x86_64')],indirect=True)
+@pytest.mark.parametrize('invalid',['bridge','advertisement-source','archive','manifest','wheel','target'])
+async def test_new_platform_still_requires_valid_bridge_and_published_proof(channel,invalid):
+    target='linux-aarch64'
+    original=channel.target('2.0.0',target,independent=True)
+    if invalid in ('bridge','advertisement-source'):
+        name=readiness.BRIDGE if invalid=='bridge' else readiness.advertisement_name('2.0.0',target)
+        value=json.loads(channel.files[updates.artifacts.SOURCE+'/releases/download/v1.2.3/'+name])
+        if invalid=='bridge':value['targets']=[]
+        else:value['source']='c'*40
+        channel.save('1.2.3',name,value)
+    elif invalid=='target':
+        target='freebsd-x86_64'
+    else:
+        missing='amplifier_unified-2.0.0-py3-none-any.whl' if invalid=='wheel' else original[invalid]
+        channel.newer['assets'][:]=[row for row in channel.newer['assets'] if row['name']!=missing]
+    with pytest.raises(ValueError):
+        await updates.available_release(channel.read,channel.legacy,target)
 
 
 @pytest.mark.parametrize('target',['darwin-aarch64','windows-x86_64','linux-x86_64'])
