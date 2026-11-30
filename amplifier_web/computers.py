@@ -180,11 +180,15 @@ class Computers:
 
     async def connect(self, args, origin="ui"):
         identity = args.get('deviceId')
+        local_device = None
         if not identity:
             executable = await self.ensure_caller()
             setup = await self.cli('installation', 'ensure')
             if not setup.get('ready'):
                 return {'kind': 'native-install' if setup.get('status') == 'not_installed' else 'reach-setup', **setup}
+            local_device = setup.get('device', {}).get('device_id')
+            if not local_device:
+                raise AppError('Amplifier Reach did not confirm this computer’s identity. Check its installation before connecting.', 409)
             inventory = await self.cli('connections')
             entries = inventory if isinstance(inventory, list) else inventory.get('connections', [])
             for item in entries:
@@ -198,12 +202,27 @@ class Computers:
                         'command': executable, 'args': ['--device', alias, 'mcp'],
                         'integration': 'amplifier-reach', 'reachDevice': alias,
                         'reachLocal': item.get('device_id') == setup.get('device', {}).get('device_id')})
-                if alias in {'default', 'local'} or item.get('default') is True:
+                if item.get('device_id') == local_device:
                     identity = key
             if identity is None:
-                return {'kind': 'reach-setup', 'status': 'choose_computer', 'ready': False}
+                # A saved remote "default" may hide the local helper in Reach's
+                # saved inventory. Bind the authenticated setup identity through
+                # its public --local selector, without rewriting any saved alias.
+                identity = 'reach-local-' + hashlib.sha256(local_device.encode()).hexdigest()[:20]
+                previous = next((row for row in self.rows() if row['id'] == identity), None)
+                if previous is not None and not (previous.get('reachLocal') is True
+                        and previous.get('reachDevice') == '' and previous.get('args') == ['--local', 'mcp']):
+                    raise AppError('This local computer connection name is already configured differently. Keep that connection and repair its setup before continuing.', 409)
+                if previous is None or previous.get('command') != executable:
+                    if any(record['deviceId'] == identity for running in self.running.values() for record in running.values()):
+                        raise AppError('This computer is in use. Finish or interrupt its current task before updating its caller.', 409)
+                    await self.manager.configure({'id': identity, 'name': 'This computer',
+                        'command': executable, 'args': ['--local', 'mcp'],
+                        'integration': 'amplifier-reach', 'reachDevice': '', 'reachLocal': True})
         await self.manager.connect(identity)
         result = await self.probe_readiness(identity)
+        if local_device and result.get('device', {}).get('device_id') != local_device:
+            raise AppError('The connected helper does not match this computer’s setup identity. Inspect the saved connection before sending input.', 409)
         if (origin in {'ui', 'user'} and result.get('device', {}).get('access_mode') == 'full-computer'
                 and result.get('capabilities', {}).get('native', {}).get('platform') == 'macos'
                 and any(issue.get('missing') for issue in result.get('issues', []) if isinstance(issue, dict))):

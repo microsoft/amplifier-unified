@@ -402,12 +402,16 @@ def apply_provider_environment(plan):
         os.environ['COPILOT_AGENT_TOKEN']=_copilot_credential
 
 
-from ..builtin_behaviors import RETIRED_CONTROL_MODULES, retire_control_modules
+from ..builtin_behaviors import RETIRED_CONTROL_MODULES, retire_control_context, retire_control_modules
 
 
 def _retire_control_plan(bundle):
-    node = retire_control_modules({'tools': bundle.tools, 'hooks': bundle.hooks, 'agents': bundle.agents})
-    bundle.tools, bundle.hooks, bundle.agents = node['tools'], node['hooks'], node['agents']
+    node = retire_control_modules({'tools': bundle.tools, 'hooks': bundle.hooks,
+                                  'agents': bundle.agents, 'context': bundle.context})
+    bundle.tools, bundle.hooks, bundle.agents, bundle.context = node['tools'], node['hooks'], node['agents'], node['context']
+    # Foundation resolves these owner-qualified includes only after composition.
+    # Removing resolved paths alone would let the same retired prose return later.
+    bundle._pending_context = retire_control_context(bundle._pending_context)
     return bundle
 
 

@@ -70,6 +70,21 @@ def resolve_builtin_behavior(uri):
 
 
 RETIRED_CONTROL_MODULES = frozenset({'tool-ui-use', 'tool-computer-use', 'hook-computer-use'})
+RETIRED_CONTROL_CONTEXT = frozenset({
+    'ui-use-behavior:../context/ui-use.md',
+    'computer-use:context/computer-use-awareness.md',
+})
+
+
+def retire_control_context(context):
+    """Remove known controller-owned includes, never search or rewrite user prose."""
+    if not isinstance(context, dict):
+        return context
+    result = {key: value for key, value in context.items() if key not in RETIRED_CONTROL_CONTEXT}
+    if isinstance(result.get('include'), list):
+        result['include'] = [value for value in result['include']
+                             if not isinstance(value, str) or value not in RETIRED_CONTROL_CONTEXT]
+    return result
 
 
 def retire_control_modules(node):
@@ -77,6 +92,8 @@ def retire_control_modules(node):
     for kind in ('tools', 'hooks'):
         if kind in node:
             node[kind] = [row for row in node[kind] if row.get('module') not in RETIRED_CONTROL_MODULES]
+    if 'context' in node:
+        node['context'] = retire_control_context(node['context'])
     agents = node.get('agents', {})
     for name in list(agents):
         if name == 'computer-use:computer-operator':

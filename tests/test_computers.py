@@ -211,3 +211,51 @@ async def test_agent_created_window_becomes_exact_conversation_selection(service
     assert payload(result['result'])['request_id']=='unified-create-window'
     assert service.computers.project('chat-a')['selected']['target'] == {
         'id':'second-page','kind':'browser','document':'second-document'}
+
+
+async def test_connect_keeps_remote_default_and_separate_authenticated_local_helper(service, monkeypatch):
+    import copy
+    import hashlib
+    from unittest.mock import AsyncMock
+    local = 'authenticated-local-device'
+    remote_key = 'reach-' + hashlib.sha256(b'default').hexdigest()[:20]
+    local_key = 'reach-local-' + hashlib.sha256(local.encode()).hexdigest()[:20]
+    await service.smart_tools.configure({'id': remote_key, 'name': 'Remote default',
+        'integration': 'amplifier-reach', 'command': sys.executable,
+        'args': ['--device', 'default', 'mcp'], 'reachDevice': 'default', 'reachLocal': False})
+    service.computers.selections['chat-b'] = {'deviceId': remote_key, 'target': {'id': 'remote-window'}}
+    original = copy.deepcopy(service.smart_tools._server(remote_key))
+    monkeypatch.setattr(service.computers, 'ensure_caller', AsyncMock(return_value=sys.executable))
+    async def cli(*args):
+        if args == ('installation', 'ensure'):
+            return {'ready': True, 'device': {'device_id': local}}
+        assert args == ('connections',)
+        return [{'id': 'default', 'name': 'Remote default', 'device_id': 'remote-device'}]
+    monkeypatch.setattr(service.computers, 'cli', cli)
+    connect = AsyncMock()
+    monkeypatch.setattr(service.smart_tools, 'connect', connect)
+    monkeypatch.setattr(service.computers, 'probe_readiness', AsyncMock(return_value={
+        'ready': True, 'device': {'device_id': local, 'access_mode': 'browser-only'}}))
+    first = await service.computers.connect({})
+    second = await service.computers.connect({})
+    assert first['deviceId'] == second['deviceId'] == local_key
+    assert service.smart_tools._server(local_key)['args'] == ['--local', 'mcp']
+    assert service.smart_tools._server(local_key)['reachLocal'] is True
+    assert service.smart_tools._server(remote_key) == original
+    assert service.computers.selections['chat-b'] == {'deviceId': remote_key, 'target': {'id': 'remote-window'}}
+    assert [call.args for call in connect.await_args_list] == [(local_key,), (local_key,)]
+
+
+async def test_connect_rejects_local_route_identity_mismatch_before_input(service, monkeypatch):
+    from unittest.mock import AsyncMock
+    from amplifier_web.errors import AppError
+    monkeypatch.setattr(service.computers, 'ensure_caller', AsyncMock(return_value=sys.executable))
+    async def cli(*args):
+        return {'ready': True, 'device': {'device_id': 'expected-local'}} if args[0] == 'installation' else []
+    monkeypatch.setattr(service.computers, 'cli', cli)
+    monkeypatch.setattr(service.smart_tools, 'connect', AsyncMock())
+    monkeypatch.setattr(service.computers, 'probe_readiness', AsyncMock(return_value={
+        'ready': True, 'device': {'device_id': 'unexpected-remote'}}))
+    with pytest.raises(AppError, match='does not match'):
+        await service.computers.connect({})
+    assert service.computers.selections['chat-a']['deviceId'] == 'fixture'

@@ -720,3 +720,46 @@ def test_late_child_overlay_cannot_restore_retired_controller():
         {'tools':[{'module':'tool-ui-use'}], 'hooks':[{'module':'hook-computer-use'}]})
     assert not any(row['module'] == 'tool-ui-use' for row in result.get('tools', []))
     assert not result.get('hooks')
+
+
+@pytest.mark.parametrize('resolve_first', [False, True])
+def test_composed_retired_context_cannot_return_after_pending_resolution(tmp_path, resolve_first):
+    from amplifier_web.host.session import _retire_control_plan
+    legacy = tmp_path / 'retired'
+    (legacy / 'behaviors').mkdir(parents=True)
+    (legacy / 'context').mkdir()
+    (legacy / 'context/ui-use.md').write_text('Use ui_use for every browser task.')
+    user = tmp_path / 'user-context.md'
+    user.write_text('User-authored history may mention ui_use; preserve this prose.')
+    root = Bundle(name='work', instruction='Follow my custom workflow.', context={'notes': user})
+    behavior = Bundle.from_dict({'bundle': {'name': 'ui-use-behavior'},
+        'tools': [{'module': 'tool-ui-use'}],
+        'context': {'include': ['ui-use-behavior:../context/ui-use.md']}}, base_path=legacy / 'behaviors')
+    composed = root.compose(behavior)
+    if resolve_first:
+        composed.resolve_pending_context()
+    _retire_control_plan(composed)
+    composed.resolve_pending_context()
+    assert composed.context == {'work:notes': user}
+    assert not composed._pending_context
+    assert composed.instruction == root.instruction
+    assert user.read_text().startswith('User-authored history')
+    # Original source remains a source document, not silently edited state.
+    assert behavior._pending_context == {
+        'ui-use-behavior:../context/ui-use.md': 'ui-use-behavior:../context/ui-use.md'}
+
+
+def test_child_retired_context_is_removed_without_rewriting_user_instruction():
+    from amplifier_web.host.children import child_plan
+    parent = {'context': {'computer-use:context/computer-use-awareness.md': '/retired.md',
+                          'project:notes': '/notes.md'},
+              'instruction': 'My own computer-use notes stay intact.'}
+    overlay = {'agents': {'custom': {'context': {'include': [
+        'ui-use-behavior:../context/ui-use.md', 'project:custom.md']},
+        'instruction': 'My own ui_use migration explanation.'}}}
+    result = child_plan(parent, overlay)
+    assert result['context'] == {'project:notes': '/notes.md'}
+    assert result['instruction'] == parent['instruction']
+    assert result['agents']['custom']['context'] == {'include': ['project:custom.md']}
+    assert result['agents']['custom']['instruction'] == 'My own ui_use migration explanation.'
+    assert 'computer-use:context/computer-use-awareness.md' in parent['context']
