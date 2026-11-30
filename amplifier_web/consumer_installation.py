@@ -59,9 +59,40 @@ def _launcher(root):
     return ("#!/bin/sh\nexec " + " ".join(shlex.quote(part) for part in command) + ' "$@"\n').encode()
 
 
-def _identity(root, delivery, version, revision, target):
+def paths(root, value=None):
+    """The bound writable roots; existing installations keep their original paths."""
+    value = value or {}
+    selected = value.get("paths")
+    if selected is None:
+        return {key: root / name for key, name in
+                (("home", "app"), ("shared", "shared"), ("ownership", "ownership"), ("workspace", "workspace"))}
+    if not isinstance(selected, dict) or set(selected) != {"home", "shared", "ownership", "workspace"}:
+        raise ValueError("The existing installation paths are invalid.")
+    return {key: _root(path) for key, path in selected.items()}
+
+
+def installation_home(root):
+    return paths(root, _read(root / RECORD))["home"]
+
+
+def adoption_identity(root, value):
+    """Bind explicit POSIX paths to their saved identity, without loading setup."""
+    path = root / "adoption-backup/identity.json"
+    original = _read(path)
+    receipt = value["adoption"]
+    if (receipt.get("identitySha256") != hashlib.sha256(path.read_bytes()).hexdigest()
+            or original.get("paths") != value.get("paths")
+            or any(original.get(key) != receipt.get(key) for key in
+                   ("snapshot", "bootstrap", "servicePath", "serviceSha256", "pointerSha256",
+                    "retainedWorker", "retainedWorkerResult"))):
+        raise ValueError("The original installation identity changed; its files were kept.")
+    return original
+
+
+def _identity(root, delivery, version, revision, target, *, existing=None):
     return {"schemaVersion": 1, "kind": "packaged-posix-host", "root": str(root),
-            "home": str(root / "app"), "bootstrap": str(root / "bootstrap/python"),
+            "home": str(paths(root, {"paths": existing} if existing else {})["home"]),
+            **({"paths": existing} if existing else {}), "bootstrap": str(root / "bootstrap/python"),
             "launcher": str(root / "bin/amplifier-unified"), "delivery": delivery,
             "version": version, "revision": revision, "target": target}
 
@@ -79,10 +110,13 @@ def record(home):
     value = _read(root / RECORD)
     from .consumer_updates import validate_delivery
     delivery = validate_delivery(value["delivery"], version=value["version"], target=value["target"])
-    identity = _identity(root, delivery, value["version"], value["revision"], value["target"])
-    if (home != root / "app" or value.get("phase") != "complete"
+    identity = _identity(root, delivery, value["version"], value["revision"], value["target"],
+                         existing=value.get("paths"))
+    if (home != paths(root, value)["home"] or value.get("phase") != "complete"
             or any(value.get(key) != item for key, item in identity.items())):
         raise ValueError("The host does not match its completed installation.")
+    if "paths" in value:
+        adoption_identity(root, value)
     launcher = _root(value["launcher"])
     info = launcher.stat()
     expected = _launcher(root)
@@ -140,7 +174,8 @@ def installed_target(home):
             "python": python, "identity": value["installation"], "record": value}
 
 
-async def prepare(archive, destination, *, delivery, revision, version, target, port=8941, run=None):
+async def prepare(archive, destination, *, delivery, revision, version, target, port=8941, run=None,
+                  _adoption=None):
     """Install or resume the same fresh payload without resolver or OS effects.
 
     A different delivery uses the app updater. Failures retain the setup record
@@ -155,7 +190,8 @@ async def prepare(archive, destination, *, delivery, revision, version, target, 
         raise ValueError("This download is for another kind of computer.")
     delivery = validate_delivery(delivery, version=version, target=target)
     root = _root(destination)
-    identity = _identity(root, delivery, version, revision, target)
+    identity = _identity(root, delivery, version, revision, target,
+                         existing=_adoption["paths"] if _adoption else None)
     created = False
     try:
         root.mkdir(mode=0o700)
@@ -172,8 +208,11 @@ async def prepare(archive, destination, *, delivery, revision, version, target, 
             if any(previous.get(key) != item for key, item in identity.items()):
                 raise ValueError("This folder's setup selection changed.")
             if previous.get("phase") == "complete":
-                baseline_runtime(root / "app")
-                return {**record(root / "app"), "status": "current"}
+                home = paths(root, previous)["home"]
+                baseline_runtime(home)
+                return {**record(home), "status": "current"}
+            if previous.get("phase") == "prepared":
+                raise ValueError("Existing installation setup is prepared; inspect or activate that result.")
         payload = root / "bootstrap"
         if not payload.exists():
             stage_archive(archive, payload, expected_archive_sha256=delivery["sha256"],
@@ -183,31 +222,36 @@ async def prepare(archive, destination, *, delivery, revision, version, target, 
                (("source", revision), ("version", version), ("target", target))):
             raise ValueError("The downloaded payload differs from setup's selected release.")
         qualified = await qualify_runtime(runtime, run=run)
-        for name in ("app", "shared", "ownership", "workspace", "bin"):
+        for name in (("bin",) if _adoption else ("app", "shared", "ownership", "workspace", "bin")):
             path = root / name
             path.mkdir(mode=0o700, exist_ok=True)
             _root(path)
-        network = prepare_consumer_network(root / "app", port=port)
-        _write(root / "app" / BINDING, {"schemaVersion": 1, "root": str(root)})
+        network = _adoption["network"] if _adoption else prepare_consumer_network(root / "app", port=port)
+        if not _adoption:
+            _write(root / "app" / BINDING, {"schemaVersion": 1, "root": str(root)})
         from .deployment import write_file
         launcher = root / "bin/amplifier-unified"
         expected = _launcher(root)
         if launcher.exists() and launcher.read_bytes() != expected:
             raise ValueError("An earlier launcher differs; no file was replaced.")
         write_file(launcher, expected, mode=0o700)
-        value = {**identity, **qualified, "phase": "complete",
+        value = {**identity, **qualified, "phase": "prepared" if _adoption else "complete",
+                 **({"adoption": _adoption["receipt"]} if _adoption else {}),
                  "launcherSha256": hashlib.sha256(expected).hexdigest(),
                  "installation": bootstrap_identity(runtime.python.parent.parent),
                  "network": network, "startupRegistered": False, "browserVerified": False}
         _write(root / RECORD, value)
-        return {**record(root / "app"), "status": "installed"}
+        return ({**value, "status": "prepared"} if _adoption else
+                {**record(root / "app"), "status": "installed"})
 
 
 def launch(root, args):
     """Enter the existing CLI from the exact stable launcher setup installed."""
     root = _root(root)
-    value = record(root / "app")
-    runtime = baseline_runtime(root / "app")
+    home = installation_home(root)
+    value = record(home)
+    locations = paths(root, value)
+    runtime = baseline_runtime(home)
     if (Path(sys.prefix).resolve() != Path(value["bootstrap"])
             or not Path(__file__).resolve().is_relative_to(Path(value["bootstrap"]))):
         raise ValueError("Open Amplifier using this installation's launcher.")
@@ -215,13 +259,13 @@ def launch(root, args):
     # workspace choice and every ordinary CLI operation within the bound home.
     for index, argument in enumerate(args):
         if argument == "--data-dir":
-            if index + 1 >= len(args) or _root(args[index + 1]) != root / "app":
+            if index + 1 >= len(args) or _root(args[index + 1]) != home:
                 raise ValueError("The launcher belongs to a different host data folder.")
-        if argument.startswith("--data-dir=") and _root(argument.split("=", 1)[1]) != root / "app":
+        if argument.startswith("--data-dir=") and _root(argument.split("=", 1)[1]) != home:
             raise ValueError("The launcher belongs to a different host data folder.")
     os.environ.update(runtime.environment())
-    os.environ.update(AMPLIFIER_WEB_HOME=str(root / "app"), AMPLIFIER_HOME=str(root / "shared"),
-                      AMPLIFIER_SESSION_STATE_HOME=str(root / "ownership"))
+    os.environ.update(AMPLIFIER_WEB_HOME=str(home), AMPLIFIER_HOME=str(locations["shared"]),
+                      AMPLIFIER_SESSION_STATE_HOME=str(locations["ownership"]))
     # The existing service installer records this stable public command rather
     # than a previous uv installation found elsewhere on the person's PATH.
     os.environ["PATH"] = os.pathsep.join((str(root / "bin"), os.environ.get("PATH", "")))
@@ -241,8 +285,8 @@ def launch(root, args):
         operation = observe_installed if args == ["--consumer-setup-observe"] else start_installed
         print(json.dumps(asyncio.run(operation(root)), sort_keys=True))
         return
-    sys.argv = [value["launcher"], "--data-dir", str(root / "app"),
-                "--workspace", str(root / "workspace"), *args]
+    sys.argv = [value["launcher"], "--data-dir", str(home),
+                "--workspace", str(locations["workspace"]), *args]
     from .cli import main
     return main()
 

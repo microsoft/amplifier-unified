@@ -127,12 +127,12 @@ def started_identity(home, expected):
     return expected
 
 
-async def status(home, wait=0):
+async def status(home, wait=0, *, expected=None):
     # A fresh service has not necessarily created its control token or TLS
     # material yet. Apply the readiness budget to initialization as well.
     deadline = asyncio.get_running_loop().time() + wait
     while True:
-        result = await _status_once(home)
+        result = await _status_once(home, **({"expected": expected} if expected is not None else {}))
         if result['ok'] or result.get('service') in {'not configured', 'unavailable'}:
             return result
         if asyncio.get_running_loop().time() >= deadline:
@@ -140,12 +140,12 @@ async def status(home, wait=0):
         await asyncio.sleep(.5)
 
 
-async def _status_once(home, wait=0):
+async def _status_once(home, wait=0, *, expected=None):
     import aiohttp
     from .deployment import load_server_config
     from .update_readiness import probe_targets, running_identity
     import yaml
-    expected = started_identity(home, running_identity())
+    expected = expected if expected is not None else started_identity(home, running_identity())
     problem = None
     try:
         initial_state = await asyncio.to_thread(service_state, home)

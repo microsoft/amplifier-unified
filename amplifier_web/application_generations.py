@@ -211,6 +211,50 @@ def restore_binding(home, saved):
         return True
 
 
+def retire_for_adoption(home, saved, bootstrap):
+    """Unselect exactly the saved legacy launcher, under its exclusive repair lock.
+
+    The caller keeps the original bytes in its private installation receipt.
+    This is a baseline replacement, not a same-prefix launcher rebind. Qualified
+    generations and the old bootstrap stay on disk for deliberate rollback.
+    """
+    with _pointer_lock(home):
+        path = Path(home) / "updates/application-active.json"
+        current = path.read_bytes() if path.exists() else None
+        if current != saved or bootstrap_identity(bootstrap["prefix"]) != bootstrap:
+            raise BindingChanged("The legacy application changed before setup could use it.")
+        if saved is not None:
+            value = active(home)
+            if value["bootstrap"] != bootstrap:
+                raise BindingChanged("The saved generation belongs to another launcher.")
+            path.unlink()
+
+
+def restore_after_adoption(home, saved, bootstrap):
+    """Restore an unselected legacy pointer; never replace a newer generation."""
+    with _pointer_lock(home):
+        path = Path(home) / "updates/application-active.json"
+        current = path.read_bytes() if path.exists() else None
+        if bootstrap_identity(bootstrap["prefix"]) != bootstrap:
+            raise BindingChanged("The retained legacy launcher changed.")
+        if current == saved:
+            return
+        if current is not None:
+            raise BindingChanged("A newer application generation must be preserved.")
+        if saved is not None:
+            from .deployment import write_private
+            original = json.loads(saved)
+            if original.get("bootstrap") != bootstrap:
+                raise BindingChanged("The saved generation belongs to another launcher.")
+            # Validate its immutable receipt before publishing the original bytes.
+            folder = directory(home, original["revision"], original["generation"])
+            validated = json.loads((folder / "validated.json").read_text())
+            if any(original.get(key) != validated.get(key) for key in
+                   ("revision", "generation", "version", "componentDigest", "consumerBundle")):
+                raise BindingChanged("The retained generation qualification changed.")
+            write_private(path, saved)
+
+
 def restore(home, promoted, previous, bootstrap, *, expected_bootstrap):
     """Restore only the exact pointer this promotion replaced, never an install."""
     with _pointer_lock(home):

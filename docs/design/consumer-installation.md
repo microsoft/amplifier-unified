@@ -91,6 +91,46 @@ updates and custom sources/pins remain supported, including their explicit
 advanced network dependency needs. Packaged optional capabilities also carry
 their dependency closure and do not re-resolve the whole app on the user's PC.
 
+### Using an existing POSIX installation
+
+`consumer_adoption.prepare_existing` is an explicit setup API for replacing a
+legacy application while keeping its existing app, shared configuration/history,
+native session ownership and workspace directories. It qualifies the selected
+complete payload in a separate installation folder. It never regenerates TLS,
+changes origins, copies a database into another data root, or copies a virtual
+environment. Ordinary fresh installation remains unchanged. Native first-run
+discovery and presentation of this API are separate, unfinished integration work;
+they are not required to invoke the qualified setup API for an authorized cutover.
+
+Preparation retains a consistent private SQLite backup, the small app config,
+exact shared configuration files that startup migrations can touch, and the
+original service/generation records. Shared native history and immutable runtime
+environments stay in place; setup does not archive the entire shared store.
+Existing independently selected component generations stay selected. Before
+adoption, the existing offline worker qualification must start and reopen that
+retained interpreter with the new app, using synthetic state and no provider or
+network calls. A missing or incompatible retained worker prevents replacement;
+setup does not silently replace custom component choices with packaged defaults.
+
+After the normal service owner stops an idle host, `activate_existing` takes the
+existing exclusive repair lock and native writer leases. It compares the saved
+Stop, task/execution and queued-message revisions, settings, certificates and schema, and refuses
+changed work or an unfinished update. The canonical generation owner unselects
+only the exact saved old application pointer; its original bootstrap and
+generation files remain recoverable. Setup binds the new stable launcher to the
+same writable paths, then uses the normal service replacement and authenticated
+readiness owner. The saved installation identity separately binds those paths;
+editing just the installation record cannot redirect shared history.
+
+An uncertain service replacement is retained and can be inspected through
+`observe_existing`; activation never repeats an uncertain service effect.
+`rollback_existing` requires the normal service owner to stop the replacement
+first, then restores only unchanged original bindings and service registration.
+It starts neither host and never restores the database backup over newer work.
+New Stop, task/queue/config/schema changes or a newer application pointer prevent
+rollback and remain available for recovery. Certificate/browser trust is
+independent of application adoption and is not broadened by these operations.
+
 Constellation can use the same installer/receipt contract rather than copy setup
 logic. Preserve `amplifier-unified acp` attachment to the continuing host. Do not
 turn the native client into another agent runtime. Constellation's own Companion

@@ -76,7 +76,7 @@ async def start_installed(root):
     from . import consumer_installation as setup, deployment_service as services
     from .installation_health import status
     root = setup._root(root)
-    home = root / "app"
+    home = setup.installation_home(root)
     installed = setup.installed_target(home)
     value = installed["record"]
     result = {"requested": True, "registered": False, "ready": False,
@@ -95,7 +95,7 @@ async def start_installed(root):
         # Registration may write the service before its manager call fails.
         # Once attempted, absence is unknown until an observation proves it.
         result["registered"] = None
-        registration = await asyncio.to_thread(services.install, home, root / "workspace")
+        registration = await asyncio.to_thread(services.install, home, setup.paths(root, value)["workspace"])
         result.update(registration=registration, registered=await asyncio.to_thread(services.managed, home))
         health = await status(home, wait=60)
         result.update(health=health, ready=health.get("ok") is True)
@@ -155,7 +155,7 @@ async def observe_installed(root):
     from . import consumer_installation as setup, deployment, deployment_service as services, tls
     from .installation_health import status, started_identity
     root = setup._root(root)
-    home = root / "app"
+    home = setup.installation_home(root)
     value = setup.installed_target(home)["record"]
     baseline = {"version": value["version"], "revision": value["revision"]}
     selected = started_identity(home, baseline)
