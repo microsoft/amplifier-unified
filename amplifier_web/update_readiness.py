@@ -45,7 +45,7 @@ def _observed_artifact(manager, qualification, installation=None):
     if not artifact:
         return None
     app = components.validate_graph([qualification['app']])[0]
-    validated_extras(qualification['extras'])
+    validated_extras(qualification['extras'], allow_retired=True)
     if not re.fullmatch('[a-f0-9]{64}', qualification.get('dependencyDigest', '')):
         return None
     if any(app.get(key) != manager.running_identity.get(key) for key in ('version', 'revision')):
@@ -230,7 +230,7 @@ async def qualify_successor(manager, target):
     try:
         app = running_application(manager)
         extras = app_updates.installed_extras()
-        if not set(target['qualification']['extras']) <= set(extras):
+        if not set(app_updates.supported_extras(target['qualification']['extras'])) <= set(extras):
             return None
         tag = 'v' + identity['version']
         release = json.loads(await app_updates.github_read(
