@@ -102,6 +102,16 @@ run selections have the same three identity fields. The update handoff consumes
 only successful allowlisted original artifacts; it does not build or sign anything.
 The Mac `signedHost` is from `signed-host-candidate.yml`, not a fresh setup producer.
 
+Windows producers default to `windows_installed_acceptance: true`. Selecting
+`false` separates packaging from the later scheduled-host and classic-installation
+checks. The producer still requires the complete graph/import probe, exact compiler
+and Setup bytes, clean Defender scan, and an actual Work worker under the existing
+per-payload firewall rules. That worker uses synthetic loopback inference; its owned
+processes must settle and its firewall rules must be removed before success. The
+artifact records installed acceptance as not requested. It does not claim installed,
+GUI or live-provider acceptance, and the handoff still refuses a failed original run.
+Later installation checks reuse the unchanged artifact; they do not rebuild it.
+
 To deliver a Mac installer as well, add an optional `setup` to that host row:
 `{"runId":"…","source":"<Mac commit>","attempt":1,"composerSource":"<Unified commit>"}`.
 It selects a successful original `host-setup-candidate.yml` run, or its
