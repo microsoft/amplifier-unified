@@ -192,7 +192,7 @@ def test_installer_rejects_conflicting_windows_startup_before_effects(monkeypatc
         entry['main'](['--windows-sign-in', '--headless', option])
 
 
-@pytest.mark.parametrize('outcome', ['success', 'timeout', 'malformed', 'not-confirmed'])
+@pytest.mark.parametrize('outcome', ['success', 'timeout', 'malformed', 'not-confirmed', 'stopped'])
 def test_installer_preserves_installed_host_but_requires_confirmed_windows_startup(tmp_path, monkeypatch, capsys, outcome):
     entry = runpy.run_path(str(Path(__file__).parents[1] / 'packaging/consumer/linux/setup.py'))
     scope = entry['main'].__globals__
@@ -208,6 +208,8 @@ def test_installer_preserves_installed_host_but_requires_confirmed_windows_start
     commands = []
     host = {'schemaVersion': 1, 'ok': True, 'status': 'ready', 'launcher': str(tmp_path / 'installed/bin/amplifier-unified'),
             'service': {'ready': True}, 'network': {'origin': 'https://localhost:8941'}}
+    if outcome == 'stopped':
+        host.update(status='installed', service={'requested': False, 'ready': False})
     monkeypatch.setitem(scope, 'perform_setup', lambda *args: dict(host))
     def run(command, **kwargs):
         commands.append(command)
@@ -221,10 +223,13 @@ def test_installer_preserves_installed_host_but_requires_confirmed_windows_start
     code = entry['main'](['--headless', '--windows-sign-in', '--destination', str(tmp_path / 'installed'),
                           '--result', str(result_file)])
     result = json.loads(result_file.read_bytes())
-    assert result['service']['ready'] is True
-    assert len(commands) == 1  # no retry, cleanup, service stop or browser launch
+    assert result['service']['ready'] is (outcome != 'stopped')
+    assert len(commands) == (0 if outcome == 'stopped' else 1)  # no retry, cleanup or browser launch
     if outcome == 'success':
         assert code == 0 and result['windowsStartup']['registered'] is True
+    elif outcome == 'stopped':
+        assert code == 1 and result['windowsStartup'] == {'registered': False, 'outcome': 'not-requested'}
+        assert 'remains stopped' in capsys.readouterr().err
     else:
         assert code == 1 and result['windowsStartup'] == {'registered': None, 'outcome': 'unknown'}
         assert 'host is installed' in capsys.readouterr().err

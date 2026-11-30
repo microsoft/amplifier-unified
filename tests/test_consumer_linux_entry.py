@@ -108,6 +108,7 @@ def test_script_adoption_preserves_opaque_witness_and_does_not_default_port(flow
     flow.run()
     assert flow.requests[1]["selection"] is witness
     assert "port" not in flow.requests[1]
+    assert "startup" not in flow.requests[1]
     assert not flow.destination.parent.exists()
 
 
@@ -193,11 +194,12 @@ def test_unconfirmed_subprocess_outcome_has_one_attempt_and_keeps_handle(tmp_pat
     assert (tmp_path / "setup-activate.json").stat().st_mode & 0o777 == 0o600
 
 
-@pytest.mark.parametrize("mode,existing_ready", [("--no-start", False), ("--foreground", False), ("--foreground", True)])
+@pytest.mark.parametrize("mode,existing_ready", [("--no-start", False), ("--foreground", False), ("--foreground", True), (None, False)])
 def test_install_only_is_success_without_restarting_an_existing_service(tmp_path, monkeypatch, mode, existing_ready):
     scope = setup["main"].__globals__
     monkeypatch.setitem(scope, "__file__", str(tmp_path / "setup.py"))
     monkeypatch.setitem(scope, "browser_guidance", lambda result: {"guide": str(tmp_path / "guide.html")})
+    monkeypatch.setitem(scope, "desktop_entry", lambda *args: str(tmp_path / "shortcut.desktop"))
     monkeypatch.setattr(setup["os"], "getuid", lambda: 1000, raising=False)
     machine = setup["platform"].machine().lower()
     machine = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
@@ -217,8 +219,9 @@ def test_install_only_is_success_without_restarting_an_existing_service(tmp_path
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(setup["subprocess"], "run", run)
     result = tmp_path / "result.json"
-    assert setup["main"](["--headless", mode, "--result", str(result)]) == 0
-    assert commands == ([[launcher, "--no-open", "serve"]] if mode == "--foreground" and not existing_ready else [])
+    args = [mode] if mode else []
+    assert setup["main"]([*args, "--result", str(result)]) == 0
+    assert commands == ([[launcher, "serve"]] if mode == "--foreground" and not existing_ready else [])
     recorded = json.loads(result.read_bytes())
     assert recorded["service"]["ready"] is existing_ready
     assert recorded["status"] == ("ready" if existing_ready else "installed")

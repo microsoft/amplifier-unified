@@ -146,8 +146,13 @@ def perform_setup(python, base, selected, args, destination):
     request = {"schemaVersion": 1, "action": "prepare", "archive": str(base / "host.zip"),
                "destination": str(destination), "delivery": selected["delivery"],
                "revision": selected["revision"], "version": selected["version"],
-               "target": selected["target"], "selection": discovered.get("selection"),
-               "startup": not (args.foreground or args.no_start)}
+               "target": selected["target"], "selection": discovered.get("selection")}
+    if args.foreground or args.no_start:
+        request["startup"] = False
+    elif kind == "fresh":
+        request["startup"] = True
+    # Script adoption lets the owner retain the discovered running/stopped
+    # choice. A wrapper's default must not revive an already stopped service.
     if args.port is not None:
         request["port"] = args.port
     prepared = setup_action(python, base, request)
@@ -196,12 +201,15 @@ def main(argv=None):
     result = perform_setup(staged["python"], base, selected, args, destination)
     result["installer"] = "linux-user-self-extracting"
     installed = result.get("ok") is True and (result.get("status") == "ready" or (
-        result.get("status") == "installed" and result.get("service", {}).get("requested") is False
-        and (args.foreground or args.no_start)))
+        result.get("status") == "installed" and result.get("service", {}).get("requested") is False))
     if installed:
         result["browserSetup"] = browser_guidance(result)
         launcher = Path(result["launcher"])
-        if args.windows_sign_in:
+        if args.windows_sign_in and result["service"].get("ready") is not True:
+            result["windowsStartup"] = {"registered": False, "outcome": "not-requested"}
+            result["ok"] = False
+            result["message"] = "The host is installed and remains stopped. Start it before enabling Windows sign-in startup."
+        elif args.windows_sign_in:
             try:
                 startup = subprocess.run([str(launcher), "--consumer-wsl-startup", "register"],
                                          capture_output=True, text=True, timeout=90)
@@ -220,7 +228,7 @@ def main(argv=None):
             if not data.is_absolute():
                 raise ValueError("The desktop data folder must be absolute")
             result["shortcut"] = desktop_entry(launcher, data / "applications/amplifier-unified.desktop")
-        if not (args.headless or args.no_open or args.foreground or args.no_start):
+        if result["service"].get("ready") is True and not (args.headless or args.no_open or args.foreground or args.no_start):
             opened = subprocess.run([str(launcher), "open"], timeout=60)
             result["browserLaunchRequested"] = opened.returncode == 0
         result["browserTrustVerified"] = False
