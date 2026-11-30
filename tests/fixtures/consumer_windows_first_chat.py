@@ -157,6 +157,27 @@ def original_cleanup(folder, candidate, source):
     return result
 
 
+def original_compiler_sources(folder, producer, source, names):
+    """Compare retained bytes to Git objects, independent of checkout line endings."""
+    retained = json.loads((folder / 'producer-scripts.json').read_bytes())
+    rows = retained.get('files', [])
+    if (retained.get('source') != source or retained.get('schema') != 1
+            or retained.get('directory') != 'producer-scripts'
+            or len(rows) != len(names) or {row.get('file') for row in rows} != set(names)):
+        raise ValueError('Original compiler source selection changed')
+    directory = folder / 'producer-scripts'
+    for name in names:
+        row = next(row for row in rows if row['file'] == name)
+        raw = subprocess.check_output(['git', 'cat-file', 'blob', f'{source}:scripts/{name}'],
+                                      cwd=producer)
+        if (row.get('path') != 'scripts/' + name or row.get('bytes') != len(raw)
+                or row.get('sha256') != hashlib.sha256(raw).hexdigest()
+                or row.get('gitBlob') != hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()
+                or (directory / name).read_bytes() != raw):
+            raise ValueError('Original compiler sources differ from the pinned Git objects')
+    return directory
+
+
 def prepare_original(*, run_id, attempt, source, artifact_digest, producer, output):
     """Use the original artifact; never build or relax the publisher's run rule."""
     helpers = load('worker_original_helpers', 'manual_app_handoff_native.py')
@@ -201,24 +222,11 @@ def prepare_original(*, run_id, attempt, source, artifact_digest, producer, outp
     candidate = json.loads((folder / 'candidate.json').read_bytes())
     cleanup = original_cleanup(folder, candidate, source)
     candidate, graph = qualify_native(folder, source=candidate['source'], version=candidate['version'], target='windows-x86_64')
-    retained = json.loads((folder / 'producer-scripts.json').read_bytes())
-    rows = retained.get('files', [])
-    if (retained.get('source') != source or retained.get('schema') != 1
-            or retained.get('directory') != 'producer-scripts'
-            or len(rows) != len(WINDOWS_SOURCES) or {row.get('file') for row in rows} != set(WINDOWS_SOURCES)):
-        raise ValueError('Original compiler source selection changed')
-    for name in WINDOWS_SOURCES:
-        row = next(row for row in rows if row['file'] == name)
-        raw = (producer / 'scripts' / name).read_bytes()
-        if (row.get('path') != 'scripts/' + name or row.get('bytes') != len(raw)
-                or row.get('sha256') != hashlib.sha256(raw).hexdigest()
-                or row.get('gitBlob') != hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()
-                or (folder / 'producer-scripts' / name).read_bytes() != raw):
-            raise ValueError('Original compiler sources differ from the pinned checkout')
+    compiler_sources = original_compiler_sources(folder, producer, source, WINDOWS_SOURCES)
     archive = folder / 'archive' / f'amplifier-unified-{candidate["version"]}-windows-x86_64.zip'
     verify_packaged(folder / 'windows-setup', archive, candidate['source'], candidate['version'],
                     archive_sha256=candidate['sha256'], manifest_sha256=candidate['manifestSha256'],
-                    script_dir=producer / 'scripts')
+                    script_dir=compiler_sources)
     payload = output / 'payload'
     stage_archive(archive, payload, expected_archive_sha256=candidate['sha256'],
                   expected_sha256=candidate['manifestSha256'], target='windows-x86_64')

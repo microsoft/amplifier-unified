@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -218,3 +219,52 @@ def test_original_cleanup_is_required_before_any_worker(subject, change):
         with pytest.raises(ValueError): subject.module.original_cleanup(folder, candidate, 'a' * 40)
     else:
         assert subject.module.original_cleanup(folder, candidate, 'a' * 40) == result
+
+
+@pytest.fixture
+def compiler_case(subject, tmp_path):
+    producer = tmp_path / 'producer'
+    scripts = producer / 'scripts'; scripts.mkdir(parents=True)
+    name, raw = 'compile.py', b'first line\nsecond line\n'
+    (scripts / name).write_bytes(raw)
+    subprocess.run(['git', 'init', '-q', str(producer)], check=True)
+    subprocess.run(['git', '-C', str(producer), '-c', 'core.autocrlf=false',
+                    'add', 'scripts/compile.py'], check=True)
+    subprocess.run(['git', '-C', str(producer), '-c', 'user.name=Fixture',
+                    '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+                    'commit', '-qm', 'Pinned compiler'], check=True)
+    source = subprocess.check_output(['git', '-C', str(producer), 'rev-parse', 'HEAD'], text=True).strip()
+    folder = tmp_path / 'original'; directory = folder / 'producer-scripts'; directory.mkdir(parents=True)
+    (directory / name).write_bytes(raw)
+    row = {'file': name, 'path': 'scripts/' + name, 'bytes': len(raw),
+           'sha256': hashlib.sha256(raw).hexdigest(),
+           'gitBlob': hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()}
+    receipt = {'schema': 1, 'source': source, 'directory': 'producer-scripts', 'files': [row]}
+    (folder / 'producer-scripts.json').write_text(json.dumps(receipt))
+    return SimpleNamespace(module=subject.module, producer=producer, folder=folder,
+                           directory=directory, source=source, name=name, raw=raw, receipt=receipt)
+
+
+def test_original_compiler_proof_uses_git_bytes_despite_windows_checkout_conversion(compiler_case):
+    s = compiler_case
+    checkout = s.producer / 'scripts' / s.name
+    checkout.write_bytes(s.raw.replace(b'\n', b'\r\n'))
+    assert checkout.read_bytes() != (s.directory / s.name).read_bytes()
+    assert s.module.original_compiler_sources(s.folder, s.producer, s.source, [s.name]) == s.directory
+    assert (s.directory / s.name).read_bytes() == s.raw
+
+
+@pytest.mark.parametrize('change', ['retained-crlf', 'retained-content', 'receipt-hash',
+                                  'receipt-blob', 'receipt-source'])
+def test_original_compiler_proof_refuses_changed_retained_bytes_or_identity(compiler_case, change):
+    s = compiler_case
+    if change == 'retained-crlf':
+        (s.directory / s.name).write_bytes(s.raw.replace(b'\n', b'\r\n'))
+    elif change == 'retained-content':
+        (s.directory / s.name).write_bytes(s.raw + b'changed\n')
+    elif change == 'receipt-hash': s.receipt['files'][0]['sha256'] = '0' * 64
+    elif change == 'receipt-blob': s.receipt['files'][0]['gitBlob'] = '0' * 40
+    else: s.receipt['source'] = '0' * 40
+    (s.folder / 'producer-scripts.json').write_text(json.dumps(s.receipt))
+    with pytest.raises(ValueError, match='Original compiler source'):
+        s.module.original_compiler_sources(s.folder, s.producer, s.source, [s.name])
