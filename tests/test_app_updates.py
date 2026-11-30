@@ -848,7 +848,7 @@ async def test_public_release_metadata_needs_no_github_cli(monkeypatch):
     assert 'Authorization' not in requests[0][1]
 
 
-async def test_public_release_check_falls_back_without_account(monkeypatch):
+async def test_public_release_check_requires_full_metadata_without_account(monkeypatch):
     import httpx
     from amplifier_web import reset
     monkeypatch.setenv('AMPLIFIER_GITHUB_ACCESS', 'anonymous')
@@ -859,9 +859,12 @@ async def test_public_release_check_falls_back_without_account(monkeypatch):
         async def get(self, url, headers):
             return httpx.Response(403, request=httpx.Request('GET', url))
     monkeypatch.setattr(httpx, 'AsyncClient', Client)
-    monkeypatch.setattr(reset, 'public_release_link', lambda timeout: {'tag_name': 'v1.2.3'})
+    def redirect_only(timeout):
+        pytest.fail('A latest redirect cannot replace complete release metadata')
+    monkeypatch.setattr(reset, 'public_release_link', redirect_only)
     monkeypatch.setattr(app_updates, 'process', AsyncMock(side_effect=AssertionError('No authenticated fallback')))
-    assert json.loads(await app_updates.github_read(f'repos/{app_updates.REPOSITORY}/releases/latest'))['tag_name'] == 'v1.2.3'
+    with pytest.raises(RuntimeError, match='release channel'):
+        await app_updates.github_read(f'repos/{app_updates.REPOSITORY}/releases/latest')
     # A contents failure must not accidentally receive release metadata.
     with pytest.raises(RuntimeError, match='release channel'):
         await app_updates.github_read(f'repos/{app_updates.REPOSITORY}/contents/missing', raw=True)

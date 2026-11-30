@@ -146,6 +146,80 @@ async def test_check_uses_ready_platform_without_git_or_worker(channel,monkeypat
     assert result['revision']=='b'*40 and result['consumerBundle']['target']=='windows-x86_64'
 
 
+@pytest.fixture
+def public_api_denied(monkeypatch):
+    import httpx
+    from amplifier_web import reset
+
+    requests=[]; redirects=[]
+    def denied(request):
+        requests.append(str(request.url))
+        return httpx.Response(403,request=request,headers={'X-RateLimit-Remaining':'0'})
+    original=httpx.AsyncClient
+    monkeypatch.setattr(httpx,'AsyncClient',lambda **kwargs:original(
+        transport=httpx.MockTransport(denied),**kwargs))
+    def incomplete_latest(*args):
+        redirects.append(args)
+        return reset.release_link_metadata(updates.artifacts.SOURCE+'/releases/tag/v1.2.3')
+    monkeypatch.setattr(reset,'public_release_link',incomplete_latest)
+    return requests,redirects
+
+
+@pytest.mark.parametrize('target',[None,'windows-x86_64','darwin-aarch64'])
+async def test_public_api_failure_recovers_full_bridge_metadata_through_cli(
+        channel,public_api_denied,monkeypatch,target):
+    from amplifier_web import app_updates
+
+    requests,redirects=public_api_denied
+    cli=[]
+    async def process(*args,**kwargs):
+        assert args[:2]==('gh','api')
+        cli.append(args[-1])
+        assert requests[-1]=='https://api.github.com/'+args[-1]
+        return await channel.read(args[-1])
+    monkeypatch.delenv('AMPLIFIER_GITHUB_ACCESS',raising=False)
+    monkeypatch.setattr(app_updates.shutil,'which',lambda name:'/bin/gh' if name=='gh' else None)
+    monkeypatch.setattr(app_updates,'process',process)
+    monkeypatch.setattr(app_updates,'__version__','1.2.3')
+    monkeypatch.setattr(app_updates,'application_state',lambda:{'current':'1.2.3'})
+    monkeypatch.setattr(updates,'running_runtime',lambda:SimpleNamespace(manifest={'target':target})
+                        if target is not None else None)
+    result=await app_updates.check()
+    ready=target in (None,'windows-x86_64')
+    assert result['status']==('update' if ready else 'current')
+    assert result['latest']==('v2.0.0' if ready else 'v1.2.3')
+    assert result['revision']==('b'*40 if ready else 'a'*40)
+    if target is not None:
+        assert result['consumerBundle']['target']==target
+    else:
+        assert 'consumerBundle' not in result
+    assert 'repos/'+updates.artifacts.REPOSITORY+'/releases/7/assets?per_page=100' in cli
+    assert not redirects
+
+
+@pytest.mark.parametrize('recovery',['missing-cli','anonymous','failed-cli'])
+async def test_unavailable_full_release_metadata_never_reports_current(
+        public_api_denied,monkeypatch,recovery):
+    from amplifier_web import app_updates
+
+    requests,redirects=public_api_denied
+    cli=[]
+    async def process(*args,**kwargs):
+        cli.append(args)
+        raise RuntimeError('SECRET credential details')
+    monkeypatch.setenv('AMPLIFIER_GITHUB_ACCESS','anonymous' if recovery=='anonymous' else 'authenticated')
+    monkeypatch.setattr(app_updates.shutil,'which',lambda name:None if recovery=='missing-cli' else '/bin/gh')
+    monkeypatch.setattr(app_updates,'process',process)
+    monkeypatch.setattr(app_updates,'__version__','1.2.3')
+    monkeypatch.setattr(app_updates,'application_state',lambda:{'current':'1.2.3'})
+    result=await app_updates.check()
+    assert result['status']=='check_failed'
+    assert result['checkStage']=='release_metadata' and result['checkReason']=='unavailable'
+    assert 'latest' not in result and 'SECRET' not in json.dumps(result)
+    assert len(requests)==1 and not redirects
+    assert len(cli)==int(recovery=='failed-cli')
+
+
 def test_legacy_reader_definitions_still_match_01372():
     expected={'validate_delivery': '8d932b55333cc499899773138d83ad1185a16bf0af1eff5264147b7590b57d1f', 'release_revision': 'ca29a57971c1129b8a095be82171fbcdaed78e7490917c5d0a12c8ce50fad8f5', 'release_delivery': 'b3e493116817eacc01a801506cc8de115199feac43285fc1a243cba43b12bfdc'}
     for name,value in expected.items():
