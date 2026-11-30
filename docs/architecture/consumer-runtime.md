@@ -75,7 +75,10 @@ The Mac `signedHost` is from `signed-host-candidate.yml`, not a fresh setup prod
 
 Preparation reuses the exact original wheel, source archive and host-resolution
 files; it installs and verifies those recorded host dependencies without refreshing
-them. After the ordinary three-file package receipt is verified, the release job
+them. These same recorded selections constrain shared dependencies in the runtime
+qualification and Windows installation without adding Linux-only packages there.
+Runtime-only dependencies retain their separately recorded graph. After the ordinary
+three-file package receipt is verified, the release job
 adds the signed original payload and its finite input/signing evidence. The normal
 publisher revalidates that handoff and appends native hashes after recreating the
 package checksum base, before any tag or publication mutation. The existing Windows

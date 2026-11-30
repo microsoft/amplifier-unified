@@ -318,3 +318,20 @@ def test_workflow_reuses_originals_and_checks_package_receipts_before_native_ass
     assert '--application-proof "$RUNNER_TEMP/native-application/handoff.json"' in release[native]['run']
     assert '--evidence "$RUNNER_TEMP/host-resolution"' in release[native]['run']
     assert release[publish]['env']['GH_TOKEN'] == '${{ github.token }}'
+
+
+def test_original_host_graph_constrains_windows_without_installing_linux_packages():
+    workflow = yaml.load((ROOT / '.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)
+    jobs = workflow['jobs']
+    windows = jobs['windows-consumer']['steps']
+    download = next(s for s in windows if s.get('with', {}).get('name') == 'host-source-resolution')
+    assert download['if'] == "needs.prepare.outputs.native == 'true'"
+    install = next(s for s in windows if s.get('name') == 'Install original wheel and produce bound unsigned consumer entry')
+    assert install['env']['ORIGINAL_NATIVE_INPUTS'] == '${{ needs.prepare.outputs.native }}'
+    assert "$originalHost = @('--overrides', (Join-Path $env:RUNNER_TEMP 'host-resolution/qualified-overrides.txt'))" in install['run']
+    assert 'uv pip install --python $python @originalHost $wheel[0].FullName' in install['run']
+    assert "'-r'" not in install['run'] and '--requirement' not in install['run']
+    runtime = next(s for s in jobs['prepare']['steps'] if s.get('name') == 'Resolve fresh runtime sources before selecting any build cache')
+    assert runtime['env']['ORIGINAL_NATIVE_INPUTS'] == '${{ steps.native-inputs.outputs.enabled }}'
+    assert 'original_host=(--evidence "$RUNNER_TEMP/host-resolution")' in runtime['run']
+    assert 'runtime-project --runtime "$RUNNER_TEMP/surface-runtime" "${original_host[@]}"' in runtime['run']
