@@ -1,14 +1,43 @@
 """The update service keeps its limits while its uv child resolves Git sources."""
 
+import asyncio
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from amplifier_web import updates
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='macOS updater uses a POSIX launcher')
+def test_uv_wrapper_does_not_write_interpreter_startup_bytecode(tmp_path, monkeypatch):
+    # Redirect even Python's earliest startup imports to our own empty cache.
+    # Setting dont_write_bytecode inside mac_uv_exec.main would be too late:
+    # encodings has already been imported before the launcher script runs.
+    cache = tmp_path / 'wrapper-cache'
+    interpreter = tmp_path / 'python-wrapper'
+    interpreter.write_text(
+        '#!/bin/sh\nexec ' + shlex.quote(sys.executable)
+        + ' -X ' + shlex.quote(f'pycache_prefix={cache}') + ' "$@"\n')
+    interpreter.chmod(0o700)
+    tool = tmp_path / 'uv'
+    tool.symlink_to('/bin/true')
+    monkeypatch.setattr(updates, 'sys', SimpleNamespace(
+        platform='darwin', executable=str(interpreter)))
+
+    # -I ignores this inherited setting, so the wrapper must suppress writes
+    # explicitly before the isolated interpreter starts importing anything.
+    output = asyncio.run(updates.process(
+        str(tool), cwd=tmp_path,
+        env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1')))
+
+    assert output == ''
+    assert list(cache.rglob('*.pyc')) == []
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='macOS updater uses POSIX process limits')

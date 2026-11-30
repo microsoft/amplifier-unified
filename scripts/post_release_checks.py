@@ -270,6 +270,9 @@ def verify_downloads(destination, version):
         raise ValueError('Invalid release checksum manifest')
     entries = {}
     native = {}
+    windows_names = {f'AmplifierUnifiedSetup-{version}-windows-x64.exe', 'AmplifierUnifiedSetup-windows-x64.exe',
+                     'windows-consumer-plan.json', 'windows-consumer-release.json', 'WINDOWS_SHA256SUMS'}
+    windows = set()
     for line in checksum_file.read_text().splitlines():
         parts = line.split()
         if len(parts) != 2:
@@ -277,7 +280,9 @@ def verify_downloads(destination, version):
         checksum, name = parts
         if name in entries or not re.fullmatch(r'[0-9a-f]{64}', checksum):
             raise ValueError('Unexpected or duplicate release checksum entry')
-        if name not in expected and name != 'complete-hosts.json':
+        if name in windows_names:
+            windows.add(name)
+        elif name not in expected and name != 'complete-hosts.json':
             match = re.fullmatch(r'amplifier-unified-' + re.escape(version)
                 + r'-(darwin|linux|windows)-(aarch64|x86_64)\.(zip|manifest\.json|signing\.json|notary\.json)', name)
             if match is None:
@@ -293,6 +298,8 @@ def verify_downloads(destination, version):
             suffixes not in ({'zip', 'manifest.json'}, {'zip', 'manifest.json', 'signing.json', 'notary.json'})
             for suffixes in native.values()):
         raise ValueError('Incomplete native release checksum inventory')
+    if windows and (windows != windows_names or native.get(('windows', 'x86_64')) != {'zip', 'manifest.json'}):
+        raise ValueError('Complete Windows setup checksum inventory is missing its original host or assets')
     verified = {name: entries[name] for name in sorted(expected)}
     for name, checksum in verified.items():
         path = destination / name

@@ -2976,8 +2976,12 @@ def test_release_job_checks_the_windows_plan_after_its_download_and_before_publi
     publish = next(i for i, step in enumerate(steps) if 'publish --tag' in step.get('run', ''))
     assert len(check) == 1 and receipts < download < check[0] < publish
     step = steps[check[0]]
-    # A selected source without the producer has no plan. With the producer, a missing plan is an error.
-    assert step['if'] == steps[download]['if'] == "hashFiles('scripts/windows_consumer_release.py') != ''"
+    # The legacy producer's plan is checked only when its setup is selected.
+    # Complete native Windows delivery verifies its original plan in the handoff.
+    assert step['if'] == steps[download]['if'] == (
+        "hashFiles('scripts/windows_consumer_release.py') != ''"
+        " && needs.prepare.outputs.windows_complete != 'true'"
+    )
     assert steps[download]['with']['path'] == 'dist'
     assert step['run'] == ('python "$RUNNER_TEMP/release-tools/release_qualification.py" verify-consumer '
                            '--evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" '

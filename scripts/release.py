@@ -377,6 +377,16 @@ def consumer_assets(root, dist, version, revision):
     producer = root / "scripts/windows_consumer_release.py"
     if not producer.is_file():
         return []
+    receipt = dist / 'complete-hosts.json'
+    if receipt.is_file():
+        # complete_host_assets already revalidated this original Setup, command,
+        # compiler and Defender evidence. Never run the legacy wheel verifier or
+        # replace the same public Setup names with its online installer.
+        from consumer_release_handoff import load
+        if any(row.get('target') == 'windows-x86_64' for row in load(receipt).get('hosts', [])):
+            if load(dist / 'windows-consumer-plan.json').get('kind') != 'windows-consumer-packaged':
+                raise ValueError('Complete Windows delivery cannot use legacy online setup')
+            return []
     value = json.loads(run(sys.executable, str(producer), "verify",
                            "--wheel", str(next(dist.glob("*.whl"))),
                            "--revision", revision, "--version", version,

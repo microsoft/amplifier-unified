@@ -848,3 +848,23 @@ def test_nonpublication_output_cannot_hide_unsuccessful_resolution(outcome):
     report = checks.build_report(value, 'owner/app', '12', '11', scope='smoke')
     assert report.get('outcome') != 'not-published'
     assert report['failed'] == ['resolve', 'installed-package']
+
+
+@pytest.mark.parametrize('change',[None,'missing-setup','missing-host','private-command','unknown-exe'])
+def test_complete_windows_checksum_inventory_is_exact(tmp_path,downloaded_distributions,change):
+    extras=native_checksums('windows-x86_64',signed=False)
+    setup={name:hashlib.sha256(name.encode()).hexdigest() for name in (
+        'AmplifierUnifiedSetup-1.2.3-windows-x64.exe','AmplifierUnifiedSetup-windows-x64.exe',
+        'windows-consumer-plan.json','windows-consumer-release.json','WINDOWS_SHA256SUMS')}
+    extras.update(setup)
+    if change=='missing-setup':extras.pop('windows-consumer-plan.json')
+    elif change=='missing-host':extras.pop('amplifier-unified-1.2.3-windows-x86_64.zip')
+    elif change=='private-command':extras['amplifier-unified.exe']='a'*64
+    elif change=='unknown-exe':extras['other.exe']='a'*64
+    entries={**downloaded_distributions,**extras}
+    (tmp_path/'SHA256SUMS').write_text(''.join(f'{sha}  {name}\n' for name,sha in entries.items()))
+    if change:
+        with pytest.raises(ValueError):checks.verify_downloads(tmp_path,'1.2.3')
+    else:
+        report=checks.verify_downloads(tmp_path,'1.2.3')
+        assert report['additionalChecksums']==extras and report['nativeBytesVerified'] is False

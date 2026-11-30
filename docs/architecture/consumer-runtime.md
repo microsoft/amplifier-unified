@@ -114,3 +114,24 @@ consumer path and previous-updater package checks remain in the same workflow.
 A published update is not proof that an existing Mac has adopted it. Installed
 acceptance still uses the retained bootstrap and ordinary safe update owner, then
 checks the original data identity, health, served assets and a real chat operation.
+
+
+### Original complete Windows delivery
+
+The same original-producer handoff accepts `windows-x86_64` from
+`consumer-host-candidates.yml`. Its sealed ZIP and manifest remain bound to the
+original application wheel, qualified host graph and frozen worker inputs. The
+Windows row has `host` and no Mac `signedHost`. It also supplies the producer's
+complete Setup executable, stable Setup copy, canonical plan, build receipt and
+checksums. The publisher verifies the exact native command, compiler inputs from
+the selected producer Git revision, and original clean Defender scan; these
+private verification inputs are retained but are not public assets. This does
+not claim Authenticode or SmartScreen trust for an unsigned Setup.
+
+When this complete Windows delivery is selected, the release workflow skips the
+legacy wheel-based Setup producer and its download. The original complete Setup
+cannot be replaced by an online installer with the same name. Shared host/runtime
+qualification still compares the packaged producer's actual component graph, and
+the final publisher verifies all original bytes before creating the release.
+The package smoke reports Windows checksums as additional inventory, not as a
+second native installation test.
