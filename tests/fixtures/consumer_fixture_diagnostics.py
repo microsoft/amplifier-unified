@@ -27,3 +27,38 @@ def startup_diagnostics(home, events):
         if len(result) == 4:
             break
     return result
+
+
+def payload_snapshot(payload):
+    """Read file metadata/hashes only; never change or reseal the owned payload."""
+    import hashlib
+    import stat
+    rows = []
+    root = Path(payload)
+    for path in sorted(root.rglob('*')):
+        metadata = path.lstat()
+        if stat.S_ISDIR(metadata.st_mode):
+            continue
+        if len(rows) >= 100000:
+            raise ValueError('Owned payload inventory exceeds diagnostic bound')
+        row = {'path': path.relative_to(root).as_posix(), 'size': metadata.st_size,
+               'mode': stat.S_IMODE(metadata.st_mode)}
+        if stat.S_ISREG(metadata.st_mode):
+            row['kind'] = 'file'
+            with path.open('rb') as stream:
+                row['sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
+        else:
+            row['kind'] = 'symlink' if stat.S_ISLNK(metadata.st_mode) else 'other'
+        rows.append(row)
+    return rows
+
+
+def payload_changes(before, after):
+    old, new = ({row['path']: row for row in items} for items in (before, after))
+    added = [new[name] for name in sorted(new.keys() - old.keys())]
+    removed = [old[name] for name in sorted(old.keys() - new.keys())]
+    changed = [{'path': name, 'before': old[name], 'after': new[name]}
+               for name in sorted(old.keys() & new.keys()) if old[name] != new[name]]
+    return {'added': added[:100], 'removed': removed[:100], 'changed': changed[:100],
+            'counts': {'added': len(added), 'removed': len(removed), 'changed': len(changed)},
+            'truncated': max(len(added), len(removed), len(changed)) > 100}

@@ -45,6 +45,10 @@ else:
     task.mkdir(parents=True,exist_ok=False)
 from amplifier_web.consumer_bundles import validate_bundle
 initial=validate_bundle(payload,expected_sha256=digest)
+import runpy
+fixture_diagnostics=runpy.run_path(str(Path(__file__).with_name('consumer_fixture_diagnostics.py')))
+payload_before=fixture_diagnostics['payload_snapshot'](payload)
+(task/'payload-before.json').write_text(json.dumps(payload_before,indent=2))
 if Path(sys.executable).resolve()!=(payload/initial['python']).resolve():
     raise RuntimeError('Run using this payload private interpreter')
 for key in list(os.environ):
@@ -136,6 +140,10 @@ async def main():
         (task/'first-chat-result.json').write_text(json.dumps(result,indent=2,default=str))
         await asyncio.wait_for(app.close(),45)
         result['workersExited']=all(row['process'].returncode is not None for row in manager.workers.values())
+        payload_after=fixture_diagnostics['payload_snapshot'](payload)
+        (task/'payload-after.json').write_text(json.dumps(payload_after,indent=2))
+        result['payloadChanges']=fixture_diagnostics['payload_changes'](payload_before,payload_after)
+        (task/'first-chat-result.json').write_text(json.dumps(result,indent=2,default=str))
         validate_bundle(payload,expected_sha256=digest)
         result['payloadUnchanged']=True
         if not result['workersExited']: raise RuntimeError('Owned worker did not exit')
