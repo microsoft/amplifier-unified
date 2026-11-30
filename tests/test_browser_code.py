@@ -2540,12 +2540,13 @@ def test_page_devices_and_apps_gets_the_card_only_where_the_owner_page_works(hos
         assert card(**options) == "", options
     monkeypatch.setattr(entry, "is_windows", lambda: False)
     assert card() == ""
-    # The page puts the card before its first card, and only there.
+    # Keep the generic landing route and its gated card, without the retired
+    # control-extension template. test_server_auth exercises the real handler.
     source = (Path(entry.__file__).parent / "device_connection_pages.py").read_text(encoding="utf-8")
-    assert ("content.replace('<section class=\"card\">', password_card(request) + '<section class=\"card\">', 1)"
-            in source)
-    page = (Path(entry.__file__).parent / "device_client" / "web" / "connect.html").read_text(encoding="utf-8")
-    assert page.count('<section class="card">') >= 1 and entry.PASSWORD_PATH not in page
+    assert "app.router.add_get('/connect', connect, allow_head=False)" in source
+    assert source.count('password_card(request)') == 1
+    assert source.index('password_card(request)') < source.index('<section class="card">')
+    assert entry.PASSWORD_PATH not in source and 'connect.js' not in source
 
 
 def test_host_serves_the_owner_page_and_the_command_keeps_its_one_job(home, monkeypatch, capsys):

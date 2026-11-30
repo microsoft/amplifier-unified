@@ -488,6 +488,14 @@ async def test_real_host_serves_the_password_page_and_refuses_it_where_the_owner
     assert (await client.post(browser_entry.PASSWORD_PATH, headers=cookie, data={"action": "remove"})).status == 403
     connect = await client.get("/connect", headers=cookie)
     assert connect.status == 200 and browser_entry.PASSWORD_PATH not in await connect.text()
+    assert connect.headers['Cache-Control'] == 'no-store'
+    assert 'href="/connect/code"' in await connect.text() and 'href="/devices"' in await connect.text()
+    assert (await client.get('/connect/code', headers=cookie)).status == 200
+    assert (await client.get('/devices', headers=cookie)).status == 200
+    # Retired control setup is not restored with the generic connection landing page.
+    for path in ('/connect/catalog', '/connect/download/extension', '/connect/sample',
+                 '/connect/assets/connect.js'):
+        assert (await client.get(path, headers=cookie)).status == 404
     # A Windows host over plain HTTP: the owner is not proven, so there is no form and no card.
     monkeypatch.setattr(browser_entry, "is_windows", lambda: True)
     monkeypatch.setattr(browser_entry, "set_password", lambda *a: pytest.fail("A password was set"))
@@ -527,17 +535,18 @@ async def test_page_devices_and_apps_has_the_password_card_first_on_the_pc_and_r
     local = new_session(app["session_secret"])
     text = (await page("/connect", local)).text
     card = text.index("<h2>Sign in from a browser on another device</h2>")
-    assert card < text.index("<h2>Use a browser on this computer</h2>") and text.count(browser_entry.PASSWORD_PATH) == 1
+    assert card < text.index("<h2>Connect an app</h2>") and text.count(browser_entry.PASSWORD_PATH) == 1
     assert f'<a class="button" href="{browser_entry.PASSWORD_PATH}">Set a password</a>' in text
     # The characters of the page are the page's own, not a second reading of their bytes.
-    assert "extension\u2019s" in text and "Loading connections\u2026" in text and "\u00e2\u20ac" not in text
-    script = (await page("/connect/assets/connect.js", local)).text
-    assert "\u00e2\u20ac" not in script and "\u00c2\u00b7" not in script and "\u2026" in script
+    assert "app\u2019s connection code" in text and "\u2190 Amplifier" in text and "\u00e2\u20ac" not in text
+    assert 'charset="utf-8"' in text and 'connect.js' not in text
+    stylesheet = await page('/connect/assets/connect.css', local)
+    assert stylesheet.status == 200 and stylesheet.content_type == 'text/css'
     # A browser that signed in with a password, and a browser at another address of the PC, get the page with no card.
     remote = auth.new_session(app["session_secret"], remote=True)
     for other in (await page("/connect", remote), await page("/connect", local, peer="192.168.1.9")):
         assert other.status == 200 and browser_entry.PASSWORD_PATH not in other.text
-        assert "<h2>Use a browser on this computer</h2>" in other.text
+        assert "<h2>Connect an app</h2>" in other.text
 
 
 @pytest.mark.parametrize("method,path", [

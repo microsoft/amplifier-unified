@@ -2,10 +2,7 @@
 from __future__ import annotations
 
 import html
-import io
-import json
 import re
-import zipfile
 from pathlib import Path
 
 from aiohttp import web
@@ -31,6 +28,21 @@ def page(title, content, *, script=None):
 def setup_routes(app):
     manager = app['device_connections']
 
+    async def connect(request):
+        require_safe_transport(request)
+        browser_cookie(request)
+        from .browser_entry import password_card
+        return page('Devices & apps',
+            '<h1>Devices &amp; apps</h1>' + password_card(request)
+            + '<section class="card"><h2>Connect an app</h2>'
+            '<p>Enter the app’s connection code to review its requested access.</p>'
+            '<a class="button" href="/connect/code">Enter a connection code</a></section>'
+            '<section class="card"><h2>Connected apps</h2>'
+            '<p>See connected apps and remove their access.</p>'
+            '<a class="button" href="/devices">Manage connected apps</a></section>'
+            '<section class="card"><h2>Computer access</h2>'
+            '<p>Use Computers in Amplifier to connect through Amplifier Reach.</p>'
+            '<a class="button" href="/">Return to Amplifier</a></section>')
 
     async def verify(request):
         require_safe_transport(request)
@@ -101,6 +113,7 @@ def setup_routes(app):
             headers={'Content-Disposition': 'attachment; filename="amplifier-connect.py"'})
 
 
+    app.router.add_get('/connect', connect, allow_head=False)
     app.router.add_get('/connect/code', code, allow_head=False)
     app.router.add_get('/connect/verify', verify, allow_head=False)
     app.router.add_post('/connect/verify', verify)
