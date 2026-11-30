@@ -56,6 +56,66 @@ than authoring a new wrapper for every version. Keep evidence with its owner;
 do not add acknowledgment loops, repeated status polling or waits for unrelated work.
 After a timeout, inspect the saved operation or actual effect before retrying.
 
+### Publish platforms in parallel
+
+The application and each native platform have separate delivery records. Follow
+[independent platform publication](../architecture/consumer-runtime.md#publish-platforms-independently)
+and [installer acceptance](../design/consumer-installation.md#acceptance-and-independent-publication).
+One slow installer must not hold an independently qualified platform.
+
+| Lane | Before declaring it delivered | Work that can proceed separately |
+| --- | --- | --- |
+| Application | Affected checks, required PR checks, immutable publication and installed-package smoke | Native builds, signing, installer journeys and live adoption |
+| Native package | Exact application/producer binding, complete locked dependencies, sealed payload, offline worker exit and cleanup; platform signing/scan requirements | Other platforms and unchanged historical scenarios |
+| Installer | The affected real installation or migration journey, including preserved chats/settings and a real response when that path changed | Broader hardware, managed-device and provider coverage, with gaps stated |
+| Running installation | Assigned operator verifies the normal update and preserved work | Publication of other qualified targets |
+
+Dispatch `consumer-host-candidates.yml` once per selected target, reusing the same
+successful original application run and attempt. Native jobs run concurrently;
+serialize only the brief dispatch/readback needed to identify each original.
+Keep the application revision and producer revision explicit when they differ.
+For Windows, `windows_installed_acceptance=false` retains packaging, scan and
+contained offline-worker checks while omitting the long hosted install/upgrade
+matrix. Its default is `true`. Selecting `false` is not an installation pass:
+assign the affected real Setup journey separately before advertising that installer
+as ready. Preserve skipped and failed cases in the result.
+
+Reuse a prior passing scenario only when its relevant implementation, fixture and
+dependencies are unchanged; retain the exact comparison and original result.
+A passing scenario inside a failed run remains reusable at that scope, but never
+relabel the whole run. Inspect a cheap probe against the composed package before
+signing or paid GUI checks when a missing command or input caused the defect.
+Download each original artifact once and share its verified location. Keep it
+until the publisher releases its dependency; never recreate an original transport
+from extracted files.
+
+Use the maintained release assembler and publisher. If real Setup needs its
+canonical download URL, stage only its verified runtime inputs first and withhold
+installer readiness until that journey passes. Do not replace public bytes or
+advance the complete-release pointer for an incomplete platform set.
+
+Unrelated findings belong to an assigned follow-up, not another release gate.
+Candidate defects in the affected path still require a fix. State which broader
+checks are deferred; package smoke does not establish their outcome. Update
+`docs/INSTALL.md` and the release description when each platform becomes ready,
+without restarting an already-running source build for prose alone.
+
+### Measure the whole release
+
+Keep one clock from the first version/notes preparation through published-package
+smoke, including dependency setup, orchestration, queues, failed attempts and
+corrections. Record native packaging, signing, installer acceptance and live
+adoption separately, with their actual overlap. Do not restart the clock after a
+failure or present publishing already-built assets as native build time.
+
+On November 30, 2026, application 0.138.3 took **8m21s** from preparation through
+smoke; its automatic publication workflow through smoke took **3m23s**. The local
+build took **10.981s** using prepared dependencies. This missed the five-minute
+total target. The originals are [publication 46527739885](https://github.com/microsoft/amplifier-unified/actions/runs/46527739885)
+and [package smoke 46528218234](https://github.com/microsoft/amplifier-unified/actions/runs/46528218234).
+Record later measurements alongside their originals instead of replacing this
+baseline with an estimate.
+
 ## Version choice and release notes
 
 The release owner chooses the version from the combined changes since the last

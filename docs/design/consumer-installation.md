@@ -126,6 +126,13 @@ update path. A fixture-shaped old folder is not evidence of script migration.
 Actual installer UI and real-provider checks remain distinct from synthetic
 native fixtures. Preserve failed attempts and cleanup outcomes.
 
+For an explicitly authorized accelerated release, the publisher records any
+narrower delivery scope, reused unchanged evidence and the owner of deferred
+journeys. For example, a repair may ship after actual install-over acceptance
+while a separate fresh-device check continues. Availability must name that limit;
+it never turns an unrun fresh install, managed-device test or older-version
+migration into a pass. Follow the [parallel release steps](../validation/release-qualification.md#publish-platforms-in-parallel).
+
 Publish each qualified platform independently under the ordinary
 [delivery policy](../architecture/consumer-runtime.md#publish-platforms-independently).
 The public package, platform payload, installer UI, installed update and model
