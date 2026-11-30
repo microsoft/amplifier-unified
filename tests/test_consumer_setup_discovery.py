@@ -1,0 +1,208 @@
+"""Discover one owned POSIX installation without invoking its launcher."""
+import json
+import os
+from pathlib import Path
+import plistlib
+import shlex
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from amplifier_web import consumer_setup_discovery as discovery, deployment_service as services
+from test_consumer_installation_record import installed  # Completed, independently validated package fixture.
+
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX setup discovery")
+
+
+@pytest.fixture(autouse=True)
+def ordinary_file_modes():
+    # The reused sealed payload fixture declares ordinary 0644 files explicitly.
+    previous = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+@pytest.fixture
+def account(tmp_path, monkeypatch):
+    home = tmp_path / "account"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(discovery, "_manager", lambda path: "running" if path.exists() else "absent")
+    monkeypatch.setattr(discovery.subprocess, "run", lambda *a, **k: pytest.fail("Discovery ran a program"))
+    return home
+
+
+def write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.write_bytes(data if isinstance(data, bytes) else data.encode())
+    path.chmod(0o600)
+
+
+def unit(command, ownership):
+    return (services.MARKER + "\n[Unit]\nDescription=Amplifier Unified\nAfter=network.target\n"
+            "[Service]\nType=simple\nExecStart=" + shlex.join(command) + "\nRestart=on-failure\n"
+            "RestartSec=5\nKillMode=mixed\nEnvironment=\"PATH=/usr/bin\"\n"
+            f'Environment="AMPLIFIER_SESSION_STATE_HOME={ownership}"\n'
+            "[Install]\nWantedBy=default.target\n")
+
+
+def agent(command, home, workspace, ownership):
+    return plistlib.dumps({"Label": services.LAUNCHD_LABEL, "AmplifierUnifiedMarker": services.LAUNCHD_MARKER,
+        "ProgramArguments": command, "WorkingDirectory": str(workspace), "RunAtLoad": True, "KeepAlive": True,
+        "EnvironmentVariables": {"PATH": "/usr/bin", "AMPLIFIER_SESSION_STATE_HOME": str(ownership),
+                                 "AMPLIFIER_UNIFIED_LAUNCHD_LABEL": services.LAUNCHD_LABEL},
+        "StandardOutPath": str(home / "logs/launchd.out.log"), "StandardErrorPath": str(home / "logs/launchd.err.log")})
+
+
+@pytest.fixture
+def script(account):
+    paths = {"home": account / "old app", "shared": account / ".amplifier",
+             "ownership": account / "locks", "workspace": account / "work"}
+    for path in paths.values():
+        path.mkdir(mode=0o700)
+    prefix = account / "uv/tools/amplifier-unified"
+    python = prefix / "bin/python3"
+    write(python, "synthetic interpreter; must never execute\n")
+    metadata = prefix / "lib/python3.13/site-packages/amplifier_unified-0.137.2.dist-info/METADATA"
+    write(metadata, "Name: amplifier-unified\nVersion: 0.137.2\n")
+    launcher = prefix / "bin/amplifier-unified"
+    write(launcher, "#!" + str(python) + "\n" + discovery._ENTRYPOINTS[0])
+    link = account / ".local/bin/amplifier-unified"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(launcher)
+    command = [str(link), "--no-open", "--data-dir", str(paths["home"]), "--workspace", str(paths["workspace"]), "serve"]
+    service = services.unit_path()
+    write(service, unit(command, paths["ownership"]))
+    return SimpleNamespace(paths=paths, prefix=prefix, python=python, metadata=metadata, launcher=launcher,
+                           link=link, command=command, service=service, destination=account / "Amplifier")
+
+
+def test_fresh_does_not_guess_from_cwd_path_or_environment(account, monkeypatch):
+    monkeypatch.setenv("AMPLIFIER_HOME", "/unrelated/config")
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", "/unrelated/data")
+    monkeypatch.chdir(account)
+    destination = account / "Amplifier"
+    found = discovery.discover(destination)
+    assert found["kind"] == "fresh" and not destination.exists()
+    assert discovery.resolve(found["selection"], destination) == {"root": destination}
+
+
+def test_script_recovers_registered_roots_and_bootstrap_without_running_it(script, monkeypatch):
+    monkeypatch.setenv("AMPLIFIER_HOME", "/unrelated/config")
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "script", found.get("message")
+    assert set(found["selection"]) == {"schemaVersion", "identity"}
+    assert discovery.resolve(found["selection"], script.destination) == {**script.paths, "bootstrap": script.prefix}
+    assert not script.destination.exists()
+
+
+@pytest.mark.parametrize("launch", ["module", "legacy-console", "mac"])
+def test_canonical_other_launch_forms(script, monkeypatch, launch):
+    command = script.command
+    if launch == "module":
+        command = [str(script.python), "-m", "amplifier_web", *command[1:]]
+    elif launch == "legacy-console":
+        write(script.launcher, "#!" + str(script.python) + "\n" + discovery._ENTRYPOINTS[1])
+    else:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        write(services.launchd_path(), agent(command, script.paths["home"], script.paths["workspace"], script.paths["ownership"]))
+    if launch != "mac":
+        write(script.service, unit(command, script.paths["ownership"]))
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "script", found.get("message")
+    assert discovery.resolve(found["selection"], script.destination)["bootstrap"] == script.prefix
+
+
+@pytest.mark.parametrize("change", ["service", "bootstrap", "launcher", "new-pointer"])
+def test_resolve_fences_changed_identity_without_accepting_old_paths(script, change):
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "script", found.get("message")
+    if change == "service":
+        write(script.service, script.service.read_text().replace("RestartSec=5", "RestartSec=8"))
+    elif change == "bootstrap":
+        write(script.metadata, "Name: amplifier-unified\nVersion: 0.137.3\n")
+    elif change == "launcher":
+        write(script.launcher, "#!/bin/sh\nexit 1\n")
+    else:
+        write(script.paths["home"] / "updates/application-active.json", '{"schema":1}')
+    with pytest.raises((ValueError, KeyError)):
+        discovery.resolve(found["selection"], script.destination)
+    assert not script.destination.exists()
+
+
+def test_caller_supplied_paths_are_not_an_authority(script):
+    found = discovery.discover(script.destination)
+    forged = {**found["selection"], "home": "/another/account/data"}
+    with pytest.raises(ValueError, match="changed"):
+        discovery.resolve(forged, script.destination)
+    with pytest.raises(ValueError, match="changed"):
+        discovery.resolve(found["selection"], script.destination.with_name("elsewhere"))
+
+
+@pytest.mark.parametrize("change", ["comment-only", "different-program", "duplicate-launch", "environment-file",
+                                    "duplicate-environment", "shared-override", "symlink-unit", "drop-in", "symlink-data"])
+def test_ambiguous_or_custom_service_is_blocked(script, change):
+    original = script.service.read_text()
+    if change == "comment-only":
+        write(script.service, "# " + original.replace("\n", "\n# "))
+    elif change == "different-program":
+        write(script.service, original.replace(str(script.link), "/other/amplifier"))
+    elif change == "duplicate-launch":
+        write(script.service, original.replace("Restart=", "ExecStart=/another/app\nRestart="))
+    elif change == "environment-file":
+        write(script.service, original.replace("Restart=", "EnvironmentFile=/unrelated/env\nRestart="))
+    elif change == "duplicate-environment":
+        write(script.service, original.replace("Restart=", 'Environment="PATH=/another/bin"\nRestart='))
+    elif change == "shared-override":
+        write(script.service, original.replace("Restart=", 'Environment="AMPLIFIER_HOME=/another/account"\nRestart='))
+    elif change == "symlink-unit":
+        other = script.service.with_name("other")
+        script.service.rename(other)
+        script.service.symlink_to(other)
+    elif change == "drop-in":
+        script.service.with_name(script.service.name + ".d").mkdir()
+    else:
+        home = script.paths["home"]
+        home.rmdir()
+        home.symlink_to(script.paths["workspace"], target_is_directory=True)
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "blocked", found
+    assert found["selection"] is None and not script.destination.exists()
+
+
+def test_unreachable_manager_is_not_fresh(account, monkeypatch):
+    def unavailable(path):
+        raise ValueError("The background service manager could not be reached.")
+    monkeypatch.setattr(discovery, "_manager", unavailable)
+    assert discovery.discover(account / "Amplifier")["kind"] == "blocked"
+
+
+def test_service_from_another_registration_is_not_fresh(account, monkeypatch):
+    monkeypatch.setattr(discovery, "_manager", lambda _: "running")
+    assert discovery.discover(account / "Amplifier")["kind"] == "blocked"
+
+
+def test_fresh_selection_is_invalid_when_files_appear(account):
+    destination = account / "Amplifier"
+    found = discovery.discover(destination)
+    write(destination / "keep.txt", "do not replace")
+    with pytest.raises(ValueError, match="contains files"):
+        discovery.resolve(found["selection"], destination)
+    assert (destination / "keep.txt").read_text() == "do not replace"
+
+
+def test_completed_consumer_keeps_its_bound_roots(account, installed):
+    command = [str(installed.root / "bin/amplifier-unified"), "--no-open", "--data-dir", str(installed.home),
+               "--workspace", str(installed.locations["workspace"]), "serve"]
+    write(services.unit_path(), unit(command, installed.locations["ownership"]))
+    found = discovery.discover(account / "different default")
+    assert found["kind"] == "consumer", found.get("message")
+    assert found["root"] == str(installed.root)
+    assert discovery.resolve(found["selection"], account / "different default") == {
+        **installed.locations, "bootstrap": installed.root / "bootstrap/python"}
+    assert not (account / ".amplifier").exists()

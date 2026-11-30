@@ -1,0 +1,327 @@
+"""Read this account's POSIX service before choosing a consumer setup path.
+
+Discovery never runs an installed launcher or accepts old roots from its caller.
+The selection is an opaque witness; resolve reads the same authorities again.
+"""
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+
+from . import application_generations as generations
+from . import consumer_installation as installation, deployment_service as services
+
+_LIMIT = 1024 * 1024
+_ENVIRONMENT = {"PATH", "AMPLIFIER_SESSION_STATE_HOME", "AMPLIFIER_GITHUB_ACCESS"}
+
+
+def _path(value):
+    if not isinstance(value, (str, Path)) or not Path(value).is_absolute():
+        raise ValueError("Setup needs an absolute installation folder.")
+    return installation._root(value)
+
+
+def _directory(value):
+    path = _path(value)
+    info = path.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise ValueError("The existing installation folders must belong to this account.")
+    return path
+
+
+def _read(path):
+    path = _path(path)
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+            or info.st_mode & 0o022 or info.st_size > _LIMIT):
+        raise ValueError("An installation identity is not an ordinary file owned by this account.")
+    raw = path.read_bytes()
+    after = path.stat()
+    fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+    if any(getattr(after, key) != getattr(info, key) for key in fields) or len(raw) != info.st_size:
+        raise ValueError("The installation changed while it was being read. Check again.")
+    return raw
+
+
+def _hash(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _manager(path):
+    """Missing registration and an unreachable manager are different results."""
+    if sys.platform == "linux":
+        executable = shutil.which("systemctl")
+        if not executable:
+            raise ValueError("The background service manager is unavailable.")
+        from .reset import user_service_environment
+        result = subprocess.run([executable, "--user", "show", services.UNIT_NAME,
+                                 "--property=LoadState,FragmentPath,DropInPaths,ActiveState"],
+                                capture_output=True, text=True, timeout=10,
+                                env=user_service_environment())
+        if result.returncode:
+            raise ValueError("The background service manager could not be reached.")
+        values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if values.get("LoadState") == "not-found":
+            return "absent"
+        if (values.get("LoadState") != "loaded" or values.get("FragmentPath") != str(path)
+                or values.get("DropInPaths")):
+            raise ValueError("An existing service has a different or customized registration.")
+        state = {"active": "running", "activating": "starting", "inactive": "stopped",
+                 "failed": "failed", "deactivating": "stopping"}.get(values.get("ActiveState"))
+        if state is None:
+            raise ValueError("The background service state could not be determined.")
+        return state
+    result = subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}/{services.LAUNCHD_LABEL}"],
+                            capture_output=True, text=True, timeout=10)
+    if result.returncode:
+        if f'Could not find service "{services.LAUNCHD_LABEL}"' in result.stderr:
+            return "absent"
+        raise ValueError("The background service manager could not be reached. Sign in to your desktop account.")
+    match = re.search(r"^\s*path = (.+)$", result.stdout, re.MULTILINE)
+    if not match or match.group(1) != str(path):
+        raise ValueError("An existing service has a different registration.")
+    return "running" if re.search(r"^\s*state = running$", result.stdout, re.MULTILINE) else "stopped"
+
+
+def _assignment(value):
+    """Decode only the quoted literal assignment emitted by our service writer."""
+    match = re.fullmatch(r'"([A-Z_]+)=(.*)"', value)
+    if not match:
+        raise ValueError("The service environment is customized.")
+    text, decoded, index = match[2], [], 0
+    while index < len(text):
+        char = text[index]
+        if char in ('\\', '%'):
+            index += 1
+            if index == len(text) or (char == '%' and text[index] != '%') or (
+                    char == '\\' and text[index] not in ('\\', '"')):
+                raise ValueError("The service environment contains an unsupported expansion.")
+            char = text[index]
+        elif char == '"':
+            raise ValueError("The service environment is ambiguous.")
+        decoded.append(char)
+        index += 1
+    return match[1], ''.join(decoded)
+
+
+def _definition(raw):
+    if sys.platform == "darwin":
+        value = plistlib.loads(raw)
+        allowed = {"Label", "AmplifierUnifiedMarker", "ProgramArguments", "WorkingDirectory",
+                   "EnvironmentVariables", "RunAtLoad", "KeepAlive", "StandardOutPath", "StandardErrorPath"}
+        if (set(value) != allowed or value.get("Label") != services.LAUNCHD_LABEL
+                or value.get("AmplifierUnifiedMarker") != services.LAUNCHD_MARKER
+                or value.get("RunAtLoad") is not True or value.get("KeepAlive") is not True):
+            raise ValueError("The existing launch agent is customized.")
+        command = value["ProgramArguments"]
+        environment = value["EnvironmentVariables"]
+        if not isinstance(environment, dict) or environment.get("AMPLIFIER_UNIFIED_LAUNCHD_LABEL") != services.LAUNCHD_LABEL:
+            raise ValueError("The existing launch agent environment is ambiguous.")
+        environment = {k: v for k, v in environment.items() if k != "AMPLIFIER_UNIFIED_LAUNCHD_LABEL"}
+    else:
+        text = raw.decode("utf-8")
+        if not services._generated_unit_matches(text, None):
+            raise ValueError("The existing service does not contain the generated Amplifier command.")
+        section, values, environment, command = "", {}, {}, None
+        allowed = {"Unit": {"Description", "After"},
+                   "Service": {"Type", "ExecStart", "Restart", "RestartSec", "KillMode", "Environment"},
+                   "Install": {"WantedBy"}}
+        seen = set()
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1]
+                if section not in allowed or section in seen:
+                    raise ValueError("The existing service has ambiguous sections.")
+                seen.add(section)
+                continue
+            key, separator, value = line.partition("=")
+            if not separator or key not in allowed.get(section, set()):
+                raise ValueError("The existing service contains customized launch settings.")
+            if key == "Environment":
+                name, item = _assignment(value)
+                if name in environment:
+                    raise ValueError("The service environment contains duplicate settings.")
+                environment[name] = item
+            elif (section, key) in values:
+                raise ValueError("The service contains duplicate settings.")
+            else:
+                values[section, key] = value
+            if key == "ExecStart":
+                command = shlex.split(value)
+        if values.get(("Service", "Type")) != "simple":
+            raise ValueError("The existing service has a different launch type.")
+    if (not isinstance(command, list) or not all(isinstance(x, str) for x in command)
+            or not isinstance(environment, dict) or not all(isinstance(v, str) for v in environment.values())
+            or set(environment) - _ENVIRONMENT or "AMPLIFIER_SESSION_STATE_HOME" not in environment
+            or environment.get("AMPLIFIER_GITHUB_ACCESS", "anonymous") != "anonymous"):
+        raise ValueError("The existing service does not preserve an unambiguous data location.")
+    if command and Path(command[0]).name == "amplifier-unified":
+        offset = 1
+    elif (len(command) >= 3 and re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", Path(command[0]).name)
+          and command[1:3] == ["-m", "amplifier_web"]):
+        offset = 3
+    else:
+        raise ValueError("The existing service uses a different launcher.")
+    tail = command[offset:]
+    if len(tail) != 6 or tail[:2] != ["--no-open", "--data-dir"] or tail[3] != "--workspace" or tail[5] != "serve":
+        raise ValueError("The existing service command is customized.")
+    home, workspace = _directory(tail[2]), _directory(tail[4])
+    if sys.platform == "darwin" and (value.get("WorkingDirectory") != str(workspace)
+            or value.get("StandardOutPath") != str(home / "logs/launchd.out.log")
+            or value.get("StandardErrorPath") != str(home / "logs/launchd.err.log")):
+        raise ValueError("The existing launch agent has different working folders.")
+    return command, {"home": home, "shared": _path(Path.home() / ".amplifier"),
+                     "ownership": _directory(environment["AMPLIFIER_SESSION_STATE_HOME"]), "workspace": workspace}
+
+
+_ENTRYPOINTS = ('''import sys
+from amplifier_web.cli import main
+if __name__ == "__main__":
+    if sys.argv[0].endswith("-script.pyw"):
+        sys.argv[0] = sys.argv[0][:-11]
+    elif sys.argv[0].endswith(".exe"):
+        sys.argv[0] = sys.argv[0][:-4]
+    sys.exit(main())
+''', '''import re
+import sys
+from amplifier_web.cli import main
+if __name__ == "__main__":
+    sys.argv[0] = re.sub(r"(-script\\.pyw|\\.exe)?$", "", sys.argv[0])
+    sys.exit(main())
+''')
+
+
+def _bootstrap(command):
+    executable = Path(command[0])
+    if not executable.is_absolute():
+        raise ValueError("The existing launcher has no absolute location.")
+    if executable.name == "amplifier-unified":
+        launcher = executable.resolve(strict=True)
+        raw = _read(launcher)
+        lines = raw.decode("utf-8").splitlines()
+        if not lines or not lines[0].startswith("#!/"):
+            raise ValueError("The existing launcher is not a generated Python entry point.")
+        interpreter, body = lines[0][2:], '\n'.join(lines[1:])
+        if lines[0] == "#!/bin/sh":
+            if len(lines) < 4 or lines[2] != "' '''":
+                raise ValueError("The existing launcher is customized.")
+            match = re.fullmatch(r"'''exec' (.+) \"\$0\" \"\$@\"", lines[1])
+            parts = shlex.split(match[1]) if match else []
+            if len(parts) != 1:
+                raise ValueError("The existing launcher is customized.")
+            interpreter, body = parts[0], '\n'.join(lines[3:])
+        if ast.dump(ast.parse(body)) not in {ast.dump(ast.parse(source)) for source in _ENTRYPOINTS}:
+            raise ValueError("The existing launcher is customized.")
+        python = Path(interpreter)
+        if (python.parent != launcher.parent or not re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", python.name)
+                or not python.is_file()):
+            raise ValueError("The existing launcher's Python could not be identified.")
+        prefix = _directory(launcher.parent.parent)
+        launcher_digest = _hash(raw)
+    else:
+        if executable.parent.name != "bin" or not executable.is_file():
+            raise ValueError("The existing Python installation could not be identified.")
+        prefix, launcher_digest = _directory(executable.parent.parent), None
+    identity = generations.bootstrap_identity(prefix)
+    return prefix, {"identity": identity, "launcherSha256": launcher_digest,
+                    "launcherResolved": str(executable.resolve(strict=True))}
+
+
+def _discover(destination):
+    if sys.platform not in {"linux", "darwin"} or os.name == "nt":
+        raise ValueError("Use the native installer for this operating system.")
+    destination = _path(destination)
+    parent = destination
+    while not parent.exists():
+        parent = parent.parent
+    parent = _directory(parent)
+    path = services.launchd_path() if sys.platform == "darwin" else services.unit_path()
+    state = _manager(path)
+    exists = os.path.lexists(path)
+    common = {"destination": str(destination), "platform": sys.platform, "uid": os.getuid()}
+    if not exists:
+        if state != "absent":
+            raise ValueError("Another service registration already uses Amplifier's name.")
+        if destination.exists() and any(destination.iterdir()):
+            raise ValueError("This installation folder already contains files. Keep them and choose its existing setup or recovery.")
+        info = parent.stat()
+        identity = {**common, "kind": "fresh", "parent": [str(parent), info.st_dev, info.st_ino]}
+        return {"kind": "fresh", "status": "available", "message": "Ready to install Amplifier.",
+                "root": str(destination), "service": {"state": "not configured"}}, identity, None
+    raw = _read(path)
+    if sys.platform == "linux" and os.path.lexists(path.with_name(path.name + ".d")):
+        raise ValueError("The existing service has additional settings. Keep them for their owner.")
+    command, paths = _definition(raw)
+    if services.registration(paths["home"]) != (path, raw):
+        raise ValueError("The service registration changed during discovery.")
+    binding = paths["home"] / installation.BINDING
+    records = {}
+    if os.path.lexists(binding):
+        value = installation.record(paths["home"])
+        root = _directory(value["root"])
+        if not value["target"].startswith("darwin-" if sys.platform == "darwin" else "linux-"):
+            raise ValueError("The existing installation belongs to a different operating system.")
+        paths = {key: _directory(item) for key, item in installation.paths(root, value).items()}
+        if not services.registration_targets(raw, home=paths["home"], launcher=value["launcher"],
+                workspace=paths["workspace"], ownership=paths["ownership"]):
+            raise ValueError("The existing service differs from its completed installation.")
+        bootstrap = _directory(value["bootstrap"])
+        owner = {"identity": generations.bootstrap_identity(bootstrap)}
+        records = {"binding": _hash(_read(binding)), "record": _hash(_read(root / installation.RECORD))}
+        kind, message = "consumer", "Amplifier is already installed. Keep using this installation."
+    else:
+        root = destination
+        if root.exists() and any(root.iterdir()):
+            raise ValueError("The new application folder already contains files. The existing installation was kept.")
+        paths["shared"] = _directory(paths["shared"])
+        bootstrap, owner = _bootstrap(command)
+        kind, message = "script", "Your existing Amplifier installation was found. Its chats and settings will be kept."
+    pointer = paths["home"] / "updates/application-active.json"
+    pointer_digest = None
+    if os.path.lexists(pointer):
+        pointer_digest = _hash(_read(pointer))
+        selected = generations.active(paths["home"])
+        if selected is None or selected.get("bootstrap") != owner["identity"]:
+            raise ValueError("The selected app belongs to a different launcher.")
+    identity = {**common, "kind": kind, "root": str(root), "paths": {k: str(v) for k, v in paths.items()},
+                "servicePath": str(path), "serviceSha256": _hash(raw), "bootstrap": owner,
+                "pointerSha256": pointer_digest, "records": records}
+    resolved = {**paths, "bootstrap": bootstrap}
+    return {"kind": kind, "status": "installed" if kind == "consumer" else "available", "message": message, "root": str(root),
+            "home": str(paths["home"]), "launcher": command[0],
+            "service": {"path": str(path), "state": "stopped" if state == "absent" else state}}, identity, resolved
+
+
+def _selection(identity):
+    return {"schemaVersion": 1, "identity": _hash(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode())}
+
+
+def discover(destination):
+    """Describe fresh/script/consumer/blocked without starting or changing anything."""
+    try:
+        result, identity, _ = _discover(destination)
+        return {"schemaVersion": 1, "ok": True, **result, "selection": _selection(identity), "operation": None}
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, SyntaxError, subprocess.SubprocessError) as error:
+        return {"schemaVersion": 1, "ok": True, "kind": "blocked", "status": "blocked",
+                "root": str(destination), "message": str(error), "selection": None, "operation": None}
+
+
+def resolve(selection, destination):
+    """Revalidate the opaque selection and recover only canonical existing paths."""
+    result, identity, paths = _discover(destination)
+    if selection != _selection(identity):
+        raise ValueError("The installation changed after it was selected. Check again before continuing.")
+    return paths if paths is not None else {"root": Path(result["root"])}

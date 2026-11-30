@@ -1,0 +1,170 @@
+"""Safety/receipt contracts of the real consumer UI operator; no model calls."""
+import copy
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+SPEC = importlib.util.spec_from_file_location("consumer_macos_ui_state", Path(__file__).parent / "fixtures/consumer_macos_ui_state.py")
+proof = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(proof)
+
+
+@pytest.fixture
+def value(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    return {"schemaVersion": 1, "operation": "seed", "case": "mac-ordinary-ui",
+            "privateDirectory": str(tmp_path / "private"), "expectedVersion": "0.136.3",
+            "expectedRevision": "a" * 40, "connectionFile": str(tmp_path / "connection.json"),
+            "nonce": "MAC-BEFORE-19AA"}
+
+
+@pytest.mark.parametrize("change", [
+    {"operation": "install"}, {"operation": "resume-held"}, {"privateDirectory": "/outside/account"},
+    {"expectedRevision": "main"}, {"schemaVersion": True}, {"nonce": "change files please"},
+    {"apiKey": "must-not-be-in-request"},
+])
+def test_request_is_finite_and_cannot_select_install_or_replay(value, change):
+    with pytest.raises(ValueError):
+        proof.request({**value, **change})
+
+
+def operator(value, host, monkeypatch):
+    binding = {"home": str(Path.home() / "app"), "workspace": str(Path.home() / "workspace"),
+               "servicePath": str(Path.home() / "service.plist"), "serviceSha256": "b" * 64}
+    monkeypatch.setattr(proof, "service_binding", lambda: binding)
+    op = proof.Operator(value, host=host)
+    monkeypatch.setattr(op, "guard", lambda: {})
+    return op
+
+
+def test_uncertain_post_is_not_replayed_even_when_server_has_no_receipt(value, monkeypatch):
+    calls = []
+    def uncertain(*args):
+        calls.append(args)
+        raise TimeoutError("response lost")
+    host = SimpleNamespace(command=lambda identity: (False, None), http=uncertain)
+    op = operator(value, host, monkeypatch)
+    with pytest.raises(TimeoutError):
+        op.action("send", "conversation.send", {"text": "synthetic"})
+    reopened = proof.Operator(value, host=host)
+    with pytest.raises(RuntimeError, match="no replay"):
+        reopened.action("send", "conversation.send", {"text": "synthetic"})
+    assert len(calls) == 1
+    assert reopened.ledger["actions"]["send"]["status"] == "submitting"
+
+
+def test_saved_command_without_receipt_fences_action(value, monkeypatch):
+    host = SimpleNamespace(command=lambda identity: (True, None),
+                           http=lambda *args: pytest.fail("unsettled command was replayed"))
+    op = operator(value, host, monkeypatch)
+    with pytest.raises(RuntimeError, match="no accepted receipt"):
+        op.action("send", "conversation.send", {})
+
+
+def test_settled_command_is_observed_without_new_request(value, monkeypatch):
+    saved = {"accepted": True, "inputId": "original", "delivery": "sent"}
+    host = SimpleNamespace(command=lambda identity: (True, saved),
+                           http=lambda *args: pytest.fail("settled command was replayed"))
+    op = operator(value, host, monkeypatch)
+    assert op.action("send", "conversation.send", {}) == saved
+
+
+def test_private_ledger_never_records_provider_key_or_body(value, monkeypatch):
+    host = SimpleNamespace(command=lambda identity: (False, None), http=lambda *args: {"accepted": True})
+    op = operator(value, host, monkeypatch)
+    op.action("provider", "providers.save", {"apiKey": "synthetic-secret-sentinel", "config": {}})
+    raw = op.path.read_text()
+    assert "synthetic-secret-sentinel" not in raw and "apiKey" not in raw and '"args"' not in raw
+    assert json.loads(raw)["actions"]["provider"]["status"] == "accepted"
+
+
+def test_listener_pin_is_checked_before_reading_control_credential(monkeypatch):
+    host = proof.Host.__new__(proof.Host)
+    host.home, host.port, host.context, host.leaf = Path("/unused"), 8941, None, "a" * 64
+    calls = []
+    connection = SimpleNamespace(connect=lambda: calls.append("connect"),
+        sock=SimpleNamespace(getpeercert=lambda binary_form: b"different leaf"),
+        close=lambda: calls.append("close"))
+    monkeypatch.setattr(proof.http.client, "HTTPSConnection", lambda *a, **kw: connection)
+    monkeypatch.setattr(proof, "read", lambda *a, **kw: pytest.fail("credential read before listener verification"))
+    with pytest.raises(ValueError, match="certificate"):
+        host.http("GET", "/api/health")
+    assert calls == ["connect", "close"]
+
+
+def completed():
+    return {"id": "owned", "collaborationGeneration": {"id": "g", "inputIds": ["new-input"],
+        "terminal": True, "completed": True}, "messages": [{"role": "assistant", "text": "MAC-AFTER-1234", "generationId": "g"}],
+        "execution": {"nodes": [{"id": "call", "kind": "llm", "generationId": "g"}], "turns": []}}
+
+
+@pytest.mark.parametrize("change", ["wrong-input", "incomplete", "old-response", "wrong-text", "no-provider"])
+def test_terminal_proof_requires_this_input_actual_response_and_provider_call(change):
+    row = completed()
+    if change == "wrong-input":
+        row["collaborationGeneration"]["inputIds"] = ["earlier-input"]
+    elif change == "incomplete":
+        row["collaborationGeneration"]["completed"] = False
+    elif change == "old-response":
+        row["messages"][0]["generationId"] = "earlier"
+    elif change == "wrong-text":
+        row["messages"][0]["text"] = "Other response"
+    else:
+        row["execution"]["nodes"] = []
+    with pytest.raises(ValueError):
+        proof.turn_proof(row, "new-input", "MAC-AFTER-1234")
+
+
+def test_terminal_proof_labels_real_inference_and_exact_input():
+    result = proof.turn_proof(completed(), "new-input", "MAC-AFTER-1234")
+    assert result["terminal"] == "completed" and result["providerRequestCount"] == 1
+    assert result["completedGenerations"] == 1 and result["inputId"] == "new-input"
+    assert result["endpoint"] == "https://api.openai.com/v1"
+
+
+@pytest.mark.parametrize("change", ["history", "stop", "held", "model", "identity"])
+def test_continuity_rejects_original_history_and_intent_changes(value, monkeypatch, change):
+    op = operator(value, SimpleNamespace(), monkeypatch)
+    original = [{"role": "user", "content": "keep"}, {"role": "assistant", "content": "kept"}]
+    baseline = {"dataIdentity": "original", "stopStates": {"owned": 1}, "inputIds": ["held"],
+                "modelSelections": {"owned": proof.MODEL}, "historyRows": 2, "historyDigest": proof.digest(original)}
+    op.ledger["baseline"] = baseline
+    now, rows = copy.deepcopy(baseline), copy.deepcopy(original)
+    if change == "history": rows[0]["content"] = "changed"
+    elif change == "stop": now["stopStates"]["owned"] += 1
+    elif change == "held": now["inputIds"] = []
+    elif change == "model": now["modelSelections"]["owned"] = "other"
+    else: now["dataIdentity"] = "different"
+    monkeypatch.setattr(op, "snapshot", lambda: now)
+    monkeypatch.setattr(op, "owned", lambda: {})
+    monkeypatch.setattr(op, "transcript", lambda row: rows)
+    with pytest.raises(ValueError):
+        op.continuity()
+
+
+def test_stopped_host_observation_does_not_claim_authenticated_ready(value, monkeypatch):
+    op = operator(value, SimpleNamespace(), monkeypatch)
+    op.request["operation"] = "observe"
+    from amplifier_web import installation_health
+    monkeypatch.setattr(installation_health, "service_state", lambda _: "stopped")
+    monkeypatch.setattr(op, "guard", lambda: pytest.fail("Stopped host must not be called ready"))
+    monkeypatch.setattr(op, "continuity", lambda: {"held": True})
+    result = op.run()
+    assert result["authenticated"] is False and result["serviceReady"] is False
+    assert result["version"] is None and result["revision"] is None
+
+
+def test_stop_with_original_uncertain_record_only_observes(value, monkeypatch):
+    op = operator(value, SimpleNamespace(), monkeypatch)
+    op.request["operation"] = "stop-baseline"
+    op.ledger["baselineStop"] = "submitting"
+    from amplifier_web import deployment_service, installation_health
+    monkeypatch.setattr(deployment_service, "command", lambda *args: pytest.fail("Original stop replayed"))
+    monkeypatch.setattr(installation_health, "service_state", lambda _: "stopped")
+    monkeypatch.setattr(op, "guard", lambda: pytest.fail("No credential/action needed for original stop readback"))
+    monkeypatch.setattr(op, "continuity", lambda: {"held": True})
+    assert op.run() == {"ok": True, "status": "stopped", "automaticDrain": False,
+                       "outcome": "Original stop observed without replay", "continuity": {"held": True}}
