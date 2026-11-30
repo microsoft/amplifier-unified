@@ -61,7 +61,8 @@ def publication(tmp_path, monkeypatch):
               'started_at': '2026-10-14T12:00:00Z', 'completed_at': '2026-10-14T12:00:10Z'}
     job = {'name': 'prepare', 'run_id': run['id'], 'run_attempt': 2, 'head_sha': run['head_sha'],
            'status': 'completed', 'conclusion': 'success', 'steps': [upload]}
-    jobs = [job]
+    release_job = {**job, 'name': 'release', 'steps': []}
+    jobs = [job, release_job]
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, 'w') as archive:
         archive.writestr('candidate.json', json.dumps(candidate))
@@ -102,7 +103,8 @@ def publication(tmp_path, monkeypatch):
                        'GITHUB_SHA': 'c' * 40}.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setattr(sys, 'argv', ['post_release_checks.py', 'resolve', '--output', str(output)])
-    return {'run': run, 'exact': exact, 'job': job, 'jobs': jobs, 'upload': upload, 'artifact': artifact,
+    return {'run': run, 'exact': exact, 'job': job, 'release_job': release_job,
+            'jobs': jobs, 'upload': upload, 'artifact': artifact,
             'artifacts': artifacts, 'release': release, 'responses': responses,
             'calls': calls, 'downloads': downloads, 'event': event, 'output': output, 'prefix': prefix}
 
@@ -161,12 +163,14 @@ def test_attempt_lookup_cannot_silently_change_identity(publication, field, valu
 
 @pytest.mark.parametrize('event_name', ['workflow_dispatch', 'workflow_run'])
 @pytest.mark.parametrize('prepare_attempt', [1, 2])
+@pytest.mark.parametrize('release_attempt', [1, 2])
 def test_both_routes_resolve_exact_attempt_then_published_candidate(
-    publication, monkeypatch, event_name, prepare_attempt,
+    publication, monkeypatch, event_name, prepare_attempt, release_attempt,
 ):
     # Publication attempt 2 can reuse prepare from attempt 1 after rerunning only
     # failed jobs. Its successful publication identity still stays at attempt 2.
     publication['job']['run_attempt'] = prepare_attempt
+    publication['release_job']['run_attempt'] = release_attempt
     if event_name == 'workflow_run':
         publication['event'].write_text(json.dumps({'workflow_run': publication['exact']}))
         monkeypatch.setenv('GITHUB_EVENT_NAME', event_name)
@@ -175,6 +179,7 @@ def test_both_routes_resolve_exact_attempt_then_published_candidate(
     checks.main()
     assert publication['output'].read_text().splitlines() == [
         'publication_run_id=41183545409', 'publication_run_attempt=2',
+        'publication_status=published',
         'version=0.41.0', 'tag=v0.41.0', 'revision=' + 'a' * 40]
     assert len(publication['downloads']) == 1
     assert ('api', publication['prefix'] + '/attempts/2') in publication['calls']
@@ -182,6 +187,82 @@ def test_both_routes_resolve_exact_attempt_then_published_candidate(
             publication['prefix'] + '/jobs?filter=all&per_page=100') in publication['calls']
     assert (('api', publication['prefix']) in publication['calls']) == (event_name == 'workflow_dispatch')
     assert publication['calls'][-1][-1].endswith('/git/ref/tags/v0.41.0')
+
+
+@pytest.mark.parametrize('event_name', ['workflow_dispatch', 'workflow_run'])
+def test_successful_prepare_only_run_stops_before_candidate_or_release_lookup(
+    publication, monkeypatch, event_name,
+):
+    publication['release_job']['conclusion'] = 'skipped'
+    if event_name == 'workflow_run':
+        publication['event'].write_text(json.dumps({'workflow_run': publication['exact']}))
+        monkeypatch.setenv('GITHUB_EVENT_NAME', event_name)
+    checks.main()
+    assert publication['output'].read_text().splitlines() == [
+        'publication_run_id=41183545409', 'publication_run_attempt=2',
+        'publication_status=not-published']
+    assert publication['downloads'] == []
+    assert all(call[0] == 'api' and '/artifacts' not in call[-1]
+               and '/git/ref/' not in call[-1] for call in publication['calls'])
+
+
+@pytest.mark.parametrize('mutation', [
+    'missing', 'failed', 'cancelled', 'in-progress', 'duplicate', 'duplicate-failed',
+    'other-run', 'other-head', 'unknown-attempt', 'zero-attempt', 'text-attempt',
+    'bool-attempt', 'future-only',
+])
+def test_release_job_must_be_unambiguous_and_bound_before_artifacts(publication, mutation):
+    latest = publication['release_job']
+    if mutation == 'missing':
+        publication['jobs'].remove(latest)
+    elif mutation in ('failed', 'cancelled'):
+        latest['conclusion'] = 'failure' if mutation == 'failed' else mutation
+    elif mutation == 'in-progress':
+        latest.update(status='in_progress', conclusion=None)
+    elif mutation.startswith('duplicate'):
+        publication['jobs'].append({**latest, 'conclusion': (
+            'failure' if mutation == 'duplicate-failed' else 'success')})
+    elif mutation == 'other-run':
+        latest['run_id'] += 1
+    elif mutation == 'other-head':
+        latest['head_sha'] = 'd' * 40
+    else:
+        latest['run_attempt'] = {'unknown-attempt': None, 'zero-attempt': 0,
+                                 'text-attempt': '2', 'bool-attempt': True,
+                                 'future-only': 3}[mutation]
+    with pytest.raises(ValueError):
+        checks.main()
+    assert publication['downloads'] == []
+    assert all(call[0] == 'api' and '/artifacts' not in call[-1]
+               and '/git/ref/' not in call[-1] for call in publication['calls'])
+    assert not publication['output'].exists()
+
+
+@pytest.mark.parametrize('conclusion', ['failure', 'skipped'])
+def test_latest_release_outcome_never_falls_back_to_older_success(publication, conclusion):
+    older = {**publication['release_job'], 'run_attempt': 1}
+    publication['jobs'].insert(0, older)
+    publication['release_job']['conclusion'] = conclusion
+    if conclusion == 'failure':
+        with pytest.raises(ValueError):
+            checks.main()
+    else:
+        checks.main()
+        assert 'publication_status=not-published\n' in publication['output'].read_text()
+    assert publication['downloads'] == []
+    assert not any('/artifacts' in call[-1] or call[0] == 'release' for call in publication['calls'])
+
+
+def test_release_job_selection_ignores_later_attempts_across_all_job_pages(publication):
+    older = {**publication['release_job'], 'run_attempt': 1, 'conclusion': 'failure'}
+    future = {**publication['release_job'], 'run_attempt': 3, 'conclusion': 'skipped'}
+    publication['responses'][('api', '--paginate', '--slurp',
+                              publication['prefix'] + '/jobs?filter=all&per_page=100')] = [
+        {'jobs': [future]}, {'jobs': [publication['job'], publication['release_job']]},
+        {'jobs': [older]}]
+    checks.main()
+    assert 'publication_status=published\n' in publication['output'].read_text()
+    assert len(publication['downloads']) == 1
 
 
 @pytest.mark.parametrize('mutation', [
@@ -274,7 +355,8 @@ def test_all_job_pages_select_latest_applicable_prepare_not_future(publication):
     # last, nor latest successful overall is a safe selection.
     publication['responses'][('api', '--paginate', '--slurp',
                               publication['prefix'] + '/jobs?filter=all&per_page=100')] = [
-        {'jobs': [future]}, {'jobs': [publication['job']]}, {'jobs': [older]}]
+        {'jobs': [future]}, {'jobs': [publication['job'], publication['release_job']]},
+        {'jobs': [older]}]
     publication['artifacts'].append({**publication['artifact'], 'id': 32,
                                     'created_at': '2026-10-15T12:00:05Z'})
     checks.main()
@@ -348,6 +430,125 @@ def test_both_published_distributions_must_match_checksums(tmp_path, mutation):
         with pytest.raises(ValueError):
             checks.verify_downloads(tmp_path, '1.2.3')
         assert not (tmp_path / 'verification.json').exists()
+
+
+@pytest.fixture
+def downloaded_distributions(tmp_path):
+    entries = {}
+    for name in ('amplifier_unified-1.2.3-py3-none-any.whl', 'amplifier_unified-1.2.3.tar.gz'):
+        (tmp_path / name).write_bytes(name.encode())
+        entries[name] = hashlib.sha256(name.encode()).hexdigest()
+    return entries
+
+
+def native_checksums(target='darwin-aarch64', *, signed=True):
+    names = ['complete-hosts.json']
+    names.extend(f'amplifier-unified-1.2.3-{target}.{suffix}'
+                 for suffix in ('zip', 'manifest.json'))
+    if signed:
+        names.extend(f'amplifier-unified-1.2.3-{target}.{suffix}'
+                     for suffix in ('signing.json', 'notary.json'))
+    return {name: hashlib.sha256(name.encode()).hexdigest() for name in names}
+
+
+@pytest.mark.parametrize('target,signed', [
+    ('darwin-aarch64', True), ('darwin-x86_64', True), ('darwin-aarch64', False),
+    ('linux-aarch64', False), ('linux-x86_64', False),
+    ('windows-aarch64', False), ('windows-x86_64', False),
+])
+def test_native_checksum_entries_do_not_claim_native_bytes_were_verified(
+    tmp_path, downloaded_distributions, target, signed,
+):
+    extras = native_checksums(target, signed=signed)
+    entries = {**downloaded_distributions, **extras}
+    (tmp_path / 'SHA256SUMS').write_text(''.join(f'{sha}  {name}\n' for name, sha in entries.items()))
+    # The installed-package download intentionally contains no native artifacts.
+    assert all(not (tmp_path / name).exists() for name in extras)
+    report = checks.verify_downloads(tmp_path, '1.2.3')
+    assert report['verified'] is True
+    assert report['assets'] == downloaded_distributions
+    assert report['additionalChecksums'] == extras
+    assert report['scope'] == 'python-distributions'
+    assert report['nativeBytesVerified'] is False
+    assert json.loads((tmp_path / 'verification.json').read_text()) == report
+
+
+@pytest.mark.parametrize('mutation', [
+    'digest', 'uppercase-digest', 'duplicate', 'path', 'absolute-path', 'backslash',
+    'wrong-version', 'unknown-name', 'unknown-target', 'extra-field', 'blank-line',
+    'no-zip', 'no-manifest', 'no-receipt', 'orphan-receipt', 'no-signing', 'no-notary',
+    'non-darwin-signing',
+])
+def test_native_checksum_allowance_still_rejects_malformed_or_unpaired_entries(
+    tmp_path, downloaded_distributions, mutation,
+):
+    extras = native_checksums()
+    zip_name = 'amplifier-unified-1.2.3-darwin-aarch64.zip'
+    if mutation in ('no-zip', 'no-manifest', 'no-signing', 'no-notary'):
+        suffix = {'no-zip': 'zip', 'no-manifest': 'manifest.json',
+                  'no-signing': 'signing.json', 'no-notary': 'notary.json'}[mutation]
+        del extras[f'amplifier-unified-1.2.3-darwin-aarch64.{suffix}']
+    elif mutation == 'no-receipt':
+        del extras['complete-hosts.json']
+    elif mutation == 'orphan-receipt':
+        extras = {'complete-hosts.json': extras['complete-hosts.json']}
+    elif mutation == 'non-darwin-signing':
+        extras = native_checksums('linux-aarch64')
+    elif mutation in ('digest', 'uppercase-digest'):
+        extras[zip_name] = 'bad' if mutation == 'digest' else 'A' * 64
+    elif mutation in ('path', 'absolute-path', 'backslash', 'wrong-version',
+                      'unknown-name', 'unknown-target'):
+        name = {'path': '../' + zip_name, 'absolute-path': '/' + zip_name,
+                'backslash': 'folder\\' + zip_name,
+                'wrong-version': zip_name.replace('1.2.3', '1.2.4'),
+                'unknown-name': 'arbitrary.zip',
+                'unknown-target': zip_name.replace('aarch64', 'arm64')}[mutation]
+        extras[name] = extras.pop(zip_name)
+    entries = {**downloaded_distributions, **extras}
+    lines = [f'{sha}  {name}' for name, sha in entries.items()]
+    if mutation == 'duplicate':
+        lines.append(lines[-1])
+    elif mutation == 'extra-field':
+        lines[-1] += ' unexpected'
+    elif mutation == 'blank-line':
+        lines.insert(1, '')
+    (tmp_path / 'SHA256SUMS').write_text('\n'.join(lines) + '\n')
+    with pytest.raises(ValueError):
+        checks.verify_downloads(tmp_path, '1.2.3')
+    assert not (tmp_path / 'verification.json').exists()
+
+
+def test_native_checksums_cannot_hide_changed_python_distribution(tmp_path, downloaded_distributions):
+    entries = {**downloaded_distributions, **native_checksums()}
+    (tmp_path / 'SHA256SUMS').write_text(''.join(f'{sha}  {name}\n' for name, sha in entries.items()))
+    (tmp_path / 'amplifier_unified-1.2.3-py3-none-any.whl').write_bytes(b'changed wheel')
+    with pytest.raises(ValueError, match='checksum mismatch'):
+        checks.verify_downloads(tmp_path, '1.2.3')
+    assert not (tmp_path / 'verification.json').exists()
+
+
+@pytest.mark.parametrize('incomplete_second_target', [False, True])
+def test_native_checksum_groups_each_need_their_own_payload_pair(
+    tmp_path, downloaded_distributions, incomplete_second_target,
+):
+    extras = {**native_checksums('darwin-aarch64'), **native_checksums('darwin-x86_64')}
+    if incomplete_second_target:
+        del extras['amplifier-unified-1.2.3-darwin-x86_64.manifest.json']
+    entries = {**downloaded_distributions, **extras}
+    (tmp_path / 'SHA256SUMS').write_text(''.join(f'{sha}  {name}\n' for name, sha in entries.items()))
+    if incomplete_second_target:
+        with pytest.raises(ValueError):
+            checks.verify_downloads(tmp_path, '1.2.3')
+        assert not (tmp_path / 'verification.json').exists()
+    else:
+        assert checks.verify_downloads(tmp_path, '1.2.3')['additionalChecksums'] == extras
+
+
+def test_release_checksum_manifest_is_bounded_before_parsing(tmp_path, downloaded_distributions):
+    (tmp_path / 'SHA256SUMS').write_bytes(b' ' * (64 * 1024 + 1))
+    with pytest.raises(ValueError):
+        checks.verify_downloads(tmp_path, '1.2.3')
+    assert not (tmp_path / 'verification.json').exists()
 
 
 def results():
@@ -443,7 +644,7 @@ def test_nightly_freezes_latest_published_release_and_verifies_its_publisher(pub
     publication['responses'][('release', 'view', '--repo', repository,
                               '--json', 'tagName,isDraft,isPrerelease,publishedAt')] = publication['release']
     publication['responses'][('api', f'repos/{repository}/actions/workflows/release.yml/runs'
-                              '?branch=main&status=success&per_page=1')] = {'workflow_runs': [publication['run']]}
+                              '?branch=main&status=success&per_page=100&page=1')] = {'workflow_runs': [publication['run']]}
     checks.main()
     assert publication['output'].read_text().endswith('revision=' + 'a' * 40 + '\n')
     assert len(publication['downloads']) == 1
@@ -460,11 +661,59 @@ def test_nightly_refuses_a_successful_historical_publisher_for_newer_latest_rele
                               '--json', 'tagName,isDraft,isPrerelease,publishedAt')] = {
                                   **publication['release'], 'tagName': 'v0.42.0'}
     publication['responses'][('api', f'repos/{repository}/actions/workflows/release.yml/runs'
-                              '?branch=main&status=success&per_page=1')] = {'workflow_runs': [publication['run']]}
+                              '?branch=main&status=success&per_page=100&page=1')] = {'workflow_runs': [publication['run']]}
     with pytest.raises(ValueError, match='does not match the latest published release'):
         checks.main()
     assert 'revision=' not in publication['output'].read_text()
     assert not any('git/ref/tags/' in str(call) for call in publication['calls'])
+
+
+def test_nightly_pages_past_verified_prepare_only_runs_to_first_actual_publisher(publication, monkeypatch):
+    repository = checks.REPOSITORY
+    monkeypatch.setenv('GITHUB_EVENT_NAME', 'schedule')
+    publication['responses'][('release', 'view', '--repo', repository,
+                              '--json', 'tagName,isDraft,isPrerelease,publishedAt')] = publication['release']
+    skipped = []
+    for index in range(100):
+        run = {**publication['run'], 'id': publication['run']['id'] + 100 - index}
+        skipped.append(run)
+        prefix = f'repos/{repository}/actions/runs/{run["id"]}'
+        publication['responses'][('api', prefix + '/attempts/2')] = run
+        publication['responses'][('api', '--paginate', '--slurp',
+                                  prefix + '/jobs?filter=all&per_page=100')] = [{'jobs': [
+            {**publication['release_job'], 'run_id': run['id'], 'conclusion': 'skipped'}]}]
+    endpoint = f'repos/{repository}/actions/workflows/release.yml/runs?branch=main&status=success&per_page=100'
+    publication['responses'][('api', endpoint + '&page=1')] = {'workflow_runs': skipped}
+    publication['responses'][('api', endpoint + '&page=2')] = {'workflow_runs': [publication['run']]}
+    checks.main()
+    assert ('api', endpoint + '&page=2') in publication['calls']
+    assert publication['output'].read_text().splitlines() == [
+        'publication_run_id=41183545409', 'publication_run_attempt=2',
+        'publication_status=published', 'version=0.41.0', 'tag=v0.41.0', 'revision=' + 'a' * 40]
+    assert len(publication['downloads']) == 1
+    artifact_reads = [call for call in publication['calls'] if '/artifacts?' in call[-1]]
+    assert artifact_reads == [('api', '--paginate', '--slurp',
+                               publication['prefix'] + '/artifacts?per_page=100')]
+
+
+@pytest.mark.parametrize('release_job', ['missing', 'failed'])
+def test_nightly_does_not_skip_unverified_publication_evidence(publication, monkeypatch, release_job):
+    repository = checks.REPOSITORY
+    monkeypatch.setenv('GITHUB_EVENT_NAME', 'schedule')
+    publication['responses'][('release', 'view', '--repo', repository,
+                              '--json', 'tagName,isDraft,isPrerelease,publishedAt')] = publication['release']
+    older = {**publication['run'], 'id': publication['run']['id'] - 1}
+    endpoint = f'repos/{repository}/actions/workflows/release.yml/runs?branch=main&status=success&per_page=100&page=1'
+    publication['responses'][('api', endpoint)] = {'workflow_runs': [publication['run'], older]}
+    if release_job == 'missing':
+        publication['jobs'].remove(publication['release_job'])
+    else:
+        publication['release_job']['conclusion'] = 'failure'
+    with pytest.raises(ValueError):
+        checks.main()
+    assert publication['downloads'] == []
+    assert not publication['output'].exists()
+    assert all(f'/runs/{older["id"]}' not in call[-1] for call in publication['calls'])
 
 
 @pytest.mark.parametrize('ref,runs', [('refs/heads/feature', [{}]), ('refs/heads/main', [])])
@@ -562,3 +811,40 @@ def test_read_only_summary_never_calls_issue_api_but_keeps_failures(monkeypatch,
     summary = (tmp_path / 'summary').read_text()
     assert f'- installed-package: {outcome}' in summary
     assert 'Broad suites were not run' in summary
+
+
+@pytest.mark.parametrize('scope', ['smoke', 'broad'])
+@pytest.mark.parametrize('summary_only', [False, True])
+def test_verified_nonpublication_reports_no_smoke_claim_and_never_tracks_issues(
+    monkeypatch, tmp_path, scope, summary_only,
+):
+    value = {name: {'result': 'skipped'} for name in checks.CHECKS}
+    value['resolve'] = {'result': 'success', 'outputs': {
+        'publication_status': 'not-published', 'publication_run_id': '11',
+        'publication_run_attempt': '2', 'identity_result': 'success', 'install_result': 'skipped'}}
+    report = checks.build_report(value, 'owner/app', '12', '11', scope=scope)
+    assert report['outcome'] == 'not-published'
+    assert report['failed'] == []
+    assert 'no release was published' in report['body'].lower()
+    assert 'verification were not run' in report['body']
+    assert 'installed-package: success' not in report['body']
+    monkeypatch.setattr(checks, 'gh', lambda *a, **k: pytest.fail('Nonpublication touched GitHub issues'))
+    checks.track_report('owner/app', report)
+    for key, content in {'GITHUB_REPOSITORY': 'owner/app', 'GITHUB_RUN_ID': '12',
+                         'RELEASE_RUN_ID': '11', 'RELEASE_RESULTS': json.dumps(value),
+                         'VERIFICATION_SCOPE': scope,
+                         'GITHUB_STEP_SUMMARY': str(tmp_path / 'summary')}.items():
+        monkeypatch.setenv(key, content)
+    monkeypatch.setattr(sys, 'argv', ['post_release_checks.py', 'report'] + (
+        ['--summary-only'] if summary_only else []))
+    checks.main()
+    assert (tmp_path / 'summary').read_text() == report['body'] + '\n'
+
+
+@pytest.mark.parametrize('outcome', ['failure', 'cancelled', 'skipped'])
+def test_nonpublication_output_cannot_hide_unsuccessful_resolution(outcome):
+    value = {name: {'result': 'skipped'} for name in checks.CHECKS}
+    value['resolve'] = {'result': outcome, 'outputs': {'publication_status': 'not-published'}}
+    report = checks.build_report(value, 'owner/app', '12', '11', scope='smoke')
+    assert report.get('outcome') != 'not-published'
+    assert report['failed'] == ['resolve', 'installed-package']

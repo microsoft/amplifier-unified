@@ -92,6 +92,47 @@ def verify_publication_run(run, repository, run_id, attempt=None):
     return actual_attempt
 
 
+def publisher_jobs(repository, run):
+    pages = gh('api', '--paginate', '--slurp',
+               f'repos/{repository}/actions/runs/{run["id"]}/jobs?filter=all&per_page=100')
+    return [job for page in pages for job in page['jobs']]
+
+
+def publication_status(run, jobs):
+    """A successful preparation is not publication; inspect the actual owner job."""
+    applicable = []
+    for job in jobs:
+        if job.get('name') != 'release':
+            continue
+        attempt = job.get('run_attempt')
+        if (job.get('run_id') != run['id'] or job.get('head_sha') != run['head_sha']
+                or type(attempt) is not int or attempt < 1):
+            raise ValueError('Unknown release job publisher identity or attempt')
+        if attempt <= run['run_attempt']:
+            applicable.append(job)
+    if not applicable:
+        raise ValueError('Missing applicable release job attempt')
+    latest = max(job['run_attempt'] for job in applicable)
+    matching = [job for job in applicable if job['run_attempt'] == latest]
+    if len(matching) != 1 or matching[0].get('status') != 'completed':
+        raise ValueError('Ambiguous or incomplete release job attempt')
+    conclusion = matching[0].get('conclusion')
+    if conclusion == 'skipped':
+        return 'not-published'
+    if conclusion != 'success':
+        raise ValueError('Release job did not succeed')
+    return 'published'
+
+
+def confirmed_publisher(repository, run, run_id):
+    attempt = verify_publication_run(run, repository, run_id)
+    exact = gh('api', f'repos/{repository}/actions/runs/{run_id}/attempts/{attempt}')
+    verify_publication_run(exact, repository, run_id, attempt)
+    if exact['head_sha'] != run['head_sha']:
+        raise ValueError('Publisher head changed between run and attempt')
+    return {**exact, 'publication_status': publication_status(exact, publisher_jobs(repository, exact))}
+
+
 def resolve_publication(repository, event_name, ref, event):
     """Pin an API-confirmed attempt; never silently switch an automatic event."""
     if repository != REPOSITORY:
@@ -104,25 +145,24 @@ def resolve_publication(repository, event_name, ref, event):
     elif event_name == 'schedule':
         if ref != 'refs/heads/main':
             raise ValueError('Nightly verification requires main')
-        # One immutable publisher snapshot, then the same attempt/artifact/tag
-        # verification as automatic release smoke. Never test a moving main.
-        runs = gh('api', f'repos/{repository}/actions/workflows/release.yml/runs'
-                  '?branch=main&status=success&per_page=1')['workflow_runs']
-        if len(runs) != 1:
-            raise ValueError('No successful publisher is available for nightly verification')
-        run = runs[0]
-        run_id = positive_id(run.get('id'))
+        # Preparation-only runs can be newer than the actual publisher. Skip
+        # only a verified skipped release job, never missing/failed evidence.
+        for number in count(1):
+            runs = gh('api', f'repos/{repository}/actions/workflows/release.yml/runs'
+                      f'?branch=main&status=success&per_page=100&page={number}')['workflow_runs']
+            for run in runs:
+                exact = confirmed_publisher(repository, run, positive_id(run.get('id')))
+                if exact['publication_status'] == 'published':
+                    return exact
+            if len(runs) < 100:
+                break
+        raise ValueError('No successful publisher is available for nightly verification')
     elif event_name == 'workflow_run':
         run = event['workflow_run']
         run_id = positive_id(run.get('id'))
     else:
         raise ValueError('Unsupported post-release event')
-    attempt = verify_publication_run(run, repository, run_id)
-    exact = gh('api', f'repos/{repository}/actions/runs/{run_id}/attempts/{attempt}')
-    verify_publication_run(exact, repository, run_id, attempt)
-    if exact['head_sha'] != run['head_sha']:
-        raise ValueError('Publisher head changed between run and attempt')
-    return exact
+    return confirmed_publisher(repository, run, run_id)
 
 
 def candidate_artifact(run, jobs, artifacts):
@@ -182,9 +222,7 @@ def load_candidate(repository, run):
     prefix = f'repos/{repository}/actions'
     # filter=all includes earlier executions; the default latest and the
     # attempt-specific endpoint can omit prepare after a failed-jobs-only rerun.
-    pages = gh('api', '--paginate', '--slurp',
-               f'{prefix}/runs/{run["id"]}/jobs?filter=all&per_page=100')
-    jobs = [job for page in pages for job in page['jobs']]
+    jobs = publisher_jobs(repository, run)
     pages = gh('api', '--paginate', '--slurp', f'{prefix}/runs/{run["id"]}/artifacts?per_page=100')
     artifact = candidate_artifact(run, jobs, [item for page in pages for item in page['artifacts']])
     data = subprocess.check_output(['gh', 'api', f'{prefix}/artifacts/{positive_id(artifact["id"])}/zip'])
@@ -227,19 +265,45 @@ def published_revision(repository, tag):
 def verify_downloads(destination, version):
     version = stable_version(version)
     expected = {f'amplifier_unified-{version}-py3-none-any.whl', f'amplifier_unified-{version}.tar.gz'}
+    checksum_file = destination / 'SHA256SUMS'
+    if checksum_file.is_symlink() or checksum_file.stat().st_size > 64 * 1024:
+        raise ValueError('Invalid release checksum manifest')
     entries = {}
-    for line in (destination / 'SHA256SUMS').read_text().splitlines():
-        checksum, name = line.split()
-        if name not in expected or name in entries or not re.fullmatch(r'[0-9a-f]{64}', checksum):
+    native = {}
+    for line in checksum_file.read_text().splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            raise ValueError('Malformed release checksum entry')
+        checksum, name = parts
+        if name in entries or not re.fullmatch(r'[0-9a-f]{64}', checksum):
             raise ValueError('Unexpected or duplicate release checksum entry')
+        if name not in expected and name != 'complete-hosts.json':
+            match = re.fullmatch(r'amplifier-unified-' + re.escape(version)
+                + r'-(darwin|linux|windows)-(aarch64|x86_64)\.(zip|manifest\.json|signing\.json|notary\.json)', name)
+            if match is None:
+                raise ValueError('Unexpected release checksum asset name')
+            system, architecture, suffix = match.groups()
+            if suffix in {'signing.json', 'notary.json'} and system != 'darwin':
+                raise ValueError('Unexpected native signing receipt target')
+            native.setdefault((system, architecture), set()).add(suffix)
         entries[name] = checksum
-    if set(entries) != expected:
+    if not expected <= entries.keys():
         raise ValueError('Published checksums do not cover both distributions')
-    for name, checksum in entries.items():
-        with (destination / name).open('rb') as stream:
+    if bool(native) != ('complete-hosts.json' in entries) or any(
+            suffixes not in ({'zip', 'manifest.json'}, {'zip', 'manifest.json', 'signing.json', 'notary.json'})
+            for suffixes in native.values()):
+        raise ValueError('Incomplete native release checksum inventory')
+    verified = {name: entries[name] for name in sorted(expected)}
+    for name, checksum in verified.items():
+        path = destination / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('Published distributions must be regular files')
+        with path.open('rb') as stream:
             if hashlib.file_digest(stream, 'sha256').hexdigest() != checksum:
                 raise ValueError(f'Published asset checksum mismatch: {name}')
-    report = {'version': version, 'assets': entries, 'verified': True}
+    report = {'version': version, 'assets': verified, 'verified': True,
+              'scope': 'python-distributions', 'nativeBytesVerified': False,
+              'additionalChecksums': {name: value for name, value in entries.items() if name not in expected}}
     (destination / 'verification.json').write_text(json.dumps(report, indent=2) + '\n')
     return report
 
@@ -249,6 +313,14 @@ def build_report(results, repository, run_id, publication_id, scope='broad'):
         raise ValueError('Unknown verification scope')
     expected = SMOKE_CHECKS if scope == 'smoke' else CHECKS
     outputs = results.get('resolve', {}).get('outputs', {})
+    if (outputs.get('publication_status') == 'not-published'
+            and results.get('resolve', {}).get('result') == 'success'):
+        return {'failed': [], 'outcome': 'not-published',
+                'marker': f'<!-- amplifier-not-published:{publication_id} -->',
+                'title': 'No release published',
+                'body': 'The verified publisher run skipped its publication job. No release was published '
+                        'by this attempt. Installed-package smoke and broad verification were not run; '
+                        'this is not a package-smoke pass.'}
     # Identity resolution and installation now share one read-only job. Keep
     # their individual outcomes in reports, including a failed/skipped install.
     if 'install_result' in outputs:
@@ -282,6 +354,8 @@ def build_report(results, repository, run_id, publication_id, scope='broad'):
 
 
 def track_report(repository, report):
+    if report.get('outcome') == 'not-published':
+        return
     # Read all pages so reruns update the existing per-release issue, including
     # a previously closed issue. No issue is created for an all-green release.
     pages = gh('api', '--paginate', '--slurp', f'repos/{repository}/issues?state=all&per_page=100')
@@ -329,6 +403,11 @@ def main():
         # resolution fails. Never send raw dispatch input to the report.
         with args.output.open('a') as stream:
             stream.write(f'publication_run_id={run["id"]}\npublication_run_attempt={run["run_attempt"]}\n')
+        if run['publication_status'] == 'not-published':
+            with args.output.open('a') as stream:
+                stream.write('publication_status=not-published\n')
+            print(json.dumps({'publication_status': 'not-published', 'reason': 'release-job-skipped'}))
+            return
         candidate = load_candidate(repository, run)
         tag = 'v' + stable_version(candidate.get('version'))
         if latest is not None and latest.get('tagName') != tag:
@@ -338,6 +417,7 @@ def main():
                      '--json', 'tagName,isDraft,isPrerelease,publishedAt')
         result = resolve_candidate(candidate, release, published_revision(repository, tag))
         with args.output.open('a') as stream:
+            stream.write('publication_status=published\n')
             stream.write(''.join(f'{key}={value}\n' for key, value in result.items()))
     elif args.command == 'download':
         version = stable_version(args.version)

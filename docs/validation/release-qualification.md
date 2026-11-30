@@ -366,6 +366,14 @@ names running or failed steps, gives finished job times, and counts skipped jobs
 Open a failed job for its original evidence. The displayed commit belongs to the
 workflow. Use the candidate receipt for the packaged revision.
 
+Successful preparation-only runs explicitly report **not published** when their
+publication job was skipped. They do not run or pass package smoke; nightly
+verification looks past them to a real publisher and still checks its candidate
+against the latest public release. Package smoke validates the canonical checksum
+inventory and verifies the downloaded wheel and sdist bytes. Additional native
+checksums are listed separately, without claiming native byte or platform
+verification; the native producer and publication receipts own that evidence.
+
 Routine release work ends after immutable publication and the short published
 asset/install smoke. Do not create a per-release model monitor, full-suite task,
 or broad acceptance campaign. GitHub records conclusions and tracks failures;
