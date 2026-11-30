@@ -38,7 +38,8 @@ managed computer still apply; ask IT for help if they block a step.
 
 To uninstall, use **Settings → Apps → Installed apps** in Windows. Choose **No**
 when asked whether to delete your chats, settings, and saved accounts if you want
-to keep them. Deleting that data requires a separate confirmation.
+to keep them. Deleting that data requires a separate confirmation. For the complete choices,
+file locations, and setup limits, see [Windows installation details](INSTALL-WINDOWS.md).
 
 ### Mac
 

@@ -1,8 +1,9 @@
 # Native Windows installation
 
-Status: implementation design and qualification record. The README offers the
-consumer setup file for Windows 11 as an unsigned preview. This document is
-**not a native Windows support claim**.
+Status: implementation design and qualification record. The
+[installation guide](../INSTALL.md#downloads) records current installer readiness;
+[Windows installation details](../INSTALL-WINDOWS.md) describe the unsigned preview.
+This document is **not a native Windows support claim**.
 
 ## Consumer lifecycle completion
 
@@ -5325,9 +5326,10 @@ not an implicit promise or a silent scope reduction.
 
 This document records the design, source audit and bounded qualification results.
 The manual installation guide (`docs/DEPLOYMENT.md`) selects 3.13 in its
-commands. The README offers the consumer setup file
-for Windows 11 as an unsigned preview and states its limits: one stable
-download link, the browser's hold on the unsigned file, three stops that setup
+commands. The [installation guide](../INSTALL.md#downloads) offers versioned
+downloads separately for each ready platform; pending platforms have no link.
+[Windows installation details](../INSTALL-WINDOWS.md) state the unsigned preview
+limits: the browser's hold on the unsigned file, three stops that setup
 or the first start explains by itself (a sign-in that runs every program as
 administrator, a folder path over the limit, security settings that stop the
 certificate step), Windows 11 on an Intel
@@ -5335,7 +5337,7 @@ or AMD processor, one Windows account, the installation folder, and an
 uninstall that asks whether to keep or to delete that folder (the two
 questions, the three buttons of the first one, and the earlier question,
 which always keeps the folder). `tests/test_installation_guidance.py` keeps
-that section and the product's own names in agreement. Qualified native Windows
+those details and the product's own names in agreement. Qualified native Windows
 support is not claimed. Earlier results below
 are historical evidence for their exact candidates, not current release acceptance.
 
