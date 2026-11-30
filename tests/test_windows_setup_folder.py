@@ -1184,7 +1184,7 @@ def test_stop_text_is_plain_and_never_the_old_generic_sentence():
         "Removing an unfinished earlier setup", "Preparing the Amplifier folder", "Downloading setup tools",
         "Unpacking Amplifier", "Installing Python", "Installing Git and shell tools (this takes a few minutes)", "Downloading Amplifier",
         "Installing Amplifier (this takes a few minutes)", "Checking the installation",
-        "Keeping your existing chats and settings", "Adding Amplifier to the Start menu",
+        "Pausing Amplifier and keeping your chats and settings", "Adding Amplifier to the Start menu",
         "Removing the unfinished files", "Starting Amplifier"]
 
 
