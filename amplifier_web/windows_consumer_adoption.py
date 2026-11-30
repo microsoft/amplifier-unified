@@ -87,9 +87,9 @@ def _leases(home):
     return found  # Never remove an earlier process's lease during discovery.
 
 
-def _snapshot(home, paths):
+def _snapshot(home, paths, *, allow_idle_workers=False):
     from .consumer_adoption import _snapshot as snapshot
-    return snapshot(home, locations=paths, database_reader=_Database,
+    return snapshot(home, locations=paths, allow_idle_workers=allow_idle_workers, database_reader=_Database,
                     file_reader=_file, lease_reader=_leases)
 
 
@@ -108,13 +108,15 @@ def _stopped(home, expected=None):
     return observed, spec
 
 
-def _selection(root):
+def _selection(root, *, allow_running=False):
     from .windows_files import address, directory
     observed, spec = service._read()
     if spec is None:
         return None
     home = address(spec.data_dir)
-    _stopped(home, observed["xml"])
+    running = allow_running and observed.get("state") == 4 and observed.get("instances") == 1
+    if not running:
+        _stopped(home, observed["xml"])
     if "AMPLIFIER_HOME" not in spec.launch_roots:
         raise ValueError("The earlier service did not record its shared settings folder. Keep using its original setup.")
     paths = locations.validate(root, {"home": spec.data_dir, "shared": spec.launch_roots["AMPLIFIER_HOME"],
@@ -143,8 +145,74 @@ def _selection(root):
     return {"schemaVersion": 1, "kind": "script", "root": str(root),
             "paths": {key: str(path) for key, path in paths.items()},
             "task": observed["xml"], "bootstrap": binding, "launchRoots": spec.launch_roots,
-            "pointer": _encoded(_read(home, POINTER)), "snapshot": _snapshot(home, paths),
+            "pointer": _encoded(_read(home, POINTER)),
+            "snapshot": _snapshot(home, paths, allow_idle_workers=True) if running else _snapshot(home, paths),
             "retainedWorker": prepared(home), "network": network}
+
+
+def _pause_operation(operation):
+    """Read the native Setup's pre-cutover pause, never infer its outcome."""
+    from .windows_files import address
+    if (not isinstance(operation, dict) or set(operation) != {"id", "root"}
+            or not isinstance(operation.get("id"), str) or not re.fullmatch("[a-f0-9]{32}", operation["id"])):
+        raise ValueError("The setup operation is invalid.")
+    root = address(operation["root"])
+    content = locations.raw(root, OPERATION)
+    row = json.loads(content)
+    if row.get("kind") != "windows-script-pause":
+        return None
+    if (set(row) != {"schemaVersion", "kind", "id", "root", "home", "phase", "selection", "run"}
+            or row.get("schemaVersion") != 1 or row.get("id") != operation["id"]
+            or row.get("root") != str(root) or row.get("phase") not in {"stop-requested", "stop-unknown", "stopped"}
+            or not isinstance(row.get("selection"), dict) or row["selection"].get("root") != str(root)
+            or row.get("home") != row["selection"].get("paths", {}).get("home")):
+        raise ValueError("The original pause operation changed; keep its setup records.")
+    paths = locations.validate(root, row["selection"]["paths"])
+    service.owned_spec(row["selection"]["task"], service._owner(), paths["home"])
+    return root, row, content
+
+
+async def _pause_for_setup(root):
+    """Explicit Install may pause an unchanged idle original exactly once."""
+    from .windows_consumer import _one_at_a_time
+    from .windows_task_runtime import observe as observe_run
+    with _one_at_a_time(root):
+        if _read(root, OPERATION) is not None:
+            raise ValueError("An earlier setup operation needs its progress checked before another attempt.")
+        _, receipt = payload.installation(root)
+        payload.qualification(root, receipt)
+        selected = _selection(root, allow_running=True)
+        if selected is None:
+            raise ValueError("The original Amplifier installation is no longer registered.")
+        home = Path(selected["paths"]["home"])
+        value, spec = service._read(home)
+        if spec is None or value["xml"] != selected["task"]:
+            raise ValueError("The original Amplifier start entry changed; it was kept.")
+        if value.get("state") == 3 and value.get("instances") == 0:
+            if _selection(root) != selected:
+                raise ValueError("The original installation changed; it was kept.")
+            return selected, None
+        if value.get("state") != 4 or value.get("instances") != 1:
+            raise ValueError("Amplifier is starting or stopping. Wait for it to settle, then continue setup.")
+        run = observe_run(spec)
+        if run is None or run.get("phase") != "listening":
+            raise ValueError("The original Amplifier run is not ready to pause. Check its status first.")
+        if _selection(root, allow_running=True) != selected:
+            raise ValueError("Work, Stop or settings changed before the pause; the original installation was kept.")
+        row = {"schemaVersion": 1, "kind": "windows-script-pause", "id": uuid.uuid4().hex,
+               "root": str(root), "home": str(home), "phase": "stop-requested", "selection": selected, "run": run}
+        content = _json(row)
+        _set(root, OPERATION, None, content)
+        try:
+            # The normal private-runner stop fences replacement runs and XML.
+            await asyncio.to_thread(service._stop, value, spec, expected=run)
+            if _selection(root) != selected:
+                raise ValueError("The original work or installation changed while stopping. Keep its setup records.")
+            row, content = _save(root, row, content, "stopped")
+        except BaseException:
+            _save(root, row, content, "stop-unknown")
+            raise
+        return selected, content
 
 
 def discover(destination):
@@ -268,14 +336,22 @@ def _result(row, status, message):
             "home": row["home"], "message": message, "dataPreserved": True}
 
 
-async def prepare(destination, selection, *, delivery, revision, version, target, archive=None, startup=False, port=None):
+async def prepare(destination, selection, *, delivery, revision, version, target, archive=None, startup=False, port=None,
+                  _paused=None):
     from .windows_files import address
     from .app_worker_qualification import qualify
     root = address(destination)
     if target != "windows-x86_64" or type(startup) is not bool:
         raise ValueError("Use the native Windows package for this installation.")
-    if os.path.lexists(root / OPERATION):
-        raise ValueError("This setup has an existing operation. Observe it before another preparation.")
+    previous = _read(root, OPERATION)
+    if previous is not None:
+        if previous != _paused:
+            raise ValueError("This setup has an existing operation. Observe it before another preparation.")
+        paused = _pause_operation({"id": json.loads(previous)["id"], "root": str(root)})
+        if paused is None or paused[1]["phase"] != "stopped" or paused[1]["selection"] != selection:
+            raise ValueError("The original pause is not confirmed. Keep its setup records.")
+    elif _paused is not None:
+        raise ValueError("The original pause record changed. Keep its setup records.")
     root, receipt = payload.installation(root)
     payload.qualification(root, receipt)
     if archive is not None:
@@ -308,7 +384,8 @@ async def prepare(destination, selection, *, delivery, revision, version, target
         original_proof = json.loads(locations.raw(root, payload.QUALIFICATION))
         new_receipt = {**receipt, "paths": selection["paths"],
                        "adoption": {"identitySha256": hashlib.sha256(raw).hexdigest()}}
-        row = {"schemaVersion": 1, "kind": "windows-script-adoption", "id": uuid.uuid4().hex,
+        row = {"schemaVersion": 1, "kind": "windows-script-adoption",
+               "id": json.loads(previous)["id"] if previous is not None else uuid.uuid4().hex,
                "root": str(root), "home": str(home), "phase": "prepared", "startup": startup,
                "identitySha256": hashlib.sha256(raw).hexdigest(), "oldReceipt": receipt,
                "oldQualification": original_proof, "newReceipt": new_receipt,
@@ -318,7 +395,7 @@ async def prepare(destination, selection, *, delivery, revision, version, target
         if earlier is not None and earlier != raw:
             raise ValueError("Another preparation already recorded this installation.")
         _set(root, locations.IDENTITY, earlier, raw)
-        _set(root, OPERATION, None, _json(row))
+        _set(root, OPERATION, previous, _json(row))
         return _result(row, "prepared", "The new program is ready. Your existing chats and settings are unchanged.")
 
 
@@ -417,6 +494,10 @@ async def activate(operation):
 
 
 async def observe(operation):
+    paused = _pause_operation(operation)
+    if paused is not None:
+        return _result(paused[1], "unknown",
+                       "An earlier setup pause needs recovery before another attempt. Your original installation is kept.")
     root, row, identity, _ = _operation(operation)
     if row["phase"] in {"active", "starting"}:
         value = await payload.observe_installed(root)
@@ -459,6 +540,16 @@ async def start(operation):
 
 
 async def rollback(operation):
+    paused = _pause_operation(operation)
+    if paused is not None:
+        root, row, content = paused
+        # Recovery only releases the earlier pause after proving the original
+        # is unchanged and stopped. It never repeats stop or starts the host.
+        with _exclusive(root, row["selection"], current_task=row["selection"]["task"]):
+            if _selection(root) != row["selection"]:
+                raise ValueError("The original installation changed; its setup records were kept.")
+            _set(root, OPERATION, content, None)
+        return _result(row, "waiting", "The previous installation is unchanged and remains stopped. Setup can be opened again.")
     root, row, identity, content = _operation(operation)
     if row["phase"] == "rolled-back":
         return await observe(operation)
@@ -495,17 +586,19 @@ async def request(value):
     return await {"activate": activate, "observe": observe, "rollback": rollback, "start": start}[action](value["operation"])
 
 
-async def _native_setup(root, *, rollback_only=False):
+async def _native_setup(root, *, rollback_only=False, observe_only=False, operation_id=None):
     root = Path(root)
-    if rollback_only:
+    if rollback_only or observe_only:
         row = json.loads(locations.raw(root, OPERATION))
-        return await rollback({"id": row["id"], "root": str(root)})
-    discovered = discover(root)
-    if discovered["kind"] != "script":
-        raise ValueError(discovered["message"])
+        if operation_id is not None and row["id"] != operation_id:
+            raise ValueError("The setup operation changed. Check its progress again before recovery.")
+        operation = {"id": row["id"], "root": str(root)}
+        return await observe(operation) if observe_only else await rollback(operation)
+    selected, paused = await _pause_for_setup(root)
     receipt = payload.read(root)
-    prepared = await prepare(root, discovered["selection"], delivery=receipt["delivery"],
-        revision=receipt["revision"], version=receipt["version"], target="windows-x86_64", startup=False)
+    prepared = await prepare(root, selected, delivery=receipt["delivery"],
+        revision=receipt["revision"], version=receipt["version"], target="windows-x86_64", startup=False,
+        _paused=paused)
     result = await activate(prepared["operation"])
     _, row, _, _ = _operation(prepared["operation"])
     return {**result, "committed": row["phase"] == "active"}
@@ -520,15 +613,20 @@ def main():
     intent = parser.add_mutually_exclusive_group()
     intent.add_argument("--adopt", action="store_true")
     intent.add_argument("--rollback", action="store_true")
+    intent.add_argument("--observe", action="store_true")
+    parser.add_argument("--operation-id")
     args = parser.parse_args()
     if args.request:
-        if args.adopt or args.rollback:
+        if args.adopt or args.rollback or args.observe or args.operation_id:
             parser.error("A structured request includes its own action.")
         operation = request(json.loads(_file(args.request)))
     else:
-        if not (args.adopt or args.rollback):
+        if not (args.adopt or args.rollback or args.observe):
             parser.error("Choose the native setup operation.")
-        operation = _native_setup(args.root, rollback_only=args.rollback)
+        if args.operation_id and args.adopt:
+            parser.error("An operation ID is only used to observe or recover an existing setup.")
+        operation = _native_setup(args.root, rollback_only=args.rollback, observe_only=args.observe,
+                                  operation_id=args.operation_id)
     print(json.dumps(asyncio.run(operation), sort_keys=True))
 
 

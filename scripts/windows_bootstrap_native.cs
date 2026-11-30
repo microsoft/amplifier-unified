@@ -733,7 +733,7 @@ namespace UnifiedBootstrap {
                 Child(python,new[]{"-I","-B","-m","amplifier_web.windows_consumer","--root",root,"--audit"},env);
                 if(!packaged) Child(uv,new[]{"pip","check","--python",python},env);
                 if(adopting) {
-                    Stage="Keeping your existing chats and settings";
+                    Stage="Pausing Amplifier and keeping your chats and settings";
                     var adopted=Json.Deserialize<Dictionary<string,object>>(Child(python,new[]{"-I","-B","-m",
                         "amplifier_web.windows_consumer_adoption","--root",root,"--adopt"},env));
                     Need(adopted!=null && adopted.ContainsKey("committed") && adopted["committed"] is bool &&
@@ -1212,20 +1212,29 @@ namespace UnifiedBootstrap {
             }
         }
         static int AdoptionRecoveryWindow(string root) {
-            if(Say("An earlier setup stopped while switching Amplifier to the new program. Your original chats and settings are kept.\n\n"+
-                "Select Yes to restore the earlier installation. It will stay stopped. Select No to leave everything as it is.",
-                MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes) return 0;
             try {
+                string recovered;
                 using(Storage=Existing(root)) {
                     LogPath=Path.Combine(root,"install.log");
                     var env=EnvironmentFor(Path.Combine(root,"uv","uv.exe"),Path.Combine(root,"git","cmd","git.exe"));
+                    Stage="Checking the earlier setup";
+                    var progress=Json.Deserialize<Dictionary<string,object>>(
+                        Child(Path.Combine(root,"host","python","python.exe"),new[]{"-B","-I","-m",
+                            "amplifier_web.windows_consumer_adoption","--root",root,"--observe"},env));
+                    var operation=(Dictionary<string,object>)progress["operation"];
+                    Storage.Validate();
+                    if(Say(Convert.ToString(progress["message"])+"\n\n"+
+                        "Select Yes to recover the earlier installation. It will stay stopped. Select No to leave everything as it is.",
+                        MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes) return 0;
                     Stage="Restoring the earlier installation";
-                    Child(Path.Combine(root,"host","python","python.exe"),new[]{"-B","-I","-m",
-                        "amplifier_web.windows_consumer_adoption","--root",root,"--rollback"},env);
+                    var result=Json.Deserialize<Dictionary<string,object>>(
+                        Child(Path.Combine(root,"host","python","python.exe"),new[]{"-B","-I","-m",
+                            "amplifier_web.windows_consumer_adoption","--root",root,"--rollback",
+                            "--operation-id",Convert.ToString(operation["id"])},env));
+                    recovered=Convert.ToString(result["message"]);
                     Storage.Validate();
                 }
-                Say("Your earlier Amplifier installation was restored and remains stopped. Open it using its original shortcut or service command.",
-                    MessageBoxButtons.OK,MessageBoxIcon.Information);
+                Say(recovered,MessageBoxButtons.OK,MessageBoxIcon.Information);
                 return 0;
             } catch(Exception error) {ShowStop(error);return 1;}
         }
@@ -1233,7 +1242,7 @@ namespace UnifiedBootstrap {
             bool adopting=state=="adopt" || state=="adopt-unfinished";
             if(MessageBox.Show(adopting?
                 "Update your existing Amplifier installation and keep its chats, settings and accounts?\n\n"+
-                "First stop Amplifier using its existing service command. Setup keeps your data in its original folders, "+
+                "Finish any running work first. Setup pauses Amplifier through its existing background service, keeps your data in its original folders, "+
                 "installs the complete program separately, and leaves it stopped until you choose Start. WSL installations stay in WSL.":
                 "Install Amplifier Unified for your Windows account? Setup downloads private prerequisites. "+
                 "You do not need WSL, Python, Git or a terminal. This is an unsigned preview; Windows/browser trust "+

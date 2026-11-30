@@ -20,9 +20,12 @@ below describe Microsoft Edge.
    Select the small arrow next to **Delete**, then **Keep anyway**.
 3. Open the file: select **Open file** in the Downloads list, or double-click
    the file in your Downloads folder. Do not use "Run as administrator". Select
-   **OK** to install. Setup takes about 3 minutes. Select **OK** when it has
-   finished.
-4. Amplifier starts. The first start can take a few minutes. Amplifier shows one
+   **OK** to install. If Setup recognizes an earlier installation, its offer
+   explains that it will keep your chats, settings and accounts. Let active work
+   finish before confirming; Setup stops the existing service normally.
+   When installation finishes, choose **Yes** to start Amplifier, or **No** to
+   leave it stopped and open it later from the Start menu.
+4. The first start can take a few minutes. Amplifier shows one
    message; select **OK**. Windows then shows a "Security Warning" that asks
    whether to install a certificate named "Amplifier Unified (this PC only)".
    Select **Yes**. Windows preselects **No**, so do not only press Enter.

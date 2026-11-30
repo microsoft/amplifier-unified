@@ -75,6 +75,18 @@ Continue rechecks the original operation. An uncertain stop or a process lost
 during preparation/activation/start is unknown, with no automatic replay after
 reopening Setup.
 
+Native Windows Setup performs this pause only after the person accepts Install
+for a recognized script installation. It uses the original Task Scheduler XML
+and private runner identity with the existing normal stop owner, then repeats
+discovery and acquires the stopped host's normal repair and ownership locks.
+These checks are not an atomic idle fence: work or intent that changes during
+shutdown refuses replacement. An early phase in the existing
+`consumer-adoption-operation.json` records the stop before its effect. Setup
+retains that program folder on failure, and reopening it observes the same
+operation before offering recovery. Recovery releases an early pause only after
+the unchanged original is confirmed stopped; it never repeats stop or starts
+either host. Installation leaves the host stopped until the person chooses Start.
+
 An omitted startup choice during migration preserves the discovery observation:
 an already stopped host stays stopped. A successful no-start migration is
 `installed`, not `ready`. Setup can offer **Start Amplifier** as a separate explicit
@@ -113,6 +125,13 @@ Stop/configuration/TLS checks, a successful explicit model turn and the normal
 update path. A fixture-shaped old folder is not evidence of script migration.
 Actual installer UI and real-provider checks remain distinct from synthetic
 native fixtures. Preserve failed attempts and cleanup outcomes.
+
+For an explicitly authorized accelerated release, the publisher records any
+narrower delivery scope, reused unchanged evidence and the owner of deferred
+journeys. For example, a repair may ship after actual install-over acceptance
+while a separate fresh-device check continues. Availability must name that limit;
+it never turns an unrun fresh install, managed-device test or older-version
+migration into a pass. Follow the [parallel release steps](../validation/release-qualification.md#publish-platforms-in-parallel).
 
 Publish each qualified platform independently under the ordinary
 [delivery policy](../architecture/consumer-runtime.md#publish-platforms-independently).
