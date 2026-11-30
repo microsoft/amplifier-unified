@@ -97,6 +97,23 @@ def test_native_candidate_refuses_unfrozen_source_resolution(tmp_path):
         candidate.candidate(distributions=tmp_path, host_resolution=tmp_path, source='a' * 40, output=tmp_path / 'new')
 
 
+def test_native_candidate_passes_original_wheel_cache_to_hash_verifying_owner(tmp_path, monkeypatch):
+    selected_cache = tmp_path / 'original-delivery'
+    monkeypatch.setattr(candidate, 'prepare_collection', lambda **kw: (None, tmp_path, None, 'uv'))
+    monkeypatch.setattr(candidate, 'prepare_project', lambda **kw: None)
+    observed = {}
+    def materialize(**kw):
+        observed.update(kw)
+        raise RuntimeError('stop before payload build')
+    monkeypatch.setattr(candidate, 'materialize', materialize)
+    with pytest.raises(RuntimeError, match='stop before payload'):
+        candidate.candidate(distributions=tmp_path, host_resolution=tmp_path, source='a' * 40,
+                            output=tmp_path, frozen_sources=tmp_path / 'frozen',
+                            runtime_lock=tmp_path / 'lock', wheel_cache=selected_cache)
+    assert observed['wheel_cache'] == selected_cache
+    assert observed['resolve'] is True
+
+
 def test_collector_uses_canonical_worker_sources_missing_from_host_lock(tmp_path):
     graph = host_receipt(tmp_path)
     wheel = SimpleNamespace(path=tmp_path / 'app.whl')

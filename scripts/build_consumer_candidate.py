@@ -217,7 +217,7 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
 
 def candidate(*, distributions, host_resolution, source, output, frozen_sources=None,
               runtime_lock=None, uv='uv', freeze_only=False, mac_signing_identity=None,
-              native_prerequisites=None, application_checkout=None):
+              native_prerequisites=None, application_checkout=None, wheel_cache=None):
     if not freeze_only and (frozen_sources is None or runtime_lock is None):
         raise ValueError('Native payload builds require the shared frozen source receipt')
     wheel, output, collector, uv = prepare_collection(
@@ -237,7 +237,7 @@ def candidate(*, distributions, host_resolution, source, output, frozen_sources=
     project, inputs, host, archive = (output / name for name in ('closure', 'inputs', 'host', 'archive'))
     prepare_project(collection=collection, seed_lock=output / 'collector-project/uv.lock',
                     output=project, bootstrap=['pip==26.3'])
-    materialize(project=project, output=inputs, uv=uv, resolve=True)
+    materialize(project=project, output=inputs, uv=uv, wheel_cache=wheel_cache, resolve=True)
     target = native_target()
     if target.startswith('darwin-') and mac_signing_identity is None:
         raise ValueError('macOS payloads require an explicit signing identity; use - for ad-hoc candidate builds')
@@ -275,6 +275,7 @@ def main():
     parser.add_argument('--application-checkout', type=Path)
     parser.add_argument('--frozen-sources', type=Path)
     parser.add_argument('--runtime-lock', type=Path)
+    parser.add_argument('--wheel-cache', type=Path, help='Reuse only original wheels matching the newly selected lock hashes')
     parser.add_argument('--freeze-only', action='store_true')
     parser.add_argument('--mac-signing-identity')
     parser.add_argument('--native-prerequisites', type=Path)

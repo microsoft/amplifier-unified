@@ -25,6 +25,10 @@ on:
         description: Optional earlier Windows x64 candidate run for actual installed update/rollback qualification
         type: string
         required: false
+      windows_wheel_cache_run_id:
+        description: Optional original windows-local-dependencies artifact for hash-matched wheel reuse
+        type: string
+        required: false
   workflow_call:
     inputs:
       source:
@@ -40,6 +44,9 @@ on:
         type: string
         default: all
       windows_baseline_run_id:
+        type: string
+        default: ''
+      windows_wheel_cache_run_id:
         type: string
         default: ''
 
@@ -259,6 +266,14 @@ jobs:
       - name: Build exact static ARM64 crypto prerequisites on the release runner
         if: matrix.target == 'windows-aarch64'
         run: python -B scripts/prepare_consumer_native_prerequisites.py --output "$RUNNER_TEMP/consumer-native-prerequisites"
+      - name: Reuse original qualified Windows wheel bytes as a hash-checked cache
+        if: matrix.target == 'windows-x86_64' && inputs.windows_wheel_cache_run_id != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-local-dependencies
+          path: ${{ runner.temp }}/windows-wheel-cache
+          run-id: ${{ inputs.windows_wheel_cache_run_id }}
+          github-token: ${{ github.token }}
       - name: Observe hosted WSL capabilities without changing Windows or distributions
         if: matrix.target == 'windows-x86_64'
         shell: pwsh
@@ -288,6 +303,7 @@ jobs:
       - name: Materialize native wheels and seal the complete payload
         env:
           EXPECTED_TARGET: ${{ matrix.target }}
+          WINDOWS_WHEEL_CACHE_RUN: ${{ inputs.windows_wheel_cache_run_id }}
         run: |
           uv pip install --system 'packaging==25.0'
           python -B -c 'import sys; sys.path.insert(0,"scripts"); from package_consumer_host import native_target; import os; assert native_target()==os.environ["EXPECTED_TARGET"]'
@@ -297,7 +313,12 @@ jobs:
           if [[ "$EXPECTED_TARGET" == windows-aarch64 ]]; then native=(--native-prerequisites "$RUNNER_TEMP/consumer-native-prerequisites/native-prerequisites.json"); fi
           application=()
           if [[ -n "$APPLICATION_RUN" ]]; then test -f frozen-consumer/application-run.json; application=(--application-checkout "$GITHUB_WORKSPACE/application-source"); fi
-          python -B scripts/build_consumer_candidate.py "${application[@]}" --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --frozen-sources frozen-consumer/frozen-sources.json --runtime-lock frozen-consumer/runtime-seed.lock --output "$RUNNER_TEMP/native-consumer" "${signing[@]}" "${native[@]}"
+          cache=()
+          if [[ "$EXPECTED_TARGET" == windows-x86_64 && -n "$WINDOWS_WHEEL_CACHE_RUN" ]]; then
+            cache_path=$(python -c 'from pathlib import Path; import os; rows=list((Path(os.environ["RUNNER_TEMP"])/"windows-wheel-cache").rglob("delivery")); assert len(rows)==1 and rows[0].is_dir(); print(rows[0])')
+            cache=(--wheel-cache "$cache_path")
+          fi
+          python -B scripts/build_consumer_candidate.py "${application[@]}" --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --frozen-sources frozen-consumer/frozen-sources.json --runtime-lock frozen-consumer/runtime-seed.lock --output "$RUNNER_TEMP/native-consumer" "${signing[@]}" "${native[@]}" "${cache[@]}"
           if [[ -f frozen-consumer/application-run.json ]]; then cp frozen-consumer/application-run.json "$RUNNER_TEMP/native-consumer/application-run.json"; fi
       - name: Run actual Work first chat with all external networking disabled
         if: runner.os == 'Linux'
