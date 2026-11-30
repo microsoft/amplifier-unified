@@ -550,9 +550,9 @@ async def test_qualification_configuration_repair_rechecks_same_sources(manager,
     async def validate(stage, revision):
         attempts.append(revision)
         config=host_config.read_config(stage,home=stage,shared_home=stage/'shared-config',global_only=True)
-        bundle=SimpleNamespace(providers=[],tools=[],hooks=[],session={},agents={})
+        from amplifier_foundation import Bundle
+        bundle=Bundle(name="qualification-fixture")
         if repair=='bundle-key-file':
-            from amplifier_foundation import Bundle
             bundle=Bundle(name='authored-fixture',tools=[{'module':'tool-fixture',
                 'config':{'value':'${UNIFIED_MISSING_FIXTURE_VALUE}'}}])
         try:

@@ -264,7 +264,7 @@ def test_running_old_worker_prevents_reset(monkeypatch, tmp_path):
         reset.assert_no_processes(tmp_path / "tools/amplifier-unified", tmp_path)
 
 
-def wheel(folder, name, files, requires=(), extras=()):
+def wheel(folder, name, files, requires=(), extras=(), entry_points=None):
     path = folder / f"{name}-1.0.0-py3-none-any.whl"
     with zipfile.ZipFile(path, "w") as archive:
         for key, value in files.items():
@@ -274,6 +274,8 @@ def wheel(folder, name, files, requires=(), extras=()):
         archive.writestr(info + "/WHEEL", "Wheel-Version: 1.0\nGenerator: reset-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
         if name == "amplifier_unified":
             archive.writestr(info + "/entry_points.txt", "[console_scripts]\namplifier-unified = amplifier_web.cli:main\n")
+        elif entry_points:
+            archive.writestr(info + "/entry_points.txt", entry_points)
         archive.writestr(info + "/RECORD", "")
     return path
 
@@ -285,8 +287,17 @@ def test_real_uv_repairs_modified_packages_and_missing_dependencies(tmp_path, pr
     """Actual launcher/self replacement with uv, using synthetic local wheels."""
     uv = os.environ["AMPLIFIER_RESET_TEST_UV"]
     package = Path(reset.__file__).parent
-    dep_name = "playwright" if preserve_extra else "reset_fixture_dependency"
-    dep = wheel(tmp_path, dep_name, {"reset_fixture_dependency/__init__.py": "VALUE = 'fresh'\n"})
+    dep_name = "amplifier_module_provider_jev" if preserve_extra else "reset_fixture_dependency"
+    requires = []
+    if preserve_extra:
+        decisions = wheel(tmp_path, "amplifier_lib_decisions", {})
+        requires.append(f"amplifier-lib-decisions @ {decisions.as_uri()}")
+    # Optional-feature discovery uses distribution metadata and the provider's
+    # backend entry point, without importing the damaged installed dependency.
+    dep = wheel(tmp_path, dep_name, {"reset_fixture_dependency/__init__.py": "VALUE = 'fresh'\n"},
+                requires=requires, entry_points=(
+                    "[amplifier.decision_backends]\nfixture = reset_fixture_dependency:backend\n"
+                    if preserve_extra else None))
     app = wheel(tmp_path, "amplifier_unified", {
         "amplifier_web/__init__.py": "__version__ = '1.0.0'\n",
         "amplifier_web/cli.py": (package / "cli.py").read_bytes(),
@@ -315,6 +326,7 @@ def test_real_uv_repairs_modified_packages_and_missing_dependencies(tmp_path, pr
     installed = subprocess.run([uv, "tool", "install", "--no-cache", "--python", "3.13", str(app) + ("[decisions-jev]" if preserve_extra else "")], env=env, capture_output=True, text=True)
     assert installed.returncode == 0, installed.stdout + installed.stderr
     prefix = tmp_path / "tools/amplifier-unified"
+    assert reset.installed_extras(prefix) == (["decisions-jev"] if preserve_extra else [])
     sites = next(prefix.glob("lib/python*/site-packages"))
     (sites / "amplifier_web/app_updates.py").write_text("raise RuntimeError('locally hacked app')\n")
     # Emergency reset must not import the damaged ordinary startup helper.
@@ -343,6 +355,7 @@ def test_real_uv_repairs_modified_packages_and_missing_dependencies(tmp_path, pr
     assert "amplifier-unified" in listed.stdout
     assert not listed.stderr, listed.stderr
     assert not (tmp_path / "tools/.reset.lock").exists()
+    assert reset.installed_extras(prefix) == (["decisions-jev"] if preserve_extra else [])
     subprocess.run([str(prefix / "bin/python"), "-I", "-c", "import reset_fixture_dependency; assert reset_fixture_dependency.VALUE == 'fresh'"], env=env, check=True)
 
 
