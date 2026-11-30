@@ -2723,7 +2723,7 @@ def test_design_entry_on_the_journal_names_what_the_cases_above_show():
 
 
 def shown_by_the_product(deleter, monkeypatch, *, as_shown=False):
-    """Every question and message that the README item speaks about, as the public uninstall shows it.
+    """Every question and message that the Windows guide item speaks about, as the public uninstall shows it.
 
     One installation, in the order of a person's journey: the questions with answers that change nothing,
     a delete that stops three times, a second uninstall, and the delete whose last step cannot start.
@@ -3058,15 +3058,15 @@ def test_two_button_question_and_last_message_of_a_keeping_uninstall_are_exactly
         assert len(state["notices"]) == 1 and len(state["questions"]) == 1
 
 
-# The README item "Uninstall", complete: every paragraph, every list entry, every sentence, in its order.
-# This table is what a person reviews: a change of the README item is a change of this table, and each row
+# The Windows guide item "Uninstall", complete: every paragraph, every list entry, every sentence, in its order.
+# This table is what a person reviews: a change of the Windows guide item is a change of this table, and each row
 # puts the sentence beside the product's words. The case cannot tell whether a sentence follows from its
-# words; it tells that the README is this table and that the product shows these words in these cases.
+# words; it tells that the Windows guide is this table and that the product shows these words in these cases.
 # Beside each sentence: the texts that the product shows (the case, and the words in it) on which the
 # sentence rests. A sentence that rests on no text of the product says why. A sentence that is not in this
-# table cannot be in the README, and a sentence of the product counts only in the case that shows it.
+# table cannot be in the Windows guide, and a sentence of the product counts only in the case that shows it.
 WINDOWS, ABOUT = "Windows' own screens", "about the sentences of this item"
-README_UNINSTALL = [
+GUIDE_UNINSTALL = [
     [  # The first paragraph and the three buttons of the first question.
         [("open **Settings > Apps > Installed apps**, find **Amplifier Unified (unsigned preview)**, select "
           "**More options (…)**, then **Uninstall**, then **Uninstall** again.", WINDOWS),
@@ -3163,24 +3163,23 @@ README_UNINSTALL = [
 ]
 
 
-def readme_uninstall_item():
-    """The item as the README has it: paragraphs, and in each its first part and its list entries."""
-    readme = (REPOSITORY / "README.md").read_text(encoding="utf-8")
-    section = readme.split("\n### Windows 11 (preview)\n", 1)[1].split("\n## ", 1)[0]
+def guide_uninstall_item():
+    """The item as the Windows guide has it: paragraphs, and in each its first part and its list entries."""
+    section = (REPOSITORY / "docs/INSTALL-WINDOWS.md").read_text(encoding="utf-8")
     # The item ends where the next list item or the next text at the left edge begins.
     (item,) = re.findall(r"\n- \*\*Uninstall:\*\* (.*?)(?=\n- \*\*|\n\n\S)", section, re.S)
     return [[" ".join(part.split()) for part in paragraph.split("\n  - ")] for paragraph in item.split("\n\n")]
 
 
-def test_readme_uninstall_item_is_sentence_for_sentence_what_the_product_shows(deleter, monkeypatch):
+def test_guide_uninstall_item_is_sentence_for_sentence_what_the_product_shows(deleter, monkeypatch):
     shown = shown_by_the_product(deleter, monkeypatch)
-    # 1. The README item is exactly the sentences of the table. A second list entry for a button, a sentence
+    # 1. The Windows guide item is exactly the sentences of the table. A second list entry for a button, a sentence
     #    that someone adds, a sentence that is gone or changed: each one fails here.
-    assert readme_uninstall_item() == [[" ".join(sentence for sentence, _ in part) for part in paragraph]
-                                       for paragraph in README_UNINSTALL]
+    assert guide_uninstall_item() == [[" ".join(sentence for sentence, _ in part) for part in paragraph]
+                                       for paragraph in GUIDE_UNINSTALL]
     # 2. Each sentence rests on words that the product shows in the named case, not on words anywhere.
     used = set()
-    for paragraph in README_UNINSTALL:
+    for paragraph in GUIDE_UNINSTALL:
         for part in paragraph:
             for sentence, rests_on in part:
                 if isinstance(rests_on, str):
@@ -3192,28 +3191,29 @@ def test_readme_uninstall_item_is_sentence_for_sentence_what_the_product_shows(d
                     used.add(case)
     assert used == set(shown)
     #    Only these sentences rest on no text of the product.
-    assert [sentence for paragraph in README_UNINSTALL for part in paragraph for sentence, rests_on in part
+    assert [sentence for paragraph in GUIDE_UNINSTALL for part in paragraph for sentence, rests_on in part
             if isinstance(rests_on, str)] == [
         "open **Settings > Apps > Installed apps**, find **Amplifier Unified (unsigned preview)**, select "
         "**More options (…)**, then **Uninstall**, then **Uninstall** again.",
         "These are the results of an uninstall that finishes.",
         "An uninstall can stop before its end."]
     # 3. The three buttons of the first question, each once and in the order of the question.
-    assert [part.split("**")[1] for part in readme_uninstall_item()[0][1:]] == ["No", "Yes", "Cancel"]
+    assert [part.split("**")[1] for part in guide_uninstall_item()[0][1:]] == ["No", "Yes", "Cancel"]
     #    The earlier question has the buttons Yes and No: `owner_notice(confirm=True)` adds MB_YESNO (0x4).
     assert "0x51040 | (0x4 if confirm else 0)" in (REPOSITORY / "amplifier_web" / "windows_installation.py").read_text(
         encoding="utf-8")
-    # 4. What the README says about a stop is true in the cases that it names.
+    # 4. What the Windows guide says about a stop is true in the cases that it names.
     #    "deleted nothing in the folder" is said only of the stop at the journal of a first uninstall.
     assert "This uninstall deleted nothing in the folder." in shown["stop at the journal"]
     for case in ("stop at the data", "stop after the data", "next uninstall stops at the journal"):
         assert "deleted nothing" not in shown[case]
-    #    The README does not say whether Amplifier opens after a stop: the product does not always know it.
-    stops = " ".join(sentence for sentence, _ in README_UNINSTALL[3][0])
+    #    The Windows guide does not say whether Amplifier opens after a stop: the product does not always know it.
+    stops = " ".join(sentence for sentence, _ in GUIDE_UNINSTALL[3][0])
     assert "does not open" not in stops and "Start menu" not in stops
     #    The earlier README said of every uninstall: "It leaves the folder with your chats ...". Nowhere now.
-    assert "It leaves the folder with your chats" not in " ".join(
-        (REPOSITORY / "README.md").read_text(encoding="utf-8").split())
+    for path in ("README.md", "docs/INSTALL.md", "docs/INSTALL-WINDOWS.md"):
+        assert "It leaves the folder with your chats" not in " ".join(
+            (REPOSITORY / path).read_text(encoding="utf-8").split())
 
 
 def test_the_lock_is_this_persons_own_and_has_one_name_for_every_sign_in_session(monkeypatch, tmp_path):

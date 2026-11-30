@@ -11,8 +11,85 @@ from pathlib import Path
 import re
 import socket
 import ssl
+import subprocess
 import urllib.request
 import uuid
+
+
+def committed_script(repository, revision, output):
+    """Copy the selected public Git blob, never Windows checkout line endings."""
+    repository, output = Path(repository), Path(output)
+    if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise ValueError("Select the exact public script revision")
+
+    def git(*arguments, check=True):
+        return subprocess.run(["git", "-C", str(repository), *arguments],
+                              capture_output=True, check=check, timeout=60)
+
+    fetched = False
+    if git("cat-file", "-e", revision + "^{commit}", check=False).returncode:
+        # A hosted checkout is shallow. Fetch this exact public object only;
+        # never move the fixture checkout or infer a baseline from a branch.
+        git("fetch", "--no-tags", "--depth=1",
+            "https://github.com/microsoft/amplifier-unified.git", revision)
+        fetched = True
+    if git("rev-parse", revision + "^{commit}").stdout.decode().strip() != revision:
+        raise ValueError("The selected public script commit differs")
+    blob = git("rev-parse", revision + ":scripts/install.sh").stdout.decode().strip()
+    if not re.fullmatch(r"[a-f0-9]{40}", blob):
+        raise ValueError("The selected public script blob is invalid")
+    size = int(git("cat-file", "-s", blob).stdout)
+    if not 0 < size <= 1024 * 1024:
+        raise ValueError("The public script blob exceeds the fixture limit")
+    raw = git("cat-file", "blob", blob).stdout
+    if len(raw) != size or b"\r" in raw:
+        raise ValueError("The public Bash script must retain its committed LF bytes")
+    folder = output / "legacy-script"
+    folder.mkdir(exist_ok=False)
+    path = folder / "install.sh"
+    with path.open("xb") as stream:
+        stream.write(raw)
+    proof = {"revision": revision, "path": "scripts/install.sh", "blob": blob,
+             "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
+             "fetchedExactRevision": fetched,
+             "selection": "exact committed public script bytes; no EOL conversion"}
+    (folder / "source.json").write_text(json.dumps(proof, indent=2) + "\n")
+    return path, proof
+
+
+def migration_diagnostics(*, home, uid, linux, decoded, output):
+    """Retain bounded bootstrap output before the owned distro is removed.
+
+    These files precede provider setup. Never collect the API connection,
+    configuration, model logs, or the rest of the disposable home.
+    """
+    code = r"""from pathlib import Path
+import json,stat,sys
+folder=Path(sys.argv[1])/'script-migration'; uid=int(sys.argv[2]); limit=65536
+info=folder.lstat()
+if not stat.S_ISDIR(info.st_mode) or info.st_uid!=uid or info.st_mode & 0o022:
+    raise ValueError('The migration output directory is not owned and ordinary')
+result={}
+for name in ('actual-script-install.stdout','actual-script-install.stderr'):
+    path=folder/name
+    try: info=path.lstat()
+    except FileNotFoundError:
+        result[name]={'missing':True}; continue
+    if not stat.S_ISREG(info.st_mode) or info.st_uid!=uid or info.st_nlink!=1 or info.st_mode & 0o022:
+        result[name]={'refused':'not an owned ordinary file'}; continue
+    with path.open('rb') as stream:
+        stream.seek(max(0,info.st_size-limit)); raw=stream.read(limit)
+    after=path.lstat()
+    if any(getattr(info,key)!=getattr(after,key) for key in ('st_dev','st_ino','st_size','st_mtime_ns','st_ctime_ns')):
+        raise ValueError('The installer output changed while being read')
+    result[name]={'bytes':info.st_size,'truncated':info.st_size>limit,'text':raw.decode('utf-8','replace')}
+print(json.dumps(result))
+"""
+    completed = linux(["python3", "-B", "-c", code, home, str(uid)],
+                      "host-script-migration-diagnostics", timeout=30)
+    result = json.loads(decoded(completed.stdout))
+    (output / "host-script-migration-diagnostics.json").write_text(json.dumps(result, indent=2) + "\n")
+    return result
 
 
 def qualify(*, artifact, output, distro, command, linux, python, decoded, legacy_version=None,
@@ -49,6 +126,10 @@ def qualify(*, artifact, output, distro, command, linux, python, decoded, legacy
     report = {"ok": False, "source": receipt["revision"], "version": receipt["version"],
               "installerSha256": receipt["sha256"], "archiveSha256": receipt["delivery"]["sha256"],
               "manifestSha256": receipt["delivery"]["manifestSha256"], "phases": []}
+    legacy_script = None
+    if legacy_version:
+        legacy_script, report["legacyScriptSource"] = committed_script(
+            fixtures.parents[1], legacy_revision or receipt["revision"], output)
 
     def selected_user(args, label, timeout=120, check=True, input=None):
         return command(["--distribution", distro, "--user", user, "--exec", "env",
@@ -111,14 +192,15 @@ with p.open('w') as stream: c.write(stream)
         linux(["useradd", "--create-home", "--user-group", "--uid", str(uid), "--shell", "/bin/bash", user], "host-create-user")
         linux(["loginctl", "enable-linger", user], "host-user-linger")
         linux(["systemctl", "start", f"user@{uid}.service"], "host-user-manager")
-        if baseline_artifact is not None:
-            from consumer_wsl_update import qualify as qualify_update
-            report["sealedUpdate"] = qualify_update(baseline_artifact=baseline_artifact, artifact=artifact,
-                receipt=receipt, home=home, user=user, linux=linux, decoded=decoded, output=output)
-        if api_connection is not None or legacy_version:
+        if api_connection is not None or legacy_version or baseline_artifact is not None:
             python("from pathlib import Path; import os; " +
                    f"p=Path({resource_file!r}); p.write_text({json.dumps(resource)!r}); " +
                    f"os.chown(p,{uid},{uid}); p.chmod(0o600)", "migration-resource")
+        if baseline_artifact is not None:
+            from consumer_wsl_update import qualify as qualify_update
+            report["sealedUpdate"] = qualify_update(baseline_artifact=baseline_artifact, artifact=artifact,
+                receipt=receipt, home=home, user=user, resource=resource,
+                linux=linux, decoded=decoded, output=output)
         if api_connection is not None:
             for filename in ("consumer_linux_api_state.py", "consumer_api_model.py", "consumer_script_migration.py"):
                 source = decoded(linux(["wslpath", "-a", str(fixtures / filename)], "api-source-" + filename).stdout)
@@ -206,7 +288,7 @@ with p.open('w') as stream: c.write(stream)
             # uninstall removes only its just-qualified fresh service; the
             # package remains as the verified interpreter for the next case.
             selected_user([launcher, "service", "uninstall"], "host-fresh-service-uninstall")
-            for source in (fixtures / "consumer_script_migration.py", fixtures.parents[1] / "scripts/install.sh"):
+            for source in (fixtures / "consumer_script_migration.py", legacy_script):
                 mapped = decoded(linux(["wslpath", "-a", str(source)], "migration-source-" + source.name).stdout)
                 python("from pathlib import Path; import shutil,os; " +
                        f"p=Path({home!r})/{source.name!r}; shutil.copyfile({mapped!r},p); " +
@@ -225,9 +307,18 @@ with p.open('w') as stream: c.write(stream)
                     "--output", home + "/script-migration", "--port", str(port), *model_args],
                     "host-script-migration", timeout=2100 if model_args else 1500)
             finally:
+                try:
+                    report["scriptMigrationDiagnostics"] = migration_diagnostics(
+                        home=home, uid=uid, linux=linux, decoded=decoded, output=output)
+                except Exception as error:
+                    # Keep the original failure if collection also fails. The
+                    # distro owner still performs its normal cleanup.
+                    report["scriptMigrationDiagnostics"] = {"collectionError": type(error).__name__}
                 migration = json_file(home + "/script-migration/result.json", "host-script-migration-result")
             if migration.get("ok") is not True or not migration.get("cleanup", {}).get("ownedServiceStopped"):
                 raise RuntimeError("The WSL public-script migration did not finish and stop its owned service")
+            if migration.get("scriptSha256") != report["legacyScriptSource"]["sha256"]:
+                raise RuntimeError("WSL did not execute the selected public script bytes")
             report["scriptMigration"] = migration
         report["ok"] = True
     except Exception as error:
@@ -235,7 +326,7 @@ with p.open('w') as stream: c.write(stream)
         raise
     finally:
         report["limits"] = ["Actual Linux installer and systemd user host inside a hosted WSL2 distro.",
-                            ("Separate sealed update/rollback uses exact local payload selection; no public discovery or service replacement success is claimed."
+                            ("Separate sealed rollback and successful managed update use exact local payload selection; public discovery is not claimed."
                              if baseline_artifact is not None else "No older sealed payload was supplied; update activation was not tested."),
                             "Work first chat has real runtime/provider code with synthetic loopback inference and no external network.",
                             ("Separate online phases record actual configured API replies and retained chat continuity."

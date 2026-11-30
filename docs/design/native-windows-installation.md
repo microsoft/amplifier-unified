@@ -1,8 +1,9 @@
 # Native Windows installation
 
-Status: implementation design and qualification record. The README offers the
-consumer setup file for Windows 11 as an unsigned preview. This document is
-**not a native Windows support claim**.
+Status: implementation design and qualification record. The
+[installation guide](../INSTALL.md#downloads) records current installer readiness;
+[Windows installation details](../INSTALL-WINDOWS.md) describe the unsigned preview.
+This document is **not a native Windows support claim**.
 
 ## Consumer lifecycle completion
 
@@ -696,19 +697,17 @@ closed consumer plan in the native WinExe. The publisher verifies the retained
 EXE, plan, source/compiler-input hashes and checksums against the same wheel.
 It publishes `AmplifierUnifiedSetup-<version>-windows-x64.exe`, its plan/build
 receipt and `WINDOWS_SHA256SUMS` through the existing single release owner.
-It also publishes the identical bytes as `AmplifierUnifiedSetup-windows-x64.exe`,
-so that one link always gives the current setup file:
-`https://github.com/microsoft/amplifier-unified/releases/latest/download/AmplifierUnifiedSetup-windows-x64.exe`.
-That file is a copy, not another build: it embeds exactly its own release's
-plan, the publisher refuses a copy whose bytes differ, and the checksum file
-lists both names. A release that is not marked latest (a repair of an older
-line) does not move the link. The link depends on one rule: only the
-application publisher marks a release as latest. Component releases in this
-repository (`scripts/scheduling_release.py`) publish with `make_latest=false`;
-a component release marked latest would break the link, because it carries no
-setup file. The link gives the current file at download
-time; a file that a person saved earlier still installs its own release, and
-the installed app then updates itself.
+It also publishes the identical bytes as `AmplifierUnifiedSetup-windows-x64.exe`
+within that version's release. The global alias
+`https://github.com/microsoft/amplifier-unified/releases/latest/download/AmplifierUnifiedSetup-windows-x64.exe`
+remains on the complete bridge release for older updaters. Independent Windows
+releases do not move it. Ordinary downloads use the exact versioned Setup link in
+[installer downloads](../INSTALL.md#downloads), after that target is qualified and public.
+Both names are copies of the same build: the publisher verifies equal bytes and
+lists both in the checksum file. Only the application publisher owns the global
+latest selection; independent application/platform and component releases preserve
+that selection. A saved Setup file still installs its own release. The installed
+app's ordinary updater selects later qualified delivery for its target.
 
 Weighed and not done: a version-independent setup file that reads the latest
 release plan at run time. Its bytes would stay the same across releases, which
@@ -5327,9 +5326,10 @@ not an implicit promise or a silent scope reduction.
 
 This document records the design, source audit and bounded qualification results.
 The manual installation guide (`docs/DEPLOYMENT.md`) selects 3.13 in its
-commands. The README offers the consumer setup file
-for Windows 11 as an unsigned preview and states its limits: one stable
-download link, the browser's hold on the unsigned file, three stops that setup
+commands. The [installation guide](../INSTALL.md#downloads) offers versioned
+downloads separately for each ready platform; pending platforms have no link.
+[Windows installation details](../INSTALL-WINDOWS.md) state the unsigned preview
+limits: the browser's hold on the unsigned file, three stops that setup
 or the first start explains by itself (a sign-in that runs every program as
 administrator, a folder path over the limit, security settings that stop the
 certificate step), Windows 11 on an Intel
@@ -5337,7 +5337,7 @@ or AMD processor, one Windows account, the installation folder, and an
 uninstall that asks whether to keep or to delete that folder (the two
 questions, the three buttons of the first one, and the earlier question,
 which always keeps the folder). `tests/test_installation_guidance.py` keeps
-that section and the product's own names in agreement. Qualified native Windows
+those details and the product's own names in agreement. Qualified native Windows
 support is not claimed. Earlier results below
 are historical evidence for their exact candidates, not current release acceptance.
 
