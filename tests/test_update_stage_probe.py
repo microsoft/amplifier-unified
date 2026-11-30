@@ -100,8 +100,9 @@ def test_the_decision_catalog_helper_is_read_from_the_app_and_started_as_the_app
     assert decision_accounts.subprocess is subprocess and subprocess.run is run
     assert decision_accounts._catalog_snapshot.cache_info() == saved
     script = probe.ROOT / 'amplifier_web' / 'decision_account_catalog.py'
-    assert command[:2] == [sys.executable, '-I'] and len(command) == 3 and Path(command[2]).samefile(script)
-    # The app's limit for one start, and the few settings that the helper gets. No setting stops bytecode.
+    assert command[:-1] == [sys.executable, '-I', *(['-B'] if sys.dont_write_bytecode else [])]
+    assert Path(command[-1]).samefile(script)
+    # The parent's bytecode policy travels in flags; Python environment settings remain excluded.
     assert settings['timeout'] > 0 and settings['check'] is True and settings['stdout'] is subprocess.PIPE
     assert set(settings['env']) <= {'PATH', 'SYSTEMROOT', 'WINDIR', 'LANG', 'LC_ALL', 'TZ', 'TMPDIR', 'TEMP', 'TMP'}
     # The same call with another time limit: each start prints the catalog.
@@ -130,6 +131,24 @@ def test_the_decision_catalog_helper_is_read_from_the_app_and_started_as_the_app
         patch.setattr(subprocess, 'run', lambda arguments, **given: subprocess.CompletedProcess(
             arguments, 0, stdout=b'not a catalog', stderr=b''))
         probe.catalog_helper_times((command, settings), 'another-python', starts=1)
+
+
+@pytest.mark.parametrize('dont_write_bytecode', [False, True])
+def test_catalog_helper_recorder_preserves_parent_bytecode_policy_and_snapshot(monkeypatch, dont_write_bytecode):
+    from amplifier_web import decision_accounts
+    run = subprocess.run
+    saved = decision_accounts._catalog_snapshot.cache_info()
+    original_policy = sys.dont_write_bytecode
+    with monkeypatch.context() as parent:
+        parent.setattr(sys, 'dont_write_bytecode', dont_write_bytecode)
+        command, settings = probe.catalog_helper_call()
+        assert command[:-1] == [sys.executable, '-I', *(['-B'] if dont_write_bytecode else [])]
+        assert Path(command[-1]).samefile(probe.ROOT / 'amplifier_web' / 'decision_account_catalog.py')
+        assert 'PYTHONDONTWRITEBYTECODE' not in settings['env']
+        assert sys.dont_write_bytecode is dont_write_bytecode
+    assert sys.dont_write_bytecode is original_policy
+    assert decision_accounts.subprocess is subprocess and subprocess.run is run
+    assert decision_accounts._catalog_snapshot.cache_info() == saved
 
 
 def test_the_ci_job_finds_the_lines_that_the_chat_setup_case_prints_for_the_helper():
