@@ -79,18 +79,23 @@ def test_native_confirmation_of_a_changed_file_does_not_probe_or_import(host, tm
     assert 'does not match the host' in capsys.readouterr().out
 
 
-async def test_guided_download_keeps_auth_and_matches_the_original_computer(aiohttp_client, tmp_path):
-    from html.parser import HTMLParser
-    from urllib.parse import parse_qs, urlsplit
-    from amplifier_web.auth import new_session, SESSION_COOKIE
+@pytest.fixture
+async def download_host(aiohttp_client, tmp_path):
     from amplifier_web.server import create_app
     from test_service import Runtime
     consumer_network.prepare_consumer_network(tmp_path)
     app = await create_app(tmp_path, workspace=tmp_path, runtime=Runtime(), voice=False,
                            preload_providers=False, background_updates=False, background_work=False)
     client = await aiohttp_client(app)
-    offer = connection.export_connection(tmp_path)
+    return tmp_path, app, client
+
+
+async def test_public_guided_download_has_no_credentials_and_api_stays_authenticated(download_host):
+    from html.parser import HTMLParser
+    home, app, client = download_host
+    offer = connection.export_connection(home)
     assert (await client.get("/api/consumer-connection")).status == 401
+    assert (await client.get("/api/state")).status == 401
     page = await client.get("/setup")
     assert page.status == 200
     content = await page.text()
@@ -106,28 +111,88 @@ async def test_guided_download_keeps_auth_and_matches_the_original_computer(aioh
     page_links = Download()
     page_links.feed(content)
     download = next(link for link in page_links.links if link != '/')
-    # Follow the actual page link without inventing a bearer header that a
-    # normal browser navigation cannot send. Sign-in retains the download.
-    signed_out = await client.get(download, allow_redirects=False)
-    assert signed_out.status == 307
-    redirect = urlsplit(signed_out.headers['Location'])
-    assert redirect.path == '/login'
-    assert parse_qs(redirect.query) == {'next': [download]}
-    cookie = {'Cookie': SESSION_COOKIE + '=' + new_session(app['session_secret'])}
-    downloaded = await client.get(download, headers=cookie)
+    # The same existing page link supports a native receiver with no cookie,
+    # credential, or sign-in redirect. Reading the offer creates no principal.
+    assert download == '/setup/connection'
+    downloaded = await client.get(download, allow_redirects=False)
     assert downloaded.status == 200
     assert await downloaded.json() == offer
+    assert set(offer) == {'schemaVersion', 'installationId', 'origin',
+                          'rootCertificate', 'serverCertificate'}
+    body = await downloaded.read()
+    assert len(body) <= connection.LIMIT
+    assert downloaded.content_length == len(body)
+    assert b'PRIVATE KEY' not in body
+    assert app['control_token'].encode() not in body
+    assert app['session_secret'].encode() not in body
+    assert not downloaded.cookies
+    assert 'X-Amplifier-History-Scope' not in downloaded.headers
     assert downloaded.headers['Cache-Control'] == 'no-store'
+    assert downloaded.headers['X-Content-Type-Options'] == 'nosniff'
+    assert 'Access-Control-Allow-Origin' not in downloaded.headers
     assert 'Amplifier.amplifier-connection' in downloaded.headers['Content-Disposition']
-    foreign = await client.get(download, headers={**cookie, 'Sec-Fetch-Site': 'cross-site'},
-                               allow_redirects=False)
-    assert foreign.status == 403
+    assert (await client.get('/api/consumer-connection')).status == 401
     response = await client.get("/api/consumer-connection", headers={"Authorization": "Bearer " + app["control_token"]})
     assert response.status == 200
     assert await response.json() == offer
     assert response.headers["Cache-Control"] == "no-store"
     assert "Amplifier.amplifier-connection" in response.headers["Content-Disposition"]
     assert b"PRIVATE KEY" not in await response.read()
+
+
+async def test_public_offer_keeps_request_boundaries_and_is_get_only(download_host, monkeypatch):
+    _, _, client = download_host
+    monkeypatch.setattr(connection, 'export_connection', lambda *a: pytest.fail('Rejected request must not export'))
+    for headers in ({'Sec-Fetch-Site': 'cross-site'}, {'Origin': 'https://other.example'},
+                    {'Host': 'other.example'}):
+        refused = await client.get('/setup/connection', headers=headers, allow_redirects=False)
+        assert refused.status == 403
+    for method in ('HEAD', 'POST', 'PUT', 'DELETE', 'OPTIONS'):
+        refused = await client.request(method, '/setup/connection', allow_redirects=False)
+        assert refused.status == 307 and refused.headers['Location'].startswith('/login')
+    assert (await client.post('/api/actions', json={'action': 'session.create'})).status == 401
+
+
+async def test_public_offer_does_not_create_a_missing_installation(aiohttp_client, tmp_path):
+    from amplifier_web.server import create_app
+    from test_service import Runtime
+    app = await create_app(tmp_path, workspace=tmp_path, runtime=Runtime(), voice=False,
+                           preload_providers=False, background_updates=False, background_work=False)
+    client = await aiohttp_client(app)
+    response = await client.get('/setup/connection', allow_redirects=False)
+    assert response.status == 404
+    assert await response.text() == 'Guided connection setup is unavailable for this installation.'
+    assert response.headers['Cache-Control'] == 'no-store'
+    assert not (tmp_path / 'config/consumer-network.json').exists()
+
+
+@pytest.mark.parametrize('invalid', ['mismatched_identity', 'oversized_certificate', 'private_key'])
+async def test_public_offer_refuses_invalid_or_unbounded_material_without_disclosure(download_host, invalid):
+    import json
+    home, _, client = download_host
+    if invalid == 'mismatched_identity':
+        path = home / 'config/consumer-network.json'
+        value = json.loads(path.read_text())
+        value.update(installationId='f' * 32, stableName='amplifier-' + 'f' * 32 + '.local')
+        path.write_text(json.dumps(value))
+    else:
+        path = home / 'config/tls/ca.crt'
+        content = (b'must-not-disclose-' * 1024 if invalid == 'oversized_certificate'
+                   else (home / 'config/tls/ca.key').read_bytes())
+        path.write_bytes(content)
+    original = path.read_bytes()
+    response = await client.get('/setup/connection', allow_redirects=False)
+    if invalid == 'mismatched_identity':
+        # The canonical ledger deliberately normalizes a refused transaction
+        # to its existing finite error, without exporting either identity.
+        assert response.status == 503
+        assert await response.json() == {'error': 'The private link store is unavailable.',
+                                        'accepted': False, 'code': 'link_store_unavailable'}
+    else:
+        assert response.status == 404
+        assert await response.text() == 'Guided connection setup is unavailable for this installation.'
+    assert response.headers['Cache-Control'] == 'no-store'
+    assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize("change", [

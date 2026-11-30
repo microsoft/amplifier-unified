@@ -684,8 +684,12 @@ async def auth_required(request: web.Request, handler):
         return await handler(request)
     if extension and not request.headers.get('Authorization', '').lower().startswith('bearer amd_'):
         return web.json_response({'error': 'An app credential is required.'}, status=401)
-    # Public UI resources and bounded raster branding only. Authentication still gates the SPA,
-    # every API, and all user-authored files/canvas documents.
+    # Nearby setup needs only this bounded public certificate/installation offer.
+    # It grants no sign-in or trust authority; the API alias stays authenticated.
+    if request.path == "/setup/connection" and request.method == "GET":
+        return await handler(request)
+    # Public UI, health, certificate and bounded raster resources only.
+    # Authentication still gates the SPA, app APIs and user-authored content.
     public = {"/oauth/mcp/callback", "/oauth/mcp/complete", "/login", "/setup", "/api/ca", "/ca.crt", "/api/health",
               "/manifest.webmanifest", "/sw.js", "/pwa.js", "/offline.html", "/app-pages.css", "/favicon.ico", "/browser-entry.js",
               "/branding/favicons/favicon.ico", "/branding/favicons/favicon-32.png",

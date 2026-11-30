@@ -290,13 +290,23 @@ preserves the root and stable names. A replacement root needs a fresh verified
 connection flow. Name or DHCP changes alone must not ask the person to install
 another certificate.
 
-The current candidate exports a public connection file from the authenticated
-host. Its setup page shows a comparison code. The Mac app and standalone Host
-Setup share a native file chooser and comparison screen: only an explicit match
-confirmation enters the operating system's trust owner. They use the included
-interpreter and canonical offer validator; a remote connection does not install
-a local host. The full Mac app keeps this flow available in Connection settings
-after first launch. The public file contains no private keys or sign-in tokens.
+The existing `GET /setup/connection` route serves the canonical, size-bounded
+public connection offer without sign-in so nearby native setup can retrieve it
+directly. It contains only the installation ID, stable HTTPS origin and public
+root/server certificates. The `/api/consumer-connection` alias remains
+authenticated; application and token APIs are unchanged. Both downloads retain
+`no-store` caching, and the public route retains the host, Origin and cross-site
+request checks. Missing, mismatched or invalid installation material is refused
+without creating an identity or exposing private details.
+
+The setup page shows the independent comparison code. Nearby retrieval is not
+trust: the native receiver validates the offer, matches the selected installation,
+origin and peer certificate, and requires the person's independent comparison
+before the operating system's trust owner. The file chooser remains a fallback.
+The Mac app and standalone Host Setup share this comparison flow, using the
+included interpreter and canonical offer validator; a remote connection does not
+install a local host. The full Mac app keeps the flow in Connection settings after
+first launch. The public offer contains no private keys or sign-in tokens.
 Windows has the same canonical validation/trust seam; native presentation is
 being integrated. Signed helper downloads, saved connection ownership/Forget,
 and real native browser acceptance remain pending. Unit tests of OS decisions

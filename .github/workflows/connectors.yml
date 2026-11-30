@@ -8,6 +8,8 @@ on:
       - 'amplifier_web/mcp_*'
       - 'amplifier_web/auth.py'
       - 'amplifier_web/server.py'
+      - 'amplifier_web/consumer_connection.py'
+      - 'tests/test_consumer_connection.py'
       - 'tests/test_connector_lifecycle.py'
       - 'tests/fixtures/mcp*'
       - 'tests/fixtures/connectors_ui_server.py'
@@ -26,7 +28,7 @@ jobs:
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       # Install the declared host and development dependencies from the lock.
       - run: uv sync --locked --group dev
-      - run: uv run --no-sync pytest tests/test_connector_lifecycle.py tests/test_smart_tools.py tests/test_smart_canvas.py tests/test_auth.py tests/test_server_auth.py -q
+      - run: uv run --no-sync pytest tests/test_connector_lifecycle.py tests/test_smart_tools.py tests/test_smart_canvas.py tests/test_auth.py tests/test_server_auth.py tests/test_consumer_connection.py -q
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'

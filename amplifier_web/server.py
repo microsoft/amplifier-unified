@@ -543,8 +543,9 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
             offer = await asyncio.to_thread(export_connection, data_dir)
         except (OSError, ValueError):
             raise web.HTTPNotFound(text="Guided connection setup is unavailable for this installation.")
-        # This route retains ordinary authentication; the anonymous setup page
-        # is not an alternate source of app credentials or sign-in authority.
+        # The setup download is public; the API alias retains authentication.
+        # The canonical exporter bounds and validates certificate/installation
+        # material only. Neither route grants trust or browser sign-in authority.
         return web.Response(body=encode(offer), content_type="application/json",
             headers={"Content-Disposition": 'attachment; filename="Amplifier.amplifier-connection"'})
 
@@ -742,8 +743,8 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     app.router.add_get(browser_entry.PASSWORD_PATH, browser_entry.password_page, allow_head=False)
     app.router.add_post(browser_entry.PASSWORD_PATH, browser_entry.password_page)
     app.router.add_get("/setup", setup)
-    # A signed-out browser follows ordinary sign-in and returns to its download.
-    # The public setup page does not make this presentation route anonymous.
+    # Nearby native setup can fetch public material without a browser session.
+    # Authentication still gates the separate API alias.
     app.router.add_get("/setup/connection", consumer_connection_file, allow_head=False)
     app.router.add_get("/api/consumer-connection", consumer_connection_file, allow_head=False)
     app.router.add_get("/api/ca", certificate)
