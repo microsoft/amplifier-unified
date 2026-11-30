@@ -206,3 +206,20 @@ def test_completed_consumer_keeps_its_bound_roots(account, installed):
     assert discovery.resolve(found["selection"], account / "different default") == {
         **installed.locations, "bootstrap": installed.root / "bootstrap/python"}
     assert not (account / ".amplifier").exists()
+
+
+def test_native_discovery_wire_examples(account, script, installed, tmp_path):
+    original = script.service.read_bytes()
+    script.service.unlink()
+    fresh = discovery.discover(script.destination)
+    write(script.service, original)
+    legacy = discovery.discover(script.destination)
+    command = [str(installed.root / "bin/amplifier-unified"), "--no-open", "--data-dir", str(installed.home),
+               "--workspace", str(installed.locations["workspace"]), "serve"]
+    write(services.unit_path(), unit(command, installed.locations["ownership"]))
+    consumer = discovery.discover(script.destination)
+    assert [item["kind"] for item in (fresh, legacy, consumer)] == ["fresh", "script", "consumer"]
+    assert all(item["operation"] is None and item["selection"] for item in (fresh, legacy, consumer))
+    assert consumer["root"] == str(installed.root) != str(script.destination)
+    (tmp_path / "discovery-wire-examples.json").write_text(json.dumps({
+        "discover-fresh": fresh, "discover-script": legacy, "discover-consumer": consumer}, indent=2))

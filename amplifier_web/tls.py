@@ -44,7 +44,8 @@ def _names(config: dict, *, computer: bool = True) -> tuple[list[str], list[str]
     return list(dict.fromkeys(hosts)), list(dict.fromkeys(ips))
 
 
-def setup_local_ca(data_dir: Path, config: dict, *, force: bool = False) -> dict:
+def setup_local_ca(data_dir: Path, config: dict, *, force: bool = False,
+                   constrain_names: bool = False) -> dict:
     """Create a persistent CA and a renewable leaf certificate for this app."""
     if _WINDOWS:
         from .windows_tls import setup
@@ -68,13 +69,21 @@ def setup_local_ca(data_dir: Path, config: dict, *, force: bool = False) -> dict
     if created_ca:
         key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Amplifier Unified Local CA")])
-        certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+        builder = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
             .serial_number(x509.random_serial_number()).not_valid_before(now).not_valid_after(now + timedelta(days=3650))
             .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
             .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
             .add_extension(x509.KeyUsage(digital_signature=False, content_commitment=False, key_encipherment=False,
                 data_encipherment=False, key_agreement=False, key_cert_sign=True, crl_sign=True,
-                encipher_only=False, decipher_only=False), critical=True).sign(key, hashes.SHA256()))
+                encipher_only=False, decipher_only=False), critical=True))
+        if constrain_names:
+            hosts, ips = _names(config, computer=False)
+            names = [x509.DNSName(host) for host in hosts]
+            names.extend(x509.IPAddress(ipaddress.ip_network(ip)) for ip in ips
+                         if not ipaddress.ip_address(ip).is_unspecified)
+            builder = builder.add_extension(x509.NameConstraints(
+                permitted_subtrees=names, excluded_subtrees=None), critical=True)
+        certificate = builder.sign(key, hashes.SHA256())
         write_file(ca_key, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()))
         write_file(ca_cert, certificate.public_bytes(serialization.Encoding.PEM), mode=0o644)
     if not force and not created_ca and leaf_cert.exists() and leaf_key.exists():
@@ -82,7 +91,19 @@ def setup_local_ca(data_dir: Path, config: dict, *, force: bool = False) -> dict
         return save_server_config(data_dir, configured, keep_sign_in=True)
     ca_certificate = x509.load_pem_x509_certificate(ca_cert.read_bytes())
     ca_private_key = serialization.load_pem_private_key(ca_key.read_bytes(), password=None)
-    hosts, ips = _names(config)
+    # A constrained consumer identity never depends on the computer's mutable
+    # hostname or a wildcard bind address. Renew using the root's own names,
+    # including when invoked later through the ordinary setup-tls command.
+    try:
+        permitted = ca_certificate.extensions.get_extension_for_class(x509.NameConstraints).value.permitted_subtrees
+    except x509.ExtensionNotFound:
+        permitted = None
+    if permitted is not None:
+        hosts = [name.value for name in permitted if isinstance(name, x509.DNSName)]
+        ips = [str(name.value.network_address) for name in permitted
+               if isinstance(name, x509.IPAddress) and name.value.num_addresses == 1]
+    else:
+        hosts, ips = _names(config)
     leaf_key_value = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     names = [x509.DNSName(host) for host in hosts] + [x509.IPAddress(ipaddress.ip_address(ip)) for ip in ips]
     leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, hosts[0][:64])])

@@ -1,0 +1,147 @@
+import json
+import re
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from cryptography import x509
+
+from amplifier_web import consumer_network, deployment
+
+
+def snapshot(root):
+    return {str(path.relative_to(root)): path.read_bytes()
+            for path in root.rglob("*") if path.is_file()}
+
+
+def test_new_consumer_host_has_real_local_https_and_stable_identity(tmp_path):
+    result = consumer_network.prepare_consumer_network(tmp_path, port=9441)
+    config = deployment.load_server_config(tmp_path)
+    assert result["origin"] == "https://localhost:9441"
+    assert config["bind"] == ["0.0.0.0", "::"]
+    assert config["public_origins"] == [result["origin"], result["lanOrigin"]]
+    assert config["tls"]["method"] == "ca"
+    assert re.fullmatch(r"amplifier-[0-9a-f]{32}\.local", result["stableName"])
+    certificate = x509.load_pem_x509_certificate((tmp_path / "config/tls/leaf.crt").read_bytes())
+    assert "localhost" in certificate.extensions.get_extension_for_class(
+        x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
+    assert result["stableName"] in certificate.extensions.get_extension_for_class(
+        x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
+    assert result["trustInstalled"] is False
+    assert result["discoveryEnabled"] is False
+    assert deployment.DEFAULT_SERVER["tls"]["method"] == "none"
+    ledger = json.loads((tmp_path / "config/linked-instances/v1.json").read_text())
+    assert result["installationId"] == ledger["instanceId"]
+    assert ledger["links"] == ledger["commands"] == {}
+
+
+def test_windows_saved_port_observation_leaves_fresh_host_for_network_owner(tmp_path):
+    from amplifier_web.windows_installation import saved_port
+    assert saved_port(tmp_path) is None
+    assert not deployment.config_path(tmp_path).exists()
+    result = consumer_network.prepare_consumer_network(tmp_path, port=9441)
+    assert result["origin"] == "https://localhost:9441"
+    assert saved_port(tmp_path) == 9441
+
+
+def test_existing_link_identity_is_reused_without_new_grants(tmp_path):
+    from amplifier_web.linked_instances import LinkStore
+    with LinkStore(tmp_path).transaction() as state:
+        identity = state["instanceId"]
+    result = consumer_network.prepare_consumer_network(tmp_path)
+    assert result["installationId"] == identity
+
+
+def test_lost_link_identity_is_not_reconstructed(tmp_path):
+    consumer_network.prepare_consumer_network(tmp_path)
+    (tmp_path / "config/linked-instances/v1.json").unlink()
+    before = snapshot(tmp_path)
+    with pytest.raises(ValueError, match="identity ledger is missing"):
+        consumer_network.prepare_consumer_network(tmp_path)
+    assert snapshot(tmp_path) == before
+
+
+def test_replaced_link_identity_is_not_adopted(tmp_path):
+    from amplifier_web.linked_instances import LinkStore
+    consumer_network.prepare_consumer_network(tmp_path)
+    with LinkStore(tmp_path).transaction() as state:
+        state["instanceId"] = "a" * 32
+    before = snapshot(tmp_path)
+    with pytest.raises(ValueError, match="identities differ"):
+        consumer_network.prepare_consumer_network(tmp_path)
+    assert snapshot(tmp_path) == before
+
+
+def test_repeat_preserves_certificates_identity_and_settings_after_machine_rename(tmp_path, monkeypatch):
+    first = consumer_network.prepare_consumer_network(tmp_path)
+    config = deployment.load_server_config(tmp_path)
+    config["debug"] = {"custom": "preserve"}
+    deployment.save_server_config(tmp_path, config)
+    before = snapshot(tmp_path)
+    monkeypatch.setattr("socket.gethostname", lambda: "renamed-after-dhcp-change")
+    assert consumer_network.prepare_consumer_network(tmp_path) == first
+    assert snapshot(tmp_path) == before
+
+
+def test_existing_manually_configured_host_is_untouched(tmp_path):
+    deployment.load_server_config(tmp_path)
+    before = snapshot(tmp_path)
+    with pytest.raises(ValueError, match="already has server configuration"):
+        consumer_network.prepare_consumer_network(tmp_path)
+    assert snapshot(tmp_path) == before
+
+
+def test_changed_consumer_network_is_not_reset(tmp_path):
+    consumer_network.prepare_consumer_network(tmp_path)
+    config = deployment.load_server_config(tmp_path)
+    config["public_origins"].append("https://custom.example:8941")
+    deployment.save_server_config(tmp_path, config)
+    before = snapshot(tmp_path)
+    with pytest.raises(ValueError, match="network settings changed"):
+        consumer_network.prepare_consumer_network(tmp_path)
+    assert snapshot(tmp_path) == before
+
+
+def test_missing_ca_is_not_silently_rotated(tmp_path):
+    consumer_network.prepare_consumer_network(tmp_path)
+    (tmp_path / "config/tls/ca.crt").unlink()
+    before = snapshot(tmp_path)
+    with pytest.raises(ValueError, match="needs recovery"):
+        consumer_network.prepare_consumer_network(tmp_path)
+    assert snapshot(tmp_path) == before
+
+
+def test_corrupt_identity_is_preserved(tmp_path):
+    consumer_network.prepare_consumer_network(tmp_path)
+    path = tmp_path / "config/consumer-network.json"
+    value = json.loads(path.read_text())
+    value["stableName"] = "another-machine.local"
+    path.write_text(json.dumps(value))
+    before = snapshot(tmp_path)
+    with pytest.raises(ValueError, match="identity is invalid"):
+        consumer_network.prepare_consumer_network(tmp_path)
+    assert snapshot(tmp_path) == before
+
+
+def test_interrupted_initial_preparation_keeps_saved_identity(tmp_path, monkeypatch):
+    setup = consumer_network.tls.setup_local_ca
+    monkeypatch.setattr(consumer_network.tls, "setup_local_ca", lambda *a, **k: (_ for _ in ()).throw(OSError("interrupted")))
+    with pytest.raises(OSError, match="interrupted"):
+        consumer_network.prepare_consumer_network(tmp_path)
+    identity = (tmp_path / "config/consumer-network.json").read_bytes()
+    monkeypatch.setattr(consumer_network.tls, "setup_local_ca", setup)
+    result = consumer_network.prepare_consumer_network(tmp_path)
+    assert result["installationId"] == json.loads(identity)["installationId"]
+    assert (tmp_path / "config/consumer-network.json").read_bytes() == identity
+
+
+def test_concurrent_preparation_creates_one_identity_and_ca(tmp_path):
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        results = list(executor.map(lambda _: consumer_network.prepare_consumer_network(tmp_path), range(3)))
+    assert results[0] == results[1] == results[2]
+
+
+@pytest.mark.parametrize("port", [True, 0, 65536, "8941"])
+def test_invalid_port_writes_nothing(tmp_path, port):
+    with pytest.raises(ValueError, match="port"):
+        consumer_network.prepare_consumer_network(tmp_path, port=port)
+    assert not list(tmp_path.iterdir())
