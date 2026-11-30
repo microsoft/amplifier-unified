@@ -342,6 +342,48 @@ def verify_consumer(root, evidence, expected, plan, receipts):
     return checked
 
 
+def verify_native_consumer(root, evidence, expected, native_graph, receipts):
+    """Constrain a separately verified complete native graph to shared inputs.
+
+    Callers first verify every native row against its materialized lock/wheels
+    and actual installed probe. Ordinary host/runtime suites are narrower:
+    compare their shared Git identities, and retain which native components
+    they never recorded. An editable runtime row has no qualified Git identity;
+    it is reported as such, never converted into a matching Git test result.
+    """
+    from amplifier_web.app_component_graph import validate_graph
+    verify_candidate(root, evidence, expected)
+    native_graph = validate_graph(native_graph)
+    qualified = qualified_sources(evidence)
+    runtime = json.loads((receipts / 'qualified-runtime.json').read_text())
+    receipt = json.loads((receipts / 'runtime.json').read_text())
+    if receipt.get('candidate') != expected or receipt.get('runtime') != digest(runtime):
+        raise ValueError('The runtime graph is not the one that this candidate was tested with')
+    tested = sources(runtime['graph'])
+    editable = {re.sub(r'[-_.]+', '-', row['name'].lower()) for row in runtime['graph']
+                if (row.get('direct') or {}).get('dir_info', {}).get('editable') is True}
+    scope = {'hostCompared': [], 'runtimeCompared': [], 'hostAbsent': [],
+             'runtimeAbsent': [], 'runtimeEditable': []}
+    conflicts = []
+    for name, shipped in sources(native_graph).items():
+        if name == APP or shipped is None and qualified.get(name) is None and tested.get(name) is None:
+            continue
+        for rows, words, prefix in ((qualified, HOST, 'host'), (tested, TESTS, 'runtime')):
+            if name not in rows:
+                scope[prefix + 'Absent'].append(name)
+            elif prefix == 'runtime' and name in editable and rows[name] is None:
+                scope['runtimeEditable'].append(name)
+            else:
+                problem = difference(name, shipped, rows[name], True, words)
+                if problem:
+                    conflicts.append(problem[0])
+                else:
+                    scope[prefix + 'Compared'].append(name)
+    if conflicts:
+        raise ValueError('\n'.join([*conflicts, 'This run stops before it publishes.']))
+    return scope
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('candidate', 'verify-candidate', 'runtime-project', 'cache-key', 'runtime-snapshot', 'core-wheel', 'receipt', 'verify-receipts',

@@ -1,0 +1,228 @@
+"""Ordinary Linux setup entry keeps user paths, trust and existing choices."""
+from pathlib import Path
+import json
+import runpy
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).parents[1]
+setup = runpy.run_path(str(ROOT / "packaging/consumer/linux/setup.py"))
+
+
+def test_desktop_shortcut_uses_desktop_quoting_and_preserves_user_edits(tmp_path):
+    launcher = tmp_path / 'space % "dollar$`backslash\\' / "amplifier-unified"
+    destination = tmp_path / "apps/amplifier.desktop"
+    setup["desktop_entry"](launcher, destination)
+    text = destination.read_text()
+    assert '%%' in text and '\\"' in text and '\\$' in text and '\\`' in text
+    assert ' open\n' in text and 'Terminal=false' in text
+    setup["desktop_entry"](launcher, destination)
+    destination.write_text("User selected a different command")
+    with pytest.raises(ValueError, match="preserved"):
+        setup["desktop_entry"](launcher, destination)
+    assert destination.read_text() == "User selected a different command"
+
+
+def test_browser_guide_exports_only_existing_public_certificate(tmp_path):
+    from amplifier_web.consumer_network import prepare_consumer_network
+    root = tmp_path / "installed"; root.mkdir()
+    home = root / "app"; home.mkdir()
+    network = prepare_consumer_network(home)
+    result = setup["browser_guidance"]({"root": str(root), "home": str(home), "network": network})
+    assert result["trustChanged"] is False and result["browserVerified"] is False
+    assert Path(result["publicCertificate"]).read_bytes() == (home / "config/tls/ca.crt").read_bytes()
+    assert "PRIVATE KEY" not in "".join(path.read_text() for path in (root / "browser-setup").iterdir())
+    assert network["caFingerprint"] in Path(result["guide"]).read_text()
+
+
+def test_adopted_browser_guide_keeps_the_existing_data_home_and_certificate(tmp_path):
+    from amplifier_web.consumer_network import prepare_consumer_network
+    root = tmp_path / "new-private-application"; root.mkdir()
+    home = tmp_path / "existing-data"; home.mkdir()
+    network = prepare_consumer_network(home)
+    # Passive setup observation carries public identity, not every transport path.
+    network.pop("caCertificate")
+    certificate = (home / "config/tls/ca.crt").read_bytes()
+    result = setup["browser_guidance"]({"root": str(root), "home": str(home), "network": network})
+    assert Path(result["publicCertificate"]).read_bytes() == certificate
+    assert (home / "config/tls/ca.crt").read_bytes() == certificate
+    assert not (root / "app").exists()
+    assert result["trustChanged"] is False
+
+
+def test_root_installer_entry_refuses_before_creating_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup["os"], "getuid", lambda: 0, raising=False)
+    with pytest.raises(ValueError, match="without sudo"):
+        setup["main"](["--destination", str(tmp_path / "new")])
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.fixture
+def flow(tmp_path, monkeypatch):
+    args = SimpleNamespace(adopt_existing=False, continue_setup=False, foreground=False, no_start=False, port=None)
+    selected = {"delivery": {"sha256": "a" * 64}, "revision": "b" * 40,
+                "version": "1.0.0", "target": "linux-aarch64"}
+    destination = tmp_path / "absent-parent" / "installed"
+    operation = {"id": "c" * 32, "root": str(destination)}
+    requests = []
+    responses = {
+        "discover": {"schemaVersion": 1, "ok": True, "kind": "fresh", "selection": None,
+                     "operation": None, "root": str(destination), "status": "available"},
+        "prepare": {"schemaVersion": 1, "ok": True, "kind": "fresh", "status": "prepared",
+                    "operation": operation, "canActivate": True},
+        "activate": {"schemaVersion": 1, "ok": True, "kind": "consumer", "status": "ready",
+                     "operation": operation, "service": {"ready": True}},
+        "observe": {"schemaVersion": 1, "ok": False, "kind": "consumer", "status": "unknown",
+                    "operation": operation},
+    }
+    def action(python, base, request):
+        assert python == "included-python" and base == tmp_path
+        requests.append(request)
+        return responses[request["action"]]
+    monkeypatch.setitem(setup["perform_setup"].__globals__, "setup_action", action)
+    return SimpleNamespace(args=args, selected=selected, destination=destination, operation=operation,
+                           requests=requests, responses=responses,
+                           run=lambda: setup["perform_setup"]("included-python", tmp_path, selected, args, destination))
+
+
+@pytest.mark.parametrize("mode", ["background", "no_start", "foreground"])
+def test_fresh_entry_discovers_then_prepares_then_activates_exact_operation(flow, mode):
+    if mode != "background":
+        setattr(flow.args, mode, True)
+    assert flow.run() is flow.responses["activate"]
+    assert [item["action"] for item in flow.requests] == ["discover", "prepare", "activate"]
+    assert flow.requests[0] == {"schemaVersion": 1, "action": "discover", "destination": str(flow.destination)}
+    assert flow.requests[1]["selection"] is None
+    assert flow.requests[1]["startup"] == (mode == "background")
+    assert "port" not in flow.requests[1]  # An adoption must never receive a wrapper's default port.
+    assert flow.requests[2] == {"schemaVersion": 1, "action": "activate", "operation": flow.operation}
+    assert not flow.destination.parent.exists()
+
+
+def test_script_adoption_preserves_opaque_witness_and_does_not_default_port(flow):
+    witness = {"exact": "service-and-history-identity", "paths": {"home": "retained"}}
+    flow.responses["discover"].update(kind="script", selection=witness)
+    flow.args.adopt_existing = True
+    flow.run()
+    assert flow.requests[1]["selection"] is witness
+    assert "port" not in flow.requests[1]
+    assert "startup" not in flow.requests[1]
+    assert not flow.destination.parent.exists()
+
+
+@pytest.mark.parametrize("confirmation", ["noninteractive", "no", "yes"])
+def test_script_adoption_requires_one_confirmation_before_effects(flow, monkeypatch, confirmation):
+    flow.responses["discover"].update(kind="script", selection={"witness": "existing"})
+    monkeypatch.setattr(setup["sys"].stdin, "isatty", lambda: confirmation != "noninteractive")
+    answers = []
+    def answer(prompt):
+        answers.append(prompt)
+        return confirmation
+    monkeypatch.setitem(setup["perform_setup"].__globals__, "input", answer)
+    result = flow.run()
+    assert [item["action"] for item in flow.requests] == (
+        ["discover", "prepare", "activate"] if confirmation == "yes" else ["discover"])
+    assert len(answers) == (0 if confirmation == "noninteractive" else 1)
+    assert result["ok"] == (confirmation == "yes")
+    assert not flow.destination.parent.exists()
+
+
+def test_explicit_adoption_does_not_silently_create_fresh_installation(flow):
+    flow.args.adopt_existing = True
+    assert flow.run()["ok"] is False
+    assert [item["action"] for item in flow.requests] == ["discover"]
+
+
+def test_existing_operation_is_only_observed_even_if_it_is_prepared(flow):
+    flow.responses["discover"].update(operation=flow.operation, status="prepared", canActivate=True)
+    assert flow.run() is flow.responses["observe"]
+    assert flow.requests == [
+        {"schemaVersion": 1, "action": "discover", "destination": str(flow.destination)},
+        {"schemaVersion": 1, "action": "observe", "operation": flow.operation}]
+
+
+@pytest.mark.parametrize("status", ["prepared", "waiting", "unknown", "activating"])
+def test_explicit_continue_only_activates_a_confirmed_unattempted_operation(flow, status):
+    flow.args.continue_setup = True
+    flow.responses["discover"].update(operation=flow.operation)
+    flow.responses["observe"].update(ok=True, status=status, canActivate=True)
+    flow.run()
+    expected = ["discover", "observe"] + (["activate"] if status in {"prepared", "waiting"} else [])
+    assert [item["action"] for item in flow.requests] == expected
+    assert all(item.get("operation", flow.operation) == flow.operation for item in flow.requests)
+
+
+def test_unconfirmed_continue_does_not_create_a_new_operation(flow):
+    flow.args.continue_setup = True
+    assert flow.run()["ok"] is False
+    assert [item["action"] for item in flow.requests] == ["discover"]
+
+
+def test_existing_stopped_consumer_is_not_started_by_reopening_setup(flow):
+    flow.responses["discover"].update(kind="consumer", status="stopped", service={"ready": False})
+    assert flow.run() is flow.responses["discover"]
+    assert [item["action"] for item in flow.requests] == ["discover"]
+
+
+@pytest.mark.parametrize("phase", ["discover", "prepare", "activate"])
+def test_unknown_outcome_is_retained_without_replaying_or_following_effects(flow, phase):
+    flow.responses[phase] = {"schemaVersion": 1, "ok": False, "status": "unknown", "operation": flow.operation}
+    assert flow.run() is flow.responses[phase]
+    assert [item["action"] for item in flow.requests] == ["discover", "prepare", "activate"][:
+        ["discover", "prepare", "activate"].index(phase) + 1]
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "malformed", "schema", "exit"])
+def test_unconfirmed_subprocess_outcome_has_one_attempt_and_keeps_handle(tmp_path, monkeypatch, outcome):
+    calls = []
+    def run(command, **kwargs):
+        calls.append(command)
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(command, 600)
+        return SimpleNamespace(returncode=1 if outcome == "exit" else 0, stdout=("not JSON" if outcome == "malformed" else
+            json.dumps({"schemaVersion": True if outcome == "schema" else 1, "ok": True})))
+    monkeypatch.setattr(setup["subprocess"], "run", run)
+    operation = {"id": "a" * 32, "root": str(tmp_path / "installed")}
+    result = setup["setup_action"]("included-python", tmp_path,
+        {"schemaVersion": 1, "action": "activate", "operation": operation})
+    assert len(calls) == 1
+    assert result["status"] == "unknown" and result["ok"] is False
+    assert result["operation"] is operation
+    assert result["root"] == operation["root"]
+    assert (tmp_path / "setup-activate.json").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("mode,existing_ready", [("--no-start", False), ("--foreground", False), ("--foreground", True), (None, False)])
+def test_install_only_is_success_without_restarting_an_existing_service(tmp_path, monkeypatch, mode, existing_ready):
+    scope = setup["main"].__globals__
+    monkeypatch.setitem(scope, "__file__", str(tmp_path / "setup.py"))
+    monkeypatch.setitem(scope, "browser_guidance", lambda result: {"guide": str(tmp_path / "guide.html")})
+    monkeypatch.setitem(scope, "desktop_entry", lambda *args: str(tmp_path / "shortcut.desktop"))
+    monkeypatch.setattr(setup["os"], "getuid", lambda: 1000, raising=False)
+    machine = setup["platform"].machine().lower()
+    machine = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
+    selected = {"target": "linux-" + machine, "version": "1.0.0", "revision": "a" * 40,
+                "delivery": {"sha256": "b" * 64, "manifestSha256": "c" * 64}}
+    (tmp_path / "delivery.json").write_text(json.dumps(selected))
+    monkeypatch.setattr(setup["runpy"], "run_path", lambda *args: {
+        "stage_archive": lambda *args, **kwargs: {"python": "included-python"}})
+    launcher = str(tmp_path / "installed/bin/amplifier-unified")
+    outcome = {"schemaVersion": 1, "ok": True, "status": "ready" if existing_ready else "installed", "canActivate": False,
+               "launcher": launcher, "network": {"origin": "https://localhost:8941"},
+               "service": {"requested": existing_ready, "ready": existing_ready}}
+    monkeypatch.setitem(scope, "perform_setup", lambda *args: dict(outcome))
+    commands = []
+    def run(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(setup["subprocess"], "run", run)
+    result = tmp_path / "result.json"
+    args = [mode] if mode else []
+    assert setup["main"]([*args, "--result", str(result)]) == 0
+    assert commands == ([[launcher, "serve"]] if mode == "--foreground" and not existing_ready else [])
+    recorded = json.loads(result.read_bytes())
+    assert recorded["service"]["ready"] is existing_ready
+    assert recorded["status"] == ("ready" if existing_ready else "installed")
+    assert "browserLaunchRequested" not in recorded

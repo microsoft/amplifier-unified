@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import hashlib
 from pathlib import Path
 import plistlib
 import re
@@ -193,13 +194,26 @@ def _service_values(data_dir: Path, workspace: str | Path | None) -> tuple[list[
         raise ValueError("Shared session state path must not contain control characters.")
     data_dir = Path(data_dir).expanduser().resolve()
     workspace = Path(workspace or Path.cwd()).expanduser().resolve()
-    executable = shutil.which("amplifier-unified")
+    # A packaged setup has a qualified, stable launcher of its own. PATH can
+    # still contain an older developer installation when a native installer
+    # first registers the service; never bind this new host to that command.
+    binding = data_dir / "config/consumer-installation.json"
+    if os.path.lexists(binding):
+        from .consumer_installation import record
+        installed = record(data_dir)
+        executable = installed["launcher"]
+        from .consumer_installation import paths
+        state_home = str(paths(Path(installed["root"]), installed)["ownership"])
+        service_path = os.pathsep.join((str(Path(executable).parent), service_path))
+    else:
+        executable = shutil.which("amplifier-unified")
     command = [executable] if executable else [sys.executable, "-m", "amplifier_web"]
     command += ["--no-open", "--data-dir", str(data_dir), "--workspace", str(workspace), "serve"]
     return command, service_path, state_home, data_dir, workspace
 
 
-def _install_systemd(data_dir: Path, workspace: str | Path | None, *, replace: bool) -> dict:
+def _install_systemd(data_dir: Path, workspace: str | Path | None, *, replace: bool,
+                     expected_registration_sha256=None, start=True) -> dict:
     command, service_path, state_home, _, _ = _service_values(data_dir, workspace)
     # Escape systemd's quoted assignment and percent specifiers, not shell syntax.
     service_path = service_path.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
@@ -210,6 +224,7 @@ def _install_systemd(data_dir: Path, workspace: str | Path | None, *, replace: b
         previous = path.read_text()
     except FileNotFoundError:
         previous = None
+    _expected_registration(previous.encode() if previous is not None else None, expected_registration_sha256)
     access = os.environ.get("AMPLIFIER_GITHUB_ACCESS")
     anonymous_line = 'Environment="AMPLIFIER_GITHUB_ACCESS=anonymous"'
     anonymous = access == "anonymous" or (access is None and anonymous_line in (previous or ""))
@@ -234,7 +249,8 @@ WantedBy=default.target
     if previous == content and not replace:
         _systemctl("daemon-reload")
         _systemctl("enable", UNIT_NAME)
-        _systemctl("start", UNIT_NAME)
+        if start:
+            _systemctl("start", UNIT_NAME)
         return {"status": "current", "path": str(path)}
     backup = None
     if previous is not None:
@@ -247,7 +263,8 @@ WantedBy=default.target
     _systemctl("daemon-reload")
     _systemctl("enable", UNIT_NAME)
     # enable --now leaves an already-running host's old environment in place.
-    _systemctl("restart", UNIT_NAME)
+    if start:
+        _systemctl("restart", UNIT_NAME)
     return {"status": "replaced" if previous is not None else "installed", "path": str(path),
             **({"backup": str(backup)} if backup else {})}
 
@@ -292,13 +309,15 @@ def _launchd_logs(data_dir: Path) -> tuple[Path, Path]:
     return stdout, stderr
 
 
-def _install_launchd(data_dir: Path, workspace: str | Path | None, *, replace: bool) -> dict:
+def _install_launchd(data_dir: Path, workspace: str | Path | None, *, replace: bool,
+                    expected_registration_sha256=None, start=True) -> dict:
     command, service_path, state_home, data_dir, workspace = _service_values(data_dir, workspace)
     path = launchd_path()
     try:
         previous = path.read_bytes()
     except FileNotFoundError:
         previous = None
+    _expected_registration(previous, expected_registration_sha256)
     stdout, stderr = data_dir / "logs/launchd.out.log", data_dir / "logs/launchd.err.log"
     contents = {
         "Label": LAUNCHD_LABEL,
@@ -327,7 +346,7 @@ def _install_launchd(data_dir: Path, workspace: str | Path | None, *, replace: b
         contents["EnvironmentVariables"]["AMPLIFIER_GITHUB_ACCESS"] = "anonymous"
     uid = os.getuid()
     if current == contents and not replace:
-        if not _launchd_loaded(uid):
+        if start and not _launchd_loaded(uid):
             _launchd_logs(data_dir)
             _launchd_bootstrap(uid)
         return {"status": "current", "path": str(path)}
@@ -338,21 +357,82 @@ def _install_launchd(data_dir: Path, workspace: str | Path | None, *, replace: b
         if not replace:
             raise RuntimeError(f"The generated launch agent definition has changed: {path}. Re-run the same install command with --replace to back it up and replace it.")
         backup = _backup(path, previous)
+    if not start and _launchd_loaded(uid):
+        raise RuntimeError("The existing service must be stopped before replacing its registration.")
     _launchd_logs(data_dir)
     write_private(path, plistlib.dumps(contents, sort_keys=False))
-    _launchd_bootout(uid)
-    _launchd_bootstrap(uid)
+    if start:
+        _launchd_bootout(uid)
+        _launchd_bootstrap(uid)
     return {"status": "replaced" if previous is not None else "installed", "path": str(path),
             **({"backup": str(backup)} if backup else {})}
 
 
-def install(data_dir: Path, workspace: str | Path | None = None, *, replace: bool = False) -> dict:
+def _expected_registration(previous, expected):
+    if expected is not None and (not isinstance(expected, str) or not re.fullmatch('[a-f0-9]{64}', expected)
+                                 or previous is None or hashlib.sha256(previous).hexdigest() != expected):
+        raise ValueError("The saved service registration changed before replacement.")
+
+
+def install(data_dir: Path, workspace: str | Path | None = None, *, replace: bool = False,
+            expected_registration_sha256=None, start=True) -> dict:
     if sys.platform == "win32":
+        if expected_registration_sha256 is not None or not start:
+            raise ValueError("Use the native Windows installation owner.")
         from . import windows_service
         return windows_service.install(data_dir, workspace, replace=replace)
     if sys.platform == "darwin":
-        return _install_launchd(data_dir, workspace, replace=replace)
-    return _install_systemd(data_dir, workspace, replace=replace)
+        return _install_launchd(data_dir, workspace, replace=replace,
+                                expected_registration_sha256=expected_registration_sha256, start=start)
+    return _install_systemd(data_dir, workspace, replace=replace,
+                            expected_registration_sha256=expected_registration_sha256, start=start)
+
+
+def registration(data_dir):
+    """Read the exact generated POSIX service, for an explicit setup replacement."""
+    import stat
+    if sys.platform not in {"darwin", "linux"} or not managed(data_dir):
+        raise ValueError("The existing generated service must be identified before replacement.")
+    path = launchd_path() if sys.platform == "darwin" else unit_path()
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+            or info.st_mode & 0o022 or info.st_size > 1024 * 1024):
+        raise ValueError("The service registration is not an ordinary owned file.")
+    return path, path.read_bytes()
+
+
+def restore_registration(data_dir, original, *, expected_sha256):
+    """Restore only a stopped, unchanged replacement. Never start a service."""
+    from .installation_health import service_state
+    path, current = registration(data_dir)
+    if service_state(data_dir) != "stopped" or hashlib.sha256(current).hexdigest() != expected_sha256:
+        raise ValueError("The service changed or is still running; its registration was kept.")
+    write_private(path, original)
+    if sys.platform == "linux":
+        _systemctl("daemon-reload", timeout=30)
+
+
+def registration_targets(contents, *, home, launcher, workspace, ownership):
+    """Recognize the generated replacement after a manager call returned unknown."""
+    command = [str(launcher), "--no-open", "--data-dir", str(home), "--workspace", str(workspace), "serve"]
+    if sys.platform == "darwin":
+        try:
+            value = plistlib.loads(contents)
+        except (ValueError, plistlib.InvalidFileException):
+            return False
+        environment = value.get("EnvironmentVariables", {})
+        return (value.get("Label") == LAUNCHD_LABEL and value.get("AmplifierUnifiedMarker") == LAUNCHD_MARKER
+                and value.get("ProgramArguments") == command and value.get("WorkingDirectory") == str(workspace)
+                and environment.get("AMPLIFIER_SESSION_STATE_HOME") == str(ownership)
+                and not set(environment) - {"PATH", "AMPLIFIER_SESSION_STATE_HOME",
+                                           "AMPLIFIER_UNIFIED_LAUNCHD_LABEL", "AMPLIFIER_GITHUB_ACCESS"})
+    if sys.platform == "linux":
+        lines = contents.decode().splitlines()
+        escaped = str(ownership).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+        return (MARKER in lines and lines.count('ExecStart=' + ' '.join(shlex.quote(item) for item in command)) == 1
+                and f'Environment="AMPLIFIER_SESSION_STATE_HOME={escaped}"' in lines
+                and sum(line.startswith("ExecStart=") for line in lines) == 1)
+    return False
 
 
 def _uninstall_systemd() -> None:
@@ -412,12 +492,50 @@ def managed_restart_command() -> tuple[str, ...]:
     return ("systemctl", "--user", "--no-block", "restart", UNIT_NAME)
 
 
-def command(name: str, data_dir: Path | None = None) -> None:
+def shutdown_registration(data_dir: Path, *, expected_registration_sha256: str):
+    """Read the exact registration and the sole normal-stop adjustment allowed.
+
+    This is a preflight, not a service mutation. Custom shutdown policies stay
+    with their original owner; setup must not guess how they stop workers.
+    """
+    path, original = registration(data_dir)
+    _expected_registration(original, expected_registration_sha256)
+    if sys.platform == "darwin":
+        return path, original, original
+    content = original.decode("utf-8")
+    if sys.platform != "linux" or not _generated_unit_matches(content, data_dir):
+        raise ValueError("The existing service needs its normal owner before setup can stop it.")
+    section, header, policies = "", None, []
+    lines = content.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        value = line.strip()
+        if value.startswith("[") and value.endswith("]"):
+            section = value
+            if section == "[Service]":
+                header = index
+        elif section == "[Service]" and value.partition("=")[0].strip() == "KillMode":
+            policies.append(value.partition("=")[2].strip())
+        elif section == "[Service]" and value.partition("=")[0].strip() in {"ExecStop", "ExecStopPost", "KillSignal"}:
+            raise ValueError("The existing service has a custom shutdown policy; its owner must stop it.")
+    if policies == ["mixed"]:
+        return path, original, original
+    if policies or header is None or "\r" in content:
+        raise ValueError("The existing service has a custom shutdown policy; its owner must stop it.")
+    lines[header] = lines[header].rstrip("\n") + "\nKillMode=mixed\n"
+    return path, original, "".join(lines).encode("utf-8")
+
+
+def command(name: str, data_dir: Path | None = None, *, expected_registration_sha256: str | None = None) -> None:
+    checked = None
+    if expected_registration_sha256 is not None:
+        if name != "stop" or data_dir is None or sys.platform not in {"linux", "darwin"}:
+            raise ValueError("An exact registration stop requires its original POSIX data folder.")
+        checked = shutdown_registration(data_dir, expected_registration_sha256=expected_registration_sha256)
     if sys.platform == "win32":
         from . import windows_service
         return windows_service.command(name, data_dir)
     if sys.platform == "darwin":
-        if not managed_launchd():
+        if not (managed_launchd(data_dir) if data_dir is not None else managed_launchd()):
             raise RuntimeError("Amplifier Unified's generated launch agent is not installed.")
         uid = os.getuid()
         if name == "start":
@@ -428,6 +546,8 @@ def command(name: str, data_dir: Path | None = None) -> None:
             else:
                 _launchd_bootstrap(uid)
         elif name == "stop":
+            if checked is not None and registration(data_dir) != checked[:2]:
+                raise ValueError("The service changed before its stop; it was kept.")
             _launchd_bootout(uid)
         elif name == "restart":
             _launchd_bootout(uid)
@@ -442,10 +562,12 @@ def command(name: str, data_dir: Path | None = None) -> None:
         else:
             raise ValueError(f"Unknown service command: {name}")
         return
-    if not managed_unit():
+    if not (managed_unit(data_dir) if data_dir is not None else managed_unit()):
         raise RuntimeError("Amplifier Unified's generated service is not installed.")
     if name in {"start", "stop", "restart"}:
         prepare_managed_shutdown(data_dir)
+    if checked is not None and registration(data_dir) != (checked[0], checked[2]):
+        raise ValueError("The service changed while preparing its stop; no stop was issued.")
     if name == "start":
         _systemctl("start", UNIT_NAME)
     elif name == "stop":

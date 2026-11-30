@@ -15,6 +15,8 @@ from importlib import metadata
 import json
 import os
 from pathlib import Path
+
+from . import windows_consumer_paths as locations
 import re
 import subprocess
 import sys
@@ -101,8 +103,9 @@ def delivery_proof(home):
     from .windows_files import address, directory
     from .app_component_graph import digest, validate_graph
     home = address(home)
-    root = home.parent
-    if home != root / "app":
+    try:
+        root = locations.from_home(home)
+    except ValueError:
         return None
     root, receipt = installation(root)
     if receipt.get("kind") == "windows-consumer-packaged":
@@ -174,8 +177,16 @@ def environment(root, value):
             pass
         env[name] = str(root / suffix)
     env["AMPLIFIER_SOURCE_STORE"] = str(source_store(root))
+    if "paths" in value:
+        kept = locations.paths(root, value)
+        original = locations.identity(root, value)
+        # Preserve every declared root from the accepted task. In particular,
+        # the source store and provider state must not move on adoption.
+        env.update(original["launchRoots"])
+        env.update(AMPLIFIER_WEB_HOME=str(kept["home"]), AMPLIFIER_HOME=str(kept["shared"]),
+                   AMPLIFIER_SESSION_STATE_HOME=str(kept["ownership"]))
     from .host_dependencies import private_shell
-    shell = private_shell(root / "app")
+    shell = private_shell(locations.paths(root, value)["home"])
     env["PATH"] = os.pathsep.join([*([shell] if shell else []),
         str(Path(value["uv"]).parent), str(Path(value["git"]).parent),
         str(root / "tool-bin"), str(root / "tools/amplifier-unified/Scripts"),
@@ -284,7 +295,7 @@ async def _start(root, value, open_browser, progress):
         # is gone when this call returns. Existing material is never replaced.
         from . import windows_tls
         from .deployment import load_server_config
-        created.append(windows_tls.create_identity(root / "app", load_server_config(root / "app")))
+        created.append(windows_tls.create_identity(locations.home(root), load_server_config(locations.home(root))))
     # The start step and an uninstall never run at the same time: a start must
     # not register the app again while its folder is being deleted.
     with _one_at_a_time(root):
@@ -307,8 +318,8 @@ async def _start(root, value, open_browser, progress):
         # Never silently import a CA or tell a user to bypass a browser warning.
         from . import browser_entry
         from .deployment import load_server_config
-        config = load_server_config(root / "app")
-        urls, pin = browser_entry._owner_probe_targets(root / "app", config)
+        config = load_server_config(locations.home(root))
+        urls, pin = browser_entry._owner_probe_targets(locations.home(root), config)
         if pin is None:
             raise RuntimeError("The installation's private HTTPS identity is unavailable.")
         fresh = next((value for value in created if value is not None), None)
@@ -316,8 +327,8 @@ async def _start(root, value, open_browser, progress):
             return {**result, "browser": {"opened": False, "reason": "certificate-review-pending"}}
         # The normal owner entry controls browser authentication and trust
         # behavior. Do not print or expose its transient grant in this process.
-        if not await browser_opened((launcher, "--data-dir", root / "app",
-                                     "--workspace", root / "workspace"), env):
+        if not await browser_opened((launcher, "--data-dir", locations.home(root),
+                                     "--workspace", locations.paths(root)["workspace"]), env):
             # The caller says so, after the sign of this start is gone.
             return {**result, "browser": {"opened": False, "reason": "not-confirmed"}}
         return {**result, "browser": {"opened": True}}
@@ -563,9 +574,9 @@ def _record(root, operation, step, error, *, services=True):
         "detail": str(error)[:300],
         "where": [f"{Path(frame.filename).name}:{frame.name}:{frame.lineno}"
                   for frame in traceback.extract_tb(error.__traceback__)[-4:]]})
-    for folder in (root / "app" / "config" / "services", root) if services else (root,):
+    for folder in (locations.home(root) / "config" / "services", root) if services else (root,):
         try:
-            write_private(folder / RECORD, note, owned_root=root)
+            write_private(folder / RECORD, note, owned_root=locations.home(root) if folder != root else root)
             return True
         except (OSError, ValueError, RuntimeError):
             continue
@@ -581,8 +592,10 @@ def _trusted_root(root):
     setup's identity added nothing and is never touched here.
     """
     from . import windows_trust
+    if locations.home(root) != root / "app":
+        return None  # Adoption did not create or import the original identity.
     try:
-        return windows_trust.held_roots(root / "app") or None
+        return windows_trust.held_roots(locations.home(root)) or None
     except (OSError, ValueError, RuntimeError):
         return None
 
@@ -697,7 +710,7 @@ async def _uninstall(root):
                "Select No to change nothing now. Amplifier does not open until the removal has finished.") != "yes":
             return unchanged
         chosen = True
-    elif not unfinished and windows_uninstall.completed(root):
+    elif not unfinished and windows_uninstall.completed(root) and locations.home(root) == root / "app":
         # Only a folder that setup completed as an installation can be deleted.
         answer = ask(
             windows_uninstall.question,
@@ -724,6 +737,8 @@ async def _uninstall(root):
             # deleted files. This program does not know what is left, so it says only what it does.
             + ("This uninstall deletes none of your chats, settings, accounts or program files in this folder:\n"
                if unfinished else
+               "Your chats, settings and accounts stay in their original folders. The program files stay here:\n"
+               if locations.home(root) != root / "app" else
                "Your chats, settings, accounts and the program files stay in this folder:\n") + str(root)
             + _certificate_sentence(certificate, at_the_end=True),
             confirm=True):
@@ -741,7 +756,7 @@ async def _uninstall(root):
             return unchanged
         delete = True
     # A removal that did not finish stopped the app before it deleted anything.
-    working = None if resumed else await windows_working(root / "app")
+    working = None if resumed else await windows_working(locations.home(root))
     if working and not ask(
             owner_notice,
             ("Amplifier is working on a chat right now." if working == 1 else
@@ -771,13 +786,13 @@ async def _uninstall(root):
                     # Check and pin every entry first: a changed entry refuses before
                     # the app stops. Remove the entries only when the task is gone.
                     with shell.removal(root, progress=mark) as finish:
-                        uninstall(root / "app", progress=mark)
+                        uninstall(locations.home(root), progress=mark)
                         result = finish()
                 else:
-                    uninstall(root / "app", progress=mark)
+                    uninstall(locations.home(root), progress=mark)
                     result = {}
                 from .windows_cli_path import remove as remove_cli_path
-                remove_cli_path(root / "app")
+                remove_cli_path(locations.home(root))
         except Refused:
             raise  # Another window starts or removes this installation; nothing was changed.
         except (OSError, ValueError, RuntimeError, TimeoutError) as error:
@@ -860,6 +875,8 @@ async def _delete(root, certificate, *, resumed):
     """
     from . import windows_uninstall
     from .windows_service import uninstall
+    if locations.home(root) != root / "app":
+        raise ValueError("An adopted installation keeps its original data folders.")
     # `earlier`: a journal was in the folder before this uninstall wrote its own, so an earlier removal
     # began and files can already be deleted. `resumed` is what the folder showed before the questions.
     # Another window can begin a removal while a question waits, and this path does not look again
@@ -876,7 +893,7 @@ async def _delete(root, certificate, *, resumed):
     def remove():
         try:
             return windows_uninstall.remove(
-                root, progress=mark, stop=lambda: uninstall(root / "app", progress=mark),
+                root, progress=mark, stop=lambda: uninstall(locations.home(root), progress=mark),
                 certificate=lambda: _forget_root(certificate))
         except windows_uninstall.Busy as busy:
             raise Refused("busy", busy) from None
@@ -947,7 +964,7 @@ async def maintenance(root, operation):
             # here, and it needs none of the folders that `environment` checks.
             raise Refused("removing")
         if operation == "status":
-            result = await status(checked / "app")
+            result = await status(locations.home(checked))
             if sys.stdout is None:
                 entry = result.get("entry")
                 owner_notice(entry_notice("status", entry["name"], entry["retry"]) if entry
@@ -960,7 +977,7 @@ async def maintenance(root, operation):
             return await _uninstall(checked)
         if not owner_notice("Stop Amplifier's background app?", confirm=True):
             return {"ok": True, "cancelled": True}
-        await asyncio.to_thread(command, "stop", checked / "app")
+        await asyncio.to_thread(command, "stop", locations.home(checked))
         return {"ok": True, "operation": operation, "userDataRetained": True,
                 "installationFilesRetained": True}
     except Unfinished:
@@ -986,12 +1003,12 @@ def integrate(root):
     from .windows_files import address
     with _one_at_a_time(address(root)):
         root, value = installation(root)
-        if delivery_proof(root / "app") is None:
+        if delivery_proof(locations.home(root)) is None:
             raise ValueError("The consumer payload audit has not qualified this installation.")
         from .windows_consumer_shell import install
         result = install(root, value["version"])
         from .windows_cli_path import ensure
-        ensure(root / "app", setup=True)
+        ensure(locations.home(root), setup=True)
         return result
 
 

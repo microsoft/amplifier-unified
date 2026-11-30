@@ -14,6 +14,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+
+from . import windows_consumer_paths as locations
 import re
 import subprocess
 import sys
@@ -504,7 +506,7 @@ def install(root, version):
             # installation's shortcut.
             owned.publish_private(name, b"")
             with shell_link() as link:
-                link.create(path, python, args, root / "workspace")
+                link.create(path, python, args, locations.paths(root)["workspace"])
                 if link.read(path) != (str(python), args):
                     raise ValueError("The actual shortcut binding differs from its intended entry.")
             row["links"][name] = hashlib.sha256(owned.read_private(name, limit=65536)).hexdigest()

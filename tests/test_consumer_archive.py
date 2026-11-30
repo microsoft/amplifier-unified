@@ -1,0 +1,78 @@
+"""The same sealed artifact feeds standalone updates and desktop composition."""
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import zipfile
+
+import pytest
+
+from test_consumer_desktop_packaging import make_inputs, desktop
+
+spec = importlib.util.spec_from_file_location(
+    "consumer_archive", Path(__file__).resolve().parents[1] / "scripts/package_consumer_archive.py")
+archive = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(archive)
+
+
+def seal(tmp_path, args, output="release"):
+    return archive.seal(tmp_path / "standalone-host", tmp_path / output,
+                        expected_sha256=args["expected_host_sha256"], target=args["target"])
+
+
+@pytest.mark.parametrize("target", ["linux-aarch64", "darwin-aarch64", "windows-x86_64"])
+def test_sealed_release_manifest_and_checksums_match_normal_updater_names(tmp_path, target):
+    args = make_inputs(tmp_path, target)
+    result = seal(tmp_path, args)
+    assert result['source'] == result['revision'] == 'b' * 40
+    name = f"amplifier-unified-0.134.0-{target}"
+    assert Path(result["archive"]).name == name + ".zip"
+    assert Path(result["manifest"]).name == name + ".manifest.json"
+    assert Path(result["manifest"]).read_bytes() == (tmp_path / "standalone-host/bundle.json").read_bytes()
+    for line in (tmp_path / "release/SHA256SUMS").read_text().splitlines():
+        digest, filename = line.split("  ")
+        assert hashlib.sha256((tmp_path / "release" / filename).read_bytes()).hexdigest() == digest
+    assert sorted(p.name for p in (tmp_path / "release").iterdir()) == ["SHA256SUMS", name + ".manifest.json", name + ".zip"]
+    with zipfile.ZipFile(result["archive"]) as package:
+        assert package.testzip() is None
+
+
+def test_one_canonical_archive_is_reused_by_desktop_byte_for_byte(tmp_path):
+    args = make_inputs(tmp_path)
+    result = seal(tmp_path, args)
+    args.update(host_archive=Path(result["archive"]), expected_archive_sha256=result["sha256"])
+    composed = desktop.compose(**args)
+    assert (args["output"] / composed["host"]["path"]).read_bytes() == Path(result["archive"]).read_bytes()
+
+
+def test_archive_does_not_change_with_input_timestamps(tmp_path):
+    args = make_inputs(tmp_path)
+    first = seal(tmp_path, args)
+    for path in (tmp_path / "standalone-host").rglob("*"):
+        if path.is_file():
+            os.utime(path, (900000000, 900000000))
+    second = seal(tmp_path, args, "second")
+    assert first["sha256"] == second["sha256"]
+
+
+def test_changed_source_bytes_during_archive_are_refused_and_stage_removed(tmp_path, monkeypatch):
+    args = make_inputs(tmp_path)
+    original = zipfile.ZipFile.open
+    def changed(package, name, mode="r", *a, **kw):
+        if mode == "w" and name.filename == "app/host.txt":
+            (tmp_path / "standalone-host/app/host.txt").write_bytes(b"changed during archive")
+        return original(package, name, mode, *a, **kw)
+    monkeypatch.setattr(zipfile.ZipFile, "open", changed)
+    with pytest.raises(ValueError):
+        seal(tmp_path, args)
+    assert not (tmp_path / "release").exists()
+    assert not list(tmp_path.glob(".consumer-archive-*"))
+
+
+def test_existing_release_output_is_preserved(tmp_path):
+    args = make_inputs(tmp_path)
+    result = seal(tmp_path, args)
+    before = Path(result["archive"]).read_bytes()
+    with pytest.raises(ValueError, match="new directory"):
+        seal(tmp_path, args)
+    assert Path(result["archive"]).read_bytes() == before

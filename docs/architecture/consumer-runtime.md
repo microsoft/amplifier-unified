@@ -65,8 +65,10 @@ and credentials are never replaced. A missing/unready retained worker refuses th
 handoff; it does not clear a component generation to select the default Work graph.
 Original program files and task/receipt bytes remain for failure recovery. Recovery
 requires the exact original Setup selection and a stopped matching task, and does
-not automatically retry the upgrade or start a chat. Arbitrary uv installations
-are outside this Setup handoff contract.
+not automatically retry the upgrade or start a chat. Recognized script-installed
+services use the separate [same-system adoption path](../design/consumer-installation.md),
+which retains their external data roots and validates the original service owner.
+Arbitrary unbound uv folders are not installation discovery inputs.
 
 Release acceptance must include an actual native legacy Setup installation with a
 retained component generation/custom source choice, offline startup after handoff,
@@ -100,6 +102,21 @@ run selections have the same three identity fields. The update handoff consumes
 only successful allowlisted original artifacts; it does not build or sign anything.
 The Mac `signedHost` is from `signed-host-candidate.yml`, not a fresh setup producer.
 
+To deliver a Mac installer as well, add an optional `setup` to that host row:
+`{"runId":"…","source":"<Mac commit>","attempt":1,"composerSource":"<Unified commit>"}`.
+It selects a successful original `host-setup-candidate.yml` run, or its
+`full-candidate.yml` wrapper, and the `amplifier-unified-host-setup-<target>` artifact.
+The same publisher includes its unchanged versioned Setup ZIP and DMG with the
+original candidate and notary records. It checks the native/composer identities
+and the exact signed runtime inside the ZIP. Recovery-only packages cannot serve
+as Setup. Omitting `setup` preserves runtime-only delivery for existing installs.
+
+Apple submission hashes precede stapling; they are retained as submission proof,
+while the successful producer's candidate record binds the final ZIP/DMG bytes.
+The producer's `nativeInstallerInteractionTested` scope stays explicit in the
+delivery record. A signed package is not evidence of a fresh or existing-home GUI
+installation; the installation owner supplies that acceptance separately.
+
 Preparation reuses the exact original wheel, source archive and host-resolution
 files; it installs and verifies those recorded host dependencies without refreshing
 them. These same recorded selections constrain shared dependencies in the runtime
@@ -110,6 +127,24 @@ adds the signed original payload and its finite input/signing evidence. The norm
 publisher revalidates that handoff and appends native hashes after recreating the
 package checksum base, before any tag or publication mutation. The existing Windows
 consumer path and previous-updater package checks remain in the same workflow.
+
+The maintained native builder also qualifies the complete installed graph. It
+compares the private interpreter's package/import probe and observed identities
+with the final resolver lock, materializer wheel receipts and sealed wheel
+inventory, including every Work-only module. This is independent of the smaller
+ordinary host and runtime test environments. Shared Git commits must still agree;
+absent rows and editable runtime rows without Git identity are recorded as such,
+not counted as tests of those commits. The publisher retains and rechecks the
+original lock, materialization record, wheel receipts and manifest. Native install,
+offline first chat and real-provider acceptance remain separate results. Earlier
+omission exceptions retain their original scope; they are not upgraded to passes.
+
+For Mac, the signed producer supplies its own final `candidate.json` and locked
+materialized inputs. The handoff qualifies that signed payload and retains its
+probe, manifest and inputs. Its complete package versions and source pins must
+match the unsigned candidate; rebuilt Git/source wheels need not have identical
+bytes across the two producers. Within each producer the wheel hashes remain
+exact, and publication rechecks the final signed manifest against its own probe.
 
 A published update is not proof that an existing Mac has adopted it. Installed
 acceptance still uses the retained bootstrap and ordinary safe update owner, then

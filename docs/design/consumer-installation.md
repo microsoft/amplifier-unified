@@ -1,0 +1,97 @@
+# Installing Amplifier and retaining an existing installation
+
+Setup installs a complete, selected application payload. The runtime, host,
+included conversation modules and required dependencies arrive together; a
+consumer must not need a package registry connection to assemble them. Provider
+traffic remains necessary for an actual model response. Custom dependencies keep
+their own preparation policy and are not silently replaced by the included Work
+configuration.
+
+Fresh installation and migration are separate acceptance cases. A current
+installation successfully updating itself does not establish either case. Native
+Windows, macOS, Linux and WSL need their own evidence. WSL uses the matching Linux
+payload inside the selected distribution; it never adopts a Windows-native task
+or moves history between operating systems.
+
+## Find the existing owner before changing anything
+
+`consumer_setup_discovery` reads only the current account's canonical generated
+LaunchAgent or systemd service. It validates its command, environment, writable
+roots, launcher/bootstrap and current application selection. Discovery returns an
+opaque witness, not editable source-folder instructions. Preparation repeats that
+discovery and rejects a changed witness. Windows uses its native Task Scheduler,
+private-file and process-identity owners in `windows_consumer_adoption`.
+
+The outcomes are fresh, script, consumer or blocked. A completed consumer
+installation uses its existing updater. Ambiguous/custom registrations, foreign
+roots, changed launchers and unavailable service managers remain visible refusals.
+Neither a plausible folder name nor an executable found on Setup's PATH proves
+ownership. Discovery alone never claims a healthy server or starts one.
+
+For a recognized script installation, software goes into a separate private
+folder. The existing app, shared configuration, session-ownership and workspace
+roots remain in place. Saved chats, native identities, credentials, TLS/sign-in
+identity, origins, ports, component choices, held input and Stop revisions keep
+their original owners. No database restore is used to roll back software.
+
+## Prepare, activate and recover
+
+The shared native/Linux entry is `python -B -I -m
+amplifier_web.consumer_setup --request FILE`. It accepts bounded JSON with
+`schemaVersion: 1` and an explicit action:
+
+* `discover` takes `destination` and returns an opaque `selection`.
+* `prepare` takes that exact selection plus `archive`, `destination`, `delivery`,
+  `revision`, `version`, `target` and optional `startup`/`port`. An existing
+  installation retains its port. Missing destination parents are created privately
+  only after discovery is revalidated.
+* `activate`, `observe`, `start` and `rollback` take the saved
+  `operation: {id, root}`. Returned results retain that correlation.
+
+`consumer-setup-operation.json` records intent before effects. Preparation stages
+and qualifies exact payload bytes, retained conversation runtime compatibility,
+and bounded private rollback evidence. It starts no host. Activation rechecks
+saved work/configuration and original service identity, acquires the existing
+repair/native writer/pointer locks, and replaces only the software binding and
+service registration. An uncertain manager result is observed, never repeated.
+
+For a recognized idle script host, the explicit Update action records its pause
+intent and asks the original service's normal stop owner to shut it down. That
+owner fences host admission and preserves durable work. Setup checks the exact
+registration and saved state before the call, then confirms stopped state and
+absence of live worker leases before replacement. Discovery never stops a host.
+New or active work, configuration, Stop or queue changes refuse the old
+preparation. A known pre-effect refusal reports `waiting` and `canActivate: true`;
+Continue rechecks the original operation. An uncertain stop or a process lost
+during preparation/activation/start is unknown, with no automatic replay after
+reopening Setup.
+
+An omitted startup choice during migration preserves the discovery observation:
+an already stopped host stays stopped. A successful no-start migration is
+`installed`, not `ready`. Setup can offer **Start Amplifier** as a separate explicit
+action through the verified installed launcher's ordinary service owner. Passive
+discovery and progress checks never start it. Existing service registration and
+environment are preserved on Start rather than rebuilt from Setup's PATH.
+
+Ready requires the installed owner's authenticated health and matching identity;
+service registration or an HTTP response alone is insufficient. Browser trust and
+an actual model response are separate checks. Rollback preserves later work and
+restores only exact unchanged old bindings while stopped. It never restores an old
+database or starts either version implicitly.
+
+## Acceptance and independent publication
+
+Each platform records the exact application/producer revisions and original
+payload hashes. Required journeys are a fresh install and a real prior public
+script install followed by Setup, with a retained synthetic chat, held input,
+Stop/configuration/TLS checks, a successful explicit model turn and the normal
+update path. A fixture-shaped old folder is not evidence of script migration.
+Actual installer UI and real-provider checks remain distinct from synthetic
+native fixtures. Preserve failed attempts and cleanup outcomes.
+
+Publish each qualified platform independently under the ordinary
+[delivery policy](../architecture/consumer-runtime.md#publish-platforms-independently).
+The public package, platform payload, installer UI, installed update and model
+proofs have separate receipts. Complete sealed graph qualification covers included
+Work modules; missing rows are not accepted as tests. Do not relabel published
+assets or make another platform's readiness an incidental publication gate.
