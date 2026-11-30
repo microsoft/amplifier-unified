@@ -494,5 +494,6 @@ async def test_standard_acp_frames_observed_usage_across_resume(host):
     assert 'result' in resumed
     assert await turn(peer, 2, .02) == {'amount': .03, 'currency': 'USD'}
     assert await turn(peer, 3, .01, cancel=True) == {'amount': .04, 'currency': 'USD'}
-    assert await turn(peer, 4, .01, fail=True) == {'amount': .05, 'currency': 'USD'}
+    assert await turn(peer, 4, None) is None
+    assert await turn(peer, 5, .01, fail=True) is None
     await peer.socket.close()
