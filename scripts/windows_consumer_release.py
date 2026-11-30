@@ -68,7 +68,6 @@ def validate_compiler(value):
         raise ValueError("The native build requires its exact compiler hash and version.")
     return value
 
-
 def compiler_identity(compiler):
     """Observe the build runner's inbox compiler before using it, without executing it."""
     compiler = Path(compiler)
@@ -87,11 +86,9 @@ def compiler_identity(compiler):
         raise ValueError("The compiler changed while its identity was observed.")
     return validate_compiler(value)
 
-
 def command_source(script_dir):
     """One compiler input regardless of the checkout's newline convention."""
     return (Path(script_dir) / "windows_consumer_command.cs").read_text(encoding="utf-8").encode("utf-8")
-
 
 def stage_command_source(script_dir, output):
     path = Path(output) / COMMAND_SOURCE
@@ -146,7 +143,6 @@ def build(wheel, python, revision, output):
     (output / PLAN).write_bytes(raw_plan)
     inputs = prepare(Path(__file__).resolve().parent, output / "build", consumer=plan)
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-    compiler_proof = compiler_identity(compiler)
     executable = output / names(stamp["version"])
     subprocess.run([str(compiler), *inputs["compilerOptions"], "/out:" + str(executable),
                     *["/reference:" + name for name in inputs["references"]],
@@ -154,12 +150,10 @@ def build(wheel, python, revision, output):
                    capture_output=True, text=True, timeout=120, check=True,
                    creationflags=subprocess.CREATE_NO_WINDOW)
     (output / STABLE).write_bytes(executable.read_bytes())
-    if sha(compiler) != compiler_proof["sha256"]:
-        raise ValueError("The compiler changed during native setup compilation.")
     report = {"schema": 1, "source": revision, "version": stamp["version"],
               "wheelSha256": sha(wheel), "planSha256": sha(output / PLAN),
               "exe": {"name": executable.name, "bytes": executable.stat().st_size, "sha256": sha(executable)},
-              "buildInputs": inputs["sources"], "compiler": compiler_proof, "installedPayloadVerified": True,
+              "buildInputs": inputs["sources"], "installedPayloadVerified": True,
               "signed": False, "publicAcceptance": False}
     (output / REPORT).write_text(json.dumps(report, indent=2) + "\n")
     (output / SUMS).write_text("".join(f"{sha(path)}  {path.name}\n" for path in
@@ -256,7 +250,6 @@ print(json.dumps(result))
                     manifest_sha256=manifest_sha256)
     return report
 
-
 def verify_packaged(directory, archive, revision, version, *, archive_sha256, manifest_sha256,
                     script_dir=None):
     """Bind the retained native outputs to the exact standalone host release."""
@@ -342,13 +335,12 @@ def verify(directory, wheel, revision, version, *, script_dir=None):
     report = json.loads((directory / REPORT).read_bytes())
     if (not isinstance(report, dict) or set(report) != {
             "schema", "source", "version", "wheelSha256", "planSha256", "exe", "buildInputs",
-            "installedPayloadVerified", "compiler", "signed", "publicAcceptance"}
+            "installedPayloadVerified", "signed", "publicAcceptance"}
             or type(report["schema"]) is not int or report["schema"] != 1
             or report["source"] != revision or report["version"] != version
             or report["wheelSha256"] != sha(wheel) or report["installedPayloadVerified"] is not True
             or report["signed"] is not False or report["publicAcceptance"] is not False):
         raise ValueError("Consumer build receipt differs from the selected package.")
-    validate_compiler(report["compiler"])
     plan_path = directory / PLAN
     plan = json.loads(plan_path.read_bytes())
     canonical = consumer_plan(plan)

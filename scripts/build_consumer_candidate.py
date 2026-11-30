@@ -28,6 +28,36 @@ from package_consumer_archive import seal
 from package_consumer_host import application_source, build, digest, native_target, read_wheel, worker_declaration
 
 
+WINDOWS_PRODUCER_SCRIPTS = (
+    'install.ps1', 'windows_bootstrap_native.py', 'windows_bootstrap_native.cs',
+    'windows_bootstrap_capsule.py', 'windows_private_git.py',
+    'windows_consumer_release.py', 'windows_consumer_command.cs', 'scan_windows_consumer.py',
+)
+
+
+def retain_windows_producer_scripts(output):
+    """Retain the selected compiler inputs, distinct from application source."""
+    source = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
+    rows, contents = [], {}
+    for name in WINDOWS_PRODUCER_SCRIPTS:
+        relative = 'scripts/' + name
+        raw = subprocess.check_output(['git', '-C', str(ROOT), 'show', source + ':' + relative])
+        path = ROOT / relative
+        if path.is_symlink() or path.read_bytes().replace(b'\r\n', b'\n') != raw.replace(b'\r\n', b'\n'):
+            raise ValueError('Windows compiler input differs from its selected producer source')
+        blob = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', source + ':' + relative], text=True).strip()
+        contents[name] = raw
+        rows.append({'path': relative, 'file': name, 'gitBlob': blob,
+                     'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()})
+    destination = Path(output) / 'producer-scripts'
+    destination.mkdir()
+    for name, raw in contents.items():
+        (destination / name).write_bytes(raw)
+    receipt = {'schema': 1, 'source': source, 'directory': 'producer-scripts', 'files': rows}
+    (Path(output) / 'producer-scripts.json').write_text(json.dumps(receipt, indent=2) + '\n')
+    return receipt
+
+
 def qualified_host_inputs(folder):
     from amplifier_web.app_component_graph import digest as graph_digest, requirements, validate_graph
     folder = Path(folder)
@@ -228,6 +258,7 @@ def candidate(*, distributions, host_resolution, source, output, frozen_sources=
                 archive_sha256=sealed['sha256'], manifest_sha256=sealed['manifestSha256'],
                 target=target, cache=output / 'python-cache')
     if target == 'windows-x86_64':
+        retain_windows_producer_scripts(output)
         command = [collector, '-B', '-I', ROOT / 'scripts/windows_consumer_release.py', 'build-packaged',
                    '--host-archive', sealed['archive'], '--archive-sha256', sealed['sha256'],
                    '--manifest-sha256', sealed['manifestSha256'], '--version', sealed['version'],

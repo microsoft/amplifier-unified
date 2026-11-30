@@ -338,6 +338,8 @@ jobs:
           path: |
             ${{ runner.temp }}/native-consumer/archive
             ${{ runner.temp }}/native-consumer/windows-setup
+            ${{ runner.temp }}/native-consumer/producer-scripts
+            ${{ runner.temp }}/native-consumer/producer-scripts.json
             ${{ runner.temp }}/native-consumer/linux-setup
             ${{ runner.temp }}/native-consumer/candidate.json
             ${{ runner.temp }}/native-consumer/producer-inputs.json

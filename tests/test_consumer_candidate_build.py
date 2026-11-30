@@ -16,6 +16,42 @@ candidate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(candidate)
 
 
+@pytest.mark.parametrize('change', ['none', 'crlf', 'modified'])
+def test_retained_windows_compiler_inputs_bind_exact_git_source(tmp_path, monkeypatch, change):
+    root = tmp_path / 'producer'
+    (root / 'scripts').mkdir(parents=True)
+    for name in candidate.WINDOWS_PRODUCER_SCRIPTS:
+        (root / 'scripts' / name).write_bytes((name + '\noriginal\n').encode())
+    subprocess.run(['git', 'init', '-q', str(root)], check=True)
+    subprocess.run(['git', '-C', str(root), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(root), '-c', 'user.name=Test', '-c',
+                    'user.email=test@example.invalid', 'commit', '-qm', 'Compiler inputs'], check=True)
+    source = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
+    selected = root / 'scripts' / candidate.WINDOWS_PRODUCER_SCRIPTS[0]
+    original = selected.read_bytes()
+    if change == 'crlf':
+        selected.write_bytes(original.replace(b'\n', b'\r\n'))
+    elif change == 'modified':
+        selected.write_bytes(original + b'changed')
+    monkeypatch.setattr(candidate, 'ROOT', root)
+    output = tmp_path / 'output'
+    output.mkdir()
+    if change == 'modified':
+        with pytest.raises(ValueError, match='selected producer'):
+            candidate.retain_windows_producer_scripts(output)
+        assert not (output / 'producer-scripts').exists()
+        return
+    receipt = candidate.retain_windows_producer_scripts(output)
+    assert receipt['source'] == source
+    for row in receipt['files']:
+        raw = subprocess.check_output(['git', '-C', str(root), 'show', source + ':' + row['path']])
+        assert (output / 'producer-scripts' / row['file']).read_bytes() == raw
+        assert row['sha256'] == hashlib.sha256(raw).hexdigest()
+        assert row['bytes'] == len(raw)
+    with pytest.raises(FileExistsError):
+        candidate.retain_windows_producer_scripts(output)
+
+
 def host_receipt(tmp_path):
     from amplifier_web.app_component_graph import digest, requirements
     graph = [{'name': 'example-host', 'version': '1.0', 'url': 'https://github.com/microsoft/example', 'revision': 'a' * 40}]
