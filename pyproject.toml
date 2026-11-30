@@ -1,6 +1,6 @@
 [project]
 name = "amplifier-unified"
-version = "0.137.7"
+version = "0.138.0"
 description = "A local voice-first Amplifier workspace with a shared user and agent interface"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -188,7 +188,7 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 
 [tool.amplifier.release]
-# Include the Mac update and complete Windows Setup from their native producers.
+# Publish each complete platform installer only after its own qualification.
 native_delivery = true
-native_targets = ["darwin-aarch64", "windows-x86_64"]
+native_targets = ["darwin-aarch64", "darwin-x86_64", "windows-x86_64", "linux-aarch64", "linux-x86_64"]
 independent_platforms = true
