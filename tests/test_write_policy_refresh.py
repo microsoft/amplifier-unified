@@ -49,8 +49,9 @@ async def mount(workspace, plan, *, policy=None, session_id='root', coordinator=
 
 
 async def root(workspace, *, engine='function', file_config=None, patch_config=None,
-               session_id='root', coordinator=None, agents=None):
+               session_id='root', coordinator=None, agents=None, access_mode='ask'):
     config = read_config(workspace, session_id=session_id)
+    config.access_mode = access_mode
     declarations = SimpleNamespace(tools=[
         {'module': 'tool-filesystem', 'config': file_config or {}},
         {'module': 'tool-apply-patch', 'config': {'engine': engine, **(patch_config or {})}}],
@@ -62,6 +63,24 @@ async def root(workspace, *, engine='function', file_config=None, patch_config=N
     policy = install(coordinator, source, session_id, current=lambda: True)
     await install_file_source_guard(coordinator, workspace / 'locks')
     return coordinator, tools, policy
+
+
+async def test_full_access_writer_refresh_preserves_source_conflict_checks(tmp_path):
+    # Full access widens the file policy, but never bypasses source validation.
+    _, tools, _ = await root(tmp_path,
+        file_config={'allowed_write_paths': []}, access_mode='full')
+    target = tmp_path / 'trial.txt'
+    first = await tools['write_file'].execute({'file_path': str(target), 'content': 'café 日本語\n'})
+    assert first.success, first.error
+    assert target.read_text(encoding='utf-8') == 'café 日本語\n'
+    target.write_text('external edit\n', encoding='utf-8')
+    refused = await tools['write_file'].execute({'file_path': str(target), 'content': 'stale overwrite'})
+    assert not refused.success
+    assert refused.error['code'] == 'file_source_stale' and refused.error['effect'] == 'none'
+    assert target.read_text(encoding='utf-8') == 'external edit\n'
+    assert (await tools['read_file'].execute({'file_path': str(target)})).success
+    assert (await tools['write_file'].execute({'file_path': str(target), 'content': 'reconciled\n'})).success
+    assert target.read_text(encoding='utf-8') == 'reconciled\n'
 
 
 def create(path, engine='function'):

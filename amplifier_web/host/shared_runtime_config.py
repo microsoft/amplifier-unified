@@ -12,7 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
-from types import SimpleNamespace
+from amplifier_foundation import Bundle
 
 from .config import HostConfig, _load_keys, app_home, configure_skill_cache, expand_environment
 from .session import _apply_settings
@@ -79,8 +79,8 @@ def resolve_config(config, *, workspace, session_id):
         # override merely because the corresponding shared setting is absent.
         for key in ("default_matrix", "overrides", "custom_routing_dirs"):
             hook.get("config", {}).pop(key, None)
-    model = SimpleNamespace(providers=[], tools=[], session={}, agents={},
-                            hooks=existing or [{"module": "hooks-routing", "source": ROUTING_SOURCE}])
+    model = Bundle(name="shared-model-settings",
+                   hooks=existing or [{"module": "hooks-routing", "source": ROUTING_SOURCE}])
     _apply_settings(model, host)
     model.providers = [row for row in model.providers if row_id(row) not in dedicated]
     if not model.providers:

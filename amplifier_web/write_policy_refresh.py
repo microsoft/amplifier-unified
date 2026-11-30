@@ -106,13 +106,14 @@ class WritePolicySource:
 
     def build_selected(self, selected):
         """Compose an already selected dependency without projecting it again."""
+        from amplifier_foundation import Bundle
         from .host.session import _apply_host_policy, _apply_settings
         from .host.config import runtime_settings
         # Project before relocation/copying: the same selected dependency is
         # checked by refresh. Never compose new providers, hooks or credentials.
         selected = runtime_settings(selected, self.config.home, self.config.registry_home)
-        bundle = SimpleNamespace(tools=copy.deepcopy(self.tools), agents=copy.deepcopy(self.agents),
-                                 providers=[], hooks=[], session={})
+        bundle = Bundle(name="live-write-policy", tools=copy.deepcopy(self.tools),
+                        agents=copy.deepcopy(self.agents))
         config = SimpleNamespace(workspace=self.config.workspace, settings=selected,
                                  providers=[], module_sources={}, access_mode=self.config.access_mode)
         if not self.snapshot:
