@@ -158,7 +158,7 @@ def test_required_darwin_update_cannot_fall_back_to_a_wheel_only_release(tmp_pat
         handoff.selection(json.dumps(value), root=root, version=VERSION, source=SOURCE)
 
 
-@pytest.mark.parametrize('target', ['linux-aarch64', 'windows-x86_64', 'windows-aarch64'])
+@pytest.mark.parametrize('target', ['linux-aarch64', 'windows-aarch64'])
 def test_runtime_update_policy_does_not_declare_an_unimplemented_native_target(tmp_path, target):
     root = policy(tmp_path / 'source', [target])
     with pytest.raises(ValueError):
@@ -290,7 +290,8 @@ def test_workflow_reuses_originals_and_checks_package_receipts_before_native_ass
     assert inputs['prepare_only']['type'] == 'boolean' and inputs['prepare_only']['default'] == 'false'
     jobs = workflow['jobs']
     assert set(jobs) == {'prepare', 'windows-consumer', 'release'}
-    assert jobs['windows-consumer']['if'] == jobs['release']['if'] == 'inputs.prepare_only != true'
+    assert jobs['windows-consumer']['if'] == "inputs.prepare_only != true && needs.prepare.outputs.windows_complete != 'true'"
+    assert jobs['release']['if'] == "always() && inputs.prepare_only != true && needs.prepare.result == 'success' && (needs.windows-consumer.result == 'success' || needs.prepare.outputs.windows_complete == 'true')"
     assert jobs['prepare']['permissions'] == {'contents': 'read', 'actions': 'read'}
     prepare = jobs['prepare']['steps']
     original = next(step for step in prepare if step.get('id') == 'native-inputs')

@@ -39,6 +39,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       candidate: ${{ steps.candidate.outputs.candidate }}
       native: ${{ steps.native-inputs.outputs.enabled }}
+      windows_complete: ${{ steps.native-inputs.outputs.windows_complete }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -294,7 +295,7 @@ jobs:
           path: ${{ runner.temp }}/host-resolution
           if-no-files-found: ignore
   windows-consumer:
-    if: inputs.prepare_only != true
+    if: inputs.prepare_only != true && needs.prepare.outputs.windows_complete != 'true'
     needs: prepare
     runs-on: windows-latest
     timeout-minutes: 15
@@ -362,7 +363,7 @@ jobs:
             windows-consumer/WINDOWS_SHA256SUMS
           if-no-files-found: ignore
   release:
-    if: inputs.prepare_only != true
+    if: always() && inputs.prepare_only != true && needs.prepare.result == 'success' && (needs.windows-consumer.result == 'success' || needs.prepare.outputs.windows_complete == 'true')
     needs: [prepare, windows-consumer]
     runs-on: ubuntu-latest
     permissions:
@@ -411,11 +412,11 @@ jobs:
           GH_TOKEN: ${{ secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_REVISION: ${{ needs.prepare.outputs.revision }}
-        run: python scripts/consumer_release_handoff.py assets --version "$RELEASE_VERSION" --source "$RELEASE_REVISION" --work "$RUNNER_TEMP/native-assets" --application-proof "$RUNNER_TEMP/native-application/handoff.json" --evidence "$RUNNER_TEMP/host-resolution"
+        run: python scripts/consumer_release_handoff.py assets --version "$RELEASE_VERSION" --source "$RELEASE_REVISION" --work "$RUNNER_TEMP/native-assets" --application-proof "$RUNNER_TEMP/native-application/handoff.json" --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --receipts "$RUNNER_TEMP/qualification"
       # The package receipt owns exactly wheel/sdist/SHA256SUMS. Preserve that
       # exact-file check before adding separately verified Windows assets.
       - name: Retrieve original consumer build when selected source supports it
-        if: hashFiles('scripts/windows_consumer_release.py') != ''
+        if: hashFiles('scripts/windows_consumer_release.py') != '' && needs.prepare.outputs.windows_complete != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: windows-consumer
@@ -423,7 +424,7 @@ jobs:
       # The original native host graph constrains shared selections without
       # installing Linux-only packages on Windows. The actual plan is still checked.
       - name: Require this run's qualified Git commits in the Windows consumer plan
-        if: hashFiles('scripts/windows_consumer_release.py') != ''
+        if: hashFiles('scripts/windows_consumer_release.py') != '' && needs.prepare.outputs.windows_complete != 'true'
         run: python "$RUNNER_TEMP/release-tools/release_qualification.py" verify-consumer --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --plan dist/windows-consumer-plan.json --receipts "$RUNNER_TEMP/qualification"
       - name: Publish immutable tag and release
         env:

@@ -6,6 +6,7 @@ The selected release still runs its ordinary package and runtime qualification.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -31,8 +32,17 @@ SOURCE = re.compile(r'[a-f0-9]{40}')
 MAX_JSON = 1024 * 1024
 MAX_ARTIFACT = 16 * 1024**3
 # This handoff updates an existing native Mac bootstrap; it does not install one.
-DELIVERY_TARGETS = frozenset({'darwin-aarch64', 'darwin-x86_64'})
+DELIVERY_TARGETS = frozenset({'darwin-aarch64', 'darwin-x86_64', 'windows-x86_64'})
 HOST_FILES = ('resolution.json', 'qualified-overrides.txt', 'development.lock')
+WINDOWS_SOURCES = ('install.ps1', 'windows_bootstrap_native.cs', 'windows_consumer_command.cs',
+                   'windows_bootstrap_capsule.py', 'windows_private_git.py', 'windows_bootstrap_native.py',
+                   'windows_consumer_release.py', 'scan_windows_consumer.py')
+WINDOWS_SOURCE_DIR = '.windows-producer-scripts'
+
+
+def windows_names(version):
+    return (f'AmplifierUnifiedSetup-{version}-windows-x64.exe', 'AmplifierUnifiedSetup-windows-x64.exe',
+            'windows-consumer-plan.json', 'windows-consumer-release.json', 'WINDOWS_SHA256SUMS')
 
 
 def load(path):
@@ -148,6 +158,23 @@ def extract_artifact(archive, destination):
 
 
 class Github:
+    def source_files(self, chosen, destination):
+        """Retain only compiler inputs from the already selected producer commit."""
+        destination.mkdir()
+        files = {}
+        for name in WINDOWS_SOURCES:
+            item = self.json(f'repos/{UNIFIED}/contents/scripts/{name}?ref={chosen["source"]}')
+            if (item.get('path') != 'scripts/' + name or item.get('encoding') != 'base64'
+                    or type(item.get('size')) is not int or not 0 < item['size'] <= MAX_JSON):
+                raise ValueError('Expected bounded original Windows compiler source')
+            raw = base64.b64decode(item['content'])
+            git_sha = hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()
+            if len(raw) != item['size'] or item.get('sha') != git_sha:
+                raise ValueError('Original Windows compiler source changed')
+            (destination / name).write_bytes(raw)
+            files[name] = {'gitSha': git_sha, 'sha256': sha(destination / name)}
+        return {'repository': UNIFIED, 'source': chosen['source'], 'files': files}
+
     def json(self, endpoint):
         return json.loads(subprocess.check_output(['gh', 'api', endpoint], text=True))
 
@@ -289,7 +316,7 @@ def verify_delivery(dist, receipt, *, root):
     from consumer_release_assets import selected_rows
     rows = selected_rows(receipt, receipt['version'], receipt['source'])
     if any(row['target'] not in DELIVERY_TARGETS for row in rows):
-        raise ValueError('This handoff supports only existing native Mac installations')
+        raise ValueError('This handoff has no qualified native delivery for that target')
     if not required_targets(root).issubset({row['target'] for row in rows}):
         raise ValueError('Native delivery is missing required runtime update targets')
     delivery = receipt.get('nativeDelivery', {})
@@ -310,9 +337,13 @@ def verify_delivery(dist, receipt, *, root):
     producers = delivery.get('producers', [])
     if len(producers) != len(rows) or {p.get('target') for p in producers} != {r['target'] for r in rows}:
         raise ValueError('Native producer evidence differs from selected update targets')
-    expected = {f'amplifier-unified-{version}-{row["target"]}.{suffix}': (row['target'], kind)
-                for row in rows for suffix, kind in [('signing.json', 'mac-host-receipt'),
-                                                     ('notary.json', 'mac-host-notary')]}
+    expected = {}
+    for row in rows:
+        if row['target'] == 'windows-x86_64':
+            expected.update({name: (row['target'], 'windows-setup') for name in windows_names(version)})
+        else:
+            expected.update({f'amplifier-unified-{version}-{row["target"]}.{suffix}': (row['target'], kind)
+                             for suffix, kind in [('signing.json', 'mac-host-receipt'), ('notary.json', 'mac-host-notary')]})
     files, seen = [], set()
     for asset in delivery.get('assets', []):
         name = asset.get('name', '')
@@ -325,10 +356,14 @@ def verify_delivery(dist, receipt, *, root):
         raise ValueError('Native update requires original signing and notarization receipts')
     for row in rows:
         proof = next(p for p in producers if p['target'] == row['target'])
-        for key, repo, artifact, workflow in (
+        owners = [
             ('host', UNIFIED, 'consumer-host-' + row['target'], 'consumer-host-candidates.yml'),
-            ('frozen', UNIFIED, 'consumer-frozen-sources', 'consumer-host-candidates.yml'),
-            ('signedHost', MAC, 'amplifier-unified-signed-host-' + row['target'], 'signed-host-candidate.yml')):
+            ('frozen', UNIFIED, 'consumer-frozen-sources', 'consumer-host-candidates.yml')]
+        if row['target'].startswith('darwin-'):
+            owners.append(('signedHost', MAC, 'amplifier-unified-signed-host-' + row['target'], 'signed-host-candidate.yml'))
+        elif 'signedHost' in proof:
+            raise ValueError('Windows delivery cannot borrow Mac signing evidence')
+        for key, repo, artifact, workflow in owners:
             item = run_selection(proof.get(key))
             if (item.get('repository') != repo or item.get('artifact') != artifact
                     or item.get('workflow') != '.github/workflows/' + workflow):
@@ -341,6 +376,9 @@ def verify_delivery(dist, receipt, *, root):
         check_inputs(proof.get('collectionInputs', {}), application_proof=app, root=root, source=source)
         check_inputs(proof.get('inputs', {}), application_proof=app, root=root,
                      source=source, target=row['target'], frozen=frozen)
+        if row['target'] == 'windows-x86_64':
+            verify_windows(dist, row, proof, version=version, source=source)
+            continue
         prefix = f'amplifier-unified-{version}-{row["target"]}'
         signed = load(dist / (prefix + '.signing.json'))
         # Reuse the same signed-host validator with only the original final assets.
@@ -363,6 +401,42 @@ def verify_delivery(dist, receipt, *, root):
     return files
 
 
+def verify_windows(dist, host, proof, *, version, source):
+    import windows_consumer_release
+    selected = proof.get('compilerSources', {})
+    files = selected.get('files', {})
+    if (selected.get('repository') != UNIFIED or selected.get('source') != proof['host']['source']
+            or not isinstance(files, dict) or set(files) != set(WINDOWS_SOURCES)):
+        raise ValueError('Windows compiler inputs lost their original producer identity')
+    scripts = dist / WINDOWS_SOURCE_DIR
+    if scripts.is_symlink():
+        raise ValueError('Original compiler inputs must remain private regular files')
+    for name, item in files.items():
+        path = scripts / name
+        if sha(path) != item.get('sha256'):
+            raise ValueError('Original Windows compiler input changed')
+        raw = path.read_bytes()
+        if hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest() != item.get('gitSha'):
+            raise ValueError('Original Windows source blob differs from its producer')
+    result = windows_consumer_release.verify_packaged(dist, dist / host['archive'], source, version,
+        archive_sha256=host['sha256'], manifest_sha256=host['manifestSha256'], script_dir=scripts)
+    if [path.name for path in result] != list(windows_names(version)):
+        raise ValueError('Windows verifier returned an unexpected public asset set')
+    return result
+
+
+def qualify_windows(report, *, root, work, qualification):
+    if qualification is None:
+        raise ValueError('Complete Windows delivery requires the release host/runtime qualification')
+    from release_qualification import verify_consumer
+    value = load(report)
+    if value.get('kind') != 'windows-consumer-packaged':
+        raise ValueError('Select the complete Windows producer qualification')
+    plan = work / 'windows-qualification-plan.json'
+    plan.write_text(json.dumps({'graph': value['qualification']['componentGraph']}))
+    verify_consumer(root, qualification['evidence'], qualification['candidate'], plan, qualification['receipts'])
+
+
 def require_delivery(root, dist):
     if required_targets(root):
         path = Path(dist) / 'complete-hosts.json'
@@ -371,7 +445,7 @@ def require_delivery(root, dist):
         verify_delivery(Path(dist), load(path), root=Path(root))
 
 
-def assemble(value, *, root, dist, work, github, application_proof, evidence=None):
+def assemble(value, *, root, dist, work, github, application_proof, evidence=None, qualification=None):
     from consumer_release_assets import assemble as assemble_hosts
     app = application_proof
     if (app.get('repository') != UNIFIED or app.get('artifact') != 'release-distributions'
@@ -402,20 +476,63 @@ def assemble(value, *, root, dist, work, github, application_proof, evidence=Non
         check_inputs(proof['collectionInputs'], application_proof=app, root=root, source=value['source'])
         check_inputs(proof['inputs'], application_proof=app, root=root, source=value['source'],
                      target=target, frozen=proof['frozenInputs'])
-        signed = work / (target + '-signed')
-        proof['signedHost'] = github.artifact(MAC, row['signedHost'], workflows=['signed-host-candidate.yml'],
-            name='amplifier-unified-signed-host-' + target, destination=signed)
-        host = selected_signed_host(signed, target=target, source=value['source'],
-            producer_source=row['signedHost']['source'], producer_run=row['signedHost']['runId'],
-            original_run=row['host']['runId'])
-        if host['version'] != value['version']:
-            raise ValueError('Signed native version differs from selected application')
-        hosts.append({k: host[k] for k in ('target', 'archive', 'sha256', 'manifestSha256')})
-        for original, suffix, kind in [('SIGNED-HOST-INFO.json', 'signing.json', 'mac-host-receipt'),
-                                       ('NOTARY-HOST.json', 'notary.json', 'mac-host-notary')]:
-            name = f'amplifier-unified-{value["version"]}-{target}.{suffix}'
-            shutil.copyfile(signed / original, staged / name)
-            extras.append({'name': name, 'sha256': sha(staged / name), 'target': target, 'kind': kind})
+        if target == 'windows-x86_64':
+            import windows_consumer_release
+            from scan_windows_consumer import REPORT as scan_report
+            host = load(folder / 'candidate.json')
+            if (host.get('target') != target or host.get('source') != value['source']
+                    or host.get('version') != value['version']):
+                raise ValueError('Windows candidate differs from the original selected application')
+            archive = folder / 'archive' / f'amplifier-unified-{value["version"]}-{target}.zip'
+            host['archive'] = str(archive)
+            setup = folder / 'windows-setup'
+            proof['compilerSources'] = github.source_files(row['host'], staged / WINDOWS_SOURCE_DIR)
+            original = folder / 'producer-scripts'
+            retained = load(folder / 'producer-scripts.json')
+            rows = retained.get('files', [])
+            if (retained.get('schema') != 1 or retained.get('source') != row['host']['source']
+                    or retained.get('directory') != 'producer-scripts' or not isinstance(rows, list)
+                    or len(rows) != len(WINDOWS_SOURCES)
+                    or {item.get('file') for item in rows} != set(WINDOWS_SOURCES)):
+                raise ValueError('Artifact compiler receipt differs from the selected producer')
+            # The artifact retains committed bytes; Git independently binds them
+            # to the selected producer rather than the publisher's newer scripts.
+            for name in WINDOWS_SOURCES:
+                item = next(item for item in rows if item['file'] == name)
+                bound = proof['compilerSources']['files'][name]
+                if (item.get('path') != 'scripts/' + name or item.get('gitBlob') != bound['gitSha']
+                        or item.get('sha256') != bound['sha256'] or item.get('bytes') != (original / name).stat().st_size
+                        or sha(original / name) != bound['sha256']):
+                    raise ValueError('Artifact compiler sources differ from the selected producer')
+            paths = windows_consumer_release.verify_packaged(setup, archive, value['source'], value['version'],
+                archive_sha256=host['sha256'], manifest_sha256=host['manifestSha256'],
+                script_dir=staged / WINDOWS_SOURCE_DIR)
+            if [path.name for path in paths] != list(windows_names(value['version'])):
+                raise ValueError('Windows verifier returned an unexpected public asset set')
+            qualify_windows(setup / windows_consumer_release.REPORT, root=root, work=work, qualification=qualification)
+            for path in paths:
+                shutil.copyfile(path, staged / path.name)
+                extras.append({'name': path.name, 'sha256': sha(path), 'target': target, 'kind': 'windows-setup'})
+            for name in ('amplifier-unified.exe', windows_consumer_release.COMMAND_SOURCE, scan_report):
+                destination = staged / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(setup / name, destination)
+            hosts.append({k: host[k] for k in ('target', 'archive', 'sha256', 'manifestSha256')})
+        else:
+            signed = work / (target + '-signed')
+            proof['signedHost'] = github.artifact(MAC, row['signedHost'], workflows=['signed-host-candidate.yml'],
+                name='amplifier-unified-signed-host-' + target, destination=signed)
+            host = selected_signed_host(signed, target=target, source=value['source'],
+                producer_source=row['signedHost']['source'], producer_run=row['signedHost']['runId'],
+                original_run=row['host']['runId'])
+            if host['version'] != value['version']:
+                raise ValueError('Signed native version differs from selected application')
+            hosts.append({k: host[k] for k in ('target', 'archive', 'sha256', 'manifestSha256')})
+            for original, suffix, kind in [('SIGNED-HOST-INFO.json', 'signing.json', 'mac-host-receipt'),
+                                           ('NOTARY-HOST.json', 'notary.json', 'mac-host-notary')]:
+                name = f'amplifier-unified-{value["version"]}-{target}.{suffix}'
+                shutil.copyfile(signed / original, staged / name)
+                extras.append({'name': name, 'sha256': sha(staged / name), 'target': target, 'kind': kind})
         producers.append(proof)
     chosen = work / 'hosts.json'
     chosen.write_text(json.dumps({'schemaVersion': 1, 'source': value['source'], 'version': value['version'], 'hosts': hosts}))
@@ -424,14 +541,23 @@ def assemble(value, *, root, dist, work, github, application_proof, evidence=Non
                                  'producers': producers, 'assets': extras}
     verify_delivery(staged, receipt, root=root)
     (staged / 'complete-hosts.json').write_text(json.dumps(receipt, indent=2) + '\n')
-    created = []
+    created, directories = [], []
     try:
-        for path in [*sorted(p for p in staged.iterdir() if p.name not in app['distributions'] and p.name != 'complete-hosts.json'),
-                     staged / 'complete-hosts.json']:
-            with path.open('rb') as incoming, (dist / path.name).open('xb') as outgoing:
-                created.append(dist / path.name); shutil.copyfileobj(incoming, outgoing)
+        files = sorted(p for p in staged.iterdir() if p.is_file()
+                       and p.name not in app['distributions'] and p.name != 'complete-hosts.json')
+        if any(row['target'] == 'windows-x86_64' for row in value['hosts']):
+            files += [staged / WINDOWS_SOURCE_DIR / name for name in WINDOWS_SOURCES]
+            files.append(staged / windows_consumer_release.COMMAND_SOURCE)
+        for path in [*files, staged / 'complete-hosts.json']:
+            destination = dist / path.relative_to(staged)
+            if not destination.parent.exists():
+                destination.parent.mkdir(parents=True)
+                directories.append(destination.parent)
+            with path.open('rb') as incoming, destination.open('xb') as outgoing:
+                created.append(destination); shutil.copyfileobj(incoming, outgoing)
     except BaseException:
         for path in reversed(created): path.unlink()
+        for path in reversed(directories): path.rmdir()
         raise
     return receipt
 
@@ -446,11 +572,14 @@ def main():
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--application-proof', type=Path)
     parser.add_argument('--evidence', type=Path, required=True)
+    parser.add_argument('--candidate')
+    parser.add_argument('--receipts', type=Path)
     args = parser.parse_args()
     selected = selection(os.environ.get('CONSUMER_SELECTION', ''), root=args.root, version=args.version, source=args.source)
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
             output.write('enabled=' + str(selected is not None).lower() + '\n')
+            output.write('windows_complete=' + str(bool(selected and any(row['target'] == 'windows-x86_64' for row in selected['hosts']))).lower() + '\n')
     if selected is None: return
     args.work.mkdir(parents=True, exist_ok=False)
     if args.operation == 'application':
@@ -459,7 +588,9 @@ def main():
         if args.application_proof is None:
             raise ValueError('Reuse the original application handoff from preparation')
         result = assemble(selected, root=args.root, dist=args.dist, work=args.work, github=Github(),
-                          application_proof=load(args.application_proof), evidence=args.evidence)
+                          application_proof=load(args.application_proof), evidence=args.evidence,
+                          qualification=({'evidence': args.evidence, 'candidate': args.candidate, 'receipts': args.receipts}
+                                         if args.candidate and args.receipts else None))
     (args.work / 'handoff.json').write_text(json.dumps(result, indent=2) + '\n')
 
 
