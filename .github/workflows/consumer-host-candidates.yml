@@ -343,6 +343,18 @@ jobs:
           if ($env:BASELINE_RUN_ID) { $baseline = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'windows-baseline'), '--baseline-producer-source', (Join-Path $env:GITHUB_WORKSPACE 'retained-baseline-producer')) }
           & $controller -B -I tests/fixtures/windows_packaged_host_native.py --archive $candidate.archive --archive-sha256 $candidate.sha256 --manifest-sha256 $candidate.manifestSha256 --producer (Join-Path $root 'windows-setup') --output (Join-Path $root 'native-install-evidence') @baseline
           if ($LASTEXITCODE -ne 0) { throw 'Native packaged host acceptance failed; inspect exact cleanup and result receipts.' }
+      - name: Qualify existing classic Setup and retained worker without package-network access
+        if: matrix.target == 'windows-x86_64' && inputs.windows_wheel_cache_run_id != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'native-consumer'
+          $wheels = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'windows-wheel-cache') -Filter 'amplifier_unified-0.137.3-py3-none-any.whl' -File -Recurse)
+          if ($wheels.Count -ne 1) { throw 'Select the one original qualified earlier app wheel; do not reacquire dependencies.' }
+          $controller = Join-Path $root 'host/python/python.exe'
+          $uv = (Get-Command uv.exe -ErrorAction Stop).Source
+          & $controller -B -I tests/fixtures/windows_packaged_legacy_native.py --native-build $root --previous-wheel $wheels[0].FullName --uv $uv --output (Join-Path $root 'legacy-install-evidence')
+          if ($LASTEXITCODE -ne 0) { throw 'Retained legacy worker qualification failed; inspect original result and cleanup.' }
       - name: Run actual Work first chat under macOS loopback-only policy
         if: runner.os == 'macOS'
         run: |
@@ -377,6 +389,7 @@ jobs:
             ${{ runner.temp }}/native-consumer/first-chat/payload-before.json
             ${{ runner.temp }}/native-consumer/first-chat/payload-after.json
             ${{ runner.temp }}/native-consumer/native-install-evidence
+            ${{ runner.temp }}/native-consumer/legacy-install-evidence
           if-no-files-found: warn
       - name: Retain finite native prerequisite evidence
         if: always() && matrix.target == 'windows-aarch64'
