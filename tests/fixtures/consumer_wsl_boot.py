@@ -1,6 +1,8 @@
 """Probe real WSL2 boot and localhost TLS on a disposable hosted Windows runner.
 
-This is an environment qualification, not an Amplifier installation claim.
+Without a selected host artifact this is environment qualification only. With
+one, the companion fixture runs its exact Linux installer and optional real API
+proof. Neither case claims interactive Windows browser or OS trust acceptance.
 Only the freshly imported task distro is terminated/unregistered. No Windows
 feature, firewall, global WSL setting or certificate trust is changed.
 """
@@ -43,11 +45,14 @@ def registered_names(result):
     return {line.strip() for line in text.splitlines() if line.strip()}
 
 
-def main(output, host_artifact=None, startup_lifecycle=False, legacy_version=None):
+def main(output, host_artifact=None, startup_lifecycle=False, legacy_version=None,
+         api_connection=None, legacy_revision=None):
     if (sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
             or os.environ.get("AMPLIFIER_CONSUMER_WSL_TRIAL") != "hosted-disposable"):
         raise RuntimeError("Use the explicitly opted-in disposable hosted Windows runner")
+    if api_connection is not None and host_artifact is None:
+        raise ValueError("A real API proof needs the exact selected consumer host artifact")
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     work = Path(tempfile.mkdtemp(prefix="amplifier-wsl-", dir=Path(tempfile.gettempdir()).resolve()))
@@ -63,9 +68,9 @@ def main(output, host_artifact=None, startup_lifecycle=False, legacy_version=Non
     process = None
     log_stream = None
 
-    def command(args, label, timeout=60, check=True):
+    def command(args, label, timeout=60, check=True, input=None):
         try:
-            result = subprocess.run(["wsl.exe", *args], capture_output=True, timeout=timeout)
+            result = subprocess.run(["wsl.exe", *args], capture_output=True, timeout=timeout, input=input)
             text = decoded(result.stdout) + "\n" + decoded(result.stderr)
             (output / (label + ".log")).write_text(text[-65536:], encoding="utf-8")
             if check and result.returncode:
@@ -170,7 +175,8 @@ server.serve_forever()
             from consumer_wsl_host import qualify
             report["host"] = qualify(artifact=host_artifact, output=output, distro=distro,
                                      command=command, linux=linux, python=python, decoded=decoded,
-                                     legacy_version=legacy_version)
+                                     legacy_version=legacy_version, api_connection=api_connection,
+                                     legacy_revision=legacy_revision)
         if startup_lifecycle:
             from consumer_wsl_startup import qualify as qualify_startup
             report["startup"] = qualify_startup(output=output, distro=distro, command=command,
@@ -207,7 +213,9 @@ server.serve_forever()
         report["globalWslConfigUnchanged"] = config_before == (selected_config.read_bytes() if selected_config.exists() else None)
         report["ok"] = report["ok"] and report["globalWslConfigUnchanged"]
         report["elapsedSeconds"] = round(time.monotonic() - started, 3)
-        report["limits"] = ["Hosted WSL2 kernel and synthetic localhost TLS probe only; not Amplifier installation.",
+        report["limits"] = [("Exact Linux consumer installation is recorded in the separate host result."
+                             if host_artifact is not None else
+                             "Hosted WSL2 kernel and synthetic localhost TLS probe only; not Amplifier installation."),
                             "No Windows certificate-store change, browser, companion, LAN or mirrored-network acceptance.",
                             "A distro restart does not guarantee its address changed; the actual addresses are recorded."]
         (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -221,5 +229,9 @@ if __name__ == "__main__":
     parser.add_argument("--host-artifact", type=Path, help="Exact Linux x64 candidate artifact containing linux-setup/*.run")
     parser.add_argument("--startup-lifecycle", action="store_true", help="Replay the production sign-in task with a synthetic keeper in the owned distro")
     parser.add_argument("--legacy-version", help="Also qualify migration from this exact published bash-install version")
+    parser.add_argument("--api-connection", type=Path,
+                        help="Optional existing private configured API file outside uploaded evidence; never a key argument")
+    parser.add_argument("--legacy-revision", help="Exact published baseline revision required with API migration proof")
     args = parser.parse_args()
-    raise SystemExit(main(args.output, args.host_artifact, args.startup_lifecycle, args.legacy_version))
+    raise SystemExit(main(args.output, args.host_artifact, args.startup_lifecycle, args.legacy_version,
+                         args.api_connection, args.legacy_revision))
