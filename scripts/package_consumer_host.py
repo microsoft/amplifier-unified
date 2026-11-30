@@ -153,8 +153,19 @@ def application_source(wheel: Wheel, source: str) -> dict:
     return stamp
 
 
-def canonical_runtime_roots() -> list[Requirement]:
-    project = tomllib.loads((ROOT / "amplifier_web/runtime_deps/pyproject.toml").read_text())
+def worker_declaration(app_wheel: Path) -> str:
+    """Read the selected application's declaration, never the producer's copy."""
+    name = "amplifier_web/runtime_deps/pyproject.toml"
+    with zipfile.ZipFile(app_wheel) as archive:
+        if archive.namelist().count(name) != 1 or archive.getinfo(name).file_size > 128 * 1024:
+            raise ValueError("Application wheel needs one bounded worker declaration")
+        text = archive.read(name).decode("utf-8")
+    tomllib.loads(text)
+    return text
+
+
+def canonical_runtime_roots(app_wheel: Path) -> list[Requirement]:
+    project = tomllib.loads(worker_declaration(app_wheel))
     return [Requirement(item) for item in project["project"]["dependencies"]]
 
 
@@ -295,10 +306,6 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
     if wheelhouse.is_symlink() or not wheelhouse.is_dir():
         raise ValueError("Use an ordinary complete wheelhouse directory")
     runtime_roots = read_roots(runtime_requirements)
-    canonical = canonical_runtime_roots()
-    supplied = {canonicalize_name(r.name) for r in runtime_roots}
-    if not {canonicalize_name(r.name) for r in canonical}.issubset(supplied):
-        raise ValueError("Runtime roots omit the canonical worker dependency graph")
     bindings = json.loads(source_bindings.read_text())
     if not isinstance(bindings, dict):
         raise ValueError("Source bindings must be a URL-to-wheel mapping")
@@ -328,6 +335,12 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
         if app.name != "amplifier-unified" or wheels[app.name].sha256 != app.sha256:
             raise ValueError("Use the exact amplifier-unified application wheel")
         stamp = application_source(wheels[app.name], source)
+        # Validate the same captured wheel that will be installed. A separate
+        # producer revision does not own the application's worker dependencies.
+        canonical = canonical_runtime_roots(wheels[app.name].path)
+        supplied = {canonicalize_name(r.name) for r in runtime_roots}
+        if not {canonicalize_name(r.name) for r in canonical}.issubset(supplied):
+            raise ValueError("Runtime roots omit the canonical worker dependency graph")
         support = python_support()
         lock, asset = support.asset_for(TARGETS[target])
         environment = default_environment()

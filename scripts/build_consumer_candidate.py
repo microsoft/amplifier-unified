@@ -18,7 +18,6 @@ import shutil
 import subprocess
 import sys
 import tomllib
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -26,7 +25,7 @@ sys.path.insert(1, str(ROOT))
 from collect_consumer_inputs import freeze_sources, git_spec, prepare_project
 from materialize_consumer_inputs import build_environment, materialize
 from package_consumer_archive import seal
-from package_consumer_host import application_source, build, digest, native_target, read_wheel
+from package_consumer_host import application_source, build, digest, native_target, read_wheel, worker_declaration
 
 
 def qualified_host_inputs(folder):
@@ -103,12 +102,8 @@ def run(command, *, cwd, env):
 
 def application_manifest(wheel, source, checkout=None):
     """The selected application owns declarations; the producer owns tooling."""
-    with zipfile.ZipFile(wheel.path) as archive:
-        raw = archive.read('amplifier_web/runtime_deps/pyproject.toml')
-    if len(raw) > 128 * 1024:
-        raise ValueError('Application worker declaration exceeds its bound')
-    text = raw.decode('utf-8')
-    tomllib.loads(text)
+    text = worker_declaration(wheel.path)
+    raw = text.encode('utf-8')
     if checkout is not None:
         checkout = Path(checkout).resolve()
         if not re.fullmatch('[a-f0-9]{40}', source):

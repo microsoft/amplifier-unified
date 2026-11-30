@@ -21,7 +21,7 @@ sys.modules[SPEC.name] = builder
 SPEC.loader.exec_module(builder)
 
 
-def wheel(folder, name, version="1.0.0", requires=(), extras=(), source_stamp=None):
+def wheel(folder, name, version="1.0.0", requires=(), extras=(), source_stamp=None, runtime_dependencies=None):
     dist = name.replace("-", "_")
     filename = folder / f"{dist}-{version}-py3-none-any.whl"
     prefix = f"{dist}-{version}.dist-info"
@@ -35,6 +35,9 @@ def wheel(folder, name, version="1.0.0", requires=(), extras=(), source_stamp=No
         archive.writestr(dist + ".py", f"VERSION = {version!r}\n")
         if source_stamp is not None:
             archive.writestr("amplifier_web/release-source.json", json.dumps(source_stamp))
+        if runtime_dependencies is not None:
+            archive.writestr("amplifier_web/runtime_deps/pyproject.toml",
+                             '[project]\ndependencies = ' + json.dumps(runtime_dependencies) + '\n')
     return filename
 
 
@@ -139,7 +142,8 @@ def test_build_installs_actual_wheels_offline_with_preserved_direct_source_metad
     inputs = tmp_path / "inputs"
     inputs.mkdir()
     stamp = {"schema": 1, "repository": "microsoft/amplifier-unified", "revision": "b" * 40, "version": "1.0.0"}
-    app = wheel(inputs, "amplifier-unified", requires=["worker @ " + url], source_stamp=stamp)
+    app = wheel(inputs, "amplifier-unified", requires=["worker @ " + url], source_stamp=stamp,
+                runtime_dependencies=["worker"])
     worker = wheel(inputs, "worker")
     roots = tmp_path / "runtime.txt"
     roots.write_text("worker==1.0.0\n")
@@ -163,7 +167,6 @@ def test_build_installs_actual_wheels_offline_with_preserved_direct_source_metad
         prepare=prepare,
     )
     monkeypatch.setattr(builder, "python_support", lambda: support)
-    monkeypatch.setattr(builder, "canonical_runtime_roots", lambda: [Requirement("worker")])
     # This fixture intentionally copies a venv, not a standalone CPython build;
     # native relocatability is covered by the audit cases and native matrix.
     monkeypatch.setattr(builder, "native_dependency_audit", lambda *args: None)
@@ -197,9 +200,12 @@ def test_build_installs_actual_wheels_offline_with_preserved_direct_source_metad
 def test_base_only_runtime_input_does_not_build(tmp_path):
     roots = tmp_path / "runtime.txt"
     roots.write_text("amplifier-core==2.0.2\n")
+    stamp = {"schema": 1, "repository": "microsoft/amplifier-unified", "revision": "a" * 40, "version": "1.0.0"}
+    app = wheel(tmp_path, "amplifier-unified", source_stamp=stamp, runtime_dependencies=["worker"])
+    bindings = tmp_path / "sources.json"; bindings.write_text("{}")
     with pytest.raises(ValueError, match="canonical worker"):
-        builder.build(app_wheel=tmp_path / "missing.whl", wheelhouse=tmp_path,
-                      runtime_requirements=roots, source_bindings=tmp_path / "sources.json",
+        builder.build(app_wheel=app, wheelhouse=tmp_path,
+                      runtime_requirements=roots, source_bindings=bindings,
                       source="a" * 40, target=builder.native_target(), cache=tmp_path / "cache",
                       output=tmp_path / "out")
 
@@ -211,3 +217,27 @@ def test_build_rejects_invalid_explicit_capability_selection_before_preparing_pa
                       runtime_requirements=tmp_path / "missing.txt", source_bindings=tmp_path / "sources.json",
                       source="a" * 40, target=builder.native_target(), cache=tmp_path / "cache",
                       output=tmp_path / "out", features=features)
+
+
+def test_canonical_runtime_roots_follow_original_wheel_not_producer(tmp_path, monkeypatch):
+    producer = tmp_path / "producer/amplifier_web/runtime_deps"
+    producer.mkdir(parents=True)
+    (producer / "pyproject.toml").write_text('[project]\ndependencies=["retired-worker"]\n')
+    monkeypatch.setattr(builder, "ROOT", tmp_path / "producer")
+    app = wheel(tmp_path, "amplifier-unified", runtime_dependencies=["current-worker>=2"])
+    assert list(map(str, builder.canonical_runtime_roots(app))) == ["current-worker>=2"]
+
+
+@pytest.mark.parametrize("problem", ["missing", "duplicate", "oversized"])
+def test_application_worker_declaration_is_unique_and_bounded(tmp_path, problem):
+    app = wheel(tmp_path, "amplifier-unified")
+    name = "amplifier_web/runtime_deps/pyproject.toml"
+    with zipfile.ZipFile(app, "a") as archive:
+        if problem == "oversized":
+            archive.writestr(name, b"#" * (128 * 1024 + 1))
+        elif problem == "duplicate":
+            archive.writestr(name, '[project]\ndependencies=["worker"]\n')
+            with pytest.warns(UserWarning, match="Duplicate name"):
+                archive.writestr(name, '[project]\ndependencies=["substituted"]\n')
+    with pytest.raises(ValueError, match="one bounded worker declaration"):
+        builder.canonical_runtime_roots(app)
