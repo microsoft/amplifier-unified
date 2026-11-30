@@ -241,6 +241,7 @@ async def test_consumer_channel_check_never_uses_git_or_package_index(tmp_path, 
     async def cached(_key, callback): return await callback()
     async def read(path, **kwargs):
         calls.append(path)
+        if "releases?per_page=" in path:return "[]"
         if path.endswith("releases/latest"):
             return json.dumps({"tag_name": "v" + app_updates.__version__, "draft": False, "prerelease": False})
         return json.dumps({"object": {"type": "commit", "sha": SOURCE}})

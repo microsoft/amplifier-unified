@@ -24,6 +24,7 @@ on:
       - amplifier_web/consumer_recovery.py
       - amplifier_web/consumer_runtime.py
       - amplifier_web/consumer_updates.py
+      - amplifier_web/release_availability.py
       - amplifier_web/installation_runtime.py
       - amplifier_web/runtime.py
       - amplifier_web/runtime_preparation.py

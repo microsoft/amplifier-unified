@@ -320,6 +320,121 @@ async def release_delivery(version, revision, target):
                              "manifestSha256": chosen[manifest_name], "target": target}, version=version, target=target)
 
 
+async def available_release(read, legacy, target=None):
+    """Discover immutable advertisements appended to the complete old-client bridge.
+
+    Only this bridge's bounded asset catalogue is enumerated. Historical GitHub
+    releases and their publication ordering are not part of update discovery.
+    An incomplete catalogue is unavailable, never evidence that a client is current.
+    """
+    import hashlib
+    import httpx
+    from . import release_availability as availability
+    from .consumer_bundles import MAX_MANIFEST_BYTES, _object
+    from .update_checks import cached
+
+    def inventory(rows, limit):
+        if (not isinstance(rows, list) or len(rows) > limit
+                or any(not isinstance(row, dict) or not isinstance(row.get('name'), str) for row in rows)):
+            raise ValueError('Invalid bridge asset inventory')
+        names = [row['name'] for row in rows]
+        if len(names) != len(set(names)):
+            raise ValueError('Ambiguous bridge asset inventory')
+        return rows
+
+    marker = availability.BRIDGE
+    initial = inventory(legacy.get('assets', []), 1000)
+    if not any(row['name'] == marker for row in initial):
+        return legacy, None, None
+    identity = legacy.get('id')
+    if type(identity) is not int or identity <= 0:
+        raise ValueError('The complete bridge has no release identity')
+    bridge_version = artifacts.stable_version(legacy['tag_name'])
+    bridge_source = await cached(['consumer-release-tag', artifacts.SOURCE, legacy['tag_name']],
+                                 lambda: release_revision(read, legacy['tag_name']))
+    bridge_identity = {'version': bridge_version, 'source': bridge_source}
+    bridge_base = f'{artifacts.SOURCE}/releases/download/{legacy["tag_name"]}/'
+    wanted = target or 'application'
+    # Validate the caller's target before using it in advertisement selection.
+    availability.advertisement_name(bridge_version, wanted)
+    async with httpx.AsyncClient(timeout=30) as client:
+        raw = await _small_asset(client, bridge_base + marker, 65536)
+    availability.listed(initial, {marker: hashlib.sha256(raw).hexdigest()})
+    targets = availability.bridge(json.loads(raw, object_pairs_hook=_object), bridge_version, bridge_source)
+    if target is not None and target not in targets:
+        return legacy, None, None
+
+    async def listing():
+        assets = []
+        for page in range(1, 11):
+            suffix = '' if page == 1 else f'&page={page}'
+            rows = inventory(json.loads(await read(
+                f'repos/{artifacts.REPOSITORY}/releases/{identity}/assets?per_page=100' + suffix)), 100)
+            assets.extend(rows)
+            if len(rows) < 100:
+                return inventory(assets, 1000)
+        raise ValueError('Bridge availability catalogue exceeds its 1000-asset window')
+    assets = await cached(['platform-bridge-assets', artifacts.REPOSITORY, identity], listing)
+    candidates = []
+    minimum = tuple(map(int, bridge_version.split('.')))
+    for asset in assets:
+        match = availability.ADVERTISEMENT.fullmatch(asset['name'])
+        if match and match[2] == wanted:
+            version = tuple(map(int, match[1].split('.')))
+            if version > minimum:
+                candidates.append((version, match[1], asset))
+    if not candidates:
+        return legacy, None, None
+    _, version, asset = max(candidates, key=lambda row: row[0])
+    name = availability.advertisement_name(version, wanted)
+    if asset['name'] != name:
+        raise ValueError('Invalid availability advertisement name')
+    tag = 'v' + version
+    async def selected_release():
+        return await read(f'repos/{artifacts.REPOSITORY}/releases/tags/{tag}')
+    release = json.loads(await cached(['platform-release', artifacts.REPOSITORY, tag], selected_release))
+    if (not isinstance(release, dict) or release.get('tag_name') != tag
+            or release.get('draft') is not False or release.get('prerelease') is not False):
+        raise ValueError('Advertised release is not published')
+    selected_assets = inventory(release.get('assets', []), 100)
+    revision = await cached(['consumer-release-tag', artifacts.SOURCE, tag], lambda: release_revision(read, tag))
+    base = f'{artifacts.SOURCE}/releases/download/{tag}/'
+    async with httpx.AsyncClient(timeout=30) as client:
+        raw = await _small_asset(client, bridge_base + name, 65536)
+        availability.listed(assets, {name: hashlib.sha256(raw).hexdigest()})
+        advertisement = json.loads(raw, object_pairs_hook=_object)
+        record = availability.advertisement(advertisement, version, revision, wanted, bridge_identity)
+        raw = await _small_asset(client, base + record['name'], 65536)
+        if hashlib.sha256(raw).hexdigest() != record['sha256']:
+            raise ValueError('Ready record differs from its bridge advertisement')
+        availability.listed(selected_assets, {record['name']: record['sha256']})
+        ready = json.loads(raw, object_pairs_hook=_object)
+        if target is None:
+            app = ready
+        else:
+            app_raw = await _small_asset(client, base + availability.APPLICATION, 65536)
+            availability.listed(selected_assets, {availability.APPLICATION: hashlib.sha256(app_raw).hexdigest()})
+            app = json.loads(app_raw, object_pairs_hook=_object)
+        wheel = availability.application(app, version, revision)
+        availability.listed(selected_assets, app['assets'])
+        delivery = None
+        if target is not None:
+            payload = availability.platform(ready, version, revision, target, wheel)
+            availability.listed(selected_assets, {payload['archive']: payload['sha256'],
+                                                 payload['manifest']: payload['manifestSha256']})
+            raw = await _small_asset(client, base + payload['manifest'], MAX_MANIFEST_BYTES)
+            if hashlib.sha256(raw).hexdigest() != payload['manifestSha256']:
+                raise ValueError('Consumer manifest differs from platform readiness')
+            manifest = json.loads(raw, object_pairs_hook=_object)
+            if (not isinstance(manifest, dict) or manifest.get('schema_version') != 1
+                    or manifest.get('product') != 'amplifier-unified' or manifest.get('source') != revision
+                    or manifest.get('version') != version or manifest.get('target') != target):
+                raise ValueError('Consumer manifest differs from the ready platform')
+            delivery = validate_delivery({'url': base + payload['archive'], 'sha256': payload['sha256'],
+                'manifestSha256': payload['manifestSha256'], 'target': target}, version=version, target=target)
+    return release, revision, delivery
+
+
 async def download(folder, delivery, *, version, target):
     """Fetch only the selected sealed archive; never resolve packages."""
     import asyncio

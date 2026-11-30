@@ -262,14 +262,19 @@ async def check():
         tag=data['tag_name'];version=version_tuple(tag)
         if not version or data.get('draft') or data.get('prerelease'):raise ValueError('Unsupported release tag')
         stage='release_revision'
-        from .consumer_updates import running_runtime, release_revision, release_delivery
+        from .consumer_updates import running_runtime, release_revision, release_delivery, available_release
         packaged = running_runtime()
+        data, selected_revision, selected_delivery = await available_release(
+            github_read, data, packaged.manifest['target'] if packaged is not None else None)
+        tag = data['tag_name']; version = version_tuple(tag)
         if packaged is not None:
             async def consumer_tag_lookup():
                 return await release_revision(github_read, tag)
-            revision = await cached(['consumer-release-tag', SOURCE, tag], consumer_tag_lookup)
-            delivery = await release_delivery(tag, revision, packaged.manifest['target'])
+            revision = selected_revision or await cached(['consumer-release-tag', SOURCE, tag], consumer_tag_lookup)
+            delivery = selected_delivery or await release_delivery(tag, revision, packaged.manifest['target'])
             base['consumerBundle'] = delivery
+        elif selected_revision is not None:
+            revision = selected_revision
         else:
             async def tag_lookup():
                 return await process('git','ls-remote',SOURCE,'refs/tags/'+tag,'refs/tags/'+tag+'^{}',env=git_environment(),timeout=30)

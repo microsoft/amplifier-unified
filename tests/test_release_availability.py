@@ -1,0 +1,424 @@
+"""Platform completion is independently visible; the legacy bridge stays usable."""
+import hashlib
+import inspect
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import pytest
+from amplifier_web import consumer_updates as updates, release_availability as readiness
+
+
+@pytest.fixture
+def channel(monkeypatch):
+    legacy={'id':7,'tag_name':'v1.2.3','draft':False,'prerelease':False,'assets':[]}
+    newer={'tag_name':'v2.0.0','draft':False,'prerelease':False,'assets':[]}
+    releases={'1.2.3':legacy,'2.0.0':newer}
+    sources={'1.2.3':'a'*40,'2.0.0':'b'*40}
+    files={}; calls=[]; pages={}
+    def save(version,name,value):
+        raw=value if isinstance(value,bytes) else json.dumps(value).encode()
+        files[f'{updates.artifacts.SOURCE}/releases/download/v{version}/{name}']=raw
+        row=releases[version]
+        digest=hashlib.sha256(raw).hexdigest()
+        asset={'name':name,'size':len(raw),'digest':'sha256:'+digest}
+        prior=next((a for a in row['assets'] if a['name']==name),None)
+        if prior is None:row['assets'].append(asset)
+        else:prior.update(asset)
+        return digest
+    def advertise(version,target):
+        record=readiness.APPLICATION if target=='application' else readiness.platform_name(version,target)
+        raw=files[f'{updates.artifacts.SOURCE}/releases/download/v{version}/{record}']
+        save('1.2.3',readiness.advertisement_name(version,target),{
+            'schemaVersion':1,'kind':'release-availability','bridge':{'version':'1.2.3','source':'a'*40},
+            'version':version,'source':sources[version],'target':target,
+            'record':{'name':record,'sha256':hashlib.sha256(raw).hexdigest()}})
+    def application(version,source):
+        if version not in releases:
+            releases[version]={'tag_name':'v'+version,'draft':False,'prerelease':False,'assets':[]}
+        sources[version]=source
+        assets={}
+        for name in (f'amplifier_unified-{version}-py3-none-any.whl',f'amplifier_unified-{version}.tar.gz'):
+            assets[name]=save(version,name,('original '+name).encode())
+        save(version,readiness.APPLICATION,{'schemaVersion':1,'kind':'independent-application',
+             'version':version,'source':source,'assets':assets})
+        advertise(version,'application')
+    def target(version,name,*,independent):
+        source=sources[version]
+        prefix=f'amplifier-unified-{version}-{name}'
+        manifest={'schema_version':1,'product':'amplifier-unified','source':source,'version':version,'target':name}
+        mh=save(version,prefix+'.manifest.json',manifest)
+        archive=save(version,prefix+'.zip',('original sealed '+prefix).encode())
+        row={'target':name,'archive':prefix+'.zip','manifest':prefix+'.manifest.json','sha256':archive,'manifestSha256':mh}
+        if independent:
+            wheel=files[f'{updates.artifacts.SOURCE}/releases/download/v{version}/amplifier_unified-{version}-py3-none-any.whl']
+            save(version,readiness.platform_name(version,name),{'schemaVersion':1,'kind':'platform-release',
+                'source':source,'version':version,'applicationWheelSha256':hashlib.sha256(wheel).hexdigest(),'hosts':[row]})
+            advertise(version,name)
+        return row
+    sums=[]
+    for name in ('amplifier_unified-1.2.3-py3-none-any.whl','amplifier_unified-1.2.3.tar.gz'):
+        digest=save('1.2.3',name,('original bridge '+name).encode())
+        sums.append(f'{digest}  {name}')
+    for name in ('darwin-aarch64','windows-x86_64','linux-x86_64'):
+        row=target('1.2.3',name,independent=False)
+        sums.extend([f'{row["sha256"]}  {row["archive"]}',f'{row["manifestSha256"]}  {row["manifest"]}'])
+    save('1.2.3','SHA256SUMS',('\n'.join(sums)+'\n').encode())
+    save('1.2.3',readiness.BRIDGE,{'schemaVersion':1,'kind':'independent-platform-bridge',
+         'version':'1.2.3','source':'a'*40,'targets':['windows-x86_64','darwin-aarch64','linux-x86_64']})
+    application('2.0.0','b'*40)
+    target('2.0.0','windows-x86_64',independent=True)
+    async def read(path,**kwargs):
+        calls.append(path)
+        if path.endswith('releases/latest'):return json.dumps(legacy)
+        if path.endswith('releases/7/assets?per_page=100'):return json.dumps(pages.get(1,legacy['assets']))
+        if 'releases/7/assets?per_page=100&page=' in path:
+            return json.dumps(pages[int(path.rsplit('=',1)[1])])
+        if '/releases/tags/v' in path:return json.dumps(releases[path.rsplit('/v',1)[1]])
+        if '/releases?' in path:pytest.fail('Historical release ordering must not be queried')
+        if '/git/ref/tags/' in path:
+            return json.dumps({'object':{'type':'commit','sha':sources[path.rsplit('/v',1)[1]]}})
+        raise RuntimeError('Fixture has no other public resource')
+    async def asset(client,url,limit):
+        calls.append(url);raw=files[url];assert len(raw)<=limit;return raw
+    monkeypatch.setattr(updates,'_small_asset',asset)
+    return SimpleNamespace(legacy=legacy,newer=newer,files=files,calls=calls,read=read,save=save,target=target,
+                           application=application,releases=releases,sources=sources,pages=pages)
+
+
+@pytest.mark.parametrize('target',[None,'windows-x86_64','linux-x86_64','darwin-aarch64'])
+async def test_only_ready_platform_is_offered_while_wheel_installs_can_advance(channel,target):
+    row,revision,delivery=await updates.available_release(channel.read,channel.legacy,target)
+    ready=target in (None,'windows-x86_64')
+    assert row['tag_name']==('v2.0.0' if ready else 'v1.2.3')
+    assert revision==('b'*40 if ready else None)
+    assert (delivery is not None)==(target=='windows-x86_64')
+    if delivery:assert delivery['target']==target
+    assert not any('darwin-aarch64.delivery.json' in c for c in channel.calls)
+
+
+async def test_late_mac_becomes_ready_without_replacing_earlier_assets(channel):
+    before=dict(channel.files)
+    assert (await updates.available_release(channel.read,channel.legacy,'darwin-aarch64'))[0]==channel.legacy
+    channel.target('2.0.0','darwin-aarch64',independent=True)
+    row,source,delivery=await updates.available_release(channel.read,channel.legacy,'darwin-aarch64')
+    assert row==channel.newer and source=='b'*40 and delivery['target']=='darwin-aarch64'
+    assert all(channel.files[name]==raw for name,raw in before.items())
+    assert len([call for call in channel.calls if call.endswith('releases/7/assets?per_page=100')])==2
+
+
+@pytest.mark.parametrize('target',['darwin-aarch64','windows-x86_64','linux-x86_64'])
+async def test_unchanged_legacy_reader_still_uses_complete_latest_bridge(channel,target):
+    # These are the actual retained reader functions, not a reimplementation of
+    # their checksum logic. The source hashes below bind the 0.137.2 definitions.
+    legacy=json.loads(await channel.read('repos/'+updates.artifacts.REPOSITORY+'/releases/latest'))
+    source=await updates.release_revision(channel.read,legacy['tag_name'])
+    delivery=await updates.release_delivery(legacy['tag_name'],source,target)
+    assert source=='a'*40 and '/v1.2.3/' in delivery['url'] and delivery['target']==target
+    assert not any('delivery.json' in call for call in channel.calls)
+
+
+@pytest.mark.parametrize('change',['source','wheel','target','multiple','manifest','duplicate'])
+async def test_advertised_but_invalid_ready_platform_fails_closed(channel,change):
+    name=readiness.platform_name('2.0.0','windows-x86_64')
+    url=f'{updates.artifacts.SOURCE}/releases/download/v2.0.0/{name}'
+    value=json.loads(channel.files[url])
+    if change=='source':value['source']='a'*40
+    elif change=='wheel':value['applicationWheelSha256']='e'*64
+    elif change=='target':value['hosts'][0]['target']='darwin-aarch64'
+    elif change=='multiple':value['hosts'].append(dict(value['hosts'][0]))
+    elif change=='manifest':value['hosts'][0]['manifestSha256']='f'*64
+    else:channel.newer['assets'].append({'name':name})
+    channel.save('2.0.0',name,value)
+    with pytest.raises(ValueError):await updates.available_release(channel.read,channel.legacy,'windows-x86_64')
+
+
+async def test_check_uses_ready_platform_without_git_or_worker(channel,monkeypatch):
+    from amplifier_web import app_updates
+    monkeypatch.setattr(app_updates,'__version__','1.2.3')
+    monkeypatch.setattr(app_updates,'application_state',lambda:{})
+    monkeypatch.setattr(updates,'running_runtime',lambda:SimpleNamespace(manifest={'target':'windows-x86_64'}))
+    monkeypatch.setattr(app_updates,'github_read',channel.read)
+    async def forbidden(*a,**k):pytest.fail('No Git, model, worker or component resolver is needed')
+    monkeypatch.setattr(app_updates,'process',forbidden)
+    monkeypatch.setattr(app_updates.components,'updates',forbidden)
+    result=await app_updates.check()
+    assert result['status']=='update' and result['latest']=='v2.0.0'
+    assert result['revision']=='b'*40 and result['consumerBundle']['target']=='windows-x86_64'
+
+
+def test_legacy_reader_definitions_still_match_01372():
+    expected={'validate_delivery': '8d932b55333cc499899773138d83ad1185a16bf0af1eff5264147b7590b57d1f', 'release_revision': 'ca29a57971c1129b8a095be82171fbcdaed78e7490917c5d0a12c8ce50fad8f5', 'release_delivery': 'b3e493116817eacc01a801506cc8de115199feac43285fc1a243cba43b12bfdc'}
+    for name,value in expected.items():
+        assert hashlib.sha256(inspect.getsource(getattr(updates,name)).encode()).hexdigest()==value
+
+
+@pytest.mark.parametrize('client,target',[
+    ('0.137.1',None),
+    *[(version,target) for version in ('0.137.2','0.137.3')
+      for target in ('windows-x86_64','darwin-aarch64','linux-x86_64')],
+])
+async def test_exact_shipped_client_checks_keep_the_complete_latest_bridge(channel,monkeypatch,client,target):
+    """Run original check orchestration, not merely a model of old discovery."""
+    import runpy
+    from amplifier_web import app_updates
+    originals=runpy.run_path(str(Path(__file__).parent/'fixtures/release_checks_0137.py'))
+    key='0_137_1' if client=='0.137.1' else '0_137_2'
+    source=originals['CHECK_'+key]
+    assert hashlib.sha256(source.encode()).hexdigest()==originals['SHA256_'+key]
+    process_calls=[]
+    async def process(*args,**kwargs):
+        process_calls.append(args)
+        assert client=='0.137.1' and args==('git','ls-remote',updates.artifacts.SOURCE,
+                                            'refs/tags/v1.2.3','refs/tags/v1.2.3^{}')
+        return 'a'*40+'\trefs/tags/v1.2.3\n'
+    async def no_component_work(*args,**kwargs):
+        pytest.fail('An available bridge does not prepare or upgrade components during discovery')
+    monkeypatch.setattr(app_updates.components,'updates',no_component_work)
+    monkeypatch.setattr(updates,'running_runtime',lambda:SimpleNamespace(manifest={'target':target}) if target else None)
+    namespace={**vars(app_updates),'__version__':client,'application_state':lambda:{},
+               'github_read':channel.read,'process':process,'git_environment':lambda:{}}
+    exec(compile(source,'<original-shipped-check-'+client+'>','exec'),namespace)
+    result=await namespace['check']()
+    assert result['status']=='update' and result['latest']=='v1.2.3' and result['revision']=='a'*40
+    if target:
+        assert result['consumerBundle']['target']==target
+        assert '/v1.2.3/' in result['consumerBundle']['url']
+        assert not process_calls
+    else:
+        assert len(process_calls)==1 and 'consumerBundle' not in result
+    assert any(call.endswith('/releases/latest') for call in channel.calls)
+    assert not any('releases?per_page' in call or 'delivery.json' in call for call in channel.calls)
+    # The bridge itself is complete for every old reader, including wheel users.
+    base=updates.artifacts.SOURCE+'/releases/download/v1.2.3/'
+    for line in channel.files[base+'SHA256SUMS'].decode().splitlines():
+        digest,name=line.split()
+        assert hashlib.sha256(channel.files[base+name]).hexdigest()==digest
+
+
+@pytest.mark.parametrize('target,expected',[(None,'3.0.0'),('windows-x86_64','2.0.0'),
+                                           ('darwin-aarch64','3.0.0'),('linux-x86_64','1.2.3')])
+async def test_newest_application_does_not_hide_an_older_ready_platform(channel,target,expected):
+    # Deliberately list oldest first: publication timestamps/list order do not
+    # override semantic version or each platform's readiness.
+    channel.application('3.0.0','c'*40)
+    channel.target('3.0.0','darwin-aarch64',independent=True)
+    row,source,delivery=await updates.available_release(channel.read,channel.legacy,target)
+    assert row['tag_name']=='v'+expected
+    if target and expected!='1.2.3':
+        assert delivery['target']==target and '/v'+expected+'/' in delivery['url']
+        assert source==channel.sources[expected]
+    else:
+        assert delivery is None
+
+
+@pytest.mark.parametrize('target',[None,'windows-x86_64'])
+async def test_unadvertised_readiness_never_offers_present_but_unqualified_assets(channel,target):
+    missing=readiness.advertisement_name('2.0.0',target or 'application')
+    channel.legacy['assets'][:]=[row for row in channel.legacy['assets'] if row['name']!=missing]
+    result=await updates.available_release(channel.read,channel.legacy,target)
+    assert result==(channel.legacy,None,None)
+    assert not any(call.endswith('/'+missing) for call in channel.calls)
+
+
+@pytest.mark.parametrize('target,missing',[
+    (None,'amplifier_unified-2.0.0-py3-none-any.whl'),
+    (None,'amplifier_unified-2.0.0.tar.gz'),
+    ('windows-x86_64','amplifier_unified-2.0.0-py3-none-any.whl'),
+    ('windows-x86_64','amplifier_unified-2.0.0.tar.gz'),
+    ('windows-x86_64','amplifier-unified-2.0.0-windows-x86_64.zip'),
+    ('windows-x86_64','amplifier-unified-2.0.0-windows-x86_64.manifest.json'),
+])
+async def test_ready_marker_cannot_offer_a_missing_distribution_or_payload(channel,target,missing):
+    # Keep bytes available to the HTTP fixture: absence from the published
+    # asset inventory must be noticed before an install is offered.
+    channel.newer['assets'][:]=[row for row in channel.newer['assets'] if row['name']!=missing]
+    with pytest.raises(ValueError):
+        await updates.available_release(channel.read,channel.legacy,target)
+
+
+@pytest.mark.parametrize('name',[
+    'amplifier_unified-2.0.0-py3-none-any.whl',
+    'amplifier-unified-2.0.0-windows-x86_64.zip',
+    'amplifier-unified-2.0.0-windows-x86_64.manifest.json',
+])
+async def test_duplicate_published_artifact_names_are_not_a_ready_selection(channel,name):
+    channel.newer['assets'].append(dict(next(row for row in channel.newer['assets'] if row['name']==name)))
+    with pytest.raises(ValueError):
+        await updates.available_release(channel.read,channel.legacy,'windows-x86_64')
+
+
+@pytest.mark.parametrize('name',[
+    'amplifier_unified-2.0.0-py3-none-any.whl',
+    'amplifier-unified-2.0.0-windows-x86_64.zip',
+])
+async def test_available_github_digest_cannot_disagree_with_ready_original_bytes(channel,name):
+    next(row for row in channel.newer['assets'] if row['name']==name)['digest']='sha256:'+'f'*64
+    with pytest.raises(ValueError):
+        await updates.available_release(channel.read,channel.legacy,'windows-x86_64')
+
+
+async def test_late_platform_preserves_bridge_checksum_bytes_and_other_target_selection(channel):
+    before_files=dict(channel.files)
+    before_latest={key:value for key,value in channel.legacy.items() if key!='assets'}
+    before_windows=await updates.available_release(channel.read,channel.legacy,'windows-x86_64')
+    channel.target('2.0.0','darwin-aarch64',independent=True)
+    after_windows=await updates.available_release(channel.read,channel.legacy,'windows-x86_64')
+    mac=await updates.available_release(channel.read,channel.legacy,'darwin-aarch64')
+    assert before_windows[0]['tag_name']==after_windows[0]['tag_name']
+    assert before_windows[1:]==after_windows[1:]
+    assert mac[0]['tag_name']=='v2.0.0' and mac[2]['target']=='darwin-aarch64'
+    assert {key:value for key,value in channel.legacy.items() if key!='assets'}==before_latest
+    assert all(channel.files[url]==raw for url,raw in before_files.items())
+    added=set(channel.files)-set(before_files)
+    expected={updates.artifacts.SOURCE+'/releases/download/v2.0.0/'+
+                  'amplifier-unified-2.0.0-darwin-aarch64'+suffix
+                  for suffix in ('.zip','.manifest.json','.delivery.json')}
+    expected.add(updates.artifacts.SOURCE+'/releases/download/v1.2.3/'+readiness.advertisement_name('2.0.0','darwin-aarch64'))
+    assert added==expected
+    for target in ('windows-x86_64','darwin-aarch64','linux-x86_64'):
+        old=await updates.release_delivery('v1.2.3','a'*40,target)
+        assert '/v1.2.3/' in old['url'] and old['target']==target
+
+
+@pytest.mark.parametrize('target',['windows-x86_64','linux-x86_64'])
+async def test_ready_windows_and_linux_payloads_do_not_wait_for_mac(channel,target):
+    channel.target('2.0.0','linux-x86_64',independent=True)
+    row,source,delivery=await updates.available_release(channel.read,channel.legacy,target)
+    assert row['tag_name']=='v2.0.0' and source=='b'*40 and delivery['target']==target
+    assert (await updates.available_release(channel.read,channel.legacy,'darwin-aarch64'))==(channel.legacy,None,None)
+    assert not any('darwin-aarch64.delivery.json' in call for call in channel.calls)
+
+
+@pytest.mark.parametrize('unpublished',['draft','prerelease'])
+async def test_staged_platform_assets_are_not_a_published_update(channel,unpublished):
+    channel.newer[unpublished]=True
+    with pytest.raises(ValueError):
+        await updates.available_release(channel.read,channel.legacy,'windows-x86_64')
+    assert not any('/download/v2.0.0/' in call for call in channel.calls)
+
+
+
+def unrelated_assets(start,count):
+    return [{'name':f'older-fixture-{index}.txt'} for index in range(start,start+count)]
+
+
+def listing_calls(channel):
+    return [call for call in channel.calls if '/assets?per_page=' in call]
+
+
+async def test_complete_bridge_asset_pages_choose_semver_not_asset_order(channel):
+    channel.application('3.0.0','c'*40)
+    channel.target('3.0.0','windows-x86_64',independent=True)
+    latest=readiness.advertisement_name('3.0.0','windows-x86_64')
+    later=next(row for row in channel.legacy['assets'] if row['name']==latest)
+    first=[row for row in channel.legacy['assets'] if row['name']!=latest]
+    channel.pages.update({1:[*first,*unrelated_assets(0,100-len(first))],2:[later]})
+    row,revision,delivery=await updates.available_release(channel.read,channel.legacy,'windows-x86_64')
+    assert row['tag_name']=='v3.0.0' and revision=='c'*40 and '/v3.0.0/' in delivery['url']
+    base=f'repos/{updates.artifacts.REPOSITORY}/releases/7/assets?per_page=100'
+    assert listing_calls(channel)==[base,base+'&page=2']
+
+
+async def test_short_tenth_page_completes_bounded_bridge_catalogue(channel):
+    first=channel.legacy['assets']
+    channel.pages.update({1:[*first,*unrelated_assets(0,100-len(first))],
+                          **{page:unrelated_assets(page*100,100) for page in range(2,10)},10:[]})
+    result=await updates.available_release(channel.read,channel.legacy,'windows-x86_64')
+    assert result[0]['tag_name']=='v2.0.0'
+    base=f'repos/{updates.artifacts.REPOSITORY}/releases/7/assets?per_page=100'
+    assert listing_calls(channel)==[base,*[base+f'&page={page}' for page in range(2,11)]]
+
+
+async def test_incomplete_bridge_catalogue_refuses_even_with_an_earlier_advertisement(channel):
+    first=channel.legacy['assets']
+    channel.pages.update({1:[*first,*unrelated_assets(0,100-len(first))],
+                          **{page:unrelated_assets(page*100,100) for page in range(2,11)}})
+    with pytest.raises((RuntimeError,ValueError)):
+        await updates.available_release(channel.read,channel.legacy,'windows-x86_64')
+    base=f'repos/{updates.artifacts.REPOSITORY}/releases/7/assets?per_page=100'
+    assert listing_calls(channel)==[base,*[base+f'&page={page}' for page in range(2,11)]]
+    assert not any('/download/v2.0.0/' in call for call in channel.calls)
+
+
+@pytest.mark.parametrize('page',[1,2])
+async def test_bridge_listing_failure_never_silently_reports_current(channel,page):
+    first=channel.legacy['assets']
+    channel.pages[1]=[*first,*unrelated_assets(0,100-len(first))]
+    original=channel.read
+    async def failed(path,**kwargs):
+        expected='assets?per_page=100'+('&page=2' if page==2 else '')
+        if path.endswith(expected):
+            channel.calls.append(path)
+            raise RuntimeError('synthetic unavailable asset listing')
+        return await original(path,**kwargs)
+    with pytest.raises(RuntimeError):
+        await updates.available_release(failed,channel.legacy,'windows-x86_64')
+    assert len(listing_calls(channel))==page
+    assert not any('/download/v2.0.0/' in call for call in channel.calls)
+
+
+@pytest.mark.parametrize('invalid',[{'message':'not an asset page'},unrelated_assets(0,101)])
+async def test_malformed_followup_page_does_not_turn_partial_discovery_into_success(channel,invalid):
+    first=channel.legacy['assets']
+    channel.pages.update({1:[*first,*unrelated_assets(0,100-len(first))],2:invalid})
+    with pytest.raises(ValueError):
+        await updates.available_release(channel.read,channel.legacy,'windows-x86_64')
+    assert len(listing_calls(channel))==2
+    assert not any('/download/v2.0.0/' in call for call in channel.calls)
+
+
+async def test_application_check_reports_unavailable_bridge_index(channel,monkeypatch):
+    from amplifier_web import app_updates
+    original=channel.read
+    async def failed(path,**kwargs):
+        if '/assets?per_page=' in path:
+            raise RuntimeError('synthetic unavailable asset listing')
+        return await original(path,**kwargs)
+    async def forbidden(*args,**kwargs):
+        pytest.fail('Discovery failure must not prepare a runtime or resolve another graph')
+    monkeypatch.setattr(app_updates,'__version__','1.2.3')
+    monkeypatch.setattr(app_updates,'application_state',lambda:{})
+    monkeypatch.setattr(app_updates,'github_read',failed)
+    monkeypatch.setattr(app_updates,'process',forbidden)
+    monkeypatch.setattr(updates,'running_runtime',lambda:SimpleNamespace(manifest={'target':'windows-x86_64'}))
+    result=await app_updates.check()
+    assert result['status']=='check_failed' and 'consumerBundle' not in result
+
+
+async def test_no_bridge_marker_preserves_pre_migration_latest_without_discovery(channel):
+    channel.legacy['assets'][:]=[row for row in channel.legacy['assets'] if row['name']!=readiness.BRIDGE]
+    assert (await updates.available_release(channel.read,channel.legacy,'windows-x86_64'))==(channel.legacy,None,None)
+    assert channel.calls==[]
+
+
+async def test_hundreds_of_historical_releases_are_irrelevant_to_bridge_discovery(channel):
+    # The prior bounded global-list design failed once a repository exceeded120
+    # releases. The transport refuses that endpoint entirely in this fixture.
+    for index in range(500):
+        channel.releases[f'0.1.{index}']={'tag_name':f'v0.1.{index}','assets':[]}
+    row,source,delivery=await updates.available_release(channel.read,channel.legacy,'windows-x86_64')
+    assert row['tag_name']=='v2.0.0' and source=='b'*40 and delivery['target']=='windows-x86_64'
+    assert len(listing_calls(channel))==1
+    assert not any('/releases?' in call for call in channel.calls)
+
+
+@pytest.mark.parametrize('change',['bridge','source','target','record-name','record-hash'])
+async def test_forged_advertisement_cannot_redirect_valid_ready_bytes(channel,change):
+    name=readiness.advertisement_name('2.0.0','windows-x86_64')
+    url=updates.artifacts.SOURCE+'/releases/download/v1.2.3/'+name
+    value=json.loads(channel.files[url])
+    if change=='bridge':value['bridge']['source']='c'*40
+    elif change=='source':value['source']='c'*40
+    elif change=='target':value['target']='darwin-aarch64'
+    elif change=='record-name':value['record']['name']='../../other.json'
+    else:value['record']['sha256']='f'*64
+    channel.save('1.2.3',name,value)
+    with pytest.raises(ValueError):
+        await updates.available_release(channel.read,channel.legacy,'windows-x86_64')
+
+
+@pytest.mark.parametrize('missing',[readiness.APPLICATION,readiness.platform_name('2.0.0','windows-x86_64')])
+async def test_advertisement_requires_the_actual_ready_record_to_be_published(channel,missing):
+    channel.newer['assets'][:]=[row for row in channel.newer['assets'] if row['name']!=missing]
+    with pytest.raises(ValueError):
+        await updates.available_release(channel.read,channel.legacy,'windows-x86_64')

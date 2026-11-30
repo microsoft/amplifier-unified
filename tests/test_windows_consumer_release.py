@@ -119,9 +119,10 @@ def test_only_the_application_release_can_become_latest():
         '"draft=false", "-f", "make_latest=false"')
     application = (SCRIPTS / "release.py").read_text()
     # The app publisher uploads every asset to a draft before it publishes, so
-    # the link never points at a release without the file.
+    # the link never points at a release without the file. Independent releases
+    # must preserve this complete latest bridge until old clients upgrade.
     upload = application.index('run("gh", "release", "upload", tag')
-    publish = application.index('"--draft=false", "--latest=" + str(not newer).lower()')
+    publish = application.index('"--draft=false", "--latest=" + str(not newer and not independent).lower()')
     assert application.index('"--verify-tag", "--draft"') < upload < publish
     assets = ast.parse(application[application.rindex("assets = [", 0, upload):upload].strip()).body[0].value
     included = {item.value.id for item in assets.elts
