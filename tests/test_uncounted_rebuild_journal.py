@@ -538,6 +538,13 @@ async def test_connection_with_an_exact_counter_works_after_an_uncounted_rebuild
         await runtime.close()
         runtime = case.manager('normal')
         case.session['pendingModelSelection'] = copy.deepcopy(B)
-        assert await case.message(runtime, 'back', 'generation.finished') == 12
+        checkpoint = tmp_path / 'native' / 'context-checkpoint.json'
+        saved_note = checkpoint.read_bytes()
+        # The completed readable note from the intervening model now travels
+        # on this fresh Send; it does not repeat the twelve-call rebuild.
+        assert await case.message(runtime, 'back', 'generation.finished') == 0
+        # This API adapter has no provider_response_completed witness. A
+        # usable reply alone must not replace the existing checkpoint.
+        assert checkpoint.read_bytes() == saved_note
     finally:
         await runtime.close()
