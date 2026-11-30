@@ -692,9 +692,9 @@ async def test_phased_install_waits_for_idle_then_continues_to_other_sources(app
     assert len(validations)==1 and not active_release(app.data_dir)
     app.state['sessions'][0]['status']='idle'
     await manager.tick()
-    assert app.state['updates']['sequence']['nextStage']=='other'
+    assert app.state['updates']['sequence']['nextStage']=='included'
     assert git(foundation_home(app.data_dir)/'cache/optional','rev-parse','HEAD')==repo[1]
-    async def inventory(**kwargs):return [other.copy()]
+    async def inventory(**kwargs):return [{**included, 'current': repo[2]}, other.copy()]
     monkeypatch.setattr(manager,'inventory_sources',inventory)
     from amplifier_web import updates
     original=updates.process
@@ -722,6 +722,97 @@ async def test_new_automatic_default_installs_eligible_updates_but_not_managed_p
     await manager.tick();assert events==['check','install']
     app.state['updates'].update(appAvailable=True,application={'canInstall':False})
     await manager.tick();assert events==['check','install']
+
+
+@pytest.mark.parametrize('profile_state', ['update', 'check_failed', 'pinned'])
+async def test_promotion_rechecks_new_profile_closure_before_optional_sources(app, repo, monkeypatch, profile_state):
+    import shutil
+    from amplifier_web import updates
+
+    manager, root = await prepare(app, repo)
+    for name in ('profile', 'optional'):
+        shutil.copytree(root, root.parent / name)
+        metadata = root.parent / name / '.amplifier_cache_meta.json'
+        metadata.write_text(json.dumps({**json.loads(metadata.read_text()),
+                                       'git_url': 'https://example.invalid/' + name}))
+    included = {**manager.inventory[0], 'updateTier': 'included'}
+    manager.inventory = [included]
+    app.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
+    app.state['updates'].update(
+        sequence={'stage': 'included', 'install': True, 'other': {'status': 'waiting'}},
+        items=[included])
+    validated = []
+
+    async def validate(stage, release):
+        validated.append({name: git(stage / 'foundation/cache' / name, 'rev-parse', 'HEAD')
+                          for name in ('repository', 'profile', 'optional')})
+
+    manager.validate = validate
+    await manager.install()
+    assert validated == [{'repository': repo[2], 'profile': repo[1], 'optional': repo[1]}]
+    assert app.state['updates']['sequence']['nextStage'] == 'included'
+
+    inventories, checked = [], []
+
+    async def inventory(**kwargs):
+        # This profile becomes eligible only in the newly qualified generation.
+        inventories.append(active_release(app.data_dir)['current'])
+        rows = []
+        for name, tier in [('repository', 'included'), ('profile', 'included'), ('optional', 'other')]:
+            row = {**included, 'id': name, 'path': 'cache/' + name,
+                   'url': included['url'] if name == 'repository' else 'https://example.invalid/' + name,
+                   'updateTier': tier,
+                   'current': git(foundation_home(app.data_dir) / 'cache' / name, 'rev-parse', 'HEAD'),
+                   'status': 'not_checked'}
+            if name == 'profile' and profile_state == 'pinned':
+                row.update(status='pinned', eligible=False, ref=repo[1], latest=repo[1])
+            rows.append(row)
+        return rows
+
+    original = updates.process
+
+    async def process(*args, **kwargs):
+        if args[1] == 'ls-remote':
+            name = args[2].rsplit('/', 1)[-1]
+            checked.append(name)
+            if name == 'profile' and profile_state == 'check_failed':
+                raise RuntimeError('Fixture source unavailable')
+            return repo[2] + ' refs/heads/main'
+        if 'fetch' in args:
+            args = tuple(str(repo[0]) if str(arg).startswith('https://example.invalid/') else arg
+                         for arg in args)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(manager, 'inventory_sources', inventory)
+    monkeypatch.setattr(updates, 'process', process)
+    await manager.tick()
+    state = app.state['updates']
+    if profile_state == 'check_failed':
+        assert state['phase'] == 'error'
+        assert state['sequence']['stage'] == 'included'
+        assert state['sequence']['included']['issues'] == 1
+        assert 'optional' not in checked
+        assert len(validated) == 1
+    elif profile_state == 'update':
+        assert validated[-1] == {'repository': repo[2], 'profile': repo[2], 'optional': repo[1]}
+        assert state['sequence']['nextStage'] == 'included'
+        assert 'optional' not in checked
+        await manager.tick()
+        assert validated[-1] == {'repository': repo[2], 'profile': repo[2], 'optional': repo[2]}
+        assert len(validated) == 3
+        assert state['sequence']['stage'] == 'complete'
+        assert state['sequence']['included']['status'] == 'current'
+        assert state['sequence']['install'] is False
+    else:
+        assert validated[-1] == {'repository': repo[2], 'profile': repo[1], 'optional': repo[2]}
+        assert len(validated) == 2
+        assert 'profile' not in checked
+        assert state['sequence']['stage'] == 'complete'
+        assert state['sequence']['install'] is False
+    previous = (list(inventories), list(checked), list(validated))
+    await manager.tick()
+    assert (inventories, checked, validated) == previous
+    assert git(root, 'rev-parse', 'HEAD') == repo[1]
 
 async def test_smart_tool_update_waits_for_idle_and_keeps_worker_runtime(app, monkeypatch):
     manager = app.update_manager

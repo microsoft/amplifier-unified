@@ -1964,7 +1964,10 @@ class UpdateManager:
                         sequence.update(stage='complete', install=False)
                         sequence.pop('nextStage', None)
                     elif tier == 'included':
-                        sequence.update(nextStage='other', included=tier_summary)
+                        # Promotion can qualify a profile whose included sources
+                        # were absent from the old generation's inventory. Check
+                        # the new closure before moving on to optional sources.
+                        sequence.update(nextStage='included', included=tier_summary)
                     elif any(row.get('kind')=='smart tool' and row.get('status')=='update' for row in items):
                         sequence.update(nextStage='other', other=tier_summary)
                     else:
