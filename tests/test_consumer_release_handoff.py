@@ -339,7 +339,7 @@ def test_original_host_graph_constrains_windows_without_installing_linux_package
 
 
 @pytest.mark.parametrize('target', ['linux-x86_64', 'linux-aarch64'])
-def test_linux_original_archive_and_frozen_graph_reach_platform_handoff(tmp_path, target):
+def test_linux_original_archive_and_frozen_graph_reach_platform_handoff(tmp_path, target, monkeypatch):
     from test_consumer_release_assets import candidate
     dist, app, github = application(tmp_path)
     root = policy(tmp_path / 'source', [target])
@@ -354,8 +354,10 @@ def test_linux_original_archive_and_frozen_graph_reach_platform_handoff(tmp_path
     with zipfile.ZipFile(archive,'w') as z:
         for path in (inputs_root/'payload').rglob('*'):
             if path.is_file():z.write(path,path.relative_to(inputs_root/'payload').as_posix())
+    from test_consumer_native_qualification import input_fixture, application_qualification
+    _, native = input_fixture(producer, manifest)
     (producer/'candidate.json').write_text(json.dumps({'source':SOURCE,'version':VERSION,'target':target,
-        'sha256':handoff.sha(archive),'manifestSha256':handoff.sha(inputs_root/'payload/bundle.json')}))
+        'sha256':handoff.sha(archive),'manifestSha256':native['manifestSha256'], 'qualification':native}))
     frozen=tmp_path/'frozen';frozen.mkdir()
     (frozen/'frozen-sources.json').write_text('{}');(frozen/'runtime-seed.lock').write_text('original lock')
     inputs={'schema_version':1,'source':SOURCE,
@@ -369,11 +371,15 @@ def test_linux_original_archive_and_frozen_graph_reach_platform_handoff(tmp_path
     value=selected();value['hosts']=[{'target':target,'host':{'runId':'101','source':'b'*40}}]
     assert handoff.selection(json.dumps(value),root=root,version=VERSION,source=SOURCE)==value
     work=tmp_path/'handoff';work.mkdir()
+    qualification = application_qualification(root, tmp_path/'app-work/host-resolution', SOURCE, VERSION, monkeypatch)
     result=handoff.assemble(value,root=root,dist=dist,work=work,github=github,application_proof=app,
-                            evidence=tmp_path/'app-work/host-resolution')
+                            evidence=tmp_path/'app-work/host-resolution', qualification=qualification)
     assert (dist/archive.name).read_bytes()==archive.read_bytes()
     assert result['nativeDelivery']['assets']==[]
     assert result['nativeDelivery']['producers'][0]['host']['source']=='b'*40
     assert not any(item[0]==handoff.MAC for item in github.reads)
     proof=copy.deepcopy(result);proof['nativeDelivery']['producers'][0]['inputs']['frozenSourcesSha256']='e'*64
     with pytest.raises(ValueError,match='frozen inputs changed'):handoff.verify_delivery(dist,proof,root=root)
+    (dist / handoff.NATIVE_QUALIFICATION_DIR / target / 'uv.lock').write_text('changed')
+    with pytest.raises(ValueError, match='inputs changed after assembly'):
+        handoff.verify_delivery(dist, result, root=root)

@@ -111,6 +111,17 @@ publisher revalidates that handoff and appends native hashes after recreating th
 package checksum base, before any tag or publication mutation. The existing Windows
 consumer path and previous-updater package checks remain in the same workflow.
 
+The maintained native builder also qualifies the complete installed graph. It
+compares the private interpreter's package/import probe and observed identities
+with the final resolver lock, materializer wheel receipts and sealed wheel
+inventory, including every Work-only module. This is independent of the smaller
+ordinary host and runtime test environments. Shared Git commits must still agree;
+absent rows and editable runtime rows without Git identity are recorded as such,
+not counted as tests of those commits. The publisher retains and rechecks the
+original lock, materialization record, wheel receipts and manifest. Native install,
+offline first chat and real-provider acceptance remain separate results. Earlier
+omission exceptions retain their original scope; they are not upgraded to passes.
+
 A published update is not proof that an existing Mac has adopted it. Installed
 acceptance still uses the retained bootstrap and ordinary safe update owner, then
 checks the original data identity, health, served assets and a real chat operation.

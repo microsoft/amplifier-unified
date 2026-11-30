@@ -1,0 +1,500 @@
+name: Build complete native host candidates
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Exact application commit stamped into the original wheel
+        type: string
+        required: true
+      application_run_id:
+        description: Original build run, or blank to build a private candidate with the normal release tools
+        type: string
+        required: false
+      application_attempt:
+        description: Exact original application run attempt
+        type: string
+        default: '1'
+        required: false
+      target:
+        description: Native target to qualify (all for the complete matrix)
+        type: choice
+        default: all
+        options: [all, linux-x86_64, linux-aarch64, darwin-x86_64, darwin-aarch64, windows-x86_64, windows-aarch64]
+      windows_baseline_run_id:
+        description: Optional earlier Windows x64 candidate run for actual installed update/rollback qualification
+        type: string
+        required: false
+      windows_baseline_scan_run_id:
+        description: Optional later successful scan-only run of the unchanged baseline
+        type: string
+        required: false
+      windows_baseline_scan_receipt_sha256:
+        description: Exact SHA256 of that baseline's later clean scan receipt
+        type: string
+        required: false
+      windows_wheel_cache_run_id:
+        description: Optional original windows-local-dependencies artifact for hash-matched wheel reuse
+        type: string
+        required: false
+  workflow_call:
+    inputs:
+      source:
+        type: string
+        required: true
+      application_run_id:
+        type: string
+        default: ''
+      application_attempt:
+        type: string
+        default: '1'
+      target:
+        type: string
+        default: all
+      windows_baseline_run_id:
+        type: string
+        default: ''
+      windows_baseline_scan_run_id:
+        type: string
+        default: ''
+      windows_baseline_scan_receipt_sha256:
+        type: string
+        default: ''
+      windows_wheel_cache_run_id:
+        type: string
+        default: ''
+
+# This reuses the ordinary release's wheel and host dependency selection. It
+# produces candidates only: native consumer acceptance and signed publication
+# remain explicit gates, not implications of a successful archive build.
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  select-targets:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        env:
+          SELECTED_TARGET: ${{ inputs.target || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          rows = [
+              {'target': 'linux-x86_64', 'runner': 'ubuntu-24.04', 'architecture': 'x64'},
+              {'target': 'linux-aarch64', 'runner': 'ubuntu-24.04-arm', 'architecture': 'arm64'},
+              {'target': 'darwin-x86_64', 'runner': 'macos-15-intel', 'architecture': 'x64'},
+              {'target': 'darwin-aarch64', 'runner': 'macos-15', 'architecture': 'arm64'},
+              {'target': 'windows-x86_64', 'runner': 'windows-2025', 'architecture': 'x64'},
+              {'target': 'windows-aarch64', 'runner': 'windows-11-arm', 'architecture': 'arm64'},
+          ]
+          selected = os.environ['SELECTED_TARGET']
+          rows = [row for row in rows if selected == 'all' or row['target'] == selected]
+          if not rows:
+              raise SystemExit('Select a supported native target')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
+              stream.write('matrix=' + json.dumps({'include': rows}) + '\n')
+          PY
+  prepare-candidate:
+    if: inputs.application_run_id == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      APPLICATION_SOURCE: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: false
+      - name: Prepare original candidate inputs using the normal release owners
+        run: |
+          test "$(git rev-parse HEAD)" = "$APPLICATION_SOURCE"
+          uv sync --locked --group dev --group artifacts
+          uv run --no-sync python scripts/qualify_host_dependencies.py --evidence "$RUNNER_TEMP/host-resolution"
+          python scripts/web_client_build.py prepare
+          python scripts/web_client_build.py verify
+          git diff --exit-code -- amplifier_web/static
+          version="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
+          python scripts/release.py stage-source --repository microsoft/amplifier-unified --revision "$APPLICATION_SOURCE" --version "$version"
+          uv build
+          python scripts/release.py verify --version "$version" --repository microsoft/amplifier-unified --revision "$APPLICATION_SOURCE"
+          uv run --no-sync python scripts/qualify_host_dependencies.py --verify --evidence "$RUNNER_TEMP/host-resolution"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-distributions
+          path: dist
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: host-source-resolution
+          path: ${{ runner.temp }}/host-resolution
+          if-no-files-found: error
+
+  freeze:
+    needs: prepare-candidate
+    if: always() && (needs.prepare-candidate.result == 'success' || needs.prepare-candidate.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+      GIT_TERMINAL_PROMPT: '0'
+      APPLICATION_RUN: ${{ inputs.application_run_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: inputs.application_run_id != ''
+        with:
+          ref: ${{ inputs.source }}
+          path: application-source
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-distributions
+          path: original-distributions
+          run-id: ${{ inputs.application_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: host-source-resolution
+          path: original-host-resolution
+          run-id: ${{ inputs.application_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify original application preparation identity
+        if: inputs.application_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLICATION_RUN: ${{ inputs.application_run_id }}
+          APPLICATION_ATTEMPT: ${{ inputs.application_attempt || '1' }}
+          APPLICATION_SOURCE: ${{ inputs.source }}
+        run: |
+          gh api "repos/microsoft/amplifier-unified/actions/runs/$APPLICATION_RUN" > application-run-api.json
+          python - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from consumer_desktop_inputs import validate_application_run
+          selected = validate_application_run(json.loads(Path('application-run-api.json').read_text()), source=os.environ['APPLICATION_SOURCE'], attempt=os.environ['APPLICATION_ATTEMPT'])
+          Path('application-run.json').write_text(json.dumps(selected, indent=2) + '\n')
+          PY
+      - name: Collect and freeze real Work source choices once
+        env:
+          APPLICATION_SOURCE: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
+        run: |
+          uv pip install --system 'packaging==25.0'
+          application=()
+          if [[ -n "$APPLICATION_RUN" ]]; then test -f application-run.json; application=(--application-checkout "$GITHUB_WORKSPACE/application-source"); fi
+          python -B scripts/build_consumer_candidate.py "${application[@]}" --freeze-only --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --output "$RUNNER_TEMP/frozen-consumer"
+          if [[ -f application-run.json ]]; then cp application-run.json "$RUNNER_TEMP/frozen-consumer/application-run.json"; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: consumer-frozen-sources
+          path: |
+            ${{ runner.temp }}/frozen-consumer/frozen-sources.json
+            ${{ runner.temp }}/frozen-consumer/runtime-seed.lock
+            ${{ runner.temp }}/frozen-consumer/producer-inputs.json
+            ${{ runner.temp }}/frozen-consumer/application-run.json
+            ${{ runner.temp }}/frozen-consumer/collection/collection.json
+          if-no-files-found: error
+
+  native:
+    needs: [freeze, select-targets]
+    # Reusing an original application deliberately skips prepare-candidate.
+    # Override the inherited success() check, but preserve cancellation/failure.
+    if: ${{ !cancelled() && needs.freeze.result == 'success' && needs.select-targets.result == 'success' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select-targets.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+      GIT_TERMINAL_PROMPT: '0'
+      APPLICATION_RUN: ${{ inputs.application_run_id }}
+      APPLICATION_SOURCE: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: inputs.application_run_id != ''
+        with:
+          ref: ${{ inputs.source }}
+          path: application-source
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.architecture }}
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-distributions
+          path: original-distributions
+          run-id: ${{ inputs.application_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: host-source-resolution
+          path: original-host-resolution
+          run-id: ${{ inputs.application_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: consumer-frozen-sources
+          path: frozen-consumer
+      - name: Build exact static ARM64 crypto prerequisites on the release runner
+        if: matrix.target == 'windows-aarch64'
+        run: python -B scripts/prepare_consumer_native_prerequisites.py --output "$RUNNER_TEMP/consumer-native-prerequisites"
+      - name: Reuse original qualified Windows wheel bytes as a hash-checked cache
+        if: matrix.target == 'windows-x86_64' && inputs.windows_wheel_cache_run_id != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-local-dependencies
+          path: ${{ runner.temp }}/windows-wheel-cache
+          run-id: ${{ inputs.windows_wheel_cache_run_id }}
+          github-token: ${{ github.token }}
+      - name: Observe hosted WSL capabilities without changing Windows or distributions
+        if: matrix.target == 'windows-x86_64'
+        shell: pwsh
+        run: pwsh -NoProfile -File tests/fixtures/wsl_capability.ps1 -Output (Join-Path $env:RUNNER_TEMP 'wsl-capabilities.json')
+      - name: Validate explicit later baseline scan selection
+        if: matrix.target == 'windows-x86_64'
+        shell: pwsh
+        env:
+          BASELINE_RUN_ID: ${{ inputs.windows_baseline_run_id }}
+          BASELINE_SCAN_RUN: ${{ inputs.windows_baseline_scan_run_id }}
+          BASELINE_SCAN_SHA256: ${{ inputs.windows_baseline_scan_receipt_sha256 }}
+        run: |
+          if ($env:BASELINE_SCAN_RUN -or $env:BASELINE_SCAN_SHA256) {
+            if ($env:BASELINE_RUN_ID -cnotmatch '^[1-9][0-9]*$' -or $env:BASELINE_SCAN_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:BASELINE_SCAN_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Select the exact baseline run, later scan run and receipt hash.' }
+          }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: matrix.target == 'windows-x86_64' && inputs.windows_baseline_scan_run_id != ''
+        with:
+          name: windows-host-acceptance
+          path: ${{ runner.temp }}/selected-baseline-scan
+          run-id: ${{ inputs.windows_baseline_scan_run_id }}
+          github-token: ${{ github.token }}
+      - name: Acquire the exact earlier Windows candidate for a fresh baseline trial
+        if: matrix.target == 'windows-x86_64' && inputs.windows_baseline_run_id != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: consumer-host-windows-x86_64
+          path: ${{ runner.temp }}/windows-baseline
+          run-id: ${{ inputs.windows_baseline_run_id }}
+          github-token: ${{ github.token }}
+      - name: Read the retained baseline compiler source
+        if: matrix.target == 'windows-x86_64' && inputs.windows_baseline_run_id != ''
+        id: baseline
+        shell: pwsh
+        run: |
+          $plan = Get-Content -Raw (Join-Path $env:RUNNER_TEMP 'windows-baseline/windows-setup/windows-consumer-plan.json') | ConvertFrom-Json
+          if ($plan.kind -ne 'windows-consumer-packaged' -or $plan.source -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid retained baseline producer identity' }
+          "source=$($plan.source)" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: matrix.target == 'windows-x86_64' && inputs.windows_baseline_run_id != ''
+        with:
+          ref: ${{ steps.baseline.outputs.source }}
+          path: retained-baseline-producer
+          persist-credentials: false
+      - name: Refresh hosted Defender definitions before building the scanned artifacts
+        if: matrix.target == 'windows-x86_64'
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $receipt = Join-Path $env:RUNNER_TEMP 'windows-defender-readiness.json'
+          if (Test-Path -LiteralPath $receipt) { throw 'Preserve the original definition readiness receipt.' }
+          $record = [ordered]@{schema=1; status='inconclusive'; minimumSignature='1.463.542.0'; policyChanged=$false; remediationRequested=$false; startedAt=[DateTime]::UtcNow.ToString('o')}
+          $fields = @('AMServiceEnabled','AntivirusEnabled','RealTimeProtectionEnabled','AMRunningMode','AMEngineVersion','AMProductVersion','AntivirusSignatureVersion','AntivirusSignatureLastUpdated')
+          try {
+            $record.before = Get-MpComputerStatus | Select-Object -Property $fields
+            Update-MpSignature -ErrorAction Stop
+            $record.after = Get-MpComputerStatus | Select-Object -Property $fields
+            foreach ($field in @('AMServiceEnabled','AntivirusEnabled','RealTimeProtectionEnabled','AMRunningMode')) {
+              if ($record.before.$field -ne $record.after.$field) { $record.policyChanged=$true; throw 'Protection state changed during normal definition refresh.' }
+            }
+            if (-not $record.after.AMServiceEnabled -or -not $record.after.AntivirusEnabled -or [version]$record.after.AntivirusSignatureVersion -lt [version]$record.minimumSignature) { throw 'Current Defender definitions are unavailable.' }
+            $record.status='ready'
+          } catch {
+            $record.errorType=$_.Exception.GetType().Name
+            throw
+          } finally {
+            $record.finishedAt=[DateTime]::UtcNow.ToString('o')
+            $record | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $receipt -Encoding utf8
+          }
+      - name: Materialize native wheels and seal the complete payload
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+          WINDOWS_WHEEL_CACHE_RUN: ${{ inputs.windows_wheel_cache_run_id }}
+        run: |
+          uv pip install --system 'packaging==25.0'
+          python -B -c 'import sys; sys.path.insert(0,"scripts"); from package_consumer_host import native_target; import os; assert native_target()==os.environ["EXPECTED_TARGET"]'
+          signing=()
+          if [[ "$RUNNER_OS" == macOS ]]; then signing=(--mac-signing-identity=-); fi
+          native=()
+          if [[ "$EXPECTED_TARGET" == windows-aarch64 ]]; then native=(--native-prerequisites "$RUNNER_TEMP/consumer-native-prerequisites/native-prerequisites.json"); fi
+          application=()
+          if [[ -n "$APPLICATION_RUN" ]]; then test -f frozen-consumer/application-run.json; application=(--application-checkout "$GITHUB_WORKSPACE/application-source"); fi
+          cache=()
+          if [[ "$EXPECTED_TARGET" == windows-x86_64 && -n "$WINDOWS_WHEEL_CACHE_RUN" ]]; then
+            cache_path=$(python -c 'from pathlib import Path; import os; rows=list((Path(os.environ["RUNNER_TEMP"])/"windows-wheel-cache").rglob("delivery")); assert len(rows)==1 and rows[0].is_dir(); print(rows[0])')
+            cache=(--wheel-cache "$cache_path")
+          fi
+          python -B scripts/build_consumer_candidate.py "${application[@]}" --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --frozen-sources frozen-consumer/frozen-sources.json --runtime-lock frozen-consumer/runtime-seed.lock --output "$RUNNER_TEMP/native-consumer" "${signing[@]}" "${native[@]}" "${cache[@]}"
+          if [[ -f frozen-consumer/application-run.json ]]; then cp frozen-consumer/application-run.json "$RUNNER_TEMP/native-consumer/application-run.json"; fi
+      - name: Run actual Work first chat with all external networking disabled
+        if: runner.os == 'Linux'
+        run: |
+          payload="$RUNNER_TEMP/native-consumer/host"
+          private_python="$(python -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); print(p/json.loads((p/"bundle.json").read_text())["python"])' "$payload")"
+          manifest="$(python -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "$payload/bundle.json")"
+          # Namespace lifetime is this child process only. The hosted runner and
+          # its job transport keep their original network configuration.
+          sudo unshare --net -- bash -c 'ip link set lo up; exec "$@"' -- "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/native-consumer/first-chat"
+      - name: Exercise native Windows installation and owned scheduled host
+        if: matrix.target == 'windows-x86_64'
+        shell: pwsh
+        env:
+          BASELINE_RUN_ID: ${{ inputs.windows_baseline_run_id }}
+          BASELINE_SCAN_RUN: ${{ inputs.windows_baseline_scan_run_id }}
+          BASELINE_SCAN_SHA256: ${{ inputs.windows_baseline_scan_receipt_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'native-consumer'
+          $candidate = Get-Content -LiteralPath (Join-Path $root 'candidate.json') -Raw | ConvertFrom-Json
+          $controller = Join-Path $root 'host/python/python.exe'
+          $baseline = @()
+          if ($env:BASELINE_RUN_ID) { $baseline = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'windows-baseline'), '--baseline-producer-source', (Join-Path $env:GITHUB_WORKSPACE 'retained-baseline-producer')) }
+          if ($env:BASELINE_SCAN_RUN) {
+            @'
+          import os, sys
+          from pathlib import Path
+          source = Path(os.environ['GITHUB_WORKSPACE'])
+          temp = Path(os.environ['RUNNER_TEMP'])
+          sys.path.insert(0, str(source / 'tests/fixtures'))
+          from windows_packaged_artifact_native import qualify_baseline
+          qualify_baseline(temp / 'windows-baseline', source / 'retained-baseline-producer',
+              temp / 'native-consumer/baseline-verification',
+              later_receipt=temp / 'selected-baseline-scan/evidence/windows-defender-scan.json',
+              later_sha256=os.environ['BASELINE_SCAN_SHA256'], later_run_id=os.environ['BASELINE_SCAN_RUN'])
+          '@ | & $controller -B -I -
+            if ($LASTEXITCODE -ne 0) { throw 'The selected unchanged baseline did not qualify under its later exact scan.' }
+            $baseline += @('--baseline-producer', (Join-Path $root 'baseline-verification/later-scan-verified-producer'), '--baseline-current-verifier')
+          }
+          & $controller -B -I tests/fixtures/windows_packaged_host_native.py --archive $candidate.archive --archive-sha256 $candidate.sha256 --manifest-sha256 $candidate.manifestSha256 --producer (Join-Path $root 'windows-setup') --output (Join-Path $root 'native-install-evidence') @baseline
+          if ($LASTEXITCODE -ne 0) { throw 'Native packaged host acceptance failed; inspect exact cleanup and result receipts.' }
+      - name: Qualify existing classic Setup and retained worker without package-network access
+        if: matrix.target == 'windows-x86_64' && inputs.windows_wheel_cache_run_id != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'native-consumer'
+          $wheels = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'windows-wheel-cache') -Filter 'amplifier_unified-0.137.3-py3-none-any.whl' -File -Recurse)
+          if ($wheels.Count -ne 1) { throw 'Select the one original qualified earlier app wheel; do not reacquire dependencies.' }
+          $controller = Join-Path $root 'host/python/python.exe'
+          $uv = (Get-Command uv.exe -ErrorAction Stop).Source
+          & $controller -B -I tests/fixtures/windows_packaged_legacy_native.py --native-build $root --previous-wheel $wheels[0].FullName --uv $uv --output (Join-Path $root 'legacy-install-evidence')
+          if ($LASTEXITCODE -ne 0) { throw 'Retained legacy worker qualification failed; inspect original result and cleanup.' }
+      - name: Run actual Work first chat under macOS loopback-only policy
+        if: runner.os == 'macOS'
+        run: |
+          payload="$RUNNER_TEMP/native-consumer/host"
+          private_python="$(python -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); print(p/json.loads((p/"bundle.json").read_text())["python"])' "$payload")"
+          manifest="$(python -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "$payload/bundle.json")"
+          /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_macos_network.py"
+          /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/native-consumer/first-chat"
+      - name: Retain original hosted definition readiness
+        if: always() && matrix.target == 'windows-x86_64'
+        shell: pwsh
+        run: |
+          $receipt = Join-Path $env:RUNNER_TEMP 'windows-defender-readiness.json'
+          if (Test-Path -LiteralPath $receipt) {
+            $root = Join-Path $env:RUNNER_TEMP 'native-consumer'
+            New-Item -ItemType Directory -Path $root -Force | Out-Null
+            Copy-Item -LiteralPath $receipt -Destination (Join-Path $root 'defender-readiness.json')
+          }
+      - name: Retain exact candidate assets and finite producer evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: consumer-host-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/native-consumer/archive
+            ${{ runner.temp }}/native-consumer/windows-setup
+            ${{ runner.temp }}/native-consumer/producer-scripts
+            ${{ runner.temp }}/native-consumer/producer-scripts.json
+            ${{ runner.temp }}/native-consumer/defender-readiness.json
+            ${{ runner.temp }}/native-consumer/linux-setup
+            ${{ runner.temp }}/native-consumer/candidate.json
+            ${{ runner.temp }}/native-consumer/producer-inputs.json
+            ${{ runner.temp }}/native-consumer/application-run.json
+            ${{ runner.temp }}/native-consumer/collector-project/pyproject.toml
+            ${{ runner.temp }}/native-consumer/collector-project/uv.lock
+            ${{ runner.temp }}/native-consumer/collection/collection.json
+            ${{ runner.temp }}/native-consumer/collection/private-state.json
+            ${{ runner.temp }}/native-consumer/closure/uv.lock
+            ${{ runner.temp }}/native-consumer/closure/consumer-inputs.json
+            ${{ runner.temp }}/native-consumer/inputs/materialization.json
+            ${{ runner.temp }}/native-consumer/inputs/wheel-receipts.json
+            ${{ runner.temp }}/native-consumer/inputs/uv.lock
+            ${{ runner.temp }}/native-consumer/first-chat/first-chat-result.json
+            ${{ runner.temp }}/native-consumer/first-chat/payload-before.json
+            ${{ runner.temp }}/native-consumer/first-chat/payload-after.json
+            ${{ runner.temp }}/native-consumer/baseline-verification/evidence
+            ${{ runner.temp }}/native-consumer/native-install-evidence
+            ${{ runner.temp }}/native-consumer/legacy-install-evidence
+          if-no-files-found: warn
+      - name: Retain finite native prerequisite evidence
+        if: always() && matrix.target == 'windows-aarch64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: consumer-native-prerequisites-windows-aarch64
+          path: |
+            ${{ runner.temp }}/consumer-native-prerequisites/native-prerequisites.json
+            ${{ runner.temp }}/consumer-native-prerequisites/vcpkg.json
+            ${{ runner.temp }}/consumer-native-prerequisites/installed/vcpkg/status
+            ${{ runner.temp }}/consumer-native-prerequisites/buildtrees/openssl/*.log
+          if-no-files-found: warn
+      - name: Retain read-only WSL capability evidence
+        if: always() && matrix.target == 'windows-x86_64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: consumer-wsl-capabilities
+          path: ${{ runner.temp }}/wsl-capabilities.json
+          if-no-files-found: warn

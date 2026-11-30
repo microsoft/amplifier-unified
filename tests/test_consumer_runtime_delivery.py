@@ -19,7 +19,7 @@ def write(path, value):
 
 
 @pytest.fixture
-def prepared(tmp_path):
+def prepared(tmp_path, monkeypatch):
     dist, archive, _, selected = candidate(tmp_path)
     (dist / 'amplifier_unified-1.2.3.tar.gz').write_bytes(b'original source archive')
     (dist / 'SHA256SUMS').write_text(''.join(f'{handoff.sha(p)}  {p.name}\n' for p in sorted(dist.iterdir()) if p.name != 'SHA256SUMS'))
@@ -53,6 +53,12 @@ def prepared(tmp_path):
     write(frozen / 'producer-inputs.json', {**inputs, 'target': 'linux-x86_64',
           'frozenSourcesSha256': None, 'sharedRuntimeLockSha256': None})
     hostdir = tmp_path / 'host'; hostdir.mkdir(); write(hostdir / 'producer-inputs.json', inputs)
+    from test_consumer_native_qualification import input_fixture, application_qualification
+    manifest = json.loads((tmp_path / 'payload/bundle.json').read_bytes())
+    _, native = input_fixture(hostdir, manifest)
+    write(hostdir / 'candidate.json', {'source': source, 'version': '1.2.3', 'target': target,
+                                     'manifestSha256': native['manifestSha256'], 'qualification': native})
+    qualification = application_qualification(root, evidence, source, '1.2.3', monkeypatch)
     signeddir = tmp_path / 'signed'; (signeddir / 'archive').mkdir(parents=True)
     shutil.copyfile(archive, signeddir / 'archive' / archive.name)
     manifest_name = archive.name.removesuffix('.zip') + '.manifest.json'
@@ -77,7 +83,7 @@ def prepared(tmp_path):
                     'transportSha256': 'f' * 64}
     work = tmp_path / 'work'; work.mkdir()
     return dict(value=value, root=root, dist=dist, work=work, github=OriginalArtifacts(), application_proof=proof,
-                evidence=evidence), info, inputs, signeddir, hostdir, frozen
+                evidence=evidence, qualification=qualification), info, inputs, signeddir, hostdir, frozen
 
 
 def test_update_only_uses_original_signed_host_and_frozen_inputs_without_new_setup(prepared):

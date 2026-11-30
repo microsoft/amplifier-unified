@@ -23,7 +23,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from amplifier_web.consumer_bundles import _object
+from amplifier_web.consumer_bundles import MAX_MANIFEST_BYTES, _object
 
 UNIFIED = 'microsoft/amplifier-unified'
 MAC = 'microsoft/amplifier-client-macos'
@@ -38,6 +38,7 @@ WINDOWS_SOURCES = ('install.ps1', 'windows_bootstrap_native.cs', 'windows_consum
                    'windows_bootstrap_capsule.py', 'windows_private_git.py', 'windows_bootstrap_native.py',
                    'windows_consumer_release.py', 'scan_windows_consumer.py')
 WINDOWS_SOURCE_DIR = '.windows-producer-scripts'
+NATIVE_QUALIFICATION_DIR = '.native-qualification'
 
 
 def windows_names(version):
@@ -45,9 +46,9 @@ def windows_names(version):
             'windows-consumer-plan.json', 'windows-consumer-release.json', 'WINDOWS_SHA256SUMS')
 
 
-def load(path):
+def load(path, *, limit=MAX_JSON):
     path = Path(path)
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_JSON:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
         raise ValueError('Expected a bounded original producer receipt')
     return json.loads(path.read_bytes(), object_pairs_hook=_object)
 
@@ -388,6 +389,22 @@ def verify_delivery(dist, receipt, *, root):
         check_inputs(proof.get('collectionInputs', {}), application_proof=app, root=root, source=source)
         check_inputs(proof.get('inputs', {}), application_proof=app, root=root,
                      source=source, target=row['target'], frozen=frozen)
+        if 'graphQualification' in proof:
+            # Old retained deliveries keep their original proof. New assembly
+            # below requires the complete locked/native comparison on every OS.
+            from consumer_native_qualification import verify as verify_native_graph
+            graph_proof = proof['graphQualification']
+            folder = dist / NATIVE_QUALIFICATION_DIR / row['target']
+            names = ('manifest.json', 'materialization.json', 'wheel-receipts.json', 'uv.lock')
+            if graph_proof.get('files') != {name: sha(folder / name) for name in names}:
+                raise ValueError('Native graph qualification inputs changed after assembly')
+            original = load(folder / 'manifest.json', limit=MAX_MANIFEST_BYTES)
+            shipped = load(dist / row['manifest'], limit=MAX_MANIFEST_BYTES)
+            if (any(original.get(key) != shipped.get(key) for key in ('source', 'version', 'target'))
+                    or original['build_inputs']['wheels'] != shipped['build_inputs']['wheels']):
+                raise ValueError('Delivered payload differs from the qualified native selection')
+            verify_native_graph(graph_proof['record'], manifest=original,
+                                manifest_sha256=sha(folder / 'manifest.json'), inputs=folder)
         if row['target'] == 'windows-x86_64':
             verify_windows(dist, row, proof, version=version, source=source)
             continue
@@ -439,16 +456,50 @@ def verify_windows(dist, host, proof, *, version, source):
     return result
 
 
-def qualify_windows(report, *, root, work, qualification):
+def qualify_windows(report, *, root, work, qualification, native_graph=None):
     if qualification is None:
         raise ValueError('Complete Windows delivery requires the release host/runtime qualification')
     from release_qualification import verify_consumer
     value = load(report)
     if value.get('kind') != 'windows-consumer-packaged':
         raise ValueError('Select the complete Windows producer qualification')
+    if native_graph is not None:
+        if value['qualification']['componentGraph'] != native_graph:
+            raise ValueError('Windows Setup and complete native qualification observed different graphs')
+        from release_qualification import verify_native_consumer
+        return verify_native_consumer(root, qualification['evidence'], qualification['candidate'],
+                                      native_graph, qualification['receipts'])
     plan = work / 'windows-qualification-plan.json'
     plan.write_text(json.dumps({'graph': value['qualification']['componentGraph']}))
     verify_consumer(root, qualification['evidence'], qualification['candidate'], plan, qualification['receipts'])
+
+
+def qualify_native(folder, *, source, version, target):
+    """Read original probe and locked input bytes; never execute a producer."""
+    from consumer_native_qualification import verify
+    host = load(folder / 'candidate.json')
+    if any(host.get(key) != value for key, value in
+           {'source': source, 'version': version, 'target': target}.items()):
+        raise ValueError('Native candidate differs from the selected application')
+    sidecar = folder / 'archive' / f'amplifier-unified-{version}-{target}.manifest.json'
+    if sha(sidecar) != host.get('manifestSha256'):
+        raise ValueError('Native qualification manifest changed')
+    manifest = load(sidecar, limit=MAX_MANIFEST_BYTES)
+    if any(manifest.get(key) != host[key] for key in ('source', 'version', 'target')):
+        raise ValueError('Native manifest differs from its candidate')
+    graph = verify(host.get('qualification'), manifest=manifest,
+                   manifest_sha256=host['manifestSha256'], inputs=folder / 'inputs')
+    return host, graph
+
+
+def retain_native_inputs(folder, staged, *, target, version):
+    destination = staged / NATIVE_QUALIFICATION_DIR / target
+    destination.mkdir(parents=True)
+    originals = {'manifest.json': folder / 'archive' / f'amplifier-unified-{version}-{target}.manifest.json',
+                 **{name: folder / 'inputs' / name for name in ('materialization.json', 'wheel-receipts.json', 'uv.lock')}}
+    for name, path in originals.items():
+        shutil.copyfile(path, destination / name)
+    return {name: sha(destination / name) for name in originals}
 
 
 def require_delivery(root, dist):
@@ -490,6 +541,15 @@ def assemble(value, *, root, dist, work, github, application_proof, evidence=Non
         check_inputs(proof['collectionInputs'], application_proof=app, root=root, source=value['source'])
         check_inputs(proof['inputs'], application_proof=app, root=root, source=value['source'],
                      target=target, frozen=proof['frozenInputs'])
+        host, native_graph = qualify_native(folder, source=value['source'], version=value['version'], target=target)
+        if qualification is None:
+            raise ValueError('Native delivery requires the original application qualification')
+        from release_qualification import verify_native_consumer
+        proof['graphQualification'] = {
+            'record': host['qualification'],
+            'files': retain_native_inputs(folder, staged, target=target, version=value['version']),
+            'scope': verify_native_consumer(root, qualification['evidence'], qualification['candidate'],
+                                           native_graph, qualification['receipts'])}
         if target == 'windows-x86_64':
             import windows_consumer_release
             from scan_windows_consumer import REPORT as scan_report
@@ -523,7 +583,8 @@ def assemble(value, *, root, dist, work, github, application_proof, evidence=Non
                 script_dir=staged / WINDOWS_SOURCE_DIR)
             if [path.name for path in paths] != list(windows_names(value['version'])):
                 raise ValueError('Windows verifier returned an unexpected public asset set')
-            qualify_windows(setup / windows_consumer_release.REPORT, root=root, work=work, qualification=qualification)
+            qualify_windows(setup / windows_consumer_release.REPORT, root=root, work=work,
+                            qualification=qualification, native_graph=native_graph)
             for path in paths:
                 shutil.copyfile(path, staged / path.name)
                 extras.append({'name': path.name, 'sha256': sha(path), 'target': target, 'kind': 'windows-setup'})
@@ -566,14 +627,21 @@ def assemble(value, *, root, dist, work, github, application_proof, evidence=Non
     try:
         files = sorted(p for p in staged.iterdir() if p.is_file()
                        and p.name not in app['distributions'] and p.name != 'complete-hosts.json')
+        for row in value['hosts']:
+            files += sorted((staged / NATIVE_QUALIFICATION_DIR / row['target']).iterdir())
         if any(row['target'] == 'windows-x86_64' for row in value['hosts']):
             files += [staged / WINDOWS_SOURCE_DIR / name for name in WINDOWS_SOURCES]
             files.append(staged / windows_consumer_release.COMMAND_SOURCE)
         for path in [*files, staged / 'complete-hosts.json']:
             destination = dist / path.relative_to(staged)
-            if not destination.parent.exists():
-                destination.parent.mkdir(parents=True)
-                directories.append(destination.parent)
+            missing = []
+            parent = destination.parent
+            while not parent.exists():
+                missing.append(parent)
+                parent = parent.parent
+            for parent in reversed(missing):
+                parent.mkdir()
+                directories.append(parent)
             with path.open('rb') as incoming, destination.open('xb') as outgoing:
                 created.append(destination); shutil.copyfileobj(incoming, outgoing)
     except BaseException:

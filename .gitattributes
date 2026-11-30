@@ -40,6 +40,8 @@
 /assets/** source-context=assets
 /plans/** source-context=documentation
 /compat/** source-context=source
+/packaging/consumer/python-source.json source-context=configuration
+/packaging/consumer/python/** source-context=generated linguist-vendored=true -text
 
 # Authored configuration and guides remain discoverable beside their consumers.
 pyproject.toml source-context=configuration
