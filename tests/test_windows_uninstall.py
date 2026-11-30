@@ -3294,6 +3294,8 @@ def _setup_source():
 
 def test_setup_creates_no_top_level_name_that_uninstall_does_not_know():
     """Reads setup's source. A new top-level name there must be added to `windows_uninstall` first."""
+    from amplifier_web import windows_consumer_adoption as adoption, windows_consumer_paths as locations
+
     text = _setup_source()
     names, forms = set(), set()
     for argument in re.findall(r"Path\.Combine\((?:root|Storage\.Root),([^,)]*)", text):
@@ -3355,6 +3357,9 @@ def test_setup_creates_no_top_level_name_that_uninstall_does_not_know():
     assert 'string name=ChildPrefix+sequence.ToString(CultureInfo.InvariantCulture);' in text
     assert 'ChildPrefix="upgrade-"+attempt+"-child-";' in text
     names.update(["amplifier_unified-10.20.30-py3-none-any.whl", "child-1.stderr.txt", "child-12.failure.json"])
+    # The Python adoption owner publishes these beside the files made by C#.
+    # Its identity is not a C# path literal, but both records belong to setup.
+    names.update((locations.IDENTITY, adoption.OPERATION))
     names = sorted({name.replace("\\\\", "\\").split("\\")[0] for name in names})
     assert len(names) > 30 and {"app", "uv.zip", "git.tar.bz2", "Launch Unified.lnk", plan.STARTED} <= set(names)
     groups = plan.sort(names, True, packaged=True)  # A complete host made by this setup source.
@@ -3498,7 +3503,7 @@ def native_installation(tmp_path, request):
     """
     import _winapi
     import winreg
-    from amplifier_web import windows_files
+    from amplifier_web import windows_consumer as consumer, windows_consumer_paths as locations, windows_files
     from amplifier_web.deployment import write_private
     store = getattr(request, "param", "source-store")
     assert store in STORES
@@ -3525,12 +3530,18 @@ def native_installation(tmp_path, request):
                 "components.txt": "c", "install.log": "l", "uv.zip": "z", "private-git.json": "{}",
                 "private-git.py": "#", "amplifier_unified-1.0.0-py3-none-any.whl": "w", "Launch Unified.lnk": "l",
                 "launcher-1.0.0-0a1b2c3d/Scripts/pythonw.exe": "MZ", "git/cmd/git.exe": "MZ", "uv/uv.exe": "MZ",
-                "consumer-install.json": "{}", "consumer-qualified.json": "{}",
                 "python/cpython-3.13.17-windows-x86_64-none/python.exe": "MZ, never started",
                 "python/cpython-3.13.17-windows-x86_64-none/Lib/os.py": "#"}
         for name, text in tree.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_text(text)
+        # These are private setup receipts. Ordinary writes on an elevated
+        # runner create Administrator-owned files which the real path reader
+        # correctly refuses, unlike the records that setup publishes.
+        for name in (consumer.RECEIPT, consumer.QUALIFICATION):
+            write_private(root / name, "{}", owned_root=root)
+            assert locations.raw(root, name) == b"{}"
+        assert locations.paths(root) == locations.defaults(root)
         (root / "python/probe").mkdir()
         source = next(path for path in (Path(sys.base_prefix) / "vcruntime140.dll",
                                         Path(os.environ["SystemRoot"]) / "System32/version.dll") if path.exists())
