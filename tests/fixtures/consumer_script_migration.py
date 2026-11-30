@@ -18,6 +18,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from consumer_api_model import tls_material
+
 
 def guarded(resource):
     value = json.loads(Path(resource).read_bytes())
@@ -74,12 +77,15 @@ def confirm_script_stopped(run, label):
     return {"activeState": values["ActiveState"], "mainPid": int(values["MainPID"])}
 
 
-def prepare_script_baseline(run, launcher, ownership):
-    """Seed an existing-chat trial with ordinary local HTTPS configuration."""
+def prepare_script_baseline(run, launcher, ownership, *, https=False):
+    """Keep default script networking; optional HTTPS is a separate trial."""
     # A brand-new script host has not created chat ownership storage yet. This
     # explicitly owned fixture is about retaining a saved chat, not discovery
     # of an unused script installation with missing folders.
     ownership.mkdir(mode=0o700, parents=True, exist_ok=False)
+    if not https:
+        return {"kind": "seeded-existing-chat", "network": "unchanged default loopback HTTP",
+                "ownership": str(ownership), "emptyScriptDiscovery": "Not exercised"}
     # Unlike start/status, the normal stop command confirms completion by exit
     # status and emits no JSON, even with --json.
     run([launcher, "service", "stop"], "baseline-stop-for-tls")
@@ -136,7 +142,8 @@ async def retained_state(resource, identity_file, *, seed):
                     "nextMessageRevision", "interruptionRevision", "executionRevision", "task", "queuedMessages")},
                 "messages": session.get("messages"), "files": hashes,
                 "browserHistoryScope": auth.history_scope(auth.session_secret(home), "synthetic-browser", home),
-                "dataIdentity": auth.data_identity(home), "runtimeStarted": app.runtime is not None}
+                "dataIdentity": auth.data_identity(home), "tls": tls_material(home),
+                "runtimeStarted": app.runtime is not None}
     finally:
         await app.close()
 
@@ -201,7 +208,7 @@ def main(args):
         launcher = Path.home() / ".local/bin/amplifier-unified"
         run(["bash", args.legacy_script, "--version", args.legacy_version, "--no-open", "--anonymous"], "actual-script-install", timeout=1200)
         report["baselinePreparation"] = prepare_script_baseline(
-            run, launcher, Path(os.environ["AMPLIFIER_SESSION_STATE_HOME"]))
+            run, launcher, Path(os.environ["AMPLIFIER_SESSION_STATE_HOME"]), https=getattr(args, "https_baseline", False))
         report["scriptHealth"] = run([launcher, "service", "status", "--json", "--wait", "30"], "script-health", json_result=True)
         assert report["scriptHealth"]["ok"] is True
         legacy_python = launcher.resolve().parent / "python"
@@ -276,6 +283,8 @@ if __name__ == "__main__":
     parser.add_argument("--before-nonce")
     parser.add_argument("--after-nonce")
     parser.add_argument("--port", type=int, default=18462)
+    parser.add_argument("--https-baseline", action="store_true",
+                        help="Separate explicit HTTPS case; default preserves the public script's local HTTP setup")
     selected = parser.parse_args()
     if selected.state:
         print(json.dumps(asyncio.run(retained_state(selected.resource, selected.identity, seed=selected.state == "seed"))))

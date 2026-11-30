@@ -34,6 +34,15 @@ roots remain in place. Saved chats, native identities, credentials, TLS/sign-in
 identity, origins, ports, component choices, held input and Stop revisions keep
 their original owners. No database restore is used to roll back software.
 
+An existing POSIX script installation with local-only HTTP keeps that connection:
+TLS is disabled, no public origins are published, and the configured loopback
+binds must yield an admitted numeric local address through the normal health
+owner. Setup returns `network: {mode: "retained-loopback-http", origin: "http://..."}`
+without CA metadata and opens it without a certificate guide. It does not create
+TLS files, change settings or install trust. This is not a fallback for broken
+HTTPS or remote HTTP. Fresh installations still prepare HTTPS; existing HTTPS and
+native Windows retain their certificate checks.
+
 ## Prepare, activate and recover
 
 The shared native/Linux entry is `python -B -I -m

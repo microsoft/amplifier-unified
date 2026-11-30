@@ -1,6 +1,7 @@
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 from cryptography import x509
@@ -87,6 +88,75 @@ def test_existing_manually_configured_host_is_untouched(tmp_path):
     before = snapshot(tmp_path)
     with pytest.raises(ValueError, match="already has server configuration"):
         consumer_network.prepare_consumer_network(tmp_path)
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("bind, origin", [("127.0.0.1", "http://127.0.0.1:18462"),
+                                         ("::1", "http://[::1]:18462")])
+def test_existing_posix_loopback_http_keeps_all_files_and_needs_no_ca(tmp_path, monkeypatch, bind, origin):
+    monkeypatch.setattr(consumer_network, "os", SimpleNamespace(name="posix"))
+    deployment.load_server_config(tmp_path, overrides={"port": 18462, "bind": [bind]})
+    before = snapshot(tmp_path)
+    for name in ("setup_local_ca", "ca_fingerprint", "tls_ready", "certificate_checks"):
+        monkeypatch.setattr(tls, name, lambda *a, **k: pytest.fail("HTTP must not prepare or inspect TLS"))
+    assert consumer_network.existing_network(tmp_path) == {
+        "mode": "retained-loopback-http", "origin": origin}
+    assert snapshot(tmp_path) == before
+    assert not (tmp_path / "config/tls").exists()
+
+
+def test_existing_localhost_http_uses_only_canonical_numeric_probe_targets(tmp_path, monkeypatch):
+    from amplifier_web import update_readiness
+    monkeypatch.setattr(consumer_network, "os", SimpleNamespace(name="posix"))
+    deployment.load_server_config(tmp_path, overrides={"port": 18462, "bind": ["localhost"]})
+    calls = []
+    original = update_readiness.probe_targets
+    def targets(manager):
+        calls.append(manager)
+        return original(manager)
+    monkeypatch.setattr(update_readiness, "probe_targets", targets)
+    before = snapshot(tmp_path)
+    result = consumer_network.existing_network(tmp_path)
+    assert result["origin"] in {"http://127.0.0.1:18462", "http://[::1]:18462"}
+    assert len(calls) == 1 and calls[0].service.server_config["bind"] == ["localhost"]
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("fault", ["published-local", "published-remote", "wildcard-v4", "wildcard-v6",
+                                   "remote", "named-remote", "cert-without-tls", "incomplete-tls", "windows"])
+def test_http_preservation_refuses_other_network_modes_without_writes(tmp_path, monkeypatch, fault):
+    import yaml
+    monkeypatch.setattr(consumer_network, "os", SimpleNamespace(name="nt" if fault == "windows" else "posix"))
+    config = deployment.load_server_config(tmp_path)
+    if fault.startswith("published-"):
+        config["public_origins"] = ["http://127.0.0.1:8941" if fault == "published-local" else "http://remote.example:8941"]
+    elif fault in {"wildcard-v4", "wildcard-v6", "remote", "named-remote"}:
+        config["bind"] = [{"wildcard-v4": "0.0.0.0", "wildcard-v6": "::",
+                           "remote": "192.0.2.1", "named-remote": "remote.example"}[fault]]
+    elif fault == "cert-without-tls":
+        config["tls"]["cert"] = "config/tls/leaf.crt"
+    elif fault == "incomplete-tls":
+        config["tls"]["method"] = "ca"
+    # Retain malformed existing configurations too; do not repair them for setup.
+    deployment.config_path(tmp_path).write_text(yaml.safe_dump(config))
+    before = snapshot(tmp_path)
+    with pytest.raises(ValueError):
+        consumer_network.existing_network(tmp_path)
+    assert snapshot(tmp_path) == before
+    assert not (tmp_path / "config/tls").exists()
+
+
+def test_http_preservation_requires_existing_config_and_an_admitted_address(tmp_path, monkeypatch):
+    from amplifier_web import update_readiness
+    monkeypatch.setattr(consumer_network, "os", SimpleNamespace(name="posix"))
+    with pytest.raises(ValueError, match="existing host"):
+        consumer_network.existing_network(tmp_path)
+    assert snapshot(tmp_path) == {}
+    deployment.load_server_config(tmp_path)
+    before = snapshot(tmp_path)
+    monkeypatch.setattr(update_readiness, "probe_targets", lambda manager: ([], None))
+    with pytest.raises(ValueError, match="settings were kept"):
+        consumer_network.existing_network(tmp_path)
     assert snapshot(tmp_path) == before
 
 

@@ -121,13 +121,13 @@ def test_script_baseline_uses_ordinary_stopped_tls_setup_before_api(tmp_path):
             return SimpleNamespace(stdout="MainPID=0\nActiveState=inactive\n")
         return {"ok": True}
 
-    result = fixture.prepare_script_baseline(run, launcher, ownership)
+    result = fixture.prepare_script_baseline(run, launcher, ownership, https=True)
     assert [command[1:] for command, _ in calls if command[0] == launcher] == [
         ["service", "stop"], ["setup-tls", "default"], ["service", "start", "--json"]]
     assert result["emptyScriptDiscovery"] == "Not exercised"
     assert ownership.stat().st_mode & 0o777 == 0o700
     with pytest.raises(FileExistsError):
-        fixture.prepare_script_baseline(run, launcher, ownership)
+        fixture.prepare_script_baseline(run, launcher, ownership, https=True)
     assert len(calls) == 4
 
 
@@ -138,7 +138,7 @@ def test_script_baseline_does_not_continue_after_failed_https_start(tmp_path):
         return {"ok": label != "baseline-https-start"}
 
     with pytest.raises(RuntimeError, match="did not start"):
-        fixture.prepare_script_baseline(run, tmp_path / "amplifier-unified", tmp_path / "ownership")
+        fixture.prepare_script_baseline(run, tmp_path / "amplifier-unified", tmp_path / "ownership", https=True)
 
 
 def test_script_baseline_requires_confirmed_stop_before_tls_setup(tmp_path):
@@ -149,7 +149,7 @@ def test_script_baseline_requires_confirmed_stop_before_tls_setup(tmp_path):
         raise RuntimeError("normal stop did not complete")
 
     with pytest.raises(RuntimeError, match="did not complete"):
-        fixture.prepare_script_baseline(run, tmp_path / "amplifier-unified", tmp_path / "ownership")
+        fixture.prepare_script_baseline(run, tmp_path / "amplifier-unified", tmp_path / "ownership", https=True)
     assert calls == ["baseline-stop-for-tls"]
 
 
@@ -160,3 +160,23 @@ def test_migration_requires_observed_stop_before_tls_or_state_seed(output):
 
     with pytest.raises(RuntimeError, match="stopped state"):
         fixture.confirm_script_stopped(run, "stopped-state")
+
+
+def test_default_script_baseline_keeps_http_and_never_prepares_tls(tmp_path):
+    ownership = tmp_path / "ownership"
+    result = fixture.prepare_script_baseline(
+        lambda *a, **kw: pytest.fail("Default HTTP baseline needs no configuration or restart"),
+        tmp_path / "amplifier-unified", ownership)
+    assert result["network"] == "unchanged default loopback HTTP"
+    assert ownership.is_dir() and not (tmp_path / "config/tls").exists()
+
+
+def test_tls_absence_is_retained_and_new_files_change_the_witness(tmp_path):
+    before = fixture.tls_material(tmp_path)
+    assert before == {"exists": False, "files": {}}
+    folder = tmp_path / "config/tls"
+    folder.mkdir(parents=True)
+    assert fixture.tls_material(tmp_path) != before
+    (folder / "ca.crt").write_text("synthetic certificate")
+    (folder / "ca.crt").chmod(0o600)
+    assert set(fixture.tls_material(tmp_path)["files"]) == {"ca.crt"}

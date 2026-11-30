@@ -52,6 +52,35 @@ def test_adopted_browser_guide_keeps_the_existing_data_home_and_certificate(tmp_
     assert result["trustChanged"] is False
 
 
+@pytest.mark.parametrize("origin", ["http://127.0.0.1:18462", "http://[::1]:18462"])
+def test_retained_http_needs_no_certificate_guide_or_files(tmp_path, origin):
+    root = tmp_path / "new-program"
+    home = tmp_path / "old-data"
+    network = {"mode": "retained-loopback-http", "origin": origin}
+    assert setup["browser_guidance"]({"root": str(root), "home": str(home), "network": network}) is None
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("network", [
+    {"origin": "http://127.0.0.1:8941"},
+    {"mode": "retained-loopback-http", "origin": "https://127.0.0.1:8941"},
+    {"mode": "retained-loopback-http", "origin": "http://remote.example:8941"},
+    {"mode": "retained-loopback-http", "origin": "http://192.0.2.1:8941"},
+    {"mode": "retained-loopback-http", "origin": "http://user@127.0.0.1:8941"},
+    {"mode": "retained-loopback-http", "origin": "http://127.0.0.1:8941/other"},
+    {"mode": "retained-loopback-http", "origin": "http://127.0.0.1:8941?other"},
+    {"mode": "retained-loopback-http", "origin": "http://127.0.0.1:8941#other"},
+    {"mode": "retained-loopback-http", "origin": "http://127.0.0.1"},
+    {"mode": "retained-loopback-http", "origin": "http://127.0.0.1:0"},
+    {"mode": "retained-loopback-http", "origin": "http://127.0.0.1:8941", "caFingerprint": "unexpected"},
+    {"mode": "unknown", "origin": "https://127.0.0.1:8941"},
+])
+def test_only_explicit_valid_loopback_http_can_skip_certificate_guidance(tmp_path, network):
+    with pytest.raises(ValueError):
+        setup["browser_guidance"]({"root": str(tmp_path), "home": str(tmp_path / "home"), "network": network})
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("accepted", [True, False])
 def test_installer_opens_local_trust_guide_before_secure_app_entry(tmp_path, monkeypatch, accepted):
     guide = tmp_path / "User's Amplifier #1" / "browser-setup/index.html"
@@ -246,3 +275,48 @@ def test_install_only_is_success_without_restarting_an_existing_service(tmp_path
     assert recorded["service"]["ready"] is existing_ready
     assert recorded["status"] == ("ready" if existing_ready else "installed")
     assert "browserLaunchRequested" not in recorded
+
+
+@pytest.mark.parametrize("status, flags, opened", [
+    ("ready", [], True), ("ready", ["--no-open"], False), ("ready", ["--headless"], False),
+    ("installed", [], False), ("unknown", [], False),
+])
+def test_retained_http_entry_opens_only_ready_local_address_without_trust_steps(
+        tmp_path, monkeypatch, capsys, status, flags, opened):
+    scope = setup["main"].__globals__
+    monkeypatch.setitem(scope, "__file__", str(tmp_path / "setup.py"))
+    monkeypatch.setitem(scope, "desktop_entry", lambda *args: str(tmp_path / "shortcut.desktop"))
+    monkeypatch.setattr(setup["os"], "getuid", lambda: 1000, raising=False)
+    machine = setup["platform"].machine().lower()
+    machine = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
+    selected = {"target": "linux-" + machine, "version": "1.0.0", "revision": "a" * 40,
+                "delivery": {"sha256": "b" * 64, "manifestSha256": "c" * 64}}
+    (tmp_path / "delivery.json").write_text(json.dumps(selected))
+    monkeypatch.setattr(setup["runpy"], "run_path", lambda *args: {
+        "stage_archive": lambda *args, **kwargs: {"python": "included-python"}})
+    network = {"mode": "retained-loopback-http", "origin": "http://127.0.0.1:18462"}
+    outcome = {"schemaVersion": 1, "ok": True, "kind": "script", "status": status,
+               "root": str(tmp_path / "installed"), "home": str(tmp_path / "existing"),
+               "launcher": str(tmp_path / "installed/bin/amplifier-unified"), "network": network,
+               "operation": {"id": "d" * 32, "root": str(tmp_path / "installed")},
+               "service": {"requested": status != "installed", "ready": status == "ready"}}
+    monkeypatch.setitem(scope, "perform_setup", lambda *args: dict(outcome))
+    commands = []
+    def run(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(setup["subprocess"], "run", run)
+    result = tmp_path / "result.json"
+    assert setup["main"]([*flags, "--result", str(result)]) == (1 if status == "unknown" else 0)
+    recorded = json.loads(result.read_bytes())
+    assert recorded["network"] == network and recorded["operation"] == outcome["operation"]
+    assert recorded["status"] == status
+    assert "browserSetup" not in recorded and "browserTrustVerified" not in recorded
+    if opened:
+        assert recorded["browserLaunchRequested"] is True and recorded["browserEntry"] == "local-address"
+        assert len(commands) == 1 and commands[0][-1] == network["origin"]
+    else:
+        assert not commands and "browserLaunchRequested" not in recorded
+    assert not (tmp_path / "installed").exists() and not (tmp_path / "existing").exists()
+    text = capsys.readouterr().out
+    assert "certificate" not in text and "trust" not in text and "Secure address" not in text
