@@ -65,6 +65,24 @@ def api_requests(args, resource, output, root):
     }
 
 
+def prepare_script_baseline(run, launcher, ownership):
+    """Seed an existing-chat trial with ordinary local HTTPS configuration."""
+    # A brand-new script host has not created chat ownership storage yet. This
+    # explicitly owned fixture is about retaining a saved chat, not discovery
+    # of an unused script installation with missing folders.
+    ownership.mkdir(mode=0o700, parents=True, exist_ok=False)
+    stopped = run([launcher, "service", "stop", "--json"], "baseline-stop-for-tls", json_result=True)
+    if stopped.get("ok") is not True:
+        raise RuntimeError("The ordinary script service did not stop before local HTTPS setup")
+    run([launcher, "setup-tls", "default"], "baseline-local-tls")
+    started = run([launcher, "service", "start", "--json"], "baseline-https-start", json_result=True)
+    if started.get("ok") is not True:
+        raise RuntimeError("The ordinary script service did not start with local HTTPS")
+    return {"kind": "seeded-existing-chat", "ownership": str(ownership),
+            "tls": "Explicit setup-tls default while stopped; ordinary service start",
+            "emptyScriptDiscovery": "Not exercised"}
+
+
 async def retained_state(resource, identity_file, *, seed):
     guarded(resource)
     home, shared, workspace = environment()
@@ -171,6 +189,8 @@ def main(args):
         run([args.private_python, "-B", "-I", "-c", code], "baseline-port")
         launcher = Path.home() / ".local/bin/amplifier-unified"
         run(["bash", args.legacy_script, "--version", args.legacy_version, "--no-open", "--anonymous"], "actual-script-install", timeout=1200)
+        report["baselinePreparation"] = prepare_script_baseline(
+            run, launcher, Path(os.environ["AMPLIFIER_SESSION_STATE_HOME"]))
         report["scriptHealth"] = run([launcher, "service", "status", "--json", "--wait", "30"], "script-health", json_result=True)
         assert report["scriptHealth"]["ok"] is True
         legacy_python = launcher.resolve().parent / "python"
