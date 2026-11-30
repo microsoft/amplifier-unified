@@ -102,6 +102,21 @@ run selections have the same three identity fields. The update handoff consumes
 only successful allowlisted original artifacts; it does not build or sign anything.
 The Mac `signedHost` is from `signed-host-candidate.yml`, not a fresh setup producer.
 
+To deliver a Mac installer as well, add an optional `setup` to that host row:
+`{"runId":"…","source":"<Mac commit>","attempt":1,"composerSource":"<Unified commit>"}`.
+It selects a successful original `host-setup-candidate.yml` run, or its
+`full-candidate.yml` wrapper, and the `amplifier-unified-host-setup-<target>` artifact.
+The same publisher includes its unchanged versioned Setup ZIP and DMG with the
+original candidate and notary records. It checks the native/composer identities
+and the exact signed runtime inside the ZIP. Recovery-only packages cannot serve
+as Setup. Omitting `setup` preserves runtime-only delivery for existing installs.
+
+Apple submission hashes precede stapling; they are retained as submission proof,
+while the successful producer's candidate record binds the final ZIP/DMG bytes.
+The producer's `nativeInstallerInteractionTested` scope stays explicit in the
+delivery record. A signed package is not evidence of a fresh or existing-home GUI
+installation; the installation owner supplies that acceptance separately.
+
 Preparation reuses the exact original wheel, source archive and host-resolution
 files; it installs and verifies those recorded host dependencies without refreshing
 them. These same recorded selections constrain shared dependencies in the runtime

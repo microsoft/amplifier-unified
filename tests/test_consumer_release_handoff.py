@@ -170,7 +170,7 @@ def test_runtime_update_policy_does_not_declare_an_unimplemented_native_target(t
 
 
 @pytest.mark.parametrize('change', ['source', 'version', 'kind', 'duplicate', 'run', 'attempt',
-                                    'application-source', 'invalid-host-source', 'missing-signing', 'fresh-setup'])
+                                    'application-source', 'invalid-host-source', 'missing-signing', 'missing-setup-composer'])
 def test_runtime_selection_refuses_ambiguous_or_unbound_original_producers(tmp_path, change):
     root = policy(tmp_path / 'source', ['darwin-aarch64'])
     value = selected()
