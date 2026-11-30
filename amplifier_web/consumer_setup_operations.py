@@ -69,7 +69,7 @@ def _result(saved, *, status=None, message=None, **extra):
             "status": state, "message": message or saved.get("message", ""),
             "root": saved["root"],
             "canActivate": state in {"prepared", "waiting"},
-            "canStart": state == "installed",
+            "canStart": state == "installed" and saved["phase"] in {"installed", "ready"},
             **{key: saved[key] for key in ("home", "launcher", "network", "service", "version", "revision")
                if key in saved}, **extra}
 

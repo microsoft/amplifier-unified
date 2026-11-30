@@ -154,6 +154,25 @@ async def test_lost_explicit_start_result_is_observed_without_restarting(selecte
     assert not result["canStart"] and len(calls) == 1
 
 
+async def test_stopped_observation_does_not_authorize_retry_of_an_unknown_start(selected, monkeypatch):
+    root, request, _ = selected
+    prepared = await operations.request(request)
+    await operations.activate(prepared["operation"])
+    saved = installation._read(root / operations.RECORD)
+    saved.update(phase="unknown", startup=True)
+    installation._write(root / operations.RECORD, saved)
+
+    async def observe(_):
+        return {"ok": False, "service": {"requested": True, "registered": True, "ready": False,
+            "health": {"service": "stopped"}}}
+
+    monkeypatch.setattr(entry, "_observe", observe)
+    monkeypatch.setattr(entry, "_start", lambda *a: pytest.fail("An observation cannot retry an unknown effect"))
+    result = await operations.observe(prepared["operation"])
+    assert result["status"] == "installed" and not result["canStart"]
+    assert not (await operations.start(prepared["operation"]))["canStart"]
+
+
 async def test_selected_fresh_destination_creates_private_missing_parents(selected):
     root, request, _ = selected
     destination = root / "Programs" / "Amplifier"
