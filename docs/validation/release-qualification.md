@@ -123,6 +123,16 @@ took **3m21s**. This was slower than 0.138.3 and also missed the five-minute tot
 target. The originals are [publication 46531499385](https://github.com/microsoft/amplifier-unified/actions/runs/46531499385)
 and [package smoke 46531935282](https://github.com/microsoft/amplifier-unified/actions/runs/46531935282).
 
+Application 0.138.5 took **9m33.9s** (573.914176 seconds) from preparation through
+smoke. Local preparation took **66.23s**, the required Fast check **3m40s**, and
+automatic publication through smoke **3m9s**; the total also includes handoffs
+and queues. This saved **2m4.5s** versus 0.138.4, but was **1m12.8s slower** than
+0.138.3 and still missed the five-minute target. The originals are
+[publication 46536957304](https://github.com/microsoft/amplifier-unified/actions/runs/46536957304)
+and [package smoke 46537357575](https://github.com/microsoft/amplifier-unified/actions/runs/46537357575).
+Windows qualification and Mac fresh-setup checks proceeded independently;
+neither was reported as passed by the application smoke.
+
 ## Version choice and release notes
 
 The release owner chooses the version from the combined changes since the last

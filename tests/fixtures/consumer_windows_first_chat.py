@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -23,6 +24,32 @@ def load(name, filename):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def retain_receipts(subject, output):
+    """Keep only the three existing public fixture receipts after its Job settles."""
+    retained = []
+    for name, limit in (('first-chat-result.json', 1024 * 1024),
+                        ('payload-before.json', 64 * 1024 * 1024),
+                        ('payload-after.json', 64 * 1024 * 1024)):
+        path = subject / name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or getattr(info, 'st_file_attributes', 0) & 0x400
+                or info.st_size > limit):
+            raise ValueError('Fixture receipts must be bounded regular files')
+        with path.open('rb') as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError('Fixture receipt exceeds its bound')
+        output.mkdir(parents=True, exist_ok=True)
+        with (output / name).open('xb') as stream:
+            stream.write(raw)
+        retained.append(name)
+    return retained
 
 
 def run(payload, manifest_sha256, output):
@@ -39,12 +66,19 @@ def run(payload, manifest_sha256, output):
     control = output.with_name(output.name + '-control')
     if output.exists() or control.exists():
         raise ValueError('Preserve the original first-chat evidence; use a new output')
+    # RUNNER_TEMP is an artifact location, not a private app-data root. Reuse
+    # the maintained native fixture's ordinary-user temp selection; never
+    # change permissions on the runner's existing folders.
+    subject = helpers.canonical_temp() / ('sealed-work-' + uuid.uuid4().hex)
+    if os.path.lexists(subject):
+        raise ValueError('Use a new owned subject folder')
     programs = sorted(payload.rglob('*.exe'))
     native = load('worker_only_firewall', 'windows_packaged_host_native.py')
     group = 'AmplifierPackaged-' + uuid.uuid4().hex
     started = time.monotonic()
     report = {'schemaVersion': 1, 'status': 'FAIL', 'stage': 'firewall',
               'source': manifest['source'], 'manifestSha256': manifest_sha256,
+              'subjectRoot': str(subject),
               'firewallGroup': group, 'rulesRemoved': False,
               'installedAcceptance': 'not-run', 'publicAcceptance': False,
               'limits': 'Shipped payload programs only; synthetic loopback inference, not live provider acceptance.'}
@@ -63,9 +97,9 @@ def run(payload, manifest_sha256, output):
                 str(payload / 'python/python.exe'), '-B', '-I',
                 str(Path(__file__).with_name('consumer_first_chat.py')),
                 '--payload', str(payload), '--manifest-sha256', manifest_sha256,
-                '--output', str(output), '--windows-firewall-group', group,
+                '--output', str(subject), '--windows-firewall-group', group,
             ], payload, env=dict(os.environ), cwd=payload, timeout=420, diagnostics=True))
-        result = json.loads((output / 'first-chat-result.json').read_text())
+        result = json.loads((subject / 'first-chat-result.json').read_text())
         if (any(result.get(key) is not True for key in
                 ('ok', 'externalNetworkBlocked', 'workersExited', 'payloadUnchanged'))
                 or result.get('source') != manifest['source']):
@@ -83,6 +117,7 @@ def run(payload, manifest_sha256, output):
                 raise RuntimeError('Owned processes did not settle; keep their firewall rules')
             native.firewall('remove', group)
             report['rulesRemoved'] = True
+            report['retainedReceipts'] = retain_receipts(subject, output)
             if report.get('firstChatPassed') is True:
                 report.update(status='PASS', stage='complete')
         except BaseException as error:
