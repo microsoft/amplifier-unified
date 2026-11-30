@@ -52,6 +52,26 @@ def test_adopted_browser_guide_keeps_the_existing_data_home_and_certificate(tmp_
     assert result["trustChanged"] is False
 
 
+@pytest.mark.parametrize("accepted", [True, False])
+def test_installer_opens_local_trust_guide_before_secure_app_entry(tmp_path, monkeypatch, accepted):
+    guide = tmp_path / "User's Amplifier #1" / "browser-setup/index.html"
+    guide.parent.mkdir(parents=True)
+    guide.write_text('<a href="https://localhost:8941">Open Amplifier after certificate setup</a>')
+    calls = []
+
+    def open_request(command, *, timeout):
+        calls.append(command[-1])
+        assert timeout == 60
+        assert command[:3] == [setup["sys"].executable, "-B", "-I"]
+        return SimpleNamespace(returncode=0 if accepted else 1)
+
+    monkeypatch.setattr(setup["subprocess"], "run", open_request)
+    assert setup["open_browser_setup"](str(guide)) is accepted
+    assert calls == [guide.as_uri()]
+    assert calls[0].startswith("file://") and "%23" in calls[0]
+    assert "https://" not in calls[0]
+
+
 def test_root_installer_entry_refuses_before_creating_state(tmp_path, monkeypatch):
     monkeypatch.setattr(setup["os"], "getuid", lambda: 0, raising=False)
     with pytest.raises(ValueError, match="without sudo"):
