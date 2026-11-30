@@ -246,7 +246,7 @@ ACTION_DEFINITIONS = {
     "updates.smartToolRetry": ("Retry one failed Smart Tool update using its current update resultId (or previous installation ID when no resultId is present). Healthy tools are not repeated.", schema({"id":string(200)},["id"])),
     "updates.smartToolSkip": ("Skip one failed Smart Tool revision using its current update resultId (or previous installation ID when no resultId is present). Retain the current installation; newer revisions remain eligible.", schema({"id":string(200)},["id"])),
     "updates.check": ("Check published application releases and ecosystem sources for updates", schema()),
-    "updates.failureDisposition": ("User-only: close one exact overflow or unknown-feature-scope failure as acknowledged uncertainty, not verified recovery. Use dispositionOccurrence from attention; reading alone never closes it.", schema({"id":string(300),"expectedOccurrence":{"type":"string","pattern":"^[a-f0-9]{64}$"},"disposition":{"enum":["acknowledged-uncertainty"]}},["id","expectedOccurrence","disposition"])),
+    "updates.failureDisposition": ("User-only: mark one exact eligible failure as reviewed with recovery unverified. Use the currentStatus.failureDisposition target for a settled historical component preparation, or dispositionOccurrence from attention for overflow/unknown-feature-scope failures. Preserves original evidence and update safety gates; reading alone never closes a notice.", schema({"id":string(300),"expectedOccurrence":{"type":"string","pattern":"^[a-f0-9]{64}$"},"disposition":{"enum":["acknowledged-uncertainty"]}},["id","expectedOccurrence","disposition"])),
     "updates.diagnostics": ("Collect a sanitized update support report, including source provenance, without credentials, chat content or private paths.", schema()),
     "updates.safeResume": ("Queue new work, let active tasks save and yield, then resume after the prepared app and its included components are ready.", schema({"hostInstanceId":string(200),"revision":string(40),"generation":string(32),"attemptId":string(200)}, ["hostInstanceId","revision","generation","attemptId"])),
     "updates.forceRestart": ("Explicitly confirm interrupting active work to restart into one staged qualified app. Saved history and unresolved checkout fences remain; no work is replayed.", schema({"confirm":{"enum":[True]},"hostInstanceId":string(200),"revision":string(40),"generation":string(32),"attemptId":string(200)}, ["confirm","hostInstanceId","revision","generation","attemptId"])),
@@ -4187,6 +4187,8 @@ class AppService:
                     diagnostic_result = self.update_manager.diagnostics.dispose(args['id'], args['expectedOccurrence'])
                 except ValueError as error:
                     raise AppError(str(error), 409) from None
+                from .update_health import publish as publish_update_health
+                publish_update_health(self.update_manager)
             elif action == 'updates.safeResume':
                 if not self.update_manager:
                     raise AppError("Update service is unavailable.")

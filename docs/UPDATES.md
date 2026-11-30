@@ -926,7 +926,18 @@ qualification, activation or restart guards.
 
 The bundled client consumes that same current status for the headline and
 action-required badge. Historical attempts have a separate disclosure, not red
-chores with no action. Reading or acknowledging history does not change health.
+chores with no action. Reading history or `attention.read` does not change health.
+An explicit **Mark as reviewed** action is available for the selected historical
+component preparation failure when its retained owner records a settled failed
+preparation, its candidate is not selected, and the installed generation has
+valid current proof. A current error, pending update, unknown preparation or
+invalid installed proof keeps the action unavailable. Confirmation closes only
+the captured occurrence's notice, without a replacement warning. It does not
+retry an update or verify the failed candidate's recovery. Original failure
+events, `lastFailure` and preparation/retry records stay unchanged; the existing
+diagnostic disposition receipt records **recovery unverified**. A new occurrence
+needs fresh review. An unreadable response is not confirmation or permission to
+repeat the action automatically.
 Rendering performs no source scans or installation checks. The update owner
 revalidates retained activation evidence on startup and relevant check/activation
 boundaries; an unavailable proof is labeled rather than inferred. Application

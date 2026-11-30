@@ -63,6 +63,10 @@ The target AHP/ACP boundary follows [HP](host-protocol.v1.md) and [AP](agent-pro
    state immediately. Routine background refresh retains useful content silently
    and preserves layout. Initial loading and failures remain distinguishable and actionable.
    Dialogs dismiss by outside click and Escape, preserving recoverable drafts; dismissal never approves, cancels accepted work or bypasses a blocking state. Feedback is keyboard-accessible and not color-only.
+   A person can explicitly mark an eligible, settled historical update issue as
+   reviewed without claiming recovery. Its notice clears while original failure
+   evidence remains inspectable; current errors, uncertain effects and new
+   occurrences retain their own attention and recovery requirements.
    Broken: a pressed control looks idle, a refresh silently blanks options, or a dialog requires its X. Affected: all interactive users.
 
 7. **CX7 — Keep capabilities intelligible across surfaces.** Shared concepts and action
@@ -129,6 +133,7 @@ Which existing names should be normalized without making platform commands unfam
 
 | Date | Change | Basis |
 | --- | --- | --- |
+| 2026-11-30 | Clarify CX6: explicit review can close an eligible historical update notice while preserving failed evidence and current safety gates. | Product-owner request to clear a diagnosed historical component warning without claiming recovery. |
 | 2026-11-23 | Clarify CX8's consumer-facing product name: Amplifier. | Product-owner direction during linked-instance design. |
 | 2026-11-10 | Clarify CX8's consumer-accessible defaults, secondary exception controls and readable hierarchy. | Product-owner appearance review; observable UX requirements, not implementation acceptance. |
 | 2026-10-20 | Identify desktop consumers and DC; preserve CX1–8. | [Desktop coordination record](../docs/clients/desktop-clients.md). |

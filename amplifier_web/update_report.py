@@ -106,7 +106,7 @@ def disposition(row):
         return {}
     return {**event(row), 'phase': 'failure-disposition',
             'status': 'acknowledged-uncertainty', 'recoveryVerified': False,
-            'target': scalar(row.get('target'), r'updates:failure(?:-overflow|:application:[a-f0-9]{64})'),
+            'target': scalar(row.get('target'), r'updates:failure(?:-overflow|:(?:application|ecosystem):[a-f0-9]{64})'),
             'occurrence': scalar(row.get('occurrence'), r'[a-f0-9]{64}'),
             'occurrences': row.get('occurrences') if type(row.get('occurrences')) is int else None,
             'firstFailureAvailable': row.get('firstFailureAvailable') is True,
