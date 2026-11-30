@@ -351,15 +351,16 @@ def test_later_complete_verified_graph_is_current_for_older_preparation_failures
     assert m.diagnostics.state==before
 
 
-@pytest.mark.parametrize('case',['covered','unknown-features','missing-feature','newer','wrong-running'])
+@pytest.mark.parametrize('case',['covered','unknown-features','missing-feature','retired-feature','newer','wrong-running'])
 def test_application_result_covers_old_generic_candidate_failure_only_with_current_scope(case):
     u={'phase':'checked','sequence':{'stage':'complete'},'application':{'status':'current','current':'0.60.1','runningRevision':'a'*40},
        'applicationResult':{'phase':'restart-ack','attemptId':'a'*32,'revision':'a'*40,'version':'0.60.1','verifiedAt':30},
-       'diagnostics':{'completedBatches':[{'kind':'application','phase':'restart-ack','attemptId':'a'*32,'revision':'a'*40,'startedAt':20,'completedAt':31,'applicationExtras':['managed-browser']}],
+       'diagnostics':{'completedBatches':[{'kind':'application','phase':'restart-ack','attemptId':'a'*32,'revision':'a'*40,'startedAt':20,'completedAt':31,'applicationExtras':['decisions-jev']}],
          'activeFailures':{'old':{'latest':{'kind':'application','status':'failed','phase':'candidate-install','at':10,'applicationExtras':[]}}}}}
     failure=u['diagnostics']['activeFailures']['old']['latest']
     if case=='unknown-features':failure.pop('applicationExtras')
     elif case=='missing-feature':failure['applicationExtras']=['tui']
+    elif case=='retired-feature':u['diagnostics']['completedBatches'][0]['applicationExtras']=['managed-browser']
     elif case=='newer':failure['at']=32
     elif case=='wrong-running':u['application']['runningRevision']='b'*40
     value=health.current(u,{'generation':'c'*32,'startedAt':20,'verifiedAt':31,'packages':{'example'}})
@@ -368,7 +369,7 @@ def test_application_result_covers_old_generic_candidate_failure_only_with_curre
 
 @pytest.mark.parametrize('case', [
     'discovery', 'restart-capability', 'missing-proof', 'wrong-proof',
-    'wrong-revision', 'wrong-version', 'unknown-extras', 'missing-feature',
+    'wrong-revision', 'wrong-version', 'unknown-extras', 'missing-feature', 'retired-feature',
     'later', 'unknown-time', 'invalid-refusal-time', 'interrupted',
     'candidate-install', 'activation', 'pending-replacement', 'pending-restart',
 ])
@@ -376,7 +377,7 @@ def test_verified_manual_payload_covers_only_older_pre_effect_same_scope_refusal
     failure = {'kind': 'application', 'status': 'failed', 'phase': 'target-discovery',
                'at': 10, 'applicationExtras': []}
     refusal = {'kind': 'application', 'status': 'failed', 'phase': 'restart-capability',
-               'at': 20, 'applicationExtras': ['managed-browser']}
+               'at': 20, 'applicationExtras': ['decisions-jev']}
     manual = {'phase': 'manual-handoff-reconciled', 'requestId': 'manual-current',
               'revision': 'a' * 40, 'version': '0.76.3', 'verifiedAt': 30,
               'refusal': refusal}
@@ -393,6 +394,7 @@ def test_verified_manual_payload_covers_only_older_pre_effect_same_scope_refusal
     elif case == 'wrong-version':manual['version'] = '0.76.2'
     elif case == 'unknown-extras':failure.pop('applicationExtras')
     elif case == 'missing-feature':failure['applicationExtras'] = ['tui']
+    elif case == 'retired-feature':refusal['applicationExtras'] = ['managed-browser']
     elif case == 'later':failure['at'] = 21
     elif case == 'unknown-time':failure.pop('at')
     elif case == 'invalid-refusal-time':refusal['at'] = 31
