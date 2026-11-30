@@ -170,6 +170,9 @@ class InstalledTargetTests(unittest.IsolatedAsyncioTestCase):
                     if isinstance(n, ast.AsyncFunctionDef) and n.name == "installed_target")
         f = self.files
         imports = {
+            # This uv-tool fixture has no selected packaged runtime. Keep the
+            # standalone owner test on its real uv launcher/receipt path.
+            "consumer_updates": SimpleNamespace(running_runtime=lambda home: None),
             "application_generations": SimpleNamespace(active=lambda home: generation,
                                                        supports=lambda prefix: supports),
             "host.config": SimpleNamespace(app_home=lambda: f.root / "unused"),
