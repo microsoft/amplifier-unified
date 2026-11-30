@@ -2,6 +2,7 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ import pytest
 SPEC = importlib.util.spec_from_file_location("consumer_macos_ui_state", Path(__file__).parent / "fixtures/consumer_macos_ui_state.py")
 proof = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(proof)
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX account and private file contracts for the Mac GUI fixture")
 
 
 @pytest.fixture

@@ -13,7 +13,6 @@ import json
 import os
 from pathlib import Path
 import plistlib
-import pwd
 import re
 import sqlite3
 import ssl
@@ -404,6 +403,7 @@ def turn_proof(row, identity, nonce):
 
 
 def main():
+    import pwd
     if (sys.platform != "darwin" or os.environ.get("AMPLIFIER_CONSUMER_UI_DISPOSABLE") != "1"
             or Path.home() != Path(pwd.getpwuid(os.getuid()).pw_dir)):
         raise ValueError("Run only in the assigned disposable Mac desktop account with its normal HOME.")
