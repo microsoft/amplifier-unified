@@ -350,6 +350,16 @@ terminal and a remote shell qualify. The app itself starts it through a
 second task, which Windows starts outside that Job (see "The launcher follows
 the app").
 
+An inaccessible system ancestor does not by itself prove outside custody. If
+opening that ancestor for limited information is denied, one local CIM query
+(five seconds maximum, no retries) may prove it was created before the pinned
+live host. The query must also match the held host and current ancestor's native
+creation times; a one-microsecond precision margin must not overlap the host's
+birth. The host must remain live with the same private run record and parent
+edge. Missing or ambiguous evidence still refuses. This reads only three process
+IDs and creation times, never elevates, and never continues ancestry from CIM
+metadata. Process names and Scheduler status do not grant custody.
+
 Steps, in order:
 
 1. Decide, changing nothing. Refuse unless the launch record names exactly the

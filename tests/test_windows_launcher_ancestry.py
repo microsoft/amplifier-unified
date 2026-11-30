@@ -71,11 +71,14 @@ class Ancestry:
 @pytest.mark.parametrize("relationship", ["same", "child", "grandchild"])
 def test_actual_host_and_descendants_still_refuse_refresh_custody(tmp_path, monkeypatch, relationship):
     tree = Ancestry(tmp_path, monkeypatch)
+    query = Mock(side_effect=AssertionError("Native descendants need no metadata query"))
+    monkeypatch.setattr(runtime, "process_births", query)
     if relationship == "same":
         monkeypatch.setattr(refresh, "os", SimpleNamespace(getpid=lambda: 77))
     elif relationship == "child":
         tree.parents[10] = 77
     assert tree.adapter.inside_host() is True
+    query.assert_not_called()
     tree.settled()
 
 
@@ -174,6 +177,106 @@ def test_long_walk_has_a_fixed_work_bound(tmp_path, monkeypatch):
     tree.settled()
 
 
+def denied_birth_fixture(tmp_path, monkeypatch):
+    tree = Ancestry(tmp_path, monkeypatch)
+    error = PermissionError(13, "private native error")
+    error.winerror = 5
+    error.native_operation = "OpenProcess"
+    tree.nodes[20] = error
+    births = {77: 100, 10: 300, 20: 50}
+
+    def query(pids):
+        assert pids == (77, 10, 20)
+        assert tree.active[77] and tree.active[10]
+        assert not tree.active[20]
+        return dict(births)
+
+    monkeypatch.setattr(runtime, "process_births", query)
+    return tree, births
+
+
+def test_access_denied_old_parent_uses_birth_proof_without_following_unpinned_row(tmp_path, monkeypatch):
+    tree, _ = denied_birth_fixture(tmp_path, monkeypatch)
+    tree.parents[20] = AssertionError("Never walk the inaccessible parent's PID")
+    assert tree.adapter.inside_host() is False
+    assert tree.walked == [10, 10]  # Same held child's edge, before and after query.
+    assert tree.capabilities == [(77, False), (10, True), (20, True)]
+    tree.settled()
+
+
+@pytest.mark.parametrize("pid, created", [
+    (20, 90), (20, 100), (20, 200), (20, 350),  # Overlap, peer, descendant, reused PID.
+    (77, 80), (77, 120), (10, 280), (10, 320),  # Mismatched held native identities.
+])
+def test_denied_parent_birth_doubt_keeps_custody_closed(tmp_path, monkeypatch, pid, created):
+    tree, births = denied_birth_fixture(tmp_path, monkeypatch)
+    births[pid] = created
+    with pytest.raises(refresh.Refused) as raised:
+        tree.adapter.inside_host()
+    assert raised.value.ancestry["operation"] == "checking-parent-birth"
+    assert refresh._custody_failure(raised.value)["nativeOperation"] == "OpenProcess"
+    tree.settled()
+
+
+@pytest.mark.parametrize("offset", [-9, 9])
+def test_cim_precision_can_match_held_native_birth_without_rounding_away_boundary(
+        tmp_path, monkeypatch, offset):
+    tree, _ = denied_birth_fixture(tmp_path, monkeypatch)
+    tree.host["created"] = tree.record["created"] = str(100 + offset)
+    tree.nodes[10]["created"] = str(300 + offset)
+    assert tree.adapter.inside_host() is False
+    tree.settled()
+
+
+@pytest.mark.parametrize("change", ["host_exit", "new_run", "changed_parent", "missing_parent"])
+def test_birth_proof_rechecks_liveness_run_and_held_parent_edge(tmp_path, monkeypatch, change):
+    tree, births = denied_birth_fixture(tmp_path, monkeypatch)
+
+    def query(pids):
+        if change == "host_exit":
+            tree.host["exited"] = True
+        elif change == "new_run":
+            tree.record = {**tree.record, "run": "new"}
+        else:
+            tree.parents[10] = 99 if change == "changed_parent" else ProcessLookupError()
+        return births
+
+    monkeypatch.setattr(runtime, "process_births", query)
+    with pytest.raises(refresh.Refused) as raised:
+        tree.adapter.inside_host()
+    assert raised.value.ancestry["operation"] == "rechecking-host"
+    tree.settled()
+
+
+@pytest.mark.parametrize("failure", [TimeoutError, OSError, ValueError])
+def test_birth_query_failure_refuses_without_retry(tmp_path, monkeypatch, failure):
+    tree, _ = denied_birth_fixture(tmp_path, monkeypatch)
+    query = Mock(side_effect=failure("private query detail"))
+    monkeypatch.setattr(runtime, "process_births", query)
+    with pytest.raises(refresh.Refused) as raised:
+        tree.adapter.inside_host()
+    query.assert_called_once_with((77, 10, 20))
+    assert raised.value.ancestry["operation"] == "querying-parent-birth"
+    assert "private query detail" not in json.dumps(refresh._custody_failure(raised.value))
+    tree.settled()
+
+
+@pytest.mark.parametrize("operation, winerror", [
+    ("OpenProcess", 87), ("GetProcessTimes", 5), ("QueryFullProcessImageNameW", 5), ("unknown", 5),
+])
+def test_only_exact_parent_open_access_denial_can_consult_birth_metadata(
+        tmp_path, monkeypatch, operation, winerror):
+    tree, _ = denied_birth_fixture(tmp_path, monkeypatch)
+    tree.nodes[20].native_operation = operation
+    tree.nodes[20].winerror = winerror
+    query = Mock(side_effect=AssertionError("No metadata query for this failure"))
+    monkeypatch.setattr(runtime, "process_births", query)
+    with pytest.raises(refresh.Refused):
+        tree.adapter.inside_host()
+    query.assert_not_called()
+    tree.settled()
+
+
 def fixture_module(monkeypatch):
     path = Path(__file__).parent / "fixtures/windows_launcher_follow_native.py"
     spec = importlib.util.spec_from_file_location("ancestry_native_fixture", path)
@@ -231,6 +334,26 @@ def automatic_request(tree, monkeypatch):
     monkeypatch.setattr(refresh, "_retire_task", Mock(side_effect=AssertionError("No task reissue")))
     monkeypatch.setattr(refresh, "_first_automatic", AsyncMock(side_effect=AssertionError("No preparation")))
     return request
+
+
+@pytest.mark.parametrize("failure", ["timeout", "uncertain_birth"])
+async def test_denied_parent_metadata_failure_leaves_automatic_refresh_effect_free(
+        tmp_path, monkeypatch, failure):
+    tree, births = denied_birth_fixture(tmp_path, monkeypatch)
+    request = automatic_request(tree, monkeypatch)
+    if failure == "timeout":
+        monkeypatch.setattr(runtime, "process_births", Mock(side_effect=TimeoutError("private detail")))
+    else:
+        births[20] = 90  # Precision overlaps the host, so no outside proof.
+    with pytest.raises(refresh.Refused):
+        await refresh.automatic(tree.adapter.home, request["id"], service=tree.adapter)
+    record = refresh.read_json(tree.adapter.home, refresh.RECORD)
+    assert record["state"] == "settled" and record["result"] == "refused"
+    assert record["stoppedApp"] is False and record["attempts"] == 0
+    assert not refresh.unfinished(tree.adapter.home)
+    assert refresh.read_json(tree.adapter.home, refresh.REQUEST) == request
+    assert "private detail" not in json.dumps(record)
+    tree.settled()
 
 
 @pytest.mark.parametrize("failure, operation", [
