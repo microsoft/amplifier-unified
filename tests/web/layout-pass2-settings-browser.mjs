@@ -5,7 +5,7 @@
 // AMPLIFIER_TEST_ARTIFACTS. WHEEL_IDENTITY is an accepted identity-file alias.
 // Focused recovery: LAYOUT_PASS2_ROUTES=updates,appearance
 //                  LAYOUT_PASS2_WIDTHS=390
-// Final five read-only gaps only: LAYOUT_PASS2_FINAL_GAPS=1 (defaults to the four
+// Final four read-only gaps only: LAYOUT_PASS2_FINAL_GAPS=1 (defaults to the three
 // affected routes at 1440/390; original route/state denominator stays unvisited).
 // Optimization draft scenes default to explicitly synthetic policy/no-operation
 // reads. LAYOUT_PASS2_OPTIMIZATION_READS=host retains the actual host-disabled branch.
@@ -34,7 +34,7 @@ const csv = text => text ? text.split(',').map(value => value.trim()).filter(Boo
 const routeFilter = csv(process.env.LAYOUT_PASS2_ROUTES);
 const widthFilter = csv(process.env.LAYOUT_PASS2_WIDTHS)?.map(Number);
 const finalGapMode = process.env.LAYOUT_PASS2_FINAL_GAPS === '1';
-const finalGapRoutes = new Set(['updates', 'diagnostics', 'desktop', 'testing']);
+const finalGapRoutes = new Set(['updates', 'diagnostics', 'testing']);
 const critical = new Set(['updates', 'appearance', 'voice', 'notifications', 'providers',
   'routing', 'smart-tools', 'tool-connections', 'testing', 'workspace-starters',
   'diagnostics', 'permissions', 'external-agents', 'storage']);
@@ -58,7 +58,7 @@ const ledger = {
     mcp: 'Startup-only package/server/schema data and synthetic schema ACK; no transport or tool invocation.',
     storage: 'Scene-scoped backup inventory/review response; Keep only, never host preview/deletion.',
     reset: 'Startup runtime-selection preview; confirmation text is cleared, Apply never requested.',
-    finalGaps: finalGapMode ? 'Five synthetic read-only gap scenes; not a rerun or green rewrite of baseline evidence.' : 'Not selected.',
+    finalGaps: finalGapMode ? 'Four synthetic read-only gap scenes; not a rerun or green rewrite of baseline evidence.' : 'Not selected.',
   },
   sources: {}, identity: {}, jobs: [], states: [], requests: [], errors: [], cleanup: null,
 };
@@ -225,7 +225,7 @@ const readActions = new Set([
   'routing.show', 'bundles.list', 'modules.list', 'modules.diagnostics', 'sources.list',
   'workspace.starters.list', 'workspace.list', 'externalAgents.list', 'externalAgents.get',
   'modelCapacity.read', 'access.get', 'permissions.get', 'notifications.get',
-  'voice.configuration', 'desktop.readiness', 'diagnostics.records', 'testing.capacity.read',
+  'voice.configuration', 'computers.list', 'diagnostics.records', 'testing.capacity.read',
   'testing.machine.read', 'testing.execution.read', 'testing.runners.read',
   'testing.runners.machine.read', 'testing.runners.capacity.read',
   'storage.inspect', 'storage.cleanup.read', 'storage.cleanup.preview',
@@ -296,7 +296,7 @@ async function installFence(context, job, identity) {
     }
     if (method === 'POST' && housekeepingPosts.has(path)) return route.continue();
     if (method !== 'POST' || path !== '/api/actions')
-      return reject(route, null, 'Non-action mutation endpoint (including direct UI-use input).');
+      return reject(route, null, 'Non-action mutation endpoint.');
     let body;
     try { body = request.postDataJSON(); } catch { return reject(route, null, 'Unreadable action.'); }
     // Do not admit arbitrary shell.command nesting; Settings uses direct actions.
@@ -306,23 +306,12 @@ async function installFence(context, job, identity) {
       return route.fulfill({status: 200, contentType: 'application/json',
         body: JSON.stringify({accepted: true, result: {...result, synthetic: true, source: reason}})});
     };
-    if (finalGapMode && ['desktop.readiness', 'testing.capacity.read'].includes(action)) {
+    if (finalGapMode && action === 'testing.capacity.read') {
       // Public clientId is envelope bookkeeping, not a native/conversation
       // target. Any other nonempty targeting argument fails before the host.
-      if (!identity.finalGapSeeds?.enabled || job.route !==
-        (action === 'desktop.readiness' ? 'desktop' : 'testing') ||
+      if (!identity.finalGapSeeds?.enabled || job.route !== 'testing' ||
         Object.keys(args).some(key => key !== 'clientId'))
         return reject(route, action, 'Final-gap read requires its exact global route and absent session/native/runner target.');
-      if (action === 'desktop.readiness')
-        return syntheticRead({
-          sessionId: null, observedAt: 1700000000,
-          host: {host: {label: 'Synthetic layout host'}, platform: 'synthetic-linux',
-            python: {version: '3.13', path: '/synthetic/not-executed/python'},
-            computerUsePackage: {status: 'not-installed', version: null}},
-          nativeObservation: {available: false, code: 'synthetic-layout-only',
-            reason: 'Static seed, not native observation.', nextStep: 'No capture/install in this scene.'},
-          featureSetup: {supported: false, reason: 'Synthetic presentation only.'}, nextActions: [],
-        }, 'Final-gap static null-session Desktop report; no host/native status, permission or capture request.');
       return syntheticRead({
         revision: 'layout-pass2-synthetic-overrides',
         scope: 'Synthetic configured runner presentation; no contact.',
@@ -1168,7 +1157,7 @@ async function diagnosticAuthenticationDraft(j, row) {
     draftStringsRestored: true};
 }
 
-// Exactly five gap scenes across four routes. Callbacks are also used for
+// Exactly four gap scenes across three routes. Callbacks are also used for
 // declaration without execution; never navigate or seed outside a callback.
 async function finalGapRecipe(j) {
   const {job} = j;
@@ -1228,26 +1217,6 @@ async function finalGapRecipe(j) {
         }
       }
       await expect(j.page.locator('.a-settings-experience')).toHaveAttribute('data-settings-route', 'diagnostics');
-      await checkpoint(row, since);
-    });
-  } else if (job.route === 'desktop') {
-    await j.step('desktop.final-gap.static-technical-environment', async row => {
-      const since = ledger.requests.length;
-      row.synthetic = {nullSessionReport: true, nativeOrHostProbe: false};
-      await j.activate('Read exact synthetic global Desktop report', j.button('Check desktop and browser setup'));
-      const native = j.content().getByRole('region', {name: 'Native screen observation', exact: true});
-      await expect(native).toBeVisible();
-      await expect(native).toContainText('Static seed, not native observation.');
-      await j.expandDisclosure('Technical environment details (static)', native.locator('summary')
-        .filter({hasText: /^Technical environment details$/}));
-      await expect(native).toContainText('Synthetic layout host');
-      await expect(native).toContainText('/synthetic/not-executed/python');
-      await expect(native).toContainText('Python 3.13');
-      row.observedText = await native.innerText();
-      await native.scrollIntoViewIfNeeded();
-      const reads = ledger.requests.slice(since).filter(item => item.action === 'desktop.readiness');
-      assert.equal(reads.length, 1);
-      assert.equal(reads[0].disposition, 'synthetic-route-fulfillment');
       await checkpoint(row, since);
     });
   } else if (job.route === 'testing') {
@@ -1410,13 +1379,14 @@ async function recipe(j) {
         await input.selectOption('ask'); await snapshot(row, '-ask-draft');
         await input.selectOption(original); return {saved: false, granted: false};
       }); break;
-    case 'desktop':
-      await disclose('Add browser support');
-      await click('Check desktop and browser setup');
-      await disclose('Technical environment details');
-      await disclose('Computer desktop');
-      await step('desktop.no-capture', async () => ({captureRequested: false,
-        note: 'Capture desktop, install, Open, Stop/Resume and watch/input are intentionally not activated.'}));
+    case 'computers':
+      await step('computers.connection-list-without-control', async () => {
+        const section = content().getByRole('region', {name: 'Computers', exact: true});
+        await expect(section).toBeVisible();
+        await expect(section).toContainText('Choose the computers Amplifier can use.');
+        await expect(section.getByRole('button', {name: 'Connect a computer', exact: true})).toBeVisible();
+        return {setupOpened: false, connected: false, captureRequested: false, inputSent: false};
+      });
       break;
     case 'diagnostics':
       await step('diagnostics.retention.invalid-draft', async row => {
@@ -1823,7 +1793,7 @@ try {
   for (const job of ledger.jobs) {
     const excludedFinalGap = finalGapMode && (!finalGapRoutes.has(job.route) || ![1440, 390].includes(job.width));
     if (excludedFinalGap || routeFilter && !routeFilter.includes(job.route) || widthFilter && !widthFilter.includes(job.width)) {
-      job.reason = excludedFinalGap ? 'Excluded by bounded final-five-gap mode (four routes, 1440/390 only)' :
+      job.reason = excludedFinalGap ? 'Excluded by bounded final-four-gap mode (three routes, 1440/390 only)' :
         'Excluded by focused recovery route/width selection';
       for (const state of ledger.states.filter(row => row.job === job.id)) state.reason = job.reason;
       await save(); continue;
@@ -1887,8 +1857,8 @@ try {
         for (const state of ledger.states.filter(row => row.job === job.id && !row.startedAt)) {
           const isFinalGap = state.name.includes('.final-gap.');
           if (finalGapMode !== isFinalGap && state.name !== 'route.bottom')
-            state.reason = finalGapMode ? 'Original campaign state preserved but not rerun in final-five-gap batch.' :
-              'Opt-in final-five-gap scene not selected; no inferred coverage.';
+            state.reason = finalGapMode ? 'Original campaign state preserved but not rerun in final-four-gap batch.' :
+              'Opt-in final-four-gap scene not selected; no inferred coverage.';
         }
         if (finalGapMode) await finalGapRecipe(j);
         else await recipe(j);
