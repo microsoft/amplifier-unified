@@ -27,7 +27,11 @@ def owner():
     run, attempt = os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", "")
     if not re.fullmatch(r"[0-9]+", run) or not re.fullmatch(r"[0-9]+", attempt):
         raise ValueError("Use the workflow's original run and attempt identity")
-    temporary = Path(os.environ["RUNNER_TEMP"]).resolve()
+    # RUNNER_TEMP's existing ancestors can belong to a separate runner account.
+    # Use the native fixtures' checked per-account TEMP, never repair its ACLs
+    # or retry under an unvalidated parent after the private boundary refuses.
+    from manual_app_handoff_native import canonical_temp
+    temporary = canonical_temp()
     return temporary / ("consumer-wsl-private-" + run + "-" + attempt), run, attempt
 
 
@@ -76,9 +80,13 @@ def run(args):
         receipt = {"run": identity, "attempt": attempt, "sid": files.current_process_sid(),
                    "connectionSha256": hashlib.sha256(content).hexdigest()}
         try:
-            with files.directory(folder, owned_root=folder, create=True) as private:
-                private.publish_private("cleanup.json", json.dumps(receipt).encode())
-                private.publish_private("connection.json", content)
+            from manual_app_handoff_native import token_user_default_owner
+            # Hosted runners are elevated. Limit the existing fixture policy
+            # to creation and restore it before any guest process or cleanup.
+            with token_user_default_owner():
+                with files.directory(folder, owned_root=folder, create=True) as private:
+                    private.publish_private("cleanup.json", json.dumps(receipt).encode())
+                    private.publish_private("connection.json", content)
             connection = folder / "connection.json"
         except BaseException:
             if folder.exists():
