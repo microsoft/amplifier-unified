@@ -14,6 +14,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+
+from . import windows_consumer_paths as locations
 import socket
 import ssl
 import time
@@ -77,7 +79,7 @@ def saved_port(home):
     select again and overwrite that owner's addresses.
     """
     from .deployment import DEFAULT_SERVER, load_server_config
-    config = load_server_config(home)
+    config = load_server_config(home, create=False)
     port = config["port"]
     if (f"https://127.0.0.1:{port}" in config["public_origins"]
             or (port != DEFAULT_SERVER["port"] and config["tls"]["method"] == "ca")):
@@ -129,14 +131,14 @@ async def change_address(root, launcher, environment):
     from .deployment import load_server_config
     from .updates import process
     root, launcher = Path(root), Path(launcher)
-    home = root / "app"
+    home = locations.home(root)
     task, spec = await asyncio.to_thread(windows_service._read, home)
     if spec is not None and (task.get("instances") != 0 or task.get("state") != 3):
         raise RuntimeError("The address can change only while this installation's host is stopped.")
     config = load_server_config(home)
     port = await asyncio.to_thread(windows_ports.select)
     origins = [_moved(origin, config["port"], port) for origin in config["public_origins"]]
-    await process(str(launcher), "--data-dir", str(home), "--workspace", str(root / "workspace"),
+    await process(str(launcher), "--data-dir", str(home), "--workspace", str(locations.paths(root)["workspace"]),
                   "config", "set", "port", str(port), "public_origins", json.dumps(origins),
                   env=environment, cwd=root, timeout=90)
     return {"port": port, "previous": config["port"]}
@@ -198,7 +200,7 @@ def _export_certificate(root):
     """Save the public certificate where the person or their IT can read it."""
     from .tls import exported_ca_bytes
     from .windows_files import directory
-    content = exported_ca_bytes(root / "app")
+    content = exported_ca_bytes(locations.home(root))
     with directory(root / "export", owned_root=root, create=True) as exported:
         exported.publish_private("local-ca.cer", content, replace=True)
     return content
@@ -231,7 +233,7 @@ def review_browser_trust(root, urls, pin, *, fresh=None):
                      "Open Amplifier again in a minute. Nothing on this PC was changed.")
         return False
     from . import windows_trust
-    certificate = windows_trust.candidate(root / "app", pin, fresh)
+    certificate = windows_trust.candidate(locations.home(root), pin, fresh)
     if certificate is None:
         return _review_manually(root, urls, pin)
     saved = str(root / "export" / "local-ca.cer")
@@ -249,7 +251,7 @@ def review_browser_trust(root, urls, pin, *, fresh=None):
         # holds. None when Windows already holds the new root: it then asks
         # nothing below, and the message must not announce a deletion.
         earlier = ([] if windows_trust.contains(certificate)
-                   else windows_trust.replaced(root / "app", certificate))
+                   else windows_trust.replaced(locations.home(root), certificate))
     except (OSError, ValueError, RuntimeError):
         earlier = []  # The store or the record cannot be read now. An uninstall asks about them.
     purpose = ("Amplifier uses this certificate only for the private connection between your "
@@ -355,9 +357,9 @@ async def prepare_background(root, launcher, environment, *, port=None, identity
     if port is not None and (type(port) is not int or not 1 <= port <= 65535):
         raise ValueError("Installation port must be a TCP port number.")
     root, launcher = Path(root), Path(launcher)
-    home = root / "app"
+    home = locations.home(root)
     task, spec = await asyncio.to_thread(windows_service._read, home)
-    scope = [str(launcher), "--data-dir", str(home), "--workspace", str(root / "workspace")]
+    scope = [str(launcher), "--data-dir", str(home), "--workspace", str(locations.paths(root)["workspace"])]
 
     async def command(*args, timeout=90):
         return await process(*scope, *args, env=environment, cwd=root, timeout=timeout)
@@ -380,7 +382,7 @@ async def prepare_background(root, launcher, environment, *, port=None, identity
             payload_receipt(root)
             matching_launcher = True
         if (not matching_launcher
-                or Path(spec.workspace) != root / "workspace"):
+                or Path(spec.workspace) != locations.paths(root)["workspace"]):
             raise RuntimeError("The existing task belongs to another installed launcher.")
         if task.get("instances") == 0 and task.get("state") == 3:
             from .deployment import load_server_config

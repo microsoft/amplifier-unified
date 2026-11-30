@@ -1,0 +1,311 @@
+"""Portable contracts for the hosted retained-generation fixture, no downloads."""
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import shutil
+import sys
+import zipfile
+
+import pytest
+
+PATH = Path(__file__).parent / "fixtures/windows_packaged_legacy_native.py"
+spec = importlib.util.spec_from_file_location("legacy_native_fixture", PATH)
+fixture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixture)
+
+
+def put(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value))
+
+
+def wheel(path, name, version, stamp=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(f"{name.replace('-', '_')}-{version}.dist-info/METADATA",
+                         f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+        if stamp:
+            archive.writestr("amplifier_web/release-source.json", json.dumps(stamp))
+    return path
+
+
+@pytest.fixture
+def inputs(tmp_path, monkeypatch):
+    native = tmp_path / "native"
+    earlier = wheel(tmp_path / "amplifier_unified-0.137.3-py3-none-any.whl", "amplifier-unified", "0.137.3",
+                    {"revision": fixture.PRIOR_SOURCE, "version": "0.137.3"})
+    monkeypatch.setattr(fixture, "PRIOR_SHA256", fixture.sha(earlier))
+    records = {}
+    for name in ("amplifier-core", "amplifier-foundation", "amplifier-module-loop-live",
+                 "amplifier-module-context-managed", "amplifier-module-provider-openai"):
+        path = wheel(native / "inputs/wheelhouse" / (name + "-1.0.0-py3-none-any.whl"), name, "1.0.0")
+        records[name] = {"path": str(path), "sha256": fixture.sha(path)}
+    records["amplifier-module-provider-openai"].update(
+        repository="https://github.com/microsoft/amplifier-module-provider-openai", revision="a" * 40)
+    put(native / "inputs/wheel-receipts.json", records)
+    put(native / "inputs/runtime-sources.json", {"schema_version": 1, "sources": []})
+    put(native / "inputs/source-bindings.json", {})
+    def bind():
+        put(native / "inputs/wheel-receipts.json", records)
+        put(native / "inputs/materialization.json", {"target": "windows-x86_64", "files": {
+            name: fixture.sha(native / "inputs" / name)
+            for name in ("wheel-receipts.json", "runtime-sources.json", "source-bindings.json")}})
+    bind()
+    return SimpleNamespace(native=native, earlier=earlier, records=records, bind=bind)
+
+
+def test_verified_reuse_binds_original_wheels_and_actual_configured_commit(inputs):
+    value = fixture.verified_inputs(inputs.native, inputs.earlier)
+    assert len(value["wheels"]) == 5
+    assert value["configuredPin"]["revision"] == "a" * 40
+    assert value["earlier"]["source"] == fixture.PRIOR_SOURCE
+    assert all(Path(row["path"]).is_file() for row in value["wheels"])
+
+
+def test_retained_artifact_uses_only_exact_original_wheel_bytes_after_relocation(inputs, tmp_path):
+    cache = tmp_path / "cache"
+    shutil.copytree(inputs.native / "inputs/wheelhouse", cache)
+    original_receipt = (inputs.native / "inputs/wheel-receipts.json").read_bytes()
+    shutil.rmtree(inputs.native / "inputs/wheelhouse")
+    for name in ("runtime-sources.json", "source-bindings.json"):
+        (inputs.native / "inputs" / name).unlink()
+    value = fixture.verified_inputs(inputs.native, inputs.earlier, wheel_cache=cache)
+    assert value["retainedArtifactReplay"] is True
+    assert value["configuredPin"]["revision"] == "a" * 40
+    assert all(Path(row["path"]).parent == cache for row in value["wheels"])
+    assert (inputs.native / "inputs/wheel-receipts.json").read_bytes() == original_receipt
+    next(cache.iterdir()).write_bytes(b"different same-name wheel")
+    with pytest.raises(ValueError, match="Materialized wheel changed"):
+        fixture.verified_inputs(inputs.native, inputs.earlier, wheel_cache=cache)
+
+
+@pytest.fixture
+def sealed_candidate(tmp_path):
+    from test_consumer_desktop_packaging import make_inputs
+    from test_consumer_archive import archive
+    native = tmp_path / "native"
+    args = make_inputs(tmp_path, "windows-x86_64")
+    sealed = archive.seal(tmp_path / "standalone-host", native / "archive",
+                          expected_sha256=args["expected_host_sha256"], target="windows-x86_64")
+    put(native / "candidate.json", sealed)
+    put(native / "producer-inputs.json", {"applicationSource": sealed["revision"]})
+    plan = {"kind": "windows-consumer-packaged", "source": sealed["revision"],
+            "version": sealed["version"], "delivery": {
+                "sha256": sealed["sha256"], "manifestSha256": sealed["manifestSha256"]}}
+    put(native / "windows-setup/windows-consumer-plan.json", plan)
+    return native, sealed, plan
+
+
+def test_original_sealer_revision_field_is_bound_to_manifest_not_invented_source(sealed_candidate):
+    native, sealed, plan = sealed_candidate
+    # Receipts retained from the original producer predate the source alias.
+    # Keep that exact older shape in this regression as the current sealer evolves.
+    sealed.pop("source", None)
+    put(native / "candidate.json", sealed)
+    assert "source" not in sealed
+    original = (native / "candidate.json").read_bytes()
+    value, actual_plan = fixture.verified_candidate(native)
+    assert value["revision"] == plan["source"] and actual_plan == plan
+    assert (native / "candidate.json").read_bytes() == original
+
+
+@pytest.mark.parametrize("change", ["revision", "source", "archive", "manifest", "application"])
+def test_mismatched_retained_candidate_is_refused_before_installation(sealed_candidate, change):
+    native, sealed, plan = sealed_candidate
+    if change in {"revision", "source"}:
+        sealed[change] = "f" * 40
+        put(native / "candidate.json", sealed)
+    elif change == "archive":
+        Path(sealed["archive"]).write_bytes(b"changed")
+    elif change == "manifest":
+        sealed["manifestSha256"] = plan["delivery"]["manifestSha256"] = "f" * 64
+        put(native / "candidate.json", sealed)
+        put(native / "windows-setup/windows-consumer-plan.json", plan)
+    else:
+        put(native / "producer-inputs.json", {"applicationSource": "f" * 40})
+    with pytest.raises(ValueError):
+        fixture.verified_candidate(native)
+
+
+@pytest.mark.parametrize("change", ["wheel", "receipt", "sources", "earlier"])
+def test_changed_original_bytes_are_refused_before_installation(inputs, change):
+    path = {"wheel": Path(inputs.records["amplifier-core"]["path"]),
+            "receipt": inputs.native / "inputs/wheel-receipts.json",
+            "sources": inputs.native / "inputs/runtime-sources.json", "earlier": inputs.earlier}[change]
+    path.write_bytes(path.read_bytes() + b"changed")
+    with pytest.raises(ValueError):
+        fixture.verified_inputs(inputs.native, inputs.earlier)
+
+
+def test_same_filename_outside_materialization_is_not_a_reuse_input(inputs, tmp_path):
+    record = inputs.records["amplifier-core"]
+    copied = tmp_path / Path(record["path"]).name
+    copied.write_bytes(Path(record["path"]).read_bytes())
+    record["path"] = str(copied)
+    inputs.bind()
+    with pytest.raises(ValueError, match="original wheelhouse"):
+        fixture.verified_inputs(inputs.native, inputs.earlier)
+
+
+def test_receipt_cannot_relabel_different_distribution(inputs):
+    record = inputs.records["amplifier-core"]
+    wheel(Path(record["path"]), "unrelated", "1.0.0")
+    record["sha256"] = fixture.sha(record["path"])
+    inputs.bind()
+    with pytest.raises(ValueError, match="identity differs"):
+        fixture.verified_inputs(inputs.native, inputs.earlier)
+
+
+@pytest.mark.parametrize("revision", ["main", "a" * 39, "A" * 40, ""])
+def test_custom_choice_is_an_actual_materialized_commit_not_a_fork_claim(inputs, revision):
+    inputs.records["amplifier-module-provider-openai"]["revision"] = revision
+    inputs.bind()
+    with pytest.raises(ValueError, match="exact original source"):
+        fixture.verified_inputs(inputs.native, inputs.earlier)
+
+
+def test_no_sealed_worker_fallback_when_retained_modules_are_missing(inputs):
+    del inputs.records["amplifier-module-loop-live"]
+    inputs.bind()
+    with pytest.raises(ValueError, match="retained worker contract"):
+        fixture.verified_inputs(inputs.native, inputs.earlier)
+
+
+def test_offline_preparation_does_not_inherit_live_homes_or_network_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", "personal")
+    monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE", "wrong sealed shortcut")
+    monkeypatch.setenv("UV_INDEX_URL", "https://wrong.example")
+    monkeypatch.setenv("HTTPS_PROXY", "https://wrong.example")
+    monkeypatch.setenv("PYTHONPATH", "wrong")
+    env = fixture.offline_environment(tmp_path)
+    assert env["AMPLIFIER_WEB_HOME"] == str(tmp_path / "app")
+    assert env["UV_OFFLINE"] == env["UV_NO_INDEX"] == "1"
+    assert env["UV_PYTHON_DOWNLOADS"] == "never"
+    assert not {"AMPLIFIER_CONSUMER_BUNDLE", "UV_INDEX_URL", "HTTPS_PROXY", "PYTHONPATH"} & env.keys()
+
+
+def test_real_uv_tool_install_uses_local_constraints_for_git_dependency(tmp_path):
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is required for the native fixture command contract")
+    cache = tmp_path / "wheels"
+    cache.mkdir()
+    def installable(name, requirement=""):
+        package = name.replace("-", "_")
+        dist = package + "-1.0.0.dist-info"
+        path = cache / (package + "-1.0.0-py3-none-any.whl")
+        files = {
+            dist + "/METADATA": "Metadata-Version: 2.1\nName: " + name + "\nVersion: 1.0.0\n" + requirement,
+            dist + "/WHEEL": "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            package + ".py": "def main(): return None\n",
+            dist + "/entry_points.txt": "[console_scripts]\n" + name + "=" + package + ":main\n",
+        }
+        files[dist + "/RECORD"] = "".join(key + ",,\n" for key in [*files, dist + "/RECORD"])
+        with zipfile.ZipFile(path, "w") as archive:
+            for key, value in files.items():
+                archive.writestr(key, value)
+        return path
+    installable("fixture-support")
+    app = installable("fixture-classic", "Requires-Dist: fixture-support @ git+https://invalid.example/no-network\n")
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("fixture-support==1.0.0\n")
+    env = fixture.offline_environment(tmp_path)
+    (tmp_path / "temp").mkdir()
+    fixture.install_classic_tool(uv, sys.executable, app, requirements, cache, env=env, root=tmp_path)
+    installed = tmp_path / "tools/fixture-classic"
+    assert any(installed.rglob("fixture_support-1.0.0.dist-info/METADATA"))
+
+
+def test_classic_helpers_cannot_write_bytecode_into_new_sealed_payload(tmp_path):
+    host = tmp_path / "host"
+    (host / "python/Lib").mkdir(parents=True)
+    (host / "python/python.exe").write_bytes(b"private interpreter")
+    (host / "python/Lib/old_helper.py").write_bytes(b"pass\n")
+    put(host / "bundle.json", {"files": [{"path": name} for name in (
+        "python/python.exe", "python/Lib/old_helper.py")]})
+    old = fixture.classic_base(tmp_path)
+    assert old == tmp_path / "python/classic-base/python.exe"
+    assert old.read_bytes() == (host / "python/python.exe").read_bytes()
+    bytecode = old.parent / "Lib/__pycache__/old_helper.cpython-313.pyc"
+    bytecode.parent.mkdir()
+    bytecode.write_bytes(b"created by an earlier isolated helper")
+    evidence = fixture.inventory_evidence(tmp_path, tmp_path / "evidence", "audited-classic")
+    assert evidence["payload"] == {"count": 0, "paths": []}
+    assert evidence["classicBase"] == {"count": 1, "paths": ["Lib/__pycache__/old_helper.cpython-313.pyc"]}
+    assert not (host / "python/Lib/__pycache__").exists()
+
+
+@pytest.fixture
+def completed(tmp_path, monkeypatch):
+    from amplifier_web import app_worker_qualification as worker, windows_consumer_payload as payload
+    from amplifier_web import windows_launcher_refresh as refresh, windows_service
+    root, output = tmp_path / "install", tmp_path / "evidence"
+    project = root / "app/runtime" / ("q-" + "a" * 32)
+    python = project / ".venv/Scripts/python.exe"
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b"retained interpreter")
+    put(project / "pyproject.toml", {"fixture": True})
+    for name in ("app/updates/active.json", "app/config/tls/ca.crt", "app/sessions/s/transcript.jsonl",
+                 "app/sessions/s/control-state.json", "shared/settings.yaml"):
+        put(root / name, {"synthetic preserved": name})
+    old = root / "tools/amplifier-unified/Scripts/python.exe"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"original interpreter")
+    selection = {"generation": "a" * 32, "readiness": "prepared", "context": "context-managed"}
+    before = {"selection": selection, "project": str(project), "workerPythonSha256": fixture.sha(python),
+              "configuredPin": {"revision": "b" * 40}, "preserved": fixture.preserved_files(root, project)}
+    put(output / "retained.json", before)
+    put(output / "classic.json", {"registration": "c" * 32, "audit": {"ok": True}})
+    put(root / "consumer-upgrade-selection.json", {"version": "0.137.4", "source": "d" * 40})
+    result = {"ok": True, "committed": True, "started": False, "version": "0.137.4", "revision": "d" * 40}
+    put(output / "upgrade.json", result)
+    journal = {"done": True, "result": "upgraded", "retainedWorker": selection,
+               "retainedWorkerResult": {"status": "ready"}}
+    task = {"instances": 0, "state": 3}
+    spec = SimpleNamespace(python=str(root / "host/python/pythonw.exe"), registration_id="c" * 32)
+    monkeypatch.setattr(worker, "prepared", lambda home: selection)
+    monkeypatch.setattr(refresh, "read_json", lambda *args: journal)
+    monkeypatch.setattr(windows_service, "_read", lambda home: (task, spec))
+    monkeypatch.setattr(payload, "read", lambda root: {"kind": "windows-consumer-packaged"})
+    verified = []
+    monkeypatch.setattr(payload, "qualification", lambda *args: verified.append(args))
+    return SimpleNamespace(args=SimpleNamespace(root=root, output=output), root=root, output=output,
+                           result=result, journal=journal, task=task, spec=spec, verified=verified)
+
+
+def test_final_receipt_requires_real_bridge_ready_and_retained_state(completed):
+    fixture.verify(completed.args)
+    result = json.loads((completed.output / "result.json").read_bytes())
+    assert result["status"] == "PASS" and result["workerReopened"] is True
+    assert result["modelCalls"] == result["toolCalls"] == 0
+    assert result["componentPointerPreserved"] is True and completed.verified
+
+
+@pytest.mark.parametrize("path", ["app/updates/active.json", "app/config/tls/ca.crt",
+                                  "app/sessions/s/transcript.jsonl", "app/sessions/s/control-state.json",
+                                  "shared/settings.yaml"])
+def test_success_ack_cannot_hide_changed_retained_state(completed, path):
+    (completed.root / path).write_bytes(b"changed")
+    with pytest.raises(AssertionError, match="retained history"):
+        fixture.verify(completed.args)
+    assert not (completed.output / "result.json").exists()
+
+
+@pytest.mark.parametrize("change", ["old-source", "started", "no-commit", "preexisting-worker-failure", "wrong-task"])
+def test_nominal_success_is_not_enough_to_claim_acceptance(completed, change):
+    if change == "old-source":
+        completed.result["revision"] = fixture.PRIOR_SOURCE
+    elif change == "started":
+        completed.result["started"] = True
+    elif change == "no-commit":
+        completed.result["committed"] = False
+    elif change == "preexisting-worker-failure":
+        completed.journal["retainedWorkerResult"] = {"status": "pre-existing-startup-failure"}
+    else:
+        completed.spec.registration_id = "e" * 32
+    put(completed.output / "upgrade.json", completed.result)
+    with pytest.raises(AssertionError):
+        fixture.verify(completed.args)
+    assert not (completed.output / "result.json").exists()

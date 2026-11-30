@@ -11,6 +11,8 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
+
+from . import windows_consumer_paths as locations
 import re
 import sys
 
@@ -39,13 +41,15 @@ def read(root, value=None):
     from .consumer_updates import validate_delivery
     root = address(root)
     value = _read(root, RECEIPT) if value is None else value
-    if (not isinstance(value, dict) or set(value) != {
-            "schema", "kind", "version", "revision", "delivery", "launcherSha256", "uv", "git"}
+    if (not isinstance(value, dict) or set(value) not in ({
+            "schema", "kind", "version", "revision", "delivery", "launcherSha256", "uv", "git"},
+            {"schema", "kind", "version", "revision", "delivery", "launcherSha256", "uv", "git", "paths", "adoption"})
             or type(value.get("schema")) is not int or value["schema"] != 2 or value.get("kind") != KIND
             or not isinstance(value.get("revision"), str) or not re.fullmatch("[a-f0-9]{40}", value["revision"])
             or not isinstance(value.get("launcherSha256"), str)
             or not re.fullmatch("[a-f0-9]{64}", value["launcherSha256"])):
         raise ValueError("The packaged Windows installation receipt is invalid.")
+    locations.paths(root, value)
     delivery = validate_delivery(value["delivery"], version=value["version"], target="windows-x86_64")
     if delivery != value["delivery"]:
         raise ValueError("The native host delivery changed.")
@@ -134,9 +138,7 @@ def audit(root):
 
 def record(home):
     home = Path(home)
-    root = home.parent
-    if home != root / "app":
-        raise ValueError("The native payload belongs to another data folder.")
+    root = locations.from_home(home)
     value = read(root)
     proof = qualification(root, value)
     return {**proof["qualification"], "root": str(root), "home": str(home),
@@ -169,9 +171,9 @@ def installed_target(home):
 def bootstrap(python, home):
     """Resolve a task's prefix, retaining the earlier venv layout unchanged."""
     python, home = Path(python), Path(home)
-    root = home.parent
+    root = python.parent.parent.parent
     if python.parent == prefix(root):
-        if home != root / "app" or python.name.lower() not in {"python.exe", "pythonw.exe"}:
+        if locations.from_home(home) != root or python.name.lower() not in {"python.exe", "pythonw.exe"}:
             raise ValueError("The task differs from the native payload entry.")
         read(root)
         return prefix(root)
@@ -179,7 +181,8 @@ def bootstrap(python, home):
 
 
 def bootstrap_python(bootstrap, home):
-    bootstrap, root = Path(bootstrap), Path(home).parent
+    bootstrap = Path(bootstrap)
+    root = bootstrap.parent.parent
     if bootstrap == prefix(root):
         record(home)
         return bootstrap / "python.exe"
@@ -193,9 +196,9 @@ def apply_environment(home, target):
     if target is not None:
         from .application_generations import environment
         selected = environment(target)
-    elif Path(sys.prefix) == prefix(Path(home).parent):
-        record(home)
-        selected = runtime(Path(home).parent).environment()
+    elif Path(sys.prefix) == prefix(Path(sys.prefix).parent.parent):
+        value = record(home)
+        selected = runtime(Path(value["root"])).environment()
     for name in ("AMPLIFIER_CONSUMER_BUNDLE", "AMPLIFIER_CONSUMER_BUNDLE_SHA256", "AMPLIFIER_RUNTIME_IMMUTABLE"):
         os.environ.pop(name, None)
     os.environ.update(selected)
@@ -211,7 +214,7 @@ async def observe_installed(root):
     from . import windows_service, application_generations as generations, deployment, tls
     from .installation_health import status
     root, _ = installation(root)
-    home = root / "app"
+    home = locations.home(root)
     value = record(home)
     _, spec = await asyncio.to_thread(windows_service._read, home)
     if spec is not None and bootstrap(spec.python, home) != prefix(root):
@@ -224,17 +227,14 @@ async def observe_installed(root):
     health = await status(home, wait=10)
     registered = spec is not None
     ready = registered and health.get("ok") is True
-    config = deployment.load_server_config(home)
-    origin = deployment.validate_origin(f"https://localhost:{config['port']}")
-    fingerprint = tls.ca_fingerprint(home)
-    if origin not in config["public_origins"] or fingerprint is None:
-        raise ValueError("This host's secure local address needs attention; its settings were kept.")
+    from .consumer_network import existing_network
+    network = existing_network(home)
     selected = active or value
     return {"schemaVersion": 1, "ok": ready, "status": "current", "root": str(root), "home": str(home),
             "version": selected["version"], "revision": selected["revision"], "launcher": value["launcher"],
             "service": {"requested": True, "registered": registered, "ready": ready,
                         "health": health, "message": health.get("message")},
-            "network": {"origin": origin, "caFingerprint": fingerprint}, "browserTrustVerified": False}
+            "network": network, "browserTrustVerified": False}
 
 
 async def start_installed(root):
@@ -253,7 +253,8 @@ def main(argv=None):
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     root, value = installation(args.root)
-    record(root / "app")
+    home = locations.home(root)
+    record(home)
     from .windows_consumer import environment
     os.environ.update(environment(root, value))
     arguments = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
@@ -262,9 +263,9 @@ def main(argv=None):
         print(json.dumps(asyncio.run(operation(root)), sort_keys=True))
         return
     for index, argument in enumerate(arguments):
-        if argument == "--data-dir" and (index + 1 >= len(arguments) or Path(arguments[index + 1]) != root / "app"):
+        if argument == "--data-dir" and (index + 1 >= len(arguments) or Path(arguments[index + 1]) != home):
             raise ValueError("This command belongs to another data folder.")
-        if argument.startswith("--data-dir=") and Path(argument.partition("=")[2]) != root / "app":
+        if argument.startswith("--data-dir=") and Path(argument.partition("=")[2]) != home:
             raise ValueError("This command belongs to another data folder.")
     sys.argv = [str(root / "bin/amplifier-unified.exe"), *arguments]
     from .application_generations import delegate

@@ -349,6 +349,11 @@ namespace UnifiedBootstrap {
             // is setup's own earlier attempt, or an empty folder: the app never ran
             // from it, so it holds no chats or settings. "damaged" has setup's first
             // marker and app data, but no completion record: it is never removed.
+            if(File.Exists(Path.Combine(root,"consumer-adoption-operation.json"))) {
+                // A partial cutover can own the existing task. Its program and
+                // rollback evidence are never unfinished-install cleanup.
+                return File.Exists(Path.Combine(root,Complete))?"installed":"adoption-pending";
+            }
             if(File.Exists(Path.Combine(root,Complete))) return "installed";
             bool used=new[]{"app","shared","ownership","capture","import","workspace",SourceStore,EarlierSourceStore}.Any(name=>{
                 string folder=Path.Combine(root,name);
@@ -439,6 +444,16 @@ namespace UnifiedBootstrap {
                     "Use a Windows account whose profile folder is on a local disk and has an ordinary name.");
             }
             state=RootState(root);
+            string existingProgram=null;
+            string existingTask=state=="installed"?"absent":SignInTask(out existingProgram);
+            if(state=="foreign" && existingTask=="present") {
+                // Program bytes get a separate bounded root. The Python owner
+                // later authenticates the entire old task and preserves its roots.
+                root=Path.Combine(parent,"AmplifierApp");
+                Need(root.Length<=MaxRootLength,"The packaged program folder is too long.");
+                state=RootState(root);
+            }
+            if(state=="adoption-pending") return root;
             if(state!="installed" && new DriveInfo(Path.GetPathRoot(root)).AvailableFreeSpace<4L*1024*1024*1024) throw new SetupStop(
                 "The disk "+Path.GetPathRoot(root)+" has less than 4 GB of free space. Amplifier needs that space for its files.",
                 "Make at least 4 GB of disk space free. Then run setup again.");
@@ -450,7 +465,8 @@ namespace UnifiedBootstrap {
                 "The folder "+root+" holds an Amplifier installation, but its setup record is incomplete. Setup does not remove it, because it can hold your chats and settings.",
                 "Move or rename that folder. Then run setup again.");
             string program=null;
-            string task=state=="installed"?"absent":SignInTask(out program);
+            string task=state=="installed"?"absent":existingTask;
+            program=existingProgram;
             if(task=="unavailable") throw new SetupStop(
                 "Setup cannot read Windows Task Scheduler. Amplifier uses it to start when you sign in.",
                 "Restart Windows. Then run setup again.");
@@ -463,17 +479,11 @@ namespace UnifiedBootstrap {
                     ", press the Delete key and confirm. Then run setup again.");
             }
             if(task=="present") {
-                string earlier=Directory.GetDirectories(parent,"amplifier-install-*")
-                    .FirstOrDefault(path=>File.Exists(Path.Combine(path,"consumer-install.json")));
-                if(earlier!=null) throw new SetupStop(
-                    "An earlier Amplifier installation is on this PC, in the folder "+earlier+". Windows can start only one Amplifier for your account.",
-                    "Remove the earlier installation first: open Windows Settings, then Apps, then Installed apps. Find Amplifier Unified and select Uninstall. "+
-                    "Then run this setup file again. The new installation uses a short folder path, which Windows needs for chats. "+
-                    "The earlier folder stays on this PC; the new installation does not read its chats.");
-                throw new SetupStop(
-                    "Another Amplifier installation already starts when you sign in to this Windows account. Windows can start only one Amplifier for your account."+
-                    (program==null?"":" It starts from this program: "+program),
-                    "Remove that installation first. Then run this setup file again.");
+                var plan=ConsumerSelection(NativePins.ConsumerPlan);
+                if(Text(plan,"kind")!="windows-consumer-packaged") throw new SetupStop(
+                    "This setup cannot preserve the existing installation.",
+                    "Download the current Amplifier setup file and run it again.");
+                state=state=="unfinished"?"adopt-unfinished":"adopt";
             }
             return root;
         }
@@ -630,8 +640,9 @@ namespace UnifiedBootstrap {
             string name=packaged?"host.zip":"amplifier_unified-"+version+"-py3-none-any.whl";
             string python=null,shortcut=null;
             bool created=false;
+            bool adopting=state=="adopt" || state=="adopt-unfinished";
             try {
-            if(state=="unfinished") {
+            if(state=="unfinished" || state=="adopt-unfinished") {
                 Stage="Removing an unfinished earlier setup";
                 try { RemoveUnfinished(root); Aftermath="Setup removed the files of an earlier unfinished attempt."; }
                 catch(Exception) {
@@ -642,7 +653,7 @@ namespace UnifiedBootstrap {
                 }
             }
             Stage="Preparing the Amplifier folder";
-            using(Storage=new InstallStorage(Path.GetDirectoryName(root),RootName)) {
+            using(Storage=new InstallStorage(Path.GetDirectoryName(root),Path.GetFileName(root))) {
                 created=true;
                 Need(String.Equals(Storage.Root,root,StringComparison.OrdinalIgnoreCase),"Installation folder differs.");
                 // The first file marks this folder as setup's own unfinished work.
@@ -721,6 +732,13 @@ namespace UnifiedBootstrap {
                 Stage="Checking the installation";
                 Child(python,new[]{"-I","-B","-m","amplifier_web.windows_consumer","--root",root,"--audit"},env);
                 if(!packaged) Child(uv,new[]{"pip","check","--python",python},env);
+                if(adopting) {
+                    Stage="Keeping your existing chats and settings";
+                    var adopted=Json.Deserialize<Dictionary<string,object>>(Child(python,new[]{"-I","-B","-m",
+                        "amplifier_web.windows_consumer_adoption","--root",root,"--adopt"},env));
+                    Need(adopted!=null && adopted.ContainsKey("committed") && adopted["committed"] is bool &&
+                        (bool)adopted["committed"],"The existing installation was not adopted.");
+                }
                 // The checked installation is usable from here. After its first
                 // start it holds the person's chats and settings: a later setup
                 // run opens this folder and never removes it.
@@ -739,7 +757,7 @@ namespace UnifiedBootstrap {
                 // unfinished attempt must not block the next one: remove what this
                 // run created, unless it already is a usable installation.
                 FailedStage=Stage;
-                if(created && !Installed) {
+                if(created && !Installed && !File.Exists(Path.Combine(root,"consumer-adoption-operation.json"))) {
                     Stage="Removing the unfinished files";
                     try { RemoveUnfinished(root); Aftermath="Setup removed the files of this unfinished attempt."; }
                     catch(Exception) { Aftermath="Unfinished files remain in "+root+"."; }
@@ -752,8 +770,10 @@ namespace UnifiedBootstrap {
             // A finished installation must not keep the mark of unfinished work:
             // if its completion record were ever lost, setup must not remove it.
             try {File.Delete(Path.Combine(root,Started));} catch(IOException) {} catch(UnauthorizedAccessException) {}
-            Stage="Starting Amplifier";
-            Process.Start(AppStart(root));
+            if(!adopting) {
+                Stage="Starting Amplifier";
+                Process.Start(AppStart(root));
+            }
             return shortcut;
         }
         static DialogResult Say(string text, MessageBoxButtons buttons, MessageBoxIcon icon) {
@@ -1183,6 +1203,7 @@ namespace UnifiedBootstrap {
                 string root,state;
                 try { root=Precheck(out state); }
                 catch(Exception error) { ShowStop(error); return 1; }
+                if(state=="adoption-pending") return AdoptionRecoveryWindow(root);
                 if(state=="installed") {
                     try {return OffersPackagedUpgrade(root)?UpgradeWindow(root):OpenInstalled(root);}
                     catch(Exception error) {ShowStop(error);return 1;}
@@ -1190,8 +1211,31 @@ namespace UnifiedBootstrap {
                 return InstallWindow(root,state);
             }
         }
+        static int AdoptionRecoveryWindow(string root) {
+            if(Say("An earlier setup stopped while switching Amplifier to the new program. Your original chats and settings are kept.\n\n"+
+                "Select Yes to restore the earlier installation. It will stay stopped. Select No to leave everything as it is.",
+                MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes) return 0;
+            try {
+                using(Storage=Existing(root)) {
+                    LogPath=Path.Combine(root,"install.log");
+                    var env=EnvironmentFor(Path.Combine(root,"uv","uv.exe"),Path.Combine(root,"git","cmd","git.exe"));
+                    Stage="Restoring the earlier installation";
+                    Child(Path.Combine(root,"host","python","python.exe"),new[]{"-B","-I","-m",
+                        "amplifier_web.windows_consumer_adoption","--root",root,"--rollback"},env);
+                    Storage.Validate();
+                }
+                Say("Your earlier Amplifier installation was restored and remains stopped. Open it using its original shortcut or service command.",
+                    MessageBoxButtons.OK,MessageBoxIcon.Information);
+                return 0;
+            } catch(Exception error) {ShowStop(error);return 1;}
+        }
         static int InstallWindow(string root, string state) {
-            if(MessageBox.Show("Install Amplifier Unified for your Windows account? Setup downloads private prerequisites. "+
+            bool adopting=state=="adopt" || state=="adopt-unfinished";
+            if(MessageBox.Show(adopting?
+                "Update your existing Amplifier installation and keep its chats, settings and accounts?\n\n"+
+                "First stop Amplifier using its existing service command. Setup keeps your data in its original folders, "+
+                "installs the complete program separately, and leaves it stopped until you choose Start. WSL installations stay in WSL.":
+                "Install Amplifier Unified for your Windows account? Setup downloads private prerequisites. "+
                 "You do not need WSL, Python, Git or a terminal. This is an unsigned preview; Windows/browser trust "+
                 "is separate and no security policy will be bypassed.","Amplifier Unified Setup",
                 MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK) return 2;
@@ -1208,7 +1252,12 @@ namespace UnifiedBootstrap {
                     timer.Start();work=Task.Run(()=>InstallConsumer(NativePins.ConsumerPlan,root,state));
                     try {
                         await work;result=0;
-                        Say("Amplifier is installed.\n\nAmplifier now starts in the background and then opens in your browser. "+
+                        if(adopting) {
+                            if(Say("Amplifier is installed, with your chats and settings in their original folders. It remains stopped.\n\n"+
+                                "Start Amplifier now? You can also open it later from the Start menu.",
+                                MessageBoxButtons.YesNo,MessageBoxIcon.Information)==DialogResult.Yes)
+                                Process.Start(AppStart(root));
+                        } else Say("Amplifier is installed.\n\nAmplifier now starts in the background and then opens in your browser. "+
                             "The first start can take a few minutes. Follow the messages that appear.\n\n"+
                             "Later, open Amplifier from the Start menu: Amplifier Unified.",
                             MessageBoxButtons.OK,MessageBoxIcon.Information);

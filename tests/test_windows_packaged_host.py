@@ -254,9 +254,10 @@ async def test_native_companion_observes_actual_generation_without_restarting(in
     monkeypatch.setattr(native, 'installation', lambda root: (t.root, native.read(root)))
     monkeypatch.setattr(service, '_read', lambda home: ({'exists': True}, SimpleNamespace(
         python=str(t.root / 'host/python/pythonw.exe'))))
-    monkeypatch.setattr(deployment, 'load_server_config', lambda home: {
+    monkeypatch.setattr(deployment, 'load_server_config', lambda home, *, create: {
         'port': 23456, 'public_origins': ['https://localhost:23456']})
     monkeypatch.setattr(tls, 'ca_fingerprint', lambda home: 'f' * 64)
+    monkeypatch.setattr(tls, 'tls_ready', lambda home, config: True)
     seen = []
     async def status(home, wait):
         seen.append((home, wait))
@@ -265,7 +266,8 @@ async def test_native_companion_observes_actual_generation_without_restarting(in
     observed = await native.observe_installed(t.root)
     assert observed['ok'] and observed['service']['ready']
     assert (observed['version'], observed['revision']) == t.new
-    assert observed['network'] == {'origin': 'https://localhost:23456', 'caFingerprint': 'f' * 64}
+    assert observed['network'] == {'origin': 'https://localhost:23456', 'caFingerprint': 'f' * 64,
+                                   'caCertificate': str(t.home / 'config/tls/ca.crt')}
     assert observed['browserTrustVerified'] is False
     assert seen == [(t.home, 10)] and t.service.events == []
 

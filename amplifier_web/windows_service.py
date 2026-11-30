@@ -153,7 +153,7 @@ class TaskSpec:
         return cls(**json.loads(base64.b64decode(value, validate=True).decode("utf-8")))
 
     def arguments(self) -> str:
-        packaged = PureWindowsPath(self.python).parent == PureWindowsPath(self.data_dir).parent / "host/python"
+        packaged = PureWindowsPath(self.python).parent.parts[-2:] == ("host", "python")
         command = subprocess.list2cmdline([*(["-B"] if packaged else []), "-I", "-m",
                                           "amplifier_web.windows_service", "--run", self.encoded()])
         if len(command.encode("utf-16-le")) // 2 > 30000:
@@ -741,7 +741,7 @@ def installed_target(data_dir):
     bootstrap = address(task_bootstrap(spec.python, data_dir))
     with directory(bootstrap, owned_root=bootstrap):
         bootstrap_identity(bootstrap)
-    if bootstrap == payload_prefix(Path(data_dir).parent):
+    if bootstrap == payload_prefix(bootstrap.parent.parent):
         value = record(data_dir)
         return bootstrap, Path(value["launcher"])
     launcher = bootstrap / "Scripts/amplifier-unified.exe"
