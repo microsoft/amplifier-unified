@@ -1,4 +1,4 @@
-"""Bind a completed portable note to its creating connection and actual target reply."""
+"""Carry verified readable history and bind it after the actual target reply."""
 import logging
 import hashlib
 import hmac
@@ -96,6 +96,8 @@ class PortableHandoff:
         unit = _unit(source)
         if unit is None:
             return None
+        # A legacy note is readable history authorized by this fresh Send.
+        # A present origin proof must still match the verified connection.
         legacy = _ORIGIN not in source
         if not legacy and (not isinstance(source[_ORIGIN], str)
                            or len(source[_ORIGIN]) != 64 or not source[_ORIGIN].isascii()):
@@ -147,13 +149,6 @@ class PortableHandoff:
                 host.status.update(restored(candidate, target))
             host._transition = None
 
-        if legacy:
-            # This old record may fence replacement. It never supplies note bytes.
-            empty = coordinator.get_capability("context.checkpoint.prepared_originals")
-            if callable(empty) and empty(target) is True:
-                self._observe_rebuild(provider, target, key, source, check, commit)
-            return None
-
         def stage(candidate, note, context_guard):
             check()
             context_guard()
@@ -179,56 +174,6 @@ class PortableHandoff:
             provider.portable_handoff = admit
 
         return source, stage
-
-    def _observe_rebuild(self, provider, target, key, source, check, commit):
-        """An empty target context may publish its own completed work after its reply."""
-        coordinator = self.host.coordinator
-        initial = self.created
-        export = coordinator.get_capability("context.checkpoint.export")
-        writer = coordinator.get_capability("context.persist_checkpoint")
-        if not callable(export) or writer != self.host.save:
-            return
-
-        def current_owner():
-            return (coordinator.get_capability("context.checkpoint.export") is export
-                    and coordinator.get_capability("context.persist_checkpoint") is writer)
-
-        def admit(selected, request):
-            if (self.created is initial or not self.created or selected.model != target["model"]
-                    or request.model != target["model"] or (request.metadata or {}).get("purpose")
-                    or not current_owner()):
-                return None
-            try:
-                check()
-                candidate = export(target)
-            except (OSError, RuntimeError, ValueError):
-                return None  # Optional publication must not obstruct the ordinary reply.
-            unit = _unit(candidate)
-            if (unit is None or unit[0] != target
-                    or unit[2]["messages"] < source["sourceRevision"]["messages"]):
-                return None
-            fingerprint = _fingerprint(self.host.session_id, unit)
-            if self.created != (fingerprint, _proof(key, fingerprint)):
-                return None
-            # Identify the Context-rendered row on the ordinary request, then
-            # require that entire carrier to survive the host's final projection.
-            text = candidate["summary"]["text"]
-            carriers = [row for row in selected.messages if row.role == "user"
-                        and (row.metadata or {}).get("source") == "context-managed"
-                        and isinstance(row.content, str) and row.content.partition("\n")[2] == text]
-            if len(carriers) != 1 or sum(row == carriers[0] for row in request.messages) != 1:
-                return None
-
-            def accepted():
-                check()
-                if current_owner():
-                    current = export(target)
-                    if _unit(current) == unit:
-                        commit(current)
-            return accepted
-
-        provider.portable_handoff = admit
-
 
 async def complete(provider, execution, selected, options, admit):
     """Bind acceptance to the actual dispatched projection and its own terminal response."""

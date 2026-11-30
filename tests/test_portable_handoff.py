@@ -3,11 +3,10 @@ import asyncio
 import copy
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 from amplifier_core import ChatRequest, Message, ProviderInfo
-from amplifier_web.context_continuity import digest
+from amplifier_web.context_continuity import ContextRecoveryError, digest
 from amplifier_web.host.session import SelectedProvider
 from amplifier_web.surface_delivery import SurfaceProvider
 from test_context_continuity import bind_continuity_recovery_guards, mount
@@ -120,51 +119,37 @@ async def test_old_or_unbound_sources_keep_existing_recovery(saved, reason):
     original = saved.read_bytes()
     target = await session(saved.parent, "b", connection="physical-b" if reason == "changed_account" else "physical-a",
                            authorize=reason != "unbound_input")
-    await target.prepare()
-    assert not target.route.portable_handoff and target.raw.complete.await_count > 0
+    if reason == "unbound_input":
+        with pytest.raises(ContextRecoveryError, match="transition_intent_required"):
+            await target.prepare()
+        target.raw.complete.assert_not_awaited()
+    else:
+        await target.prepare()
+        assert target.raw.complete.await_count > 0
+    assert not target.route.portable_handoff
     await target.save()
     assert saved.read_bytes() == original
 
 
 @pytest.mark.parametrize("outcome", ["success", "stop", "failed", "incomplete", "wrong_model",
                                     "rotated", "changed_prefix", "changed_file", "changed_writer", "removed_note",
-                                    "unbound", "no_generation", "changed_mounted_writer", "different_generator",
-                                    "callback_removed_before_reply", "canceled_transport", "uncertain_terminal",
-                                    "evidence_refs_advanced"])
-async def test_only_a_fresh_rebuild_and_its_confirmed_reply_replace_legacy_note(saved, outcome, monkeypatch):
+                                    "canceled_transport", "uncertain_terminal"])
+async def test_confirmed_target_reply_binds_complete_legacy_note_without_rebuilding(saved, outcome):
     old = json.loads(saved.read_bytes())
     del old["unifiedPortableOrigin"]
-    old["summary"]["text"] = "Old unverified text: never send or stamp this."
+    old["summary"]["text"] = NOTE
     old["sha256"] = digest({k: v for k, v in old.items() if k != "sha256"})
     saved.write_text(json.dumps(old), encoding="utf-8")
     original = saved.read_bytes()
-    target = await session(saved.parent, "b", authorize=outcome != "unbound")
-    if outcome == "no_generation":
-        target.coord.register_capability("context.portable_handoff.generated", lambda *_: None)
-    if outcome == "different_generator":
-        generated = target.coord.get_capability("context.portable_handoff.generated")
-        keys = target.coord.get_capability("web.provider_catalog")["connectionKeys"]
-        def other_account(provider, record):
-            keys["fixture"] = "another"
-            try:
-                generated(provider, record)
-            finally:
-                keys["fixture"] = "physical-a"
-        target.coord.register_capability("context.portable_handoff.generated", other_account)
+    target = await session(saved.parent, "b")
     rows = await target.prepare()
-    assert target.raw.complete.await_count > 0
-    assert old["summary"]["text"] not in str(target.raw.complete.await_args_list)
-    assert old["summary"]["text"] not in str(rows)
+    assert target.raw.complete.await_count == 0
+    assert NOTE in str(rows)
     await target.save()
     assert saved.read_bytes() == original
 
-    updated_refs = [{"kind": "transcript", "messageIndex": 0, "sha256": digest(ROWS[0])}]
-
     async def answer(request, **kwargs):
         assert (NOTE in str(request.messages)) == (outcome != "removed_note")
-        if outcome == "evidence_refs_advanced":
-            assert target.coord.context.evidence_refs != updated_refs
-            target.coord.context.evidence_refs = updated_refs
         if outcome == "failed":
             raise RuntimeError("target failed")
         if outcome == "canceled_transport":
@@ -181,8 +166,6 @@ async def test_only_a_fresh_rebuild_and_its_confirmed_reply_replace_legacy_note(
             await target.coord.context.set_messages(changed)
         if outcome == "changed_writer":
             target.host.writer_guard = lambda: True
-        if outcome == "changed_mounted_writer":
-            target.coord.register_capability("context.persist_checkpoint", lambda: None)
         return SimpleNamespace(finish_reason="length" if outcome == "uncertain_terminal" else "stop",
                                metadata={"provider_response_completed": outcome != "incomplete"})
     target.raw.complete.side_effect = answer
@@ -196,8 +179,6 @@ async def test_only_a_fresh_rebuild_and_its_confirmed_reply_replace_legacy_note(
     surface = SurfaceProvider(target.raw, SimpleNamespace(prepare=project, commit=lambda request: None))
     target.route.execution_adapter = lambda raw: surface
     dispatch = ChatRequest(messages=[Message(**row) for row in rows])
-    if outcome == "callback_removed_before_reply":
-        target.coord.register_capability("context.checkpoint.export", None)
     if outcome == "failed":
         with pytest.raises(RuntimeError, match="target failed"):
             await target.route.complete(dispatch)
@@ -206,14 +187,13 @@ async def test_only_a_fresh_rebuild_and_its_confirmed_reply_replace_legacy_note(
             await target.route.complete(dispatch)
     else:
         await target.route.complete(dispatch)
-    if outcome in {"success", "evidence_refs_advanced"}:
+    assert target.raw.complete.await_count == 1
+    if outcome == "success":
         completed = json.loads(saved.read_bytes())
-        if outcome == "evidence_refs_advanced":
-            assert completed["evidenceRefs"] == updated_refs
-            assert completed["sha256"] == digest({k: v for k, v in completed.items() if k != "sha256"})
         assert completed["identity"] == {"provider": "fixture", "model": "b"}
         assert completed["summary"]["text"] == NOTE and completed["unifiedPortableOrigin"]
-        assert completed["sourceRevision"]["messages"] >= old["sourceRevision"]["messages"]
+        assert completed["sourceRevision"] == old["sourceRevision"]
+        assert completed["summary"] == old["summary"]
         for ordinary in (target, await session(saved.parent, "b")):
             calls = ordinary.raw.complete.await_count
             assert NOTE in str(await ordinary.prepare())
@@ -222,6 +202,39 @@ async def test_only_a_fresh_rebuild_and_its_confirmed_reply_replace_legacy_note(
         assert saved.read_bytes() == (b'{"externally":"changed"}' if outcome == "changed_file" else original)
     if outcome != "changed_prefix":
         assert await target.coord.context.get_messages() == ROWS
+
+
+@pytest.mark.parametrize("reason", ["unbound_input", "corrupt", "changed_prefix", "configuration",
+                                   "partial", "opaque", "different_provider", "damaged_proof"])
+async def test_legacy_note_still_requires_valid_readable_history_and_fresh_selection(saved, reason):
+    rec = json.loads(saved.read_bytes())
+    del rec["unifiedPortableOrigin"]
+    if reason == "configuration":
+        rec["configuration"] = "0" * 64
+    if reason == "partial":
+        rec["progress"] = {"completed": [NOTE]}
+    if reason == "opaque":
+        rec["summary"] = {"kind": "native", "throughMessage": rec["summary"]["throughMessage"],
+                          "message": {"role": "user", "content": "opaque control"}}
+    if reason == "different_provider":
+        rec["identity"]["provider"] = "other"
+    if reason == "damaged_proof":
+        rec["unifiedPortableOrigin"] = None
+    rec["sha256"] = digest({key: value for key, value in rec.items() if key != "sha256"})
+    if reason == "corrupt":
+        rec["summary"]["text"] += "unverified"
+    saved.write_text(json.dumps(rec), encoding="utf-8")
+    original = saved.read_bytes()
+    target = await session(saved.parent, "b", authorize=reason != "unbound_input")
+    messages = copy.deepcopy(ROWS)
+    if reason == "changed_prefix":
+        messages[0]["content"] = "Edited original"
+        await target.coord.context.set_messages(messages)
+    await target.host.preserve(messages)
+    assert await target.host.portable.offer(messages, target.host.current_identity()) is None
+    target.raw.complete.assert_not_awaited()
+    await target.save()
+    assert saved.read_bytes() == original
 
 
 def test_sparse_or_partial_exports_are_never_given_an_origin():

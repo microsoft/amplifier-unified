@@ -271,14 +271,17 @@ state must still match at that point. A later worker can then reopen the new
 model's checkpoint without regenerating the covered history.
 
 A failed or interrupted request leaves the original checkpoint available.
-For an older complete text checkpoint without connection provenance, the target
-can rebuild from canonical originals on a fresh Send with an explicitly selected
-connection and model. It starts with no derived state and never uses the old
-note. Only the new note generated on that connection, covering at least the
-old prefix and carried in a confirmed target response's request, may replace
-the old checkpoint. A later worker can then restore the target's note.
-Partial notes, opaque provider state and invalid proofs retain their existing
-recovery paths. A reused account alias alone cannot establish shared provenance.
+An older complete text checkpoint without connection provenance can travel as
+readable conversation history on a fresh Send with an explicitly selected
+connection and model. Its saved provider instance must match that selection,
+and its digest, canonical source prefix and summary configuration must validate.
+This does not assert which account originally generated the note: the new Send
+authorizes its use as history on the current verified connection. Absence of an
+old origin marker alone must not trigger a full-history rebuild. The original
+checkpoint stays intact until a confirmed target reply actually used the note;
+only then may the writer bind it to the target for later continuation.
+Partial notes, opaque provider state and present but invalid or mismatched
+origin proofs retain their existing recovery paths.
 
 When native reuse is unavailable, Managed Context uses original messages that
 fit, or a validated readable checkpoint and its recent suffix that fit. If

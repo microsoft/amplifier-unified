@@ -93,7 +93,17 @@ def hashes(rows):
                 after = os.fstat(stream.fileno())
             current = path.stat(follow_symlinks=False)
             fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
-            if len(data) != before.st_size or any(getattr(before, key) != getattr(after, key) or getattr(after, key) != getattr(current, key) for key in fields):
+            named_fields = fields
+            if os.name == 'nt':
+                # CPython 3.13 fstat uses ChangeTime for ctime, but path stat
+                # keeps ctime as its creation-time alias. Compare birthtime
+                # across those APIs; retain the descriptor's real ChangeTime
+                # check and the native reader's complete snapshot validation.
+                fields = (*fields, 'st_birthtime_ns')
+                named_fields = tuple(key for key in fields if key != 'st_ctime_ns')
+            if (len(data) != before.st_size
+                    or any(getattr(before, key) != getattr(after, key) for key in fields)
+                    or any(getattr(after, key) != getattr(current, key) for key in named_fields)):
                 raise ValueError('Source changed during inspection.')
             value.update(origin=str(path), fileStatus='observed', currentFileSha256=hashlib.sha256(data).hexdigest(),
                          bytes=len(data))
