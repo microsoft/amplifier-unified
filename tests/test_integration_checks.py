@@ -260,7 +260,7 @@ def test_fast_scope_reuses_exact_release_predicate_without_running_checks(releas
 def test_fast_only_skips_unchanged_harness_checks_after_version_proof():
     import yaml
     workflow = yaml.load((ROOT/'.github/workflows/work-workflows.yml').read_text(), Loader=yaml.BaseLoader)
-    steps = workflow['jobs']['integration']['steps']
+    steps = workflow['jobs']['python']['steps']
     scope = next(step for step in steps if step.get('id') == 'verification-scope')
     assert scope['env'] == {'PR_BASE':'${{ github.event.pull_request.base.sha }}',
                             'PR_HEAD':'${{ github.event.pull_request.head.sha }}'}
@@ -274,8 +274,9 @@ def test_fast_only_skips_unchanged_harness_checks_after_version_proof():
     assert smoke['if'] == "steps.verification-scope.outputs.scope == 'release-smoke'"
     assert 'python scripts/release.py plan' in smoke['run']
     assert 'tests/test_release_notes.py::test_packaged_history_has_current_release_and_retains_initial_changes' in smoke['run']
+    frontend = workflow['jobs']['frontend']['steps']
     for name in ('Test frontend', 'Build frontend', 'Verify committed frontend assets'):
-        assert 'if' not in next(step for step in steps if step.get('name') == name)
+        assert 'if' not in next(step for step in frontend if step.get('name') == name)
 
 
 @pytest.mark.parametrize('probe', ['warm_worker_probe.py', 'history_edit_probe.py', 'attachments_runtime_probe.py',

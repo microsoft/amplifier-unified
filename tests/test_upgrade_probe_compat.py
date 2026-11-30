@@ -137,4 +137,4 @@ def test_release_and_downloaded_wheel_lanes_run_the_frozen_old_probe():
 
     owner = yaml.load((workflows / 'work-workflows.yml').read_text(), Loader=yaml.BaseLoader)
     assert any('pytest' in step.get('run', '') and 'tests/test_upgrade_probe_compat.py' in step['run']
-               for step in owner['jobs']['integration']['steps'])
+               for step in owner['jobs']['python']['steps'])
