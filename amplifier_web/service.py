@@ -2236,6 +2236,8 @@ class AppService:
             if action.endswith('.view'):
                 values['session_id'] = args['id']
             return {'accepted':True, 'result':await query_history(self,values,reader)}
+        if action == 'conversation.resolveAttemptUsage':
+            return await self.external_conversations.resolve_attempt_usage(args, origin, admission_check)
         if action == 'conversation.participantConfigure':
             return await self.external_conversations.configure_participant(args, origin, admission_check)
         if action == "approval.respond" and args["id"].startswith("collaboration:"):

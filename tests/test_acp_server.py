@@ -437,3 +437,62 @@ async def test_agent_options_target_exact_attachment_and_use_cached_choices(host
     finally:
         await peer.socket.close()
         await other.socket.close()
+
+
+async def test_standard_acp_frames_observed_usage_across_resume(host):
+    app, _, runtime, path = host
+    service = app['service']
+    peer = await connect(host)
+    sid = await peer.new(path)
+    source_plan(service, service._session(sid))
+
+    async def turn(peer, index, cost, *, cancel=False, fail=False):
+        task = asyncio.create_task(peer.prompt(sid, f'Input {index}'))
+        await until(lambda: len(runtime.sent) == index)
+        input_id = runtime.sent[-1][2]
+        event = {'sessionId': sid, 'turnId': input_id, 'kind': 'llm', 'label': 'Model call',
+                 'id': f'call-{index}', 'modelWindowTokens': 100}
+        await service.on_runtime_event('execution.event', {**event, 'phase': 'running', 'revision': 1})
+        usage = {'inputTokens': 10, 'outputTokens': 2, 'totalTokens': 12,
+                 'grossTotalTokens': 12, 'cacheReadTokens': 0, 'costType': 'estimated',
+                 'costSource': 'private-sentinel'}
+        if cost is not None:
+            usage['costUsd'] = cost
+        await service.on_runtime_event('execution.event', {
+            **event, 'phase': 'completed', 'revision': 2, 'usage': usage,
+        })
+        if cancel:
+            await peer.cancel(sid)
+        elif fail:
+            await service.on_runtime_event('runtime.generation', {
+                'sessionId': sid, 'rootSessionId': sid, 'event': 'generation.failed',
+                'generation_id': 'generation-' + input_id, 'input_ids': [input_id],
+            })
+        else:
+            await finish(service, sid, input_id)
+        response = await task
+        if fail:
+            assert response['error']['code'] == -31000
+        else:
+            assert response['result']['stopReason'] == ('cancelled' if cancel else 'end_turn')
+            assert response['result']['usage'] == {
+                'inputTokens': 10, 'outputTokens': 2, 'totalTokens': 12, 'cachedReadTokens': 0,
+            }
+        updates = [row['params']['update'] for row in peer.updates
+                   if row.get('method') == 'session/update']
+        projected = [update for update in updates if update['sessionUpdate'] == 'usage_update']
+        assert projected[-1]['used'] == 12
+        assert projected[-1]['size'] == 100
+        assert 'private-sentinel' not in json.dumps([response, projected])
+        return projected[-1].get('cost')
+
+    assert await turn(peer, 1, .01) == {'amount': .01, 'currency': 'USD'}
+    await peer.socket.close()
+    await until(lambda: not app['acp_connections'])
+    peer = await connect(host)
+    resumed = await peer.call('session/resume', sessionId=sid, cwd=str(path), mcpServers=[])
+    assert 'result' in resumed
+    assert await turn(peer, 2, .02) == {'amount': .03, 'currency': 'USD'}
+    assert await turn(peer, 3, .01, cancel=True) == {'amount': .04, 'currency': 'USD'}
+    assert await turn(peer, 4, .01, fail=True) == {'amount': .05, 'currency': 'USD'}
+    await peer.socket.close()

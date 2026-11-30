@@ -165,8 +165,12 @@ class ExternalConversations:
         selected = [endpoint(getattr(self.service, 'server_config', {}), identity) for identity in identities]
         rows = [{'id': row['id'], 'label': row['label'], 'status': 'idle',
                  'capabilities': {'text': True, 'stop': True, 'nativeControls': False}} for row in selected]
+        from .resolve_attempt_usage import attempt_id
+
         sources = {}
-        for row in selected:
+        for row, public in zip(selected, rows, strict=True):
+            if attempt_id(row):
+                public['resolveAttemptUsage'] = True
             binding = {'fingerprint': source_identity(row), 'cwd': row.get('sessionCwd', workspace)}
             if row.get('includeChatWorkspace') and binding['cwd'] != workspace:
                 binding['projectDirectory'] = workspace
@@ -291,6 +295,21 @@ class ExternalConversations:
         # The host has accepted the message; ACP has no early prompt acknowledgement.
         return {'delivery': 'sending', 'inputId': input_id}
 
+    async def resolve_attempt_usage(self, args, origin, admission_check):
+        from .resolve_attempt_usage import read
+
+        if origin not in {'ui', 'user'}:
+            raise AppError('Only the user can read retained Resolve usage.', 403)
+        async with self.service.lock:
+            if admission_check:
+                admission_check()
+            session = self.service._session(args['sessionId'])
+            if not is_external(session):
+                raise AppError('This conversation has no external agent.', 409)
+            _, selected, _ = self.selected(session, args['participantId'])
+        usage = await read(selected)
+        return {'accepted': True, 'result': usage}
+
     async def configure_participant(self, args, origin, admission_check):
         from .participant_options import require_choice, revision, visible_options
         from .agent_instance import room_source
@@ -394,7 +413,7 @@ class ExternalConversations:
                 metadata=turn.participant.source_metadata(turn.input_id, self.shared._actor(source_proof)[0], sid))
             await self._settle(sid, turn, 'accepted',
                                'stopped' if response.stop_reason == 'cancelled' else 'idle',
-                               stop_reason=response.stop_reason)
+                               stop_reason=response.stop_reason, usage=getattr(response, 'usage', None))
         except asyncio.CancelledError:
             turn.stop = True
             await self._settle(sid, turn, 'unknown' if turn.dispatched else 'failed',
@@ -436,6 +455,13 @@ class ExternalConversations:
                 session.setdefault('streamingId', str(uuid.uuid4()))
                 session['streamingInputId'] = turn.input_id
                 session['streaming'] = session.get('streaming', '') + update['content']['text']
+            elif kind == 'usage_update':
+                from .acp_usage import context_usage
+
+                usage = context_usage(update)
+                if usage is None:
+                    return
+                addressed(session, identity)['contextUsage'] = usage
             elif kind in {'tool_call', 'tool_call_update'}:
                 self.approvals.observe(session, turn, update)
                 self.service._activity(session, 'tools', update.get('title') or 'External agent is using a tool')
@@ -449,7 +475,7 @@ class ExternalConversations:
             return {'outcome': {'outcome': 'cancelled'}}
         return await self.approvals.request(sid, identity, turn, tool, options)
 
-    async def _settle(self, sid, turn, delivery, status, *, stop_reason=None, error=None):
+    async def _settle(self, sid, turn, delivery, status, *, stop_reason=None, error=None, usage=None):
         async with self.service.lock:
             session = self.service._session(sid)
             self.approvals.expire(session, turn=turn, terminal=True)
@@ -464,6 +490,10 @@ class ExternalConversations:
             binding['status'] = status
             session['externalAgent'].pop('activeInputId', None)
             session['externalAgent'].pop('activeAgentId', None)
+            if usage is not None:
+                from .acp_usage import response_usage
+
+                binding['turnUsage'] = {'inputId': turn.input_id, **response_usage(usage)}
             if stop_reason:
                 session['externalAgent']['stopReason'] = stop_reason
             if error:

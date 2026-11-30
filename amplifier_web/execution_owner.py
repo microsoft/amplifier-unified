@@ -230,6 +230,7 @@ class ExecutionOwner:
                 # Detached/failed is not cancellation. Require this exact Stop
                 # command and the owner's post-runtime-stop observation.
                 if row["stop"] is None:
+                    await delivery.finish()
                     raise
                 await asyncio.wait({row["stopped"], delivery.failed}, return_when=asyncio.FIRST_COMPLETED)
                 if delivery.failed.done():
@@ -378,13 +379,22 @@ class ExecutionOwner:
         elif kind == "execution.event":
             if payload.get("turnId") != input_id:
                 return
-            # Model accounting was already persisted by the canonical owner.
-            # Only public tool observations are useful to the attached client.
+            # Model accounting is persisted before the attachment observes it.
             if payload.get("kind") not in {"tool", "llm"}:
                 return
             event = {"type": kind, "event": {key: payload[key] for key in
                 ("id", "sessionId", "toolCallId", "kind", "phase", "label", "input", "output", "lifecycle")
                 if key in payload and (key not in {"input", "output"} or payload.get("kind") == "tool")}}
+            if payload.get("kind") == "llm":
+                from .acp_usage import observed_counts
+                from .execution_working_set import current
+
+                event["event"]["usage"] = observed_counts(payload.get("usage"))
+                event["event"]["modelWindowTokens"] = payload.get("modelWindowTokens")
+                session = self.service._session(identity, hydrate=False)
+                aggregate = current(session).get("aggregateUsage") or {}
+                if aggregate.get("pricedCalls") and not aggregate.get("unknownCalls"):
+                    event["event"]["sessionCostUsd"] = aggregate.get("costUsd")
         elif kind == "runtime.error":
             current = self.service._session(identity, hydrate=False)
             if (row["stop"] is not None and not row["stopped"].done()

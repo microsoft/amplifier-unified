@@ -20,6 +20,8 @@ def definitions(schema, string):
         'cwd': string(4000), 'sessionCwd': string(4000), 'includeChatWorkspace': {'type': 'boolean'},
     }, ['label', 'command'])
     return {
+        'conversation.resolveAttemptUsage': ('Read retained usage for a saved Resolve Attempt.', schema({
+            'sessionId': string(200), 'participantId': identity}, ['sessionId', 'participantId'])),
         'conversation.participantConfigure': ('Set an advertised option on one saved ACP agent session.', schema({
             'sessionId': string(200), 'participantId': identity, 'expectedRevision': string(64),
             'configId': string(200), 'value': string(500)},

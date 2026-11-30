@@ -267,6 +267,9 @@ def normalize_event(event: dict, session_id: str, input_id: str | None = None):
             public.update(public_outcome(event['modelOutcome']))
         if (event.get('kind') == 'llm' and not event.get('purpose') and
                 event.get('sessionId') == event.get('rootSessionId') == session_id):
+            window = event.get('modelWindowTokens')
+            if type(window) is int and window > 0:
+                public['modelWindowTokens'] = window
             if event.get('phase') == 'running' and 'turnModelSettings' in event:
                 from .turn_model_settings import public_receipt
                 public['turnModelSettings'] = public_receipt(event['turnModelSettings'], public.get('model'))

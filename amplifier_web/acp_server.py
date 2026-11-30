@@ -294,6 +294,7 @@ class HostAgent:
                 _, input_id = self.instance.input(session_id, metadata)
         except (ValueError, AppError) as error:
             raise RequestError(_REQUEST_FAILED, str(error)) from None
+        call_usage = {}
         streamed = had_deltas = False
         last_model = None
         tools = set()
@@ -320,6 +321,18 @@ class HostAgent:
                         and event.get('sessionId') == session_id and event.get('id') != last_model):
                     last_model = event.get('id')
                     streamed = had_deltas = False
+                if (event.get('kind') == 'llm' and event.get('id')
+                        and event.get('lifecycle') != 'background'):
+                    # Execution events revise the same call, including streaming
+                    # snapshots. Keep its latest observation for this prompt.
+                    from .acp_usage import usage_update
+
+                    counts = call_usage.setdefault(event['id'], {})
+                    if isinstance(event.get('usage'), dict):
+                        counts.update(event['usage'])
+                    update = usage_update(event, event.get('sessionCostUsd'))
+                    if update is not None:
+                        await self.client.session_update(session_id=session_id, update=update)
                 if event.get('kind') != 'tool':
                     return
                 identity = event.get('toolCallId') or event.get('id')
@@ -377,7 +390,10 @@ class HostAgent:
                         await self.client.session_update(session_id=session_id, update=ConfigOptionUpdate(config_options=options))
                 except (RequestError, OSError, AppError, RuntimeError, ValueError):
                     self.option_snapshots.pop(session_id, None)
+            from .acp_usage import prompt_usage
+
             return PromptResponse(stop_reason='end_turn' if result['outcome'] == 'completed' else 'cancelled',
+                usage=prompt_usage(call_usage.values()),
                 field_meta=({agent_instance.NAMESPACE: await self.instance.inspect_input(session_id, metadata)}
                             if metadata is not None else None))
         except (AppError, ValueError, OSError, RuntimeError) as error:
