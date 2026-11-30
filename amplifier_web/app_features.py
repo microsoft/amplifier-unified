@@ -63,7 +63,11 @@ def running_application(manager):
     distribution = metadata.distribution('amplifier-unified')
     if Path(distribution.locate_file('amplifier_web')).resolve() != Path(__file__).parent.resolve():
         raise ValueError('Feature installation requires the serving packaged app, not a development checkout.')
-    row = app_updates.components.normalized([distribution_row(distribution)], artifact=artifact_context(manager))[0]
+    from .consumer_updates import running_runtime, installed_graph as consumer_graph
+    packaged = running_runtime(getattr(manager, "home", None))
+    row = (next(row for row in consumer_graph(packaged) if row["name"] == "amplifier-unified")
+           if packaged is not None else
+           app_updates.components.normalized([distribution_row(distribution)], artifact=artifact_context(manager))[0])
     if (row.get('url', '').removesuffix('.git') != app_updates.SOURCE
             or row.get('subdirectory')
             or row.get('revision') != manager.running_identity.get('revision')

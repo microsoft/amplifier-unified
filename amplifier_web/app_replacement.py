@@ -19,6 +19,11 @@ def qualified(target):
                 return False
         elif 'artifact' in proof:
             return False
+        if 'consumerBundle' in proof:
+            from .consumer_updates import validate_delivery
+            validate_delivery(proof['consumerBundle'], version=app['version'], target=proof['consumerBundle'].get('target'))
+            if 'artifact' in proof or 'delivery' in app:
+                return False
         validated_extras(proof['extras'], allow_retired=True)
         return (isinstance(target.get('sourceInstanceId'), str) and bool(target['sourceInstanceId'])
             and app['name'] == 'amplifier-unified' and app.get('url') == SOURCE and not app.get('subdirectory')
@@ -36,6 +41,9 @@ def matches_running(manager, target):
     if not qualified(target):
         return False
     proof = target['qualification']
+    from .consumer_updates import current_delivery
+    if current_delivery(getattr(manager, 'home', None)) != proof.get('consumerBundle'):
+        return False
     return (running_application(manager) == proof['app']
         and installed_extras() == supported_extras(proof['extras'])
         and components.digest(components.installed_graph()) == proof['dependencyDigest'])
@@ -50,7 +58,7 @@ async def verify_running(manager, target):
     manager.diagnostics.begin('application', target['revision'], target['attemptId'],
                               application_extras=target['qualification']['extras'])
     output = await manager.diagnostics.run('replacement-recovery-probe', app_updates.process,
-        sys.executable, '-I', '-c', app_updates.PROBE, *target['qualification']['extras'],
+        sys.executable, *(['-B'] if target['qualification'].get('consumerBundle') else []), '-I', '-c', app_updates.PROBE, *target['qualification']['extras'],
         timeout=30)
     report = probe_record(output)
     if (not report or report.get('ok') is not True or report.get('isolated') is not True
