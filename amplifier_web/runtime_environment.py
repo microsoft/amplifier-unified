@@ -405,7 +405,8 @@ async def update_inventory(home):
             if await process('git', 'ls-files', '--stage', '-z', cwd=root, timeout=10, raw=True) != index:
                 raise ProtectedRuntimeSource('', 'runtime-source-changed')
     from .runtime_source_policy import recover_app_policies
-    rows = await recover_app_policies(home, generation, inventory(home, installed=policy, graph=graph), graph, process)
+    rows = await asyncio.to_thread(inventory, home, installed=policy, graph=graph)
+    rows = await recover_app_policies(home, generation, rows, graph, process)
     if active_release(home).get('current') != generation:
         raise ProtectedRuntimeSource('', 'runtime-source-changed')
     return rows

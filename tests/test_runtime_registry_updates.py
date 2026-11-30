@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import tomllib
+import threading
 from unittest.mock import AsyncMock
 
 import pytest
@@ -206,6 +207,24 @@ async def test_offline_tampering_after_stage_is_rejected_before_freeze(worker, o
     with pytest.raises(ValueError, match='resolved Core wheel'):
         await qualification.freeze(manager, 'f' * 32, project)
     assert not (receipt / 'runtime.lock').exists() and not (receipt / 'runtime-installed.json').exists()
+
+
+async def test_offline_inventory_hashes_off_event_loop(worker, offline_core, monkeypatch):
+    (worker.project / 'uv.lock').write_text(offline_core.local)
+    (worker.receipt / 'runtime.lock').write_text(offline_core.local)
+    (worker.receipt / registry.RECEIPT).write_text(json.dumps(offline_core.policy))
+    loop_thread = threading.get_ident()
+    original = hashlib.file_digest
+    hashed = []
+    def digest(stream, algorithm):
+        assert threading.get_ident() != loop_thread
+        hashed.append(Path(stream.name))
+        return original(stream, algorithm)
+    monkeypatch.setattr(registry.hashlib, 'file_digest', digest)
+    rows = await environments.update_inventory(worker.home)
+    assert hashed == [offline_core.artifact]
+    current = next(row for row in rows if row.get('package') == registry.CORE)
+    assert current['registryManaged'] and current['officialArtifacts'] == offline_core.row['officialArtifacts']
 
 
 @pytest.mark.parametrize('change', ['fixed', 'upper-bound', 'override', 'constraint', 'git', 'local',
