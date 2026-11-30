@@ -374,7 +374,12 @@ async def prepare_background(root, launcher, environment, *, port=None, identity
     preparation = None
     step("address")
     if spec is not None:
-        if (Path(spec.python).parent != launcher.parent
+        from .windows_consumer_payload import prefix as payload_prefix, read as payload_receipt
+        matching_launcher = Path(spec.python).parent == launcher.parent
+        if launcher == root / "bin/amplifier-unified.exe" and Path(spec.python).parent == payload_prefix(root):
+            payload_receipt(root)
+            matching_launcher = True
+        if (not matching_launcher
                 or Path(spec.workspace) != root / "workspace"):
             raise RuntimeError("The existing task belongs to another installed launcher.")
         if task.get("instances") == 0 and task.get("state") == 3:

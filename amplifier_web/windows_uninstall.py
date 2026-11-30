@@ -33,6 +33,9 @@ DATA = ("shared", "app", "capture", "ownership", "import", "workspace", "export"
 # The running program. `finish` deletes these last, with one difference: a
 # file that this running program has mapped is moved into PARK instead.
 RUNNING = ("python", "tools")
+PACKAGED_RUNNING = ("host", "bin")
+PACKAGED_FILES = ("host.zip", "consumer-upgrade-selection.json")
+_UPGRADE_FORMS = (r"upgrade-[0-9a-f]{32}\.log", r"upgrade-[0-9a-f]{32}-child-\d+\.(stderr\.txt|failure\.json)")
 # The flat folder that `finish` creates and holds for those few files. Only
 # the step after exit deletes in it.
 PARK = "unified-uninstall-last"
@@ -70,10 +73,10 @@ def _form(name, forms):
 
 
 def _folder(name):
-    return name in _FOLDERS or _form(name, _FOLDER_FORMS)
+    return name in _FOLDERS or name in PACKAGED_RUNNING or _form(name, _FOLDER_FORMS)
 
 
-def sort(names, short=False):
+def sort(names, short=False, packaged=False):
     """Sort a folder's own listing into what each step deletes.
 
     Names are compared exactly, with their case. `foreign` is everything that
@@ -86,8 +89,10 @@ def sort(names, short=False):
         if name == JOURNAL:
             continue
         group = ("setup" if name in (STARTED, COMPLETE) else "data" if name in DATA
-                 else "running" if name in RUNNING or name == PARK else "last" if name in LAST
+                 else "running" if name in RUNNING or name == PARK or (packaged and name in PACKAGED_RUNNING)
+                 else "last" if name in LAST
                  else "program" if name in CACHES or name in FILES or (short and name == STORE)
+                 or (packaged and (name in PACKAGED_FILES or _form(name, _UPGRADE_FORMS)))
                  or _form(name, _FOLDER_FORMS + _FILE_FORMS)
                  else "foreign")
         groups[group].append(name)
@@ -96,7 +101,7 @@ def sort(names, short=False):
     return groups
 
 
-def altered(names, short=False):
+def altered(names, short=False, packaged=False):
     """Names that differ from one of this installation's exact names only by case.
 
     Windows opens such an entry under this installation's name, but it is not
@@ -106,7 +111,8 @@ def altered(names, short=False):
     then is "s" one of this installation's names.
     """
     from .windows_removal import same_name
-    known = {same_name(name): name for name in _EXACT | ({STORE} if short else set())}
+    known = {same_name(name): name for name in _EXACT | ({STORE} if short else set())
+             | (set(PACKAGED_RUNNING + PACKAGED_FILES) if packaged else set())}
     return [name for name in names if known.get(same_name(name), name) != name]
 
 
@@ -374,7 +380,7 @@ def remove_data(owned, *, wait=time.sleep):
         raise Held(held)
 
 
-def remove_program(owned, *, last=False, wait=time.sleep, short=False):
+def remove_program(owned, *, last=False, wait=time.sleep, short=False, packaged=False):
     """Delete caches and program files. With `last`: what the launcher's own check needs.
 
     Uninstall removes the Windows entries between the two calls: until then a
@@ -383,11 +389,11 @@ def remove_program(owned, *, last=False, wait=time.sleep, short=False):
     stayed. Nothing here holds the person's data, so nothing here stops.
     """
     from . import windows_consumer_shell as shell
-    names = sort(owned.names(), short)["last" if last else "program"]
+    names = sort(owned.names(), short, packaged)["last" if last else "program"]
     return _clear(owned, names, time.monotonic() + shell.SETTLE_SECONDS, wait, short)
 
 
-def last_names(owned=None, short=False):
+def last_names(owned=None, short=False, packaged=False):
     """The folders that the step after exit is asked about, by exact name.
 
     Every exact folder name of this installation, and every folder in it now
@@ -397,11 +403,11 @@ def last_names(owned=None, short=False):
     held folder is not in this list. A file of this installation that is
     still there (a program uses it) stays, and then the folder stays.
     """
-    groups = sort([] if owned is None else owned.names(), short)
+    groups = sort([] if owned is None else owned.names(), short, packaged)
     own = groups["program"] + groups["last"]
     # The folder "s" only where it is the installation's own (`short_store`).
     store = (STORE,) if short else ()
-    folders = list(DATA + RUNNING + CACHES + store + LAST[:2]) + [name for name in own if _folder(name)]
+    folders = list(DATA + RUNNING + CACHES + store + LAST[:2] + (PACKAGED_RUNNING if packaged else ())) + [name for name in own if _folder(name)]
     return list(dict.fromkeys(folders))
 
 
@@ -441,7 +447,8 @@ def remove(root, *, stop, certificate, progress, choice="delete", data=remove_da
             if not completed(root) and (record is None or record["choice"] != choice):
                 raise ValueError("Neither setup's completion record nor this removal's journal proves the folder.")
             short = short_store(root)  # From setup's record, which stays until the step after exit.
-            if altered(owned.names(), short):
+            packaged = (_private_json(root, COMPLETE) or record or {}).get("packaged") is True
+            if altered(owned.names(), short, packaged):
                 raise ValueError("An entry differs from this installation's own name only by case.")
             progress("entries-check")
             with ExitStack() as entries:
@@ -450,7 +457,7 @@ def remove(root, *, stop, certificate, progress, choice="delete", data=remove_da
                 stop()
                 trust = certificate()
                 progress("journal")
-                token = begin(root, choice, wait=wait, **fields)
+                token = begin(root, choice, wait=wait, **fields, **({"packaged": True} if packaged else {}))
                 # Before data removes the private PATH record. Failure is optional.
                 from .windows_cli_path import remove as remove_cli_path
                 remove_cli_path(Path(root) / "app")
@@ -459,19 +466,20 @@ def remove(root, *, stop, certificate, progress, choice="delete", data=remove_da
                 progress("data")
                 data(owned, wait=wait)
                 progress("program")
-                remove_program(owned, wait=wait, short=short)
+                remove_program(owned, wait=wait, short=short, **({"packaged": True} if packaged else {}))
                 if finish is not None:
                     finish()  # The Apps-list entry, the shortcuts, their receipt.
             progress("program-last")
             try:
-                remove_program(owned, last=True, wait=wait, short=short)
-                foreign = sort(owned.names(), short)["foreign"]
+                remove_program(owned, last=True, wait=wait, short=short, **({"packaged": True} if packaged else {}))
+                foreign = sort(owned.names(), short, packaged)["foreign"]
             except (OSError, ValueError, RuntimeError):
                 foreign = None  # Every entry is gone already; only the last listing failed.
-    return {"token": token, "certificate": trust, "foreign": foreign, "short": short}
+    return {"token": token, "certificate": trust, "foreign": foreign, "short": short,
+            **({"packaged": True} if packaged else {})}
 
 
-def finish(root, token, *, short=False, choice="delete", wait=time.sleep):
+def finish(root, token, *, short=False, choice="delete", wait=time.sleep, packaged=False):
     """The last step of a removal: the two folders that this running program runs from.
 
     A running program cannot delete the files that it runs from. It can move
@@ -503,16 +511,19 @@ def finish(root, token, *, short=False, choice="delete", wait=time.sleep):
             record = pending(root)
             if record is None or record["choice"] != choice or record["token"] != token:
                 raise ValueError("Another removal of this folder began.")
-            if altered(owned.names(), short):
+            if bool(record.get("packaged")) != packaged:
+                raise ValueError("The removal's native payload selection changed.")
+            if altered(owned.names(), short, packaged):
                 raise ValueError("An entry differs from this installation's own name only by case.")
             # What an earlier last step left: its flat folder, and a kept file
             # after a power loss. They are this installation's own; new ones
             # are made, or the name refuses.
             earlier = [name for name in owned.names() if re.fullmatch(r"[0-9a-f]{32}\.hold", name, re.ASCII)]
             owned.remove([PARK, *earlier], settle=shell.SETTLE_SECONDS, wait=wait)
-            folders = last_names(owned, short)
+            folders = last_names(owned, short, packaged)
             with owned.aside(PARK, token) as park:
                 windows_removal.finish_after_exit(
                     root, token, park=PARK, keep=park.keep, folders=folders,
                     wait_for=(os.getpid(), os.getppid()), seconds=SECONDS_AFTER_EXIT, choice=choice)
-                return owned.remove(RUNNING, settle=shell.SETTLE_SECONDS, wait=wait, park=park)
+                return owned.remove(RUNNING + (PACKAGED_RUNNING if packaged else ()),
+                                    settle=shell.SETTLE_SECONDS, wait=wait, park=park)

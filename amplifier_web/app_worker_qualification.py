@@ -11,11 +11,8 @@ from .updates import active_release, process
 
 
 def prepared(home):
-    # The POSIX media construction contract is the cross-environment feature
-    # checked here. First setup and pre-generation runtimes have no recorded
+    # First setup and pre-generation runtimes have no recorded
     # interpreter to qualify. App recovery never provisions one for this check.
-    if os.name != 'posix':
-        return None
     generation = active_release(home).get('current')
     receipt = receipt_directory(home, generation)
     record = receipt / 'runtime-installed.json'
@@ -26,7 +23,7 @@ def prepared(home):
     names = {row['name'] for row in json.loads(graph)}
     context = next((name for name in ('context-simple', 'context-managed')
                     if 'amplifier-module-' + name in names), None)
-    if not (project / '.venv/bin/python').is_file():
+    if not worker_python(project).is_file():
         readiness = 'no-installed-interpreter'
     elif 'amplifier-module-loop-live' not in names or context is None:
         readiness = 'different-runtime-contract'
@@ -36,20 +33,36 @@ def prepared(home):
             'context': context, 'readiness': readiness}
 
 
+def worker_python(project):
+    return project / ('.venv/Scripts/python.exe' if os.name == 'nt' else '.venv/bin/python')
+
+
+def app_packages(python):
+    if os.name == 'nt':
+        # A complete payload has python.exe at its prefix, a uv venv in Scripts.
+        prefix = python.parent.parent if python.parent.name.lower() == 'scripts' else python.parent
+        return [prefix / 'Lib/site-packages/amplifier_web'] if (prefix / 'Lib/site-packages/amplifier_web').is_dir() else []
+    return list((python.parent.parent / 'lib').glob('python*/site-packages/amplifier_web'))
+
+
 async def qualify(home, candidate_python, folder, selection):
     project = project_path(home, selection['generation'])
-    packages = list((candidate_python.parent.parent / 'lib').glob('python*/site-packages/amplifier_web'))
+    packages = app_packages(candidate_python)
     if len(packages) != 1:
         raise ValueError('Cannot identify the selected application package for the worker check.')
     # Use the outgoing check with each app's own bootstrap and host packages.
     # No user home, credentials, provider endpoint, or saved session is passed.
     async def observe(package):
         with TemporaryDirectory(prefix='worker-check-', dir=folder) as scratch:
-            output = await process(project / '.venv/bin/python', '-I', '-B',
+            env = {'HOME': scratch, 'PATH': os.defpath, 'TMPDIR': scratch}
+            if os.name == 'nt':
+                env.update(USERPROFILE=scratch, LOCALAPPDATA=scratch, TEMP=scratch, TMP=scratch,
+                           SystemRoot=os.environ.get('SystemRoot', r'C:\Windows'))
+            output = await process(worker_python(project), '-I', '-B',
                 Path(__file__).with_name('worker_startup_probe.py'), Path(scratch) / 'trial',
                 '--installed-package', package, '--context', selection['context'],
                 '--tool-registration', 'retained', '--compare-startup',
-                env={'HOME': scratch, 'PATH': os.defpath, 'TMPDIR': scratch}, cwd=scratch, timeout=240)
+                env=env, cwd=scratch, timeout=240)
             report = json.loads(output)
         if report == {'workerStarts': 2, 'resumed': True, 'modelCalls': 0, 'toolCalls': 0,
                       'registration': 'retained', 'sharedRegistryUnchanged': True, 'productionHistoryTouched': False}:

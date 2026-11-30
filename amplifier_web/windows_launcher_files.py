@@ -60,6 +60,7 @@ FILES = ('amplifier_web/__init__.py',
  'amplifier_web/windows_app_recovery.py',
  'amplifier_web/windows_cli_path.py',
  'amplifier_web/windows_consumer.py',
+ 'amplifier_web/windows_consumer_payload.py',
  'amplifier_web/windows_consumer_shell.py',
  'amplifier_web/windows_files.py',
  'amplifier_web/windows_installation.py',
@@ -106,6 +107,8 @@ DYNAMIC = {
     "amplifier_web/application_generations.py::verify_candidate::-c::result = subprocess.run([str(python), '-I', '-c', GRAPH_PROBE],": (),  # Reads metadata in the app generation.
     'amplifier_web/cli.py::_parse::-m::command.add_argument("--model", "-m")': (),  # A command-line option, not a program.
     'amplifier_web/consumer_installation.py::_launcher::-m::command = [str(python), "-B", "-I", "-m", "amplifier_web.consumer_installation",': (),  # Describes the installed POSIX bootstrap.
+    'amplifier_web/consumer_updates.py::qualify_runtime::-c::output = await run(str(runtime.python), "-B", "-I", "-c", PROBE, *features,': (),  # Probes the separately qualified payload, not the retained bootstrap.
+    'amplifier_web/consumer_updates.py::read_graph::-c::rows = json.loads(await run(str(runtime.python), "-B", "-I", "-c", components.GRAPH_PROBE,': (),  # Reads metadata in the selected installed environment.
     'amplifier_web/consumer_updates.py::verify_candidate::-c::result = subprocess.run([str(runtime.python), "-B", "-I", "-c", components.GRAPH_PROBE],': (),  # Reads metadata in the app generation.
     'amplifier_web/deployment_service.py::_generated_unit_matches::-m::elif re.fullmatch(r"python(?:\\d+(?:\\.\\d+)*)?", executable) and args[1:3] == ["-m", "amplifier_web"]:': (),  # Compares saved arguments.
     "amplifier_web/host/config.py::<module>::__file__::_KNOWN_PROVIDER_SOURCES = json.loads((Path(__file__).parents[1] / 'provider_sources.json').read_text())": ('amplifier_web/provider_sources.json',),  # Reads bundled provider names.
@@ -121,15 +124,16 @@ DYNAMIC = {
     'amplifier_web/reset_retention.py::Retention::spec_from_file_location::spec = importlib.util.spec_from_file_location("reset", Path(__file__).with_name("reset.py"))': ('amplifier_web/reset.py',),  # Loads the standalone reset command.
     "amplifier_web/update_readiness.py::running_identity::__file__::if Path(distribution.locate_file('amplifier_web')).resolve() == Path(__file__).parent.resolve():": (),  # Compares the package path.
     "amplifier_web/updates.py::process::__file__::launcher = Path(__file__).with_name('mac_uv_exec.py')": (),  # macOS-only uv child.
-    'amplifier_web/windows_app_recovery.py::restore::-c::result = subprocess.run([str(prefix / "Scripts/python.exe"), "-I", "-c", components.GRAPH_PROBE],': (),  # Reads metadata; imports no app code.
+    'amplifier_web/windows_app_recovery.py::restore::-c::result = subprocess.run([str(python), "-B", "-I", "-c", components.GRAPH_PROBE],': (),  # Reads metadata in the selected installed environment.
     'amplifier_web/windows_consumer.py::audit::-c::result = subprocess.run([sys.executable, "-I", "-c", GRAPH_PROBE],': (),  # Reads metadata; imports no app code.
     'amplifier_web/windows_consumer.py::installation::__file__::if (Path(sys.prefix) != prefix or Path(dist.locate_file("amplifier_web")) != Path(__file__).parent': (),  # Compares the package path.
-    'amplifier_web/windows_consumer_shell.py::entries::-m::args = subprocess.list2cmdline(["-I", "-m", "amplifier_web.windows_consumer", "--root", str(root)])': ('amplifier_web/windows_consumer.py',),  # Starts the launcher shortcut handler.
-    'amplifier_web/windows_consumer_shell.py::registration_values::-m::[str(python), "-I", "-m", "amplifier_web.windows_consumer", "--root", str(root), "--uninstall"]),': ('amplifier_web/windows_consumer.py',),  # Starts the launcher uninstall handler.
+    'amplifier_web/windows_consumer_payload.py::installation::__file__::if (Path(sys.prefix) != prefix(root) or Path(dist.locate_file("amplifier_web")) != Path(__file__).parent': (),  # Compares the package path.
+    'amplifier_web/windows_consumer_shell.py::entries::-m::args = subprocess.list2cmdline([*flags, "-m", "amplifier_web.windows_consumer", "--root", str(root)])': ('amplifier_web/windows_consumer.py',),  # Starts the existing native shortcut/uninstall owner.
+    'amplifier_web/windows_consumer_shell.py::registration_values::-m::[str(python), *(["-B"] if python.parent == Path(root) / "host/python" else []), "-I", "-m", "amplifier_web.windows_consu': ('amplifier_web/windows_consumer.py',),  # Starts the existing native shortcut/uninstall owner.
     'amplifier_web/windows_jobs.py::WindowsOwnedProcess::__file__::str(Path(__file__).resolve().with_name("windows_launch_guard.py")),': ('amplifier_web/windows_launch_guard.py',),  # Starts the standalone process guard.
     'amplifier_web/windows_launcher_task.py::helper_xml::-m::"-I", "-m", "amplifier_web.windows_launcher_refresh", "--automatic", payload])': (),  # The helper task's action. It runs with the app generation's Python.
-    'amplifier_web/windows_service.py::TaskSpec::-m::command = subprocess.list2cmdline(["-I", "-m", "amplifier_web.windows_service", "--run", self.encoded()])': ('amplifier_web/windows_service.py',),  # Starts the launcher supervisor.
-    'amplifier_web/windows_service.py::_launch_owned_host::-m::[python, "-I", "-m", "amplifier_web.windows_service", "--host", spec.encoded()],': (),  # Runs the app generation's host.
+    'amplifier_web/windows_service.py::TaskSpec::-m::command = subprocess.list2cmdline([*(["-B"] if packaged else []), "-I", "-m",': ('amplifier_web/windows_service.py',),  # Starts the existing launcher supervisor.
+    'amplifier_web/windows_service.py::_launch_owned_host::-m::[python, *(["-B"] if immutable else []), "-I", "-m", "amplifier_web.windows_service", "--host", spec.encoded()],': (),  # Runs the separately qualified app generation.
 }
 # END LAUNCHER FILE LISTS
 

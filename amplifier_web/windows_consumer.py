@@ -34,6 +34,9 @@ def installation(root):
     root = address(root)
     with directory(root, owned_root=root) as owned:
         value = json.loads(owned.read_private(RECEIPT, limit=256 * 1024))
+    if isinstance(value, dict) and value.get("kind") == "windows-consumer-packaged":
+        from .windows_consumer_payload import installation as packaged_installation
+        return packaged_installation(root, value)
     if (not isinstance(value, dict) or set(value) != {
             "schema", "kind", "version", "revision", "artifact", "graph", "uv", "git"}
             or type(value["schema"]) is not int or value["schema"] != 1
@@ -60,10 +63,13 @@ def installation(root):
 
 def audit(root):
     """Setup-only full audit; an ordinary shortcut does not reinstall or resolve."""
+    root, value = installation(root)
+    if value.get("kind") == "windows-consumer-packaged":
+        from .windows_consumer_payload import audit as audit_payload
+        return audit_payload(root)
     from .app_release_artifacts import verify
     from .manual_app_handoff import _payload
     from .app_component_graph import GRAPH_PROBE, normalized, validate_graph
-    root, value = installation(root)
     artifact = verify(value["artifact"], value["version"], value["revision"])
     # Existing native payload verifier owns RECORD/archive/member checks.
     _payload({"artifact": artifact, "binding": {
@@ -99,6 +105,9 @@ def delivery_proof(home):
     if home != root / "app":
         return None
     root, receipt = installation(root)
+    if receipt.get("kind") == "windows-consumer-packaged":
+        from .windows_consumer_payload import qualification
+        return qualification(root, receipt)
     with directory(root, owned_root=root) as owned:
         proof = json.loads(owned.read_private(QUALIFICATION, limit=256 * 1024))
     if (not isinstance(proof, dict) or set(proof) != {
@@ -171,6 +180,11 @@ def environment(root, value):
         str(Path(value["uv"]).parent), str(Path(value["git"]).parent),
         str(root / "tool-bin"), str(root / "tools/amplifier-unified/Scripts"),
         str(Path(sys._base_executable).parent), env.get("PATH", "")])
+    if value.get("kind") == "windows-consumer-packaged":
+        from .windows_consumer_payload import runtime
+        env.update(runtime(root, value).environment())
+        env.update(UV_NO_INDEX="1", PIP_NO_INDEX="1")
+        env["PATH"] = os.pathsep.join([str(root / "bin"), str(root / "host/python"), env["PATH"]])
     return env
 
 
@@ -260,7 +274,8 @@ async def _start(root, value, open_browser, progress):
     from .windows_installation import (AddressUnavailable, address_message, change_address,
                                        prepare_background, owner_notice, review_browser_trust)
     from . import windows_uninstall
-    launcher = root / "tools/amplifier-unified/Scripts/amplifier-unified.exe"
+    launcher = root / ("bin/amplifier-unified.exe" if value.get("kind") == "windows-consumer-packaged"
+                       else "tools/amplifier-unified/Scripts/amplifier-unified.exe")
     created = []
 
     def identity():
@@ -894,7 +909,8 @@ async def _delete(root, certificate, *, resumed):
     # Last: the two folders that this running program runs from. After this
     # step the process imports nothing more and ends: its own files are gone.
     try:
-        last = await asyncio.to_thread(windows_uninstall.finish, root, done["token"], short=done["short"])
+        last = await asyncio.to_thread(windows_uninstall.finish, root, done["token"], short=done["short"],
+                                       **({"packaged": True} if done.get("packaged") else {}))
         started = True
     except (OSError, ValueError, RuntimeError):
         last, started = None, False

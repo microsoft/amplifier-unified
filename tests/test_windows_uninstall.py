@@ -3301,7 +3301,10 @@ def test_setup_creates_no_top_level_name_that_uninstall_does_not_know():
         (names if literal else forms).add(literal.group(1) if literal else argument)
     # Every way in which setup builds a name directly in the folder. A new way fails here.
     assert forms == {"Started", "Complete", "SourceStore", "Journal", "name", 'name+".zip"', 'name+".lnk"',
-                     'name+".stderr.txt"', 'name+".failure.json"', "relative", "pair.Substring(split+1"}
+                     'name+".stderr.txt"', 'name+".failure.json"', "relative", "pair.Substring(split+1",
+                     '"upgrade-"+attempt+".log"', 'Directory.Exists(Path.Combine(root'}
+    assert plan.sort(["upgrade-" + "a" * 32 + ".log",
+                      "upgrade-" + "a" * 32 + "-child-1.stderr.txt"], packaged=True)["foreign"] == []
     # Setup builds the journal's name in two places, and it never writes or deletes the journal. The
     # first reads that file: the look that chooses the text for a folder with no launcher program
     # (`Emptied`). In the same look it builds each of uninstall's data names, to look at it. The second
@@ -3325,10 +3328,12 @@ def test_setup_creates_no_top_level_name_that_uninstall_does_not_know():
     stores = re.search(r'SourceStore="([^"]+)", EarlierSourceStore="([^"]+)"', text).groups()
     assert stores == STORES == (plan.STORE, "source-store")
     names.update(stores)
-    # Setup creates only the first, in a new installation. The earlier name is in its check of a folder alone.
-    assert text.count("EarlierSourceStore") == 2 and "SourceStore,EarlierSourceStore}.Any(" in text
+    # Fresh setup creates the short store; a same-home upgrade keeps the earlier
+    # store if it exists and never renames or copies the person's source cache.
+    assert text.count("EarlierSourceStore") == 4 and "SourceStore,EarlierSourceStore}.Any(" in text
+    assert 'Directory.Exists(Path.Combine(root,EarlierSourceStore))?EarlierSourceStore:SourceStore' in text
     # Uninstall reads the release of the setup file from setup's completion record.
-    assert 'PrivateText(Path.Combine(root,Complete),Json.Serialize(new Dictionary<string,object>{{"schema",1},{"version",version}}));' in text
+    assert 'PrivateText(Path.Combine(root,Complete),Json.Serialize(new Dictionary<string,object>{{"schema",1},{"version",version},{"packaged",packaged}}));' in text
     assert 'string version=Text(plan,"version");' in text
     # A setup file that is built from this source names its own release there, and that release makes `s`.
     release = re.search(r'^version = "(\d+)\.(\d+)\.(\d+)"$', (REPOSITORY / "pyproject.toml").read_text(), re.M)
@@ -3344,12 +3349,16 @@ def test_setup_creates_no_top_level_name_that_uninstall_does_not_know():
     shortcuts = re.findall(r'ConsumerShortcut\(python,root,"([^"]+)"', text)
     assert helpers and len(shortcuts) == 4
     names.update(helpers + [name + ".zip" for name in helpers] + [name + ".lnk" for name in shortcuts])
-    assert 'string name="amplifier_unified-"+version+"-py3-none-any.whl";' in text
-    assert 'string name="child-"+sequence.ToString(CultureInfo.InvariantCulture);' in text
+    assert 'string name=packaged?"host.zip":"amplifier_unified-"+version+"-py3-none-any.whl";' in text
+    assert '"amplifier_unified-"+version+"-py3-none-any.whl"' in text
+    assert 'static string ChildPrefix="child-";' in text
+    assert 'string name=ChildPrefix+sequence.ToString(CultureInfo.InvariantCulture);' in text
+    assert 'ChildPrefix="upgrade-"+attempt+"-child-";' in text
     names.update(["amplifier_unified-10.20.30-py3-none-any.whl", "child-1.stderr.txt", "child-12.failure.json"])
     names = sorted({name.replace("\\\\", "\\").split("\\")[0] for name in names})
     assert len(names) > 30 and {"app", "uv.zip", "git.tar.bz2", "Launch Unified.lnk", plan.STARTED} <= set(names)
-    groups = plan.sort(names, True)  # An installation that this setup source makes.
+    groups = plan.sort(names, True, packaged=True)  # A complete host made by this setup source.
+    assert set(plan.PACKAGED_RUNNING + plan.PACKAGED_FILES) <= set(plan.sort(names, True)["foreign"])
     assert groups["foreign"] == [], "setup creates a top-level name that uninstall would leave behind"
     assert plan.JOURNAL not in names and sum(map(len, groups.values())) == len(names)
     # Setup's own two records are deleted first, and never written, by uninstall.

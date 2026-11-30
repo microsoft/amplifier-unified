@@ -58,7 +58,12 @@ def identity(root):
 
 def entries(root):
     python = Path(root) / "tools/amplifier-unified/Scripts/pythonw.exe"
-    args = subprocess.list2cmdline(["-I", "-m", "amplifier_web.windows_consumer", "--root", str(root)])
+    if (Path(root) / "host/python/pythonw.exe").is_file():
+        from .windows_consumer_payload import read
+        read(root)
+        python = Path(root) / "host/python/pythonw.exe"
+    flags = ["-B", "-I"] if python.parent == Path(root) / "host/python" else ["-I"]
+    args = subprocess.list2cmdline([*flags, "-m", "amplifier_web.windows_consumer", "--root", str(root)])
     return python, {name: args + suffix for name, suffix in LINKS.items()}
 
 def registration_values(root, version):
@@ -67,7 +72,7 @@ def registration_values(root, version):
     python, _ = entries(root)
     return {"DisplayName": "Amplifier Unified (unsigned preview)", "DisplayVersion": version,
             "InstallLocation": str(root), "UninstallString": subprocess.list2cmdline(
-                [str(python), "-I", "-m", "amplifier_web.windows_consumer", "--root", str(root), "--uninstall"]),
+                [str(python), *(["-B"] if python.parent == Path(root) / "host/python" else []), "-I", "-m", "amplifier_web.windows_consumer", "--root", str(root), "--uninstall"]),
             "NoModify": 1, "NoRepair": 1}
 
 

@@ -58,11 +58,15 @@ async def probe(args, socket_tmp=None):
         # discovery and source helpers must not inherit a real user's accounts.
         scratch_home = root / 'home'
         scratch_home.mkdir()
+        windows = {'SystemRoot': os.environ.get('SystemRoot', r'C:\Windows'),
+                   'USERPROFILE': str(scratch_home), 'LOCALAPPDATA': str(scratch_home),
+                   'TEMP': str(scratch_home), 'TMP': str(scratch_home)} if os.name == 'nt' else {}
         os.environ.clear()
         os.environ.update(HOME=str(scratch_home), PATH=os.defpath,
                           TMPDIR=socket_tmp or str(scratch_home), UV_OFFLINE='1', GIT_ALLOW_PROTOCOL='file',
                           GIT_CONFIG_NOSYSTEM='1', AMPLIFIER_RUNTIME_IMMUTABLE='1',
                           PYTHONDONTWRITEBYTECODE='1')
+        os.environ.update(windows)
         if socket_tmp is not None:
             tempfile.tempdir = socket_tmp
         def deny_network(event, arguments):

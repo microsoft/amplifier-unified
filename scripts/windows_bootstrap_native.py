@@ -28,6 +28,8 @@ def consumer_plan(value):
     This validates structure and bindings, not independent publication/closure.
     The release owner supplies already-qualified original artifact and graph.
     """
+    if isinstance(value, dict) and value.get("kind") == "windows-consumer-packaged":
+        return packaged_plan(value)
     if (not isinstance(value, dict) or set(value) != {
             "schema", "kind", "source", "version", "python", "artifact", "graph"}
             or type(value["schema"]) is not int or value["schema"] != 1
@@ -83,7 +85,27 @@ def consumer_plan(value):
     return raw
 
 
-def sources(script_dir: Path, *, consumer=None) -> dict[str, bytes]:
+def packaged_plan(value):
+    """Canonical host archive selection, authenticated by the outer installer."""
+    if (not isinstance(value, dict) or set(value) != {"schema", "kind", "source", "version", "delivery", "bytes"}
+            or type(value["schema"]) is not int or value["schema"] != 2
+            or value["kind"] != "windows-consumer-packaged"
+            or not isinstance(value["source"], str) or not re.fullmatch("[a-f0-9]{40}", value["source"])
+            or not isinstance(value["version"], str) or not re.fullmatch(r"\d+\.\d+\.\d+", value["version"])
+            or type(value["bytes"]) is not int or not 0 < value["bytes"] <= 8 * 1024**3):
+        raise ValueError("Supply the exact complete Windows host selection.")
+    delivery = value["delivery"]
+    expected = (f"https://github.com/microsoft/amplifier-unified/releases/download/v{value['version']}/"
+                f"amplifier-unified-{value['version']}-windows-x86_64.zip")
+    if (not isinstance(delivery, dict) or set(delivery) != {"url", "sha256", "manifestSha256", "target"}
+            or delivery["url"] != expected or delivery["target"] != "windows-x86_64"
+            or any(not isinstance(delivery[key], str) or not re.fullmatch("[a-f0-9]{64}", delivery[key])
+                   for key in ("sha256", "manifestSha256"))):
+        raise ValueError("The native plan must select the canonical Windows host archive and manifest.")
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def sources(script_dir: Path, *, consumer=None, command=None) -> dict[str, bytes]:
     installer = (script_dir / "install.ps1").read_text(encoding="utf-8")
     matches = re.findall(r"Add-Type -TypeDefinition @'\n(.*?)\n'@", installer, re.S)
     if len(matches) != 1 or "public sealed class InstallStorage" not in matches[0]:
@@ -126,6 +148,11 @@ def sources(script_dir: Path, *, consumer=None) -> dict[str, bytes]:
             or not all(re.fullmatch("[0-9a-f]{64}", git[key]) for key in ("sha256", "licenseSha256"))):
         raise ValueError("The private Git pin is not an exact official release asset.")
     plan = consumer_plan(consumer) if consumer is not None else b""
+    if consumer is not None and consumer.get("kind") == "windows-consumer-packaged":
+        if not isinstance(command, bytes) or not command.startswith(b"MZ") or len(command) > 1024 * 1024:
+            raise ValueError("Compile the native command entry before composing packaged setup.")
+    elif command is not None:
+        raise ValueError("The original wheel installer does not accept another command entry.")
     quote = json.dumps
     pins = [
         "using System.Collections.Generic;",
@@ -133,6 +160,7 @@ def sources(script_dir: Path, *, consumer=None) -> dict[str, bytes]:
         f"internal const string Source={quote(module.APP_SOURCE)};",
         f"internal const string Version={quote(module.APP_VERSION)};",
         f"internal const string ConsumerPlan={quote(base64.b64encode(plan).decode())};",
+        f"internal const string ConsumerCommand={quote(base64.b64encode(command or b'').decode())};",
         f"internal const string UvUrl={quote(urls[0])};",
         f"internal const string UvHash={quote(hashes[0])};",
         f"internal const string UvVersion={quote(versions[0])};",
@@ -157,8 +185,8 @@ def sources(script_dir: Path, *, consumer=None) -> dict[str, bytes]:
     }
 
 
-def prepare(script_dir: Path, destination: Path, *, consumer=None) -> dict:
-    contents = sources(script_dir, consumer=consumer)
+def prepare(script_dir: Path, destination: Path, *, consumer=None, command=None) -> dict:
+    contents = sources(script_dir, consumer=consumer, command=command)
     if destination.exists():
         raise ValueError("Native build output must be absent; preserve previous artifacts.")
     destination.mkdir(parents=True)
