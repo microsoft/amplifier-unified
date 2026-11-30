@@ -149,7 +149,10 @@ class RebuildWorker(Worker):
                 assert (await seed('source', 'Establish source checkpoint.'))['type'] == 'generation.finished'
                 await case.checkpoint()
                 record = json.loads(case.adapter.path.read_bytes())
-                record.pop('unifiedPortableOrigin', None)
+                # Force the journal's rebuild path: a complete legacy note
+                # without a marker can now travel on the fresh model change.
+                # A present but invalid proof still requires original history.
+                record['unifiedPortableOrigin'] = None
                 record['sha256'] = digest({k: v for k, v in record.items() if k != 'sha256'})
                 case.adapter.path.write_text(json.dumps(record))
                 case.adapter._accepted_record = copy.deepcopy(record)
