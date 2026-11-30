@@ -10,6 +10,20 @@ from amplifier_web.computer_result import tool_result
 from amplifier_web.smart_tools import SmartToolsManager
 from amplifier_web.smart_tool_lifecycle import bounded_result
 
+
+def test_projection_does_not_create_or_change_persisted_selection():
+    from types import SimpleNamespace
+    state = {'revision': 1}
+    manager = Computers(SimpleNamespace(state=state, smart_tools=None))
+    assert manager.project('chat-a')['selected'] is None
+    assert state == {'revision': 1}
+    state['computerSelections'] = {'chat-a': {'deviceId': 'saved-device', 'target': {'id': 'saved-window'}}}
+    selected = manager.project('chat-a')['selected']
+    assert selected == state['computerSelections']['chat-a']
+    selected['target']['id'] = 'view-only-change'
+    assert state['computerSelections']['chat-a']['target']['id'] == 'saved-window'
+
+
 class Service:
     def __init__(self,path):
         self.data_dir=path

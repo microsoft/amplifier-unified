@@ -64,7 +64,7 @@ class Computers:
 
     @property
     def selections(self):
-        return self.service.state.setdefault('computerSelections', {})
+        return self.service.state.get('computerSelections', {})
 
     @property
     def manager(self):
@@ -315,7 +315,7 @@ class Computers:
                     raise AppError('Choose a conversation first.', 409)
                 async with self.service.lock:
                     self.selection_epochs[sid] = self.selection_epochs.get(sid, 0) + 1
-                    self.selections[sid] = {'deviceId': identity, **({'target': copy.deepcopy(args['target'])} if args.get('target') else {})}
+                    self.service.state.setdefault('computerSelections', {})[sid] = {'deviceId': identity, **({'target': copy.deepcopy(args['target'])} if args.get('target') else {})}
                     self.service._publish_changes(globals={'computerSelections'})
                 result = self.project(sid)
             elif operation == 'targets':
@@ -387,7 +387,7 @@ class Computers:
                 record = {'taskId': task_id, 'deviceId': identity, 'epoch': epoch,
                           'target': arguments.get('target') or arguments.get('params', {}).get('target') or (target if operation == 'preview' else {})}
                 if record['target']:
-                    self.selections[sid] = {'deviceId': identity, 'target': copy.deepcopy(record['target'])}
+                    self.service.state.setdefault('computerSelections', {})[sid] = {'deviceId': identity, 'target': copy.deepcopy(record['target'])}
                 self.running.setdefault(sid, {})[task] = record
                 self.activity[sid] = {'state': 'working', 'summary': 'Using the selected computer', 'canInterrupt': True, 'deviceId': identity, 'target': record['target']}
                 self.service._publish_changes(globals={'computerSelections'})
@@ -407,7 +407,7 @@ class Computers:
                     if (self.epochs.get(sid, 0) == epoch
                             and self.selection_epochs.get(sid, 0) == selection_epoch
                             and isinstance(returned_target, dict) and returned_target.get('id')):
-                        self.selections[sid] = {'deviceId': identity, 'target': returned_target}
+                        self.service.state.setdefault('computerSelections', {})[sid] = {'deviceId': identity, 'target': returned_target}
                     # Preserve completed or partial receipts even when Interrupt
                     # raced with the response; dispatch guards fence queued work.
                     if operation == 'preview':
