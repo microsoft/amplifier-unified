@@ -524,6 +524,70 @@ def test_catalog_valid_empty_and_copy_semantics(monkeypatch, real_catalogs):
             accounts._catalog_snapshot.cache_clear()
 
 
+@pytest.mark.parametrize("dont_write_bytecode", [False, True])
+def test_real_catalog_provider_import_preserves_parent_bytecode_policy(
+        monkeypatch, real_catalogs, tmp_path, dont_write_bytecode):
+    """The isolated helper must discover metadata without changing an immutable source."""
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    import venv
+
+    runtime = tmp_path / "runtime"
+    venv.EnvBuilder(with_pip=False).create(runtime)
+    python = runtime / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    site = Path(subprocess.check_output(
+        [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        text=True, timeout=30).strip())
+    module_name = "decision_catalog_bytecode_fixture"
+    module = site / (module_name + ".py")
+    module.write_text(
+        "import os, sys\n"
+        "def catalog():\n"
+        "    assert sys.flags.isolated == 1\n"
+        "    assert 'SYNTHETIC_PRIVATE_API_KEY' not in os.environ\n"
+        "    assert 'PYTHONPATH' not in os.environ\n"
+        "    assert 'PYTHONDONTWRITEBYTECODE' not in os.environ\n"
+        "    return {'schema_version': 2, 'validate': lambda value: None,\n"
+        "            'provider_module': 'provider-bytecode-fixture',\n"
+        "            'backends': [{'decision_only': True}],\n"
+        "            'runtime': {'kind': 'hook', 'module': 'hooks-bytecode-fixture'}}\n",
+        encoding="utf-8")
+    metadata = site / "decision_catalog_bytecode_fixture-1.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: decision-catalog-bytecode-fixture\nVersion: 1.0\n",
+        encoding="utf-8")
+    (metadata / "entry_points.txt").write_text(
+        f"[amplifier.decision_backends]\nfixture = {module_name}:catalog\n", encoding="utf-8")
+
+    untrusted = tmp_path / "untrusted"
+    untrusted.mkdir()
+    (untrusted / module.name).write_text("raise AssertionError('untrusted import path')\n", encoding="utf-8")
+    monkeypatch.chdir(untrusted)
+    monkeypatch.setenv("PYTHONPATH", str(untrusted))
+    monkeypatch.setenv("SYNTHETIC_PRIVATE_API_KEY", "must-not-cross")
+    # The helper strips this environment setting; its explicit flags must carry
+    # the parent policy, including ordinary caching when the parent allows it.
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    assert not list(site.rglob("*.pyc"))
+    with monkeypatch.context() as parent:
+        parent.setattr(accounts.sys, "executable", str(python))
+        parent.setattr(accounts.sys, "dont_write_bytecode", dont_write_bytecode)
+        accounts._catalog_snapshot.cache_clear()
+        try:
+            assert accounts.catalogs() == {"provider-bytecode-fixture": "hooks-bytecode-fixture"}
+        finally:
+            accounts._catalog_snapshot.cache_clear()
+    assert module_name not in sys.modules
+    bytecode = list(site.rglob("*.pyc"))
+    if dont_write_bytecode:
+        assert bytecode == [], "The isolated catalog helper wrote bytecode into its provider source"
+    else:
+        assert len(bytecode) == 1 and bytecode[0].name.startswith(module_name + ".")
+
+
 def test_a_first_start_of_the_catalog_helper_as_slow_as_the_slowest_measured_one_gives_the_catalog(
         monkeypatch, real_catalogs):
     """In a new worker environment the first start of the helper compiles the provider packages. Of 85 such
