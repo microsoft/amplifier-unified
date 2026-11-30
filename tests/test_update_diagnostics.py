@@ -525,7 +525,8 @@ async def test_authored_constraint_has_specific_sanitized_guidance(tmp_path):
         await service.close()
 
 
-async def test_real_freeze_mismatch_reaches_install_error_and_sanitized_report(normalized_runtime, monkeypatch):
+async def test_real_freeze_mismatch_reaches_install_error_and_sanitized_report(
+        isolated_shared_session_files, normalized_runtime, monkeypatch):
     """Exercise install/validate/stage/freeze; only external resolver/probe is controlled."""
     from amplifier_web import updates, runtime_environment as environments
     from amplifier_web.host.config import read_config

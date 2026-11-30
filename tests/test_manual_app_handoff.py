@@ -28,7 +28,7 @@ class Runtime:
 
 
 @pytest.fixture
-async def manager(tmp_path, monkeypatch):
+async def manager(isolated_shared_session_files, tmp_path, monkeypatch):
     from amplifier_web.host.config import amplifier_home, write_private
     write_private(amplifier_home() / 'settings.yaml', json.dumps({
         'config': {'providers': [{'module': 'provider-anthropic',

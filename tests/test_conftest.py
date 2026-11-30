@@ -15,8 +15,8 @@ of the run, and of the test during a test. It does not change ``HOME``; its
 first comment names the limits.
 
 ``TestInsideARun`` holds what is true inside every run of this suite. Its cases
-must run in the order in which they are written, in one process. The last case of
-this file starts a second run that inherits made-up values for the variables of
+must run in the order in which they are written, in one process. A case below
+starts a second run that inherits made-up values for the variables of
 the two lists and for two of the four folder variables, and requires the same
 there.
 
@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -197,3 +198,49 @@ def test_the_cases_above_pass_in_a_run_that_inherits_the_outside_variables(tmp_p
     assert sorted(service.rglob('*')) == sorted(service / folder for folder in SERVICE_FOLDERS.values())
     # It removed its own folder for the product's folders when it ended.
     assert list(temporary.glob('amplifier-unified-tests-*')) == []
+
+
+def test_settings_writers_require_isolation_when_conftest_is_disabled(tmp_path):
+    # Run the real writers against a made-up inherited home. Missing conftest
+    # must refuse fixture setup, before any writer can replace its settings.
+    selected = (
+        'test_update_sequence.py::test_app_is_checked_before_any_component_inventory[update]',
+        'test_updates_cache.py::test_only_verified_existing_cache_artifacts_are_eligible',
+        'test_manual_app_handoff.py::test_postpromotion_recovery_verifies_serving_witness_not_new_launch_target[None]',
+        'test_update_diagnostics.py::test_real_freeze_mismatch_reaches_install_error_and_sanitized_report',
+    )
+    # No credentials, service selection or pytest options from the caller.
+    environment = {name: os.environ[name] for name in (
+        'PATH', 'SystemRoot', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT',
+    ) if name in os.environ}
+    for name in HOMES:
+        folder = tmp_path / name.lower()
+        folder.mkdir()
+        environment[name] = str(folder)
+    account, temporary = tmp_path / 'account', tmp_path / 'temporary'
+    account.mkdir()
+    temporary.mkdir()
+    environment.update(HOME=str(account), USERPROFILE=str(account),
+                       TMPDIR=str(temporary), TEMP=str(temporary), TMP=str(temporary),
+                       PYTEST_DISABLE_PLUGIN_AUTOLOAD='1', PYTHONDONTWRITEBYTECODE='1')
+    settings = Path(environment['AMPLIFIER_HOME']) / 'settings.yaml'
+    original = b'config:\n  fixture_sentinel: preserve this inherited configuration\n'
+    settings.write_bytes(original)
+    before = settings.stat()
+    junit = tmp_path / 'no-conftest.xml'
+    done = subprocess.run(
+        [sys.executable, '-m', 'pytest', '-q', '--noconftest', '-p', 'no:cacheprovider',
+         '-p', 'pytest_asyncio.plugin', '--basetemp', str(tmp_path / 'run'),
+         '--junitxml', str(junit), *(str(REPOSITORY / 'tests' / name) for name in selected)],
+        cwd=REPOSITORY, env=environment, capture_output=True, text=True, timeout=120)
+    assert settings.read_bytes() == original
+    after = settings.stat()
+    for field in ('st_dev', 'st_ino', 'st_mode', 'st_size', 'st_mtime_ns'):
+        assert getattr(after, field) == getattr(before, field), field
+    assert done.returncode == pytest.ExitCode.TESTS_FAILED, done.stdout + done.stderr
+    cases = list(ET.parse(junit).iter('testcase'))
+    assert [case.get('name') for case in cases] == [name.split('::')[1] for name in selected]
+    for case in cases:
+        error = case.find('error')
+        assert error is not None, done.stdout + done.stderr
+        assert "fixture 'isolated_shared_session_files' not found" in error.text, error.text

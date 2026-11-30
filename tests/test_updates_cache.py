@@ -58,7 +58,7 @@ def checked(manager, row):
 
 
 @pytest.fixture
-async def service(tmp_path, monkeypatch, repository):
+async def service(isolated_shared_session_files, tmp_path, monkeypatch, repository):
     from amplifier_web import updates, update_sequence
     from amplifier_web.host.config import amplifier_home, write_private
     # The shared home is not below the app home. On Windows the writer needs the folder that owns the path.

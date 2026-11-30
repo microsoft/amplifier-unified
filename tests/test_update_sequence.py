@@ -14,7 +14,7 @@ class Runtime:
 
 
 @pytest.fixture
-async def manager(tmp_path, monkeypatch):
+async def manager(isolated_shared_session_files, tmp_path, monkeypatch):
     from amplifier_web.host.config import amplifier_home, write_private
     # The shared home is not below the app home. On Windows the writer needs the folder that owns the path.
     write_private(amplifier_home() / 'settings.yaml', json.dumps({
