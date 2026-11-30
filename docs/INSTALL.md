@@ -101,8 +101,8 @@ set up certificate trust for it. Existing HTTPS installations retain their
 certificate identity. New installations use HTTPS.
 
 Let active work finish before continuing. On Mac, Linux, and WSL, choosing
-**Update** asks the existing service to stop normally. On Windows, choosing
-**Install** does this for a recognized installation before migration. If the
+**Update** asks the existing service to stop normally. On Windows, confirming
+Setup's offer does this for a recognized installation before migration. If the
 installation is left stopped, use **Start Amplifier** when you are ready.
 
 A custom background service or changed installation folders may not be recognized.
