@@ -8,6 +8,7 @@ Only current TokenUser/SYSTEM can read or publish these files.
 from __future__ import annotations
 
 import asyncio
+import base64
 from contextlib import contextmanager
 import ctypes as C
 import errno
@@ -17,6 +18,7 @@ import os
 from pathlib import PureWindowsPath
 import re
 import socket
+import subprocess
 import threading
 import time
 import uuid
@@ -261,24 +263,30 @@ def process(pid, *, query_only=False):
     kernel.QueryFullProcessImageNameW.argtypes = [W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD)]
     kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
     kernel.WaitForSingleObject.restype = W.DWORD
+
+    def failure(operation):
+        error = C.WinError(C.get_last_error())
+        error.native_operation = operation
+        return error
+
     handle = kernel.OpenProcess(0x1000 | (0 if query_only else 0x100000), False, pid)
     if not handle:
         if C.get_last_error() == 87:
             yield None
             return
-        raise C.WinError(C.get_last_error())
+        raise failure("OpenProcess")
     try:
         times = [W.FILETIME() for _ in range(4)]
         if not kernel.GetProcessTimes(handle, *[C.byref(t) for t in times]):
-            raise C.WinError(C.get_last_error())
+            raise failure("GetProcessTimes")
         buffer, size = C.create_unicode_buffer(32768), W.DWORD(32768)
         if not kernel.QueryFullProcessImageNameW(handle, 0, buffer, C.byref(size)):
-            raise C.WinError(C.get_last_error())
+            raise failure("QueryFullProcessImageNameW")
 
         def exited():
             result = kernel.WaitForSingleObject(handle, 0)
             if result not in {0, 258}:
-                raise C.WinError(C.get_last_error())
+                raise failure("WaitForSingleObject")
             return result == 0
 
         identity = {"pid": pid, "created": str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime),
@@ -288,7 +296,80 @@ def process(pid, *, query_only=False):
         yield identity
     finally:
         if not kernel.CloseHandle(handle):
-            raise C.WinError(C.get_last_error())
+            raise failure("CloseHandle")
+
+
+# CIM_DATETIME has microsecond precision; native FILETIME has 100 ns precision.
+# Allow one microsecond in either direction, never interpret overlap as older.
+CIM_BIRTH_MARGIN = 10
+PROCESS_BIRTH_TIMEOUT = 5
+_PROCESS_BIRTH_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$env:PSModulePath = "$PSHOME\Modules"
+try {
+    Import-Module "$PSHOME\Modules\CimCmdlets\CimCmdlets.psd1" -ErrorAction Stop
+    $ids = ConvertFrom-Json ([Console]::In.ReadToEnd())
+    if ($ids.Count -ne 3) { throw 'Invalid process selection' }
+    $where = ($ids | ForEach-Object { 'ProcessId = ' + ([uint32]$_).ToString() }) -join ' OR '
+    $rows = @(CimCmdlets\Get-CimInstance -Namespace root/cimv2 -Query (
+        'SELECT ProcessId, CreationDate FROM Win32_Process WHERE ' + $where
+    ) -OperationTimeoutSec 3 | ForEach-Object {
+        if ($null -eq $_.CreationDate) { throw 'Missing process creation time' }
+        @{pid=[uint32]$_.ProcessId;
+          created=$_.CreationDate.ToUniversalTime().ToFileTimeUtc().ToString(
+              [Globalization.CultureInfo]::InvariantCulture)}
+    })
+    @{schema=1; processes=$rows} | ConvertTo-Json -Compress
+} catch {
+    '{"error":"Process creation query failed"}'
+    exit 1
+}
+"""
+
+
+def process_births(pids):
+    """Fresh local OS metadata, only for proving an inaccessible parent is old.
+
+    This never opens a remote CIM session or grants process access. Its rows are
+    not retained process identities and must never be used to continue a walk.
+    """
+    if os.name != "nt":
+        raise OSError("Process creation metadata requires native Windows.")
+    if (len(pids) != 3 or any(type(pid) is not int or not 0 < pid < 2**32 for pid in pids)
+            or len(set(pids)) != 3):
+        raise ValueError("Choose three distinct process identities.")
+    from .windows_service import _powershell, WindowsServiceError
+    try:
+        result = subprocess.run(
+            [_powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+             base64.b64encode(_PROCESS_BIRTH_SCRIPT.encode("utf-16-le")).decode("ascii")],
+            input=json.dumps(list(pids)).encode("ascii"), capture_output=True,
+            timeout=PROCESS_BIRTH_TIMEOUT, check=False, shell=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired as error:
+        raise TimeoutError("Process creation metadata timed out.") from error
+    except WindowsServiceError as error:
+        raise OSError("Windows process metadata reader is unavailable.") from error
+    if result.returncode or len(result.stdout) > LIMIT:
+        raise OSError("Process creation metadata could not be read.")
+    value = json.loads(result.stdout.decode("utf-8-sig"))
+    if (not isinstance(value, dict) or set(value) != {"schema", "processes"}
+            or type(value["schema"]) is not int or value["schema"] != 1
+            or not isinstance(value["processes"], list) or len(value["processes"]) != 3):
+        raise ValueError("Invalid process creation metadata.")
+    births = {}
+    for row in value["processes"]:
+        if (not isinstance(row, dict) or set(row) != {"pid", "created"}
+                or type(row["pid"]) is not int or row["pid"] not in pids or row["pid"] in births
+                or not isinstance(row["created"], str)
+                or not re.fullmatch("[1-9][0-9]{0,18}", row["created"])):
+            raise ValueError("Invalid process creation identity.")
+        created = int(row["created"])
+        if created >= 2**63 or created % CIM_BIRTH_MARGIN:
+            raise ValueError("Invalid CIM creation time precision.")
+        births[row["pid"]] = created
+    return births
 
 
 def matches(record, observed):

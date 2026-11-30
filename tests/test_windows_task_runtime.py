@@ -1,5 +1,6 @@
 """Closed control protocol tests; native identity cases are separate evidence."""
 import asyncio
+import base64
 from contextlib import contextmanager
 import copy
 import json
@@ -22,6 +23,120 @@ def record(**changes):
 
 def spec():
     return SimpleNamespace(data_dir=r"C:\Private data", registration_id="a" * 32)
+
+
+def birth_reply(**changes):
+    return {"schema": 1, "processes": [
+        {"pid": pid, "created": str(created)} for pid, created in ((77, 100), (10, 300), (20, 50))
+    ], **changes}
+
+
+def birth_runner(monkeypatch, value=None, *, code=0, raw=None):
+    from amplifier_web import windows_service
+    from unittest.mock import Mock
+    monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(windows_service, "_powershell", lambda: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+    run = Mock(return_value=SimpleNamespace(
+        returncode=code, stdout=raw if raw is not None else json.dumps(value or birth_reply()).encode()))
+    monkeypatch.setattr(runtime.subprocess, "run", run)
+    return run
+
+
+def test_birth_query_is_one_local_bounded_read_with_explicit_creation_precision(monkeypatch):
+    run = birth_runner(monkeypatch)
+    assert runtime.process_births((77, 10, 20)) == {77: 100, 10: 300, 20: 50}
+    args, kwargs = run.call_args
+    assert run.call_count == 1
+    assert args[0][0].startswith("C:\\Windows\\System32\\")
+    assert args[0][1:5] == ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+    script = base64.b64decode(args[0][-1]).decode("utf-16-le")
+    assert "CimCmdlets\\Get-CimInstance -Namespace root/cimv2" in script
+    assert '$env:PSModulePath = "$PSHOME\\Modules"' in script
+    assert 'Import-Module "$PSHOME\\Modules\\CimCmdlets\\CimCmdlets.psd1"' in script
+    assert "ProcessId, CreationDate" in script and "ToFileTimeUtc()" in script
+    assert "-ComputerName" not in script and "-CimSession" not in script
+    assert json.loads(kwargs["input"]) == [77, 10, 20]
+    assert kwargs["timeout"] == 5 and kwargs["shell"] is False
+
+
+@pytest.mark.parametrize("change", [
+    "missing", "duplicate", "unrequested", "bool_pid", "bad_time", "zero_time", "large_time",
+    "submicrosecond", "extra_field", "wrong_schema", "bool_schema", "not_rows", "null_time",
+])
+def test_birth_metadata_rejects_lossy_or_unbound_identity(monkeypatch, change):
+    value = birth_reply()
+    rows = value["processes"]
+    if change == "missing":
+        rows.pop()
+    elif change == "duplicate":
+        rows[-1] = dict(rows[0])
+    elif change == "unrequested":
+        rows[-1]["pid"] = 99
+    elif change == "bool_pid":
+        rows[-1]["pid"] = True
+    elif change in {"bad_time", "zero_time", "large_time", "submicrosecond", "null_time"}:
+        rows[-1]["created"] = {"bad_time": "1e9", "zero_time": "0", "large_time": str(2**63),
+                               "submicrosecond": "51", "null_time": None}[change]
+    elif change == "extra_field":
+        rows[-1]["name"] = "svchost.exe"
+    elif change in {"wrong_schema", "bool_schema"}:
+        value["schema"] = 2 if change == "wrong_schema" else True
+    else:
+        value["processes"] = {}
+    birth_runner(monkeypatch, value)
+    with pytest.raises(ValueError):
+        runtime.process_births((77, 10, 20))
+
+
+@pytest.mark.parametrize("raw, code", [(b"{}", 1), (b"x" * (runtime.LIMIT + 1), 0), (b"not json", 0)])
+def test_failed_or_oversized_birth_response_is_never_proof(monkeypatch, raw, code):
+    birth_runner(monkeypatch, raw=raw, code=code)
+    with pytest.raises((OSError, ValueError)):
+        runtime.process_births((77, 10, 20))
+
+
+def test_birth_query_timeout_does_not_retry(monkeypatch):
+    run = birth_runner(monkeypatch)
+    run.side_effect = subprocess.TimeoutExpired("private invocation", 5, output=b"private output")
+    with pytest.raises(TimeoutError, match="Process creation metadata timed out"):
+        runtime.process_births((77, 10, 20))
+    assert run.call_count == 1
+
+
+def test_missing_system_powershell_refuses_as_metadata_failure(monkeypatch):
+    from amplifier_web import windows_service
+    run = birth_runner(monkeypatch)
+
+    def missing():
+        raise windows_service.WindowsServiceError("Cannot locate Windows PowerShell.")
+
+    monkeypatch.setattr(windows_service, "_powershell", missing)
+    with pytest.raises(OSError, match="metadata reader is unavailable"):
+        runtime.process_births((77, 10, 20))
+    assert run.call_count == 0
+
+
+@pytest.mark.parametrize("operation", ["OpenProcess", "GetProcessTimes", "QueryFullProcessImageNameW"])
+def test_process_failure_names_exact_native_call_without_exposing_error_text(monkeypatch, operation):
+    from unittest.mock import Mock
+    kernel = SimpleNamespace(**{name: Mock(return_value=0 if name == operation else 1) for name in (
+        "OpenProcess", "GetProcessTimes", "QueryFullProcessImageNameW", "WaitForSingleObject", "CloseHandle")})
+    monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(runtime.C, "WinDLL", lambda *args, **kwargs: kernel, raising=False)
+    monkeypatch.setattr(runtime.C, "get_last_error", lambda: 5, raising=False)
+
+    def winerror(code):
+        error = PermissionError(13, "private native detail")
+        error.winerror = code
+        return error
+
+    monkeypatch.setattr(runtime.C, "WinError", winerror, raising=False)
+    with pytest.raises(PermissionError) as raised:
+        with runtime.process(20, query_only=True):
+            pytest.fail("An inaccessible process must not yield an identity")
+    assert raised.value.native_operation == operation and raised.value.winerror == 5
+    kernel.OpenProcess.assert_called_once_with(0x1000, False, 20)
+    assert kernel.CloseHandle.call_count == (0 if operation == "OpenProcess" else 1)
 
 
 @pytest.mark.parametrize("changes", [
@@ -624,6 +739,27 @@ def test_native_identity_does_not_signal_or_terminate_sentinel():
         assert child.poll() is None
         assert child.wait(timeout=10) == 0
         assert first["exited"]()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows CIM creation precision required")
+def test_native_cim_births_match_pinned_filetimes_without_process_effects():
+    from contextlib import ExitStack
+    children = []
+    try:
+        for _ in range(2):
+            children.append(subprocess.Popen([sys.executable, "-I", "-S", "-c", "import time;time.sleep(30)"]))
+        with ExitStack() as held:
+            identities = [held.enter_context(runtime.process(pid))
+                          for pid in (os.getpid(), *(child.pid for child in children))]
+            births = runtime.process_births(tuple(item["pid"] for item in identities))
+            for identity in identities:
+                assert abs(births[identity["pid"]] - int(identity["created"])) <= runtime.CIM_BIRTH_MARGIN
+                assert not identity["exited"]()
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=10)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Native IPv4 owner table required")

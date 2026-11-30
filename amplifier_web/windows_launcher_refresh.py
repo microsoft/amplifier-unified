@@ -1066,6 +1066,7 @@ def _custody_failure(error):
         if facts.get("operation") in {
             "host-descendant", "launcher-python", "reading-host", "opening-host", "matching-host",
             "opening-caller", "checking-ancestor", "querying-parent", "opening-parent", "checking-parent",
+            "querying-parent-birth", "checking-parent-birth", "rechecking-host",
         }:
             value["operation"] = facts["operation"]
         pid = facts.get("processId")
@@ -1080,6 +1081,10 @@ def _custody_failure(error):
             number = getattr(cause, key, None)
             if type(number) is int and -(2 ** 31) <= number < 2 ** 32:
                 value[key] = number
+        native = getattr(cause, "native_operation", None)
+        if isinstance(native, str) and native in {
+                "OpenProcess", "GetProcessTimes", "QueryFullProcessImageNameW", "WaitForSingleObject", "CloseHandle"}:
+            value["nativeOperation"] = native
     return value
 
 
@@ -1110,7 +1115,8 @@ class TaskService:
     def inside_host(self):
         # Toolhelp parent IDs outlive their processes and may be reused. Keep
         # native handles and check birth order before accepting any parent edge.
-        from .windows_task_runtime import parent_pid, read, process, matches
+        from .windows_task_runtime import (parent_pid, read, process, matches,
+                                          process_births, CIM_BIRTH_MARGIN)
         if not self.running():
             return False
         reason = "The command's process ancestry could not be confirmed; no refresh was started."
@@ -1144,7 +1150,27 @@ class TaskService:
                     if not parent:
                         return False
                     operation, process_id = "opening-parent", parent
-                    older = held.enter_context(process(parent, query_only=True))
+                    try:
+                        older = held.enter_context(process(parent, query_only=True))
+                    except OSError as error:
+                        if (getattr(error, "winerror", None) != 5
+                                or getattr(error, "native_operation", None) != "OpenProcess"
+                                or parent in seen or parent == host["pid"]):
+                            raise
+                        operation = "querying-parent-birth"
+                        births = process_births((host["pid"], current["pid"], parent))
+                        operation = "checking-parent-birth"
+                        if (any(abs(births[node["pid"]] - int(node["created"])) > CIM_BIRTH_MARGIN
+                                for node in (host, current))
+                                or births[parent] + CIM_BIRTH_MARGIN >= int(host["created"])):
+                            raise Refused(reason) from error
+                        # Only this older-than-host proof needs no parent handle.
+                        # Never follow a metadata row's parent or reuse its PID.
+                        operation = "rechecking-host"
+                        if (host["exited"]() or read(self.spec) != record
+                                or parent_pid(current["pid"]) != parent):
+                            raise Refused(reason) from error
+                        return False
                     operation = "checking-parent"
                     if older is None or int(older["created"]) > int(current["created"]):
                         # An unrelated reused intermediate ID does not establish
