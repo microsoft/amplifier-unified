@@ -220,7 +220,7 @@ def main(args):
         assert migrated["ok"] is True and migrated["kind"] == "script" and migrated["status"] == "installed"
         assert migrated["home"] == str(home) and migrated["service"]["ready"] is False
         assert migrated["service"]["requested"] is False
-        assert migrated["network"]["origin"] == f"https://localhost:{args.port}"
+        assert migrated["network"]["origin"] == report["scriptHealth"]["url"]
         assert not (root / "app").exists()
         report["migration"] = migrated
         after = state(args.private_python, "retained-after")
