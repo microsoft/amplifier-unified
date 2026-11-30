@@ -1,5 +1,6 @@
 """Registry Core updates retain exact candidate versions and wheel-only policy."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -64,6 +65,147 @@ def test_app_managed_registry_core_is_eligible_in_included_inventory(worker):
     assert row['registryManaged'] and row['registry'] == registry.INDEX
     assert row['current'] == '2.0.2' and not row.get('override')
     assert classify(worker.home, [row])[0]['updateTier'] == 'included'
+
+
+@pytest.fixture
+def offline_core(worker, tmp_path):
+    # The actual Windows uv find-links shape has no local lock hash or PEP610
+    # direct URL. Authority must come from the previous official lock instead.
+    folder = tmp_path / 'wheelhouse'; folder.mkdir()
+    filename = 'amplifier_core-2.0.2-cp311-abi3-win_amd64.whl'
+    artifact = folder / filename
+    artifact.write_bytes(b'fixture for exact original official Core wheel bytes')
+    digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    url = 'https://files.pythonhosted.org/packages/original/' + filename
+    original = lock() + 'wheels = ' + environments.toml_value([
+        {'url': url, 'hash': 'sha256:' + digest}]) + '\n'
+    (worker.receipt / 'runtime.lock').write_text(original)
+    (worker.project / 'uv.lock').write_text(original)
+    row = core(worker)
+    policy = registry.prepare_manifest(BASE, [row], [])[1]
+    local = lock(source={'registry': str(folder)}) + 'wheels = ' + environments.toml_value([
+        {'path': str(artifact)}]) + '\n'
+    return SimpleNamespace(folder=folder, artifact=artifact, original=original, local=local,
+                           policy=policy, row=row, digest=digest)
+
+
+def test_offline_candidate_carries_prior_official_identity_and_revalidates_bytes(worker, offline_core):
+    policy = offline_core.policy[registry.CORE]
+    assert policy['registry'] == registry.INDEX and policy['version'] == '2.0.2'
+    assert policy['officialArtifacts'] == [{'filename': offline_core.artifact.name,
+        'sha256': offline_core.digest, 'url': 'https://files.pythonhosted.org/packages/original/' + offline_core.artifact.name}]
+    (worker.project / 'uv.lock').write_text(offline_core.local)
+    registry.verify_candidate(worker.project, offline_core.policy, graph=worker.graph)
+    # The candidate's missing hash cannot create its own authority.
+    with pytest.raises(ValueError, match='resolved Core wheel'):
+        registry.verify_candidate(worker.project, {registry.CORE: {'version': '2.0.2', 'registry': registry.INDEX}})
+    offline_core.artifact.write_bytes(b'same name/version but modified after locking')
+    with pytest.raises(ValueError, match='resolved Core wheel'):
+        registry.verify_candidate(worker.project, offline_core.policy, graph=worker.graph)
+
+
+@pytest.mark.parametrize('change', ['other-file', 'outside-directory', 'relative-path', 'sdist', 'untrusted-hash',
+                                   'foreign-url', 'wrong-version', 'file-symlink', 'directory-symlink'])
+def test_local_registry_substitution_never_qualifies(worker, offline_core, tmp_path, monkeypatch, change):
+    data = tomllib.loads(offline_core.local)
+    row = data['package'][0]
+    policy = copy.deepcopy(offline_core.policy)
+    if change == 'other-file':
+        other = offline_core.folder / 'amplifier_core-2.0.2-py3-none-any.whl'
+        other.write_bytes(offline_core.artifact.read_bytes())
+        row['wheels'][0]['path'] = str(other)
+    elif change == 'outside-directory':
+        outside = tmp_path / offline_core.artifact.name
+        outside.write_bytes(offline_core.artifact.read_bytes())
+        row['wheels'][0]['path'] = str(outside)
+    elif change == 'relative-path':
+        row['wheels'][0]['path'] = offline_core.artifact.name
+    elif change == 'sdist':
+        row['sdist'] = {'path': 'core.tar.gz'}
+    elif change == 'untrusted-hash':
+        policy[registry.CORE]['officialArtifacts'][0]['sha256'] = '0' * 64
+    elif change == 'foreign-url':
+        policy[registry.CORE]['officialArtifacts'][0]['url'] = 'https://other.invalid/' + offline_core.artifact.name
+    elif change == 'wrong-version':
+        policy[registry.CORE]['version'] = '2.0.3'
+    elif change == 'file-symlink':
+        ordinary = Path.is_symlink
+        monkeypatch.setattr(Path, 'is_symlink', lambda path: path == offline_core.artifact or ordinary(path))
+    else:
+        ordinary = Path.is_symlink
+        monkeypatch.setattr(Path, 'is_symlink', lambda path: path == offline_core.folder or ordinary(path))
+    (worker.project / 'uv.lock').write_text('\n'.join(json.dumps(k) + '=' + environments.toml_value(v) for k, v in data.items()))
+    with pytest.raises(ValueError):
+        registry.verify_candidate(worker.project, policy)
+
+
+@pytest.mark.parametrize('source', ['editable', 'git', 'archive'])
+def test_offline_installed_projection_still_rejects_direct_substitution(worker, offline_core, source):
+    (worker.project / 'uv.lock').write_text(offline_core.local)
+    record = copy.deepcopy(worker.graph[0])
+    record['directUrl'] = {'url': offline_core.artifact.as_uri(),
+        {'editable': 'dir_info', 'git': 'vcs_info', 'archive': 'archive_info'}[source]: {}}
+    with pytest.raises(ValueError, match='installed Core wheel'):
+        registry.verify_candidate(worker.project, offline_core.policy, graph=[record])
+
+
+def test_candidate_local_lock_cannot_supply_official_authority(worker, offline_core):
+    (worker.project / 'uv.lock').write_text(offline_core.local)
+    (worker.receipt / 'runtime.lock').write_text(offline_core.local)
+    # Even putting a URL/hash in the candidate's local source is not a prior
+    # accepted official registry record.
+    with (worker.project / 'uv.lock').open('a') as stream:
+        stream.write('claimed-official-hash = ' + json.dumps(offline_core.digest) + '\n')
+    assert registry.managed_source(worker.project, worker.receipt, BASE, worker.graph, BASE) is None
+
+
+def test_newer_local_version_cannot_borrow_previous_official_hash(worker, offline_core):
+    chosen = {**offline_core.row, 'latest': '2.0.3', 'status': 'update'}
+    policy = registry.prepare_manifest(BASE, [offline_core.row], [chosen])[1]
+    assert 'officialArtifacts' not in policy[registry.CORE]
+    (worker.project / 'uv.lock').write_text(offline_core.local.replace('version="2.0.2"', 'version="2.0.3"'))
+    with pytest.raises(ValueError, match='resolved Core wheel'):
+        registry.verify_candidate(worker.project, policy)
+
+
+async def test_offline_stage_freeze_inventory_and_next_generation_keep_official_origin(worker, offline_core, monkeypatch):
+    async def resolver(*args, **kwargs):
+        project = Path(args[args.index('--project') + 1])
+        (project / 'uv.lock').write_text(offline_core.local)
+        return ''
+    monkeypatch.setattr('amplifier_web.updates.process', resolver)
+    monkeypatch.setattr(environments.shutil, 'which', lambda _: '/fixture/uv')
+    class Diagnostics:
+        async def run(self, name, fn, *args, **kwargs): return await fn(*args, **kwargs)
+        def record(self, *args, **kwargs): pass
+    manager = SimpleNamespace(home=worker.home, diagnostics=Diagnostics())
+    generation = 'e' * 32
+    receipt = environments.receipt_directory(worker.home, generation); receipt.mkdir()
+    before = {p.name: p.read_bytes() for p in worker.receipt.iterdir()}
+    project = await environments.stage(manager, generation, [{'kind': 'bundle', 'updateTier': 'other'}], finalize=False)
+    assert json.loads((receipt / registry.RECEIPT).read_text()) == offline_core.policy
+    final = await qualification.freeze(manager, generation, project)
+    qualification.verify_recorded(final, receipt)
+    (worker.home / 'updates/active.json').write_text(json.dumps({'current': generation}))
+    current = core(worker)
+    assert current['registryManaged'] and current['registry'] == registry.INDEX
+    assert current['provenance'] == 'app-managed PyPI wheel'
+    assert current['officialArtifacts'] == offline_core.row['officialArtifacts']
+    assert registry.prepare_manifest(BASE, [current], [])[1] == offline_core.policy
+    assert before == {p.name: p.read_bytes() for p in worker.receipt.iterdir()}
+
+
+async def test_offline_tampering_after_stage_is_rejected_before_freeze(worker, offline_core, monkeypatch):
+    receipt = environments.receipt_directory(worker.home, 'f' * 32); receipt.mkdir()
+    project = environments.prepare_project(worker.home, 'f' * 32)
+    (project / 'uv.lock').write_text(offline_core.local)
+    (receipt / registry.RECEIPT).write_text(json.dumps(offline_core.policy))
+    registry.verify_candidate(project, offline_core.policy)
+    offline_core.artifact.write_bytes(b'changed between lock and sync')
+    manager = SimpleNamespace(home=worker.home)
+    with pytest.raises(ValueError, match='resolved Core wheel'):
+        await qualification.freeze(manager, 'f' * 32, project)
+    assert not (receipt / 'runtime.lock').exists() and not (receipt / 'runtime-installed.json').exists()
 
 
 @pytest.mark.parametrize('change', ['fixed', 'upper-bound', 'override', 'constraint', 'git', 'local',

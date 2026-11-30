@@ -607,7 +607,7 @@ async def stage(manager, generation, candidates, *, finalize=True):
     flags = ['--locked'] if receipt.exists() else [arg for name in packages for arg in ('--upgrade-package', name, '--refresh-package', name)]
     await manager.diagnostics.run('ecosystem-runtime-lock', process, uv, 'lock', '--project', str(project),
                                   '--python', '3.13', *flags, timeout=900)
-    verify_candidate(project, registry_policy)
+    await asyncio.to_thread(verify_candidate, project, registry_policy)
     if registry_policy and not receipt.exists():
         from .deployment import write_private
         write_private(receipt.with_name(registry_receipt), json.dumps(registry_policy) + '\n', owned_root=manager.home)
