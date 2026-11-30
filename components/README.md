@@ -1,5 +1,12 @@
 # Component projects
 
+[Amplifier Reach](https://github.com/bkrabach/amplifier-smart-tool-reach) owns
+browser and desktop control. Unified uses its public caller over the existing MCP
+connection, without importing its model runtime or copying its controller. The
+selected frozen packages and public bootstrap are recorded in `reach.source.json`.
+See [caller selection](#select-an-amplifier-reach-caller); independent Amplifier
+Reach releases do not silently replace this packaged default.
+
 [amplifier-platform-operations](https://github.com/bkrabach/amplifier-platform-operations)
 owns operation observations, delivery cursors and their direct tests. Unified
 selects its published artifact into generated `amplifier_operations/`, preserving
@@ -87,6 +94,34 @@ Unified consumes the explicitly selected published wheel through the generated
 Author changes and component publication do not change that app default. The app
 remains the sole installed distribution owner; this is artifact assembly, not a
 separately updatable pip dependency. Do not restore a second author copy here.
+
+## Select an Amplifier Reach caller
+
+`reach.source.json` selects one published release, its full source revision, and
+the URL, size and SHA256 of each of its six native packages. It also binds the
+verbatim public `common/amplifier_reach/bootstrap.py` carried as
+`amplifier_web/reach_bootstrap.py`, with its license. Change that copy only by
+selecting upstream source; author fixes in Amplifier Reach.
+
+After verifying the release's public assets and package smoke, update the
+selection and bootstrap together. Test `amplifier_web.reach_delivery` from both
+the checkout and installed wheel, then qualify the actual caller-to-helper path.
+An older helper's successful connection does not establish support for newer
+operations; report its observed capabilities and unfinished setup honestly.
+
+The bootstrap verifies and extracts the exact frozen package into a versioned
+user cache. It does not resolve Python dependencies, start a helper, alter a
+pairing, or replace another installation. Native installers can preassemble the
+same package offline using `bootstrap.install(release, asset=verified_archive)`;
+the normal host path reuses that cache. This is the installer seam, not a second
+installer or update service.
+
+The caller's public `installation inspect` and `installation ensure` commands
+authenticate and reuse an existing helper, or quietly start an installed helper.
+Explicit deployment configuration remains the installation owner's choice.
+Device links and setup stay with Amplifier Reach. The [Computers
+contract](../contracts/computers.v1.md) describes conversation selection,
+interruption and the view-only fallback retained by Unified.
 
 ## Select a Publishing artifact
 

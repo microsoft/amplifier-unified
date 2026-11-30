@@ -82,8 +82,12 @@ The old UI-use tools, computer-use bundle, browser-control extension, controller
 hooks and their setup/settings routes are removed from Unified's default runtime and
 package. Retained generic accounts, chat/native-client pairing and non-control
 capability delivery do not imply old control access or become Amplifier Reach grants.
-Old browser grants do not migrate silently. Existing independently configured bundles
-remain user configuration; Unified does not rewrite their source or replay old work.
+Old browser grants do not migrate silently. Unified removes retired built-in
+controller modules and their operator children from composed work plans, including
+transitive declarations, so they cannot reinstall the removed stack. It preserves
+user-authored bundle files and unrelated tools. A new explicit request for a retired
+controller explains the Amplifier Reach replacement; it does not silently select
+another controller or replay old work.
 
 ## Acceptance
 
