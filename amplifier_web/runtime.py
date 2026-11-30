@@ -139,6 +139,10 @@ class RuntimeStartupError(RuntimeError):
 _PREVIOUS_SETTINGS_IN_USE = "This chat's worker is still using its previous settings. Retry your message when the worker is free."
 
 
+class QueuedTurnDeferred(RuntimeStartupError):
+    """A new run won admission; this waiting input has had no effects."""
+
+
 class RuntimeHostClosingError(RuntimeError):
     """The host deliberately closed admission; outstanding effects stay unknown."""
 
@@ -1879,6 +1883,22 @@ class RuntimeManager:
             reply_context=message.get("replyTo"),
             context_binding=session.get('surfaceInputs', {}).get(input_id, {'clientId': None, 'targets': []}),
             attachments=message.get("attachments", []))
+        if message.get('queuedTurnOnly'):
+            def idle_guard():
+                current_input()
+                current = self._check_execution(session['id'], session)
+                if current is not None and current.get('activeGenerationId'):
+                    raise QueuedTurnDeferred()
+            try:
+                idle_guard()
+                configuration_guard = await self._start_for_input(session, emit, admission_check=idle_guard)
+                def queued_guard():
+                    idle_guard()
+                    guard()
+                return await self._request(session['id'], 'send', guard=queued_guard,
+                                           idle_only=True, **arguments)
+            except QueuedTurnDeferred:
+                return {'accepted': False, 'effect': 'none', 'queueDeferred': True}
         if message.get('recoveryAllowance') is not None:
             if (message.get('inputOrigin') not in {'ui', 'user'} or message.get('role') != 'user'
                     or message.get('handoffOrigin') or message.get('steering') or message.get('updateAdmission')

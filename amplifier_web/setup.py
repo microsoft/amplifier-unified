@@ -359,28 +359,38 @@ class SetupManager:
             **({'_legacy_visibility':True} if binding and _legacy_visibility else {}),
             **({'_binding_pair':True} if binding and _binding_pair else {}))
 
+    def catalog_revision(self,args,workspace):
+        from .provider_catalog import implementation_identity
+        config=self.config(workspace)
+        row=next((row for row in config.configured_connections
+                  if (row.get('id') or row.get('instance_id') or row['module'].removeprefix('provider-'))==args.get('id')), {})
+        module=args.get('module') or row.get('module')
+        source=row.get('source') or getattr(config,'module_sources',{}).get(module)
+        return implementation_identity(self.home,module,source)
+
     async def cached_probe(self,action,args,workspace,*,_rotation_retry=True):
         from .provider_catalog import model_key, CatalogInvalidated, public_failure
         from .probe_diagnostics import ProbeProcessFailure, HostProbeFailure
         identity=self.catalog_key(args,workspace)
+        implementation=self.catalog_revision(args,workspace)
         binding=self.catalog_key(args,workspace,binding=True)
         def configured_row():
             return next((row for row in self.config(workspace).configured_connections
                          if (row.get('id') or row.get('instance_id') or row['module'].removeprefix('provider-'))==args.get('id')), {})
         captured_row=copy.deepcopy(configured_row())
         key=model_key(identity) if action=='providers.models' else (action,identity)
-        if action=='providers.schema' and not args.get('refresh') and self.catalog.fresh(model_key(identity)):
+        if action=='providers.schema' and not args.get('refresh') and self.catalog.fresh(model_key(identity), revision=implementation):
             cached=self.catalog.peek(model_key(identity))
             if cached.get('providerMetadata'):
                 return {'providerMetadata':cached['providerMetadata']}
         async def load():
             try:
-                if identity!=self.catalog_key(args,workspace):
+                if identity!=self.catalog_key(args,workspace) or implementation!=self.catalog_revision(args,workspace):
                     raise CatalogInvalidated('Provider configuration changed before discovery.')
                 # No await between rechecking identity and probe's synchronous
                 # request/environment capture. Queued A→B→A cannot probe B as A.
                 result=await self.probe(action,args,workspace)
-                if identity!=self.catalog_key(args,workspace):
+                if identity!=self.catalog_key(args,workspace) or implementation!=self.catalog_revision(args,workspace):
                     raise CatalogInvalidated('Provider configuration changed during discovery.')
                 return result
             except (CatalogInvalidated, ProbeProcessFailure, HostProbeFailure):
@@ -391,7 +401,7 @@ class SetupManager:
                 failure.diagnostic = {**diagnostic, 'connection': args.get('id')}
                 raise failure from None
         try:
-            result=await self.catalog.get(key,load,refresh=args.get('refresh',False))
+            result=await self.catalog.get(key,load,refresh=args.get('refresh',False), revision=implementation)
         except CatalogInvalidated:
             # One new observation after same-account credential renewal. Never
             # reuse a response across accounts or loop on continuously changing
@@ -401,7 +411,7 @@ class SetupManager:
                     and binding==self.catalog_key(args,workspace,binding=True)):
                 return await self.cached_probe(action,args,workspace,_rotation_retry=False)
             raise
-        if identity!=self.catalog_key(args,workspace):
+        if identity!=self.catalog_key(args,workspace) or implementation!=self.catalog_revision(args,workspace):
             self.catalog.discard(key)
             raise ValueError('Provider configuration changed during discovery. The new configuration is being refreshed.')
         if action=='providers.models':

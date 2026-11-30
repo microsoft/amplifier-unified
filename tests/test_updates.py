@@ -864,3 +864,20 @@ async def test_smart_tool_rollback_disables_reinstallation(app, monkeypatch, unr
     assert app.state['updates']['pendingSmartTools'] == [*failed, {'previous':'new','target':'old'}]
     assert app.state['updates']['sequence']['install'] is False
     assert app.state['settings']['updates']['autoInstall'] is False
+
+
+async def test_accepted_component_activation_refreshes_service_catalog_after_pointer_commit(app,repo):
+    from types import SimpleNamespace
+    manager,root=await prepare(app,repo)
+    async def validate(*args):pass
+    manager.validate=validate
+    observations=[];tasks=[]
+    async def refresh():
+        observations.append((active_release(app.data_dir).get('current'),app.state['updates']['phase']))
+    app.management=SimpleNamespace(refresh_service_catalog=refresh,
+                                   background=lambda work:tasks.append(asyncio.create_task(work)))
+    await manager.install()
+    await asyncio.gather(*tasks)
+    assert observations==[(active_release(app.data_dir)['current'],'installed')]
+    assert len(tasks)==1
+    app.management=None

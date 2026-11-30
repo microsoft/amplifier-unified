@@ -66,7 +66,7 @@ async def browse(management, session, *, refresh=False, instance=None, include_h
     # which conversation or Settings surface requested it. No runtime startup.
     result = await resolve_defaults(service.data_dir, session['workspace'], pending_bundle['bundle'] if pending_bundle else session.get('bundle'),
         service.state['settings'].get('appBundle'), session_id=session.get('runtimeSessionId') or session.get('nativeIdentity') or sid,
-        catalog=True, refresh=refresh, instance=instance, cache_only=True, catalog_cache=management.provider_catalog,
+        catalog=True, refresh=False, instance=instance, cache_only=True, catalog_cache=management.provider_catalog,
         desired_bundle=bool(pending_bundle), global_only=session.get('location',{}).get('kind')=='managed')
     if result.get('providers') and not (session.get('pendingModelSelection') or session.get('selection') or reported_selection(service, session) or result.get('effective')):
         # Ordinary display/refresh must not prepare a whole bundle just to
@@ -74,6 +74,8 @@ async def browse(management, session, *, refresh=False, instance=None, include_h
         # evidence; genuine input resolves the actual bundle selection.
         result.update(defaultError='The bundle default will be resolved when you send. You can choose an explicit connection and model now.')
     entries = result.pop('catalogs', {})
+    management.catalog_rosters[(session['workspace'], session.get('location', {}).get('kind') == 'managed')] = {
+        row['sharedCatalogKey'] for row in result.get('providers', []) if row.get('sharedCatalogKey')}
     from .provider_catalog import conversation_bindings
     result['connectionScope'] = 'global' if session.get('location',{}).get('kind')=='managed' else 'workspace'
     result['connectionBindings'] = conversation_bindings(service.data_dir, session['workspace'],
@@ -100,6 +102,9 @@ async def browse(management, session, *, refresh=False, instance=None, include_h
             current['lastRequestContext'] = context_summary(current['_lastPromptUsage'])
         mounted = (current.get('runtimeReport') or {}).get('provider_choices', ())
         hint = impact(current.get('_lastPromptUsage'), result.get('providers', ()), mounted)
+        # Compute the hint from current metadata, then publish references only.
+        for row in result.get('providers', []):
+            row.pop('info', None)
         hint_changed = current.get('nextMessageImpact') != hint
         if hint_changed:
             current['nextMessageImpact'] = hint
@@ -143,44 +148,42 @@ async def select(management, session, requested):
 
 
 async def request_browse(management, session, *, refresh=False, instance=None):
+    """Coalesce passive observations of the latest saved settings/Stop revision."""
     pending=getattr(management,'conversation_catalog_requests',None)
     if pending is None:
         pending=management.conversation_catalog_requests={}
-    sid=session['id']
-    service=management.service
     requested=getattr(management,'conversation_catalog_demand',None)
     if requested is None:
         requested=management.conversation_catalog_demand={}
-    demand=(service.state.get('configurationRevision',0),refresh,session.get('nextMessageRevision',0),instance)
+    sid=session['id'];service=management.service
+    def revision():
+        current=service._session(sid, hydrate=False)
+        return (service.state.get('configurationRevision',0),current.get('nextMessageRevision',0),
+                current.get('interruptionRevision',0))
+    requested[sid]=revision()
     if sid in pending:
-        queue=requested[sid]
-        if demand not in queue:
-            # Plain observation cannot replace a requested forced refresh.
-            if refresh or not any(item[0]==demand[0] and item[2]==demand[2] for item in queue):
-                queue.append(demand)
         return
-    requested[sid]=[demand]
     async def run():
         try:
             while True:
-                observed=requested[sid][0]
+                observed=requested[sid]
                 try:
-                    await browse(management,service._session(sid, hydrate=False),refresh=observed[1],instance=observed[3])
+                    await browse(management,service._session(sid, hydrate=False))
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    # A failing obsolete read cannot poison a newer request.
-                    if len(requested[sid])>1:
-                        requested[sid].pop(0)
-                        continue
+                    # A failed obsolete read cannot poison newer saved intent.
                     async with service.lock:
-                        if (observed[0]==service.state.get('configurationRevision',0)
-                                and observed[2]==service._session(sid, hydrate=False).get('nextMessageRevision',0)):
+                        if observed==requested[sid]==revision():
                             control=service.state.setdefault('runtimeControl',{}).setdefault(sid,{})
-                            control.setdefault('configuration.catalog',{}).update(phase='error',error='Could not load model settings. Your selection is preserved. Refresh models to retry.')
+                            previous=control.get('configuration.catalog',{})
+                            retained=previous if (previous.get('configurationRevision')==observed[0]
+                                and previous.get('nextMessageRevision',0)==observed[1]) else {}
+                            control['configuration.catalog']=dict(retained,phase='error',
+                                configurationRevision=observed[0],nextMessageRevision=observed[1],
+                                error='Could not read model settings. Your selection is preserved. Try again.')
                             service._publish_changes(sessions={sid})
-                requested[sid].pop(0)
-                if not requested[sid]:
+                if observed==requested[sid]:
                     break
         finally:
             pending.pop(sid,None)

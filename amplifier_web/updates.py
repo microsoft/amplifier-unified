@@ -2000,6 +2000,14 @@ class UpdateManager:
                 self._update_proof_unread = False  # This switch's own read ended, with or without a proof.
                 await self.publish()  # Publish settled attention, not just the preceding installed status.
                 unsettled = False
+                management = getattr(self.service, 'management', None)
+                if management is not None:
+                    # Provider implementation changes refresh only their shared
+                    # catalog. Unrelated graph updates retain the same entries;
+                    # discovery neither blocks adoption nor starts chat workers.
+                    refresh_catalog = getattr(management, 'refresh_service_catalog', None)
+                    if callable(refresh_catalog):
+                        management.background(refresh_catalog())
                 self.inventory=[]
                 if self.cleanup_task is None or self.cleanup_task.done():
                     self.cleanup_task = asyncio.create_task(self.retire_storage())

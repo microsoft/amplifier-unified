@@ -55,7 +55,8 @@ async def test_two_chats_and_settings_share_one_probe_and_no_fallback_inventory(
                                    manager.discover_catalog(service.default_workspace))
     assert calls == {'one': 1, 'two': 1, 'broken': 1}
     controls = [service.state['runtimeControl'][row['id']]['configuration.catalog'] for row in chats]
-    assert controls[0]['providers'] == controls[1]['providers'] == results[2]['providers']
+    assert controls[0]['providers'] == controls[1]['providers'] == [
+        {k:v for k,v in row.items() if k != 'info'} for row in results[2]['providers']]
     assert [row['id'] for row in controls[0]['providers']] == ['one', 'two', 'broken']
     entries = results[2]['catalogs']
     by_id = {row['id']: entries[row['sharedCatalogKey']] for row in results[2]['providers']}
@@ -82,7 +83,7 @@ async def test_restart_age_reopen_failure_and_explicit_refresh(catalog_app):
     state['failure'] = True
     failed = await manager.discover_catalog(service.default_workspace, refresh=True, instance='one')
     entry = failed['catalogs'][key[1]]
-    assert entry['phase'] == 'error' and entry['models'] == [{'id': 'one-real'}]
+    assert entry['phase'] == 'ready' and entry['refreshError'] and entry['models'] == [{'id': 'one-real'}]
     assert entry['loadedAt'] < entry['failedAt']
     await manager.discover_catalog(service.default_workspace)
     assert calls == {'one': 2, 'two': 1, 'broken': 1}
@@ -155,7 +156,9 @@ async def test_cancelled_reader_cannot_persist_changed_identity(catalog_app, mon
     monkeypatch.setattr(SetupManager,'probe',probe)
     key=model_key(manager.catalog_key({'id':'one'},service.default_workspace))
     reader=asyncio.create_task(manager.cached_probe('providers.models',{'id':'one'},service.default_workspace))
-    await entered.wait()
+    await asyncio.wait({reader, asyncio.create_task(entered.wait())}, timeout=1, return_when=asyncio.FIRST_COMPLETED)
+    if reader.done():await reader
+    assert entered.is_set()
     load=manager.catalog.pending[key]
     reader.cancel()
     with pytest.raises(asyncio.CancelledError):await reader
@@ -309,7 +312,9 @@ async def test_legacy_visibility_edit_preserves_saved_exact_choice_and_only_refe
     coordinator = SimpleNamespace(config={'providers': mounted}, get_capability=lambda _: {
         'home': service.data_dir, 'workspace': chat['workspace'], 'sources': sources,
         'connectionKeys': mounted_catalog_keys(service.data_dir, chat['workspace'], mounted, sources, binding=True)})
-    await browse(service.management, chat, refresh=True)
+    manager = SetupManager(service.data_dir, catalog=service.management.provider_catalog)
+    await service.management.warm_providers(manager, chat['workspace'])
+    await browse(service.management, chat)
     before = service.state['runtimeControl'][chat['id']]['configuration.catalog']
     old_key = before['providers'][0]['sharedCatalogKey']
     assert calls == {'one': 1, 'two': 1, 'broken': 1}
@@ -322,7 +327,8 @@ async def test_legacy_visibility_edit_preserves_saved_exact_choice_and_only_refe
     assert after['providers'][0]['connectionKey'] == binding
     assert after['connectionBindings'] == {}
     assert calls == {'one': 1, 'two': 1, 'broken': 1}
-    await browse(service.management, chat, refresh=True, instance='one')
+    await service.management.warm_providers(manager, chat['workspace'])
+    await browse(service.management, chat)
     assert calls == {'one': 2, 'two': 1, 'broken': 1}
     for _ in range(3):
         await browse(service.management, chat)

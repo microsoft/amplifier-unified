@@ -41,6 +41,12 @@ The target AHP/ACP boundary follows [HP](host-protocol.v1.md) and [AP](agent-pro
 3. **CX3 — Give controls the same meaning.** Send, queue, steer, stop, force stop,
    answer, detach and takeover remain distinct. Clients expose only supported semantics;
    pending questions are answerable once and conflicts refresh the shared result.
+   In the bundled chat client, Send now steers active work with its existing settings;
+   saving future settings cannot block that steering. Send after this turn retains an
+   editable, cancellable, reorderable message until a completed turn permits admission.
+   Delegate waiting is not completion. Stop holds automatic delivery until explicit
+   resume; sending one held item does not resume the rest. Waiting messages survive
+   closing the client, while unsent drafts remain private to their originating client.
    Broken: Detach stops work, Stop claims to undo effects, or an unsupported force stop is silently substituted. Affected: operators and observers.
 
 4. **CX4 — Put ownership at the point of action.** A blocked composer shows its owner

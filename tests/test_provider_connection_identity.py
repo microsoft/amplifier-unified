@@ -193,7 +193,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from amplifier_web.host.config import load_config, expand_environment
 from amplifier_web.host.session import apply_provider_environment, _apply_settings
-from amplifier_web.provider_catalog import configured_binding, mounted_catalog_keys
+from amplifier_web.provider_catalog import configured_binding, mounted_catalog_keys, implementation_identity
 from amplifier_web.runtime_controls import RuntimeControls
 from amplifier_web.setup import SetupManager
 from amplifier_web.provider_environment import materialize_provider_config
@@ -208,6 +208,7 @@ if request['mode'] == 'host':
     expected_token = request.get('expectedToken')
     print(json.dumps({'binding':configured_binding(home, workspace, 'one'),
                       'catalog':manager.catalog_key({'id':'one'}, workspace),
+                      'implementation':manager.catalog_revision({'id':'one'}, workspace),
                       'probeCredentialMatches':not expected_token or probe_config.get('github_token')==expected_token}))
 else:
     config = load_config(workspace, home=home)
@@ -257,6 +258,7 @@ else:
     result = asyncio.run(check())
     print(json.dumps({**result, 'binding':captured['connectionKeys']['one'],
         'catalog':captured['keys']['one'],
+        'implementation':implementation_identity(home,row['module'],sources['one']),
         'promoted':os.environ.get('COPILOT_AGENT_TOKEN') == row['config'].get('github_token'),
         'effectiveCredentialMatches':not request.get('expectedToken') or os.environ.get('COPILOT_AGENT_TOKEN')==request['expectedToken']}))
 '''
@@ -413,7 +415,8 @@ def test_saved_binding_survives_separate_host_worker_processes(tmp_path, monkeyp
     assert worker['binding'] == host['binding']
     if module=='provider-github-copilot':
         assert worker['promoted'] is True  # Real apply_provider_environment path.
-    assert (worker['catalog'] == host['catalog']) is qualified
+    assert worker['catalog'] == host['catalog']
+    assert (worker['implementation'] == host['implementation']) is qualified
     changed_selection=process_identity(tmp_path,'worker',expected=host['binding'],
         change={'model':'new-default','default_model':'other-default'})
     assert changed_selection['verified'] is True
@@ -421,7 +424,8 @@ def test_saved_binding_survives_separate_host_worker_processes(tmp_path, monkeyp
     assert changed_selection['catalog']!=host['catalog']
     restarted_host=process_identity(tmp_path,'host')
     assert restarted_host['binding'] == host['binding']
-    assert (restarted_host['catalog'] == host['catalog']) is qualified
+    assert restarted_host['catalog'] == host['catalog']
+    assert (restarted_host['implementation'] == host['implementation']) is qualified
     for change in ({'change':{field:'synthetic-account-b'}},
                    {'change':{'base_url':'https://endpoint-b.invalid'}},
                    {'source':'git+https://fixture.invalid/provider@'+'b'*40}):

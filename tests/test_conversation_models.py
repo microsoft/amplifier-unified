@@ -64,7 +64,7 @@ async def test_catalog_discovery_does_not_hold_the_command_queue(app,monkeypatch
     await asyncio.gather(*app.management.conversation_catalog_requests.values())
 
 
-async def test_picker_reads_local_cache_until_explicit_refresh(app,monkeypatch):
+async def test_picker_never_probes_and_settings_refresh_owns_discovery(app,monkeypatch):
     import yaml
     from amplifier_web.host.config import write_private
     from amplifier_web.session_files import amplifier_home
@@ -83,6 +83,8 @@ async def test_picker_reads_local_cache_until_explicit_refresh(app,monkeypatch):
     await browse(app.management,session)
     assert calls == []
     await browse(app.management, session, refresh=True, instance='one')
+    assert calls == []
+    await app.management.command('providers.models', {'id':'one', 'workspace':session['workspace'], 'refresh':True})
     assert len(calls)==1
     def no_write(*args):raise AssertionError('Cache hits must not rewrite catalog files')
     monkeypatch.setattr(app.management.provider_catalog,'put',no_write)
@@ -150,12 +152,12 @@ async def test_inflight_catalog_keeps_new_revision_and_refresh_demand(app,monkey
     await request_browse(app.management,session,refresh=True)
     finish.set()
     await asyncio.wait_for(asyncio.gather(*app.management.conversation_catalog_requests.values()),2)
-    assert calls==[(0,False),(1,True)]
+    assert calls==[(0,False),(1,False)]
     result=app.state['runtimeControl'][session['id']]['configuration.catalog']
     assert result['configurationRevision']==1 and result['providers']==[{'id':'1'}]
 
 
-async def test_pending_refresh_targets_survive_other_refresh_and_browse(app, monkeypatch):
+async def test_repeated_browsing_coalesces_even_with_obsolete_refresh_arguments(app, monkeypatch):
     from amplifier_web import conversation_models
     entered,release=asyncio.Event(),asyncio.Event();calls=[]
     async def held(management,session,*,refresh=False,instance=None):
@@ -171,7 +173,7 @@ async def test_pending_refresh_targets_survive_other_refresh_and_browse(app, mon
     await request_browse(app.management,app._session(),refresh=True,instance='one')
     release.set()
     await asyncio.gather(*app.management.conversation_catalog_requests.values())
-    assert calls==[(False,None),(True,'one'),(True,'two')]
+    assert calls==[(False,None)]
 
 
 async def test_unpinned_display_and_refresh_never_prepare_bundle_defaults(app, monkeypatch):
@@ -251,3 +253,61 @@ async def test_unreadable_old_cost_receipt_does_not_block_picker(app, monkeypatc
     await browse(app.management, session)
     assert app.state['runtimeControl'][session['id']]['configuration.catalog']['phase'] == 'ready'
     assert observation({'usage': 12, 'promptCostBasis': []}) == {}
+
+
+async def test_stop_during_browse_observes_latest_stop_without_waking_chat(app,monkeypatch):
+    from amplifier_web import draft_defaults
+    entered,release=asyncio.Event(),asyncio.Event();calls=[]
+    async def resolve(*args,**kwargs):
+        calls.append(1)
+        if len(calls)==1:
+            entered.set();await release.wait()
+        return {'providers':[],'catalogs':{}}
+    monkeypatch.setattr(draft_defaults,'resolve_defaults',resolve)
+    session=app._session()
+    await request_browse(app.management,session)
+    await asyncio.wait_for(entered.wait(),1)
+    session.update(status='stopped',interruptionRevision=2)
+    await request_browse(app.management,session)
+    release.set()
+    await asyncio.gather(*app.management.conversation_catalog_requests.values())
+    assert calls==[1,1]
+    assert app.state['runtimeControl'][session['id']]['configuration.catalog']['phase']=='ready'
+    assert session['status']=='stopped' and session['interruptionRevision']==2 and app.runtime is None
+
+
+@pytest.mark.parametrize('previous_catalog',['absent','stale','current'])
+async def test_browse_failure_identifies_current_settings_and_can_retry(app,monkeypatch,previous_catalog):
+    from amplifier_web import draft_defaults
+    attempts=[]
+    async def resolve(*args,**kwargs):
+        assert kwargs['cache_only'] and not kwargs['refresh']
+        attempts.append(1)
+        if len(attempts)==1:
+            raise OSError('configuration unavailable')
+        return {'providers':[],'catalogs':{}}
+    monkeypatch.setattr(draft_defaults,'resolve_defaults',resolve)
+    session=app._session()
+    session.update(status='stopped',interruptionRevision=2,nextMessageRevision=3,
+                   selection={'instance':'openai','model':'gpt-6.1-sol'})
+    app.state['configurationRevision']=4
+    if previous_catalog!='absent':
+        app.state.setdefault('runtimeControl',{})[session['id']]={'configuration.catalog':{
+            'phase':'ready','configurationRevision':4 if previous_catalog=='current' else 3,
+            'nextMessageRevision':3 if previous_catalog=='current' else 2,
+            'providers':[{'id':'openai','sharedCatalogKey':'old-account'}]}}
+    await request_browse(app.management,session)
+    await asyncio.gather(*app.management.conversation_catalog_requests.values())
+    failed=app.state['runtimeControl'][session['id']]['configuration.catalog']
+    assert failed['phase']=='error'
+    assert failed['configurationRevision']==4 and failed['nextMessageRevision']==3
+    if previous_catalog=='current':
+        assert failed['providers']==[{'id':'openai','sharedCatalogKey':'old-account'}]
+    else:
+        assert 'providers' not in failed  # A failed read does not establish an empty roster.
+    assert session['selection']=={'instance':'openai','model':'gpt-6.1-sol'}
+    await request_browse(app.management,session)
+    await asyncio.gather(*app.management.conversation_catalog_requests.values())
+    resolved=app.state['runtimeControl'][session['id']]['configuration.catalog']
+    assert resolved['phase']=='ready' and resolved['providers']==[] and 'error' not in resolved
+    assert session['status']=='stopped' and session['interruptionRevision']==2 and app.runtime is None

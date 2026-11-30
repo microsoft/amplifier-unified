@@ -45,7 +45,7 @@ async def configure(app,monkeypatch):
     return manager,row
 
 
-async def test_settings_models_and_metadata_are_reused_by_mounted_controls(app,monkeypatch):
+async def test_settings_catalog_and_explicit_mounted_inspection_keep_their_owners(app,monkeypatch):
     manager,row=await configure(app,monkeypatch)
     probes=[]
     async def probe(self,action,args,workspace):
@@ -57,52 +57,57 @@ async def test_settings_models_and_metadata_are_reused_by_mounted_controls(app,m
     await manager.perform('providers.schema',{'id':'setup-name','workspace':app.default_workspace})
     sid=app.state['selectedSessionId']
     await app.management.command('runtime.control',{'sessionId':sid,'operation':'configuration.providerModels','args':{'instance':row['id']}},'read')
-    assert app.runtime.calls=={}
+    assert app.runtime.calls=={row['id']:1}
     assert probes==['providers.models']
-    assert app.state['runtimeControl'][sid]['configuration.providerModels']['models']==[{'id':'setup-model'}]
+    assert app.state['runtimeControl'][sid]['configuration.providerModels']['models']==[{'id':'mounted-model'}]
+    assert app.management.provider_catalog.peek(model_key(row['sharedCatalogKey']))['models']==[{'id':'setup-model'}]
     assert 'modelCatalogs' not in app.state['runtimeControl'][sid]
 
 
 @pytest.mark.parametrize('source', ['configured', 'static', 'simulated'])
-async def test_mounted_publication_keeps_origin_on_ready_empty_and_failure(app,monkeypatch,source):
+async def test_mounted_query_never_overwrites_service_inventory(app,monkeypatch,source):
     manager,row=await configure(app,monkeypatch)
     sid=app.state['selectedSessionId']
+    key=model_key(row['sharedCatalogKey'])
+    app.management.provider_catalog.put(key, {'models':[{'id':'current-service-model'}],
+        'modelsSupported':True,'modelsProvenance':'provider-api'}, revision='current-implementation')
+    before=app.management.provider_catalog.entry(key)
     mode=['ready']
     async def control(session_id,operation,args):
         if operation=='configuration.providers':
             return {'providers':[row],'catalogRevision':'first'}
         if mode[0]=='error':raise ValueError('refresh failure')
-        return {'models':[] if mode[0]=='empty' else [{'id':'Local/Alias'}],
+        return {'models':[] if mode[0]=='empty' else [{'id':'Old/Worker'}],
                 'modelsSupported':True,'modelsProvenance':source}
     monkeypatch.setattr(app.runtime,'control',control)
-    await app.management.runtime_models(sid,row,'first')
-    key=model_key(row['sharedCatalogKey'])
-    before=app.management.provider_catalog.entry(key)
-    assert before['provenance']==source and not before['stale']
+    result=await app.management.runtime_models(sid,row,'first',refresh=True)
+    assert result['modelsProvenance']==source and result['models']==[{'id':'Old/Worker'}]
     mode[0]='error'
     with pytest.raises(ValueError):
         await app.management.runtime_models(sid,row,'first',refresh=True)
-    failed=app.management.provider_catalog.entry(key)
-    assert failed['provenance']==source and failed['stale'] and failed['phase']=='error'
-    assert failed['loadedAt']==before['loadedAt'] and failed['models']==before['models']
     mode[0]='empty'
-    await app.management.runtime_models(sid,row,'first',refresh=True)
-    empty=app.management.provider_catalog.entry(key)
-    assert empty['provenance']==source and empty['models']==[] and not empty['stale']
+    assert (await app.management.runtime_models(sid,row,'first',refresh=True))['models']==[]
+    assert app.management.provider_catalog.entry(key)==before
+    assert app.management.provider_catalog.revision(key)=='current-implementation'
 
 
-async def test_runtime_refresh_updates_shared_models_and_schema(app,monkeypatch):
+async def test_runtime_inspection_does_not_replace_configured_discovery(app,monkeypatch):
     manager,row=await configure(app,monkeypatch)
-    async def unexpected(*args):raise AssertionError('Equivalent catalog must reuse mounted result')
-    monkeypatch.setattr(SetupManager,'probe',unexpected)
+    probes=[]
+    async def probe(*args):
+        probes.append('configured')
+        return {'models':[{'id':'configured-model'}], 'providerMetadata':{
+            'module':'provider-openai','info':row['info'],'configSchema':row['configSchema']}}
+    monkeypatch.setattr(SetupManager,'probe',probe)
     sid=app.state['selectedSessionId']
     await app.management.runtime_models(sid,row,'first')
     result=await manager.perform('providers.models',{'id':'setup-name','workspace':app.default_workspace})
-    assert result['models']==[{'id':'mounted-model'}] and result['modelsProviderId']=='setup-name'
+    assert result['models']==[{'id':'configured-model'}] and result['modelsProviderId']=='setup-name'
+    assert probes==['configured']
     assert (await manager.perform('providers.schema',{'id':'setup-name','workspace':app.default_workspace}))['providerMetadata']['info']==row['info']
     await app.management.command('runtime.control',{'sessionId':sid,'operation':'configuration.providerModels','args':{'instance':row['id'],'refresh':True}},'refresh')
     assert app.runtime.calls=={row['id']:2}
-    assert app.management.provider_catalog.fresh(model_key(row['sharedCatalogKey']))
+    assert app.management.provider_catalog.peek(model_key(row['sharedCatalogKey']))['models']==[{'id':'configured-model'}]
 
 
 @pytest.mark.parametrize('source', ['configured', 'static', 'simulated', 'provider-api'])
@@ -141,7 +146,7 @@ async def test_mounted_listing_origin_and_connection_test_are_distinct(tmp_path,
     finally:await controls.close()
 
 
-async def test_explicit_mounted_reads_reuse_only_the_requested_catalog(app):
+async def test_explicit_mounted_reads_do_not_populate_shared_cache(app):
     now=[1000]
     cache=ProviderCatalog(ttl=10,clock=lambda:now[0])
     app.management.provider_catalog=cache
@@ -150,10 +155,11 @@ async def test_explicit_mounted_reads_reuse_only_the_requested_catalog(app):
     await app.management.runtime_models(sid,rows[0],'first')
     assert app.runtime.calls=={'0':1}
     await app.management.runtime_models(sid,rows[0],'first')
-    assert app.runtime.calls=={'0':1}
+    assert app.runtime.calls=={'0':2}
     now[0]+=11
     await app.management.runtime_models(sid,rows[0],'first')
-    assert app.runtime.calls=={'0':2}
+    assert app.runtime.calls=={'0':3}
+    assert not cache.saved
 
 
 async def test_old_mount_completion_cannot_replace_new_mount_catalog(app):
@@ -167,7 +173,8 @@ async def test_old_mount_completion_cannot_replace_new_mount_catalog(app):
     await entered.wait()
     await app.management.runtime_models(sid,{'id':'new','catalogKey':'new'},'new')
     finish.set();await old
-    assert app.management.provider_catalog.peek(('mounted','new'))['models']==[{'id':'mounted-model'}]
+    assert app.management.provider_catalog.peek(('mounted','new')) is None
+    assert app.management.provider_catalog.peek(('mounted','old')) is None
     assert 'modelCatalogs' not in app.state.get('runtimeControl',{}).get(sid,{})
 
 
@@ -231,10 +238,14 @@ async def test_worker_advertises_digest_for_actual_mounted_config(tmp_path,monke
     assert manager.catalog_key({'id':'setup'},str(tmp_path))!=previous
     monkeypatch.setenv('OPENAI_API_KEY','fixture-secret')
     (home/'updates').mkdir(parents=True,exist_ok=True)
+    from amplifier_web.runtime_environment import receipt_directory
+    new_receipt=receipt_directory(home,'1'*32);new_receipt.mkdir(parents=True)
+    for path in receipt.iterdir():
+        (new_receipt/path.name).write_bytes(path.read_bytes())
     (home/'updates/active.json').write_text('{"current":"11111111111111111111111111111111"}')
     upgraded=await controls.perform('configuration.providers')
-    assert 'sharedCatalogKey' not in upgraded['providers'][0]
-    assert manager.catalog_key({'id':'setup'},str(tmp_path))!=previous
+    assert upgraded['providers'][0]['sharedCatalogKey']==previous
+    assert manager.catalog_key({'id':'setup'},str(tmp_path))==previous
     await controls.close()
 
 
@@ -263,15 +274,32 @@ async def test_delayed_models_reject_changed_identity_with_same_revision(app):
     assert 'configuration.providerModels' not in app.state.get('runtimeControl',{}).get(sid,{})
 
 
-async def test_persistent_catalog_is_invalidated_by_runtime_receipt_change(tmp_path):
+async def test_provider_revision_refresh_preserves_connection_identity_and_retained_list(tmp_path):
+    from amplifier_web.provider_catalog import implementation_identity
     home=tmp_path/'app';cache=ProviderCatalog(home/'catalog.json')
-    identity=configuration_key(tmp_path,'provider-fixture',{},'same-branch',home=home)
-    await cache.get(model_key(identity),lambda:asyncio.sleep(0,result={'models':[{'id':'old'}]}))
     receipt=home/'updates/baseline-runtime';receipt.mkdir(parents=True)
-    (receipt/'runtime-installed.json').write_text('{"provider-fixture":"new-commit"}')
-    newer=configuration_key(tmp_path,'provider-fixture',{},'same-branch',home=home)
+    path=receipt/'runtime-installed.json'
+    rows=[{'name':'amplifier-module-provider-fixture','version':'1'}, {'name':'amplifier-module-context-managed','version':'1'}]
+    path.write_text(json.dumps(rows))
+    identity=configuration_key(tmp_path,'provider-fixture',{},None,home=home)
+    revision=implementation_identity(home,'provider-fixture',None)
+    calls=[]
+    async def load():
+        calls.append(1)
+        return {'models':[{'id':'model'}]}
+    await cache.get(model_key(identity),load,revision=revision)
+    rows[1]['version']='2';path.write_text(json.dumps(rows))
+    assert implementation_identity(home,'provider-fixture',None)==revision
     restarted=ProviderCatalog(home/'catalog.json')
-    assert newer!=identity and restarted.peek(model_key(newer)) is None
+    await restarted.get(model_key(identity),load,revision=revision)
+    assert calls==[1]
+    rows[0]['version']='2';path.write_text(json.dumps(rows))
+    new_revision=implementation_identity(home,'provider-fixture',None)
+    assert new_revision!=revision
+    assert configuration_key(tmp_path,'provider-fixture',{},None,home=home)==identity
+    assert restarted.entry(model_key(identity))['models']==[{'id':'model'}]
+    await restarted.get(model_key(identity),load,revision=new_revision)
+    assert calls==[1,1]
 
 
 async def test_rotated_credential_file_never_relabels_mounted_provider(tmp_path):
