@@ -696,19 +696,17 @@ closed consumer plan in the native WinExe. The publisher verifies the retained
 EXE, plan, source/compiler-input hashes and checksums against the same wheel.
 It publishes `AmplifierUnifiedSetup-<version>-windows-x64.exe`, its plan/build
 receipt and `WINDOWS_SHA256SUMS` through the existing single release owner.
-It also publishes the identical bytes as `AmplifierUnifiedSetup-windows-x64.exe`,
-so that one link always gives the current setup file:
-`https://github.com/microsoft/amplifier-unified/releases/latest/download/AmplifierUnifiedSetup-windows-x64.exe`.
-That file is a copy, not another build: it embeds exactly its own release's
-plan, the publisher refuses a copy whose bytes differ, and the checksum file
-lists both names. A release that is not marked latest (a repair of an older
-line) does not move the link. The link depends on one rule: only the
-application publisher marks a release as latest. Component releases in this
-repository (`scripts/scheduling_release.py`) publish with `make_latest=false`;
-a component release marked latest would break the link, because it carries no
-setup file. The link gives the current file at download
-time; a file that a person saved earlier still installs its own release, and
-the installed app then updates itself.
+It also publishes the identical bytes as `AmplifierUnifiedSetup-windows-x64.exe`
+within that version's release. The global alias
+`https://github.com/microsoft/amplifier-unified/releases/latest/download/AmplifierUnifiedSetup-windows-x64.exe`
+remains on the complete bridge release for older updaters. Independent Windows
+releases do not move it. Ordinary downloads use the exact versioned Setup link in
+[installer downloads](../INSTALL.md#downloads), after that target is qualified and public.
+Both names are copies of the same build: the publisher verifies equal bytes and
+lists both in the checksum file. Only the application publisher owns the global
+latest selection; independent application/platform and component releases preserve
+that selection. A saved Setup file still installs its own release. The installed
+app's ordinary updater selects later qualified delivery for its target.
 
 Weighed and not done: a version-independent setup file that reads the latest
 release plan at run time. Its bytes would stay the same across releases, which

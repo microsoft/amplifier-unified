@@ -4,9 +4,9 @@ This guide covers manual installation and making Unified available on a LAN or T
 
 ## Manual installation
 
-The [README installer](../README.md#install) is the recommended path and selects
-the current stable release. Use the following instructions when you want to
-manage prerequisites and package installation yourself. These versioned examples
+The [installer downloads](INSTALL.md#downloads) list the ready release for each
+platform. Use the following instructions when you want to manage prerequisites
+and package installation yourself. These versioned examples
 pin `v0.20.101`; choose another published release tag deliberately when needed.
 
 Install [uv](https://docs.astral.sh/uv/) and Git, then select Python **3.13**
