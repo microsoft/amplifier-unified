@@ -167,6 +167,66 @@ def test_baseline_workflow_retains_separate_source_scan_and_diagnostics():
     assert any('host-acceptance/baseline-verification/evidence' in row.get('with', {}).get('path', '') for row in steps)
 
 
+def test_host_candidate_baseline_uses_existing_later_scan_owner(tmp_path, monkeypatch):
+    """The producer composes original baseline proof before launching its subject."""
+    import re
+    import sys
+    from types import SimpleNamespace
+
+    workflow = yaml.load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text(),
+                         Loader=yaml.BaseLoader)
+    fields = ('windows_baseline_scan_run_id', 'windows_baseline_scan_receipt_sha256')
+    assert len(workflow['on']['workflow_dispatch']['inputs']) <= 10
+    for trigger in ('workflow_dispatch', 'workflow_call'):
+        for field in fields:
+            assert workflow['on'][trigger]['inputs'][field]['type'] == 'string'
+    steps = next(job['steps'] for job in workflow['jobs'].values()
+                 if any(step.get('name') == 'Exercise native Windows installation and owned scheduled host'
+                        for step in job.get('steps', [])))
+    validation = next(step for step in steps if step.get('name') == 'Validate explicit later baseline scan selection')
+    scan = next(step for step in steps if step.get('with', {}).get('run-id') == '${{ inputs.windows_baseline_scan_run_id }}')
+    baseline = next(step for step in steps if step.get('with', {}).get('run-id') == '${{ inputs.windows_baseline_run_id }}')
+    assert steps.index(validation) < min(steps.index(scan), steps.index(baseline))
+    assert '$env:BASELINE_SCAN_RUN -or $env:BASELINE_SCAN_SHA256' in validation['run']
+    for field in ('BASELINE_RUN_ID', 'BASELINE_SCAN_RUN', 'BASELINE_SCAN_SHA256'):
+        assert f'$env:{field} -cnotmatch' in validation['run']
+    assert scan['with']['name'] == 'windows-host-acceptance'
+    assert scan['with']['path'] == '${{ runner.temp }}/selected-baseline-scan'
+    checkout = next(step for step in steps if step.get('with', {}).get('path') == 'retained-baseline-producer')
+    assert checkout['with']['ref'] == '${{ steps.baseline.outputs.source }}'
+    install = next(step for step in steps if step.get('name') == 'Exercise native Windows installation and owned scheduled host')
+    assert steps.index(checkout) < steps.index(install) and steps.index(scan) < steps.index(install)
+    for field, environment in zip(fields, ('BASELINE_SCAN_RUN', 'BASELINE_SCAN_SHA256')):
+        assert install['env'][environment] == '${{ inputs.' + field + ' }}'
+    code = re.search(r"@'\n(.*?)\n\s*'@\s*\|", install['run'], re.S).group(1)
+    calls = []
+    def qualify(*args, **kwargs):
+        calls.append((args, kwargs))
+        return args[2] / 'later-scan-verified-producer', {}, {'laterStatus': 'clean'}
+    monkeypatch.setitem(sys.modules, 'windows_packaged_artifact_native', SimpleNamespace(qualify_baseline=qualify))
+    monkeypatch.setattr(sys, 'path', list(sys.path))
+    workspace, temporary = tmp_path / 'source', tmp_path / 'runner'
+    monkeypatch.setenv('GITHUB_WORKSPACE', str(workspace))
+    monkeypatch.setenv('RUNNER_TEMP', str(temporary))
+    monkeypatch.setenv('BASELINE_SCAN_RUN', '123456')
+    monkeypatch.setenv('BASELINE_SCAN_SHA256', 'd' * 64)
+    exec(compile(code, '<producer baseline selection>', 'exec'), {})
+    assert calls == [((temporary / 'windows-baseline', workspace / 'retained-baseline-producer',
+                      temporary / 'native-consumer/baseline-verification'), {
+                          'later_receipt': temporary / 'selected-baseline-scan/evidence/windows-defender-scan.json',
+                          'later_sha256': 'd' * 64, 'later_run_id': '123456'})]
+    # Only the explicit later-scan branch forwards the composed producer and
+    # current verifier; the original artifact/source remain separate inputs.
+    branch = install['run'].split('if ($env:BASELINE_SCAN_RUN) {', 1)[1].split(
+        '& $controller -B -I tests/fixtures/windows_packaged_host_native.py', 1)[0]
+    assert 'if ($LASTEXITCODE -ne 0)' in branch
+    assert "'--baseline-producer'" in branch and "'--baseline-current-verifier'" in branch
+    assert install['run'].count("'--baseline-current-verifier'") == 1
+    assert 'baseline-verification/later-scan-verified-producer' in branch
+    assert any('native-consumer/baseline-verification/evidence' in step.get('with', {}).get('path', '')
+               for step in steps)
+
+
 @pytest.mark.parametrize('outcome', ['success', 'key-error', 'cancelled', 'diagnostic-write-failed'])
 def test_installed_refresh_diagnostics_preserve_original_outcome_and_restore_owner(tmp_path, outcome):
     import asyncio

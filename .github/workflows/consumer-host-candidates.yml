@@ -25,6 +25,14 @@ on:
         description: Optional earlier Windows x64 candidate run for actual installed update/rollback qualification
         type: string
         required: false
+      windows_baseline_scan_run_id:
+        description: Optional later successful scan-only run of the unchanged baseline
+        type: string
+        required: false
+      windows_baseline_scan_receipt_sha256:
+        description: Exact SHA256 of that baseline's later clean scan receipt
+        type: string
+        required: false
       windows_wheel_cache_run_id:
         description: Optional original windows-local-dependencies artifact for hash-matched wheel reuse
         type: string
@@ -44,6 +52,12 @@ on:
         type: string
         default: all
       windows_baseline_run_id:
+        type: string
+        default: ''
+      windows_baseline_scan_run_id:
+        type: string
+        default: ''
+      windows_baseline_scan_receipt_sha256:
         type: string
         default: ''
       windows_wheel_cache_run_id:
@@ -278,6 +292,24 @@ jobs:
         if: matrix.target == 'windows-x86_64'
         shell: pwsh
         run: pwsh -NoProfile -File tests/fixtures/wsl_capability.ps1 -Output (Join-Path $env:RUNNER_TEMP 'wsl-capabilities.json')
+      - name: Validate explicit later baseline scan selection
+        if: matrix.target == 'windows-x86_64'
+        shell: pwsh
+        env:
+          BASELINE_RUN_ID: ${{ inputs.windows_baseline_run_id }}
+          BASELINE_SCAN_RUN: ${{ inputs.windows_baseline_scan_run_id }}
+          BASELINE_SCAN_SHA256: ${{ inputs.windows_baseline_scan_receipt_sha256 }}
+        run: |
+          if ($env:BASELINE_SCAN_RUN -or $env:BASELINE_SCAN_SHA256) {
+            if ($env:BASELINE_RUN_ID -cnotmatch '^[1-9][0-9]*$' -or $env:BASELINE_SCAN_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:BASELINE_SCAN_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Select the exact baseline run, later scan run and receipt hash.' }
+          }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: matrix.target == 'windows-x86_64' && inputs.windows_baseline_scan_run_id != ''
+        with:
+          name: windows-host-acceptance
+          path: ${{ runner.temp }}/selected-baseline-scan
+          run-id: ${{ inputs.windows_baseline_scan_run_id }}
+          github-token: ${{ github.token }}
       - name: Acquire the exact earlier Windows candidate for a fresh baseline trial
         if: matrix.target == 'windows-x86_64' && inputs.windows_baseline_run_id != ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -360,6 +392,8 @@ jobs:
         shell: pwsh
         env:
           BASELINE_RUN_ID: ${{ inputs.windows_baseline_run_id }}
+          BASELINE_SCAN_RUN: ${{ inputs.windows_baseline_scan_run_id }}
+          BASELINE_SCAN_SHA256: ${{ inputs.windows_baseline_scan_receipt_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP 'native-consumer'
@@ -367,6 +401,22 @@ jobs:
           $controller = Join-Path $root 'host/python/python.exe'
           $baseline = @()
           if ($env:BASELINE_RUN_ID) { $baseline = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'windows-baseline'), '--baseline-producer-source', (Join-Path $env:GITHUB_WORKSPACE 'retained-baseline-producer')) }
+          if ($env:BASELINE_SCAN_RUN) {
+            @'
+          import os, sys
+          from pathlib import Path
+          source = Path(os.environ['GITHUB_WORKSPACE'])
+          temp = Path(os.environ['RUNNER_TEMP'])
+          sys.path.insert(0, str(source / 'tests/fixtures'))
+          from windows_packaged_artifact_native import qualify_baseline
+          qualify_baseline(temp / 'windows-baseline', source / 'retained-baseline-producer',
+              temp / 'native-consumer/baseline-verification',
+              later_receipt=temp / 'selected-baseline-scan/evidence/windows-defender-scan.json',
+              later_sha256=os.environ['BASELINE_SCAN_SHA256'], later_run_id=os.environ['BASELINE_SCAN_RUN'])
+          '@ | & $controller -B -I -
+            if ($LASTEXITCODE -ne 0) { throw 'The selected unchanged baseline did not qualify under its later exact scan.' }
+            $baseline += @('--baseline-producer', (Join-Path $root 'baseline-verification/later-scan-verified-producer'), '--baseline-current-verifier')
+          }
           & $controller -B -I tests/fixtures/windows_packaged_host_native.py --archive $candidate.archive --archive-sha256 $candidate.sha256 --manifest-sha256 $candidate.manifestSha256 --producer (Join-Path $root 'windows-setup') --output (Join-Path $root 'native-install-evidence') @baseline
           if ($LASTEXITCODE -ne 0) { throw 'Native packaged host acceptance failed; inspect exact cleanup and result receipts.' }
       - name: Qualify existing classic Setup and retained worker without package-network access
@@ -425,6 +475,7 @@ jobs:
             ${{ runner.temp }}/native-consumer/first-chat/first-chat-result.json
             ${{ runner.temp }}/native-consumer/first-chat/payload-before.json
             ${{ runner.temp }}/native-consumer/first-chat/payload-after.json
+            ${{ runner.temp }}/native-consumer/baseline-verification/evidence
             ${{ runner.temp }}/native-consumer/native-install-evidence
             ${{ runner.temp }}/native-consumer/legacy-install-evidence
           if-no-files-found: warn
