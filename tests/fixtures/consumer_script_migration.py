@@ -79,10 +79,12 @@ def confirm_script_stopped(run, label):
 
 def prepare_script_baseline(run, launcher, ownership, *, https=False):
     """Keep default script networking; optional HTTPS is a separate trial."""
-    # A brand-new script host has not created chat ownership storage yet. This
-    # explicitly owned fixture is about retaining a saved chat, not discovery
-    # of an unused script installation with missing folders.
-    ownership.mkdir(mode=0o700, parents=True, exist_ok=False)
+    # The ordinary service or native session writer owns this folder. Startup
+    # may already have created it; a missing folder is created by the saved-chat
+    # seed below, never by changing existing ownership or permissions here.
+    if os.path.lexists(ownership):
+        from amplifier_web.consumer_setup_discovery import _directory
+        _directory(ownership)
     if not https:
         return {"kind": "seeded-existing-chat", "network": "unchanged default loopback HTTP",
                 "ownership": str(ownership), "emptyScriptDiscovery": "Not exercised"}
