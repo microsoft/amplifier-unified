@@ -95,3 +95,14 @@ def test_supplement_never_overwrites_base_bytes(tmp_path):
     with pytest.raises(ValueError,match='replace different'):
         retained.merge_files(source,dest)
     assert (dest/'backend.whl').read_bytes()==b'old'
+
+
+def test_windows_git_checkout_preserves_hash_bound_original_bytes(tmp_path):
+    import subprocess
+    root=Path(__file__).resolve().parents[1]
+    files=subprocess.check_output(['git','ls-files','tests/fixtures/retained_windows_runtime'],cwd=root,text=True).splitlines()
+    subprocess.run(['git','-c','core.autocrlf=true','checkout-index','--prefix',str(tmp_path)+'/', '--stdin'],
+                   cwd=root,input='\n'.join(files)+'\n',text=True,check=True)
+    for name in files:
+        assert (tmp_path/name).read_bytes()==(root/name).read_bytes(), name
+    retained.read_fixture(tmp_path/'tests/fixtures/retained_windows_runtime')

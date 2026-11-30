@@ -127,3 +127,6 @@ package-lock.json source-context=locks
 /packaging/consumer/source-overrides.json source-context=configuration
 /packaging/consumer/lan-qualification.json source-context=evidence
 /packaging/consumer/python/** source-context=generated linguist-vendored=true linguist-generated=true -text -whitespace
+
+# Retained runtime input hashes bind exact original bytes on every checkout OS.
+/tests/fixtures/retained_windows_runtime/** -text
