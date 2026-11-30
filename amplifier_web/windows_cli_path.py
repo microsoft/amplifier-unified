@@ -38,6 +38,10 @@ from amplifier_web.app_updates import version_tuple
 
 home = Path(sys.argv[1])
 prefix = Path(sys.prefix)
+if (prefix.parent / 'bundle.json').is_file():
+    from amplifier_web.windows_consumer_payload import main
+    main(['--root', str(home.parent), '--', *sys.argv[2:]])
+    raise SystemExit(0)
 target = generations.active(home)
 if (target and target.get('bootstrap') == generations.bootstrap_identity(prefix)
         and version_tuple(__version__) <= version_tuple(target['version'])):
@@ -335,8 +339,9 @@ def _bootstrap(home):
 
 def ensure(home, *, setup=False):
     """Setup and task host starts bind commands; only setup re-adds after uninstall."""
+    from .windows_consumer_payload import bootstrap_python
     _best_effort(home, lambda folder: _ensure(
-        folder, _bootstrap(folder) / "Scripts/python.exe", setup=setup))
+        folder, bootstrap_python(_bootstrap(folder), folder), setup=setup))
 
 
 def remove(home):

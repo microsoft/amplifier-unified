@@ -47,7 +47,7 @@ def _set_response_headers(response: web.StreamResponse, request: web.Request) ->
     # document. Keep the login form same-origin without leaking referrers to
     # other sites; do not weaken the Origin check to accept opaque origins.
     response.headers["Referrer-Policy"] = "same-origin" if path in {"/login", "/devices", "/devices/pair"} or path.startswith('/connect') else "no-referrer"
-    response.headers["Cache-Control"] = "no-store" if path.startswith(("/api/", "/share/", "/devices", "/connect", "/instance-icon/")) or path in {"/login", "/manifest.webmanifest", "/oauth/mcp/callback", "/oauth/mcp/complete"} else "no-cache"
+    response.headers["Cache-Control"] = "no-store" if path.startswith(("/api/", "/share/", "/devices", "/connect", "/instance-icon/")) or path in {"/login", "/setup/connection", "/manifest.webmanifest", "/oauth/mcp/callback", "/oauth/mcp/complete"} else "no-cache"
     response.headers.setdefault("Content-Security-Policy", f"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; frame-src 'self' http: https:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' {sockets} https://api.openai.com wss://api.openai.com; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'")
     if path == "/login" and browser_entry.is_windows():
         response.headers["Content-Security-Policy"] = (
@@ -517,6 +517,14 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
                             headers={"Content-Disposition": 'attachment; filename="amplifier-unified-ca.crt"'})
 
     async def setup(request):
+        if (data_dir / "config/consumer-network.json").exists():
+            from .consumer_connection import export_connection, comparison_code
+            from .setup_page import render_consumer_setup_page
+            offer = await asyncio.to_thread(export_connection, data_dir)
+            route = app.get('consumer_tailscale')
+            return web.Response(text=render_consumer_setup_page(comparison_code(offer),
+                    tailscale=route.public() if route is not None else None), content_type="text/html",
+                headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"})
         certificate = ca_bytes(data_dir)
         from .tls import ca_fingerprint
         return web.Response(
@@ -528,6 +536,18 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
             content_type="text/html",
             headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"},
         )
+
+    async def consumer_connection_file(request):
+        from .consumer_connection import export_connection, encode
+        try:
+            offer = await asyncio.to_thread(export_connection, data_dir)
+        except (OSError, ValueError):
+            raise web.HTTPNotFound(text="Guided connection setup is unavailable for this installation.")
+        # The setup download is public; the API alias retains authentication.
+        # The canonical exporter bounds and validates certificate/installation
+        # material only. Neither route grants trust or browser sign-in authority.
+        return web.Response(body=encode(offer), content_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="Amplifier.amplifier-connection"'})
 
     async def events(request):
         from .browser_events import serve
@@ -723,6 +743,10 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     app.router.add_get(browser_entry.PASSWORD_PATH, browser_entry.password_page, allow_head=False)
     app.router.add_post(browser_entry.PASSWORD_PATH, browser_entry.password_page)
     app.router.add_get("/setup", setup)
+    # Nearby native setup can fetch public material without a browser session.
+    # Authentication still gates the separate API alias.
+    app.router.add_get("/setup/connection", consumer_connection_file, allow_head=False)
+    app.router.add_get("/api/consumer-connection", consumer_connection_file, allow_head=False)
     app.router.add_get("/api/ca", certificate)
     app.router.add_get("/ca.crt", certificate)
     app.router.add_get("/api/canvas/{identity}/download", canvas_download)

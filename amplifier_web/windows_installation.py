@@ -77,7 +77,7 @@ def saved_port(home):
     select again and overwrite that owner's addresses.
     """
     from .deployment import DEFAULT_SERVER, load_server_config
-    config = load_server_config(home)
+    config = load_server_config(home, create=False)
     port = config["port"]
     if (f"https://127.0.0.1:{port}" in config["public_origins"]
             or (port != DEFAULT_SERVER["port"] and config["tls"]["method"] == "ca")):
@@ -334,7 +334,7 @@ def _review_manually(root, urls, pin):
     return False
 
 
-async def prepare_background(root, launcher, environment, *, port=None, identity=None, progress=None):
+async def prepare_background(root, launcher, environment, *, port=None, identity=None, progress=None, network=None):
     """Prepare/start one owned logon host, or inspect/restart that exact host.
 
     A recorded task is never reconfigured or resynced by a shortcut click.
@@ -374,7 +374,12 @@ async def prepare_background(root, launcher, environment, *, port=None, identity
     preparation = None
     step("address")
     if spec is not None:
-        if (Path(spec.python).parent != launcher.parent
+        from .windows_consumer_payload import prefix as payload_prefix, read as payload_receipt
+        matching_launcher = Path(spec.python).parent == launcher.parent
+        if launcher == root / "bin/amplifier-unified.exe" and Path(spec.python).parent == payload_prefix(root):
+            payload_receipt(root)
+            matching_launcher = True
+        if (not matching_launcher
                 or Path(spec.workspace) != root / "workspace"):
             raise RuntimeError("The existing task belongs to another installed launcher.")
         if task.get("instances") == 0 and task.get("state") == 3:
@@ -405,6 +410,13 @@ async def prepare_background(root, launcher, environment, *, port=None, identity
             kind = await asyncio.to_thread(address_kind, known)
             if kind != "free":
                 raise AddressUnavailable(kind, known)
+        if network is not None and saved is None:
+            # Complete native setup owns the stable HTTPS/LAN identity before
+            # any legacy loopback defaults are written. Reopens preserve it.
+            if port is None:
+                port = await asyncio.to_thread(windows_ports.select)
+            await asyncio.to_thread(network, port)
+            saved = port
         if saved is None:
             await command("config", "set", "bind", "[127.0.0.1]")
         step("tls")

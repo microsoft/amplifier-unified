@@ -204,7 +204,7 @@ def test_workflow_consolidates_checks_without_sharing_publication_credentials():
     assert jobs['windows-consumer']['needs'] == 'prepare'
     assert jobs['windows-consumer']['permissions'] == {'contents': 'read'}
     assert jobs['release']['needs'] == ['prepare', 'windows-consumer']
-    assert jobs['release']['permissions'] == {'contents': 'write'}
+    assert jobs['release']['permissions'] == {'contents': 'write', 'actions': 'read'}
     steps = jobs['prepare']['steps']
     commands = '\n'.join(step.get('run', '') for step in steps)
     assert commands.count('uv sync --locked --group dev --group artifacts') == 1
@@ -2966,7 +2966,8 @@ def test_release_job_checks_the_windows_plan_after_its_download_and_before_publi
     assert len(check) == 1 and receipts < download < check[0] < publish
     step = steps[check[0]]
     # A selected source without the producer has no plan. With the producer, a missing plan is an error.
-    assert step['if'] == steps[download]['if'] == "hashFiles('scripts/windows_consumer_release.py') != ''"
+    assert step['if'] == steps[download]['if'] == (
+        "hashFiles('scripts/windows_consumer_release.py') != '' && needs.prepare.outputs.windows_complete != 'true'")
     assert steps[download]['with']['path'] == 'dist'
     assert step['run'] == ('python "$RUNNER_TEMP/release-tools/release_qualification.py" verify-consumer '
                            '--evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" '

@@ -1,0 +1,114 @@
+name: Scan retained full Windows installer
+on:
+  pull_request:
+    paths:
+      - .github/workflows/consumer-windows-desktop-scan.yml
+      - tests/fixtures/windows_consumer_definitions.py
+      - tests/test_windows_consumer_definition_refresh.py
+  workflow_dispatch:
+    inputs:
+      desktop_run_id:
+        description: Original successful full Windows composition run
+        type: string
+        required: true
+      desktop_source:
+        description: Exact workflow source of the selected composition run
+        type: string
+        required: true
+      minimum_signature:
+        description: Minimum four-part Defender definition version
+        type: string
+        required: true
+      selection_sha256:
+        description: Exact outer-installer selection digest from its original receipts
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  contracts:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - run: python -m pip install 'pytest==9.1.1' 'PyYAML==6.0.3'
+      - run: python -m pytest --noconftest tests/test_windows_consumer_definition_refresh.py -q
+  scan:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DESKTOP_RUN: ${{ inputs.desktop_run_id }}
+      DESKTOP_SOURCE: ${{ inputs.desktop_source }}
+      MINIMUM_SIGNATURE: ${{ inputs.minimum_signature }}
+      SELECTION_SHA256: ${{ inputs.selection_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Bind the original successful composition before downloading
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          @'
+          import json, os, re, subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from consumer_desktop_inputs import validate_run
+          run_id = os.environ['DESKTOP_RUN']
+          if not re.fullmatch('[1-9][0-9]*', run_id):
+              raise ValueError('Select an exact completed composition run')
+          run = json.loads(subprocess.check_output(['gh', 'api', 'repos/microsoft/amplifier-unified/actions/runs/' + run_id], text=True))
+          validate_run(run, repository='microsoft/amplifier-unified', source=os.environ['DESKTOP_SOURCE'])
+          if run['path'] != '.github/workflows/consumer-desktop-candidates.yml':
+              raise ValueError('The selected run is not the maintained composition owner')
+          '@ | python -B -
+          if ($LASTEXITCODE -ne 0) { throw 'Original composition identity was not established.' }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: consumer-desktop-windows-x86_64
+          path: original-desktop
+          run-id: ${{ inputs.desktop_run_id }}
+          github-token: ${{ github.token }}
+      - name: Refresh definitions and scan only the unchanged outer installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The original upload's common ancestor can include the runner's
+          # workspace prefix. Select one receipt, never guess or rewrite it.
+          $receipts = @(Get-ChildItem -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'original-desktop') -Filter 'desktop.json' -File -Recurse)
+          if ($receipts.Count -ne 1) { throw 'The selected artifact must contain one original composition receipt.' }
+          $composition = $receipts[0].FullName
+          $producer = Join-Path (Split-Path $composition) 'windows-setup'
+          $output = Join-Path $env:RUNNER_TEMP 'desktop-scan-evidence'
+          New-Item -ItemType Directory -Path $output -ErrorAction Stop | Out-Null
+          python -B -I scripts/scan_windows_consumer.py verify-desktop --producer $producer --composition $composition --receipt (Join-Path $producer 'windows-desktop-defender-scan.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Preserve the original unqualified installer result; no refresh or retry requested.' }
+          Copy-Item -LiteralPath (Join-Path $producer 'windows-desktop-defender-scan.json') -Destination (Join-Path $output 'original-windows-desktop-defender-scan.json')
+          Copy-Item -LiteralPath (Join-Path $producer 'installer.json') -Destination (Join-Path $output 'installer.json')
+          Copy-Item -LiteralPath $composition -Destination (Join-Path $output 'desktop.json')
+          python -B -I tests/fixtures/windows_consumer_definitions.py prepare --producer $producer --composition $composition --receipt (Join-Path $output 'defender-definition-refresh.json') --minimum-signature $env:MINIMUM_SIGNATURE --selection-sha256 $env:SELECTION_SHA256
+          if ($LASTEXITCODE -ne 0) { throw 'Definition readiness is unestablished; no scan or artifact execution requested.' }
+          python -B -I scripts/scan_windows_consumer.py scan-desktop --producer $producer --composition $composition --receipt (Join-Path $output 'windows-desktop-defender-scan.json')
+          if ($LASTEXITCODE -ne 0) { throw 'The unchanged outer installer did not receive a clean scan.' }
+          python -B -I tests/fixtures/windows_consumer_definitions.py verify-scan --producer $producer --composition $composition --receipt (Join-Path $output 'windows-desktop-defender-scan.json') --minimum-signature $env:MINIMUM_SIGNATURE --selection-sha256 $env:SELECTION_SHA256
+          if ($LASTEXITCODE -ne 0) { throw 'The actual scan did not meet the selected definition and artifact requirements.' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: windows-desktop-scan
+          path: ${{ runner.temp }}/desktop-scan-evidence
+          if-no-files-found: warn
+          retention-days: 7

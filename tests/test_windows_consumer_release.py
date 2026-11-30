@@ -1,4 +1,5 @@
 """Consumer build/publication binding controls; native compilation is separate."""
+import ast
 import copy
 import hashlib
 import importlib.util
@@ -8,6 +9,7 @@ import sys
 import zipfile
 
 import pytest
+from test_windows_consumer_scan import compiler_fixture
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -45,7 +47,7 @@ def built(tmp_path, monkeypatch):
               "planSha256": release.sha(directory / release.PLAN),
               "exe": {"name": exe.name, "sha256": release.sha(exe), "bytes": exe.stat().st_size},
               "buildInputs": {n: {"sha256": sha(v), "bytes": len(v)} for n, v in inputs.items()},
-              "installedPayloadVerified": True, "signed": False, "publicAcceptance": False}
+              "installedPayloadVerified": True, "compiler": compiler_fixture(), "signed": False, "publicAcceptance": False}
     def save_report():
         (directory / release.REPORT).write_text(json.dumps(report))
         assets = [exe, directory / release.STABLE, directory / release.PLAN, directory / release.REPORT]
@@ -122,7 +124,12 @@ def test_only_the_application_release_can_become_latest():
     upload = application.index('run("gh", "release", "upload", tag')
     publish = application.index('"--draft=false", "--latest=" + str(not newer).lower()')
     assert application.index('"--verify-tag", "--draft"') < upload < publish
-    assert "*windows]" in application[application.rindex("assets = [", 0, upload):upload]
+    assignment = ast.parse(application[application.rindex("assets = [", 0, upload):upload].strip()).body[0]
+    assert isinstance(assignment, ast.Assign) and isinstance(assignment.value, ast.List)
+    # Windows setup remains in the draft upload even when other platform
+    # payloads follow it. Its position at the end of the list is not a contract.
+    assert any(isinstance(item, ast.Starred) and isinstance(item.value, ast.Name)
+               and item.value.id == "windows" for item in assignment.value.elts)
 
 
 def test_producer_is_build_only_no_target_compiler_or_trust_mutation():

@@ -113,6 +113,40 @@ def consumer_plan():
                 "delivery": {key: artifact[key] for key in ("url", "sha256")}}]}
 
 
+def complete_plan():
+    return {"schema": 2, "kind": "windows-consumer-packaged", "source": "b" * 40, "version": "1.2.3",
+            "bytes": 1024, "delivery": {"url": "https://github.com/microsoft/amplifier-unified/releases/download/v1.2.3/amplifier-unified-1.2.3-windows-x86_64.zip",
+                "sha256": "a" * 64, "manifestSha256": "c" * 64, "target": "windows-x86_64"}}
+
+
+def test_complete_plan_binds_archive_and_command_at_native_build_boundary(tmp_path):
+    import base64
+    plan = complete_plan()
+    with pytest.raises(ValueError, match="Compile"):
+        builder.sources(SCRIPTS, consumer=plan)
+    command = b"MZ fixture native command, never executed"
+    report = builder.prepare(SCRIPTS, tmp_path / "complete", consumer=plan, command=command)
+    pins = (tmp_path / "complete/NativePins.cs").read_text()
+    assert base64.b64encode(builder.consumer_plan(plan)).decode() in pins
+    assert base64.b64encode(command).decode() in pins
+    assert report["consumerNativeAcceptance"] is False and report["signed"] is False
+
+
+@pytest.mark.parametrize("change", ["schema", "source", "version", "url", "target", "hash", "size", "extra"])
+def test_complete_native_plan_refuses_unbound_inputs(change):
+    plan = complete_plan()
+    if change == "schema": plan["schema"] = True
+    elif change == "source": plan["source"] = "main"
+    elif change == "version": plan["version"] = "2.0.0"
+    elif change == "url": plan["delivery"]["url"] = "https://files.pythonhosted.org/host.zip"
+    elif change == "target": plan["delivery"]["target"] = "darwin-x86_64"
+    elif change == "hash": plan["delivery"]["manifestSha256"] = "not a digest"
+    elif change == "size": plan["bytes"] = True
+    else: plan["command"] = "arbitrary executable"
+    with pytest.raises(ValueError):
+        builder.consumer_plan(plan)
+
+
 def test_consumer_no_argument_plan_is_embedded_at_build_not_a_moving_download(tmp_path):
     import base64
     plan = consumer_plan()

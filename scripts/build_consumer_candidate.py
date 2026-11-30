@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Assemble native host candidates from the ordinary release's exact app inputs.
+
+The input wheel and qualified host graph are produced by the existing release
+owner. This build-only coordinator freezes profile sources once, then reuses
+the maintained collector, wheel materializer, private-Python builder and archive
+sealer. It does not publish, install a service or claim consumer qualification.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+sys.path.insert(1, str(ROOT))
+from collect_consumer_inputs import freeze_sources, git_spec, prepare_project
+from materialize_consumer_inputs import build_environment, materialize
+from package_consumer_archive import seal
+from package_consumer_host import application_source, build, digest, native_target, read_wheel
+
+
+def qualified_host_inputs(folder):
+    from amplifier_web.app_component_graph import digest as graph_digest, requirements, validate_graph
+    folder = Path(folder)
+    report = json.loads((folder / 'resolution.json').read_bytes())
+    graph = report.get('resolved')
+    if (report.get('ok') is not True or validate_graph(graph) != graph
+            or graph_digest(graph) != report.get('graphSha256')
+            or requirements(graph) != (folder / 'qualified-overrides.txt').read_text()):
+        raise ValueError('Host build inputs do not match the ordinary qualified dependency graph')
+    return graph
+
+
+def collector_overrides(lock, graph):
+    """Keep worker-only Git sources exact while honoring the qualified host."""
+    from amplifier_web.app_component_graph import requirements
+    selected = {}
+    for package in tomllib.loads(Path(lock).read_text())['package']:
+        if 'git' not in package.get('source', {}):
+            continue
+        spec = git_spec(package['source']['git'])
+        row = {'name': package['name'], 'version': package['version'],
+               'url': spec['url'], 'revision': spec['revision']}
+        if spec['subdirectory']:
+            row['subdirectory'] = spec['subdirectory']
+        if row['name'] in selected and selected[row['name']] != row:
+            raise ValueError('Seed lock has ambiguous native Git selections')
+        selected[row['name']] = row
+    selected.update({row['name']: row for row in graph})
+    return requirements([selected[name] for name in sorted(selected)])
+
+
+def collector_project(wheel, graph, *, seed_lock=None):
+    """Use the normal worker declaration, retaining its non-registry sources."""
+    from amplifier_web.app_component_graph import requirements
+    from amplifier_web.runtime_environment import toml_value
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+    config = tomllib.loads((ROOT / 'amplifier_web/runtime_deps/pyproject.toml').read_text())
+    config['project']['dependencies'].append('amplifier-unified @ ' + wheel.path.as_uri())
+    uv = config['tool']['uv']
+    values = {canonicalize_name(Requirement(row).name): row for row in uv.get('override-dependencies', [])}
+    qualified = collector_overrides(seed_lock, graph) if seed_lock else requirements(graph)
+    for raw in qualified.splitlines():
+        requirement = Requirement(raw)
+        name = canonicalize_name(requirement.name)
+        values[name] = raw
+        if requirement.url:
+            from collect_consumer_inputs import source_parts
+            _base, repository, revision, subdirectory = source_parts(requirement.url)
+            uv['sources'][name] = {'git': repository, 'rev': revision}
+            if subdirectory:
+                uv['sources'][name]['subdirectory'] = subdirectory
+    uv['override-dependencies'] = [values[name] for name in sorted(values)]
+    return '\n'.join(json.dumps(key) + ' = ' + toml_value(value) for key, value in config.items()) + '\n'
+
+
+def application_wheel(distributions, source):
+    wheels = list(Path(distributions).glob('*.whl'))
+    if len(wheels) != 1:
+        raise ValueError('Use the one exact application wheel from the ordinary release build')
+    wheel = read_wheel(wheels[0].resolve())
+    if wheel.name != 'amplifier-unified':
+        raise ValueError('Expected the amplifier-unified application wheel')
+    application_source(wheel, source)
+    return wheel
+
+
+def run(command, *, cwd, env):
+    subprocess.run([str(value) for value in command], check=True, cwd=cwd, env=env, stdout=sys.stderr)
+
+
+def prepare_collection(*, distributions, host_resolution, source, output, frozen_sources=None,
+                       runtime_lock=None, uv='uv'):
+    if sys.version_info[:2] != (3, 13):
+        raise ValueError('Native candidate builders require Python 3.13')
+    output = Path(output).resolve()
+    if output.exists():
+        raise ValueError('Use a new candidate build directory')
+    wheel = application_wheel(distributions, source)
+    graph = qualified_host_inputs(host_resolution)
+    uv = shutil.which(uv)
+    if uv is None:
+        raise ValueError('Native candidate preparation requires uv')
+    output.mkdir(parents=True)
+    env = build_environment()
+    collector = output / 'collector-project'
+    collector.mkdir()
+    (collector / 'pyproject.toml').write_text(collector_project(wheel, graph, seed_lock=runtime_lock))
+    if runtime_lock is not None:
+        shutil.copyfile(runtime_lock, collector / 'uv.lock')
+    run([uv, '--no-config', '--no-python-downloads', 'lock', '--python', sys.executable,
+         '--project', collector], cwd=output, env=env)
+    run([uv, '--no-config', '--no-python-downloads', 'sync', '--locked', '--no-dev',
+         '--no-install-project', '--python', sys.executable, '--project', collector], cwd=output, env=env)
+    python = collector / ('.venv/Scripts/python.exe' if os.name == 'nt' else '.venv/bin/python')
+    command = [python, '-B', '-I', ROOT / 'scripts/collect_consumer_inputs.py', 'collect',
+               '--app-wheel', wheel.path, '--source', source, '--target', native_target(),
+               '--profile', 'work', '--output', output / 'collection', '--source-overrides',
+               Path(frozen_sources).resolve() if frozen_sources else ROOT / 'packaging/consumer/source-overrides.json']
+    if frozen_sources:
+        command.append('--frozen')
+    run(command, cwd=output, env=env)
+    receipt = {'schema_version': 1, 'source': source, 'target': native_target(),
+               'appWheelSha256': wheel.sha256,
+               'hostGraphSha256': json.loads((Path(host_resolution) / 'resolution.json').read_bytes())['graphSha256'],
+               'workerDeclarationSha256': digest(ROOT / 'amplifier_web/runtime_deps/pyproject.toml'),
+               'runtimeLockSha256': digest(collector / 'uv.lock'),
+               'sharedRuntimeLockSha256': digest(Path(runtime_lock)) if runtime_lock else None,
+               'frozenSourcesSha256': digest(Path(frozen_sources)) if frozen_sources else None}
+    (output / 'producer-inputs.json').write_text(json.dumps(receipt, indent=2) + '\n')
+    return wheel, output, python, uv
+
+
+def candidate(*, distributions, host_resolution, source, output, frozen_sources=None,
+              runtime_lock=None, uv='uv', freeze_only=False, mac_signing_identity=None,
+              native_prerequisites=None):
+    if not freeze_only and (frozen_sources is None or runtime_lock is None):
+        raise ValueError('Native payload builds require the shared frozen source receipt')
+    wheel, output, collector, uv = prepare_collection(
+        distributions=distributions, host_resolution=host_resolution, source=source,
+        output=output, frozen_sources=frozen_sources, runtime_lock=runtime_lock, uv=uv)
+    collection = output / 'collection/collection.json'
+    if freeze_only:
+        frozen = freeze_sources(json.loads(collection.read_bytes()))
+        (output / 'frozen-sources.json').write_text(json.dumps(frozen, indent=2) + '\n')
+        shutil.copyfile(output / 'collector-project/uv.lock', output / 'runtime-seed.lock')
+        return {'source': source, 'sources': len(frozen), 'frozenSources': str(output / 'frozen-sources.json')}
+    project, inputs, host, archive = (output / name for name in ('closure', 'inputs', 'host', 'archive'))
+    prepare_project(collection=collection, seed_lock=output / 'collector-project/uv.lock',
+                    output=project, bootstrap=['pip==26.3'])
+    materialize(project=project, output=inputs, uv=uv, resolve=True)
+    target = native_target()
+    if target.startswith('darwin-') and mac_signing_identity is None:
+        raise ValueError('macOS payloads require an explicit signing identity; use - for ad-hoc candidate builds')
+    manifest = build(app_wheel=wheel.path, wheelhouse=inputs / 'wheelhouse',
+                     runtime_requirements=inputs / 'runtime-roots.txt', source_bindings=inputs / 'source-bindings.json',
+                     runtime_sources=inputs / 'runtime-sources.json', source=source, target=target,
+                     cache=output / 'python-cache', output=host, uv=uv, mac_signing_identity=mac_signing_identity,
+                     native_prerequisites=native_prerequisites)
+    sealed = seal(host, archive, expected_sha256=digest(host / 'bundle.json'), target=target)
+    result = {**sealed, 'schema_version': 1, 'candidate': True, 'published': False,
+              'firstChatQualified': False, 'nativeInstallQualified': False,
+              'distributions': len(manifest['build_inputs']['wheels']),
+              'runtimeSources': len(manifest.get('runtime', {}).get('sources', []))}
+    (output / 'candidate.json').write_text(json.dumps(result, indent=2) + '\n')
+    if target.startswith('linux-'):
+        from package_consumer_linux import compose
+        compose(archive=sealed['archive'], output=output / 'linux-setup',
+                archive_sha256=sealed['sha256'], manifest_sha256=sealed['manifestSha256'],
+                target=target, cache=output / 'python-cache')
+    if target == 'windows-x86_64':
+        command = [collector, '-B', '-I', ROOT / 'scripts/windows_consumer_release.py', 'build-packaged',
+                   '--host-archive', sealed['archive'], '--archive-sha256', sealed['sha256'],
+                   '--manifest-sha256', sealed['manifestSha256'], '--version', sealed['version'],
+                   '--revision', source, '--output', output / 'windows-setup']
+        run(command, cwd=output, env=build_environment())
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('distributions', 'host-resolution', 'output'):
+        parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--source', required=True)
+    parser.add_argument('--frozen-sources', type=Path)
+    parser.add_argument('--runtime-lock', type=Path)
+    parser.add_argument('--freeze-only', action='store_true')
+    parser.add_argument('--mac-signing-identity')
+    parser.add_argument('--native-prerequisites', type=Path)
+    parser.add_argument('--uv', default='uv')
+    print(json.dumps(candidate(**vars(parser.parse_args()))))
+
+
+if __name__ == '__main__':
+    main()

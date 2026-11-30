@@ -377,10 +377,27 @@ def consumer_assets(root, dist, version, revision):
     producer = root / "scripts/windows_consumer_release.py"
     if not producer.is_file():
         return []
-    value = json.loads(run(sys.executable, str(producer), "verify",
-                           "--wheel", str(next(dist.glob("*.whl"))),
-                           "--revision", revision, "--version", version,
-                           "--output", str(dist), cwd=root))
+    selection = dist / 'complete-hosts.json'
+    windows = None
+    if selection.exists():
+        owner = complete_host_owner(root)
+        if selection.is_symlink() or selection.stat().st_size > 64 * 1024:
+            raise ValueError('Invalid complete host release receipt')
+        selected = json.loads(selection.read_bytes(), object_pairs_hook=owner._object)
+        rows = owner.selected_rows(selected, version, revision)
+        windows = next((row for row in rows if row['target'] == 'windows-x86_64'), None)
+    if windows is None:
+        arguments = ['verify', '--wheel', str(next(dist.glob('*.whl')))]
+    else:
+        # A complete Windows payload must ship its matching offline setup.
+        # Never silently publish the old dependency-downloading setup beside it.
+        archive = dist / f'amplifier-unified-{version}-windows-x86_64.zip'
+        arguments = ['verify-packaged', '--host-archive', str(archive),
+                     '--archive-sha256', windows['sha256'],
+                     '--manifest-sha256', windows['manifestSha256']]
+    value = json.loads(run(sys.executable, str(producer), *arguments,
+                          '--revision', revision, '--version', version,
+                          '--output', str(dist), cwd=root))
     setup = f"AmplifierUnifiedSetup-{version}-windows-x64.exe"
     rest = ["windows-consumer-plan.json", "windows-consumer-release.json", "WINDOWS_SHA256SUMS"]
     # Selected sources from before the version-less copy keep their original set.
@@ -390,6 +407,31 @@ def consumer_assets(root, dist, version, revision):
     raise ValueError("Consumer publisher received an unexpected asset set.")
 
 
+def complete_host_owner(root):
+    import importlib.util
+    producer = root / 'scripts/consumer_release_assets.py'
+    if not producer.is_file():
+        raise ValueError('This selected source has no complete host release owner')
+    spec = importlib.util.spec_from_file_location('consumer_release_assets', producer)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def complete_host_assets(root, dist, version, revision):
+    """Extend the ordinary checksum channel only with an exact assembled handoff."""
+    if not (dist / 'complete-hosts.json').exists():
+        return []
+    module = complete_host_owner(root)
+    files = module.verify(dist, version=version, revision=revision)
+    # verify_dist has just recreated the original wheel/sdist checksums. Native
+    # payloads join that same public channel; the package smoke names its scope.
+    with (dist / 'SHA256SUMS').open('a') as sums:
+        for path in files:
+            sums.write(f'{module.sha(path)}  {path.name}\n')
+    return files
+
+
 def publish(root, repository, tag, revision, dist):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("Invalid release repository")
@@ -397,8 +439,16 @@ def publish(root, repository, tag, revision, dist):
         raise ValueError("Release identity does not match validated checkout")
     if run("git", "rev-parse", "HEAD", cwd=root) != revision:
         raise ValueError("Release commit changed after validation")
+    handoff = root / 'scripts/consumer_release_handoff.py'
+    if handoff.is_file():
+        import importlib.util
+        specification = importlib.util.spec_from_file_location('consumer_release_handoff', handoff)
+        owner = importlib.util.module_from_spec(specification)
+        specification.loader.exec_module(owner)
+        owner.require_delivery(root, dist)
     verify_dist(root, dist, tag[1:], repository, revision)
     windows = consumer_assets(root, dist, tag[1:], revision)
+    complete_hosts = complete_host_assets(root, dist, tag[1:], revision)
     # Recheck remote immediately before mutation. Tags are never moved or deleted.
     remote = run("git", "ls-remote", "origin", "refs/tags/" + tag, "refs/tags/" + tag + "^{}", cwd=root)
     rows = [line.split() for line in remote.splitlines()]
@@ -427,7 +477,7 @@ def publish(root, repository, tag, revision, dist):
             "Amplifier Unified " + tag[1:], *(['--notes-file', str(notes_file)] if notes else ['--generate-notes']))
     elif notes:
         run('gh', 'release', 'edit', tag, '--repo', repository, '--notes-file', str(notes_file))
-    assets = [*sorted(dist.glob("*.whl")), *sorted(dist.glob("*.tar.gz")), dist / "SHA256SUMS", *windows]
+    assets = [*sorted(dist.glob("*.whl")), *sorted(dist.glob("*.tar.gz")), dist / "SHA256SUMS", *windows, *complete_hosts]
     run("gh", "release", "upload", tag, *map(str, assets), "--repo", repository, "--clobber")
     # Do not make an older repair release latest over an already published newer version.
     newer = any(VERSION.fullmatch(item["tagName"].removeprefix("v"))

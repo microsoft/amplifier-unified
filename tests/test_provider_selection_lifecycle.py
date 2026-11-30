@@ -23,7 +23,10 @@ def test_provider_selection_lifecycle_has_automatic_linux_and_windows_coverage()
     target = 'tests/test_provider_selection_lifecycle.py'
     assert target in workflow['on']['pull_request']['paths']
     job = workflow['jobs']['cases']
-    assert job['strategy']['matrix']['os'] == ['ubuntu-latest', 'windows-latest']
+    # Only the explicitly selected manual diagnostic narrows the matrix;
+    # every PR still runs this lifecycle file on both platforms.
+    assert job['strategy']['matrix']['os'] == "${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.provenance_only && '[\"windows-latest\"]' || '[\"ubuntu-latest\",\"windows-latest\"]') }}"
+    assert job['env']['PROVENANCE_ONLY'] == "${{ github.event_name == 'workflow_dispatch' && inputs.provenance_only && 'true' || 'false' }}"
     step, = [row for row in job['steps'] if row.get('name') == 'Run the listed files and require every case and every file']
     source = ast.parse(step['run'])
     files, = [node.value for node in ast.walk(source) if isinstance(node, ast.Assign)

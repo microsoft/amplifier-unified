@@ -359,8 +359,10 @@ class WindowsOwnedProcess:
             startup = subprocess.STARTUPINFO()
             startup.lpAttributeList = {"handle_list": [msvcrt.get_osfhandle(write_fd)]}
             try:
+                # -I ignores PYTHONDONTWRITEBYTECODE. The trusted base Python
+                # can live in a sealed payload, including its stdlib imports.
                 self._process = await asyncio.create_subprocess_exec(
-                    str(python), "-I", "-S",
+                    str(python), "-B", "-I", "-S",
                     str(Path(__file__).resolve().with_name("windows_launch_guard.py")),
                     str(msvcrt.get_osfhandle(write_fd)), token, str(self._gate_seconds),
                     executable=str(python), cwd=str(python.parent),

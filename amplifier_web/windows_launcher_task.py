@@ -105,7 +105,10 @@ def helper_xml(spec) -> str:
     action = child(child(root, "Actions", Context="Owner"), "Exec")
     child(action, "Command", spec.python)
     payload = _encoded({"home": spec.data_dir, "request": spec.request}, urlsafe=True)
+    python = PureWindowsPath(spec.python)
+    immutable = python.parent.name == "python" and python.parent.parent.name == "payload"
     arguments = subprocess.list2cmdline([
+        *(["-B"] if immutable else []),
         "-I", "-m", "amplifier_web.windows_launcher_refresh", "--automatic", payload])
     if len(arguments.encode("utf-16-le")) // 2 > 30000:
         raise ValueError("Helper action exceeds the Windows command-line budget.")

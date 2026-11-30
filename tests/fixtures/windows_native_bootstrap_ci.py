@@ -61,7 +61,30 @@ def main() -> int:
                 or actual["actualCSharpParserAndWindowsArgv"] is not True
                 or actual["networkOrInstallEffects"] is not False):
             raise RuntimeError("Incomplete native bootstrap test receipt.")
+        # Exercise the actual stable command's quoting, inherited output and
+        # wait/exit behavior against a native echo child, never an app install.
+        command_root = output / "command transport & spaces"
+        (command_root / "bin").mkdir(parents=True)
+        (command_root / "host/python").mkdir(parents=True)
+        command = command_root / "bin/amplifier-unified.exe"
+        echo = output / "CommandEcho.cs"
+        echo.write_text('using System; using System.Web.Script.Serialization; '
+            'class Echo { static int Main(string[] args) { Console.Write(new JavaScriptSerializer().Serialize(args)); return 19; } }')
+        for source, target in ((ROOT / "scripts/windows_consumer_command.cs", command),
+                               (echo, command_root / "host/python/python.exe")):
+            compiled = subprocess.run([str(compiler), "/nologo", "/target:exe", "/platform:x64", "/optimize+",
+                "/reference:System.Web.Extensions.dll", "/out:" + str(target), str(source)],
+                capture_output=True, timeout=120, check=False)
+            if compiled.returncode:
+                (output / "command-compiler-private.txt").write_bytes(compiled.stdout + compiled.stderr)
+                raise RuntimeError("The native command transport did not compile.")
+        arguments = ['spaces & quote "', "unicode-Ω", "trailing\\", "--data-dir", str(command_root / "app")]
+        forwarded = subprocess.run([str(command), *arguments], capture_output=True, timeout=30, check=False)
+        if (forwarded.returncode != 19 or json.loads(forwarded.stdout) != [
+                "-B", "-I", "-m", "amplifier_web.windows_consumer_payload", "--root", str(command_root), "--", *arguments]):
+            raise RuntimeError("The native command lost arguments, output or the child exit status.")
         report.update(ok=True, stage="complete", actualTests=actual,
+            packagedCommandTransport=True,
             compiledExeSha256=hashlib.sha256((output / "unified-windows-prototype.exe").read_bytes()).hexdigest())
         return 0
     except Exception:

@@ -363,9 +363,9 @@ def test_setup_without_a_launcher_program_says_what_its_own_look_finds():
     assert "earlier installation" not in EMPTIED and "was installed" not in EMPTIED
     marked = between("static string Marked(", "internal static void RemoveUnfinished(")
     assert 'if(File.Exists(Path.Combine(root,Complete))) return "installed";' in marked
-    # Setup names that file in three places: the name, this look for the name, and the write at the end
-    # of an installation. It reads the file nowhere.
-    assert len(re.findall(r"\bComplete\b", SOURCE)) == 3
+    # Setup looks for the marker name and writes it at the end. It does not read
+    # its contents; unrelated human-facing text may also use the word Complete.
+    assert SOURCE.count("Path.Combine(root,Complete)") == 2
     assert "PrivateText(Path.Combine(root,Complete),Json.Serialize(" in SOURCE
     assert "uninstall" not in EMPTIED.lower()  # A file that reads as a journal is no proof of an uninstall.
     assert "cannot start" not in EMPTIED  # Setup looked for one program file only.
@@ -385,8 +385,12 @@ def test_setup_without_a_launcher_program_says_what_its_own_look_finds():
     assert lock.rstrip("-") not in SOURCE and SOURCE.count("Mutex(") == 1
     # The launcher's program, which the Start-menu entry also starts.
     from amplifier_web import windows_consumer_shell
-    assert 'Path.Combine(root,"tools","amplifier-unified","Scripts","pythonw.exe")' in between(
+    assert 'ConsumerPython(root,true)' in between(
         "static ProcessStartInfo AppStart(", "internal static bool AddEntries(")
+    selector = between("static string ConsumerPython(", "static string InstallConsumer(")
+    assert 'Path.Combine(root,"tools","amplifier-unified","Scripts",windowless?"pythonw.exe":"python.exe")' in selector
+    assert 'Path.Combine(root,"host","python",windowless?"pythonw.exe":"python.exe")' in selector
+    assert 'if(!File.Exists(receipt)) return legacy;' in selector
     assert '"tools/amplifier-unified/Scripts/pythonw.exe"' in inspect.getsource(windows_consumer_shell.entries)
     # The design has both texts, sentence for sentence, and what the look reads.
     design = " ".join(DESIGN.split())
@@ -459,9 +463,9 @@ def test_setup_without_a_launcher_program_says_what_its_own_look_finds():
             "            if name != own:\n                held.add(own)\n                continue\n") in holding
     assert "held = set(owned.holding(names))" in inspect.getsource(windows_uninstall._clear)
     begins = inspect.getsource(windows_uninstall.remove)
-    refusal = ("            if altered(owned.names(), short):\n"
+    refusal = ("            if altered(owned.names(), short, packaged):\n"
                "                raise ValueError(\"An entry differs from this installation's own name only by case.\")\n")
-    assert begins.index(refusal) < begins.index("token = begin(root, choice, wait=wait, **fields)")
+    assert begins.index(refusal) < begins.index('token = begin(root, choice, wait=wait, **fields, **({"packaged": True} if packaged else {}))')
     assert "string entry=Path.Combine(root,name);" in emptied
     # The numbers of the design's sentence on the native check.
     native = (ROOT / "tests/windows/native_setup.Tests.cs").read_text(encoding="utf-8")
@@ -638,7 +642,7 @@ def test_second_setup_restores_entries_before_start_and_waits_without_pins():
     assert opened.count("await ") == 2 and "WaitForExit" not in opened
 
     entries = between("static bool AddEntries(", "static Process StartApp(")
-    assert 'Path.Combine(root,"tools","amplifier-unified","Scripts","python.exe")' in entries
+    assert 'string python=ConsumerPython(root,false);' in entries
     assert '"-I -B -m amplifier_web.windows_consumer --root "+Quote(root)+" --integrate"' in entries
     # No console window, and the program's output is read: with a valid output
     # the program reports a failure by its exit code and shows no message itself.
@@ -951,9 +955,9 @@ def test_a_second_setup_run_starts_no_launcher_on_a_folder_with_an_uninstall_rec
     removal = inspect.getsource(windows_uninstall.remove)
     steps = [removal.index(line) for line in (
         "data(owned, wait=wait)", "finish()  # The Apps-list entry, the shortcuts, their receipt.",
-        "remove_program(owned, last=True, wait=wait, short=short)")]
+        'remove_program(owned, last=True, wait=wait, short=short, **({"packaged": True} if packaged else {}))')]
     assert steps == sorted(steps)
-    assert removal.index("remove_program(owned, last=True, wait=wait, short=short)") < removal.index("return {")
+    assert removal.index('remove_program(owned, last=True, wait=wait, short=short, **({"packaged": True} if packaged else {}))') < removal.index("return {")
     assert "consumer-install.json" in windows_uninstall.LAST and windows_consumer.RECEIPT == "consumer-install.json"
     assert "value = json.loads(owned.read_private(RECEIPT, limit=256 * 1024))" in inspect.getsource(
         windows_consumer.installation)
@@ -1143,7 +1147,7 @@ def test_stop_text_is_plain_and_never_the_old_generic_sentence():
     stages = re.findall(r'Stage="([^"]+)"', between("static string InstallConsumer(", "static DialogResult Say("))
     assert stages == [
         "Removing an unfinished earlier setup", "Preparing the Amplifier folder", "Downloading setup tools",
-        "Installing Python", "Installing Git and shell tools (this takes a few minutes)", "Downloading Amplifier",
+        "Unpacking Amplifier", "Installing Python", "Installing Git and shell tools (this takes a few minutes)", "Downloading Amplifier",
         "Installing Amplifier (this takes a few minutes)", "Checking the installation",
         "Adding Amplifier to the Start menu", "Removing the unfinished files", "Starting Amplifier"]
 

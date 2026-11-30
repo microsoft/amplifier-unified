@@ -29,6 +29,8 @@ dependencies = [
     "certifi>=2025.1.31",
     "amplifier-bundle-context-intelligence[client] @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@main",
     "amplifier-bundle-ui-use @ git+https://github.com/microsoft/amplifier-bundle-ui-use@main",
+    "zeroconf>=0.154,<0.155",
+    "ifaddr>=0.2,<0.3",
 ]
 
 [project.optional-dependencies]

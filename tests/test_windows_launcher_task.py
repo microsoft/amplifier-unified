@@ -29,6 +29,14 @@ def text(root, path):
     return found.text if found is not None else None
 
 
+def test_complete_payload_helper_keeps_the_selected_generation_immutable():
+    value = spec(python=HOME + r"\updates\generation\payload\python\pythonw.exe")
+    xml = helper.helper_xml(value)
+    assert helper.owned_helper(xml, SID, HOME) == value
+    args = text(ET.fromstring(xml), "Actions/Exec/Arguments").split()
+    assert args[:5] == ["-B", "-I", "-m", "amplifier_web.windows_launcher_refresh", "--automatic"]
+
+
 def test_definition_roundtrip_action_payload_triggers_and_settings():
     value = spec()
     xml = helper.helper_xml(value)

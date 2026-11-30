@@ -190,6 +190,12 @@ class DirectTransport:
             raise failure("link_unavailable") from None
 
 
+def state_limit():
+    # Windows private-file publication/read both have a 1 MiB contract. Keep
+    # the existing POSIX ledger budget, and reject capacity before publishing.
+    return min(MAX_STATE, 1024 * 1024) if os.name == "nt" else MAX_STATE
+
+
 class LinkStore:
     """One private, versioned ledger. Never reconstruct authority after read failure."""
 
@@ -201,7 +207,7 @@ class LinkStore:
         if os.name == "nt":
             from .windows_files import directory
             with directory(self.path.parent, owned_root=self.root, create=False) as pinned:
-                return pinned.read_private(self.path.name, limit=MAX_STATE)
+                return pinned.read_private(self.path.name, limit=state_limit())
         with self.path.open("rb") as stream:
             return stream.read(MAX_STATE + 1)
 
@@ -223,7 +229,7 @@ class LinkStore:
                     state = {"version": 1, "instanceId": uuid.uuid4().hex, "commands": {}, "links": {}}
                 else:
                     state = json.loads(data)
-                    if (len(data) > MAX_STATE or type(state) is not dict
+                    if (len(data) > state_limit() or type(state) is not dict
                             or type(state.get("version")) is not int or state["version"] != 1
                             or not re.fullmatch(IDENTITY, state.get("instanceId", ""))
                             or not all(type(state.get(key)) is dict for key in ("commands", "links"))):
@@ -231,7 +237,7 @@ class LinkStore:
                 before = _json(state)
                 yield state
                 after = _json(state)
-                if len(after) > MAX_STATE:
+                if len(after) > state_limit():
                     raise failure("link_capacity")
                 if data is None or before != after:
                     write_private(self.path, after, owned_root=self.root)

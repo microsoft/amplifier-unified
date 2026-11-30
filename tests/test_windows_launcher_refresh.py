@@ -682,8 +682,13 @@ def test_task_service_reads_the_owned_task_and_uses_the_normal_stop(tmp_path, mo
     task["instances"] = 0
     assert not service.running()
     service.stop()
-    service.start()
-    assert commands == [("stop", tmp_path / "app"), ("start", tmp_path / "app")]
+    assert commands == [("stop", tmp_path / "app")]
+    # A refresh start now owns a new-run handshake (covered by the native
+    # boundary tests), rather than treating a Scheduler command as readiness.
+    task["instances"] = 1
+    with pytest.raises(RuntimeError, match="not stopped"):
+        service.start()
+    assert commands == [("stop", tmp_path / "app")]
     monkeypatch.setattr(windows_app_recovery, "read", lambda value: {"status": "prepared"})
     assert service.handoff_in_flight()
     monkeypatch.setattr(windows_app_recovery, "read", lambda value: {"status": "acknowledged"})
@@ -691,10 +696,17 @@ def test_task_service_reads_the_owned_task_and_uses_the_normal_stop(tmp_path, mo
     # A process that the app started is a descendant of its host.
     import os
     parents = {os.getpid(): 500, 500: 77, 77: 4}
-    monkeypatch.setattr(windows_task_runtime, "read", lambda value: {"pid": 77})
+    births = {os.getpid(): "3", 500: "2", 77: "1", 9999: "4"}
+    def identity(pid):
+        return {"pid": pid, "created": births[pid], "image": r"C:\Python\pythonw.exe"}
+    @contextmanager
+    def process(pid, *, query_only=False):
+        yield {**identity(pid), **({} if query_only else {"exited": lambda: False})}
+    monkeypatch.setattr(windows_task_runtime, "process", process)
+    monkeypatch.setattr(windows_task_runtime, "read", lambda value: identity(77))
     monkeypatch.setattr(windows_task_runtime, "parent_pid", lambda pid: parents[pid])
     assert service.inside_host()
-    monkeypatch.setattr(windows_task_runtime, "read", lambda value: {"pid": 9999})
+    monkeypatch.setattr(windows_task_runtime, "read", lambda value: identity(9999))
     parents[4] = 0
     assert not service.inside_host()
     monkeypatch.setattr(windows_service, "_read", lambda home: (task, None))

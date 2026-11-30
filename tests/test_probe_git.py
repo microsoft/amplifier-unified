@@ -16,6 +16,9 @@ import pytest
 from amplifier_web import probe_git
 
 pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='Linux process identity observation')
+requires_pidfd = pytest.mark.skipif(
+    not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'),
+    reason='Interpreter lacks native pidfd APIs required for exact fixture cleanup')
 
 
 @pytest.fixture
@@ -202,6 +205,7 @@ async def test_git_cleanup_failure_retains_owner_and_original_error(monkeypatch)
         probe_git._failed_owners.discard(owner)
 
 
+@requires_pidfd
 async def test_daemonized_helper_never_counts_as_settled_and_preserves_primary(tmp_path):
     owner = await probe_git.GitProbeOwner().start()
     ready = tmp_path / 'escaped'
@@ -322,6 +326,7 @@ async def test_guard_pipe_creation_cancellation_retains_launch_until_adopted(mon
 
 
 @pytest.mark.parametrize('lost', ['guard', 'anchor'])
+@requires_pidfd
 async def test_lost_identity_never_authorizes_numeric_group_rekill(tmp_path, lost):
     owner = await probe_git.GitProbeOwner().start()
     ready = tmp_path / 'ready'
@@ -531,6 +536,7 @@ def fixture_subreaper():
 
 
 @pytest.mark.parametrize('mode', ['cancel', 'timeout', 'success', 'default_negative'])
+@requires_pidfd
 async def test_real_git_pack_transfer_settles_before_probe_cleanup(
         tmp_path, monkeypatch, executable_directory, fixture_subreaper, mode, record_property):
     """Cancel actual Git mid-pack, not an executable gated before exec.

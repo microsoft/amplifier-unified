@@ -13,6 +13,7 @@ using System.Net;
 using System.Reflection;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 using System.Threading;
 
 namespace UnifiedBootstrap {
@@ -89,7 +90,7 @@ namespace UnifiedBootstrap {
             bool integrate=args.Length==7;
             string[] expected=integrate
                 ? new[]{"-I","-B","-m","amplifier_web.windows_consumer","--root",root,"--integrate"}
-                : new[]{"-I","-m","amplifier_web.windows_consumer","--root",root};
+                : new[]{"-B","-I","-m","amplifier_web.windows_consumer","--root",root};
             if(root==null || args.Length!=expected.Length) return 9;
             for(int index=0;index<args.Length;index++) if(args[index]!=expected[index]) return 9;
             int wait, code;
@@ -288,6 +289,8 @@ namespace UnifiedBootstrap {
                 Environment.SetEnvironmentVariable("AMPLIFIER_SETUP_TEST_ROOT",second);
                 Environment.SetEnvironmentVariable("AMPLIFIER_SETUP_TEST_EXIT","0");
                 Need(NativeInstaller.AddEntries(second),"entries step: the program got setup's exact arguments and ended with 0");
+                File.WriteAllText(Path.Combine(second,"consumer-install.json"),"{\"kind\":\"windows-consumer-preview\"}");
+                Need(NativeInstaller.AddEntries(second),"entries step: a retained legacy receipt selects the same program");
                 Environment.SetEnvironmentVariable("AMPLIFIER_SETUP_TEST_WAIT_MS","1500");
                 var clock=Stopwatch.StartNew();
                 int shown=Window(second,true,true);
@@ -343,6 +346,28 @@ namespace UnifiedBootstrap {
                 Directory.CreateDirectory(Path.Combine(second,"workspace"));
                 Need(NativeInstaller.AddEntries(second) && File.ReadAllText(ran)=="entries,","entries step: with the folder workspace again the program is started");
                 Environment.SetEnvironmentVariable("AMPLIFIER_SETUP_TEST_RAN",null);
+                // The sealed host has different fixed Python paths. Exercise the
+                // same actual process start, arguments and completed-folder pins.
+                string packaged;
+                using(var storage=new InstallStorage(work,"PackagedSecond")) {
+                    packaged=storage.Root;
+                    string scripts=Path.Combine(packaged,"host","python");
+                    storage.EnsureDirectory(scripts); storage.EnsureDirectory(Path.Combine(packaged,"workspace"));
+                    foreach(string name in new[]{"python.exe","pythonw.exe"})
+                        using(var stream=storage.CreateFile(Path.Combine(scripts,name))) stream.Write(self,0,self.Length);
+                    using(var stream=storage.CreateFile(Path.Combine(packaged,NativeInstaller.Complete))) stream.WriteByte(123);
+                    using(var stream=storage.CreateFile(Path.Combine(packaged,"consumer-install.json"))) {
+                        byte[] receipt=Encoding.UTF8.GetBytes("{\"kind\":\"windows-consumer-packaged\"}");
+                        stream.Write(receipt,0,receipt.Length);
+                    }
+                }
+                Environment.SetEnvironmentVariable("AMPLIFIER_SETUP_TEST_ROOT",packaged);
+                Need(NativeInstaller.AddEntries(packaged),"packaged entries: the sealed host program received exact arguments");
+                Need(Window(packaged,true,true)==0,"packaged start: the sealed host launcher received exact arguments");
+                File.WriteAllText(Path.Combine(packaged,"consumer-install.json"),"{");
+                Need(!NativeInstaller.AddEntries(packaged),"a malformed selected receipt cannot fall back to another program");
+                Need(Refused(()=>NativeInstaller.StartApp(packaged)),"a malformed selected receipt cannot start the launcher");
+                Environment.SetEnvironmentVariable("AMPLIFIER_SETUP_TEST_ROOT",second);
                 // A finished installation whose programs are missing: no start.
                 using(var storage=new InstallStorage(work,"Empty")) {
                     empty=storage.Root;

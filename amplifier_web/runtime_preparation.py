@@ -14,6 +14,8 @@ def preparation_scope():
     if value not in {"", "0", "1"}:
         raise ValueError("Invalid trusted immutable-runtime environment policy")
     if value != "1":
+        if os.environ.get("AMPLIFIER_CONSUMER_BUNDLE") or os.environ.get("AMPLIFIER_CONSUMER_BUNDLE_SHA256"):
+            raise ValueError("Packaged runtime requires immutable dependency preparation")
         yield {}
         return
     try:
@@ -29,8 +31,13 @@ def preparation_scope():
             or not isinstance(DependencyInstallationDenied, type)
             or not issubclass(DependencyInstallationDenied, Exception)):
         raise RuntimeError("Unsupported Foundation dependency-installation policy")
-    with dependency_installation_policy(False):
-        yield {"runtimePreparation": {
+    from amplifier_web.consumer_runtime import source_scope
+    with dependency_installation_policy(False), source_scope() as packaged:
+        report = {"runtimePreparation": {
             "version": 1, "immutable": True, "dependencyInstallation": False,
             "policy": "foundation-dependency-installation",
         }}
+        if packaged is not None:
+            report["runtimePreparation"].update(sourceResolution="packaged",
+                bundleSha256=packaged.sha256, sourceCount=len(packaged.sources))
+        yield report

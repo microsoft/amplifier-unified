@@ -297,3 +297,162 @@ def test_real_localhost_resolution_uses_only_its_resolved_addresses():
     with cli._listener_sockets(["localhost"], 0) as sockets:
         assert sockets
         assert all(sock.getsockname()[0] in candidates for sock in sockets)
+
+
+@pytest.mark.parametrize("binds", [["0.0.0.0", "::"], ["::", "0.0.0.0"]])
+@pytest.mark.parametrize("code", [errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT])
+def test_wildcard_pair_keeps_real_ipv4_socket_when_ipv6_is_disabled(monkeypatch, binds, code):
+    original = socket.socket
+
+    def create(family=socket.AF_INET, kind=socket.SOCK_STREAM, protocol=0, **kwargs):
+        if family == socket.AF_INET6:
+            raise OSError(code, "IPv6 is disabled")
+        return original(family, kind, protocol, **kwargs)
+
+    monkeypatch.setattr(socket, "socket", create)
+    with cli._listener_sockets(binds, 0) as sockets:
+        assert len(sockets) == 1
+        held = sockets[0]
+        assert held.family == socket.AF_INET and held.getsockname()[0] == "0.0.0.0"
+        assert held.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+        with original() as competitor:
+            with pytest.raises(OSError) as conflict:
+                competitor.bind(held.getsockname())
+            assert conflict.value.errno == errno.EADDRINUSE
+    assert held.fileno() == -1
+
+
+def _wildcard_network(network):
+    network.infos["0.0.0.0"] = [_info("0.0.0.0")]
+    network.infos["::"] = [_info("::", family=socket.AF_INET6)]
+
+
+@pytest.mark.parametrize("binds", [["0.0.0.0", "::"], ["::", "0.0.0.0"]])
+@pytest.mark.parametrize("code", [getattr(socket, name) for name in ("EAI_FAMILY", "EAI_ADDRFAMILY")
+                                 if hasattr(socket, name)])
+def test_wildcard_pair_handles_family_disabled_before_socket_creation(network, binds, code):
+    _wildcard_network(network)
+    network.infos["::"] = socket.gaierror(code, "IPv6 family unavailable")
+    with cli._listener_sockets(binds, 8941) as sockets:
+        assert [sock.address for sock in sockets] == [("0.0.0.0", 8941)]
+    assert all(sock.closed for sock in network.sockets)
+
+
+@pytest.mark.parametrize("code", [socket.EAI_NONAME, socket.EAI_AGAIN])
+def test_wildcard_pair_does_not_ignore_other_resolution_failures(network, code):
+    _wildcard_network(network)
+    network.infos["::"] = socket.gaierror(code, "Other resolution failure")
+    with pytest.raises(SystemExit, match="resolve configured bind address"):
+        with cli._listener_sockets(["0.0.0.0", "::"], 8941):
+            pytest.fail("general resolution failure ignored")
+    assert all(sock.closed for sock in network.sockets)
+
+
+def test_wildcard_pair_with_no_resolvable_family_does_not_start(network):
+    _wildcard_network(network)
+    for host in ("0.0.0.0", "::"):
+        network.infos[host] = socket.gaierror(socket.EAI_FAMILY, "Family unavailable")
+    with pytest.raises(SystemExit, match="address family is not supported"):
+        with cli._listener_sockets(["0.0.0.0", "::"], 8941):
+            pytest.fail("no family available")
+
+
+def test_single_explicit_family_resolution_failure_remains_fatal(network):
+    network.infos["::"] = socket.gaierror(socket.EAI_FAMILY, "Family unavailable")
+    with pytest.raises(SystemExit, match="resolve configured bind address"):
+        with cli._listener_sockets(["::"], 8941):
+            pytest.fail("explicit listener omitted")
+
+
+@pytest.mark.parametrize("binds", [["0.0.0.0", "::"], ["::", "0.0.0.0"]])
+@pytest.mark.parametrize("code", [errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.EADDRNOTAVAIL])
+def test_wildcard_pair_accepts_unavailable_ipv6_bind(network, binds, code):
+    _wildcard_network(network)
+    network.errors[("bind", _info("::", family=socket.AF_INET6)[4])] = OSError(code, "IPv6 unavailable")
+    with cli._listener_sockets(binds, 8941) as sockets:
+        assert [sock.address for sock in sockets] == [("0.0.0.0", 8941)]
+    assert all(sock.closed for sock in network.sockets)
+
+
+@pytest.mark.parametrize("binds", [["0.0.0.0", "::"], ["::", "0.0.0.0"]])
+def test_wildcard_pair_accepts_ipv6_when_ipv4_protocol_is_unavailable(network, binds):
+    _wildcard_network(network)
+    network.errors[("create", socket.AF_INET)] = OSError(errno.EPROTONOSUPPORT, "IPv4 unavailable")
+    with cli._listener_sockets(binds, 8941) as sockets:
+        assert [sock.family for sock in sockets] == [socket.AF_INET6]
+    assert all(sock.closed for sock in network.sockets)
+
+
+@pytest.mark.parametrize("binds", [["0.0.0.0", "::"], ["::", "0.0.0.0"]])
+@pytest.mark.parametrize("phase", ["create", "bind"])
+def test_wildcard_pair_with_neither_family_does_not_start(network, binds, phase):
+    _wildcard_network(network)
+    for host in binds:
+        info = network.infos[host][0]
+        key = info[0] if phase == "create" else info[4]
+        network.errors[(phase, key)] = OSError(errno.EAFNOSUPPORT, "Family unavailable")
+    with pytest.raises(SystemExit, match="address family is not supported"):
+        with cli._listener_sockets(binds, 8941):
+            pytest.fail("no listener was established")
+    assert all(sock.closed for sock in network.sockets)
+
+
+def test_wildcard_pair_does_not_hide_failure_after_bind(network):
+    _wildcard_network(network)
+    network.errors[("listen", _info("::", family=socket.AF_INET6)[4])] = OSError(errno.EAFNOSUPPORT, "listen failed")
+    with pytest.raises(SystemExit):
+        with cli._listener_sockets(["0.0.0.0", "::"], 8941):
+            pytest.fail("listen error was mistaken for unavailable family")
+    assert all(sock.closed for sock in network.sockets)
+
+
+@pytest.mark.parametrize("phase", ["create", "bind", "listen"])
+@pytest.mark.parametrize("code", [errno.EADDRINUSE, errno.EACCES, errno.EMFILE])
+def test_wildcard_pair_preserves_conflict_permissions_and_resource_failures(network, phase, code):
+    _wildcard_network(network)
+    key = socket.AF_INET6 if phase == "create" else _info("::", family=socket.AF_INET6)[4]
+    network.errors[(phase, key)] = OSError(code, "Must not degrade")
+    with pytest.raises(OSError if code == errno.EMFILE else SystemExit):
+        with cli._listener_sockets(["0.0.0.0", "::"], 8941):
+            pytest.fail("an operational failure was ignored")
+    assert all(sock.closed for sock in network.sockets)
+
+
+@pytest.mark.parametrize("binds", [["0.0.0.0"], ["::"], ["0.0.0.0", "::1"]])
+def test_single_wildcard_and_explicit_ipv6_keep_required_listener_semantics(network, binds):
+    _wildcard_network(network)
+    network.infos["::1"] = [_info("::1", family=socket.AF_INET6)]
+    family = socket.AF_INET if binds == ["0.0.0.0"] else socket.AF_INET6
+    network.errors[("create", family)] = OSError(errno.EAFNOSUPPORT, "Missing explicit family")
+    with pytest.raises(SystemExit, match="address family is not supported"):
+        with cli._listener_sockets(binds, 8941):
+            pytest.fail("an explicit listener was omitted")
+    assert all(sock.closed for sock in network.sockets)
+
+
+def test_wildcard_pair_does_not_treat_unavailable_ipv4_bind_as_disabled_protocol(network):
+    _wildcard_network(network)
+    network.errors[("bind", _info("0.0.0.0")[4])] = OSError(errno.EADDRNOTAVAIL, "Unexpected IPv4 bind failure")
+    with pytest.raises(SystemExit, match="configured bind address is not available"):
+        with cli._listener_sockets(["::", "0.0.0.0"], 8941):
+            pytest.fail("unexpected IPv4 failure ignored")
+    assert all(sock.closed for sock in network.sockets)
+
+
+def test_real_ipv4_ipv6_wildcards_can_listen_on_the_same_port():
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            probe.bind(("::", 0))
+            port = probe.getsockname()[1]
+    except OSError as exc:
+        if exc.errno not in {errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.EADDRNOTAVAIL}:
+            raise
+        pytest.skip("IPv6 wildcard is unavailable on this test host")
+    with cli._listener_sockets(["0.0.0.0", "::"], port) as sockets:
+        held = list(sockets)
+        assert {sock.family for sock in sockets} == {socket.AF_INET, socket.AF_INET6}
+        assert all(sock.getsockname()[1] == port for sock in sockets)
+        v6 = next(sock for sock in sockets if sock.family == socket.AF_INET6)
+        assert v6.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY) == 1
+    assert all(sock.fileno() == -1 for sock in held)

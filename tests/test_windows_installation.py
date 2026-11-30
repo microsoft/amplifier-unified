@@ -69,6 +69,24 @@ def test_initial_setup_uses_cli_and_accountless_dependencies_before_registration
         ("service", "install"), ("service", "status", "--wait", "60", "--json")]
 
 
+def test_complete_setup_prepares_stable_https_before_legacy_defaults(installation):
+    root, state, calls, _ = installation
+    selected = []
+    def network(port):
+        assert calls == []
+        selected.append(port)
+    result = asyncio.run(setup.prepare_background(root, root / "bin/amplifier-unified.exe",
+        {"PUBLIC": "only"}, network=network))
+    assert result["created"] and selected == [23456]
+    assert not any(call[:2] == ("config", "set") for call in calls)
+    assert calls[-2:] == [("service", "install"), ("service", "status", "--wait", "60", "--json")]
+    state["saved"] = 23456
+    calls.clear()
+    asyncio.run(setup.prepare_background(root, root / "bin/amplifier-unified.exe", {"PUBLIC": "only"},
+                                        network=lambda port: pytest.fail("Keep the existing identity")))
+    assert not any(call[:2] == ("config", "set") for call in calls)
+
+
 def test_two_installations_save_different_selected_ports(installation):
     _, value, calls, run = installation
     run()
@@ -348,6 +366,7 @@ def private_home(tmp_path_factory):
 def test_saved_port_is_the_one_whose_loopback_origin_setup_wrote(private_home):
     home = private_home
     assert setup.saved_port(home) is None  # Defaults are not a setup choice.
+    assert not deployment.config_path(home).exists()  # Observation must not adopt legacy defaults.
     config = deployment.load_server_config(home)
     deployment.save_server_config(home, {
         **config, "port": 23456, "public_origins": ["https://pc.example.ts.net", "https://127.0.0.1:23456"]})

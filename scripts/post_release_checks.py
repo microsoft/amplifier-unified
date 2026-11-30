@@ -228,18 +228,42 @@ def verify_downloads(destination, version):
     version = stable_version(version)
     expected = {f'amplifier_unified-{version}-py3-none-any.whl', f'amplifier_unified-{version}.tar.gz'}
     entries = {}
+    complete = re.compile(r'amplifier-unified-' + re.escape(version)
+                          + r'-(?P<target>(?:darwin|linux|windows)-(?:aarch64|x86_64))(?:\.zip|\.manifest\.json)')
+    native_names = [complete, re.compile(r'amplifier-unified-' + re.escape(version)
+                    + r'-(?P<target>linux-(?:aarch64|x86_64))\.run(?:\.json)?'),
+                    re.compile(r'amplifier-unified-' + re.escape(version)
+                    + r'-(?P<target>darwin-(?:aarch64|x86_64))\.(?:signing|setup|notary)\.json'),
+                    re.compile(r'amplifier-unified-setup-' + re.escape(version)
+                    + r'-(?P<target>darwin-(?:aarch64|x86_64))\.(?:zip|dmg)(?:\.notary\.json)?')]
+    native_targets = {}
     for line in (destination / 'SHA256SUMS').read_text().splitlines():
         checksum, name = line.split()
-        if name not in expected or name in entries or not re.fullmatch(r'[0-9a-f]{64}', checksum):
+        match = next((matched for pattern in native_names if (matched := pattern.fullmatch(name))), None)
+        if ((name not in expected and name != 'complete-hosts.json' and match is None)
+                or name in entries or not re.fullmatch(r'[0-9a-f]{64}', checksum)):
             raise ValueError('Unexpected or duplicate release checksum entry')
+        if match:
+            native_targets[name] = match['target']
         entries[name] = checksum
-    if set(entries) != expected:
+    if not expected.issubset(entries):
         raise ValueError('Published checksums do not cover both distributions')
-    for name, checksum in entries.items():
+    native = set(entries) - expected
+    if native:
+        if 'complete-hosts.json' not in native or len(native) == 1:
+            raise ValueError('Incomplete native release checksum selection')
+        for name in native - {'complete-hosts.json'}:
+            prefix = f'amplifier-unified-{version}-{native_targets[name]}'
+            if not {prefix + '.zip', prefix + '.manifest.json'}.issubset(native):
+                raise ValueError('Complete host checksum lacks its archive or manifest')
+    verified = {name: entries[name] for name in expected}
+    for name, checksum in verified.items():
         with (destination / name).open('rb') as stream:
             if hashlib.file_digest(stream, 'sha256').hexdigest() != checksum:
                 raise ValueError(f'Published asset checksum mismatch: {name}')
-    report = {'version': version, 'assets': entries, 'verified': True}
+    report = {'version': version, 'assets': verified, 'verified': True}
+    if native:
+        report['nativeAssetsNotCheckedByPackageSmoke'] = sorted(native)
     (destination / 'verification.json').write_text(json.dumps(report, indent=2) + '\n')
     return report
 

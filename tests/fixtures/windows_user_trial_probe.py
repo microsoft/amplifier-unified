@@ -2005,7 +2005,7 @@ class CliNetworkGuard(NetworkGuard):
             if (event == "socket.getaddrinfo" and not self.resolved
                     and frame.f_code is socket.getaddrinfo.__code__
                     and frame.f_back is not None and frame.f_back.f_code is code
-                    and frame.f_back.f_locals.get("binds") == ["127.0.0.1"]
+                    and frame.f_back.f_locals.get("binds") in (["127.0.0.1"], ("127.0.0.1",))
                     and frame.f_back.f_locals.get("port") == self.target_port
                     and frame.f_locals.get("host") == "127.0.0.1"
                     and frame.f_locals.get("port") == self.target_port
@@ -2018,7 +2018,7 @@ class CliNetworkGuard(NetworkGuard):
                 return
             if (event == "socket.bind" and self.resolved and self.listener is None
                     and frame.f_code is code
-                    and frame.f_locals.get("binds") == ["127.0.0.1"]
+                    and frame.f_locals.get("binds") in (["127.0.0.1"], ("127.0.0.1",))
                     and frame.f_locals.get("port") == self.target_port
                     and args[1] == ("127.0.0.1", self.target_port)
                     and args[0] is frame.f_locals.get("sock")

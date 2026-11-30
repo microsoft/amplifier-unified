@@ -45,7 +45,15 @@ def _catalog_snapshot():
             **({"stdoutBytes": len(output)} if isinstance(output, bytes) else {}), **extra,
         }
     try:
-        result = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("decision_account_catalog.py"))],
+        # -I deliberately permits warm bytecode in ordinary mutable worker
+        # environments, even when the host suppresses its own bytecode. A
+        # consumer payload is inventory-bound and must never acquire .pyc files.
+        # Either selection field is enough to apply this stricter write policy;
+        # actual payload/source admission is validated at the runtime boundary.
+        packaged = bool(os.environ.get("AMPLIFIER_CONSUMER_BUNDLE")
+                        or os.environ.get("AMPLIFIER_CONSUMER_BUNDLE_SHA256"))
+        result = subprocess.run([sys.executable, "-I", *(["-B"] if packaged else []),
+                                 str(Path(__file__).with_name("decision_account_catalog.py"))],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 timeout=_CATALOG_START_SECONDS, check=True,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

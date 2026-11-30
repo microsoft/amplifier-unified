@@ -34,6 +34,9 @@ def installation(root):
     root = address(root)
     with directory(root, owned_root=root) as owned:
         value = json.loads(owned.read_private(RECEIPT, limit=256 * 1024))
+    if isinstance(value, dict) and value.get("kind") == "windows-consumer-packaged":
+        from .windows_consumer_payload import installation as packaged_installation
+        return packaged_installation(root, value)
     if (not isinstance(value, dict) or set(value) != {
             "schema", "kind", "version", "revision", "artifact", "graph", "uv", "git"}
             or type(value["schema"]) is not int or value["schema"] != 1
@@ -60,10 +63,13 @@ def installation(root):
 
 def audit(root):
     """Setup-only full audit; an ordinary shortcut does not reinstall or resolve."""
+    root, value = installation(root)
+    if value.get("kind") == "windows-consumer-packaged":
+        from .windows_consumer_payload import audit as audit_payload
+        return audit_payload(root)
     from .app_release_artifacts import verify
     from .manual_app_handoff import _payload
     from .app_component_graph import GRAPH_PROBE, normalized, validate_graph
-    root, value = installation(root)
     artifact = verify(value["artifact"], value["version"], value["revision"])
     # Existing native payload verifier owns RECORD/archive/member checks.
     _payload({"artifact": artifact, "binding": {
@@ -99,6 +105,9 @@ def delivery_proof(home):
     if home != root / "app":
         return None
     root, receipt = installation(root)
+    if receipt.get("kind") == "windows-consumer-packaged":
+        from .windows_consumer_payload import qualification
+        return qualification(root, receipt)
     with directory(root, owned_root=root) as owned:
         proof = json.loads(owned.read_private(QUALIFICATION, limit=256 * 1024))
     if (not isinstance(proof, dict) or set(proof) != {
@@ -171,6 +180,10 @@ def environment(root, value):
         str(Path(value["uv"]).parent), str(Path(value["git"]).parent),
         str(root / "tool-bin"), str(root / "tools/amplifier-unified/Scripts"),
         str(Path(sys._base_executable).parent), env.get("PATH", "")])
+    if value.get("kind") == "windows-consumer-packaged":
+        from .windows_consumer_payload import runtime
+        env.update(runtime(root, value).environment())
+        env["PATH"] = os.pathsep.join([str(root / "bin"), str(root / "host/python"), env["PATH"]])
     return env
 
 
@@ -260,7 +273,8 @@ async def _start(root, value, open_browser, progress):
     from .windows_installation import (AddressUnavailable, address_message, change_address,
                                        prepare_background, owner_notice, review_browser_trust)
     from . import windows_uninstall
-    launcher = root / "tools/amplifier-unified/Scripts/amplifier-unified.exe"
+    launcher = root / ("bin/amplifier-unified.exe" if value.get("kind") == "windows-consumer-packaged"
+                       else "tools/amplifier-unified/Scripts/amplifier-unified.exe")
     created = []
 
     def identity():
@@ -270,6 +284,13 @@ async def _start(root, value, open_browser, progress):
         from . import windows_tls
         from .deployment import load_server_config
         created.append(windows_tls.create_identity(root / "app", load_server_config(root / "app")))
+    network = None
+    if value.get("kind") == "windows-consumer-packaged":
+        from .consumer_network import prepare_consumer_network
+        network = lambda port: prepare_consumer_network(root / "app", port=port)
+        # The network owner creates that same native key-less identity with
+        # local and stable LAN names. Trust still belongs to the dialog below.
+        identity = None
     # The start step and an uninstall never run at the same time: a start must
     # not register the app again while its folder is being deleted.
     with _one_at_a_time(root):
@@ -278,7 +299,8 @@ async def _start(root, value, open_browser, progress):
         env = environment(root, value)
         os.environ.update(env)  # Own shortcut process only; no saved settings.
         try:
-            result = await prepare_background(root, launcher, env, identity=identity, progress=progress)
+            result = await prepare_background(root, launcher, env, identity=identity, progress=progress,
+                                              **({"network": network} if network else {}))
         except AddressUnavailable as problem:
             # Another owner holds the saved address. Never adopt or stop it; only
             # the person's own Yes moves this installation to a new address.
@@ -287,8 +309,22 @@ async def _start(root, value, open_browser, progress):
             if not owner_notice(address_message(problem), confirm=True):
                 return {"background": False, "address": {"available": False, "reason": problem.kind}}
             await change_address(root, launcher, env)
-            result = await prepare_background(root, launcher, env, identity=identity, progress=progress)
+            result = await prepare_background(root, launcher, env, identity=identity, progress=progress,
+                                              **({"network": network} if network else {}))
     if open_browser:
+        if value.get("kind") == "windows-consumer-packaged":
+            from . import windows_network_permission
+            try:
+                result["networkPermission"] = await asyncio.to_thread(
+                    windows_network_permission.request, root,
+                    confirm=lambda text: owner_notice(text, confirm=True))
+            except (OSError, ValueError, RuntimeError, TimeoutError):
+                # Local readiness remains real even when Windows cannot grant
+                # network access. Do not restart/reinstall a healthy local host.
+                result["networkPermission"] = {"state": "review-needed", "permissionVerified": False}
+            if result["networkPermission"].get("permissionVerified") is not True:
+                owner_notice("Amplifier is ready on this PC. Access from other devices was not enabled. "
+                             "To review it later, open Amplifier status from the Start menu.")
         # Never silently import a CA or tell a user to bypass a browser warning.
         from . import browser_entry
         from .deployment import load_server_config
@@ -632,7 +668,7 @@ def _certificate_left(certificate, trust):
             + " Each works only for Amplifier on this PC.")
 
 
-async def _uninstall(root):
+async def _uninstall(root, *, packaged=False):
     """Stop the app and remove its sign-in task first; remove the Windows entries last.
 
     A failed step leaves every entry that the person needs to open, stop or
@@ -735,6 +771,14 @@ async def _uninstall(root):
             "Select No to keep Amplifier installed. Uninstall again when the work has finished.",
             confirm=True):
         return unchanged
+    if packaged:
+        from . import windows_network_permission
+        permission = await asyncio.to_thread(windows_network_permission.remove, root)
+        if permission["state"] not in {"removed", "absent"}:
+            owner_notice("Windows kept Amplifier's network permission. Amplifier remains installed so that "
+                         "you can review or remove that permission. Try uninstall again when you are ready.")
+            return {"ok": False, "operation": "uninstall", "networkPermission": permission,
+                    "userDataRetained": True, "installationFilesRetained": True}
     if delete:
         return await _delete(root, certificate, resumed=resumed)
 
@@ -894,7 +938,8 @@ async def _delete(root, certificate, *, resumed):
     # Last: the two folders that this running program runs from. After this
     # step the process imports nothing more and ends: its own files are gone.
     try:
-        last = await asyncio.to_thread(windows_uninstall.finish, root, done["token"], short=done["short"])
+        last = await asyncio.to_thread(windows_uninstall.finish, root, done["token"], short=done["short"],
+                                       **({"packaged": True} if done.get("packaged") else {}))
         started = True
     except (OSError, ValueError, RuntimeError):
         last, started = None, False
@@ -936,12 +981,20 @@ async def maintenance(root, operation):
                 entry = result.get("entry")
                 owner_notice(entry_notice("status", entry["name"], entry["retry"]) if entry
                              else result["message"])
+            if value.get("kind") == "windows-consumer-packaged":
+                from . import windows_network_permission
+                result["networkPermission"] = await asyncio.to_thread(windows_network_permission.observe, checked)
+                if (sys.stdout is None and result.get("ok") is True
+                        and result["networkPermission"].get("permissionVerified") is not True
+                        and owner_notice("Review access to Amplifier from your other devices?", confirm=True)):
+                    result["networkPermission"] = await asyncio.to_thread(windows_network_permission.request, checked,
+                        confirm=lambda text: owner_notice(text, confirm=True), repair=True)
             return result
         if operation == "uninstall":
             # The installation is checked. A step or a question of the uninstall that fails leaves it as
             # `Unfinished`, with its own text. Any other failure in it has no name of its own.
             step = "uninstall"
-            return await _uninstall(checked)
+            return await _uninstall(checked, **({"packaged": True} if value.get("kind") == "windows-consumer-packaged" else {}))
         if not owner_notice("Stop Amplifier's background app?", confirm=True):
             return {"ok": True, "cancelled": True}
         await asyncio.to_thread(command, "stop", checked / "app")

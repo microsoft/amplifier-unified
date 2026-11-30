@@ -1,0 +1,198 @@
+name: Qualify retained Windows host installation
+
+on:
+  workflow_dispatch:
+    inputs:
+      host_run_id:
+        description: Exact host-matrix run containing the selected Windows x64 sealed payload
+        type: string
+        required: true
+      baseline_run_id:
+        description: Optional earlier Windows host run for rollback then automatic sealed-payload refresh with package-network access blocked
+        type: string
+        required: false
+      baseline_scan_run_id:
+        description: Optional later clean scan of the unchanged baseline artifacts
+        type: string
+        required: false
+      baseline_scan_receipt_sha256:
+        description: Exact SHA256 of the selected baseline's later clean scan receipt
+        type: string
+        required: false
+      later_scan_run_id:
+        description: Optional completed scan-only run of the same unchanged producer artifacts
+        type: string
+        required: false
+      later_scan_receipt_sha256:
+        description: Exact SHA256 of that run's clean windows-defender-scan.json receipt
+        type: string
+        required: false
+      scan_only:
+        description: Scan the unchanged retained artifacts only; do not install or run them
+        type: boolean
+        default: false
+      refresh_definitions:
+        description: Normally refresh Defender definitions before scan-only qualification on this disposable runner
+        type: boolean
+        default: false
+      minimum_signature:
+        description: Minimum four-part Defender signature version for the requested refresh qualification
+        type: string
+        required: false
+      expected_scan_selection_sha256:
+        description: SHA256 of the original selected producer identity and all three artifact identities
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  native:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+      - run: python -m pip install 'packaging==25.0'
+      - name: Validate explicit later-scan selection
+        shell: pwsh
+        env:
+          LATER_RUN: ${{ inputs.later_scan_run_id }}
+          LATER_SHA256: ${{ inputs.later_scan_receipt_sha256 }}
+          BASELINE_RUN: ${{ inputs.baseline_run_id }}
+          BASELINE_SCAN_RUN: ${{ inputs.baseline_scan_run_id }}
+          BASELINE_SCAN_SHA256: ${{ inputs.baseline_scan_receipt_sha256 }}
+          SCAN_ONLY: ${{ inputs.scan_only }}
+          REFRESH: ${{ inputs.refresh_definitions }}
+        run: |
+          if ($env:LATER_RUN -or $env:LATER_SHA256) {
+            if ($env:LATER_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:LATER_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Select both the exact later scan run and receipt hash.' }
+            if ($env:SCAN_ONLY -eq 'true' -or $env:REFRESH -eq 'true') { throw 'A retained later scan is for installed qualification only; no scan replay.' }
+          }
+          if ($env:BASELINE_SCAN_RUN -or $env:BASELINE_SCAN_SHA256) {
+            if ($env:BASELINE_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:BASELINE_SCAN_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:BASELINE_SCAN_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Select the exact baseline run, later scan run and receipt hash.' }
+            if ($env:SCAN_ONLY -eq 'true' -or $env:REFRESH -eq 'true') { throw 'Baseline scan selection qualifies installation only; no scan replay.' }
+          }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: consumer-host-windows-x86_64
+          path: ${{ runner.temp }}/selected-host
+          run-id: ${{ inputs.host_run_id }}
+          github-token: ${{ github.token }}
+      - name: Read the exact retained producer revision
+        id: retained
+        shell: pwsh
+        run: |
+          $plan = Get-Content -Raw (Join-Path $env:RUNNER_TEMP 'selected-host/windows-setup/windows-consumer-plan.json') | ConvertFrom-Json
+          if ($plan.kind -ne 'windows-consumer-packaged' -or $plan.source -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid retained producer identity' }
+          "source=$($plan.source)" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ steps.retained.outputs.source }}
+          path: retained-producer
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.baseline_run_id != ''
+        with:
+          name: consumer-host-windows-x86_64
+          path: ${{ runner.temp }}/selected-baseline
+          run-id: ${{ inputs.baseline_run_id }}
+          github-token: ${{ github.token }}
+      - name: Read the exact baseline producer revision
+        if: inputs.baseline_run_id != ''
+        id: baseline
+        shell: pwsh
+        run: |
+          $plan = Get-Content -Raw (Join-Path $env:RUNNER_TEMP 'selected-baseline/windows-setup/windows-consumer-plan.json') | ConvertFrom-Json
+          if ($plan.kind -ne 'windows-consumer-packaged' -or $plan.source -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid baseline producer identity' }
+          "source=$($plan.source)" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: inputs.baseline_run_id != ''
+        with:
+          ref: ${{ steps.baseline.outputs.source }}
+          path: retained-baseline-producer
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.baseline_scan_run_id != ''
+        with:
+          name: windows-host-acceptance
+          path: ${{ runner.temp }}/selected-baseline-scan
+          run-id: ${{ inputs.baseline_scan_run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.later_scan_run_id != ''
+        with:
+          name: windows-host-acceptance
+          path: ${{ runner.temp }}/selected-later-scan
+          run-id: ${{ inputs.later_scan_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify unchanged input and exercise installed native owner
+        if: inputs.scan_only != true && inputs.refresh_definitions != true
+        shell: pwsh
+        env:
+          BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
+          LATER_RUN: ${{ inputs.later_scan_run_id }}
+          LATER_SHA256: ${{ inputs.later_scan_receipt_sha256 }}
+          BASELINE_SCAN_RUN: ${{ inputs.baseline_scan_run_id }}
+          BASELINE_SCAN_SHA256: ${{ inputs.baseline_scan_receipt_sha256 }}
+        run: |
+          $extra = @()
+          if ($env:BASELINE_RUN_ID) { $extra = @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'selected-baseline'), '--baseline-producer-source', (Join-Path $env:GITHUB_WORKSPACE 'retained-baseline-producer'), '--automatic-refresh') }
+          if ($env:BASELINE_SCAN_RUN) { $extra += @('--baseline-later-scan-receipt', (Join-Path $env:RUNNER_TEMP 'selected-baseline-scan/evidence/windows-defender-scan.json'), '--baseline-later-scan-sha256', $env:BASELINE_SCAN_SHA256, '--baseline-later-scan-run-id', $env:BASELINE_SCAN_RUN) }
+          if ($env:LATER_RUN) { $extra += @('--later-scan-receipt', (Join-Path $env:RUNNER_TEMP 'selected-later-scan/evidence/windows-defender-scan.json'), '--later-scan-sha256', $env:LATER_SHA256, '--later-scan-run-id', $env:LATER_RUN) }
+          python -B tests/fixtures/windows_packaged_artifact_native.py --artifact (Join-Path $env:RUNNER_TEMP 'selected-host') --producer-source (Join-Path $env:GITHUB_WORKSPACE 'retained-producer') --output (Join-Path $env:RUNNER_TEMP 'host-acceptance') @extra
+      - name: Refresh definitions for the pinned scan-only qualification
+        if: inputs.refresh_definitions == true
+        shell: pwsh
+        env:
+          SCAN_ONLY: ${{ inputs.scan_only }}
+          MINIMUM_SIGNATURE: ${{ inputs.minimum_signature }}
+          EXPECTED_SELECTION: ${{ inputs.expected_scan_selection_sha256 }}
+        run: |
+          if ($env:SCAN_ONLY -ne 'true') { throw 'Definition refresh is only supported for scan-only qualification' }
+          $root = Join-Path $env:RUNNER_TEMP 'selected-host'
+          $plan = Get-Content -Raw (Join-Path $root 'windows-setup/windows-consumer-plan.json') | ConvertFrom-Json
+          $archive = Join-Path $root "archive/amplifier-unified-$($plan.version)-windows-x86_64.zip"
+          python -B -I tests/fixtures/windows_consumer_definitions.py prepare --producer (Join-Path $root 'windows-setup') --archive $archive --receipt (Join-Path $env:RUNNER_TEMP 'host-acceptance/evidence/defender-definition-refresh.json') --minimum-signature "$env:MINIMUM_SIGNATURE" --selection-sha256 "$env:EXPECTED_SELECTION"
+          if ($LASTEXITCODE -ne 0) { throw 'Definition readiness was not established; no scan or installation was requested.' }
+      - name: Scan unchanged artifacts without installing or changing protection
+        if: inputs.scan_only == true
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'selected-host'
+          $plan = Get-Content -Raw (Join-Path $root 'windows-setup/windows-consumer-plan.json') | ConvertFrom-Json
+          $archive = Join-Path $root "archive/amplifier-unified-$($plan.version)-windows-x86_64.zip"
+          python -B -I scripts/scan_windows_consumer.py scan --producer (Join-Path $root 'windows-setup') --archive $archive --receipt (Join-Path $env:RUNNER_TEMP 'host-acceptance/evidence/windows-defender-scan.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Retained artifact scan was not clean; original artifact and earlier scan evidence are unchanged.' }
+      - name: Verify actual scan met the requested definition and original artifact floor
+        if: inputs.scan_only == true && inputs.refresh_definitions == true
+        shell: pwsh
+        env:
+          MINIMUM_SIGNATURE: ${{ inputs.minimum_signature }}
+          EXPECTED_SELECTION: ${{ inputs.expected_scan_selection_sha256 }}
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'selected-host'
+          $plan = Get-Content -Raw (Join-Path $root 'windows-setup/windows-consumer-plan.json') | ConvertFrom-Json
+          $archive = Join-Path $root "archive/amplifier-unified-$($plan.version)-windows-x86_64.zip"
+          python -B -I tests/fixtures/windows_consumer_definitions.py verify-scan --producer (Join-Path $root 'windows-setup') --archive $archive --receipt (Join-Path $env:RUNNER_TEMP 'host-acceptance/evidence/windows-defender-scan.json') --minimum-signature "$env:MINIMUM_SIGNATURE" --selection-sha256 "$env:EXPECTED_SELECTION"
+          if ($LASTEXITCODE -ne 0) { throw 'The actual scan did not meet the pinned qualification requirements.' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: windows-host-acceptance
+          path: |
+            ${{ runner.temp }}/host-acceptance/selection.json
+            ${{ runner.temp }}/host-acceptance/evidence
+            ${{ runner.temp }}/host-acceptance/baseline-verification/evidence
+          if-no-files-found: warn

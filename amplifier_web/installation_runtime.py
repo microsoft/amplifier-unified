@@ -106,8 +106,29 @@ def status(home):
     from .updates import active_release
     generation = active_release(home).get("current")
     if not generation:
-        return _baseline_status(Path(home))
+        return _packaged_status(home) or _baseline_status(Path(home))
     return _inspect(home, generation)
+
+
+def _packaged_status(home):
+    """Read the installed payload proof; never resolve a second base runtime.
+
+    The selection owner validates the serving interpreter, private installation
+    receipt, complete payload inventory and the original no-model audit. Merely
+    supplying an environment variable or finding installed packages is not a
+    qualification. A malformed selected payload must not fall back to downloads.
+    Explicit extension generations keep their existing qualification owner.
+    """
+    from .consumer_updates import running_qualification
+    qualified = running_qualification(home)
+    if qualified is None:
+        return None
+    return {"ok": True, "prepared": True, "generation": None, "packaged": True,
+            "version": qualified["version"], "revision": qualified["revision"],
+            "bundleSha256": qualified["consumerBundle"]["manifestSha256"],
+            "packageCount": len(qualified["componentGraph"]), "profileCount": 0,
+            "connectionRequired": _needs_connection(home),
+            "workerReady": False, "modelRequestSent": False}
 
 
 def _needs_connection(home):
@@ -206,6 +227,9 @@ async def prepare(home):
     with repair_lock(home):
         if active_release(home).get("current"):
             return await asyncio.to_thread(status, home)
+        packaged = await asyncio.to_thread(_packaged_status, home)
+        if packaged is not None:
+            return packaged
         if _needs_connection(home):
             return await _prepare_baseline(home)
         generation = uuid.uuid4().hex

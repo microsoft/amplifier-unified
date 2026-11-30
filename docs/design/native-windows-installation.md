@@ -4,6 +4,15 @@ Status: implementation design and qualification record. The README offers the
 consumer setup file for Windows 11 as an unsigned preview. This document is
 **not a native Windows support claim**.
 
+The complete-payload consumer installer adds the optional, OS-consented
+[network-permission contract](consumer-installation.md#windows-network-permission).
+Its fixed firewall operation is the narrow exception to older blanket
+no-elevation statements below. Setup, scheduled host, updates, certificate trust
+and user files keep their existing per-user authority. Refusing network consent
+must not prevent local use; no component changes global network policy or
+overrides an existing block. Native packet/UAC qualification is independent of
+the existing local installer and service qualification.
+
 ## Consumer lifecycle completion
 
 ### Windows app username and password
@@ -396,7 +405,13 @@ it was itself ended:
   launch record's launcher binding and the start programs. The saved record is
   removed only when that gate finds nothing, so a rollback that was ended after
   one of its steps is never taken for finished.
-- It stops whatever runs from the new launcher.
+- It stops the confirmed new host. A refresh does not treat Scheduler's
+  accepted Start as a new host identity.
+  It first confirms the unchanged owned task was stopped, requests a fresh
+  start, and waits for a different private run receipt whose native process
+  identity is still alive. Rollback retains that exact run as its Stop target.
+  A changed run or an unconfirmed start remains unresolved; it never sends an
+  old host's Stop to a later host or retries an unknown Start automatically.
 - It puts the launch record's launcher binding back first, under the pointer
   lock (`application_generations.restore_binding`). A record that already
   names the previous launcher needs nothing, even if an app update changed the
@@ -5536,3 +5551,59 @@ Two independent reviews assessed the earlier evidence brief, not source or
 DTU execution. Their requested consumer/provenance and native-wheel checks now
 have the bounded evidence above. Their native runtime, security/lifecycle and
 clean-install gaps remain open. Both activation gates stay closed.
+
+### Complete host archive candidate, November 28, 2026
+
+The consumer installer has an additional version-2 plan for the canonical
+complete host archive. This reuses the private installation, Task Scheduler,
+HTTPS/trust, shell, maintenance and uninstall owners described above. It does
+not add a second service or application activation pointer. See
+[consumer installation](consumer-installation.md#windows-complete-payload-integration)
+for the payload layout, native producer and qualification boundaries.
+
+The new launcher refresh branch moves the complete `host/` directory, qualifies
+the selected replacement with its private Python, updates the native private
+receipt, and rebinds the existing generation pointer. Recovery restores the
+whole prior payload and receipts and verifies its full inventory before claiming
+rollback. The earlier wheel-based branch and its entrypoint restoration remain
+unchanged. A successful portable transaction test is not evidence that the new
+installer has run on a clean Windows 11 consumer device.
+
+## Exact Windows consumer artifact scanning (2026-11-28)
+
+Complete host setup now retains the actual inbox C# compiler's file hash, byte
+count, file version and product version in its build receipt. The producer checks
+that the compiler bytes remain unchanged through both native compilations. The
+record describes the compiler used; it is not a signature on the delivered app.
+
+`scripts/scan_windows_consumer.py` runs Microsoft Defender's custom scan on the
+exact setup executable, native command executable and original sealed host ZIP.
+It uses the documented per-scan `-DisableRemediation` mode, which includes archive
+contents and ignores scan exclusions, without changing Defender preferences,
+real-time protection or exclusions. It neither restores quarantine nor retries
+an uncertain scan. The scanner must already be active and Microsoft-signed. A
+missing scanner, error, detection, timeout, changed bytes or changed scanner
+configuration cannot qualify delivery.
+
+The private `windows-defender-scan.json` receipt binds the source, version,
+compiler, build-receipt hash and all three artifact hashes. It retains the exact
+scanner, engine and signature versions, signature time, scan times, exit codes
+and bounded output. Complete-host producer verification requires this clean
+receipt. Publication on Linux verifies the receipt and original artifact bytes;
+it does not run Defender, infer a pass from artifact presence, or rewrite an old
+result. A scan is separate from Authenticode, SmartScreen reputation, Windows 11
+setup, browser trust and actual end-user acceptance. Scanner metadata and output
+are private qualification evidence, not additional public installer assets.
+
+The original private 0.134.2 candidate at `8f930518d0ddd24072c64bc100ecddce1057717a`
+remains unqualified for Windows 11 consumer delivery. Before a fresh guest was
+started, real-time Defender quarantined its unchanged 160,256-byte setup
+executable as `Trojan:Win32/Wacatac.B!ml` (engine `1.1.26100.4`, definitions
+`1.463.518.0`). Its SHA-256 is
+`3a4bbf139bf3abe976260ece2c6bd6746b442e0b4302e4e773781a44168ba554`.
+The detection reports that it did not execute. The separate host ZIP and its
+hosted installation/Work/service evidence are retained; neither that success nor
+static source inspection clears the detection. No protection was changed and no
+quarantined file was restored. A later candidate's result cannot relabel this one.
+
+Command semantics: [Microsoft Defender command-line reference](https://learn.microsoft.com/en-us/defender-endpoint/command-line-arguments-microsoft-defender-antivirus).

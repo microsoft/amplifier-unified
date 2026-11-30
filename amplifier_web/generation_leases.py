@@ -54,7 +54,7 @@ def _process_exists(pid):
         kernel32.CloseHandle(handle)
 
 
-def references(home):
+def references(home, *, cleanup=True):
     generations = set()
     for path in (Path(home) / "updates/worker-leases").glob("*.json"):
         record = json.loads(path.read_text())
@@ -67,7 +67,8 @@ def references(home):
         if not _process_exists(record["pid"]):
             # Crash recovery: no live holder remains. PID reuse can only retain
             # too much storage, never remove a live generation.
-            path.unlink(missing_ok=True)
+            if cleanup:
+                path.unlink(missing_ok=True)
             continue
         generations.add(record["generation"])
     return generations

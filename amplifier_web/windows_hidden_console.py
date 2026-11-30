@@ -132,8 +132,9 @@ def _attach(timeout, rollback):
     saved = [(name, kernel.GetStdHandle(name)) for name in _STANDARD_HANDLES]
     # CREATE_NO_WINDOW gives a console program a console without a window.
     # This process then joins that console; it lives while any process uses it.
+    # Its base Python may be sealed; -I ignores the inherited no-bytecode flag.
     helper = subprocess.Popen(
-        [str(python), "-I", "-S", "-c", _HELPER], executable=str(python), cwd=str(python.parent),
+        [str(python), "-B", "-I", "-S", "-c", _HELPER], executable=str(python), cwd=str(python.parent),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW)
     attached = False

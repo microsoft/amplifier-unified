@@ -67,6 +67,18 @@ Explicit Open chat / Compose / Settings -> deliberate focus transition
    Broken: a recovered reply goes to the current chat or executes twice.
    Affected: people replying while offline or changing connections.
 
+7. **DC7 — Installation permission stays specific.** A full native package
+   reuses the host's installation and update owner; connecting remotely remains
+   available without installing a local host. Local use survives a declined
+   optional network permission. The platform may request its own consent for
+   access from other devices, but that grants only the installation's recorded
+   scope, never permission to weaken global policy or override a block. A
+   recorded choice is preserved across ordinary application updates and address
+   changes. Unknown completion is inspected before retry, and uninstall retains
+   enough evidence to recover any platform effect that could not be removed.
+   Broken: declining network access prevents local work, or every update asks
+   again for the same permission. Affected: people installing and moving devices.
+
 ## Not in v1
 
 Identical Mac/Windows widgets, colors, badge geometry or update frameworks.
@@ -89,4 +101,5 @@ What minimum host release can be established by a focused compatibility matrix?
 
 | Date | Change | Basis |
 | --- | --- | --- |
+| 2026-11-28 | Add DC7 for user-directed complete native installation, optional network consent and retained recovery. | Product-owner consumer installer and roaming-network direction; platform qualification remains separate. |
 | 2026-10-20 | Name DC1–6 and separate shared desktop behavior from platform presentation. | Product-owner approval to align vision/contracts across the Mac client and Unified, including the planned Windows experience; existing desktop requirements preserved. |

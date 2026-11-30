@@ -31,6 +31,37 @@ def detect_platform(user_agent: str | None) -> Platform:
     return Platform.OTHER
 
 
+def render_consumer_setup_page(code: str, *, tailscale: dict | None = None) -> str:
+    """Guided native import for a new packaged host; no command-line ritual."""
+    remote = ''
+    if tailscale and tailscale.get('status') == 'ready' and tailscale.get('origin'):
+        from .deployment import validate_origin
+        from urllib.parse import urlsplit
+        origin = validate_origin(tailscale['origin'])
+        if urlsplit(origin).scheme == 'https' and urlsplit(origin).hostname.endswith('.ts.net'):
+            remote = f'''<h2>Connect with Tailscale</h2>
+<p>If your other computer is on the same Tailscale network, <a href="{escape(origin, quote=True)}">open Amplifier securely</a> and sign in. You can install the PWA from that address. No certificate import is needed for this connection.</p>
+<p>The host has a valid certificate. The other computer’s connection has not been checked.</p>
+<h2>Connect on your local network</h2>'''
+    return f'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect another computer to Amplifier</title><style>
+body {{ font: 17px/1.5 system-ui,sans-serif; color:#17212b; background:#f4f7f9; margin:0; }}
+main {{ max-width:42rem; margin:2rem auto; padding:2rem; background:white; }}
+h1 {{ line-height:1.2; }} li {{ margin:1rem 0; }} code {{ font-size:1.2rem; overflow-wrap:anywhere; }}
+a {{ color:#0758a8; }} @media(max-width:40rem) {{ main {{ margin:0; padding:1.25rem; }} }}
+</style></head><body><main><h1>Connect another computer</h1>
+<p>Keep this page open on the computer already running Amplifier.</p>
+{remote}
+<ol><li><a href="/setup/connection">Download the connection file</a> and send it to your other computer using your usual file-sharing method. It contains only public connection information.</li>
+<li>On that computer, open Amplifier or Amplifier Host Setup, choose <strong>Connect to another computer</strong>, and select the file.</li>
+<li>Check that the code below matches the one in setup, then allow the secure connection when your computer asks.</li></ol>
+<p><strong>Connection code</strong></p><p><code>{escape(code)}</code></p>
+<p>You can then open Amplifier in your browser and sign in. Installing the PWA is optional. You do not need to install a second host.</p>
+<p>The connection file is for computers on the same local network. Local access continues to work when Tailscale is unavailable.</p>
+<p><a href="/">Return to Amplifier</a></p></main></body></html>'''
+
+
 _BOOTSTRAP = """
 <ol>
   <li><strong>Before using this HTTPS address in a browser</strong>, on the trusted host that already owns the CA, export its existing public certificate: <code>amplifier-unified setup-tls export &gt; amplifier-unified-ca.crt</code>.</li>

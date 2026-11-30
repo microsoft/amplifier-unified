@@ -1,0 +1,280 @@
+"""Complete-payload transaction regressions; Windows transport has separate CI."""
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from amplifier_web import application_generations as generations, consumer_updates as updates
+from amplifier_web import windows_consumer_payload as native
+from amplifier_web import windows_launcher_refresh as refresh, windows_service as service
+from amplifier_web.consumer_runtime import load_runtime
+
+
+def payload(folder, version, revision):
+    site = folder / "python/Lib/site-packages"
+    info = site / f"amplifier_unified-{version}.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(f"Metadata-Version: 2.4\nName: amplifier-unified\nVersion: {version}\n")
+    (info / "direct_url.json").write_text(json.dumps({"url": "file:///build/app.whl",
+        "archive_info": {"hashes": {"sha256": "c" * 64}}}))
+    (site / "amplifier_web").mkdir()
+    stamp = {"schema": 1, "repository": updates.artifacts.REPOSITORY, "version": version, "revision": revision}
+    (site / "amplifier_web/release-source.json").write_text(json.dumps(stamp))
+    for name in ("python.exe", "pythonw.exe"):
+        (folder / "python" / name).write_bytes(b"MZ fixture never executed " + version.encode())
+    source = "runtime/sources/" + "d" * 24
+    (folder / source).mkdir(parents=True)
+    (folder / source / "bundle.md").write_text("fixture")
+    (folder / "runtime/sources.json").write_text(json.dumps({"schema_version": 1, "sources": [{
+        "uri": "git+https://github.com/example/work@main", "revision": "e" * 40, "root": source, "packages": []}]}))
+    files = []
+    for path in sorted(folder.rglob("*")):
+        if path.is_file():
+            path.chmod(0o644)
+            files.append({"path": path.relative_to(folder).as_posix(), "size": path.stat().st_size,
+                          "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "mode": 0o644})
+    manifest = {"schema_version": 1, "product": "amplifier-unified", "version": version, "source": revision,
+        "target": "windows-x86_64", "python": "python/python.exe", "files": files, "features": [],
+        "runtime": {"schema_version": 1, "sources": "runtime/sources.json", "profiles": ["work"],
+                    "local_roots": ["python/Lib/site-packages"]},
+        "build_inputs": {"wheels": [{"name": "amplifier-unified", "version": version, "sha256": "c" * 64}]}}
+    raw = json.dumps(manifest).encode()
+    (folder / "bundle.json").write_bytes(raw)
+    delivery = {"url": f"{updates.artifacts.SOURCE}/releases/download/v{version}/amplifier-unified-{version}-windows-x86_64.zip",
+                "sha256": "f" * 64, "manifestSha256": hashlib.sha256(raw).hexdigest(), "target": "windows-x86_64"}
+    return delivery
+
+
+def rows(runtime):
+    m = runtime.manifest
+    return [{"name": "amplifier-unified", "version": m["version"],
+             "direct": {"url": "file:///build/app.whl", "archive_info": {"hashes": {"sha256": "c" * 64}}},
+             "stamp": {"schema": 1, "repository": updates.artifacts.REPOSITORY,
+                       "version": m["version"], "revision": m["source"]}}]
+
+
+@pytest.fixture
+async def installed(tmp_path, monkeypatch):
+    root, old, new = tmp_path / "installation", ("1.0.0", "a" * 40), ("2.0.0", "b" * 40)
+    home = root / "app"
+    (home / "config/services").mkdir(parents=True)
+    delivery = payload(root / "host", *old)
+    for file in ("bin/amplifier-unified.exe", "uv/uv.exe", "git/cmd/git.exe"):
+        path = root / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"MZ fixed native helper")
+    receipt = {"schema": 2, "kind": native.KIND, "version": old[0], "revision": old[1], "delivery": delivery,
+        "launcherSha256": hashlib.sha256((root / "bin/amplifier-unified.exe").read_bytes()).hexdigest(),
+        "uv": str(root / "uv/uv.exe"), "git": str(root / "git/cmd/git.exe")}
+    (root / native.RECEIPT).write_text(json.dumps(receipt))
+    # Exercise the real receipt/inventory/transaction owners. Only Windows ACL
+    # transport and subprocess execution are substituted on this POSIX runner.
+    from amplifier_web import windows_files, windows_read_files
+    @contextmanager
+    def directory(path, **kwargs):
+        path = Path(path)
+        if kwargs.get("create"):
+            path.mkdir(parents=True, exist_ok=True)
+        class Owned:
+            def read_private(self, name, limit):
+                # Preserve the native transport contract in this POSIX fixture;
+                # a permissive stub previously hid an invalid 16 MiB request.
+                assert type(limit) is int and 0 <= limit <= 1024 * 1024
+                raw = (path / name).read_bytes()
+                assert len(raw) <= limit
+                return raw
+        yield Owned()
+    monkeypatch.setattr(windows_files, "address", lambda path: Path(path))
+    monkeypatch.setattr(windows_files, "directory", directory)
+    monkeypatch.setattr(windows_read_files, "open_file", lambda path: open(path, "rb"))
+    from amplifier_web import consumer_installation
+    # Keep the shared baseline validator intact. Its platform dispatch is the
+    # only difference on this POSIX runner; replacing baseline_runtime itself
+    # concealed a missing target in the native record during real refresh.
+    monkeypatch.setattr(consumer_installation, "record", native.record)
+    import subprocess
+    def probe_graph(command, **options):
+        assert command[1:4] == ["-B", "-I", "-c"]
+        assert command[4] == updates.components.GRAPH_PROBE
+        folder = Path(command[0]).parent.parent
+        selected = load_runtime(folder, expected_sha256=hashlib.sha256((folder / "bundle.json").read_bytes()).hexdigest())
+        return SimpleNamespace(returncode=0, stdout=json.dumps(rows(selected)))
+    monkeypatch.setattr(subprocess, "run", probe_graph)
+    calls, fault = [], {}
+    async def process(*argv, **options):
+        argv = list(map(str, argv))
+        calls.append(argv)
+        assert argv[0].endswith("python.exe"), "no uv/pip/download or alternate interpreter"
+        folder = Path(argv[0]).parent.parent
+        selected = load_runtime(folder, expected_sha256=hashlib.sha256((folder / "bundle.json").read_bytes()).hexdigest())
+        if "amplifier_web.windows_consumer" in argv:
+            if fault.get("audit"):
+                raise RuntimeError("audit failed")
+            proof = await updates.qualify_runtime(selected, run=process)
+            save_proof(proof)
+            return "{}"
+        code = argv[argv.index("-c") + 1]
+        if code == updates.components.GRAPH_PROBE:
+            return json.dumps(rows(selected))
+        if "can_read_candidate" in code or 'print("compatible")' in code:
+            return "compatible"
+        from amplifier_web.app_updates import PROBE
+        assert code == PROBE
+        if fault.get("probe") and selected.manifest["version"] == new[0]:
+            raise RuntimeError("probe failed")
+        report = {key: True for key in ("ok", "isolated", "packageInEnvironment", "frontendPresent", "loginAvailable", "workerImportsAvailable")}
+        return "AMPLIFIER_UPDATE_PROBE=" + json.dumps({**report, "stage": "complete", "version": selected.manifest["version"]})
+    def save_proof(checked):
+        selected = json.loads((root / native.RECEIPT).read_text())
+        proof = {"schema": 2, "receiptDigest": native._digest(selected),
+                 "installation": generations.bootstrap_identity(root / "host/python"),
+                 "qualification": {**checked, "consumerBundle": selected["delivery"],
+                     "version": selected["version"], "revision": selected["revision"]}}
+        (root / native.QUALIFICATION).write_text(json.dumps(proof))
+    save_proof(await updates.qualify_runtime(native.runtime(root), run=process))
+    folder = generations.directory(home, new[1], "1" * 32)
+    candidate_delivery = payload(folder / "payload", *new)
+    candidate = {"version": new[0], "revision": new[1], "generation": "1" * 32, "consumerBundle": candidate_delivery}
+    candidate.update(await updates.qualify_runtime(updates.selected_runtime(folder, candidate), run=process))
+    (folder / "validated.json").write_text(json.dumps(candidate))
+    (folder / "components.txt").write_text(updates.components.requirements(candidate["componentGraph"]))
+    generations.promote(home, candidate, root / "host/python")
+    monkeypatch.setattr(sys, "prefix", str(folder / "payload/python"))
+    monkeypatch.setattr(refresh, "_WINDOWS", False)
+    monkeypatch.setattr(refresh, "_python", lambda prefix, windowless=False: Path(prefix) / ("pythonw.exe" if windowless else "python.exe"))
+    class Service:
+        launcher = root / "host/python"
+        registration = "2" * 32
+        up = True
+        events = []
+        tool_path, launch_roots, github_access = "unused", {}, "anonymous"
+        def inside_host(self): return False
+        def handoff_in_flight(self): return False
+        def running(self): return self.up
+        def stop(self): self.events.append("stop"); self.up = False
+        def start(self): self.events.append("start"); self.up = True
+        async def ready(self, wait):
+            return self.up and not (fault.get("health") and native.read(root)["version"] == new[0])
+    calls.clear()
+    return SimpleNamespace(root=root, home=home, receipt=receipt, calls=calls, process=process,
+                           service=Service(), fault=fault, old=old, new=new)
+
+
+async def test_native_setup_selection_is_private_and_bound_to_inventory(installed):
+    t = installed
+    assert native.record(t.home)["bootstrap"] == str(t.root / "host/python")
+    assert native.runtime(t.root).manifest["source"] == t.old[1]
+    (t.root / "host/python/python.exe").write_bytes(b"MZ tampered")
+    with pytest.raises(ValueError, match="inventory"):
+        native.runtime(t.root)
+
+
+async def test_shared_baseline_reads_complete_native_installation_binding(installed):
+    from amplifier_web import consumer_installation
+    t = installed
+    record = native.record(t.home)
+    selected = consumer_installation.baseline_runtime(t.home)
+    assert record['target'] == record['delivery']['target'] == 'windows-x86_64'
+    assert selected.python == t.root / 'host/python/python.exe'
+    assert selected.manifest['source'] == t.old[1]
+    assert selected.sha256 == record['delivery']['manifestSha256']
+
+
+@pytest.mark.parametrize("mutation", ["launcher", "platform", "manifest", "qualification"])
+async def test_changed_setup_receipt_never_becomes_an_update_target(installed, mutation):
+    t = installed
+    if mutation == "launcher":
+        (t.root / "bin/amplifier-unified.exe").write_bytes(b"MZ changed")
+    elif mutation == "qualification":
+        proof = json.loads((t.root / native.QUALIFICATION).read_text())
+        proof["receiptDigest"] = "0" * 64
+        (t.root / native.QUALIFICATION).write_text(json.dumps(proof))
+    else:
+        receipt = dict(t.receipt)
+        receipt["delivery"]["target" if mutation == "platform" else "manifestSha256"] = "linux-x86_64" if mutation == "platform" else "0" * 64
+        (t.root / native.RECEIPT).write_text(json.dumps(receipt))
+    with pytest.raises(ValueError):
+        native.record(t.home)
+    assert not t.service.events
+
+
+async def test_complete_launcher_refresh_reuses_pointer_and_keeps_manifest_bytes(installed):
+    t = installed
+    original = (t.root / "host/bundle.json").read_bytes()
+    target = generations.active(t.home)
+    expected = (target["folder"] / "payload/bundle.json").read_bytes()
+    result = await refresh.refresh(t.service, t.home, process=t.process)
+    assert result["ok"] and result["ready"] and t.service.events == ["stop", "start"], result
+    assert (t.root / "host/bundle.json").read_bytes() == expected
+    assert (Path(result["previousLauncher"]) / "bundle.json").read_bytes() == original
+    assert native.record(t.home)["revision"] == t.new[1]
+    assert generations.active(t.home)["bootstrap"] == generations.bootstrap_identity(t.root / "host/python")
+    assert generations.active(t.home)["generation"] == target["generation"]
+    assert not refresh.unfinished(t.home)
+
+
+@pytest.mark.parametrize("failure", ["probe", "audit", "health"])
+async def test_failed_complete_refresh_restores_payload_receipt_and_pointer(installed, failure):
+    t = installed
+    saved = {p: p.read_bytes() for p in (t.root / "host/bundle.json", t.root / native.RECEIPT,
+             t.root / native.QUALIFICATION, t.home / "updates/application-active.json")}
+    t.fault[failure] = True
+    result = await refresh.refresh(t.service, t.home, process=t.process)
+    assert result["ok"] is False and result["rolledBack"] and result["ready"]
+    assert all(path.read_bytes() == raw for path, raw in saved.items())
+    assert native.runtime(t.root).manifest["source"] == t.old[1]
+    assert not refresh.unfinished(t.home)
+
+
+async def test_task_uses_exact_packaged_windowless_generation(installed):
+    t = installed
+    task = SimpleNamespace(python=str(t.root / "host/python/pythonw.exe"), data_dir=str(t.home))
+    python, target = service._launch_python(task)
+    assert Path(python) == target["folder"] / "payload/python/pythonw.exe"
+    assert native.bootstrap(task.python, t.home) == t.root / "host/python"
+
+
+def test_new_payload_names_remain_foreign_to_legacy_uninstall():
+    from amplifier_web import windows_uninstall as uninstall
+    names = ["host", "bin", "host.zip"]
+    assert uninstall.sort(names)["foreign"] == names
+    selected = uninstall.sort(names, packaged=True)
+    assert selected["running"] == ["host", "bin"] and selected["program"] == ["host.zip"]
+    assert uninstall.altered(["Host"], packaged=True) == ["Host"]
+    assert uninstall.altered(["Host"]) == []
+
+
+async def test_native_companion_observes_actual_generation_without_restarting(installed, monkeypatch):
+    from amplifier_web import deployment, tls, installation_health
+    t = installed
+    monkeypatch.setattr(native, 'installation', lambda root: (t.root, native.read(root)))
+    monkeypatch.setattr(service, '_read', lambda home: ({'exists': True}, SimpleNamespace(
+        python=str(t.root / 'host/python/pythonw.exe'))))
+    monkeypatch.setattr(deployment, 'load_server_config', lambda home: {
+        'port': 23456, 'public_origins': ['https://localhost:23456']})
+    monkeypatch.setattr(tls, 'ca_fingerprint', lambda home: 'f' * 64)
+    seen = []
+    async def status(home, wait):
+        seen.append((home, wait))
+        return {'ok': True, 'processVerified': True, 'responding': True}
+    monkeypatch.setattr(installation_health, 'status', status)
+    observed = await native.observe_installed(t.root)
+    assert observed['ok'] and observed['service']['ready']
+    assert (observed['version'], observed['revision']) == t.new
+    assert observed['network'] == {'origin': 'https://localhost:23456', 'caFingerprint': 'f' * 64}
+    assert observed['browserTrustVerified'] is False
+    assert seen == [(t.home, 10)] and t.service.events == []
+
+
+async def test_native_companion_observation_rejects_another_task(installed, monkeypatch):
+    t = installed
+    monkeypatch.setattr(native, 'installation', lambda root: (t.root, native.read(root)))
+    monkeypatch.setattr(service, '_read', lambda home: ({'exists': True}, SimpleNamespace(
+        python=str(t.root / 'other/Scripts/pythonw.exe'))))
+    with pytest.raises(ValueError, match='another installation'):
+        await native.observe_installed(t.root)
+    assert t.service.events == []

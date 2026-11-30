@@ -558,8 +558,11 @@ class LaunchOrderingTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(sys.modules, {
             "msvcrt": SimpleNamespace(get_osfhandle=lambda fd: fd)}))
         self.enterContext(patch.object(jobs.os, "set_handle_inheritable", create=True))
+        # Keep the real constructor on Windows: the bytecode regression below
+        # also starts an actual subprocess after the mocked guard has settled.
         self.enterContext(patch.object(
-            jobs.subprocess, "STARTUPINFO", SimpleNamespace, create=True))
+            jobs.subprocess, "STARTUPINFO",
+            getattr(subprocess, "STARTUPINFO", SimpleNamespace), create=True))
         self.status = self.enterContext(patch.object(
             jobs.WindowsOwnedProcess, "_status", new_callable=AsyncMock))
         self.status.side_effect = [
@@ -589,8 +592,8 @@ class LaunchOrderingTests(unittest.IsolatedAsyncioTestCase):
         result = await owner.wait()
         self.assertEqual(self.events, [
             "configured", "spawn", "identity", "assigned", "membership", "GO"])
-        self.assertEqual(self.spawn_args[:3], (BASE_PYTHON, "-I", "-S"))
-        self.assertEqual(Path(self.spawn_args[3]), GUARD)
+        self.assertEqual(self.spawn_args[:4], (BASE_PYTHON, "-B", "-I", "-S"))
+        self.assertEqual(Path(self.spawn_args[4]), GUARD)
         self.assertEqual(self.spawn_kwargs["cwd"], str(Path(BASE_PYTHON).parent))
         self.assertEqual(self.spawn_kwargs["env"], {"SystemRoot": "synthetic"})
         self.assertTrue(self.spawn_kwargs["close_fds"])
@@ -605,6 +608,27 @@ class LaunchOrderingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cfg["argv"], [PYTHON, "-c", "pass"])
         self.assertEqual(owner.identity, jobs.ProcessIdentity(321, 111, 654, 222))
         self.assertEqual(result.active_processes, 0)
+
+    async def test_guard_imports_never_write_bytecode_despite_isolated_environment(self):
+        owner = await self.start()
+        await owner.wait()
+        # Use the actual captured launch flags against real stdlib imports.
+        # A relocated cache makes writes visible even when the test interpreter
+        # already has compiled stdlib files. The control proves -I ignores the
+        # inherited environment switch; only explicit -B preserves the payload.
+        with tempfile.TemporaryDirectory() as folder:
+            cache = Path(folder) / 'cache'
+            flags = list(self.spawn_args[1:4])
+            code = "import runpy; runpy.run_path(" + repr(str(GUARD)) + ", run_name='guard_import_probe')"
+            def run(selected):
+                return subprocess.run([PYTHON, *selected, '-X', 'pycache_prefix=' + str(cache), '-c', code],
+                    env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}, capture_output=True, timeout=15)
+            result = run(flags)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(list(cache.rglob('*.pyc')))
+            result = run([value for value in flags if value != '-B'])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(list(cache.rglob('*.pyc')), 'The control must demonstrate the original mutation')
 
     async def test_configuration_failure_prevents_even_guard_spawn(self):
         self.native.configure.side_effect = OSError("set/query failure")
@@ -1023,7 +1047,7 @@ class HiddenConsoleTests(unittest.TestCase):
         order.attach_mock(helper.stdin.close, "release")
         self.assertEqual(hidden_console.ensure_hidden_console(), {"status": "attached"})
         argv = popen.call_args.args[0]
-        self.assertEqual(argv[:3], [str(folder / "python.exe"), "-I", "-S"])
+        self.assertEqual(argv[:4], [str(folder / "python.exe"), "-B", "-I", "-S"])
         self.assertEqual(popen.call_args.kwargs["creationflags"], 0x08000000)
         # Console membership first. The earlier pipe/absent handles and the
         # control handler follow at once. Only then may the helper end.

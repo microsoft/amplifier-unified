@@ -897,6 +897,9 @@ async def test_postpromotion_recovery_verifies_serving_witness_not_new_launch_ta
     monkeypatch.setattr(handoff, 'sys', native_sys)
     monkeypatch.setattr(app_updates, 'sys', native_sys)
     monkeypatch.setattr(app_updates, 'os', SimpleNamespace(name='nt'))
+    # Generation interpreter selection now owns the packaged/venv layout.
+    # Model Windows there too while retaining real POSIX fixture file I/O.
+    monkeypatch.setattr(generations, 'os', SimpleNamespace(**{**vars(os), 'name': 'nt'}))
     monkeypatch.setattr(windows_service, 'sys', native_sys)
     monkeypatch.setattr(handoff, '_read', Path.read_bytes)
     monkeypatch.setattr(app_updates, 'installed_target', actual_installed_target)

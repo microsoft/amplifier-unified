@@ -15,7 +15,7 @@ from amplifier_web.native_foreground import NativeForeground, observation_metada
 async def test_helper_failures_bounded_and_reaped(monkeypatch,source):
     create=asyncio.create_subprocess_exec;processes=[]
     async def fixture(*args,**kwargs):
-        assert args[1]=='-I' and args[-1]=='status'
+        assert args[1:3]==('-B', '-I') and args[-1]=='status'
         p=await create(sys.executable,'-I','-c',source,**kwargs);processes.append(p);return p
     monkeypatch.setattr(asyncio,'create_subprocess_exec',fixture)
     with pytest.raises(ValueError):await NativeForeground().run('status')

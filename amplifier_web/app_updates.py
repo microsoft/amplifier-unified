@@ -104,7 +104,7 @@ else:
  # app's own sibling packages. Use this installed candidate, outside its root,
  # without host site-packages, environment paths, or user-site metadata.
  with tempfile.TemporaryDirectory() as cwd:
-  result=subprocess.run([sys.executable,"-I","-S","-c",worker_probe,str(p)],
+  result=subprocess.run([sys.executable,"-B","-I","-S","-c",worker_probe,str(p)],
                         cwd=cwd,capture_output=True,text=True,timeout=15,
                         creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
  assert result.returncode==0
@@ -200,7 +200,7 @@ async def prepare_browser(manager, python, extras):
         return
     from .app_features import managed_browser_cache, _managed_browser_path
     managed_browser_cache(manager.home).mkdir(parents=True, exist_ok=True, mode=0o700)
-    await manager.diagnostics.run('managed-browser-install', process, python, '-I', '-m',
+    await manager.diagnostics.run('managed-browser-install', process, python, '-B', '-I', '-m',
         'playwright', 'install', 'chromium', **browser_process_options(manager, extras), timeout=900)
     receipt = await qualify_browser(manager, python)
     _managed_browser_path.cache_clear()
@@ -213,7 +213,7 @@ from amplifier_web.app_features import qualify_managed_browser
 print(json.dumps(asyncio.run(asyncio.wait_for(qualify_managed_browser(),timeout=12))))
 '''
     try:
-        output = await manager.diagnostics.run('managed-browser-probe', process, python, '-I', '-c', probe,
+        output = await manager.diagnostics.run('managed-browser-probe', process, python, '-B', '-I', '-c', probe,
             **browser_process_options(manager, ['managed-browser']), timeout=15)
         receipt = json.loads(output)
         if (not isinstance(receipt, dict) or receipt.get('blankLaunchVerified') is not True
@@ -304,13 +304,22 @@ async def check():
         tag=data['tag_name'];version=version_tuple(tag)
         if not version or data.get('draft') or data.get('prerelease'):raise ValueError('Unsupported release tag')
         stage='release_revision'
-        async def tag_lookup():
-            return await process('git','ls-remote',SOURCE,'refs/tags/'+tag,'refs/tags/'+tag+'^{}',env=git_environment(),timeout=30)
-        output=await cached(['release-tag', SOURCE, tag], tag_lookup)
-        rows=[line.split() for line in output.splitlines()]
-        if any(len(row)!=2 for row in rows):raise ValueError('Invalid release tag response')
-        revision=next((row[0] for row in rows if row[1].endswith('^{}')),rows[0][0] if rows else '')
-        if not re.fullmatch('[0-9a-f]{40}',revision):raise ValueError('Release revision not found')
+        from .consumer_updates import running_runtime, release_revision, release_delivery
+        packaged = running_runtime()
+        if packaged is not None:
+            async def consumer_tag_lookup():
+                return await release_revision(github_read, tag)
+            revision = await cached(['consumer-release-tag', SOURCE, tag], consumer_tag_lookup)
+            delivery = await release_delivery(tag, revision, packaged.manifest['target'])
+            base['consumerBundle'] = delivery
+        else:
+            async def tag_lookup():
+                return await process('git','ls-remote',SOURCE,'refs/tags/'+tag,'refs/tags/'+tag+'^{}',env=git_environment(),timeout=30)
+            output=await cached(['release-tag', SOURCE, tag], tag_lookup)
+            rows=[line.split() for line in output.splitlines()]
+            if any(len(row)!=2 for row in rows):raise ValueError('Invalid release tag response')
+            revision=next((row[0] for row in rows if row[1].endswith('^{}')),rows[0][0] if rows else '')
+            if not re.fullmatch('[0-9a-f]{40}',revision):raise ValueError('Release revision not found')
         current=version_tuple(__version__)
         ahead=version<current
         if version>current:
@@ -325,7 +334,7 @@ async def check():
         # An available app replaces this graph. Do not spend time checking the
         # old host's components against declarations about to be replaced.
         stage='components'
-        component_updates = await components.updates(process, git_environment()) if version == current else []
+        component_updates = await components.updates(process, git_environment()) if version == current and packaged is None else []
         # Never downgrade a development host to an older published application.
         refresh_components = bool(component_updates) and not ahead
         return {**base,'status':'update' if version>current or refresh_components else 'current','latest':tag,'revision':revision,
@@ -378,6 +387,12 @@ async def _stage(manager, *, selected=None, extras):
     if release.get('status')!='update':raise ValueError('Check for an application release first')
     revision=release['revision']
     if not re.fullmatch('[0-9a-f]{40}',revision):raise ValueError('Invalid release revision')
+    from .consumer_updates import running_runtime
+    packaged = running_runtime(manager.home)
+    if packaged is not None or release.get('consumerBundle') is not None:
+        if selected:
+            raise ValueError('Packaged optional capability updates require a complete selected payload.')
+        return await _stage_consumer(manager, release, extras)
     generation=uuid.uuid4().hex
     from .application_generations import directory
     folder=directory(manager.home, revision, generation)
@@ -459,6 +474,52 @@ async def _stage(manager, *, selected=None, extras):
         await record(manager, selected['requestId'], 'qualified', selection=selected,
                      generation=generation, componentDigest=components.digest(graph),
                      detail='Same app and existing components preserved. Waiting for idle guarded activation.')
+
+async def _stage_consumer(manager, release, extras):
+    from . import consumer_updates
+    from .application_generations import directory
+    selection = release.get('consumerBundle')
+    if not isinstance(selection, dict):
+        raise ValueError('The selected release has no complete payload for this installation.')
+    version = artifacts.stable_version(release['latest'])
+    selection = consumer_updates.validate_delivery(selection, version=version, target=selection.get('target'))
+    generation = uuid.uuid4().hex
+    folder = directory(manager.home, release['revision'], generation)
+    # Download belongs to the attempt, outside the not-yet-created generation.
+    download_folder = manager.directory / 'consumer-downloads' / generation
+    host_graph = manager.diagnostics.sync('host-components', components.installed_graph)
+    await manager.publish(phase='staging', detail='Preparing the complete app update…', error=None)
+    archive = await manager.diagnostics.run('candidate-artifact', consumer_updates.download,
+        download_folder, selection, version=version, target=selection['target'])
+    candidate = await manager.diagnostics.run('candidate-probe', consumer_updates.stage_candidate,
+        manager.home, archive, delivery=selection, revision=release['revision'], version=version,
+        target=selection['target'], generation=generation)
+    if candidate['extras'] != extras:
+        raise ValueError('This complete payload does not preserve the installed optional capabilities; the current app is kept.')
+    from .safe_update import component_restart, require_host_graph
+    drain = manager.service.state['updates'].get('drain') or {}
+    if component_restart(drain, release):
+        require_host_graph(drain, candidate['componentGraph'])
+    from . import app_worker_qualification
+    worker = app_worker_qualification.prepared(manager.home)
+    readiness = None
+    if worker and worker['readiness'] == 'prepared':
+        from .application_generations import executable
+        readiness = await manager.diagnostics.run('candidate-worker-start', app_worker_qualification.qualify,
+            manager.home, executable(candidate), folder, worker)
+    record = {key: value for key, value in candidate.items() if key not in {'folder', 'prefix'}}
+    record.update(hostVersion=__version__, attemptId=manager.diagnostics.state['attemptId'],
+                  hostGraph=host_graph, hostDigest=components.digest(host_graph),
+                  retainedWorker=worker, retainedWorkerResult=readiness)
+    manager.diagnostics.sync('candidate-record', write_private, folder/'validated.json', json.dumps(record))
+    manager.diagnostics.clear_failure()
+    manager.diagnostics.record('stage', 'succeeded', observedVersion=version)
+    intent = manager.service.state['updates'].get('applicationIntent')
+    from .update_health import PREPARED_WAITING
+    await manager.publish(phase='app-staged', pendingApp={**release, 'attemptId': record['attemptId'],
+        'generation': generation, 'extras': extras,
+        **({'updateIntent': copy.deepcopy(intent)} if intent is not None else {})}, detail=PREPARED_WAITING)
+
 
 async def activate(manager, *, force=None):
     async with manager.service.runtime_lifecycle():
@@ -549,6 +610,16 @@ def _end_replacement(manager):
 
 async def installed_target():
     """Only replace the uv tool environment that owns this running host."""
+    from .consumer_updates import running_runtime
+    from .host.config import app_home
+    packaged = running_runtime(app_home())
+    if packaged is not None:
+        from .consumer_installation import installed_target as consumer_target
+        owned = consumer_target(app_home())
+        if Path(owned['python']) != packaged.python:
+            raise ValueError('The serving payload differs from the installer launch target')
+        return None, str(owned['launcher']), Path(owned['python']), {
+            'version': __version__, 'installation': str(owned['bootstrap']), 'source': None}
     uv=shutil.which('uv')
     background = None
     if os.name == 'nt':
@@ -663,6 +734,11 @@ async def _activate(manager, *, force=None, holds=None):
         raise ValueError('App release must pass isolated validation before activation') from None
     if not isinstance(validated,dict) or validated.get('revision')!=revision:
         raise ValueError('App release must pass isolated validation before activation')
+    from . import consumer_updates
+    consumer = (consumer_updates.selected_runtime(folder, validated)
+                if 'consumerBundle' in validated else None)
+    if consumer is not None and validated['consumerBundle'] != release.get('consumerBundle'):
+        raise ValueError('The selected consumer release changed after qualification')
     artifact = validated.get('artifact')
     if artifact is not None:
         artifacts.validate_descriptor(artifact, validated.get('version'))
@@ -725,12 +801,14 @@ async def _activate(manager, *, force=None, holds=None):
     previous_artifact = artifact_context(manager)
     if previous_artifact is not None:
         previous['artifact'] = previous_artifact
-    helper_python=marker.parent/'tools/amplifier-unified'/('Scripts/python.exe' if os.name=='nt' else 'bin/python')
+    helper_python=(consumer.python if consumer is not None else
+        marker.parent/'tools/amplifier-unified'/('Scripts/python.exe' if os.name=='nt' else 'bin/python'))
     if not helper_python.is_file():
         raise ValueError('The validated app environment is missing; stage the release again')
     if graph is not None:
-        candidate_graph=await manager.diagnostics.run('candidate-components-recheck',components.read_graph,process,helper_python,
-            **({'artifact': artifact} if artifact is not None else {}))
+        candidate_graph=(await manager.diagnostics.run('candidate-components-recheck', consumer_updates.read_graph, process, consumer)
+            if consumer is not None else await manager.diagnostics.run('candidate-components-recheck',components.read_graph,process,helper_python,
+            **({'artifact': artifact} if artifact is not None else {})))
         if candidate_graph!=graph:
             raise ValueError('The candidate components changed after validation; stage a new update')
     if artifact is not None:
@@ -740,10 +818,12 @@ async def _activate(manager, *, force=None, holds=None):
     from .application_generations import active, supports, can_read_candidate
     bootstrap = Path(previous['installation']) if previous.get('installation') else Path(sys.prefix)
     can_promote = bool(generation and supports(bootstrap))
-    if can_promote and artifact is not None:
+    if can_promote and (artifact is not None or consumer is not None):
         can_promote = await manager.diagnostics.run('bootstrap-artifact-compatibility',
             can_read_candidate, process, bootstrap, helper_python, validated, home=manager.home)
-    if sys.platform == 'win32' and (not can_promote or artifact is None):
+    if consumer is not None and not can_promote:
+        raise ValueError('This launcher cannot select a complete payload; update its native installer first.')
+    if sys.platform == 'win32' and (not can_promote or (artifact is None and consumer is None)):
         raise ValueError('Windows updates require an official qualified immutable app generation; '
                          'the current installation was not replaced.')
     from . import app_worker_qualification
@@ -773,7 +853,8 @@ async def _activate(manager, *, force=None, holds=None):
         from .application_generations import bootstrap_identity
         try:
             old_pointer = active(manager.home)
-            old_prefix = Path(installed_python).parent.parent
+            previous_runtime = consumer_updates.running_runtime(manager.home)
+            old_prefix = previous_runtime.folder / 'python' if previous_runtime is not None else Path(installed_python).parent.parent
             if old_prefix.resolve() != (old_pointer['prefix'] if old_pointer else bootstrap).resolve():
                 raise ValueError('The serving interpreter does not match the previous launch target')
             if old_pointer and old_pointer['bootstrap'] != bootstrap_identity(bootstrap):
@@ -791,6 +872,9 @@ async def _activate(manager, *, force=None, holds=None):
                 'bootstrap': bootstrap_identity(bootstrap),
                 'identity': dict(manager.running_identity),
                 'graph': sorted([*host_graph, running_app], key=lambda row: row['name'])}
+            if previous_runtime is not None:
+                recovery['consumerBundle'] = consumer_updates.current_delivery(manager.home)
+                recovery['consumerFolder'] = str(previous_runtime.folder)
             if manual is not None:
                 recovery['manualHandoff'] = copy.deepcopy(manual)
         except (OSError, ValueError, metadata.PackageNotFoundError):
@@ -837,6 +921,8 @@ async def _activate(manager, *, force=None, holds=None):
                 'extras':extras, 'dependencyDigest':components.digest([row for row in graph if row['name']!='amplifier-unified'])}
             if artifact is not None:
                 replacement['qualification']['artifact'] = artifact
+            if consumer is not None:
+                replacement['qualification']['consumerBundle'] = validated['consumerBundle']
         if selected:
             replacement.update(featureSelection=selected, dependencyDigest=replacement['qualification']['dependencyDigest'])
         if force is not None:
@@ -879,17 +965,22 @@ async def _activate(manager, *, force=None, holds=None):
         if can_promote:
             target = manager.diagnostics.sync('replacement-promote', promote, manager.home, validated, bootstrap)
             promoted = target
-            installed_python = target['prefix'] / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+            from .application_generations import executable as generation_executable
+            installed_python = generation_executable(target)
         else:
             await manager.diagnostics.run('replacement-install',process,uv,'tool','install','--force',*resolution_args,install_requirement(release['revision'],extras,artifact),env=git_environment(),timeout=900)
             # The serving interpreter may belong to an older active generation.
             # uv replaced the public bootstrap, so verify that actual destination.
             installed_python = bootstrap / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
-        output=await manager.diagnostics.run('replacement-probe',process,installed_python,'-I','-c',PROBE,*extras,**browser_process_options(manager, extras),timeout=30)
+        replacement_options = browser_process_options(manager, extras)
+        if consumer is not None:
+            replacement_options = {'env': {**os.environ, **consumer.environment()}}
+        output=await manager.diagnostics.run('replacement-probe',process,installed_python,*(['-B'] if consumer is not None else []),'-I','-c',PROBE,*extras,**replacement_options,timeout=30)
         installed=verified_version(manager,output,validated['version'],'replacement-version')
         if graph is not None:
-            replacement_graph=await manager.diagnostics.run('replacement-components',components.read_graph,process,installed_python,
-                **({'artifact': artifact} if artifact is not None else {}))
+            replacement_graph=(await manager.diagnostics.run('replacement-components', consumer_updates.read_graph, process, consumer)
+                if consumer is not None else await manager.diagnostics.run('replacement-components',components.read_graph,process,installed_python,
+                **({'artifact': artifact} if artifact is not None else {})))
             if replacement_graph!=graph:
                 raise ValueError('Installed components do not match the qualified application generation')
     except asyncio.CancelledError:
@@ -978,16 +1069,29 @@ async def restore_promoted_application(manager, promoted, recovery, bootstrap):
 
     python = recovery['python']
     extras = recovery['extras']
+    previous_runtime = None
+    probe_options = browser_process_options(manager, extras)
+    if recovery.get('consumerBundle'):
+        from .consumer_updates import running_runtime, current_delivery
+        previous_runtime = running_runtime(manager.home)
+        if (previous_runtime is None or str(previous_runtime.folder) != recovery.get('consumerFolder')
+                or current_delivery(manager.home) != recovery['consumerBundle']):
+            raise ValueError('The previous consumer installation changed during recovery')
+        probe_options = {'env': {**os.environ, **previous_runtime.environment()}}
     output = await manager.diagnostics.run('replacement-previous-probe', process,
-        python, '-I', '-c', PROBE, *extras, **browser_process_options(manager, extras), timeout=30)
+        python, *(['-B'] if previous_runtime is not None else []), '-I', '-c', PROBE, *extras, **probe_options, timeout=30)
     report = probe_record(output)
     if (not report or report.get('ok') is not True or report.get('stage') != 'complete'
             or report.get('isolated') is not True or report.get('packageInEnvironment') is not True):
         manager.diagnostics.record('replacement-previous-probe', 'failed', errorType='ValueError')
         raise ValueError('The previous installation did not pass isolated verification')
     verified_version(manager, output, recovery['identity']['version'], 'replacement-previous-version')
-    graph = await manager.diagnostics.run('replacement-previous-components', components.read_graph,
-        process, python, **({'artifact': recovery['artifact']} if recovery['artifact'] is not None else {}))
+    if previous_runtime is not None:
+        from .consumer_updates import read_graph
+        graph = await manager.diagnostics.run('replacement-previous-components', read_graph, process, previous_runtime)
+    else:
+        graph = await manager.diagnostics.run('replacement-previous-components', components.read_graph,
+            process, python, **({'artifact': recovery['artifact']} if recovery['artifact'] is not None else {}))
     manual = recovery.get('manualHandoff')
     if manual is not None:
         from .manual_app_handoff import recovery_context
@@ -998,7 +1102,7 @@ async def restore_promoted_application(manager, promoted, recovery, bootstrap):
         if (state.get('pendingReplacement') != recovery['replacement'] or state.get('pendingRestart')
                 or manager.running_identity != recovery['identity']
                 or installed_extras() != extras
-                or bootstrap_identity(Path(python).parent.parent) != recovery['installation']
+                or bootstrap_identity(previous_runtime.folder / 'python' if previous_runtime is not None else Path(python).parent.parent) != recovery['installation']
                 or graph != recovery['graph']
                 or sorted([*components.installed_graph(),
                            manual['app'] if manual is not None else running_application(manager)],

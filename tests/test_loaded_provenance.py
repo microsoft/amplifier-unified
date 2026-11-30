@@ -4,24 +4,144 @@ import json
 import os
 import sys
 import threading
+import time
 from contextlib import contextmanager
 import hashlib
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import pytest
+
 from amplifier_web import loaded_provenance, runtime_worker
 from amplifier_foundation.session.activation import ActivationGate
+
+
+def hashes_with_diagnostics(rows):
+    """Observe the original refusal without another read or a product change."""
+    failures = []
+    code = loaded_provenance.hashes.__code__
+    fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns', 'st_birthtime_ns')
+
+    def trace(frame, event, argument):
+        if frame.f_code is not code:
+            return None
+        if event == 'exception' and len(failures) < 4:
+            error = argument[1]
+            if isinstance(error, (OSError, ValueError)):
+                # These synthetic-file witnesses exclude paths, exception text,
+                # source bytes and arbitrary locals. The original hashes call
+                # still catches the error and returns its ordinary unknown row.
+                values = frame.f_locals
+                failure = {'line': frame.f_lineno, 'type': type(error).__name__}
+                for name in ('errno', 'winerror'):
+                    value = getattr(error, name, None)
+                    if type(value) is int:
+                        failure[name] = value
+                for name in ('before', 'after', 'current'):
+                    if name in values:
+                        failure[name] = {key: getattr(values[name], key) for key in fields
+                                         if hasattr(values[name], key)}
+                if isinstance(values.get('data'), bytes):
+                    failure['readBytes'] = len(values['data'])
+                if type(values.get('total')) is int:
+                    failure['totalBytes'] = values['total']
+                failures.append(failure)
+        return trace
+
+    previous = sys.gettrace()
+    try:
+        sys.settrace(trace)
+        result = loaded_provenance.hashes(rows)
+    finally:
+        sys.settrace(previous)
+    if failures:
+        # Pytest abbreviates a list used as an assertion message. Captured
+        # stdout retains the complete finite witness from this original call.
+        print('SOURCE_HASH_WITNESS ' + json.dumps(failures, sort_keys=True))
+    return result, failures
 
 
 def test_source_hash_uses_real_platform_reader(tmp_path):
     path = tmp_path / 'source.py'
     data = b'VALUE = 1\n'
     path.write_bytes(data)
-    row = loaded_provenance.hashes([{'module': 'source', 'loaded': True, 'origin': str(path)}])[0]
-    assert row['fileStatus'] == 'observed'
+    rows, failures = hashes_with_diagnostics([{'module': 'source', 'loaded': True, 'origin': str(path)}])
+    row = rows[0]
+    assert row['fileStatus'] == 'observed', failures
     assert row['currentFileSha256'] == hashlib.sha256(data).hexdigest()
     assert row['importedBytesVerified'] is False
+
+
+def test_source_hash_observes_unchanged_file_after_metadata_update(tmp_path):
+    path = tmp_path / 'updated-source.py'
+    data = b'VALUE = 1\n'
+    path.write_bytes(data)
+    before = path.stat()
+    # On NTFS creation and change times need not match. Change the timestamp
+    # before inspection; there is no edit during the observed read.
+    if os.name == 'nt':
+        time.sleep(0.03)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns - 2_000_000_000))
+    if os.name == 'nt':
+        from amplifier_web.windows_read_files import open_file
+        # Independent native metadata control: the old cross-API ctime
+        # comparison would refuse this file although neither read mutates it.
+        with open_file(path) as stream:
+            descriptor = os.fstat(stream.fileno())
+        named = path.stat(follow_symlinks=False)
+        assert descriptor.st_ctime_ns != named.st_ctime_ns
+        assert descriptor.st_birthtime_ns == named.st_birthtime_ns == named.st_ctime_ns
+    rows, failures = hashes_with_diagnostics([{'module': 'source', 'loaded': True, 'origin': str(path)}])
+    assert rows[0]['fileStatus'] == 'observed', failures
+    assert rows[0]['currentFileSha256'] == hashlib.sha256(data).hexdigest()
+
+
+@pytest.mark.parametrize('changed', [None, 'descriptor:st_ctime_ns', 'descriptor:st_birthtime_ns',
+                                     'path:st_birthtime_ns', 'path:st_ino', 'path:st_size', 'path:st_mtime_ns'])
+def test_windows_change_time_and_creation_time_are_distinct_witnesses(tmp_path, monkeypatch, changed):
+    path = tmp_path / 'source.py'
+    data = b'VALUE = 1\n'
+    path.write_bytes(data)
+    original = os.stat(path)
+    fields = {name: getattr(original, name) for name in ('st_mode', 'st_dev', 'st_ino', 'st_size')}
+    # CPython 3.13 Windows fstat exposes ChangeTime as ctime; path stat keeps
+    # its historical creation-time alias. Both expose creation as birthtime.
+    before = SimpleNamespace(**fields, st_mtime_ns=300, st_ctime_ns=200, st_birthtime_ns=100)
+    after = SimpleNamespace(**vars(before))
+    current = SimpleNamespace(**vars(before))
+    current.st_ctime_ns = current.st_birthtime_ns
+    if changed:
+        location, name = changed.split(':')
+        target = after if location == 'descriptor' else current
+        setattr(target, name, getattr(target, name) + 1)
+    observations = iter([before, after])
+    opened = []
+
+    class NamedFile:
+        def stat(self, *, follow_symlinks):
+            assert follow_symlinks is False
+            return current
+
+        def __str__(self):
+            return str(path)
+
+    @contextmanager
+    def source(origin):
+        opened.append(origin)
+        with path.open('rb') as stream:
+            yield NamedFile(), stream
+
+    monkeypatch.setattr(loaded_provenance, 'source_file', source)
+    monkeypatch.setattr(loaded_provenance, 'os', SimpleNamespace(name='nt', fstat=lambda fd: next(observations)))
+    rows, failures = hashes_with_diagnostics([{'module': 'source', 'loaded': True, 'origin': str(path)}])
+    assert opened == [str(path)]
+    if changed:
+        assert rows[0]['fileStatus'] == 'unknown' and 'currentFileSha256' not in rows[0]
+        assert len(failures) == 1
+    else:
+        assert rows[0]['fileStatus'] == 'observed', failures
+        assert rows[0]['currentFileSha256'] == hashlib.sha256(data).hexdigest()
 
 
 def test_windows_hashes_use_existing_native_reader_without_posix_flags(tmp_path, monkeypatch):
@@ -47,17 +167,93 @@ def test_windows_hashes_use_existing_native_reader_without_posix_flags(tmp_path,
         observed.append(('address', origin))
         return selected_address(origin)
 
+    def descriptor_stat(fd):
+        result = os.fstat(fd)
+        if os.name == 'nt':
+            return result
+        # The portable stand-in also supplies the Windows creation-time field.
+        fields = {key: getattr(result, key) for key in
+                  ('st_mode', 'st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')}
+        return SimpleNamespace(**fields, st_birthtime_ns=result.st_ctime_ns)
+
+    if os.name != 'nt':
+        # Match path-stat's Windows birthtime without changing real POSIX I/O.
+        class NamedPath(type(path)):
+            def stat(self, *, follow_symlinks=True):
+                result = super().stat(follow_symlinks=follow_symlinks)
+                fields = {key: getattr(result, key) for key in
+                          ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')}
+                return SimpleNamespace(**fields, st_birthtime_ns=result.st_ctime_ns)
+        monkeypatch.setattr(loaded_provenance, 'Path', NamedPath)
+
     # Match Windows: these flags do not merely have value zero; they are absent.
-    monkeypatch.setattr(loaded_provenance, 'os', SimpleNamespace(name='nt', fstat=os.fstat))
+    monkeypatch.setattr(loaded_provenance, 'os', SimpleNamespace(name='nt', fstat=descriptor_stat))
     monkeypatch.setattr(windows_read_files, 'address', address)
     monkeypatch.setattr(windows_read_files, 'open_file', native_reader)
-    row = loaded_provenance.hashes([{'module': 'loaded', 'loaded': True, 'origin': str(path)}])[0]
+    rows, failures = hashes_with_diagnostics([{'module': 'loaded', 'loaded': True, 'origin': str(path)}])
+    row = rows[0]
     assert observed[:2] == [('address', str(path)), ('open', path)]
     assert observed[-1] == ('closed', path)
     assert all(operation == 'address' for operation, _ in observed[2:-1])
-    assert row['fileStatus'] == 'observed'
+    assert row['fileStatus'] == 'observed', failures
     assert row['currentFileSha256'] == hashlib.sha256(data).hexdigest()
     assert row['bytes'] == len(data) and row['importedBytesVerified'] is False
+
+
+def test_hash_diagnostics_keep_original_refusal_and_do_not_retry(tmp_path, monkeypatch, capsys):
+    path = tmp_path / 'private-source.py'
+    data = b'private source bytes must stay out of failure evidence'
+    path.write_bytes(data)
+    opened = []
+
+    @contextmanager
+    def refused(selected):
+        opened.append(selected)
+        with path.open('rb') as stream:
+            yield path, stream
+        error = PermissionError(13, 'private native error text', str(path))
+        error.winerror = 32
+        raise error
+
+    monkeypatch.setattr(loaded_provenance, 'source_file', refused)
+    previous = sys.gettrace()
+    rows, failures = hashes_with_diagnostics([{'module': 'source', 'loaded': True, 'origin': str(path)}])
+    assert sys.gettrace() is previous
+    assert opened == [str(path)]
+    assert rows[0]['fileStatus'] == 'unknown' and 'currentFileSha256' not in rows[0]
+    assert len(failures) == 1
+    assert failures[0]['type'] == 'PermissionError'
+    assert failures[0]['errno'] == 13 and failures[0]['winerror'] == 32
+    assert failures[0]['before'] == failures[0]['after']
+    assert failures[0]['readBytes'] == failures[0]['totalBytes'] == len(data)
+    assert 'current' not in failures[0]
+    encoded = json.dumps(failures)
+    assert str(path) not in encoded and data.decode() not in encoded
+    assert 'private native error text' not in encoded
+    output = capsys.readouterr().out
+    assert output == 'SOURCE_HASH_WITNESS ' + json.dumps(failures, sort_keys=True) + '\n'
+    assert len(output) < 4096
+
+
+def test_hash_diagnostics_capture_different_path_identity_without_second_open(tmp_path, monkeypatch):
+    path, different = tmp_path / 'source.py', tmp_path / 'different.py'
+    path.write_bytes(b'original')
+    different.write_bytes(b'different bytes')
+    opened = []
+
+    @contextmanager
+    def changed(selected):
+        opened.append(selected)
+        with path.open('rb') as stream:
+            yield different, stream
+
+    monkeypatch.setattr(loaded_provenance, 'source_file', changed)
+    rows, failures = hashes_with_diagnostics([{'module': 'source', 'loaded': True, 'origin': str(path)}])
+    assert opened == [str(path)]
+    assert rows[0]['fileStatus'] == 'unknown' and 'currentFileSha256' not in rows[0]
+    assert len(failures) == 1 and failures[0]['type'] == 'ValueError'
+    assert failures[0]['before'] == failures[0]['after']
+    assert failures[0]['current']['st_size'] != failures[0]['after']['st_size']
 
 
 async def test_windows_native_reader_refusal_preserves_loaded_identity(tmp_path, monkeypatch):

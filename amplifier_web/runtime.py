@@ -583,18 +583,93 @@ class RuntimeManager:
         self.retention.settings = updated
         self.retention.wake()
 
-    def _command(self, release=_CURRENT_GENERATION, *, home=None):
+    def _consumer_runtime(self, generation, *, home=None, session=None):
+        """Use the release-selected payload for an unchanged offered profile.
+
+        A component generation or explicit custom setup keeps its existing
+        preparation owner. Payload verification is once per selected immutable
+        bundle per manager, rather than a full installation scan for each chat.
+        """
+        if self.command or generation:
+            return None
+        bundle = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
+        checksum = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256')
+        if not bundle and not checksum:
+            return None
+        if not bundle or not checksum:
+            raise RuntimeStartupError('The packaged runtime selection is incomplete. Repair this installation before starting a chat.')
+        key = (bundle, checksum)
+        cached = getattr(self, '_consumer_runtime_cache', None)
+        if cached is None or cached[0] != key:
+            from .consumer_runtime import load_runtime
+            cached = (key, load_runtime(Path(bundle), expected_sha256=checksum))
+            self._consumer_runtime_cache = cached
+        selected = cached[1]
+        if session is not None:
+            from .host.config import read_config
+            from .host.bundle_paths import canonical_bundle_reference, local_bundle_path
+            config = read_config(session['workspace'], home=home,
+                                 session_id=session.get('runtimeSessionId') or session['id'])
+            reference = canonical_bundle_reference(config, session.get('bundle') or config.active_bundle)
+            if (reference not in selected.profiles or local_bundle_path(config, reference) is not None
+                    or session.get('bundleReplacement') is not None):
+                return None
+            runtime_id = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+            from .session_files import validate_id
+            validate_id(runtime_id)
+            edited_path = Path(home) / 'sessions' / runtime_id / 'configuration.json'
+            edited = None
+            if edited_path.exists():
+                if edited_path.stat().st_size > 1024 * 1024:
+                    return None
+                edited = json.loads(edited_path.read_text())
+                if not isinstance(edited, dict):
+                    return None
+            # A normal AI connection can carry its authored provider source.
+            # Use the bundled interpreter when each such source is explicitly
+            # captured in this release; unknown sources keep extension setup.
+            from .runtime_profiles import module_source_references
+            if config.settings.get('bundle', {}).get('added'):
+                return None
+            references = list(module_source_references(config.settings.get('config', {})))
+            references.extend(module_source_references(edited))
+            for rows in config.settings.get('sources', {}).values():
+                if not isinstance(rows, dict):
+                    return None
+                references.extend(rows.values())
+            if references:
+                from .consumer_runtime import source_identity
+                included = {row['uri'] for row in selected.sources}
+                for reference in references:
+                    try:
+                        identity, _ = source_identity(reference)
+                    except ValueError:
+                        return None
+                    if identity not in included:
+                        return None
+                    # Corruption of an included source is an error, not a reason
+                    # to resolve a fresh copy or quietly contact a package index.
+                    selected.admit(reference, base_path=config.workspace)
+        return selected
+
+    def _command(self, release=_CURRENT_GENERATION, *, home=None, packaged=_CURRENT_GENERATION):
         if self.command:
             return list(self.command)
         worker = Path(__file__).with_name("runtime_worker.py")
-        from .host_dependencies import require_uv
-        uv = require_uv()
         # The packaged manifest is copied to a writable cache: installed package
         # directories may be read-only and uv creates its lock and .venv there.
         from .updates import active_release
         from .runtime_environment import prepare_project, receipt_directory
         home = Path(home or self.home or os.environ.get("AMPLIFIER_WEB_HOME", Path.home() / ".amplifier-unified"))
         generation = active_release(home).get("current") if release is _CURRENT_GENERATION else release
+        if packaged is _CURRENT_GENERATION:
+            packaged = self._consumer_runtime(generation, home=home)
+        if packaged is not None:
+            # The worker script is delivered with this host; its dependencies
+            # and declared module sources come from the selected private Python.
+            return [str(packaged.python), '-B', str(worker)]
+        from .host_dependencies import require_uv
+        uv = require_uv()
         cache = prepare_project(home, generation)
         recorded = (receipt_directory(home, generation) / 'runtime.lock').exists()
         return [uv, "run", *(["--locked"] if recorded else []), *(["--no-sync"] if (receipt_directory(home, generation) / "runtime-project.json").exists() else []), "--project", str(cache), "--python", "3.13", "python", str(worker)]
@@ -723,7 +798,7 @@ class RuntimeManager:
             await asyncio.wait_for(asyncio.shield(current["ready"]), self.startup_timeout)
             return
         await emit("runtime.status", {"sessionId": sid, "status": "starting", "phase": "runtime-setup",
-            "detail": "Preparing the pinned Amplifier runtime. First use may install dependencies.", "elapsedSeconds": 0})
+            "detail": "Preparing this chat’s setup…", "elapsedSeconds": 0})
         from .host.config import worker_environment
         from .updates import active_release
         from .host.config import app_home
@@ -752,7 +827,13 @@ class RuntimeManager:
                 generation = active_release(home).get('current')
                 reservation = acquire(home, generation, os.getpid())
                 source_generation = generation
-                if not self.command:
+                packaged_runtime = None
+                if (not self.command and not generation
+                        and (os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
+                             or os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256'))):
+                    packaged_runtime = await asyncio.to_thread(
+                        self._consumer_runtime, generation, home=home, session=session)
+                if not self.command and packaged_runtime is None:
                     from .runtime_profiles import ensure
                     setup_started = time.monotonic()
                     async def preparation_progress(detail):
@@ -775,13 +856,18 @@ class RuntimeManager:
                 source_reservation = acquire(home, source_generation, os.getpid())
                 environment = {**worker_environment(), 'AMPLIFIER_WEB_HOME': str(home),
                                'AMPLIFIER_UNIFIED_RELEASE': source_generation or ''}
+                for name in ('AMPLIFIER_CONSUMER_BUNDLE', 'AMPLIFIER_CONSUMER_BUNDLE_SHA256',
+                             'AMPLIFIER_RUNTIME_IMMUTABLE'):
+                    environment.pop(name, None)
+                if packaged_runtime is not None:
+                    environment.update(packaged_runtime.environment())
                 if source_generation and (Path(home)/'updates/releases'/source_generation/'profiles-qualified.json').exists():
                     environment['AMPLIFIER_RUNTIME_IMMUTABLE'] = '1'
                 # Finish fallible host reads before a process can exist without
                 # readers or a registered cleanup owner.
                 update_pending = generation != active_release(home).get('current')
                 if guard is not None: guard()
-                command = self._command(source_generation, home=home)
+                command = self._command(source_generation, home=home, packaged=packaged_runtime)
                 if _WINDOWS:
                     from .windows_jobs import CleanupError, WindowsOwnedProcess
                     try:

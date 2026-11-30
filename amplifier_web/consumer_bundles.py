@@ -1,0 +1,256 @@
+"""Verify and stage complete host payloads without a package manager or network.
+
+This is preparation, not host activation. The existing lifecycle owner must
+qualify and activate a staged payload. A digest supplied by release delivery is
+required for staging; a self-authored inventory is not publication evidence.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import zipfile
+
+TARGETS = frozenset(f"{system}-{arch}" for system in ("darwin", "linux", "windows")
+                    for arch in ("aarch64", "x86_64"))
+MANIFEST = "bundle.json"
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+MAX_FILES = 200_000
+
+
+def _object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate bundle manifest key")
+        result[key] = value
+    return result
+
+
+def _path(value):
+    if (not isinstance(value, str) or not value or "\\" in value or ":" in value
+            or "\x00" in value or value.startswith("/")
+            or any(part in {"", ".", ".."} or part.endswith((" ", ".")) for part in value.split("/"))):
+        raise ValueError("Invalid bundle member path")
+    # Keep names usable by the Windows installer, including when built elsewhere.
+    if any(part.split(".")[0].upper() in {"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3",
+            "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4",
+            "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"} for part in value.split("/")):
+        raise ValueError("Reserved bundle member path")
+    return PurePosixPath(value)
+
+
+def _regular(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Bundle members must be regular, unlinked files")
+    return info
+
+
+def _digest(path):
+    _regular(path)
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def manifest_digest(folder):
+    return _digest(Path(folder) / MANIFEST)
+
+
+def validate_bundle(folder, *, expected_sha256=None, target=None):
+    """Check the full inventory, platform, interpreter and supplied release hash."""
+    folder = Path(folder).absolute()
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError("Bundle must be a real directory")
+    manifest = folder / MANIFEST
+    if _regular(manifest).st_size > MAX_MANIFEST_BYTES:
+        raise ValueError("Bundle manifest is too large")
+    raw = manifest.read_bytes()
+    if expected_sha256 is not None:
+        if not isinstance(expected_sha256, str) or not re.fullmatch("[a-f0-9]{64}", expected_sha256):
+            raise ValueError("Invalid selected bundle digest")
+        if hashlib.sha256(raw).hexdigest() != expected_sha256:
+            raise ValueError("Bundle differs from the selected release")
+    value = json.loads(raw, object_pairs_hook=_object)
+    if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
+            or value["schema_version"] != 1 or value.get("product") != "amplifier-unified"
+            or value.get("target") not in TARGETS
+            or not isinstance(value.get("version"), str) or not re.fullmatch(r"\d+\.\d+\.\d+", value["version"])
+            or not isinstance(value.get("source"), str) or not re.fullmatch("[a-f0-9]{40}", value["source"])):
+        raise ValueError("Invalid host bundle identity")
+    if target is not None and (target not in TARGETS or value["target"] != target):
+        raise ValueError("Host bundle targets a different platform")
+    python = str(_path(value.get("python")))
+    expected_python = "python/python.exe" if value["target"].startswith("windows-") else "python/bin/python3.13"
+    if python != expected_python:
+        raise ValueError("Unexpected private interpreter path")
+    files = value.get("files")
+    if not isinstance(files, list) or not files or len(files) > MAX_FILES:
+        raise ValueError("Invalid bundle inventory")
+    # Linux's private Python includes case-distinct terminfo entries. Keep their
+    # exact names; Mac and Windows payloads must also work on case-insensitive
+    # volumes, irrespective of the system that is validating the package.
+    member_key = (lambda name: name) if value["target"].startswith("linux-") else str.casefold
+    wanted, identities = {}, set()
+    for entry in files:
+        if not isinstance(entry, dict) or set(entry) != {"path", "sha256", "size", "mode"}:
+            raise ValueError("Invalid bundle inventory entry")
+        name = str(_path(entry["path"]))
+        identity = member_key(name)
+        if identity == member_key(MANIFEST) or identity in identities:
+            raise ValueError("Duplicate or reserved bundle member")
+        identities.add(identity)
+        if (type(entry["size"]) is not int or entry["size"] < 0
+                or type(entry["mode"]) is not int or entry["mode"] not in {0o400, 0o444, 0o600, 0o644, 0o700, 0o755}
+                or not isinstance(entry["sha256"], str) or not re.fullmatch("[a-f0-9]{64}", entry["sha256"])):
+            raise ValueError("Invalid bundle file facts")
+        wanted[name] = entry
+    if python not in wanted or (not value["target"].startswith("windows-") and not wanted[python]["mode"] & 0o100):
+        raise ValueError("Bundle has no executable private interpreter")
+    seen = set()
+    for directory, dirs, names in os.walk(folder, followlinks=False):
+        for name in dirs:
+            if (Path(directory) / name).is_symlink():
+                raise ValueError("Bundle cannot contain directory links")
+        for name in names:
+            path = Path(directory) / name
+            relative = path.relative_to(folder).as_posix()
+            if relative == MANIFEST:
+                continue
+            entry = wanted.get(relative)
+            if entry is None:
+                raise ValueError("Bundle contains an unlisted file")
+            info = _regular(path)
+            if info.st_size != entry["size"] or _digest(path) != entry["sha256"]:
+                raise ValueError("Bundle file differs from its release inventory")
+            if os.name != "nt" and stat.S_IMODE(info.st_mode) != entry["mode"]:
+                raise ValueError("Bundle file mode differs from its release inventory")
+            seen.add(relative)
+    if seen != wanted.keys():
+        raise ValueError("Bundle is missing release files")
+    return value
+
+
+def stage_bundle(source, destination, *, expected_sha256, target):
+    """Copy a verified payload into a new owned stage; never touch a live host."""
+    if expected_sha256 is None:
+        raise ValueError("Staging requires the selected release digest")
+    value = validate_bundle(source, expected_sha256=expected_sha256, target=target)
+    source, destination = Path(source).absolute(), Path(destination).absolute()
+    if destination == source or source in destination.parents:
+        raise ValueError("Staging destination cannot be inside the source bundle")
+    if destination.parent.resolve() != destination.parent:
+        raise ValueError("Staging parent cannot contain links")
+    destination.mkdir(mode=0o700)  # No existing directory is ever reused or removed.
+    try:
+        for entry in value["files"]:
+            relative = _path(entry["path"])
+            output = destination / relative
+            output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with (source / relative).open("rb") as incoming, output.open("xb") as outgoing:
+                shutil.copyfileobj(incoming, outgoing, length=1024 * 1024)
+            output.chmod(entry["mode"])
+        with (destination / MANIFEST).open("xb") as output:
+            output.write((source / MANIFEST).read_bytes())
+        # Detect source changes during copying before giving a caller the stage.
+        validate_bundle(destination, expected_sha256=expected_sha256, target=target)
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
+    return {"schema_version": 1, "status": "staged", "version": value["version"],
+            "source": value["source"], "target": target, "manifest_sha256": expected_sha256,
+            "directory": str(destination), "python": str(destination / value["python"])}
+
+
+def stage_archive(archive, destination, *, expected_archive_sha256, expected_sha256, target):
+    """Expand a sealed release payload without altering it during desktop signing."""
+    archive, destination = Path(archive).absolute(), Path(destination).absolute()
+    for checksum in (expected_archive_sha256, expected_sha256):
+        if not isinstance(checksum, str) or not re.fullmatch("[a-f0-9]{64}", checksum):
+            raise ValueError("Archive staging requires both selected release digests")
+    if _digest(archive) != expected_archive_sha256:
+        raise ValueError("Host archive differs from the selected release")
+    if destination.parent.resolve() != destination.parent:
+        raise ValueError("Staging parent cannot contain links")
+    with zipfile.ZipFile(archive) as package:
+        entries = package.infolist()
+        if len(entries) > MAX_FILES + 1 or sum(i.file_size for i in entries) > 8 * 1024**3:
+            raise ValueError("Host archive exceeds its unpacking limit")
+        names = [str(_path(info.filename)) for info in entries]
+        if len(set(names)) != len(names) or names.count(MANIFEST) != 1:
+            raise ValueError("Host archive has duplicate members or no unique manifest")
+        manifest = package.getinfo(MANIFEST)
+        if manifest.file_size > MAX_MANIFEST_BYTES:
+            raise ValueError("Bundle manifest is too large")
+        raw = package.read(manifest)
+        if hashlib.sha256(raw).hexdigest() != expected_sha256:
+            raise ValueError("Archive manifest differs from the selected release")
+        value = json.loads(raw, object_pairs_hook=_object)
+        if not isinstance(value, dict) or not isinstance(value.get("files"), list):
+            raise ValueError("Invalid archive inventory")
+        wanted = {}
+        for row in value["files"]:
+            if not isinstance(row, dict):
+                raise ValueError("Invalid archive inventory entry")
+            path = str(_path(row.get("path")))
+            if path in wanted or path == MANIFEST:
+                raise ValueError("Duplicate or reserved archive member")
+            wanted[path] = row
+        if set(names) != {*wanted, MANIFEST}:
+            raise ValueError("Archive members differ from the release inventory")
+        for info in entries:
+            kind = stat.S_IFMT(info.external_attr >> 16)
+            if info.is_dir() or kind not in (0, stat.S_IFREG):
+                raise ValueError("Host archive cannot contain links or special files")
+            if info.filename != MANIFEST:
+                row = wanted[info.filename]
+                if (type(row.get("size")) is not int or row["size"] < 0 or row["size"] != info.file_size
+                        or type(row.get("mode")) is not int or row["mode"] not in {0o400, 0o444, 0o600, 0o644, 0o700, 0o755}):
+                    raise ValueError("Archive member size or mode differs from its inventory")
+        destination.mkdir(mode=0o700)
+        try:
+            for info in entries:
+                path = destination / _path(info.filename)
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                count = 0
+                with package.open(info) as incoming, path.open("xb") as outgoing:
+                    while chunk := incoming.read(1024 * 1024):
+                        count += len(chunk)
+                        if count > info.file_size:
+                            raise ValueError("Archive member exceeds its declared size")
+                        outgoing.write(chunk)
+                path.chmod(0o644 if info.filename == MANIFEST else wanted[info.filename]["mode"])
+            checked = validate_bundle(destination, expected_sha256=expected_sha256, target=target)
+        except BaseException:
+            shutil.rmtree(destination)
+            raise
+    return {"schema_version": 1, "status": "staged", "version": checked["version"],
+            "source": checked["source"], "target": target, "manifest_sha256": expected_sha256,
+            "archive_sha256": expected_archive_sha256, "directory": str(destination),
+            "python": str(destination / checked["python"])}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Verify or stage a complete Amplifier host package")
+    parser.add_argument("operation", choices=("verify", "stage"))
+    parser.add_argument("bundle", type=Path)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--target", choices=sorted(TARGETS), required=True)
+    parser.add_argument("--destination", type=Path)
+    args = parser.parse_args(argv)
+    if args.operation == "stage":
+        if args.destination is None:
+            parser.error("stage requires --destination")
+        result = stage_bundle(args.bundle, args.destination, expected_sha256=args.sha256, target=args.target)
+    else:
+        result = validate_bundle(args.bundle, expected_sha256=args.sha256, target=args.target)
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

@@ -637,10 +637,12 @@ async def contained():
             counts[index] += len(chunk)
     readers = [asyncio.create_task(drain(stream, i)) for i, stream in enumerate((job.stdout, job.stderr))]
     try:
-        # 967 shipped files receive repeated retained native path/handle checks.
-        # Existing runs measured 306s total and a 1.7x slower file-audit runner.
-        # One 600s fixture budget covers that workload; product deadlines do not change.
-        await asyncio.wait_for(job.wait(), 600)
+        # 1,070 shipped files receive repeated retained native path/handle checks.
+        # Run 46203890905 passed in 526.810s; run 46204769530 took 98.716s
+        # versus 85.398s for the same payload audit and hit the old 600s cap
+        # during final verification. Allow that observed runner variance plus
+        # cleanup margin; product operation deadlines and assertions do not change.
+        await asyncio.wait_for(job.wait(), 900)
     finally:
         result = await job.close()
         await asyncio.gather(*readers)
