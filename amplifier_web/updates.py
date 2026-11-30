@@ -317,7 +317,7 @@ async def process(*args, cwd=None, env=None, timeout=90, raw=False, _redaction_e
         # launchd normally gives GUI applications only 256 open descriptors.
         # Keep the host's own limit and the original argv for diagnostics/retry.
         launcher = Path(__file__).with_name('mac_uv_exec.py')
-        command = (sys.executable, '-I', '-S', str(launcher), *args)
+        command = (sys.executable, '-B', '-I', '-S', str(launcher), *args)
     if time.monotonic() - started >= timeout:
         raise CommandTimeout(time.monotonic() - started)
     proc = await asyncio.create_subprocess_exec(*map(str,command), cwd=cwd, env=env,
