@@ -191,3 +191,4 @@ testpaths = ["tests"]
 # Include the Mac update and complete Windows Setup from their native producers.
 native_delivery = true
 native_targets = ["darwin-aarch64", "windows-x86_64"]
+independent_platforms = true
