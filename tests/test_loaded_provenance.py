@@ -18,8 +18,44 @@ def test_source_hash_uses_real_platform_reader(tmp_path):
     path = tmp_path / 'source.py'
     data = b'VALUE = 1\n'
     path.write_bytes(data)
-    row = loaded_provenance.hashes([{'module': 'source', 'loaded': True, 'origin': str(path)}])[0]
-    assert row['fileStatus'] == 'observed'
+    failures = []
+    fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
+
+    def trace(frame, event, argument):
+        if frame.f_code is not loaded_provenance.hashes.__code__:
+            return None
+        if event == 'exception' and len(failures) < 3:
+            _, error, traceback = argument
+            if isinstance(error, (OSError, ValueError)):
+                while traceback.tb_next:
+                    traceback = traceback.tb_next
+                values = frame.f_locals
+                failures.append({
+                    'class': type(error).__name__, 'errno': getattr(error, 'errno', None),
+                    'winerror': getattr(error, 'winerror', None),
+                    'origin': ('hash_validation' if traceback.tb_frame.f_code is frame.f_code
+                               else 'platform_reader'),
+                    'statStages': [name for name in ('before', 'after', 'current') if name in values],
+                    'statDifferences': {
+                        left + ':' + right: [key for key in fields
+                            if getattr(values[left], key) != getattr(values[right], key)]
+                        for left, right in (('before', 'after'), ('after', 'current'))
+                        if left in values and right in values},
+                    'sizeMismatch': (len(values['data']) != values['before'].st_size
+                                     if 'data' in values and 'before' in values else None),
+                })
+        return trace
+
+    # Observe the same single read, including exceptions hashes deliberately
+    # suppresses. Report only error codes and changed field names, never paths,
+    # source contents or exception messages. No retry or alternate reader.
+    previous_trace = sys.gettrace()
+    try:
+        sys.settrace(trace)
+        row = loaded_provenance.hashes([{'module': 'source', 'loaded': True, 'origin': str(path)}])[0]
+    finally:
+        sys.settrace(previous_trace)
+    assert row['fileStatus'] == 'observed', failures
     assert row['currentFileSha256'] == hashlib.sha256(data).hexdigest()
     assert row['importedBytesVerified'] is False
 
