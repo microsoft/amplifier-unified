@@ -38,7 +38,7 @@ async def staged(old_installation, monkeypatch):
              'qualification': {**checked, 'consumerBundle': delivery, 'version': '2.0.0', 'revision': 'b' * 40}}
     (root / payload.QUALIFICATION).write_text(json.dumps(proof))
     state = {'sessions': [], 'stop': 'held', 'queueRevision': 7, 'configurationRevision': 2}
-    monkeypatch.setattr(adoption, '_snapshot', lambda home, paths: deepcopy(state))
+    monkeypatch.setattr(adoption, '_snapshot', lambda home, paths, **kwargs: deepcopy(state))
     monkeypatch.setattr(reset, 'repair_lock', lambda home: nullcontext())
     monkeypatch.setattr(deployment, 'load_server_config', lambda home, **kwargs: {
         'port': 8942, 'public_origins': ['https://localhost:8942'],
@@ -155,6 +155,155 @@ async def test_running_task_is_not_adopted(staged):
     t.old.task.update(instances=1, state=4)
     assert adoption.discover(t.root)['kind'] == 'blocked'
     assert not (t.root / adoption.OPERATION).exists() and set(t.old.calls) == {'query'}
+
+
+def running_original(t, monkeypatch, *, stopped=True, error=None, changed=None):
+    from amplifier_web import windows_task_runtime
+    t.old.task.update(instances=1, state=4)
+    run = {'phase': 'listening', 'pid': 127, 'birth': 123456, 'image': t.old.spec.python}
+    monkeypatch.setattr(windows_task_runtime, 'observe', lambda spec: deepcopy(run))
+    monkeypatch.setattr(windows_task_runtime, 'read', lambda spec: None)
+    calls = []
+    def stop(value, spec, *, expected):
+        journal = json.loads((t.root / adoption.OPERATION).read_bytes())
+        assert journal['phase'] == 'stop-requested' and journal['run'] == run
+        assert value['xml'] == t.old.original_task['xml']
+        assert spec == t.old.spec and expected == run
+        calls.append(journal['id'])
+        if stopped:
+            t.old.task.update(instances=0, state=3)
+        if changed:
+            t.state.update(changed)
+        if error:
+            raise RuntimeError(error)
+    monkeypatch.setattr(service, '_stop', stop)
+    return calls
+
+
+async def test_native_install_pauses_exact_run_then_adopts_without_start(staged, monkeypatch):
+    t = staged
+    calls = running_original(t, monkeypatch)
+    flags = []
+    def snapshot(home, paths, *, allow_idle_workers=False):
+        flags.append((t.old.task['instances'], allow_idle_workers))
+        return deepcopy(t.state)
+    monkeypatch.setattr(adoption, '_snapshot', snapshot)
+    result = await adoption._native_setup(t.root)
+    assert result['committed'] and result['status'] == 'installed' and result['canStart']
+    assert calls == [result['operation']['id']]
+    assert (1, True) in flags and (0, False) in flags and (0, True) not in flags
+    assert payload.record(t.old.home)['root'] == str(t.root)
+    assert t.old.task['instances'] == 0 and t.old.task['state'] == 3
+    unchanged(t.old)
+
+
+async def test_native_install_keeps_already_stopped_original_stopped(staged, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail('Already stopped installation must not receive stop or start')
+    monkeypatch.setattr(service, '_stop', forbidden)
+    monkeypatch.setattr(service, 'command', forbidden)
+    result = await adoption._native_setup(staged.root)
+    assert result['committed'] and result['status'] == 'installed'
+    unchanged(staged.old)
+
+
+@pytest.mark.parametrize('stopped', [False, True])
+async def test_lost_pause_reopens_same_operation_without_replay(staged, monkeypatch, stopped):
+    t = staged
+    calls = running_original(t, monkeypatch, stopped=stopped, error='lost stop result')
+    with pytest.raises(RuntimeError, match='lost stop result'):
+        await adoption._native_setup(t.root)
+    before = (t.root / adoption.OPERATION).read_bytes()
+    journal = json.loads(before)
+    assert journal['phase'] == 'stop-unknown'
+    discovered = adoption.discover(t.root)
+    assert discovered['operation'] == {'id': calls[0], 'root': str(t.root)}
+    observed = await adoption._native_setup(t.root, observe_only=True)
+    assert observed['status'] == 'unknown' and observed['operation'] == discovered['operation']
+    with pytest.raises(ValueError, match='earlier setup operation'):
+        await adoption._native_setup(t.root)
+    assert len(calls) == 1 and (t.root / adoption.OPERATION).read_bytes() == before
+    assert not (t.old.home / locations.BINDING).exists()
+    if not stopped:
+        with pytest.raises(ValueError, match='Stop Amplifier'):
+            await adoption._native_setup(t.root, rollback_only=True)
+        assert (t.root / adoption.OPERATION).read_bytes() == before
+        t.old.task.update(instances=0, state=3)  # Original normal stop subsequently settles.
+    result = await adoption._native_setup(t.root, rollback_only=True)
+    assert result['status'] == 'waiting' and result['operation'] == discovered['operation']
+    assert not (t.root / adoption.OPERATION).exists()
+    assert t.old.task == t.old.original_task and len(calls) == 1
+    assert (await adoption._native_setup(t.root))['committed']
+    assert len(calls) == 1
+    unchanged(t.old)
+
+
+@pytest.mark.parametrize('changed', [{'stop': 'resumed'}, {'queueRevision': 8}, {'configurationRevision': 3}])
+async def test_work_changed_during_normal_stop_refuses_replacement_and_recovery(staged, monkeypatch, changed):
+    t = staged
+    calls = running_original(t, monkeypatch, changed=changed)
+    with pytest.raises(ValueError, match='changed while stopping'):
+        await adoption._native_setup(t.root)
+    assert json.loads((t.root / adoption.OPERATION).read_bytes())['phase'] == 'stop-unknown'
+    with pytest.raises(ValueError, match='changed'):
+        await adoption._native_setup(t.root, rollback_only=True)
+    assert t.old.task == t.old.original_task and len(calls) == 1
+    assert not (t.old.home / locations.BINDING).exists()
+    unchanged(t.old)
+
+
+async def test_busy_original_is_not_stopped_and_has_no_pause_journal(staged, monkeypatch):
+    calls = running_original(staged, monkeypatch)
+    def busy(*args, **kwargs):
+        raise ValueError('Existing work needs to finish')
+    monkeypatch.setattr(adoption, '_snapshot', busy)
+    with pytest.raises(ValueError, match='work needs to finish'):
+        await adoption._native_setup(staged.root)
+    assert calls == [] and not (staged.root / adoption.OPERATION).exists()
+    assert staged.old.task['instances'] == 1
+
+
+async def test_pause_journal_must_be_durable_before_normal_stop(staged, monkeypatch):
+    calls = running_original(staged, monkeypatch)
+    original = adoption._set
+    def fail(root, name, expected, content):
+        if name == adoption.OPERATION:
+            raise OSError('pause record unavailable')
+        return original(root, name, expected, content)
+    monkeypatch.setattr(adoption, '_set', fail)
+    with pytest.raises(OSError, match='pause record unavailable'):
+        await adoption._native_setup(staged.root)
+    assert calls == [] and not (staged.root / adoption.OPERATION).exists()
+    assert staged.old.task['instances'] == 1
+
+
+async def test_pause_record_changed_after_stop_prevents_preparation(staged, monkeypatch):
+    t = staged
+    calls = running_original(t, monkeypatch)
+    selected, paused = await adoption._pause_for_setup(t.root)
+    journal = json.loads(paused)
+    journal['phase'] = 'stop-unknown'
+    (t.root / adoption.OPERATION).write_text(json.dumps(journal))
+    with pytest.raises(ValueError, match='existing operation'):
+        await adoption.prepare(t.root, selected, delivery=t.receipt['delivery'],
+            revision=t.receipt['revision'], version=t.receipt['version'], target='windows-x86_64', _paused=paused)
+    assert len(calls) == 1 and t.old.task == t.old.original_task
+    assert not (t.root / locations.IDENTITY).exists()
+
+
+async def test_native_recovery_cannot_follow_a_different_saved_operation(staged, monkeypatch):
+    calls = running_original(staged, monkeypatch, error='lost stop result')
+    with pytest.raises(RuntimeError):
+        await adoption._native_setup(staged.root)
+    result = await adoption._native_setup(staged.root, observe_only=True)
+    path = staged.root / adoption.OPERATION
+    journal = json.loads(path.read_bytes())
+    journal['id'] = 'a' * 32
+    path.write_text(json.dumps(journal))
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match='operation changed'):
+        await adoption._native_setup(staged.root, rollback_only=True, operation_id=result['operation']['id'])
+    assert path.read_bytes() == before and len(calls) == 1
 
 
 @pytest.mark.parametrize('origin', ['https://127.0.0.1:8942', 'https://arcade:8942'])

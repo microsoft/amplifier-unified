@@ -90,6 +90,21 @@ def test_launcher_receipt_is_published_after_audit_before_launcher_reads_it():
     assert audit < receipt < check < shortcut
 
 
+def test_native_script_setup_explains_pause_and_reopens_saved_operation_for_recovery():
+    source = (SCRIPTS / "windows_bootstrap_native.cs").read_text()
+    window = source[source.index('static int InstallWindow('):]
+    assert 'Setup pauses Amplifier through its existing background service' in window
+    assert 'leaves it stopped until you choose Start' in window
+    assert 'First stop Amplifier using its existing service command' not in window
+    entry = source[source.index('static int ConsumerWindow('):source.index('static int InstallWindow(')]
+    assert entry.index('if(state=="adoption-pending")') < entry.index('return InstallWindow(root,state)')
+    recovery = entry[entry.index('static int AdoptionRecoveryWindow('):]
+    assert recovery.index('"--observe"') < recovery.index('MessageBoxButtons.YesNo') < recovery.index('"--rollback"')
+    assert '"--operation-id",Convert.ToString(operation["id"])' in recovery
+    assert '"--adopt"' not in recovery and 'RemoveUnfinished(' not in recovery
+    assert 'if(created && !Installed && !File.Exists(Path.Combine(root,"consumer-adoption-operation.json")))' in source
+
+
 def test_background_shortcut_and_initial_launch_select_windowless_interpreter():
     source = (SCRIPTS / "windows_bootstrap_native.cs").read_text()
     assert source.count('background?Path.Combine(Path.GetDirectoryName(python),"pythonw.exe"):python') == 2
