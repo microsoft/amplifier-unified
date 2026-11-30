@@ -240,9 +240,10 @@ def catalog_helper_times(call, python, *, starts=2, limit=300):
     ``call`` is ``catalog_helper_call()``. The interpreter and the time limit are the caller's, and the
     helper's error output is kept. The values of the settings (``PATH`` among them) and the current folder
     are those of the test process; the app's own start has those of its probe command. In a new
-    environment the first start finds no bytecode of the provider packages. The helper runs with ``-I``, so
-    ``PYTHONDONTWRITEBYTECODE`` does not reach it, and it can write bytecode. A later start can read that
-    bytecode. Each start must print the catalog, a JSON object.
+    environment the first start finds no bytecode of the provider packages. The captured command retains
+    the parent's bytecode policy through explicit ``-B`` when required; ``-I`` excludes Python environment
+    settings. The cold/warm benchmark explicitly captures a writable policy so its later start can read
+    the first start's bytecode. Each start must print the catalog, a JSON object.
 
     The seconds are from before the call until the helper has ended. They include the creation of the
     process. The app's time limit counts from the moment at which the process exists. So a time a little

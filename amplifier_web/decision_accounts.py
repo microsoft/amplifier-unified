@@ -38,6 +38,8 @@ def _catalog_snapshot():
     # separate interpreter, before any provider source is imported/authorized.
     # An absolute script also works when the app is bootstrapped, not installed
     # into the worker's environment. -I excludes cwd and injected PYTHONPATH.
+    # It also ignores PYTHONDONTWRITEBYTECODE, so carry the parent's setting
+    # explicitly: sealed runtimes stay unchanged; ordinary workers keep caches.
     started = time.monotonic()
     def unavailable(category, output=None, **extra):
         return None, {
@@ -45,7 +47,8 @@ def _catalog_snapshot():
             **({"stdoutBytes": len(output)} if isinstance(output, bytes) else {}), **extra,
         }
     try:
-        result = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("decision_account_catalog.py"))],
+        result = subprocess.run([sys.executable, "-I", *(["-B"] if sys.dont_write_bytecode else []),
+                                 str(Path(__file__).with_name("decision_account_catalog.py"))],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 timeout=_CATALOG_START_SECONDS, check=True,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

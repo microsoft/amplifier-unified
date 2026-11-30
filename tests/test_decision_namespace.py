@@ -161,7 +161,8 @@ def test_runtime_uses_existing_hook_projection_not_a_new_credential_boundary(tmp
     from amplifier_web.decision_accounts import DecisionAccounts, logical_plan
     old = old_settings(provider(decisions={'enabled': True, 'id': 'existing', 'model': 'old'}))
     new = ns.translate(old, DEFINITIONS)
-    bundle = Bundle(name='fixture', providers=[], tools=[{'module': 'tool-ui-use'}])
+    tool = {'module': 'tool-fixture', 'config': {'fixture_value': 'keep'}}
+    bundle = Bundle(name='fixture', providers=[], tools=[tool])
     from amplifier_web.host.session import _apply_settings
     with patch('amplifier_web.decision_accounts.bind_sources'):
         _apply_settings(bundle, config(new, tmp_path))
@@ -172,7 +173,7 @@ def test_runtime_uses_existing_hook_projection_not_a_new_credential_boundary(tmp
     assert accounts.plan['hooks'][0]['config']['api_key'] == '${SYNTHETIC_ONLY}'
     restored = logical_plan(accounts.plan, definitions={'provider-only': 'hooks-only-decisions'})
     assert restored == {**plan, 'session': {}, 'hooks': []}
-    assert plan['tools'][0]['config']['selection'] == old['decision_models']['selection']
+    assert plan['tools'] == [tool]
 
 
 def test_noop_and_missing_scopes_do_not_create_files(tmp_path):

@@ -34,8 +34,10 @@ and the app gives one start of it a time limit
 a hosted runner most first starts take 2 to 6 seconds. When the app's own
 start was the first one, it reached the 10 seconds twice, and the preparation
 then failed by timing (pull request 2270, run 44143862317, two attempts). So
-this case starts the helper itself, with the app's own command, directly
-before the app's first probe command in each new environment: twice.
+this case starts the helper itself directly before the app's first probe
+command in each new environment: twice. It captures the app's command with
+an explicitly writable bytecode policy for these two benchmark starts only.
+The test process and the app's real probe commands retain their own policy.
 It measures both starts and counts the bytecode files before and after the
 first one. The app's own start then finds bytecode and has less to compile.
 It still has the app's limit. Of 85 first starts that this case measured in
@@ -56,7 +58,7 @@ What this case therefore does not show:
 - A stop while the helper compiles those packages for the first time. The
   stop of a preparation comes after the case's own starts of the helper.
 
-The case requires that its first start added bytecode files. A first start
+The writable benchmark requires that its first start added bytecode files. A first start
 that adds none fails there, for a reason that is not a path limit. Possible
 causes, for example: a preparation already wrote all of that bytecode; the
 helper writes none; the bytecode is in another folder (the case counts below
@@ -637,10 +639,13 @@ def test_a_chat_with_its_own_setup_is_prepared_and_checked_under_the_longest_ins
 
     monkeypatch.setattr(update_diagnostics, 'command_facts', observed)
 
-    # The case's own two starts of the decision-catalog helper, directly before the app's first probe command
-    # in a new worker environment (see the top of this file). The call is read from the app, before any
-    # other thread of this process starts a program.
-    helper = native.update_stage_probe.catalog_helper_call()
+    # Measure cold/warm compilation in these writable test environments. Capture
+    # the app's call with that explicit policy before any other thread starts a
+    # program; restore this process's policy before the actual app commands run.
+    with monkeypatch.context() as writable_benchmark:
+        writable_benchmark.setattr(sys, 'dont_write_bytecode', False)
+        helper = native.update_stage_probe.catalog_helper_call()
+    assert '-B' not in helper[0]
     helper_limit, helper_times, app_commands, app_process = helper[1]['timeout'], {}, set(), updates.process
     helper_failures = {}
 
