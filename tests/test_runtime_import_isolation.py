@@ -27,6 +27,7 @@ def test_apply_settings_does_not_require_server_dependencies():
         # New Foundation versions export these classes during their own import;
         # this check concerns the app's dependency-preparation import boundary.
         import amplifier_foundation.session as native_session
+        from amplifier_foundation import Bundle
         for name in ('ActivationGate', 'NativeTranscriptGuard', 'NativeTranscriptConflict'):
             if hasattr(native_session, name):
                 delattr(native_session, name)
@@ -41,14 +42,14 @@ def test_apply_settings_does_not_require_server_dependencies():
         from amplifier_web.host.session import _apply_settings, prepare_dependencies
         assert callable(prepare_dependencies)
         config = SimpleNamespace(settings={}, providers=[])
-        ordinary = SimpleNamespace(tools=[], providers=[], hooks=[], session={}, agents={})
+        ordinary = Bundle(name="ordinary-fixture")
         assert _apply_settings(ordinary, config).tools == []
-        configured = SimpleNamespace(
-            tools=[{'module': 'tool-ui-use'}, {'module': 'tool-computer-use'}],
+        configured = Bundle(
+            name="retired-controller-fixture", tools=[{'module': 'tool-ui-use'}, {'module': 'tool-computer-use'}],
             providers=[], hooks=[], session={}, agents={},
         )
         result = _apply_settings(configured, config)
-        assert result.tools == configured.tools
+        assert result.tools == configured.tools == []
         assert all('config' not in row for row in result.tools)
         assert sys.modules['aiohttp'] is None
         assert sys.modules['amplifier_foundation.session.transcript_guard'] is None

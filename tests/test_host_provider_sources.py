@@ -1,6 +1,6 @@
 """Saved connections must enter strict preparation with their own source identity."""
 import copy
-from types import SimpleNamespace
+from amplifier_foundation import Bundle
 
 import pytest
 
@@ -15,7 +15,7 @@ def configured(tmp_path, rows, **settings):
 
 
 def bundle(rows):
-    return SimpleNamespace(providers=rows, tools=[], hooks=[], session={}, agents={})
+    return Bundle(name="provider-source-fixture", providers=rows)
 
 
 def test_saved_named_connection_is_source_qualified_without_account_fallback(tmp_path):
