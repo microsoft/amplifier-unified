@@ -91,13 +91,42 @@ def build_identity(root, runtime):
     }
 
 
-def runtime_project(root, runtime):
+def runtime_project(root, runtime, evidence=None):
     runtime.mkdir(parents=True)
     source = (root / 'amplifier_web/runtime_deps/pyproject.toml').read_text()
     constraint = 'maturin==' + importlib.metadata.version('maturin')
     if '[tool.uv]\n' not in source or 'build-constraint-dependencies' in source:
         raise ValueError('Review the runtime build configuration before qualification')
     source = source.replace('[tool.uv]\n', '[tool.uv]\nbuild-constraint-dependencies = [' + json.dumps(constraint) + ']\n', 1)
+    if evidence is not None:
+        # Overrides constrain dependencies only when selected; they never add
+        # platform-only packages from the original Linux host to this runtime.
+        sys.path.insert(0, str(root))
+        from amplifier_web.app_component_graph import digest as graph_digest, requirements, validate_graph
+        from amplifier_web.runtime_environment import toml_value
+        report = json.loads((evidence / 'resolution.json').read_text())
+        graph = report.get('resolved')
+        if (report.get('ok') is not True or validate_graph(graph) != graph
+                or report.get('graphSha256') != graph_digest(graph)
+                or (evidence / 'qualified-overrides.txt').read_text() != requirements(graph)):
+            raise ValueError('Original host dependency evidence changed')
+        config = tomllib.loads(source)
+        uv = config['tool']['uv']
+        def name(raw):
+            return re.sub(r'[-_.]+', '-', re.match(r'[A-Za-z0-9_.-]+', raw).group().lower())
+        overrides = {name(raw): raw for raw in uv.get('override-dependencies', [])}
+        for item in graph:
+            if item['name'] == APP:
+                continue
+            overrides[item['name']] = requirements([item]).strip()
+            origins = uv.setdefault('sources', {})
+            origins.pop(item['name'], None)
+            if item.get('url'):
+                origins[item['name']] = {'git': item['url'], 'rev': item['revision']}
+                if item.get('subdirectory'):
+                    origins[item['name']]['subdirectory'] = item['subdirectory']
+        uv['override-dependencies'] = [overrides[key] for key in sorted(overrides)]
+        source = '\n'.join(json.dumps(key) + ' = ' + toml_value(value) for key, value in config.items()) + '\n'
     (runtime / 'pyproject.toml').write_text(source)
     (runtime / 'build-constraints.txt').write_text(constraint + '\n')
 
@@ -262,8 +291,8 @@ def qualified_sources(evidence):
 def verify_consumer(root, evidence, expected, plan, receipts):
     """Before publication, require this run's commits in the Windows plan.
 
-    The Windows job installs the wheel without pins, so a branch requirement
-    takes the head of that moment. For each row of the plan except the app:
+    Ordinary Windows installs resolve the current channel; a selected native
+    handoff constrains shared dependencies to its original host graph. For each row of the plan except the app:
     when the plan or the host resolution has it from Git, it must be the same
     Git commit of the same repository and subdirectory in the plan, in the host
     resolution and in the graph of the runtime tests. A row that only the host
@@ -325,7 +354,7 @@ def main():
     elif args.command == 'verify-candidate':
         verify_candidate(root, args.evidence, args.candidate)
     elif args.command == 'runtime-project':
-        runtime_project(root, args.runtime)
+        runtime_project(root, args.runtime, args.evidence)
     elif args.command == 'cache-key':
         value = build_identity(root, args.runtime)
         write(args.runtime / 'build-identity.json', value)

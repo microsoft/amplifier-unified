@@ -54,7 +54,7 @@ async def staged(tmp_path, monkeypatch):
         assert calls == ['stop']
         assert work_paused(service.state)
         calls.append('promote')
-        return {'prefix': python.parent.parent}
+        return {'folder': folder, 'prefix': python.parent.parent}
     monkeypatch.setattr(application_generations, 'promote', promote)
     async def process(*args, **kwargs):
         assert '-I' in args and '-c' in args

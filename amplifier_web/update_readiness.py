@@ -238,22 +238,32 @@ async def qualify_successor(manager, target):
         if (release.get('tag_name') != tag or release.get('draft') is not False
                 or release.get('prerelease') is not False):
             return None
-        output = await app_updates.process('git', 'ls-remote', app_updates.SOURCE,
-            'refs/tags/' + tag, 'refs/tags/' + tag + '^{}', env=app_updates.git_environment(), timeout=15)
-        rows = [line.split() for line in output.splitlines()]
-        revision = next((row[0] for row in rows if len(row) == 2 and row[1] == 'refs/tags/' + tag + '^{}'),
-                        next((row[0] for row in rows if len(row) == 2 and row[1] == 'refs/tags/' + tag), None))
+        from .consumer_updates import running_runtime, current_delivery, release_revision, release_delivery
+        packaged = running_runtime(getattr(manager, 'home', None))
+        if packaged is not None:
+            revision = await release_revision(app_updates.github_read, tag)
+            delivery = await release_delivery(tag, revision, packaged.manifest['target'])
+            if delivery != current_delivery(manager.home):
+                return None
+        else:
+            output = await app_updates.process('git', 'ls-remote', app_updates.SOURCE,
+                'refs/tags/' + tag, 'refs/tags/' + tag + '^{}', env=app_updates.git_environment(), timeout=15)
+            rows = [line.split() for line in output.splitlines()]
+            revision = next((row[0] for row in rows if len(row) == 2 and row[1] == 'refs/tags/' + tag + '^{}'),
+                            next((row[0] for row in rows if len(row) == 2 and row[1] == 'refs/tags/' + tag), None))
         if revision != identity['revision'] or revision == target['revision']:
             return None
         candidate = {**target, 'version': identity['version'], 'revision': revision,
             'qualification': {'app': app, 'extras': extras,
                 'dependencyDigest': app_updates.components.digest(app_updates.components.installed_graph())}}
+        if packaged is not None:
+            candidate['qualification']['consumerBundle'] = delivery
         if app.get('delivery'):
             candidate['qualification']['artifact'] = artifact_context(manager)
         if not matches_running(manager, candidate):
             return None
         output = await manager.diagnostics.run('restart-current-installation-probe', app_updates.process,
-            sys.executable, '-I', '-c', app_updates.PROBE, *extras, timeout=30)
+            sys.executable, *(['-B'] if packaged is not None else []), '-I', '-c', app_updates.PROBE, *extras, timeout=30)
         report = probe_record(output)
         if (not report or report.get('ok') is not True or report.get('isolated') is not True
                 or report.get('stage') != 'complete' or report.get('version') != identity['version']

@@ -1,6 +1,6 @@
 [project]
 name = "amplifier-unified"
-version = "0.137.1"
+version = "0.137.2"
 description = "A local voice-first Amplifier workspace with a shared user and agent interface"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -186,3 +186,8 @@ artifacts = ["python-docx>=1.1,<2", "python-pptx>=1,<2", "openpyxl>=3.1,<4", "re
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[tool.amplifier.release]
+# This version must include the update ZIP for the existing Mac bootstrap.
+native_delivery = true
+native_targets = ["darwin-aarch64"]

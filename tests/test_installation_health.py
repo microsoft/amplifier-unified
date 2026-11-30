@@ -630,7 +630,7 @@ def test_windows_health_mismatched_version_is_not_ready(windows_health_chain):
 
 
 def test_a_launcher_expects_the_app_version_that_it_starts_not_its_own(tmp_path, monkeypatch):
-    """After an in-app update the Windows launcher is older than the running app."""
+    """After an in-app update a stable launcher is older than the running app."""
     from amplifier_web import application_generations as generations, installation_health as health
     own = {"version": "0.94.1", "revision": "a" * 40, "instanceId": "caller"}
     launcher = {"prefix": str(tmp_path / "tools/amplifier-unified"), "digest": "d" * 64}
@@ -651,11 +651,62 @@ def test_a_launcher_expects_the_app_version_that_it_starts_not_its_own(tmp_path,
         raise ValueError("no installed distribution")
     monkeypatch.setattr(generations, "bootstrap_identity", unreadable)
     assert health.started_identity(tmp_path, own) == own
-    # The Windows status path uses it; the identity check itself is unchanged.
-    import inspect
-    assert ("_windows_status(home, started_identity(home, expected), initial_state)"
-            in inspect.getsource(health._status_once))
-    assert health.matches_health.__code__.co_argcount == 3
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("binding", ["this-launcher", "another-installation", "no-generation"])
+async def test_posix_status_matches_active_version_only_for_its_proven_launcher(tmp_path, monkeypatch, platform, binding):
+    """Exercise the health response comparison without opening a test listener."""
+    import aiohttp
+    from amplifier_web import application_generations as generations, deployment, update_readiness
+    from amplifier_web.auth import data_identity
+    original = {"version": "1.0.0", "revision": "a" * 40}
+    selected = {"version": "1.1.0", "revision": "b" * 40}
+    bootstrap = {"prefix": str(tmp_path / "bootstrap"), "digest": "c" * 64}
+    target = {**selected, "bootstrap": bootstrap}
+    monkeypatch.setattr(health.sys, "platform", platform)
+    monkeypatch.setattr(update_readiness, "running_identity", lambda: original)
+    monkeypatch.setattr(generations, "active", lambda home: None if binding == "no-generation" else target)
+    monkeypatch.setattr(generations, "bootstrap_identity", lambda prefix:
+                        {**bootstrap, "digest": "d" * 64} if binding == "another-installation" else bootstrap)
+    monkeypatch.setattr(health, "service_state", lambda home: "running")
+    monkeypatch.setattr(deployment, "load_server_config", lambda home:
+                        {"port": 8941, "bind": ["127.0.0.1"], "public_origins": ["https://localhost:8941"]})
+    pin = object()
+    monkeypatch.setattr(update_readiness, "probe_targets", lambda *args, **kwargs:
+                        (["https://127.0.0.1:8941/api/health"], pin))
+    token = tmp_path / "config/auth/control-token"
+    token.parent.mkdir(parents=True)
+    token.write_text("synthetic-owner-token")
+    calls = []
+
+    class Response:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def json(self):
+            return {"ok": True, "app": "amplifier-unified", "dataIdentity": data_identity(tmp_path), **selected}
+
+    class Client(Response):
+        def __init__(self, **kwargs):
+            assert kwargs["trust_env"] is False
+
+        def get(self, url, **kwargs):
+            assert kwargs["ssl"] is pin and kwargs["allow_redirects"] is False
+            assert kwargs["headers"]["Authorization"] == "Bearer synthetic-owner-token"
+            calls.append(url)
+            return Response()
+
+    monkeypatch.setattr(aiohttp, "ClientSession", Client)
+    result = await health.status(tmp_path)
+    assert result["ok"] is (binding == "this-launcher")
+    assert len(calls) == 1
+    assert original == {"version": "1.0.0", "revision": "a" * 40}
 
 
 @pytest.fixture

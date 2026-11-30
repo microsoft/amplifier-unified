@@ -50,7 +50,7 @@ def main():
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         raise OSError(ctypes.get_errno(), 'Cannot own Git descendant reaping')
-    anchor = subprocess.Popen([sys.executable, '-I', '-S', __file__, '--anchor'],
+    anchor = subprocess.Popen([sys.executable, '-B', '-I', '-S', __file__, '--anchor'],
                               stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, process_group=0)
     child = None

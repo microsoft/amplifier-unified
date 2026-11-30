@@ -642,6 +642,16 @@ async def stage(manager, generation, candidates, *, finalize=True):
                 policies[row['package']] = verify_resolution(installed, {**row, 'latest': row['current']})
             except ValueError:
                 pass  # Never apply an old policy to a changed or ambiguous source.
+        if row['package'] not in policies and row.get('cacheManaged'):
+            # A managed module can be installed from a clean build directory
+            # after this temporary Git lock. Keep its already verified policy,
+            # not a fresh inference from today's branch tip. freeze() checks
+            # the final installed repository/commit/subdirectory again.
+            policy = {'url': row['url'], 'ref': row['ref'],
+                      'subdirectory': row.get('subdirectory', ''), 'revision': row.get('current')}
+            origin = row.get('policyOrigin') or {}
+            if origin.get('kind') and all(origin.get(key, '') == value for key, value in policy.items()):
+                policies[row['package']] = {**policy, 'policyOrigin': dict(origin)}
     if not receipt.exists():
         # Handoff checked policy separately from uv's representation. Freeze
         # binds it again to installed identity; recorded generations stay intact.

@@ -1,0 +1,383 @@
+"""Qualify a release-selected complete host payload as a normal app generation.
+
+This is the offline staging seam, not a release discovery or activation owner.
+The caller supplies digests from its selected release channel. A locally computed
+checksum is useful test evidence but does not prove release publication. Existing
+application_generations promotion/recovery and the updater's idle/restart owners
+remain responsible for switching a serving installation.
+"""
+from __future__ import annotations
+
+import json
+from functools import lru_cache
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.parse import urlsplit
+import uuid
+
+from . import app_component_graph as components
+from . import app_release_artifacts as artifacts
+from . import application_generations as generations
+from .consumer_bundles import stage_archive
+from .consumer_runtime import load_runtime
+
+
+TARGETS = {f"{system}-{arch}" for system in ("darwin", "windows", "linux")
+           for arch in ("aarch64", "x86_64")}
+
+
+def validate_delivery(value, *, version, target):
+    """Validate channel-selected identity; never discover or infer its digests."""
+    if (not isinstance(value, dict)
+            or set(value) != {"url", "sha256", "manifestSha256", "target"}
+            or not re.fullmatch(r"\d+\.\d+\.\d+", version)
+            or target not in TARGETS or value["target"] != target):
+        raise ValueError("Invalid consumer release selection")
+    expected = (f"{artifacts.SOURCE}/releases/download/v{version}/"
+                f"amplifier-unified-{version}-{target}.zip")
+    if value["url"] != expected or any(not isinstance(value[key], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", value[key])
+            for key in ("sha256", "manifestSha256")):
+        raise ValueError("Consumer payload needs the selected release URL and digests")
+    return dict(value)
+
+
+def selected_runtime(folder, validated):
+    """Read the fixed payload location and bind it to the qualified receipt."""
+    selection = validated.get("consumerBundle")
+    if not isinstance(selection, dict):
+        raise ValueError("Missing consumer payload qualification")
+    delivery = validate_delivery(selection, version=validated["version"], target=selection.get("target"))
+    runtime = load_runtime(Path(folder) / "payload", expected_sha256=delivery["manifestSha256"])
+    if (runtime.manifest["source"] != validated["revision"]
+            or runtime.manifest["version"] != validated["version"]
+            or runtime.manifest["target"] != delivery["target"]):
+        raise ValueError("Consumer payload differs from its qualified release")
+    return runtime
+
+
+def component_graph(rows, runtime):
+    """Admit local wheel provenance only inside this fully verified payload."""
+    manifest = runtime.manifest
+    wheels = {}
+    for item in manifest.get("build_inputs", {}).get("wheels", []):
+        if (not isinstance(item, dict) or set(item) != {"name", "version", "sha256"}
+                or item["name"] in wheels or not isinstance(item["sha256"], str)
+                or not re.fullmatch(r"[a-f0-9]{64}", item["sha256"])):
+            raise ValueError("Invalid selected wheel inventory")
+        wheels[item["name"]] = item
+    if not isinstance(rows, list):
+        raise ValueError("Malformed installed consumer component graph")
+    selected_sources = {}
+    for source in runtime.sources:
+        repository = source["uri"][4:].rsplit("@", 1)[0].removesuffix(".git")
+        for package in source["packages"]:
+            identity = {"url": repository, "vcs_info": {"vcs": "git", "commit_id": source["revision"]}}
+            if package["path"] != ".":
+                identity["subdirectory"] = package["path"]
+            existing = selected_sources.setdefault(package["name"], identity)
+            if existing != identity:
+                raise ValueError("Ambiguous packaged component source")
+    rewritten, seen = [], set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("Malformed installed consumer component")
+        name = re.sub(r"[-_.]+", "-", str(row.get("name", "")).lower())
+        seen.add(name)
+        wheel = wheels.get(name)
+        direct = row.get("direct")
+        if wheel is not None and row.get("version") != wheel["version"]:
+            raise ValueError("Installed package differs from selected wheel version")
+        if direct:
+            if (not isinstance(direct, dict) or set(direct) != {"url", "archive_info"}
+                    or urlsplit(direct.get("url", "")).scheme != "file"
+                    or not isinstance(direct.get("archive_info"), dict) or wheel is None):
+                raise ValueError("Consumer package has unselected local wheel provenance")
+            archive = direct["archive_info"]
+            hashes = archive.get("hashes", {})
+            digest = hashes.get("sha256") if isinstance(hashes, dict) else None
+            legacy = archive.get("hash")
+            if digest is None and isinstance(legacy, str) and legacy.startswith("sha256="):
+                digest = legacy[7:]
+            if digest != wheel["sha256"] or (legacy and legacy != "sha256=" + digest):
+                raise ValueError("Installed wheel hash differs from the selected payload")
+        elif wheel is not None:
+            raise ValueError("Selected consumer wheel has no installation provenance")
+        source = selected_sources.get(name)
+        if name == "amplifier-unified":
+            stamp = artifacts.validate_stamp(row.get("stamp"), manifest["version"], manifest["source"])
+            if stamp["repository"] != artifacts.REPOSITORY:
+                raise ValueError("Consumer application source is not the selected repository")
+            if wheel is None:
+                raise ValueError("Consumer application has no selected wheel")
+            source = {"url": artifacts.SOURCE, "vcs_info": {"vcs": "git", "commit_id": manifest["source"]}}
+        rewritten.append({"name": name, "version": row.get("version"), "direct": source})
+    if not set(wheels) <= seen or "amplifier-unified" not in seen:
+        raise ValueError("Consumer payload is missing selected installed packages")
+    return components.normalized(rewritten)
+
+
+def verify_candidate(folder, validated):
+    runtime = selected_runtime(folder, validated)
+    result = subprocess.run([str(runtime.python), "-B", "-I", "-c", components.GRAPH_PROBE],
+        env={**os.environ, **runtime.environment()}, capture_output=True, text=True,
+        timeout=30, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode or components.digest(component_graph(json.loads(result.stdout), runtime)) != validated["componentDigest"]:
+        raise ValueError("Active consumer packages differ from their qualification")
+    return runtime
+
+
+def _file_signature(path):
+    info = Path(path).stat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@lru_cache(maxsize=8)
+def _observed_runtime(folder, checksum, manifest_signature, qualification_signature):
+    # Observation does not rehash hundreds of MB for every health/UI read.
+    # Explicit candidate/launcher verification remains uncached; module source
+    # admission independently rechecks the tree before loading it.
+    return load_runtime(Path(folder), expected_sha256=checksum)
+
+
+def running_runtime(home=None):
+    """Read serving provenance from its generation or installer-owned baseline."""
+    folder, checksum = os.environ.get("AMPLIFIER_CONSUMER_BUNDLE"), os.environ.get("AMPLIFIER_CONSUMER_BUNDLE_SHA256")
+    if not folder and not checksum:
+        return None
+    if not folder or not checksum or os.environ.get("AMPLIFIER_RUNTIME_IMMUTABLE") != "1":
+        raise ValueError("Incomplete consumer runtime selection")
+    from .host.config import app_home
+    home = Path(home) if home is not None else app_home()
+    folder = Path(folder).resolve()
+    if Path(sys.prefix).resolve() != folder / "python":
+        raise ValueError("Consumer payload is not the serving interpreter")
+    marker = folder.parent / "validated.json"
+    if marker.is_file():
+        validated = json.loads(marker.read_text())
+        if generations.directory(home, validated["revision"], validated["generation"]) != folder.parent:
+            raise ValueError("Consumer generation belongs to another installation")
+        signature = _file_signature(marker)
+    else:
+        from .consumer_installation import record, baseline_qualification
+        installation = record(home)
+        if folder != Path(installation.get('payload', Path(installation['root']) / 'bootstrap')):
+            raise ValueError("Consumer baseline belongs to another installation")
+        validated = baseline_qualification(home)
+        signature = (tuple(_file_signature(Path(installation['root']) / name)
+                           for name in ('consumer-install.json', 'consumer-qualified.json'))
+                     if os.name == 'nt' else
+                     _file_signature(Path(installation['root']) / 'consumer-installation.json'))
+    selection = validated.get('consumerBundle')
+    if not isinstance(selection, dict):
+        raise ValueError("Missing consumer installation qualification")
+    delivery = validate_delivery(selection, version=validated['version'], target=selection.get('target'))
+    if delivery['manifestSha256'] != checksum:
+        raise ValueError("Serving consumer selection differs from its installation receipt")
+    runtime = _observed_runtime(str(folder), checksum, _file_signature(folder / 'bundle.json'), signature)
+    if (runtime.manifest['source'] != validated['revision'] or runtime.manifest['version'] != validated['version']
+            or runtime.manifest['target'] != delivery['target']):
+        raise ValueError("Serving consumer identity differs from its installation receipt")
+    return runtime
+
+
+def installed_graph(runtime=None):
+    """Capture the serving payload's installed metadata under its bound inventory."""
+    from importlib import metadata
+    runtime = runtime or running_runtime()
+    if runtime is None:
+        raise ValueError("No selected packaged runtime")
+    rows = [artifacts.distribution_row(distribution) for distribution in metadata.distributions()]
+    return component_graph(rows, runtime)
+
+
+async def read_graph(run, runtime):
+    rows = json.loads(await run(str(runtime.python), "-B", "-I", "-c", components.GRAPH_PROBE,
+        env={**os.environ, **runtime.environment()}, timeout=30))
+    return component_graph(rows, runtime)
+
+
+async def qualify_runtime(runtime, *, run=None):
+    """Shared installed package qualification for setup and update candidates."""
+    from .app_updates import PROBE, validated_extras
+    from .update_diagnostics import probe_record
+    from .updates import process
+    run = process if run is None else run
+    features = validated_extras(runtime.manifest.get("features", []))
+    output = await run(str(runtime.python), "-B", "-I", "-c", PROBE, *features,
+                       env={**os.environ, **runtime.environment()}, timeout=90)
+    report = probe_record(output)
+    flags = ("ok", "isolated", "packageInEnvironment", "frontendPresent", "loginAvailable", "workerImportsAvailable")
+    if (not report or report.get("version") != runtime.manifest["version"] or report.get("stage") != "complete"
+            or any(report.get(key) is not True for key in flags)):
+        raise ValueError("Consumer application did not pass the installed-package probe")
+    graph = await read_graph(run, runtime)
+    load_runtime(runtime.folder, expected_sha256=runtime.sha256)
+    return {"probe": report, "componentGraph": graph, "componentDigest": components.digest(graph), "extras": features}
+
+
+async def stage_candidate(home, archive, *, delivery, revision, version, target,
+                          generation=None, run=None):
+    """Expand and qualify offline; leave activation to the existing update owner.
+
+    Failed candidates remain at their new owned path for diagnostics, without a
+    validated receipt or an active pointer. No existing generation is changed.
+    """
+    from .app_updates import PROBE
+    from .deployment import write_private
+    from .update_diagnostics import probe_record
+    from .updates import process
+    run = process if run is None else run
+    delivery = validate_delivery(delivery, version=version, target=target)
+    generation = generation or uuid.uuid4().hex
+    folder = generations.directory(home, revision, generation)
+    folder.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if folder.parent.resolve() != folder.parent:
+        raise ValueError("Consumer generation parent cannot contain links")
+    folder.mkdir(mode=0o700)
+    stage_archive(archive, folder / "payload", expected_archive_sha256=delivery["sha256"],
+                  expected_sha256=delivery["manifestSha256"], target=target)
+    validated = {"revision": revision, "generation": generation, "version": version,
+                 "extras": [], "consumerBundle": delivery}
+    runtime = selected_runtime(folder, validated)
+    qualification = await qualify_runtime(runtime, run=run)
+    validated.update(qualification)
+    graph = qualification["componentGraph"]
+    options = {"owned_root": home} if os.name == "nt" else {}
+    write_private(folder / "components.txt", components.requirements(graph), **options)
+    write_private(folder / "validated.json", json.dumps(validated), **options)
+    return {**validated, "folder": folder, "prefix": folder / "payload/python"}
+
+
+async def release_revision(read, tag):
+    """Resolve a published Git tag over GitHub HTTPS, without requiring Git."""
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+        raise ValueError("Invalid consumer release tag")
+    value = json.loads(await read(f"repos/{artifacts.REPOSITORY}/git/ref/tags/{tag}"))
+    item = value.get("object", {}) if isinstance(value, dict) else {}
+    seen = set()
+    for _ in range(5):
+        revision = item.get("sha") if isinstance(item, dict) else None
+        if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision) or revision in seen:
+            raise ValueError("Invalid release tag identity")
+        if item.get("type") == "commit":
+            return revision
+        if item.get("type") != "tag":
+            break
+        seen.add(revision)
+        value = json.loads(await read(f"repos/{artifacts.REPOSITORY}/git/tags/{revision}"))
+        item = value.get("object", {}) if isinstance(value, dict) else {}
+    raise ValueError("Release tag does not resolve to a commit")
+
+
+async def _small_asset(client, url, limit):
+    import httpx
+    try:
+        async with artifacts._get(client, url) as response:
+            response.raise_for_status()
+            result = bytearray()
+            async for chunk in response.aiter_bytes(8192):
+                result.extend(chunk)
+                if len(result) > limit:
+                    raise ValueError("Consumer release metadata exceeds its bound")
+        return bytes(result)
+    except httpx.HTTPError as error:
+        raise RuntimeError("The complete consumer release could not be reached") from error
+
+
+async def release_delivery(version, revision, target):
+    """Select one complete payload from the existing public checksum channel."""
+    import hashlib
+    import httpx
+    version = artifacts.stable_version(version)
+    if target not in TARGETS:
+        raise ValueError("Unsupported consumer platform")
+    filename = f"amplifier-unified-{version}-{target}.zip"
+    manifest_name = filename.removesuffix(".zip") + ".manifest.json"
+    base = f"{artifacts.SOURCE}/releases/download/v{version}/"
+    async with httpx.AsyncClient(timeout=30) as client:
+        sums = (await _small_asset(client, base + "SHA256SUMS", artifacts.CHECKSUM_LIMIT)).decode("utf-8")
+        chosen = {}
+        for name in (filename, manifest_name):
+            matches = [row[0] for line in sums.splitlines()
+                       if len(row := line.split()) == 2 and row[1].lstrip("*") == name]
+            if len(matches) != 1 or not re.fullmatch(r"[a-f0-9]{64}", matches[0]):
+                raise ValueError("Release has no unique complete payload for this platform")
+            chosen[name] = matches[0]
+        from .consumer_bundles import MAX_MANIFEST_BYTES, _object
+        raw = await _small_asset(client, base + manifest_name, MAX_MANIFEST_BYTES)
+    if hashlib.sha256(raw).hexdigest() != chosen[manifest_name]:
+        raise ValueError("Consumer manifest differs from the published checksum")
+    manifest = json.loads(raw, object_pairs_hook=_object)
+    if (not isinstance(manifest, dict) or manifest.get("schema_version") != 1
+            or manifest.get("product") != "amplifier-unified" or manifest.get("source") != revision
+            or manifest.get("version") != version or manifest.get("target") != target):
+        raise ValueError("Consumer manifest differs from the selected release")
+    return validate_delivery({"url": base + filename, "sha256": chosen[filename],
+                             "manifestSha256": chosen[manifest_name], "target": target}, version=version, target=target)
+
+
+async def download(folder, delivery, *, version, target):
+    """Fetch only the selected sealed archive; never resolve packages."""
+    import asyncio
+    import hashlib
+    import httpx
+    delivery = validate_delivery(delivery, version=version, target=target)
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    final = folder / "host.zip"
+    temporary = folder / "host.zip.part"
+    if final.exists() or temporary.exists():
+        raise ValueError("Consumer artifact name is already owned by an attempt")
+    owned = False
+    try:
+        async with asyncio.timeout(900), httpx.AsyncClient(timeout=httpx.Timeout(900, connect=15, read=30)) as client:
+            async with artifacts._get(client, delivery["url"]) as response:
+                response.raise_for_status()
+                checksum, size = hashlib.sha256(), 0
+                with temporary.open("xb") as output:
+                    owned = True
+                    async for chunk in response.aiter_bytes(1024 * 1024):
+                        size += len(chunk)
+                        if size > 8 * 1024**3:
+                            raise ValueError("Consumer release archive exceeds its bound")
+                        checksum.update(chunk)
+                        output.write(chunk)
+        if checksum.hexdigest() != delivery["sha256"]:
+            raise ValueError("Consumer archive differs from the selected release")
+        temporary.rename(final)
+        owned = False
+        return final
+    finally:
+        if owned:
+            temporary.unlink(missing_ok=True)
+
+
+def running_qualification(home=None):
+    """The private qualification that selected this serving complete payload."""
+    from .host.config import app_home
+    home = Path(home) if home is not None else app_home()
+    runtime = running_runtime(home)
+    if runtime is None:
+        return None
+    marker = runtime.folder.parent / "validated.json"
+    if marker.is_file():
+        record = json.loads(marker.read_text())
+    else:
+        from .consumer_installation import baseline_qualification
+        record = baseline_qualification(home)
+    delivery = validate_delivery(record.get("consumerBundle"), version=runtime.manifest["version"],
+                                 target=runtime.manifest["target"])
+    if (delivery["manifestSha256"] != runtime.sha256 or record.get("revision") != runtime.manifest["source"]
+            or record.get("version") != runtime.manifest["version"]
+            or components.digest(record.get("componentGraph")) != record.get("componentDigest")):
+        raise ValueError("Serving qualification differs from its selected payload")
+    return record
+
+
+def current_delivery(home=None):
+    qualification = running_qualification(home)
+    return qualification["consumerBundle"] if qualification is not None else None

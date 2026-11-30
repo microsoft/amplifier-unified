@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import tomllib
 from unittest import mock
 
 import pytest
@@ -204,17 +205,21 @@ def test_workflow_consolidates_checks_without_sharing_publication_credentials():
     assert jobs['windows-consumer']['needs'] == 'prepare'
     assert jobs['windows-consumer']['permissions'] == {'contents': 'read'}
     assert jobs['release']['needs'] == ['prepare', 'windows-consumer']
-    assert jobs['release']['permissions'] == {'contents': 'write'}
+    assert jobs['release']['permissions'] == {'contents': 'write', 'actions': 'read'}
     steps = jobs['prepare']['steps']
     commands = '\n'.join(step.get('run', '') for step in steps)
-    assert commands.count('uv sync --locked --group dev --group artifacts') == 1
+    dependency_steps = [step for step in steps if 'uv sync --locked --group dev --group artifacts' in step.get('run', '')]
+    assert len(dependency_steps) == 2
+    assert {step['if'] for step in dependency_steps} == {
+        "steps.native-inputs.outputs.enabled != 'true'", "steps.native-inputs.outputs.enabled == 'true'"}
+    assert all(step['run'].count('uv sync --locked --group dev --group artifacts') == 1 for step in dependency_steps)
     assert 'Restore and verify the exact candidate host graph' not in str(steps)
     for lane in qualification.LANES:
         assert f'--lane {lane}' in commands
     # Distribution bytes and their receipt are frozen before isolated native setup.
     assert commands.index('uv build') < commands.index('--lane package') < commands.index('runtime-project')
     assert commands.index('historical_web_layout.py" validate') < commands.index('--lane frontend') < commands.index('uv build')
-    assert commands.count('qualify_host_dependencies.py --verify') == 3
+    assert commands.count('qualify_host_dependencies.py --verify') == 4
     assert steps[0]['with']['fetch-depth'] == "${{ inputs.release_revision != '' && '0' || '1' }}"
     assert 'plan --revision "$SELECTED_RELEASE_REVISION" --fetch-tag' in commands
     private = next(s for s in steps if s.get('with', {}).get('repository') == 'microsoft/amplifier-module-loop-live')
@@ -3295,3 +3300,38 @@ def test_windows_plan_native_workflow_covers_the_gate_paths_and_does_not_ignore_
     fixture = native_plan_check()
     assert re.fullmatch(r'\d+\.\d+\.\d+', fixture.RELEASE['version'])
     assert re.fullmatch('[a-f0-9]{64}', fixture.RELEASE['sha256']) and re.fullmatch('[a-f0-9]{40}', fixture.RELEASE['revision'])
+
+
+def test_runtime_project_pins_original_shared_graph_without_adding_platform_dependencies(tmp_path, monkeypatch):
+    from amplifier_web.app_component_graph import digest, requirements
+    source = tmp_path / 'amplifier_web/runtime_deps'
+    source.mkdir(parents=True)
+    (source / 'pyproject.toml').write_text('''[project]
+name="fixture"
+dependencies=["amplifier-foundation", "worker-only"]
+[tool.uv]
+no-build-package=["amplifier-core"]
+override-dependencies=["amplifier-foundation", "worker-only>=1"]
+[tool.uv.sources]
+amplifier-foundation={git="https://github.com/microsoft/amplifier-foundation", rev="main"}
+worker-only={git="https://github.com/example/worker", rev="main"}
+''')
+    graph = [{'name':'amplifier-foundation','version':'1.0',
+              'url':'https://github.com/microsoft/amplifier-foundation','revision':'a'*40},
+             {'name':'uvloop','version':'0.21.0'}]
+    evidence = tmp_path / 'original'; evidence.mkdir()
+    (evidence/'resolution.json').write_text(json.dumps({'ok':True,'resolved':graph,'graphSha256':digest(graph)}))
+    (evidence/'qualified-overrides.txt').write_text(requirements(graph))
+    monkeypatch.setattr(qualification.importlib.metadata, 'version', lambda name: '1.9.0')
+    runtime = tmp_path / 'runtime'
+    qualification.runtime_project(tmp_path, runtime, evidence)
+    value = tomllib.loads((runtime/'pyproject.toml').read_text())
+    assert value['project']['dependencies'] == ['amplifier-foundation', 'worker-only']
+    assert value['tool']['uv']['sources']['amplifier-foundation']['rev'] == 'a'*40
+    assert value['tool']['uv']['sources']['worker-only']['rev'] == 'main'
+    assert 'uvloop==0.21.0' in value['tool']['uv']['override-dependencies']
+    assert 'worker-only>=1' in value['tool']['uv']['override-dependencies']
+    assert value['tool']['uv']['build-constraint-dependencies'] == ['maturin==1.9.0']
+    (evidence/'qualified-overrides.txt').write_text('uvloop==9.9.9\n')
+    with pytest.raises(ValueError, match='evidence changed'):
+        qualification.runtime_project(tmp_path, tmp_path/'refused', evidence)
