@@ -25,9 +25,10 @@ it then reports serviceReady:false, authenticated:false and continuity:null;
 it never fabricates a saved chat or a readiness pass. initialize is the normal
 seed operation restricted to a completed consumer installation.
 
-Install-over: real pinned install.sh in normal HOME -> seed -> stop-baseline ->
-real Setup UI -> explicit ordinary service start -> observe -> chat -> cleanup.
-stop-baseline reports automaticDrain:false. Both seed operations obtain one
+Install-over: real pinned install.sh in normal HOME -> ordinary HTTPS baseline
+preparation -> seed -> real Setup UI with the original host running -> observe
+-> chat -> cleanup. The separate stop-baseline operation remains available for
+stopped-host cases; the running-host UI journey does not call it. Both seed operations obtain one
 real reply, Stop the chat, and queue one held input. chat verifies that history,
 Stop, selection and the held input survived, then sends only its new nonce.
 
@@ -52,7 +53,9 @@ service through the installation's normal 'service uninstall'. No product-owned
 POSIX trust-removal action exists here: dispose the assigned guest/account via
 its original lifecycle owner. Never remove trust by certificate display name.
 
-An uncertain action is never replayed. Reopening the same case observes its
+Before a new effect, observe ordinary maintenance for up to 180 seconds while
+rechecking the exact authenticated installation on every read. An uncertain
+action is never replayed. Reopening the same case observes its
 original command ID and receipt; a saved command with no receipt stays fenced.
 """
 from __future__ import annotations
@@ -164,20 +167,26 @@ def use_bound_shared_home(binding):
 
 
 def authenticated_health(host, value):
-    health = host.http("GET", "/api/health")
     from amplifier_web.auth import data_identity
-    if (health.get("ok") is not True or health.get("app") != "amplifier-unified"
-            or health.get("version") != value["expectedVersion"]
-            or health.get("revision") != value["expectedRevision"]
-            or health.get("dataIdentity") != data_identity(host.home)):
-        raise ValueError("The authenticated app does not match the expected installation.")
-    state = host.http("GET", "/api/state")
-    updates = state.get("updates") or {}
-    if (any(updates.get(k) for k in ("pendingApp", "pendingRelease", "pendingRestart"))
-            or updates.get("phase") in {"checking", "staging", "installing", "activating", "restarting"}
-            or (updates.get("drain") or {}).get("phase") in {"waiting", "draining", "replacing"}):
-        raise ValueError("An ordinary update still owns the app; observe after it settles.")
-    return {key: health.get(key) for key in ("version", "revision", "instanceId", "dataIdentity")}
+    deadline = time.monotonic() + 180
+    while True:
+        health = host.http("GET", "/api/health")
+        if (health.get("ok") is not True or health.get("app") != "amplifier-unified"
+                or health.get("version") != value["expectedVersion"]
+                or health.get("revision") != value["expectedRevision"]
+                or health.get("dataIdentity") != data_identity(host.home)):
+            raise ValueError("The authenticated app does not match the expected installation.")
+        updates = host.http("GET", "/api/state").get("updates") or {}
+        busy = (any(updates.get(k) for k in ("pendingApp", "pendingRelease", "pendingRestart"))
+                or updates.get("phase") in {"checking", "staging", "installing", "activating", "restarting"}
+                or (updates.get("drain") or {}).get("phase") in {"waiting", "draining", "replacing"})
+        if not busy:
+            return {key: health.get(key) for key in ("version", "revision", "instanceId", "dataIdentity")}
+        # First-connection maintenance may begin after an accepted provider or
+        # chat action. Observe it before admitting the next effect; never replay.
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Ordinary maintenance has not settled; inspect its saved state before continuing.")
+        time.sleep(1)
 
 
 def observe_unseeded(value):

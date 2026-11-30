@@ -85,6 +85,74 @@ def test_private_ledger_never_records_provider_key_or_body(value, monkeypatch):
     assert json.loads(raw)["actions"]["provider"]["status"] == "accepted"
 
 
+@pytest.mark.parametrize("outcome", ["settles", "source-changed", "version-changed", "identity-changed", "timeout"])
+def test_maintenance_wait_is_passive_bounded_and_revalidates_identity(value, monkeypatch, outcome):
+    from amplifier_web import auth
+    monkeypatch.setattr(auth, "data_identity", lambda home: "owned-data")
+    monkeypatch.setattr(proof.time, "sleep", lambda seconds: None)
+    ticks = iter([0, 181] if outcome == "timeout" else [0, 1])
+    monkeypatch.setattr(proof.time, "monotonic", lambda: next(ticks))
+    reads, health_count = [], 0
+    def http(method, path):
+        nonlocal health_count
+        assert method == "GET"
+        reads.append(path)
+        if path == "/api/health":
+            health_count += 1
+            result = {"ok": True, "app": "amplifier-unified", "version": value["expectedVersion"],
+                      "revision": value["expectedRevision"], "dataIdentity": "owned-data"}
+            if health_count == 2:
+                result.update({"source-changed": {"revision": "b" * 40},
+                               "version-changed": {"version": "9.9.9"},
+                               "identity-changed": {"dataIdentity": "different"}}.get(outcome, {}))
+            return result
+        return {"updates": {"phase": "checking" if health_count == 1 else "idle"}}
+    host = SimpleNamespace(home=Path.home() / "app", http=http)
+    if outcome == "settles":
+        assert proof.authenticated_health(host, value)["revision"] == value["expectedRevision"]
+        assert reads == ["/api/health", "/api/state"] * 2
+    elif outcome == "timeout":
+        with pytest.raises(TimeoutError, match="has not settled"):
+            proof.authenticated_health(host, value)
+        assert reads == ["/api/health", "/api/state"]
+    else:
+        with pytest.raises(ValueError, match="expected installation"):
+            proof.authenticated_health(host, value)
+        assert reads == ["/api/health", "/api/state", "/api/health"]
+
+
+def test_maintenance_after_accepted_provider_does_not_repeat_provider_or_chat(value, monkeypatch):
+    from amplifier_web import auth
+    monkeypatch.setattr(auth, "data_identity", lambda home: "owned-data")
+    monkeypatch.setattr(proof.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(proof.time, "monotonic", lambda: 0)
+    calls, receipts, states = [], {}, iter(["checking", "idle"])
+    provider_id = "consumer-macos-" + value["case"] + "-provider"
+    receipts[provider_id] = {"accepted": True}
+    def http(method, path, body=None):
+        calls.append((method, path, body))
+        if path == "/api/health":
+            return {"ok": True, "app": "amplifier-unified", "version": value["expectedVersion"],
+                    "revision": value["expectedRevision"], "dataIdentity": "owned-data"}
+        if path == "/api/state":
+            return {"updates": {"phase": next(states)}}
+        assert method == "POST" and body["action"] == "session.create"
+        receipts[body["id"]] = {"accepted": True, "sessionId": "owned-chat"}
+        return receipts[body["id"]]
+    host = SimpleNamespace(home=Path.home() / "app", http=http,
+                           command=lambda identity: (identity in receipts, receipts.get(identity)))
+    op = operator(value, host, monkeypatch)
+    monkeypatch.setattr(op, "guard", lambda: proof.authenticated_health(host, value))
+    op.ledger["actions"]["provider"] = {"id": provider_id, "status": "accepted", "action": "providers.save"}
+    op.save()
+    provider = copy.deepcopy(op.ledger["actions"]["provider"])
+    assert op.action("provider", "providers.save", {}) == receipts[provider_id]
+    assert op.action("create", "session.create", {})["sessionId"] == "owned-chat"
+    assert op.action("create", "session.create", {})["sessionId"] == "owned-chat"
+    assert op.ledger["actions"]["provider"] == provider
+    assert [method for method, _, _ in calls] == ["GET", "GET", "GET", "GET", "POST"]
+
+
 def test_listener_pin_is_checked_before_reading_control_credential(monkeypatch):
     host = proof.Host.__new__(proof.Host)
     host.home, host.port, host.context, host.leaf = Path("/unused"), 8941, None, "a" * 64
