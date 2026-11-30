@@ -126,6 +126,24 @@ update path. A fixture-shaped old folder is not evidence of script migration.
 Actual installer UI and real-provider checks remain distinct from synthetic
 native fixtures. Preserve failed attempts and cleanup outcomes.
 
+The manual `consumer-windows-acceptance.yml` sealed-worker-only route diagnoses
+an original package-only worker failure without rebuilding its payload. This is
+a narrow adaptation of that retained-artifact workflow at `dc714c470`; unrelated
+older installation and scan-refresh modes are not imported. The caller pins the
+run, attempt, source and transport digest. Admission requires the original seal
+to have passed, exactly the isolated worker step to have failed, installed cases
+to have stayed skipped, and owned processes/firewall rules to have settled.
+Canonical graph, archive, compiler-source and Defender verification still run.
+The new result names the unchanged bytes and leaves the original failure intact;
+it is neither public installer acceptance nor a successful original producer.
+
+Only this synthetic child opts into bounded output diagnostics. Records contain
+stream lengths/digests, known source traceback frames, builtin exception classes
+and numeric error codes. Raw output, paths outside known source, exception prose,
+locals and environment values are not retained. Other private fixture commands
+keep their existing output policy. Process containment and firewall cleanup are
+unchanged even when the child fails before writing its first-chat result.
+
 For an explicitly authorized accelerated release, the publisher records any
 narrower delivery scope, reused unchanged evidence and the owner of deferred
 journeys. For example, a repair may ship after actual install-over acceptance

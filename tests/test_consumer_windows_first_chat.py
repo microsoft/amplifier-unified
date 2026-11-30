@@ -1,9 +1,11 @@
 """Package-only worker failures must preserve evidence and settle owned effects."""
 from contextlib import nullcontext
+import copy
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -87,6 +89,7 @@ def test_success_runs_real_fixture_in_owned_job_and_removes_only_its_rule_group(
     assert Path(worker[1][3]).name == 'consumer_first_chat.py'
     assert worker[1][-2:] == ['--windows-firewall-group', add[1]]
     assert worker[2]['timeout'] == 420
+    assert worker[2]['diagnostics'] is True
     assert json.loads((s.control / 'result.json').read_text()) == result
 
 
@@ -137,3 +140,131 @@ def test_admission_refusal_makes_no_firewall_worker_or_evidence_changes(subject,
     assert s.calls == [] and not s.control.exists()
     if refusal == 'existing-output':
         assert (s.output / 'original').read_text() == 'retain'
+
+
+@pytest.fixture
+def original_case(subject):
+    source, digest = 'a' * 40, 'b' * 64
+    original = {'id': 123, 'run_attempt': 1, 'head_sha': source, 'status': 'completed',
+                'conclusion': 'failure', 'path': '.github/workflows/consumer-host-candidates.yml',
+                'repository': {'full_name': 'microsoft/amplifier-unified'},
+                'head_repository': {'full_name': 'microsoft/amplifier-unified'}}
+    steps = [{'name': name, 'conclusion': conclusion} for name, conclusion in [
+        ('Materialize native wheels and seal the complete payload', 'success'),
+        ('Check the sealed Windows Work worker without installing a service', 'failure'),
+        ('Exercise native Windows installation and owned scheduled host', 'skipped'),
+        ('Qualify existing classic Setup and retained worker without package-network access', 'skipped')]]
+    jobs = {'total_count': 1, 'jobs': [{'name': 'native (windows-x86_64, windows-2025, x64)',
+                                    'conclusion': 'failure', 'steps': steps}]}
+    artifact = {'id': 456, 'name': 'consumer-host-windows-x86_64', 'expired': False,
+                'workflow_run': {'id': 123, 'head_sha': source}, 'digest': 'sha256:' + digest,
+                'size_in_bytes': 100}
+    return subject.module, original, jobs, artifact, {'run_id': '123', 'attempt': 1,
+                                                    'source': source, 'digest': digest}
+
+
+def test_original_selection_preserves_failure_and_exact_artifact(original_case):
+    module, original, jobs, artifact, selected = original_case
+    before = copy.deepcopy((original, jobs, artifact))
+    result = module.original_selection(original, jobs, artifact, **selected)
+    assert result['conclusion'] == 'failure' and result['artifact']['id'] == 456
+    assert (original, jobs, artifact) == before
+
+
+@pytest.mark.parametrize('change', ['attempt', 'source', 'successful-run', 'foreign-repository',
+                                  'incomplete-jobs', 'seal-failed', 'other-failure', 'installed-ran',
+                                  'artifact-source', 'artifact-digest', 'expired'])
+def test_original_selection_refuses_different_or_broader_failures(original_case, change):
+    module, original, jobs, artifact, selected = original_case
+    if change == 'attempt': original['run_attempt'] = 2
+    elif change == 'source': original['head_sha'] = 'c' * 40
+    elif change == 'successful-run': original['conclusion'] = 'success'
+    elif change == 'foreign-repository': original['head_repository']['full_name'] = 'other/repository'
+    elif change == 'incomplete-jobs': jobs['total_count'] = 2
+    elif change == 'seal-failed': jobs['jobs'][0]['steps'][0]['conclusion'] = 'failure'
+    elif change == 'other-failure': jobs['jobs'][0]['steps'].append({'name': 'other', 'conclusion': 'failure'})
+    elif change == 'installed-ran': jobs['jobs'][0]['steps'][2]['conclusion'] = 'success'
+    elif change == 'artifact-source': artifact['workflow_run']['head_sha'] = 'c' * 40
+    elif change == 'artifact-digest': artifact['digest'] = 'sha256:' + 'c' * 64
+    elif change == 'expired': artifact['expired'] = True
+    with pytest.raises(ValueError):
+        module.original_selection(original, jobs, artifact, **selected)
+
+
+@pytest.mark.parametrize('change', [None, 'unsettled', 'rules-remain', 'wrong-manifest',
+                                  'wrong-source', 'wrong-scope', 'cleanup-error', 'child-succeeded'])
+def test_original_cleanup_is_required_before_any_worker(subject, change):
+    folder = subject.output; folder.mkdir()
+    candidate = {'source': 'a' * 40, 'manifestSha256': 'b' * 64}
+    records = {
+        'windows-acceptance-scope.json': {'schemaVersion': 1, 'installedAcceptance': 'not-requested',
+                                        'firstChatScope': 'sealed-payload', 'publicAcceptance': False},
+        'producer-inputs.json': {'producerSource': 'a' * 40, 'applicationSource': 'a' * 40},
+        'first-chat-control/ownership.json': {'jobsSettled': True},
+        'first-chat-control/preparation-command.json': {'settled': True, 'exitCode': 1},
+        'first-chat-control/result.json': {'schemaVersion': 1, 'status': 'FAIL', 'stage': 'work-first-chat',
+            'source': 'a' * 40, 'manifestSha256': 'b' * 64, 'installedAcceptance': 'not-run',
+            'publicAcceptance': False, 'jobsSettled': True, 'rulesRemoved': True}}
+    result = records['first-chat-control/result.json']
+    if change == 'unsettled': records['first-chat-control/ownership.json']['jobsSettled'] = False
+    elif change == 'rules-remain': result['rulesRemoved'] = False
+    elif change == 'wrong-manifest': result['manifestSha256'] = 'c' * 64
+    elif change == 'wrong-source': records['producer-inputs.json']['applicationSource'] = 'c' * 40
+    elif change == 'wrong-scope': records['windows-acceptance-scope.json']['installedAcceptance'] = 'requested'
+    elif change == 'cleanup-error': result['cleanupErrorType'] = 'RuntimeError'
+    elif change == 'child-succeeded': records['first-chat-control/preparation-command.json']['exitCode'] = 0
+    for name, value in records.items():
+        path = folder / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_text(json.dumps(value))
+    if change:
+        with pytest.raises(ValueError): subject.module.original_cleanup(folder, candidate, 'a' * 40)
+    else:
+        assert subject.module.original_cleanup(folder, candidate, 'a' * 40) == result
+
+
+@pytest.fixture
+def compiler_case(subject, tmp_path):
+    producer = tmp_path / 'producer'
+    scripts = producer / 'scripts'; scripts.mkdir(parents=True)
+    name, raw = 'compile.py', b'first line\nsecond line\n'
+    (scripts / name).write_bytes(raw)
+    subprocess.run(['git', 'init', '-q', str(producer)], check=True)
+    subprocess.run(['git', '-C', str(producer), '-c', 'core.autocrlf=false',
+                    'add', 'scripts/compile.py'], check=True)
+    subprocess.run(['git', '-C', str(producer), '-c', 'user.name=Fixture',
+                    '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+                    'commit', '-qm', 'Pinned compiler'], check=True)
+    source = subprocess.check_output(['git', '-C', str(producer), 'rev-parse', 'HEAD'], text=True).strip()
+    folder = tmp_path / 'original'; directory = folder / 'producer-scripts'; directory.mkdir(parents=True)
+    (directory / name).write_bytes(raw)
+    row = {'file': name, 'path': 'scripts/' + name, 'bytes': len(raw),
+           'sha256': hashlib.sha256(raw).hexdigest(),
+           'gitBlob': hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()}
+    receipt = {'schema': 1, 'source': source, 'directory': 'producer-scripts', 'files': [row]}
+    (folder / 'producer-scripts.json').write_text(json.dumps(receipt))
+    return SimpleNamespace(module=subject.module, producer=producer, folder=folder,
+                           directory=directory, source=source, name=name, raw=raw, receipt=receipt)
+
+
+def test_original_compiler_proof_uses_git_bytes_despite_windows_checkout_conversion(compiler_case):
+    s = compiler_case
+    checkout = s.producer / 'scripts' / s.name
+    checkout.write_bytes(s.raw.replace(b'\n', b'\r\n'))
+    assert checkout.read_bytes() != (s.directory / s.name).read_bytes()
+    assert s.module.original_compiler_sources(s.folder, s.producer, s.source, [s.name]) == s.directory
+    assert (s.directory / s.name).read_bytes() == s.raw
+
+
+@pytest.mark.parametrize('change', ['retained-crlf', 'retained-content', 'receipt-hash',
+                                  'receipt-blob', 'receipt-source'])
+def test_original_compiler_proof_refuses_changed_retained_bytes_or_identity(compiler_case, change):
+    s = compiler_case
+    if change == 'retained-crlf':
+        (s.directory / s.name).write_bytes(s.raw.replace(b'\n', b'\r\n'))
+    elif change == 'retained-content':
+        (s.directory / s.name).write_bytes(s.raw + b'changed\n')
+    elif change == 'receipt-hash': s.receipt['files'][0]['sha256'] = '0' * 64
+    elif change == 'receipt-blob': s.receipt['files'][0]['gitBlob'] = '0' * 40
+    else: s.receipt['source'] = '0' * 40
+    (s.folder / 'producer-scripts.json').write_text(json.dumps(s.receipt))
+    with pytest.raises(ValueError, match='Original compiler source'):
+        s.module.original_compiler_sources(s.folder, s.producer, s.source, [s.name])
