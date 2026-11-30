@@ -982,3 +982,26 @@ def test_package_payload_verification_keeps_content_and_symlink_boundaries(tmp_p
     assert package_content(tmp_path)==first
     (payload/'code.py').write_text('version=2')
     assert package_content(tmp_path)!=first
+
+
+def test_package_payload_ignores_only_uv_distribution_cache_bookkeeping(tmp_path):
+    from amplifier_web.runtime_qualification import package_content
+    root = tmp_path / '.venv/lib/python3.13/site-packages'
+    metadata = root / 'fixture-1.dist-info'
+    metadata.mkdir(parents=True)
+    (metadata / 'METADATA').write_text('Metadata-Version: 2.1\nName: fixture\nVersion: 1\n')
+    package = root / 'fixture'
+    package.mkdir()
+    (package / 'code.py').write_text('VALUE = 1\n')
+    (package / 'uv_cache.json').write_text('{"package_owned":1}')
+    (metadata / 'uv_cache.json').write_text('{"timestamp":1}')
+    (metadata / 'RECORD').write_text(
+        'fixture/code.py,,\nfixture/uv_cache.json,,\nfixture-1.dist-info/uv_cache.json,,\n')
+    original = package_content(tmp_path)
+    (metadata / 'uv_cache.json').write_text('{"timestamp":2}')
+    assert package_content(tmp_path) == original
+    (package / 'uv_cache.json').write_text('{"package_owned":2}')
+    assert package_content(tmp_path) != original
+    (package / 'uv_cache.json').write_text('{"package_owned":1}')
+    (package / 'code.py').write_text('VALUE = 2\n')
+    assert package_content(tmp_path) != original

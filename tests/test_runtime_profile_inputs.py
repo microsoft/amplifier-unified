@@ -488,6 +488,113 @@ async def test_failed_qualification_retains_attempt_without_admission(
     assert len(h.calls) == phase  # No automatic restart/replay after failure.
 
 
+async def test_profile_command_failure_preserves_private_explanation_without_replay(monkeypatch):
+    import os
+    import sys
+    from amplifier_web.host.config import app_home
+    from amplifier_web.update_diagnostics import CommandFailure
+
+    stage = receipt_directory(app_home(), "e" * 32)
+    attempt = {"generation": stage.name}
+    monkeypatch.setenv("FIXTURE_API_KEY", "not-a-real-profile-secret")
+    observed = []
+
+    async def command():
+        try:
+            await updates.process(sys.executable, "-c",
+                "import sys; print('synthetic conversation stdout'); "
+                "sys.stderr.write('fixture-package is unavailable\\n' "
+                "+ 'https://example.invalid/private-source\\n' "
+                "+ 'C:\\\\Users\\\\fixture\\\\private-folder\\n' "
+                "+ 'not-a-real-profile-secret\\n'); raise SystemExit(7)")
+        except CommandFailure as error:
+            observed.append(error)
+            raise
+
+    with pytest.raises(CommandFailure) as caught:
+        await runtime_profiles._run_phase(stage, attempt, "runtime-prepare", command)
+    assert observed == [caught.value]
+    assert len(caught.value.diagnostic_facts["commandAttempts"]) == 1
+    saved = json.loads((stage / "profile-attempt.json").read_text())
+    row = saved["timings"][0]
+    assert row["status"] == "failed" and row["localDetailStatus"] == "saved"
+    path = stage / row["localDetailFile"]
+    assert path.parent == stage and path.name.startswith("command-failure-")
+    receipt = json.loads(path.read_text())
+    assert receipt["generation"] == stage.name and receipt["phase"] == "runtime-prepare"
+    assert receipt["commandAttempts"][0]["exitCode"] == 7
+    assert "fixture-package is unavailable" in receipt["commandAttempts"][0]["stderr"]
+    for omitted in ("synthetic conversation stdout", "example.invalid", "private-folder", "not-a-real-profile-secret"):
+        assert omitted not in path.read_text()
+    assert "fixture-package" not in json.dumps(saved)
+    assert "stderr" not in caught.value.diagnostic_facts
+    assert all("stderr" not in item for item in caught.value.diagnostic_facts["commandAttempts"])
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("write_fails", [False, True])
+async def test_profile_command_receipt_never_changes_cancellation(monkeypatch, write_fails):
+    from amplifier_web.host import config
+
+    stage = receipt_directory(config.app_home(), "f" * 32)
+    attempt = {"generation": stage.name}
+    started = asyncio.Event()
+    original = []
+    write = config.write_private
+
+    def receipt_write(path, *args, **kwargs):
+        if write_fails and path.name.startswith("command-failure-"):
+            raise OSError("fixture receipt unavailable")
+        return write(path, *args, **kwargs)
+
+    monkeypatch.setattr(config, "write_private", receipt_write)
+
+    async def command():
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError as error:
+            error.local_command_details = [{"stderr": "fixture cancellation detail"}]
+            original.append(error)
+            raise
+
+    task = asyncio.create_task(runtime_profiles._run_phase(stage, attempt, "runtime-prepare", command))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await task
+    assert original == [caught.value]
+    row = json.loads((stage / "profile-attempt.json").read_text())["timings"][0]
+    assert row["status"] == "cancelled"
+    assert row["localDetailStatus"] == ("unavailable" if write_fails else "saved")
+    assert len(list(stage.glob("command-failure-*.json"))) == (0 if write_fails else 1)
+
+
+async def test_profile_command_receipt_keeps_existing_capture_bounds():
+    from amplifier_web.host.config import app_home
+    from amplifier_web import update_command_details as details
+    from amplifier_web.update_diagnostics import CommandFailure
+
+    stage = receipt_directory(app_home(), "b" * 32)
+    attempt = {"generation": stage.name}
+    failure = CommandFailure({"exitCode": 1})
+    failure.local_command_details = [{"exitCode": 1, "stderr": "x" * (details.STDERR_LIMIT * 2)}] * 6
+
+    async def command():
+        raise failure
+
+    with pytest.raises(CommandFailure) as caught:
+        await runtime_profiles._run_phase(stage, attempt, "runtime-prepare", command)
+    assert caught.value is failure
+    path = stage / attempt["timings"][0]["localDetailFile"]
+    receipt = json.loads(path.read_text())
+    assert len(receipt["commandAttempts"]) == 2
+    assert all(len(row["stderr"].encode()) <= details.EXCERPT_LIMIT for row in receipt["commandAttempts"])
+    assert all(row["excerptTruncated"] for row in receipt["commandAttempts"])
+    assert path.stat().st_size < 2 * details.EXCERPT_LIMIT + 2048
+
+
 async def test_freeze_failure_records_retained_qualified_project(profile_inputs):
     h = profile_inputs
 
@@ -748,7 +855,7 @@ def test_empty_source_normalization_keeps_nonempty_and_unknown_declarations():
 
 
 @pytest.fixture
-async def profile_freeze(tmp_path, monkeypatch):
+async def profile_freeze(tmp_path, monkeypatch, request):
     """Real offline uv preparation/freeze; only native bundle probes are synthetic."""
     import hashlib
     import shutil
@@ -789,10 +896,14 @@ async def profile_freeze(tmp_path, monkeypatch):
         return path
 
     wheels = {name: wheel(name) for name in ('fixture_old', 'fixture_new', 'fixture_lazy', 'fixture_unexpected')}
+    registry = getattr(request, 'param', None) == 'registry'
+    if registry:
+        monkeypatch.setenv('UV_FIND_LINKS', str(tmp_path))
     def manifest(names):
         return ('[project]\nname="fixture-worker"\nversion="1"\nrequires-python=">=3.13"\n'
                 'dependencies=' + json.dumps([
-                    name.replace('_', '-') + ' @ ' + wheels[name].as_uri() for name in names
+                    name.replace('_', '-') + ('==1.0' if registry else ' @ ' + wheels[name].as_uri())
+                    for name in names
                 ]) + '\n[tool.uv]\npackage=false\n').encode()
 
     baseline_a = manifest(['fixture_old'])
@@ -943,3 +1054,77 @@ async def test_profile_freeze_keeps_strict_graph_and_payload_refusal(profile_fre
     assert not (stage / 'runtime.lock').exists()
     assert not list((h.home / 'updates/profiles').glob('*.json'))
     assert h.snapshot() == h.before
+
+
+@pytest.mark.parametrize('profile_freeze', ['registry'], indirect=True)
+async def test_recovery_profile_replays_recorded_parent_after_wheelhouse_changes(
+    profile_freeze, tmp_path, monkeypatch,
+):
+    """Real uv: only transport changes; the original locked bootstrap fails."""
+    import shutil
+    from amplifier_web import runtime_environment as environments
+    from amplifier_web.update_diagnostics import CommandFailure
+    h = profile_freeze
+    current = tmp_path / 'current-wheelhouse'
+    current.mkdir()
+    for wheel in h.wheels.values():
+        shutil.copy2(wheel, current / wheel.name)
+    monkeypatch.setenv('UV_FIND_LINKS', str(current))
+    # The recovery copy retains its chosen module plan. Do not erase it to
+    # make this chat appear eligible for the ordinary offered environment.
+    saved = h.home / 'sessions' / h.session['id'] / 'configuration.json'
+    saved.parent.mkdir(parents=True)
+    plan = {'session': {'orchestrator': {'module': 'fixture-loop'}},
+            'providers': [{'module': 'fixture-provider', 'config': {'default_model': 'unchanged'}}]}
+    saved.write_text(json.dumps(plan))
+    rejected = tmp_path / 'old-bootstrap'
+    rejected.mkdir()
+    for filename in ('pyproject.toml', 'uv.lock'):
+        shutil.copy2(h.parent / filename, rejected / filename)
+    with pytest.raises(CommandFailure) as failure:
+        await h.process(h.uv, 'sync', '--locked', '--dry-run', '--project', str(rejected), '--python', '3.13')
+    assert 'lockfile' in failure.value.local_command_details[0]['stderr']
+    selected = await runtime_profiles.ensure(h.home, h.generation, h.session)
+    final = environments.project_path(h.home, selected)
+    assert [row['name'] for row in runtime_qualification.installed_graph(final)] == ['fixture-lazy', 'fixture-old']
+    assert h.prepared_graphs[0] == h.prepared_graphs[1]
+    assert json.loads(saved.read_text()) == plan
+    assert h.snapshot() == h.before
+    assert any(args[1:3] == ('sync', '--frozen') for args in h.commands)
+    assert any(args[1:3] == ('sync', '--locked') and Path(args[args.index('--project') + 1]) == final
+               for args in h.commands)
+    stages = receipt_directory(h.home, selected)
+    attempt = json.loads((stages / 'profile-attempt.json').read_text())
+    phases = [row['phase'] for row in attempt['timings']]
+    assert phases.index('runtime-bootstrap-verification') < phases.index('dependency-prepare')
+    assert (stages / 'runtime-base.toml').read_bytes() == h.a
+
+
+@pytest.mark.parametrize('changed', ['pyproject.toml', 'uv.lock'])
+async def test_recorded_parent_changes_refuse_before_frozen_install(profile_inputs, changed):
+    h = profile_inputs
+    for source, target in [('pyproject.toml', 'runtime.toml'), ('uv.lock', 'runtime.lock')]:
+        (h.receipt / target).write_bytes((h.parent / source).read_bytes())
+    (h.receipt / 'runtime-installed.json').write_text(json.dumps([{'name': 'fixture', 'version': '1'}]))
+    (h.parent / changed).write_text((h.parent / changed).read_text() + '\n# changed\n')
+    with pytest.raises(ValueError, match='recorded parent worker inputs changed'):
+        await runtime_profiles.ensure(h.home, h.generation, h.child('changed'))
+    assert h.calls == []
+    assert not list((h.home / 'updates/profiles').glob('*.json'))
+
+
+async def test_frozen_bootstrap_graph_mismatch_stops_before_custom_preparation(profile_inputs, monkeypatch):
+    h = profile_inputs
+    for source, target in [('pyproject.toml', 'runtime.toml'), ('uv.lock', 'runtime.lock')]:
+        (h.receipt / target).write_bytes((h.parent / source).read_bytes())
+    expected = [{'name': 'fixture', 'version': '1'}]
+    (h.receipt / 'runtime-installed.json').write_text(json.dumps(expected))
+    def reject(project, receipt, **options):
+        assert receipt == h.receipt and options['expected'] == expected
+        assert Path(project).name.startswith('prepare-')
+        raise ValueError('worker graph changed')
+    monkeypatch.setattr(runtime_qualification, 'verify_recorded', reject)
+    with pytest.raises(ValueError, match='worker graph changed'):
+        await runtime_profiles.ensure(h.home, h.generation, h.child('changed'))
+    assert len(h.calls) == 1 and h.calls[0][0][1:3] == ('sync', '--frozen')
+    assert not list((h.home / 'updates/profiles').glob('*.json'))

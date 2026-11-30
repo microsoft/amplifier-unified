@@ -100,17 +100,11 @@ def retain(diagnostics, value, command_id, phase):
         return {'localDetailStatus': 'unavailable'}
 
 
-def _retain(diagnostics, value, command_id, phase):
+def private_command_attempts(value):
+    """Copy bounded, sanitized excerpts for private receipts, never app state."""
     details = getattr(value, 'local_command_details', None)
     if not isinstance(details, list) or not details:
-        return {}
-    from .host.config import write_private
-    import json
-    sequence = diagnostics.state.get('localDetailSequence', 0)
-    if type(sequence) is not int or not 0 <= sequence < 10**15:
-        sequence = 0
-    slot = sequence % DETAIL_SLOTS
-    diagnostics.state['localDetailSequence'] = sequence + 1
+        return None
     from .update_diagnostics import command_attempts
     safe_details = []
     for row in details[:2]:
@@ -127,6 +121,20 @@ def _retain(diagnostics, value, command_id, phase):
         safe_details.append({**safe, **local_excerpt(capture, os.environ),
                              'stderrTruncated': row.get('stderrTruncated') is True,
                              'excerptTruncated': row.get('excerptTruncated') is True or len(text) > EXCERPT_LIMIT})
+    return safe_details
+
+
+def _retain(diagnostics, value, command_id, phase):
+    safe_details = private_command_attempts(value)
+    if safe_details is None:
+        return {}
+    from .host.config import write_private
+    import json
+    sequence = diagnostics.state.get('localDetailSequence', 0)
+    if type(sequence) is not int or not 0 <= sequence < 10**15:
+        sequence = 0
+    slot = sequence % DETAIL_SLOTS
+    diagnostics.state['localDetailSequence'] = sequence + 1
     payload = {'commandId': command_id, 'attemptId': diagnostics.state.get('attemptId'),
                'phase': phase, 'privacy': 'LOCAL ONLY. Redaction is best effort. Review before sharing.',
                'commandAttempts': safe_details}

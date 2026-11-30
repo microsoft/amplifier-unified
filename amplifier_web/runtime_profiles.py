@@ -203,6 +203,23 @@ async def _run_phase(stage, attempt, phase, function, *args, **kwargs):
         row.update(status="cancelled" if isinstance(error, asyncio.CancelledError) else "failed",
                    elapsedMs=round((time.monotonic() - started) * 1000, 3),
                    errorType=type(error).__name__)
+        # The command owner keeps private stderr separate from public facts.
+        # Preserve that explanation before this error leaves profile preparation.
+        try:
+            from .update_command_details import private_command_attempts
+            from .host.config import write_private
+
+            details = private_command_attempts(error)
+            if details is not None:
+                filename = "command-failure-" + uuid.uuid4().hex + ".json"
+                write_private(stage / filename, json.dumps({
+                    "generation": attempt["generation"], "phase": phase,
+                    "privacy": "LOCAL ONLY. Redaction is best effort. Review before sharing.",
+                    "commandAttempts": details,
+                }, ensure_ascii=True))
+                row.update(localDetailStatus="saved", localDetailFile=filename)
+        except Exception:
+            row["localDetailStatus"] = "unavailable"
         try:
             _write_attempt(stage, attempt)
         except Exception as recording_error:
@@ -461,17 +478,35 @@ async def ensure(home, generation, session, *, progress=None):
         from .runtime_qualification import freeze, prepare_overrides, verify_recorded
         from .update_sources import store_environment
 
+        # Reproduce the qualified parent before preparing this chat's changes.
+        # --locked re-resolves against current index/find-links policy, which
+        # can reject an unchanged graph when a local package folder moves.
+        # Only an exact recorded parent can bypass that freshness resolution;
+        # legacy unrecorded parents keep the ordinary locked preparation.
+        parent_graph = None
+        parent_records = [receipt / name for name in (
+            "runtime.toml", "runtime.lock", "runtime-installed.json")]
+        if all(path.is_file() for path in parent_records):
+            if (parent_records[0].read_bytes() != (project / "pyproject.toml").read_bytes()
+                    or parent_records[1].read_bytes() != (project / "uv.lock").read_bytes()):
+                raise ValueError("The recorded parent worker inputs changed; its generation was preserved.")
+            parent_graph = json.loads(parent_records[2].read_text())
+            if not isinstance(parent_graph, list) or not parent_graph:
+                raise ValueError("The recorded parent worker has no installed distribution evidence.")
         uv = shutil.which("uv")
         await _run_phase(stage, attempt, "runtime-prepare", process,
             uv,
             "sync",
-            "--locked",
+            "--frozen" if parent_graph is not None else "--locked",
             "--project",
             str(project),
             "--python",
             "3.13",
             timeout=900,
         )
+        if parent_graph is not None:
+            await _run_phase(stage, attempt, "runtime-bootstrap-verification", asyncio.to_thread,
+                verify_recorded, project, receipt, expected=parent_graph)
         overrides = await _run_phase(stage, attempt, "installer-policy", prepare_overrides,
             project, stage / "runtime-install-overrides.txt", owned_root=home
         )
