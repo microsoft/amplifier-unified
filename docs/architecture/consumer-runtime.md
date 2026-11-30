@@ -43,5 +43,44 @@ validation, installed-record readback, worker selection, handoff and update
 recovery with synthetic state. They do not establish a live macOS upgrade. That
 requires the exact retained bootstrap and newly built payload, with observed
 service health, served assets, worker behavior and preserved installation identity.
-This runtime change supplies no fresh installer, adoption operation, Windows setup
-integration, native release assets or additional platform acceptance.
+This runtime change supplies no fresh installer, adoption operation or Windows
+setup integration. Native acceptance remains attached to the exact produced payload.
+
+
+## Release the original update payload
+
+The ordinary publisher owns the complete immutable release. A source that declares
+`tool.amplifier.release.native_delivery = true` cannot publish without every
+`native_targets` payload. Automatic publication waits for an explicit successful
+producer selection; it cannot publish a wheel-only version and append Mac assets
+later. Existing installations require both the canonical ZIP and manifest digests
+in the initial `SHA256SUMS`.
+
+Dispatch `release.yml` at the exact accepted source with `prepare_only: true` to
+produce the original `release-distributions` and `host-source-resolution` artifacts.
+This path runs ordinary package, frontend and runtime checks but creates no release
+or tag. The native producer takes those original artifacts, freezes its Work/source
+inputs once, and builds and signs the final update ZIP. Producer code may have its
+own exact source; its `producer-inputs.json` must bind the packaged application's
+source, original wheel, host graph, worker declaration, frozen sources and seed lock.
+The signing owner must retain final-archive notarization and its actual network-blocked
+first-chat result. These facts are distinct from the publisher's broader runtime suite.
+
+The final `release.yml` dispatch supplies `consumer_selection` with `schemaVersion: 1`,
+`kind: "runtime-update"`, application `version` and `source`, an `application`
+`{runId, source, attempt}`, and `hosts` rows `{target, host, signedHost}`. The latter
+run selections have the same three identity fields. The update handoff consumes
+only successful allowlisted original artifacts; it does not build or sign anything.
+The Mac `signedHost` is from `signed-host-candidate.yml`, not a fresh setup producer.
+
+Preparation reuses the exact original wheel, source archive and host-resolution
+files; it installs and verifies those recorded host dependencies without refreshing
+them. After the ordinary three-file package receipt is verified, the release job
+adds the signed original payload and its finite input/signing evidence. The normal
+publisher revalidates that handoff and appends native hashes after recreating the
+package checksum base, before any tag or publication mutation. The existing Windows
+consumer path and previous-updater package checks remain in the same workflow.
+
+A published update is not proof that an existing Mac has adopted it. Installed
+acceptance still uses the retained bootstrap and ordinary safe update owner, then
+checks the original data identity, health, served assets and a real chat operation.

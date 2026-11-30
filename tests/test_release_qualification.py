@@ -204,17 +204,21 @@ def test_workflow_consolidates_checks_without_sharing_publication_credentials():
     assert jobs['windows-consumer']['needs'] == 'prepare'
     assert jobs['windows-consumer']['permissions'] == {'contents': 'read'}
     assert jobs['release']['needs'] == ['prepare', 'windows-consumer']
-    assert jobs['release']['permissions'] == {'contents': 'write'}
+    assert jobs['release']['permissions'] == {'contents': 'write', 'actions': 'read'}
     steps = jobs['prepare']['steps']
     commands = '\n'.join(step.get('run', '') for step in steps)
-    assert commands.count('uv sync --locked --group dev --group artifacts') == 1
+    dependency_steps = [step for step in steps if 'uv sync --locked --group dev --group artifacts' in step.get('run', '')]
+    assert len(dependency_steps) == 2
+    assert {step['if'] for step in dependency_steps} == {
+        "steps.native-inputs.outputs.enabled != 'true'", "steps.native-inputs.outputs.enabled == 'true'"}
+    assert all(step['run'].count('uv sync --locked --group dev --group artifacts') == 1 for step in dependency_steps)
     assert 'Restore and verify the exact candidate host graph' not in str(steps)
     for lane in qualification.LANES:
         assert f'--lane {lane}' in commands
     # Distribution bytes and their receipt are frozen before isolated native setup.
     assert commands.index('uv build') < commands.index('--lane package') < commands.index('runtime-project')
     assert commands.index('historical_web_layout.py" validate') < commands.index('--lane frontend') < commands.index('uv build')
-    assert commands.count('qualify_host_dependencies.py --verify') == 3
+    assert commands.count('qualify_host_dependencies.py --verify') == 4
     assert steps[0]['with']['fetch-depth'] == "${{ inputs.release_revision != '' && '0' || '1' }}"
     assert 'plan --revision "$SELECTED_RELEASE_REVISION" --fetch-tag' in commands
     private = next(s for s in steps if s.get('with', {}).get('repository') == 'microsoft/amplifier-module-loop-live')

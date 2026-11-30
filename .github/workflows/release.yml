@@ -12,6 +12,15 @@ on:
         description: Full merged commit SHA to qualify and publish; blank selects this main commit
         required: false
         type: string
+      prepare_only:
+        description: Produce original application inputs without publishing (for native runtime producers)
+        required: false
+        type: boolean
+        default: false
+      consumer_selection:
+        description: Exact original application and signed native runtime producer runs (JSON)
+        required: false
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -29,6 +38,7 @@ jobs:
       version: ${{ steps.release.outputs.version }}
       tag: ${{ steps.release.outputs.tag }}
       candidate: ${{ steps.candidate.outputs.candidate }}
+      native: ${{ steps.native-inputs.outputs.enabled }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -54,10 +64,36 @@ jobs:
         env:
           RELEASE_REVISION: ${{ steps.release.outputs.revision }}
         run: git checkout --detach "$RELEASE_REVISION"
+      - name: Reuse original native application inputs or require their delivery
+        id: native-inputs
+        if: inputs.prepare_only != true
+        env:
+          CONSUMER_SELECTION: ${{ inputs.consumer_selection }}
+          GH_TOKEN: ${{ secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_REVISION: ${{ steps.release.outputs.revision }}
+        run: |
+          if test -f scripts/consumer_release_handoff.py; then
+            python scripts/consumer_release_handoff.py application --version "$RELEASE_VERSION" --source "$RELEASE_REVISION" --work "$RUNNER_TEMP/native-application" --evidence "$RUNNER_TEMP/host-resolution"
+          fi
       - name: Resolve current installed host dependencies once
+        if: steps.native-inputs.outputs.enabled != 'true'
         run: |
           uv sync --locked --group dev --group artifacts
           uv run --no-sync python scripts/qualify_host_dependencies.py --evidence "$RUNNER_TEMP/host-resolution"
+      - name: Install the original native producer host graph without refreshing it
+        if: steps.native-inputs.outputs.enabled == 'true'
+        run: |
+          uv sync --locked --group dev --group artifacts
+          uv pip install --python .venv/bin/python --overrides "$RUNNER_TEMP/host-resolution/qualified-overrides.txt" -r "$RUNNER_TEMP/host-resolution/qualified-overrides.txt"
+          uv run --no-sync python scripts/qualify_host_dependencies.py --verify --evidence "$RUNNER_TEMP/host-resolution"
+      - name: Retain original application import proof
+        if: steps.native-inputs.outputs.enabled == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-application-proof
+          path: ${{ runner.temp }}/native-application/handoff.json
+          if-no-files-found: error
       - name: Bind the selected app and resolved host graph
         id: candidate
         run: python "$RUNNER_TEMP/release-tools/release_qualification.py" candidate --evidence "$RUNNER_TEMP/host-resolution" --output "$GITHUB_OUTPUT"
@@ -113,11 +149,14 @@ jobs:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           RELEASE_REVISION: ${{ steps.release.outputs.revision }}
           RELEASE_REPOSITORY: ${{ github.repository }}
+          ORIGINAL_NATIVE_INPUTS: ${{ steps.native-inputs.outputs.enabled }}
         run: |
           uv run --no-sync python scripts/qualify_host_dependencies.py --verify --evidence "$RUNNER_TEMP/host-resolution"
           python "$RUNNER_TEMP/release-tools/release_qualification.py" verify-candidate --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE"
-          python "$RUNNER_TEMP/release-tools/release.py" stage-source --repository "$RELEASE_REPOSITORY" --revision "$RELEASE_REVISION" --version "$RELEASE_VERSION"
-          uv build
+          if test "$ORIGINAL_NATIVE_INPUTS" != true; then
+            python "$RUNNER_TEMP/release-tools/release.py" stage-source --repository "$RELEASE_REPOSITORY" --revision "$RELEASE_REVISION" --version "$RELEASE_VERSION"
+            uv build
+          fi
           python "$RUNNER_TEMP/release-tools/release.py" verify --version "$RELEASE_VERSION" --repository "$RELEASE_REPOSITORY" --revision "$RELEASE_REVISION"
           uv venv "$RUNNER_TEMP/release-smoke"
           uv pip install --python "$RUNNER_TEMP/release-smoke/bin/python" --overrides "$RUNNER_TEMP/host-resolution/qualified-overrides.txt" dist/*.whl
@@ -251,6 +290,7 @@ jobs:
           path: ${{ runner.temp }}/host-resolution
           if-no-files-found: ignore
   windows-consumer:
+    if: inputs.prepare_only != true
     needs: prepare
     runs-on: windows-latest
     timeout-minutes: 15
@@ -308,10 +348,12 @@ jobs:
             windows-consumer/WINDOWS_SHA256SUMS
           if-no-files-found: ignore
   release:
+    if: inputs.prepare_only != true
     needs: [prepare, windows-consumer]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     env:
       RELEASE_CANDIDATE: ${{ needs.prepare.outputs.candidate }}
     steps:
@@ -342,6 +384,20 @@ jobs:
           merge-multiple: true
       - name: Require all matching qualification receipts and original artifact bytes
         run: python "$RUNNER_TEMP/release-tools/release_qualification.py" verify-receipts --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --receipts "$RUNNER_TEMP/qualification" --dist dist
+      - name: Retrieve original native application handoff
+        if: needs.prepare.outputs.native == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: native-application-proof
+          path: ${{ runner.temp }}/native-application
+      - name: Verify and add original signed runtime update assets
+        if: needs.prepare.outputs.native == 'true'
+        env:
+          CONSUMER_SELECTION: ${{ inputs.consumer_selection }}
+          GH_TOKEN: ${{ secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_REVISION: ${{ needs.prepare.outputs.revision }}
+        run: python scripts/consumer_release_handoff.py assets --version "$RELEASE_VERSION" --source "$RELEASE_REVISION" --work "$RUNNER_TEMP/native-assets" --application-proof "$RUNNER_TEMP/native-application/handoff.json" --evidence "$RUNNER_TEMP/host-resolution"
       # The package receipt owns exactly wheel/sdist/SHA256SUMS. Preserve that
       # exact-file check before adding separately verified Windows assets.
       - name: Retrieve original consumer build when selected source supports it
