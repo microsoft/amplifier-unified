@@ -1,0 +1,467 @@
+"""Select original native producer artifacts for the existing release publisher.
+
+This is a read-only GitHub artifact consumer, not a producer, signer or publisher.
+The selected release still runs its ordinary package and runtime qualification.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from amplifier_web.consumer_bundles import _object
+
+UNIFIED = 'microsoft/amplifier-unified'
+MAC = 'microsoft/amplifier-client-macos'
+SHA = re.compile(r'[a-f0-9]{64}')
+SOURCE = re.compile(r'[a-f0-9]{40}')
+MAX_JSON = 1024 * 1024
+MAX_ARTIFACT = 16 * 1024**3
+# This handoff updates an existing native Mac bootstrap; it does not install one.
+DELIVERY_TARGETS = frozenset({'darwin-aarch64', 'darwin-x86_64'})
+HOST_FILES = ('resolution.json', 'qualified-overrides.txt', 'development.lock')
+
+
+def load(path):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_JSON:
+        raise ValueError('Expected a bounded original producer receipt')
+    return json.loads(path.read_bytes(), object_pairs_hook=_object)
+
+
+def sha(path):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('Expected an original regular artifact file')
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def required_targets(root):
+    policy = tomllib.loads((Path(root) / 'pyproject.toml').read_text()).get('tool', {}).get('amplifier', {}).get('release', {})
+    enabled, targets = policy.get('native_delivery', False), policy.get('native_targets', [])
+    if type(enabled) is not bool or not isinstance(targets, list):
+        raise ValueError('Invalid native delivery declaration in pyproject.toml')
+    if not enabled:
+        if targets:
+            raise ValueError('Declared native targets require native_delivery = true')
+        return set()
+    if not targets or any(not isinstance(t, str) or t not in DELIVERY_TARGETS for t in targets) or len(set(targets)) != len(targets):
+        raise ValueError('Declare the unique required native release targets')
+    return set(targets)
+
+
+def run_selection(value):
+    if (not isinstance(value, dict) or not isinstance(value.get('runId'), str)
+            or not re.fullmatch(r'[1-9][0-9]*', value['runId'])
+            or not isinstance(value.get('source'), str) or not SOURCE.fullmatch(value['source'])
+            or type(value.get('attempt', 1)) is not int or value.get('attempt', 1) < 1):
+        raise ValueError('Select an exact producer source, numeric runId and attempt')
+    return value
+
+
+def selection(text, *, root, version, source):
+    required = required_targets(root)
+    if not text:
+        if required:
+            raise ValueError('Native delivery is required for this source. Finish its native producers, then dispatch release.yml with consumer_selection naming their original successful runs.')
+        return None
+    if len(text.encode()) > 64 * 1024:
+        raise ValueError('Native producer selection exceeds its size bound')
+    value = json.loads(text, object_pairs_hook=_object)
+    if (not isinstance(value, dict) or value.get('schemaVersion') != 1
+            or value.get('source') != source or value.get('version') != version
+            or value.get('kind') != 'runtime-update'):
+        raise ValueError('Native producer selection differs from this release')
+    app = run_selection(value.get('application'))
+    if app['source'] != source:
+        raise ValueError('The original application build must use this release source')
+    rows = value.get('hosts')
+    if not isinstance(rows, list) or not 1 <= len(rows) <= len(DELIVERY_TARGETS):
+        raise ValueError('Select a bounded nonempty set of native targets')
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get('target') not in DELIVERY_TARGETS or row['target'] in seen:
+            raise ValueError('Native targets must be supported and unique')
+        seen.add(row['target'])
+        # Producer code and packaged app are separate exact identities. The
+        # retained producer-inputs receipt below must still name this app source.
+        run_selection(row.get('host'))
+        if row['target'].startswith('darwin-'):
+            run_selection(row.get('signedHost'))
+            if 'setup' in row:
+                raise ValueError('Runtime updates retain the installed bootstrap; do not select fresh setup')
+        elif 'signedHost' in row or 'setup' in row:
+            raise ValueError('Only the Mac signing owner produces separate signed host/setup runs')
+    if not required.issubset(seen):
+        raise ValueError('Native selection is missing required release targets: ' + ', '.join(sorted(required - seen)))
+    return value
+
+
+def validate_run(run, chosen, *, repository, workflows):
+    if (str(run.get('id')) != chosen['runId'] or run.get('head_sha') != chosen['source']
+            or run.get('run_attempt') != chosen.get('attempt', 1)
+            or run.get('repository', {}).get('full_name') != repository
+            or run.get('head_repository', {}).get('full_name') != repository
+            or run.get('path') not in {'.github/workflows/' + name for name in workflows}
+            or run.get('status') != 'completed' or run.get('conclusion') != 'success'):
+        raise ValueError('The selected original producer workflow/source/attempt has not succeeded')
+
+
+def extract_artifact(archive, destination):
+    """GitHub artifacts are transport ZIPs; never execute or follow their paths."""
+    destination.mkdir()
+    with zipfile.ZipFile(archive) as zipped:
+        rows, seen, size = zipped.infolist(), set(), 0
+        if len(rows) > 100000:
+            raise ValueError('Producer artifact has too many entries')
+        for row in rows:
+            name = row.filename.rstrip('/')
+            path = PurePosixPath(name)
+            size += row.file_size
+            mode = row.external_attr >> 16
+            if (not name or '\\' in name or path.is_absolute() or '..' in path.parts
+                    or path.as_posix() != name or name in seen or size > MAX_ARTIFACT
+                    or stat.S_ISLNK(mode) or stat.S_IFMT(mode) not in {0, stat.S_IFREG, stat.S_IFDIR}):
+                raise ValueError('Unsafe or oversized producer artifact entry')
+            seen.add(name)
+            target = destination.joinpath(*path.parts)
+            if row.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zipped.open(row) as incoming, target.open('xb') as outgoing:
+                    shutil.copyfileobj(incoming, outgoing)
+
+
+class Github:
+    def json(self, endpoint):
+        return json.loads(subprocess.check_output(['gh', 'api', endpoint], text=True))
+
+    def artifact(self, repository, chosen, *, workflows, name, destination):
+        base = f'repos/{repository}/actions'
+        run = self.json(f'{base}/runs/{chosen["runId"]}')
+        validate_run(run, chosen, repository=repository, workflows=workflows)
+        listing = self.json(f'{base}/runs/{chosen["runId"]}/artifacts?per_page=100')
+        items = listing.get('artifacts', [])
+        if listing.get('total_count') != len(items):
+            raise ValueError('Complete original artifact evidence was not returned')
+        selected = [item for item in items if item.get('name') == name and item.get('expired') is False]
+        if len(selected) != 1 or not 0 < selected[0].get('size_in_bytes', 0) <= MAX_ARTIFACT:
+            raise ValueError('The original named producer artifact is missing, expired or ambiguous')
+        item = selected[0]
+        archive = destination.with_suffix('.transport.zip')
+        with archive.open('xb') as outgoing:
+            subprocess.run(['gh', 'api', f'{base}/artifacts/{item["id"]}/zip'], stdout=outgoing, check=True)
+        digest = sha(archive)
+        if archive.stat().st_size > MAX_ARTIFACT or item.get('digest') not in {None, 'sha256:' + digest}:
+            raise ValueError('Original artifact download differs from GitHub metadata')
+        extract_artifact(archive, destination)
+        return {'repository': repository, 'source': chosen['source'], 'runId': chosen['runId'],
+                'attempt': chosen.get('attempt', 1), 'workflow': run['path'],
+                'artifact': name, 'artifactId': item['id'], 'transportSha256': digest}
+
+
+def application(value, *, dist, work, github, evidence=None):
+    original = work / 'application'
+    proof = github.artifact(UNIFIED, value['application'], workflows=['consumer-host-candidates.yml', 'release.yml'],
+                            name='release-distributions', destination=original)
+    version = value['version']
+    names = [f'amplifier_unified-{version}-py3-none-any.whl', f'amplifier_unified-{version}.tar.gz', 'SHA256SUMS']
+    if sorted(p.name for p in original.iterdir()) != sorted(names):
+        raise ValueError('Expected only the original application wheel, sdist and checksums')
+    sums = (original / 'SHA256SUMS').read_text().splitlines()
+    if sorted(sums) != sorted(f'{sha(original / name)}  {name}' for name in names[:2]):
+        raise ValueError('Original application distribution checksums changed')
+    dist.mkdir(exist_ok=True)
+    if list(dist.iterdir()):
+        raise ValueError('Original application distributions require an empty destination')
+    for name in names:
+        shutil.copyfile(original / name, dist / name)
+    proof['distributions'] = {name: sha(dist / name) for name in names}
+    evidence = evidence or work / 'host-resolution'
+    proof['hostResolution'] = github.artifact(UNIFIED, value['application'],
+        workflows=['consumer-host-candidates.yml', 'release.yml'],
+        name='host-source-resolution', destination=evidence)
+    proof['hostEvidence'] = {name: sha(evidence / name) for name in HOST_FILES}
+    proof['graphSha256'] = qualified_host_inputs(evidence)
+    proof['version'] = version
+    return proof
+
+
+
+def selected_signed_host(folder: Path, *, target: str, source: str, producer_source: str,
+                         producer_run: str, original_run: str) -> dict:
+    """Use the original signed ZIP, never sign or reseal an inventoried payload.
+
+    The caller verifies the producer run through GitHub before downloading. This
+    binds that run's finite receipt to its original inputs and actual bytes; the
+    canonical bundle verifier still checks the complete payload at composition.
+    """
+    if (target not in {"darwin-aarch64", "darwin-x86_64"}
+            or not all(re.fullmatch(r"[a-f0-9]{40}", value) for value in (source, producer_source))
+            or not all(re.fullmatch(r"[0-9]+", value) for value in (producer_run, original_run))):
+        raise ValueError("Select the exact signed producer and original host build.")
+    receipt = json.loads((folder / "SIGNED-HOST-INFO.json").read_bytes())
+    version = receipt.get("version", "")
+    original = receipt.get("original_inputs", {})
+    signing = receipt.get("signing", {})
+    qualification = receipt.get("qualification", {})
+    if (receipt.get("schema_version") != 1 or receipt.get("product") != "amplifier-unified"
+            or receipt.get("source") != source or receipt.get("target") != target
+            or not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version)
+            or receipt.get("producer") != {"repository": "microsoft/amplifier-client-macos",
+                                           "revision": producer_source, "run_id": producer_run}
+            or original.get("repository") != "microsoft/amplifier-unified"
+            or original.get("source") != source or original.get("run_id") != original_run
+            or signing.get("kind") != "DeveloperID"
+            or any(signing.get(key) is not True for key in
+                   ("nativeSignaturesVerified", "notarized", "archiveUnchanged"))
+            or qualification.get("firstChatNetworkBlocked") is not True):
+        raise ValueError("The signed host receipt differs from its selected, qualified producer.")
+    chosen = {}
+    for key, suffix in (("archive", ".zip"), ("manifest", ".manifest.json")):
+        item = receipt.get(key, {})
+        name = f"amplifier-unified-{version}-{target}{suffix}"
+        checksum = item.get("sha256", "")
+        path = folder / "archive" / name
+        if (item.get("name") != name or not isinstance(checksum, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", checksum)
+                or path.is_symlink() or not path.is_file()):
+            raise ValueError("The signed host's original asset is missing or substituted.")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != checksum:
+                raise ValueError("The signed host's original asset bytes changed.")
+        chosen[key] = (path, checksum)
+    manifest = json.loads(chosen["manifest"][0].read_bytes())
+    if any(manifest.get(key) != receipt[key] for key in ("product", "version", "source", "target")):
+        raise ValueError("The signed manifest differs from its selected host.")
+    if receipt["archive"].get("bytes") != chosen["archive"][0].stat().st_size:
+        raise ValueError("The signed host archive size changed.")
+    return {"version": version, "revision": source, "target": target,
+            "archive": str(chosen["archive"][0].resolve()), "sha256": chosen["archive"][1],
+            "manifestSha256": chosen["manifest"][1], "signedProducer": receipt["producer"]}
+
+
+
+def qualified_host_inputs(folder):
+    from amplifier_web.app_component_graph import digest, requirements, validate_graph
+    report = load(folder / 'resolution.json')
+    graph = report.get('resolved')
+    if (report.get('ok') is not True or validate_graph(graph) != graph
+            or report.get('graphSha256') != digest(graph)
+            or (folder / 'qualified-overrides.txt').read_text() != requirements(graph)):
+        raise ValueError('Original host resolution is incomplete or changed')
+    return report['graphSha256']
+
+
+def check_inputs(value, *, application_proof, root, source, target=None, frozen=None):
+    expected = {'schema_version': 1, 'source': source,
+                'appWheelSha256': application_proof['distributions'][f'amplifier_unified-{application_proof["version"]}-py3-none-any.whl'],
+                'hostGraphSha256': application_proof['graphSha256'],
+                'workerDeclarationSha256': sha(root / 'amplifier_web/runtime_deps/pyproject.toml')}
+    if target is not None:
+        expected['target'] = target
+    if frozen is not None:
+        expected.update(frozenSourcesSha256=frozen['frozenSourcesSha256'],
+                        sharedRuntimeLockSha256=frozen['sharedRuntimeLockSha256'])
+    if any(value.get(key) != item for key, item in expected.items()):
+        raise ValueError('Native producer source, original wheel, host graph or frozen inputs changed')
+    if not SHA.fullmatch(str(value.get('runtimeLockSha256', ''))):
+        raise ValueError('Native producer did not retain its exact runtime lock')
+
+
+def verify_delivery(dist, receipt, *, root):
+    """Verify the update-only proof again immediately before tag/publication."""
+    from consumer_release_assets import selected_rows
+    rows = selected_rows(receipt, receipt['version'], receipt['source'])
+    if any(row['target'] not in DELIVERY_TARGETS for row in rows):
+        raise ValueError('This handoff supports only existing native Mac installations')
+    if not required_targets(root).issubset({row['target'] for row in rows}):
+        raise ValueError('Native delivery is missing required runtime update targets')
+    delivery = receipt.get('nativeDelivery', {})
+    if delivery.get('schemaVersion') != 1 or delivery.get('kind') != 'runtime-update':
+        raise ValueError('Native runtime update requires its original producer handoff')
+    app = delivery.get('application', {})
+    version, source = receipt['version'], receipt['source']
+    names = [f'amplifier_unified-{version}-py3-none-any.whl', f'amplifier_unified-{version}.tar.gz']
+    if (app.get('repository') != UNIFIED or app.get('source') != source
+            or app.get('version') != version or app.get('artifact') != 'release-distributions'
+            or any(app.get('distributions', {}).get(name) != sha(dist / name) for name in names)
+            or app['distributions'][names[0]] != receipt['applicationWheelSha256']
+            or set(app.get('hostEvidence', {})) != set(HOST_FILES)
+            or any(not SHA.fullmatch(str(item)) for item in app['hostEvidence'].values())
+            or not SHA.fullmatch(str(app.get('graphSha256', '')))):
+        raise ValueError('Native update lost its original application/host-resolution binding')
+    run_selection(app)
+    producers = delivery.get('producers', [])
+    if len(producers) != len(rows) or {p.get('target') for p in producers} != {r['target'] for r in rows}:
+        raise ValueError('Native producer evidence differs from selected update targets')
+    expected = {f'amplifier-unified-{version}-{row["target"]}.{suffix}': (row['target'], kind)
+                for row in rows for suffix, kind in [('signing.json', 'mac-host-receipt'),
+                                                     ('notary.json', 'mac-host-notary')]}
+    files, seen = [], set()
+    for asset in delivery.get('assets', []):
+        name = asset.get('name', '')
+        if (name not in expected or name in seen
+                or (asset.get('target'), asset.get('kind')) != expected[name]
+                or sha(dist / name) != asset.get('sha256')):
+            raise ValueError('Original native signing evidence changed')
+        seen.add(name); files.append(dist / name)
+    if seen != set(expected):
+        raise ValueError('Native update requires original signing and notarization receipts')
+    for row in rows:
+        proof = next(p for p in producers if p['target'] == row['target'])
+        for key, repo, artifact, workflow in (
+            ('host', UNIFIED, 'consumer-host-' + row['target'], 'consumer-host-candidates.yml'),
+            ('frozen', UNIFIED, 'consumer-frozen-sources', 'consumer-host-candidates.yml'),
+            ('signedHost', MAC, 'amplifier-unified-signed-host-' + row['target'], 'signed-host-candidate.yml')):
+            item = run_selection(proof.get(key))
+            if (item.get('repository') != repo or item.get('artifact') != artifact
+                    or item.get('workflow') != '.github/workflows/' + workflow):
+                raise ValueError('Native update original producer identity changed')
+        if any(proof['frozen'].get(k) != proof['host'].get(k) for k in ('source', 'runId', 'attempt')):
+            raise ValueError('Native host must use its own frozen source collection')
+        frozen = proof.get('frozenInputs', {})
+        if any(not SHA.fullmatch(str(frozen.get(k, ''))) for k in ('frozenSourcesSha256', 'sharedRuntimeLockSha256')):
+            raise ValueError('Original native frozen-source evidence is missing')
+        check_inputs(proof.get('collectionInputs', {}), application_proof=app, root=root, source=source)
+        check_inputs(proof.get('inputs', {}), application_proof=app, root=root,
+                     source=source, target=row['target'], frozen=frozen)
+        prefix = f'amplifier-unified-{version}-{row["target"]}'
+        signed = load(dist / (prefix + '.signing.json'))
+        # Reuse the same signed-host validator with only the original final assets.
+        with tempfile.TemporaryDirectory(prefix='.signed-update-', dir=dist.parent) as temporary:
+            folder = Path(temporary); (folder / 'archive').mkdir()
+            (folder / 'SIGNED-HOST-INFO.json').write_text(json.dumps(signed))
+            for name in (row['archive'], row['manifest']):
+                # Hard links are private validation aliases to already checked immutable files.
+                os.link(dist / name, folder / 'archive' / name)
+            selected = selected_signed_host(folder, target=row['target'], source=source,
+                producer_source=proof['signedHost']['source'], producer_run=proof['signedHost']['runId'],
+                original_run=proof['host']['runId'])
+        if selected['sha256'] != row['sha256'] or selected['manifestSha256'] != row['manifestSha256']:
+            raise ValueError('Signed host differs from the selected update payload')
+        notary = load(dist / (prefix + '.notary.json'))
+        if (notary.get('status') != 'Accepted' or notary.get('archiveUnchanged') is not True
+                or notary.get('request_id') != signed['signing'].get('notary_request_id')
+                or notary.get('archive_sha256') != row['sha256']):
+            raise ValueError('Original accepted notarization does not match the update ZIP')
+    return files
+
+
+def require_delivery(root, dist):
+    if required_targets(root):
+        path = Path(dist) / 'complete-hosts.json'
+        if not path.is_file():
+            raise ValueError('Native delivery is required; select successful original producers before publishing this version')
+        verify_delivery(Path(dist), load(path), root=Path(root))
+
+
+def assemble(value, *, root, dist, work, github, application_proof, evidence=None):
+    from consumer_release_assets import assemble as assemble_hosts
+    app = application_proof
+    if (app.get('repository') != UNIFIED or app.get('artifact') != 'release-distributions'
+            or any(app.get(k) != value['application'].get(k, 1 if k == 'attempt' else None)
+                   for k in ('runId', 'source', 'attempt'))
+            or app.get('distributions') != {p.name: sha(p) for p in dist.iterdir() if p.is_file()}):
+        raise ValueError('Original application handoff differs from the qualified package bytes')
+    if evidence is None or app.get('hostEvidence') != {name: sha(evidence / name) for name in HOST_FILES}:
+        raise ValueError('Publisher must retain the original qualified host resolution')
+    if qualified_host_inputs(evidence) != app['graphSha256']:
+        raise ValueError('Publisher host resolution differs from original native input')
+    app = {**app, 'version': value['version']}
+    staged = work / 'dist'; staged.mkdir()
+    for path in dist.iterdir():
+        if path.is_file(): shutil.copyfile(path, staged / path.name)
+    hosts, producers, extras = [], [], []
+    for row in value['hosts']:
+        target = row['target']; folder = work / target
+        proof = {'target': target, 'host': github.artifact(UNIFIED, row['host'],
+            workflows=['consumer-host-candidates.yml'], name='consumer-host-' + target, destination=folder)}
+        frozen = work / (target + '-frozen')
+        proof['frozen'] = github.artifact(UNIFIED, row['host'], workflows=['consumer-host-candidates.yml'],
+            name='consumer-frozen-sources', destination=frozen)
+        proof['frozenInputs'] = {'frozenSourcesSha256': sha(frozen / 'frozen-sources.json'),
+                                'sharedRuntimeLockSha256': sha(frozen / 'runtime-seed.lock')}
+        proof['collectionInputs'] = load(frozen / 'producer-inputs.json')
+        proof['inputs'] = load(folder / 'producer-inputs.json')
+        check_inputs(proof['collectionInputs'], application_proof=app, root=root, source=value['source'])
+        check_inputs(proof['inputs'], application_proof=app, root=root, source=value['source'],
+                     target=target, frozen=proof['frozenInputs'])
+        signed = work / (target + '-signed')
+        proof['signedHost'] = github.artifact(MAC, row['signedHost'], workflows=['signed-host-candidate.yml'],
+            name='amplifier-unified-signed-host-' + target, destination=signed)
+        host = selected_signed_host(signed, target=target, source=value['source'],
+            producer_source=row['signedHost']['source'], producer_run=row['signedHost']['runId'],
+            original_run=row['host']['runId'])
+        if host['version'] != value['version']:
+            raise ValueError('Signed native version differs from selected application')
+        hosts.append({k: host[k] for k in ('target', 'archive', 'sha256', 'manifestSha256')})
+        for original, suffix, kind in [('SIGNED-HOST-INFO.json', 'signing.json', 'mac-host-receipt'),
+                                       ('NOTARY-HOST.json', 'notary.json', 'mac-host-notary')]:
+            name = f'amplifier-unified-{value["version"]}-{target}.{suffix}'
+            shutil.copyfile(signed / original, staged / name)
+            extras.append({'name': name, 'sha256': sha(staged / name), 'target': target, 'kind': kind})
+        producers.append(proof)
+    chosen = work / 'hosts.json'
+    chosen.write_text(json.dumps({'schemaVersion': 1, 'source': value['source'], 'version': value['version'], 'hosts': hosts}))
+    receipt = assemble_hosts(chosen, staged, version=value['version'], revision=value['source'])
+    receipt['nativeDelivery'] = {'schemaVersion': 1, 'kind': 'runtime-update', 'application': app,
+                                 'producers': producers, 'assets': extras}
+    verify_delivery(staged, receipt, root=root)
+    (staged / 'complete-hosts.json').write_text(json.dumps(receipt, indent=2) + '\n')
+    created = []
+    try:
+        for path in [*sorted(p for p in staged.iterdir() if p.name not in app['distributions'] and p.name != 'complete-hosts.json'),
+                     staged / 'complete-hosts.json']:
+            with path.open('rb') as incoming, (dist / path.name).open('xb') as outgoing:
+                created.append(dist / path.name); shutil.copyfileobj(incoming, outgoing)
+    except BaseException:
+        for path in reversed(created): path.unlink()
+        raise
+    return receipt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('operation', choices=['application', 'assets'])
+    parser.add_argument('--root', type=Path, default=Path.cwd())
+    parser.add_argument('--dist', type=Path, default=Path('dist'))
+    parser.add_argument('--version', required=True)
+    parser.add_argument('--source', required=True)
+    parser.add_argument('--work', type=Path, required=True)
+    parser.add_argument('--application-proof', type=Path)
+    parser.add_argument('--evidence', type=Path, required=True)
+    args = parser.parse_args()
+    selected = selection(os.environ.get('CONSUMER_SELECTION', ''), root=args.root, version=args.version, source=args.source)
+    if os.environ.get('GITHUB_OUTPUT'):
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+            output.write('enabled=' + str(selected is not None).lower() + '\n')
+    if selected is None: return
+    args.work.mkdir(parents=True, exist_ok=False)
+    if args.operation == 'application':
+        result = application(selected, dist=args.dist, work=args.work, github=Github(), evidence=args.evidence)
+    else:
+        if args.application_proof is None:
+            raise ValueError('Reuse the original application handoff from preparation')
+        result = assemble(selected, root=args.root, dist=args.dist, work=args.work, github=Github(),
+                          application_proof=load(args.application_proof), evidence=args.evidence)
+    (args.work / 'handoff.json').write_text(json.dumps(result, indent=2) + '\n')
+
+
+if __name__ == '__main__':
+    main()

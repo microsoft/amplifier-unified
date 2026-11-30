@@ -59,7 +59,8 @@ async def waiting(tmp_path, monkeypatch):
     def promote(home, validated, bootstrap):
         assert work_paused(service.state)
         fixture.promotions.append(validated['revision'])
-        return {'prefix': application_generations.directory(home, validated['revision'], validated['generation'])/'tools/amplifier-unified'}
+        folder = application_generations.directory(home, validated['revision'], validated['generation'])
+        return {'folder': folder, 'prefix': folder/'tools/amplifier-unified'}
     async def restart(owner):
         fixture.restarts.append(copy.deepcopy(state['pendingRestart']))
     async def no_inventory(**kwargs):

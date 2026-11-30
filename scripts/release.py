@@ -390,6 +390,28 @@ def consumer_assets(root, dist, version, revision):
     raise ValueError("Consumer publisher received an unexpected asset set.")
 
 
+def complete_host_assets(root, dist, version, revision):
+    """Keep required original native updates in the same immutable release."""
+    owner = root / 'scripts/consumer_release_assets.py'
+    if not owner.is_file():
+        policy = tomllib.loads((root / 'pyproject.toml').read_text()).get('tool', {}).get('amplifier', {}).get('release', {})
+        if policy.get('native_delivery') or policy.get('native_targets'):
+            raise ValueError('Required native delivery owner is missing from the selected source')
+        return []  # Historical source retains its original assets.
+    sys.path.insert(0, str(root / 'scripts'))
+    from consumer_release_handoff import require_delivery
+    require_delivery(root, dist)
+    spec = importlib.util.spec_from_file_location('complete_release_assets', owner)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    paths = module.verify(dist, version=version, revision=revision)
+    # verify_dist owns the fresh wheel/sdist base. Native entries come afterward.
+    with (dist / 'SHA256SUMS').open('a') as sums:
+        for path in paths:
+            sums.write(f"{module.sha(path)}  {path.name}\n")
+    return paths
+
+
 def publish(root, repository, tag, revision, dist):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("Invalid release repository")
@@ -398,6 +420,7 @@ def publish(root, repository, tag, revision, dist):
     if run("git", "rev-parse", "HEAD", cwd=root) != revision:
         raise ValueError("Release commit changed after validation")
     verify_dist(root, dist, tag[1:], repository, revision)
+    native = complete_host_assets(root, dist, tag[1:], revision)
     windows = consumer_assets(root, dist, tag[1:], revision)
     # Recheck remote immediately before mutation. Tags are never moved or deleted.
     remote = run("git", "ls-remote", "origin", "refs/tags/" + tag, "refs/tags/" + tag + "^{}", cwd=root)
@@ -427,7 +450,7 @@ def publish(root, repository, tag, revision, dist):
             "Amplifier Unified " + tag[1:], *(['--notes-file', str(notes_file)] if notes else ['--generate-notes']))
     elif notes:
         run('gh', 'release', 'edit', tag, '--repo', repository, '--notes-file', str(notes_file))
-    assets = [*sorted(dist.glob("*.whl")), *sorted(dist.glob("*.tar.gz")), dist / "SHA256SUMS", *windows]
+    assets = [*sorted(dist.glob("*.whl")), *sorted(dist.glob("*.tar.gz")), dist / "SHA256SUMS", *windows, *native]
     run("gh", "release", "upload", tag, *map(str, assets), "--repo", repository, "--clobber")
     # Do not make an older repair release latest over an already published newer version.
     newer = any(VERSION.fullmatch(item["tagName"].removeprefix("v"))

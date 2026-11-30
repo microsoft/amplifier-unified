@@ -15,6 +15,33 @@ on:
       - amplifier_web/app_replacement.py
       - amplifier_web/update_readiness.py
       - amplifier_web/app_features.py
+      # Complete payloads join the same update and recovery owner; these are source tests.
+      - amplifier_web/app_optional_features.py
+      - amplifier_web/app_component_graph.py
+      - amplifier_web/application_generations.py
+      - amplifier_web/consumer_bundles.py
+      - amplifier_web/consumer_installation.py
+      - amplifier_web/consumer_runtime.py
+      - amplifier_web/consumer_updates.py
+      - amplifier_web/installation_runtime.py
+      - amplifier_web/runtime.py
+      - amplifier_web/runtime_preparation.py
+      - tests/conftest.py
+      - tests/test_consumer_bundles.py
+      - tests/test_consumer_generation_handoff.py
+      - tests/test_consumer_installation_record.py
+      - tests/test_runtime_retained_policy.py
+      - tests/test_consumer_runtime.py
+      - tests/test_consumer_update_lifecycle.py
+      - tests/test_consumer_updates.py
+      - tests/test_consumer_worker_selection.py
+      - tests/test_installation_packaged_runtime.py
+      # Shared fixtures used by the complete-payload lifecycle and handoff cases.
+      - tests/test_app_features.py
+      - tests/test_app_promotion_recovery.py
+      - tests/test_app_updates.py
+      - tests/test_application_generations.py
+      - tests/test_update_replacement.py
       - compat/update-probe/**
       - tests/test_retired_optional_feature_probe.py
       - amplifier_web/update_health.py
@@ -46,7 +73,14 @@ jobs:
           python-version: '3.13'
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - run: uv sync --locked --group dev
-      - run: uv run --no-sync pytest -q -p no:cacheprovider tests/test_update_stage_keys.py tests/test_update_stage_config.py tests/test_update_stage_config_removal.py tests/test_update_activation_states.py tests/test_update_retry_recheck.py tests/test_update_restart_windows.py tests/test_update_activation_retry.py tests/test_update_current_health.py tests/test_retired_optional_feature_probe.py
+      - run: >-
+          uv run --no-sync pytest -q -p no:cacheprovider
+          tests/test_update_stage_keys.py tests/test_update_stage_config.py tests/test_update_stage_config_removal.py
+          tests/test_update_activation_states.py tests/test_update_retry_recheck.py tests/test_update_restart_windows.py
+          tests/test_update_activation_retry.py tests/test_update_current_health.py tests/test_retired_optional_feature_probe.py
+          tests/test_consumer_bundles.py tests/test_consumer_generation_handoff.py tests/test_consumer_installation_record.py
+          tests/test_runtime_retained_policy.py tests/test_consumer_runtime.py tests/test_consumer_update_lifecycle.py tests/test_consumer_updates.py
+          tests/test_consumer_worker_selection.py tests/test_installation_packaged_runtime.py
   # The job name is kept; it now also runs the two forced-restart cases, the two cases of a
   # chat's own setup that failed, and the eleven cases of the removal of a stage's config copies.
   native-windows-private-stage-keys-no-skips:

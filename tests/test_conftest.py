@@ -41,6 +41,7 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 # value is made up.
 SERVICE_FOLDERS = {
     'AMPLIFIER_SOURCE_STORE': 'source-store',
+    'AMPLIFIER_CONSUMER_BUNDLE': 'consumer-payload',
     'AMPLIFIER_CONTEXT_INTELLIGENCE_BASE_PATH': 'capture',
     'AMPLIFIER_WEB_HOME': 'app-home',
     'AMPLIFIER_SESSION_STATE_HOME': 'ownership',
@@ -48,6 +49,7 @@ SERVICE_FOLDERS = {
 SERVICE_VALUES = {
     'AMPLIFIER_UNIFIED_RELEASE': '5e11e5e11e5e11e5e11e5e11e5e11e50',
     'AMPLIFIER_RUNTIME_IMMUTABLE': '1',
+    'AMPLIFIER_CONSUMER_BUNDLE_SHA256': 'c' * 64,
     'OPENAI_BASE_URL': 'http://127.0.0.1:9/made-up/v1',
     'INVOCATION_ID': 'feedfacefeedfacefeedfacefeedface',
 }
