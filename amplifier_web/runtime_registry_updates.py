@@ -112,13 +112,6 @@ def _recorded_artifacts(receipt, expected_version):
     return list(_artifacts(values, expected_version).values())
 
 
-def _ordinary_path(path):
-    # Keep directory aliases/reparse points out of artifact provenance. The
-    # actual wheel bytes, not this pathname, remain the authority.
-    return '..' not in path.parts and all(not p.is_symlink() and not getattr(p, 'is_junction', lambda: False)()
-               for p in (path, *path.parents))
-
-
 def registry_lock(project, *, official_artifacts=()):
     row = _core_lock(Path(project) / 'uv.lock')
     if not row:
@@ -130,8 +123,9 @@ def registry_lock(project, *, official_artifacts=()):
         return None
     root = Path(source['registry'])
     trusted = _artifacts(official_artifacts, row['version'])
-    if not trusted or not root.is_absolute() or not _ordinary_path(root) or not root.is_dir():
+    if not trusted or not root.is_absolute() or not root.is_dir():
         return None
+    root = root.resolve()
     wheels = row.get('wheels', [])
     if not wheels or row.get('sdist'):
         return None
@@ -139,7 +133,7 @@ def registry_lock(project, *, official_artifacts=()):
         if set(wheel) != {'path'} or not isinstance(wheel['path'], str):
             return None
         path = Path(wheel['path'])
-        if (not path.is_absolute() or path.parent != root or not _ordinary_path(path)
+        if (not path.is_absolute() or path.resolve().parent != root
                 or not path.is_file() or path.name not in trusted):
             return None
         with path.open('rb') as stream:

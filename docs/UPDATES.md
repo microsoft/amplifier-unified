@@ -1165,9 +1165,12 @@ lock cannot declare that authority itself. Preparation carries the original
 artifact identities in its registry receipt, checks the actual local wheel
 before installation, and checks it again with the installed package before
 freezing the new generation. The recorded origin remains PyPI. A different
-wheel, local/editable or Git installation, path alias, or newer local version
+wheel, local/editable or Git installation, wheel outside the resolved directory,
+or newer local version
 without its own official artifact authority remains refused. This does not
 change configured source policies or enable source builds.
+Directory aliases are allowed; canonical containment and the official artifact
+bytes determine identity, not the directory's spelling.
 
 Preparation pins the checked Core version in an isolated candidate and verifies
 both the resolved registry version and the post-preparation installed package.

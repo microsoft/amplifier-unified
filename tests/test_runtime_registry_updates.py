@@ -2,7 +2,9 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 import tomllib
 import threading
@@ -106,8 +108,8 @@ def test_offline_candidate_carries_prior_official_identity_and_revalidates_bytes
 
 
 @pytest.mark.parametrize('change', ['other-file', 'outside-directory', 'relative-path', 'sdist', 'untrusted-hash',
-                                   'foreign-url', 'wrong-version', 'file-symlink', 'directory-symlink'])
-def test_local_registry_substitution_never_qualifies(worker, offline_core, tmp_path, monkeypatch, change):
+                                   'foreign-url', 'wrong-version'])
+def test_local_registry_substitution_never_qualifies(worker, offline_core, tmp_path, change):
     data = tomllib.loads(offline_core.local)
     row = data['package'][0]
     policy = copy.deepcopy(offline_core.policy)
@@ -129,15 +131,33 @@ def test_local_registry_substitution_never_qualifies(worker, offline_core, tmp_p
         policy[registry.CORE]['officialArtifacts'][0]['url'] = 'https://other.invalid/' + offline_core.artifact.name
     elif change == 'wrong-version':
         policy[registry.CORE]['version'] = '2.0.3'
-    elif change == 'file-symlink':
-        ordinary = Path.is_symlink
-        monkeypatch.setattr(Path, 'is_symlink', lambda path: path == offline_core.artifact or ordinary(path))
-    else:
-        ordinary = Path.is_symlink
-        monkeypatch.setattr(Path, 'is_symlink', lambda path: path == offline_core.folder or ordinary(path))
     (worker.project / 'uv.lock').write_text('\n'.join(json.dumps(k) + '=' + environments.toml_value(v) for k, v in data.items()))
     with pytest.raises(ValueError):
         registry.verify_candidate(worker.project, policy)
+
+
+def test_official_local_wheel_accepts_directory_alias_and_rejects_changed_target(worker, offline_core, tmp_path):
+    # Real symlink ancestors model macOS /var -> /private/var. Windows uses a
+    # directory junction, which does not require a symlink privilege grant.
+    alias = tmp_path / 'directory-alias'
+    if os.name == 'nt':
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(alias), str(offline_core.folder)],
+                       check=True, capture_output=True)
+    else:
+        alias.symlink_to(offline_core.folder, target_is_directory=True)
+    data = tomllib.loads(offline_core.local)
+    row = data['package'][0]
+    row['source']['registry'] = str(alias)
+    row['wheels'][0]['path'] = str(alias / offline_core.artifact.name)
+    (worker.project / 'uv.lock').write_text('\n'.join(json.dumps(k) + '=' + environments.toml_value(v) for k, v in data.items()))
+    registry.verify_candidate(worker.project, offline_core.policy, graph=worker.graph)
+    # Mixed canonical/alias spellings still designate the same wheelhouse.
+    row['wheels'][0]['path'] = str(offline_core.artifact)
+    (worker.project / 'uv.lock').write_text('\n'.join(json.dumps(k) + '=' + environments.toml_value(v) for k, v in data.items()))
+    registry.verify_candidate(worker.project, offline_core.policy, graph=worker.graph)
+    offline_core.artifact.write_bytes(b'changed alias target bytes')
+    with pytest.raises(ValueError, match='resolved Core wheel'):
+        registry.verify_candidate(worker.project, offline_core.policy, graph=worker.graph)
 
 
 @pytest.mark.parametrize('source', ['editable', 'git', 'archive'])
