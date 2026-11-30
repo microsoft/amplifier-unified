@@ -5,7 +5,7 @@ Uses real package/generation/worker probes and the canonical updater. Delivery
 lookup is a selected local archive; the deliberate failure occurs after promotion.
 No service, user account, model or production installation is changed.
 """
-import argparse, asyncio, json, os, socket, subprocess, sys, time
+import argparse, asyncio, json, os, socket, subprocess, sys, time, uuid
 from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -23,6 +23,7 @@ parser.add_argument('--baseline-version', required=True)
 parser.add_argument('--output', type=Path, required=True)
 parser.add_argument('--phase', choices=('setup', 'lifecycle'), default='setup')
 parser.add_argument('--linux-host-network-namespace', help='Original namespace observed by the owner before entering isolation')
+parser.add_argument('--stage-service-update', action='store_true', help='After rollback, stage a distinct real update for the owned service owner')
 args = parser.parse_args()
 ROOT = args.output.resolve()
 ARCHIVE = args.archive.resolve()
@@ -111,6 +112,51 @@ async def lifecycle():
         assert first is second
         result['runtimeObservationSeconds']={'cold':round(cold,4),'warm':round(warm,4)}
         (ROOT/'lifecycle-result.json').write_text(json.dumps(result,indent=2)+'\n')
+        if args.stage_service_update:
+            # Preserve the completed rollback above. This separately identified
+            # second attempt leaves activation to the actual managed host.
+            from amplifier_web import message_queue
+            from amplifier_web.host.storage import SessionStore
+            from amplifier_foundation.session import SharedSessionStore
+            from amplifier_web.shared_settings import atomic_write
+            assert manager.running_identity['version']==BASELINE_VERSION
+            assert manager.running_identity['revision']==args.baseline_source
+            service.runtime=None  # Seed saved intent only; no conversation worker.
+            with (ROOT/'service-update-intent.json').open('x') as stream:
+                intent={'id':'wsl-service-update-'+uuid.uuid4().hex,'scope':'app'}
+                json.dump(intent,stream)
+            shared=ROOT/'installed/shared'; workspace=ROOT/'installed/workspace'
+            if not (shared/'settings.yaml').exists():
+                atomic_write(shared/'settings.yaml','providers: []\n',private=True)
+            await service.dispatch('session.create',{'title':'WSL update retained state','bundle':'work'})
+            session=service._session(hydrate=False); sid=session['id']
+            service._message(session,'user','Keep this earlier WSL update message')
+            message_queue.enqueue(service,session,{'text':'Keep this input held'},'wsl-update-held','ui')
+            await service.dispatch('conversation.stop',{'sessionId':sid})
+            service._save_changes(sessions={sid})
+            store=SessionStore.for_app(home,workspace)
+            held=SharedSessionStore(workspace,sid,root=ROOT/'installed/ownership').acquire(app='consumer-wsl-update')
+            try:
+                store.save(sid,[{'role':'user','content':'Earlier WSL update question'},
+                                {'role':'assistant','content':'Earlier synthetic answer'}],
+                           {'working_dir':str(workspace),'name':'WSL update history'})
+            finally:
+                held.release()
+            await manager.publish(application={'status':'update','latest':'v'+VERSION,
+                'revision':SOURCE,'consumerBundle':DELIVERY},applicationIntent=intent)
+            await app_updates.stage(manager)
+            candidate=dict(state['pendingApp'])
+            folder=generations.directory(home,SOURCE,candidate['generation'])
+            validated=json.loads((folder/'validated.json').read_text())
+            assert validated['probe']['ok'] and not generations.active(home)
+            target={'folder':folder,'prefix':folder/'payload/python',**validated}
+            native=store.directory(sid)
+            staged={'source':SOURCE,'version':VERSION,'baselineSource':args.baseline_source,
+                'baselineVersion':BASELINE_VERSION,'delivery':DELIVERY,'root':str(ROOT/'installed'),
+                'sessionId':sid,'nativeHistory':str(native),'intent':intent,
+                'generation':candidate['generation'],'attemptId':candidate['attemptId'],
+                'python':str(generations.executable(target)),'runningIdentity':manager.running_identity}
+            atomic_write(ROOT/'service-update-stage.json',json.dumps(staged,indent=2)+'\n',private=True)
     finally:
         app_updates.process=process
         await service.close()

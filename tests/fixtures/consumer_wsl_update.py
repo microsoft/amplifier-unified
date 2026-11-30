@@ -119,15 +119,22 @@ def acquire(output, selection):
     zipped.unlink()  # Verified inner originals and finite remote receipt remain.
 
 
-def qualify(*, baseline_artifact, artifact, receipt, home, user, linux, decoded, output):
+def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux, decoded, output):
     older = baseline(baseline_artifact, receipt)
     newer = payload(artifact, source=receipt["revision"])
     if any(newer[key] != receipt["delivery"][key] for key in ("sha256", "manifestSha256")):
         raise ValueError("The installer and selected update payload differ")
+    if (resource.get("home") != home or resource.get("kind") != "owned-consumer-installation-trial"
+            or not isinstance(resource.get("uid"), int) or resource["uid"] < 20000
+            or not re.fullmatch(r"[a-f0-9]{32}", resource.get("taskId", ""))):
+        raise ValueError("Use the original owned WSL account and task identity")
     fixtures = Path(__file__).parent
     destination = home + "/sealed-update"
     copies = {"baseline.zip": Path(older["archive"]), "candidate.zip": Path(newer["archive"]),
               "consumer_installed_lifecycle.py": fixtures / "consumer_installed_lifecycle.py",
+              "consumer_wsl_service_update.py": fixtures / "consumer_wsl_service_update.py",
+              "consumer_script_migration.py": fixtures / "consumer_script_migration.py",
+              "consumer_api_model.py": fixtures / "consumer_api_model.py",
               "consumer_linux_network.py": fixtures / "consumer_linux_network.py",
               "consumer_bundles.py": fixtures.parents[1] / "amplifier_web/consumer_bundles.py"}
     linux(["install", "-d", "-m", "700", "-o", user, "-g", user, destination], "update-owned-directory")
@@ -152,9 +159,17 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, linux, decoded,
             "--baseline-archive", destination + "/baseline.zip", "--baseline-sha256", older["sha256"],
             "--baseline-manifest-sha256", older["manifestSha256"], "--baseline-source", older["revision"],
             "--baseline-version", older["version"], "--output", destination + "/result",
-            "--linux-host-network-namespace", original_namespace]
-    linux(["unshare", "--net", "sh", "-c", 'ip link set lo up; exec "$@"', "consumer-wsl-update", *args],
-          "sealed-update-lifecycle", timeout=600)
+            "--linux-host-network-namespace", original_namespace, "--stage-service-update"]
+    try:
+        linux(["unshare", "--net", "sh", "-c", 'ip link set lo up; exec "$@"', "consumer-wsl-update", *args],
+              "sealed-update-lifecycle", timeout=600)
+    finally:
+        # A later success-stage failure must not erase the earlier rollback.
+        saved = linux(["cat", destination + "/result/lifecycle-result.json"],
+                      "sealed-rollback-observation", check=False)
+        if saved.returncode == 0:
+            (Path(output) / "sealed-rollback-observation.json").write_text(
+                json.dumps(json.loads(decoded(saved.stdout)), indent=2) + "\n")
     result = json.loads(decoded(linux(["cat", destination + "/result/result.json"], "sealed-update-result").stdout))
     if (result.get("source") != newer["revision"] or result.get("archiveSha256") != newer["sha256"]
             or result.get("baselineVersion") != older["version"] or result.get("candidateVersion") != newer["version"]
@@ -163,6 +178,39 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, linux, decoded,
         raise RuntimeError("The original sealed update and rollback did not complete")
     result["baselineProvenance"] = json.loads((Path(baseline_artifact) / "original-baseline.json").read_bytes())
     (Path(output) / "sealed-update-result.json").write_text(json.dumps(result, indent=2) + "\n")
+    staged = json.loads(decoded(linux(["cat", destination + "/result/service-update-stage.json"],
+                                     "service-update-stage").stdout))
+    if (staged.get("source") != newer["revision"] or staged.get("version") != newer["version"]
+            or staged.get("baselineSource") != older["revision"]
+            or staged.get("baselineVersion") != older["version"]
+            or staged.get("root") != destination + "/result/installed"
+            or any(staged.get("delivery", {}).get(key) != newer[key] for key in ("sha256", "manifestSha256"))
+            or not staged.get("python", "").startswith(staged["root"] + "/app/updates/")):
+        raise ValueError("The successful service update differs from the selected originals")
+    (Path(output) / "service-update-stage.json").write_text(json.dumps(staged, indent=2) + "\n")
+    service_result = destination + "/result/service-update/result.json"
+    observed = None
+    try:
+        linux(["runuser", "--user", user, "--", "env",
+            "AMPLIFIER_CONSUMER_SCRIPT_TRIAL=" + resource["taskId"],
+            "XDG_RUNTIME_DIR=/run/user/" + str(resource["uid"]),
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + str(resource["uid"]) + "/bus",
+            "AMPLIFIER_WEB_HOME=" + staged["root"] + "/app",
+            "AMPLIFIER_HOME=" + staged["root"] + "/shared",
+            "AMPLIFIER_SESSION_STATE_HOME=" + staged["root"] + "/ownership",
+            staged["python"], "-B", "-I", destination + "/consumer_wsl_service_update.py",
+            "--resource", home + "/migration-resource.json", "--stage", destination + "/result/service-update-stage.json",
+            "--output", destination + "/result/service-update"], "sealed-service-update", timeout=600)
+    finally:
+        saved = linux(["cat", service_result], "sealed-service-update-result", check=False)
+        if saved.returncode == 0:
+            observed = json.loads(decoded(saved.stdout))
+            (Path(output) / "sealed-service-update-result.json").write_text(json.dumps(observed, indent=2) + "\n")
+    if (not isinstance(observed, dict) or observed.get("ok") is not True or observed.get("source") != newer["revision"]
+            or observed.get("before") != observed.get("after")
+            or observed.get("cleanup") != {"ownedServiceStopped": True, "unitAbsent": True}):
+        raise RuntimeError("The original service update did not finish and preserve its saved state")
+    result["successfulServiceUpdate"] = observed
     return result
 
 

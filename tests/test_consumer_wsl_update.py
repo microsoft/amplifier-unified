@@ -114,10 +114,10 @@ def test_invalid_baseline_cannot_reach_guest(tmp_path, monkeypatch, fault):
         pytest.fail("No guest operation before exact older payload validation")
     with pytest.raises(ValueError):
         fixture.qualify(baseline_artifact=folder, artifact=tmp_path / "absent-candidate", receipt=candidate,
-            home="/home/owned", user="owned", linux=forbidden, decoded=forbidden, output=tmp_path)
+            home="/home/owned", user="owned", resource={}, linux=forbidden, decoded=forbidden, output=tmp_path)
 
 
-def test_lifecycle_uses_same_owned_distro_and_returns_rollback_evidence(tmp_path, monkeypatch):
+def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(tmp_path, monkeypatch):
     older = {"revision": "a" * 40, "version": "0.134.2", "sha256": "1" * 64,
              "manifestSha256": "2" * 64, "archive": str(tmp_path / "older.zip")}
     newer = {"revision": "b" * 40, "version": "0.138.0", "sha256": "3" * 64,
@@ -129,14 +129,24 @@ def test_lifecycle_uses_same_owned_distro_and_returns_rollback_evidence(tmp_path
               "baselineVersion": older["version"], "candidateVersion": newer["version"],
               "finalActiveGeneration": None,
               "ordinaryUpdaterRollback": "verified original payload restored; work gate reopened"}
+    root = "/home/owned/sealed-update/result/installed"
+    stage = {"source": newer["revision"], "version": newer["version"],
+             "baselineSource": older["revision"], "baselineVersion": older["version"],
+             "root": root, "delivery": newer, "python": root + "/app/updates/qualified/python"}
+    success = {"ok": True, "source": newer["revision"], "before": {"stop": 1}, "after": {"stop": 1},
+               "cleanup": {"ownedServiceStopped": True, "unitAbsent": True}}
+    resource = {"kind": "owned-consumer-installation-trial", "home": "/home/owned", "uid": 20071,
+                "taskId": "c" * 32}
     calls = []
     def linux(args, label, **kwargs):
         calls.append((args, label))
-        return SimpleNamespace(stdout=json.dumps(result) if args[0] == "cat" else
+        values = {"sealed-update-result": result, "sealed-rollback-observation": result, "service-update-stage": stage,
+                  "sealed-service-update-result": success}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(values[label]) if args[0] == "cat" else
                                "net:[123]" if args[0] == "readlink" else "/mounted/original")
     observed = fixture.qualify(baseline_artifact=tmp_path, artifact=tmp_path,
         receipt={**newer, "delivery": newer}, home="/home/owned", user="owned",
-        linux=linux, decoded=lambda value: value, output=tmp_path)
+        resource=resource, linux=linux, decoded=lambda value: value, output=tmp_path)
     invocation = next(args for args, label in calls if label == "sealed-update-lifecycle")
     assert invocation[:4] == ["unshare", "--net", "sh", "-c"]
     assert invocation[4] == 'ip link set lo up; exec "$@"'
@@ -144,7 +154,43 @@ def test_lifecycle_uses_same_owned_distro_and_returns_rollback_evidence(tmp_path
     assert invocation[invocation.index("--baseline-version") + 1] == "0.134.2"
     assert invocation[invocation.index("--version") + 1] == "0.138.0"
     assert invocation[invocation.index("--linux-host-network-namespace") + 1] == "net:[123]"
+    assert "--stage-service-update" in invocation
     assert observed["finalActiveGeneration"] is None
+    assert observed["successfulServiceUpdate"] == success
+    managed = next(args for args, label in calls if label == "sealed-service-update")
+    assert managed[:5] == ["runuser", "--user", "owned", "--", "env"]
+    assert stage["python"] in managed
+    assert "AMPLIFIER_CONSUMER_SCRIPT_TRIAL=" + resource["taskId"] in managed
+    assert "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/20071/bus" in managed
+    assert sum(label == "sealed-service-update" for _, label in calls) == 1
+    assert (tmp_path / "sealed-service-update-result.json").is_file()
+
+
+def service_fixture():
+    directory = Path(__file__).parent / "fixtures"
+    spec = importlib.util.spec_from_file_location("consumer_wsl_service_update", directory / "consumer_wsl_service_update.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("fault", [None, "health-source", "health-version", "not-healthy", "wrong-app", "unacknowledged", "old-attempt",
+                                  "old-source", "pendingApp", "pendingRestart", "pendingReplacement"])
+def test_service_success_requires_original_acknowledged_target_without_pending_effects(fault):
+    module = service_fixture()
+    stage = {"source": "a" * 40, "version": "0.138.2", "attemptId": "b" * 32}
+    health = {"ok": True, "app": "amplifier-unified", "revision": stage["source"], "version": stage["version"]}
+    updates = {"applicationResult": {"phase": "restart-ack", "revision": stage["source"],
+                                     "attemptId": stage["attemptId"]}}
+    if fault == "health-source": health["revision"] = "c" * 40
+    elif fault == "health-version": health["version"] = "0.134.2"
+    elif fault == "not-healthy": health["ok"] = False
+    elif fault == "wrong-app": health["app"] = "other"
+    elif fault == "unacknowledged": updates["applicationResult"]["phase"] = "activating"
+    elif fault == "old-attempt": updates["applicationResult"]["attemptId"] = "c" * 32
+    elif fault == "old-source": updates["applicationResult"]["revision"] = "c" * 40
+    elif fault: updates[fault] = {"revision": stage["source"]}
+    assert module.completed(health, updates, stage) is (fault is None)
 
 
 def test_workflow_acquires_baseline_before_provider_secret_is_available():

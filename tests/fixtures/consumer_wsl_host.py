@@ -192,14 +192,15 @@ with p.open('w') as stream: c.write(stream)
         linux(["useradd", "--create-home", "--user-group", "--uid", str(uid), "--shell", "/bin/bash", user], "host-create-user")
         linux(["loginctl", "enable-linger", user], "host-user-linger")
         linux(["systemctl", "start", f"user@{uid}.service"], "host-user-manager")
-        if baseline_artifact is not None:
-            from consumer_wsl_update import qualify as qualify_update
-            report["sealedUpdate"] = qualify_update(baseline_artifact=baseline_artifact, artifact=artifact,
-                receipt=receipt, home=home, user=user, linux=linux, decoded=decoded, output=output)
-        if api_connection is not None or legacy_version:
+        if api_connection is not None or legacy_version or baseline_artifact is not None:
             python("from pathlib import Path; import os; " +
                    f"p=Path({resource_file!r}); p.write_text({json.dumps(resource)!r}); " +
                    f"os.chown(p,{uid},{uid}); p.chmod(0o600)", "migration-resource")
+        if baseline_artifact is not None:
+            from consumer_wsl_update import qualify as qualify_update
+            report["sealedUpdate"] = qualify_update(baseline_artifact=baseline_artifact, artifact=artifact,
+                receipt=receipt, home=home, user=user, resource=resource,
+                linux=linux, decoded=decoded, output=output)
         if api_connection is not None:
             for filename in ("consumer_linux_api_state.py", "consumer_api_model.py", "consumer_script_migration.py"):
                 source = decoded(linux(["wslpath", "-a", str(fixtures / filename)], "api-source-" + filename).stdout)
@@ -325,7 +326,7 @@ with p.open('w') as stream: c.write(stream)
         raise
     finally:
         report["limits"] = ["Actual Linux installer and systemd user host inside a hosted WSL2 distro.",
-                            ("Separate sealed update/rollback uses exact local payload selection; no public discovery or service replacement success is claimed."
+                            ("Separate sealed rollback and successful managed update use exact local payload selection; public discovery is not claimed."
                              if baseline_artifact is not None else "No older sealed payload was supplied; update activation was not tested."),
                             "Work first chat has real runtime/provider code with synthetic loopback inference and no external network.",
                             ("Separate online phases record actual configured API replies and retained chat continuity."
