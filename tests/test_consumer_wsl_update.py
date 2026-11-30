@@ -132,7 +132,8 @@ def test_lifecycle_uses_same_owned_distro_and_returns_rollback_evidence(tmp_path
     calls = []
     def linux(args, label, **kwargs):
         calls.append((args, label))
-        return SimpleNamespace(stdout=json.dumps(result) if args[0] == "cat" else "/mounted/original")
+        return SimpleNamespace(stdout=json.dumps(result) if args[0] == "cat" else
+                               "net:[123]" if args[0] == "readlink" else "/mounted/original")
     observed = fixture.qualify(baseline_artifact=tmp_path, artifact=tmp_path,
         receipt={**newer, "delivery": newer}, home="/home/owned", user="owned",
         linux=linux, decoded=lambda value: value, output=tmp_path)
@@ -142,6 +143,7 @@ def test_lifecycle_uses_same_owned_distro_and_returns_rollback_evidence(tmp_path
     assert invocation[6:10] == ["runuser", "--user", "owned", "--"]
     assert invocation[invocation.index("--baseline-version") + 1] == "0.134.2"
     assert invocation[invocation.index("--version") + 1] == "0.138.0"
+    assert invocation[invocation.index("--linux-host-network-namespace") + 1] == "net:[123]"
     assert observed["finalActiveGeneration"] is None
 
 
