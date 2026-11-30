@@ -11,6 +11,14 @@ on:
         description: Exact public bash-installer baseline for migration in the same owned WSL account
         type: string
         default: '0.137.7'
+      live_api:
+        description: Use the configured private qualification key for real fresh and retained-chat API replies
+        type: boolean
+        default: false
+      legacy_revision:
+        description: Exact 40-character public baseline revision (required with live_api and legacy_version)
+        type: string
+        required: false
       startup_lifecycle:
         description: Replay the production Windows sign-in task in this task's distro (not an actual logon)
         type: boolean
@@ -48,12 +56,23 @@ jobs:
           HOST_RUN_ID: ${{ inputs.host_run_id }}
           STARTUP_LIFECYCLE: ${{ inputs.startup_lifecycle }}
           LEGACY_VERSION: ${{ inputs.legacy_version }}
+          LEGACY_REVISION: ${{ inputs.legacy_revision }}
+          LIVE_API: ${{ inputs.live_api }}
+          CONSUMER_QUALIFICATION_OPENAI_API_KEY: ${{ secrets.CONSUMER_QUALIFICATION_OPENAI_API_KEY }}
         run: |
           $extra = @()
           if ($env:HOST_RUN_ID) { $extra = @('--host-artifact', (Join-Path $env:RUNNER_TEMP 'wsl-host-input')) }
           if ($env:STARTUP_LIFECYCLE -eq 'true') { $extra += @('--startup-lifecycle') }
           if ($env:HOST_RUN_ID -and $env:LEGACY_VERSION) { $extra += @('--legacy-version', $env:LEGACY_VERSION) }
-          python -B tests/fixtures/consumer_wsl_boot.py --output (Join-Path $env:RUNNER_TEMP 'wsl-boot-evidence') @extra
+          if ($env:LEGACY_REVISION) { $extra += @('--legacy-revision', $env:LEGACY_REVISION) }
+          if ($env:LIVE_API -eq 'true') { $extra += @('--live-api') }
+          python -B tests/fixtures/consumer_wsl_workflow.py --output (Join-Path $env:RUNNER_TEMP 'wsl-boot-evidence') @extra
+      - name: Remove only this run's private API connection
+        if: always()
+        shell: pwsh
+        env:
+          AMPLIFIER_CONSUMER_WSL_TRIAL: hosted-disposable
+        run: python -B tests/fixtures/consumer_wsl_workflow.py --cleanup
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

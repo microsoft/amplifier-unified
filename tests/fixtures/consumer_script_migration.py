@@ -150,10 +150,17 @@ def main(args):
                    label, json_result=True)
 
     def model(label):
+        # This is the candidate's API client/read-only schema reader talking to
+        # the authenticated installed host, not execution of the old runtime in
+        # this process. The helper requires the actual host's exact old/new
+        # version and source and reads that host's real provider-call accounting.
+        # The separate retained_state probe below uses the old installed Python.
         proof = run([args.private_python, "-B", "-I", Path(__file__).with_name("consumer_linux_api_state.py")],
                     label, json_result=True, input=json.dumps(api[label]))
         if proof.get("ok") is not True:
             raise RuntimeError(label + " did not complete; inspect the original private receipts")
+        proof["client"] = {"python": str(args.private_python),
+                           "scope": "Candidate API client and read-only database readers; actual installed host source is authenticated separately"}
         return proof
 
     try:

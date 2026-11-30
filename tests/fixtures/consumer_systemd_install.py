@@ -102,7 +102,7 @@ try:
             found = action({'schemaVersion': 1, 'action': 'discover', 'destination': str(ROOT)}, label + '-discover', timeout)
             if found.get('operation'):
                 return action({'schemaVersion': 1, 'action': 'observe', 'operation': found['operation']}, label + '-observe', timeout)
-            assert found['kind'] == 'fresh' and found['selection'] is None
+            assert found['kind'] == 'fresh' and isinstance(found['selection'], dict)
             prepared = action({**selected, 'selection': found['selection']}, label + '-prepare', timeout)
             assert prepared['status'] == 'prepared' and prepared['canActivate'] is True
             return action({'schemaVersion': 1, 'action': 'activate', 'operation': prepared['operation']}, label + '-activate', timeout)
