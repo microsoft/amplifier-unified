@@ -110,6 +110,30 @@ bounded preview. Unrelated generations, data-only reuse, missing qualification,
 legacy truncated scope and newer failure occurrences cannot establish recovery.
 Original failure evidence remains in the existing journal after settlement.
 
+Explicit review of a settled historical component preparation is a separate
+outcome from recovery. The existing `updates.failureDisposition` action accepts
+only the exact current occurrence and a user-originated confirmation. The health
+owner offers it from the selected failure and revalidates the retained failed
+preparation, settled copy, unselected candidate, current generation proof and
+absence of pending/unknown operations. It never starts qualification, changes
+retry admission or treats a restored setting or newer app as compatibility proof.
+The current notice clears, while the original `lastFailure`, event history and
+preparation remain intact. The diagnostic receipt says recovery is unverified.
+Only that exact `lastFailure` is excluded from the historical health fallback;
+active groups and later occurrences remain independent. Its receipt stays within
+the existing 20-entry disposition bound while `lastFailure` references it, so
+unrelated review activity cannot resurrect the same notice. No second incident
+store is introduced.
+
+The projection reads only the existing bounded summaries (at most 32 active
+groups and 20 dispositions), and reuses the update owner's installed proof; it
+does not scan the journal, source inventory, chats or installed graph on each
+publication. Focused tests cover unchanged original receipts, public action
+origin and publication, exact-occurrence races, retention/reload, refusal after
+pending/unknown or proof changes, and new failures. Client tests use the same
+owner-issued target and reviewed-event identity rather than matching incidents
+in the browser.
+
 Application storage failures can also recover when a newer release with the
 same known optional features completes staging and verified restart. Capture the
 prior occurrence before staging and preserve it across activation/restart;

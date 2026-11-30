@@ -45,12 +45,29 @@ def disposition_occurrence(identity, group):
     """Separate from read identity: every occurrence invalidates a close request."""
     eligible = identity == 'updates:failure-overflow' or (
         group.get('kind') == 'application' and
-        sanitized_application_extras(group.get('latest', {}).get('applicationExtras')) is None)
+        sanitized_application_extras(group.get('latest', {}).get('applicationExtras')) is None) or (
+        group.get('kind') == 'ecosystem' and group.get('latest', {}).get('status') == 'failed')
     if not eligible:
         return None
     observed = [identity, group.get('id'), group.get('firstAt'), group.get('first'),
                 group.get('latest'), group.get('occurrences')]
     return hashlib.sha256(json.dumps(observed, sort_keys=True).encode()).hexdigest()
+
+
+def acknowledged_failure(diagnostics, failure):
+    """Find an exact component acknowledgement, never a recovery or cause match."""
+    if (failure.get('kind') != 'ecosystem' or failure.get('status') != 'failed'
+            or not isinstance(failure.get('id'), str) or not re.fullmatch('[a-f0-9]{32}', failure['id'])):
+        return None
+    from .update_report import event
+    original = event(failure)
+    return next((row for row in reversed(diagnostics.get('failureDispositions', [])[-20:])
+        if row.get('phase') == 'failure-disposition'
+        and row.get('status') == 'acknowledged-uncertainty' and row.get('recoveryVerified') is False
+        and isinstance(row.get('target'), str)
+        and re.fullmatch('updates:failure:ecosystem:[a-f0-9]{64}', row['target'])
+        and isinstance(row.get('occurrence'), str) and re.fullmatch('[a-f0-9]{64}', row['occurrence'])
+        and row.get('latestFailure') == original), None)
 
 
 def exception_type(error):
@@ -342,6 +359,19 @@ class UpdateDiagnostics:
         token = disposition_occurrence(identity, group) if group else None
         if token is None or token != expected_occurrence:
             raise ValueError('Update failure changed or is not eligible; review the current occurrence before closing.')
+        if not overflow and group.get('kind') == 'ecosystem':
+            from .update_health import projection
+            manager = self.manager
+            busy = getattr(manager, 'lock', None)
+            check = getattr(manager, 'check_task', None)
+            if (busy is not None and busy.locked() or check is not None and not check.done()
+                    or getattr(manager, '_manual_handoff_commit_unknown', False)
+                    or getattr(manager, '_update_proof_unread', False) or getattr(manager, 'closed', False)
+                    or getattr(manager, 'awaiting_restart', lambda: False)()):
+                raise ValueError('An update outcome is pending. Wait for it before marking this issue as reviewed.')
+            target = projection(manager).get('failureDisposition') or {}
+            if target.get('id') != identity or target.get('dispositionOccurrence') != token:
+                raise ValueError('The component issue is not a settled historical failure. Review its current details.')
         from .update_report import event as public_event
         receipt = {'id': uuid.uuid4().hex, 'at': time.time(), 'phase': 'failure-disposition',
                    'status': 'acknowledged-uncertainty', 'recoveryVerified': False,
@@ -356,7 +386,15 @@ class UpdateDiagnostics:
             del self.state['failureOverflow']
         else:
             del active[key]
-        self.state['failureDispositions'] = (self.state.get('failureDispositions', []) + [receipt])[-20:]
+        previous = self.state.get('failureDispositions', [])
+        # lastFailure is original evidence, not an active-incident pointer to
+        # erase. Keep its exact acknowledgement within the existing bound, so
+        # unrelated dispositions cannot make that same event actionable again.
+        anchor = acknowledged_failure(self.state, self.state.get('lastFailure') or {})
+        recent = (previous + [receipt])[-20:]
+        if anchor and anchor not in recent:
+            recent = [anchor, *recent[-19:]]
+        self.state['failureDispositions'] = recent
         self._retain(receipt)
         return receipt
 
