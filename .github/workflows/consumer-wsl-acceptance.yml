@@ -1,0 +1,58 @@
+name: Qualify disposable WSL boot and local HTTPS
+
+on:
+  workflow_dispatch:
+    inputs:
+      host_run_id:
+        description: Optional exact Linux x64 candidate run containing the canonical .run installer
+        type: string
+        required: false
+      startup_lifecycle:
+        description: Replay the production Windows sign-in task in this task's distro (not an actual logon)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  wsl:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Observe the runner without changing its optional features
+        shell: pwsh
+        run: pwsh -NoProfile -File tests/fixtures/wsl_capability.ps1 -Output (Join-Path $env:RUNNER_TEMP 'wsl-capabilities.json')
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.host_run_id != ''
+        with:
+          name: consumer-host-linux-x86_64
+          path: ${{ runner.temp }}/wsl-host-input
+          run-id: ${{ inputs.host_run_id }}
+          github-token: ${{ github.token }}
+      - name: Import one task distro, boot, and verify localhost TLS across its restart
+        shell: pwsh
+        env:
+          AMPLIFIER_CONSUMER_WSL_TRIAL: hosted-disposable
+          HOST_RUN_ID: ${{ inputs.host_run_id }}
+          STARTUP_LIFECYCLE: ${{ inputs.startup_lifecycle }}
+        run: |
+          $extra = @()
+          if ($env:HOST_RUN_ID) { $extra = @('--host-artifact', (Join-Path $env:RUNNER_TEMP 'wsl-host-input')) }
+          if ($env:STARTUP_LIFECYCLE -eq 'true') { $extra += @('--startup-lifecycle') }
+          python -B tests/fixtures/consumer_wsl_boot.py --output (Join-Path $env:RUNNER_TEMP 'wsl-boot-evidence') @extra
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: consumer-wsl-boot
+          path: |
+            ${{ runner.temp }}/wsl-capabilities.json
+            ${{ runner.temp }}/wsl-boot-evidence
+          if-no-files-found: error
