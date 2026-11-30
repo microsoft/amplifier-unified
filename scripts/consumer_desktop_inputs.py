@@ -24,6 +24,19 @@ def validate_run(run: dict, *, repository: str, source: str) -> None:
         raise ValueError("The selected build has not passed for this repository and exact source.")
 
 
+def validate_application_run(run: dict, *, source: str, attempt: str) -> dict:
+    """Bind original release preparation, independently of native tooling."""
+    validate_run(run, repository="microsoft/amplifier-unified", source=source)
+    if (not re.fullmatch(r"[1-9][0-9]*", str(attempt))
+            or str(run.get("run_attempt")) != str(attempt)
+            or not re.fullmatch(r"[1-9][0-9]*", str(run.get("id")))
+            or run.get("path") != ".github/workflows/release.yml"):
+        raise ValueError("Select the exact original application release preparation attempt.")
+    return {"repository": "microsoft/amplifier-unified", "revision": source,
+            "run_id": str(run["id"]), "run_attempt": str(attempt),
+            "workflow": run["path"], "status": run["status"], "conclusion": run["conclusion"]}
+
+
 def validate_host_run(run: dict, jobs: list[dict], *, source: str, target: str) -> None:
     """A failed unrelated architecture is not evidence about this download."""
     if target not in CLIENTS or run.get("conclusion") not in {"success", "failure"}:

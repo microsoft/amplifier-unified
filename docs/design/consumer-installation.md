@@ -387,6 +387,18 @@ original producer and pass the normal release checks. The package receipt is
 verified before any native files are added. Complete payloads must contain that
 same original application wheel, not a fresh wheel from nominally the same source.
 
+An update-only Mac payload may use an independently selected native producer
+revision. The producer checkout supplies build tools and fixtures; the exact
+application checkout and original release-preparation attempt supply the wheel,
+host graph and worker declaration. The wheel declaration must match the committed
+application bytes. Freeze and native jobs run the producer revision, retain both
+source identities and input digests in `producer-inputs.json`, and carry
+`application-run.json` with the original application's run and attempt. A separate
+application never inherits the producer branch's profile overrides. Signing
+reuses those exact frozen inputs and records the application, host producer and
+signer independently. This does not rebuild Setup or authorize publication; all
+selected native assets must enter the canonical checksum set before publication.
+
 Before preparing the first consumer release, its source must explicitly declare
 the complete supported platform set in the existing project configuration:
 

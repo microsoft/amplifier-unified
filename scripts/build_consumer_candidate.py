@@ -9,13 +9,16 @@ sealer. It does not publish, install a service or claim consumer qualification.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tomllib
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -98,15 +101,58 @@ def run(command, *, cwd, env):
     subprocess.run([str(value) for value in command], check=True, cwd=cwd, env=env, stdout=sys.stderr)
 
 
+def application_manifest(wheel, source, checkout=None):
+    """The selected application owns declarations; the producer owns tooling."""
+    with zipfile.ZipFile(wheel.path) as archive:
+        raw = archive.read('amplifier_web/runtime_deps/pyproject.toml')
+    if len(raw) > 128 * 1024:
+        raise ValueError('Application worker declaration exceeds its bound')
+    text = raw.decode('utf-8')
+    tomllib.loads(text)
+    if checkout is not None:
+        checkout = Path(checkout).resolve()
+        if not re.fullmatch('[a-f0-9]{40}', source):
+            raise ValueError('Choose an exact application source')
+        actual = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
+        if actual != source or subprocess.run(['git', '-C', str(checkout), 'diff', '--quiet', 'HEAD', '--'], check=False).returncode:
+            raise ValueError('Application checkout differs from its exact clean source')
+        declaration = checkout / 'amplifier_web/runtime_deps/pyproject.toml'
+        committed = subprocess.check_output(['git', '-C', str(checkout), 'show',
+                                             'HEAD:amplifier_web/runtime_deps/pyproject.toml'])
+        if declaration.is_symlink() or not declaration.resolve().is_relative_to(checkout) or committed != raw:
+            raise ValueError('Original wheel worker declaration differs from application source')
+    return text
+
+
+def verify_frozen_inputs(frozen_sources, runtime_lock, *, wheel, source, worker_manifest, producer, host_graph_sha256):
+    receipt = json.loads((Path(runtime_lock).parent / 'producer-inputs.json').read_bytes())
+    expected = {'source': source, 'applicationSource': source, 'producerSource': producer,
+                'appWheelSha256': wheel.sha256,
+                'hostGraphSha256': host_graph_sha256,
+                'workerDeclarationSha256': hashlib.sha256(worker_manifest.encode('utf-8')).hexdigest(),
+                'runtimeLockSha256': digest(runtime_lock),
+                'collectedFrozenSourcesSha256': digest(frozen_sources)}
+    if any(receipt.get(key) != value for key, value in expected.items()):
+        raise ValueError('Frozen producer inputs differ from the selected application and tooling')
+
+
 def prepare_collection(*, distributions, host_resolution, source, output, frozen_sources=None,
-                       runtime_lock=None, uv='uv'):
+                       runtime_lock=None, uv='uv', application_checkout=None):
     if sys.version_info[:2] != (3, 13):
         raise ValueError('Native candidate builders require Python 3.13')
     output = Path(output).resolve()
     if output.exists():
         raise ValueError('Use a new candidate build directory')
     wheel = application_wheel(distributions, source)
+    runtime_manifest = application_manifest(wheel, source, application_checkout)
+    producer = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
     graph = qualified_host_inputs(host_resolution)
+    graph_sha256 = json.loads((Path(host_resolution) / 'resolution.json').read_bytes())['graphSha256']
+    if application_checkout is not None and frozen_sources is not None:
+        if runtime_lock is None:
+            raise ValueError('Separated application builds require the original frozen runtime lock')
+        verify_frozen_inputs(frozen_sources, runtime_lock, wheel=wheel, source=source,
+                             worker_manifest=runtime_manifest, producer=producer, host_graph_sha256=graph_sha256)
     uv = shutil.which(uv)
     if uv is None:
         raise ValueError('Native candidate preparation requires uv')
@@ -114,7 +160,8 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
     env = build_environment()
     collector = output / 'collector-project'
     collector.mkdir()
-    (collector / 'pyproject.toml').write_text(collector_project(wheel, graph, seed_lock=runtime_lock))
+    (collector / 'pyproject.toml').write_text(collector_project(
+        wheel, graph, seed_lock=runtime_lock, runtime_manifest=runtime_manifest))
     if runtime_lock is not None:
         shutil.copyfile(runtime_lock, collector / 'uv.lock')
     run([uv, '--no-config', '--no-python-downloads', 'lock', '--python', sys.executable,
@@ -124,15 +171,18 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
     python = collector / ('.venv/Scripts/python.exe' if os.name == 'nt' else '.venv/bin/python')
     command = [python, '-B', '-I', ROOT / 'scripts/collect_consumer_inputs.py', 'collect',
                '--app-wheel', wheel.path, '--source', source, '--target', native_target(),
-               '--profile', 'work', '--output', output / 'collection', '--source-overrides',
-               Path(frozen_sources).resolve() if frozen_sources else ROOT / 'packaging/consumer/source-overrides.json']
+               '--profile', 'work', '--output', output / 'collection']
     if frozen_sources:
-        command.append('--frozen')
+        command.extend(['--source-overrides', Path(frozen_sources).resolve(), '--frozen'])
+    elif application_checkout is None:
+        command.extend(['--source-overrides', ROOT / 'packaging/consumer/source-overrides.json'])
     run(command, cwd=output, env=env)
     receipt = {'schema_version': 1, 'source': source, 'target': native_target(),
+               'applicationSource': source,
+               'producerSource': producer,
                'appWheelSha256': wheel.sha256,
-               'hostGraphSha256': json.loads((Path(host_resolution) / 'resolution.json').read_bytes())['graphSha256'],
-               'workerDeclarationSha256': digest(ROOT / 'amplifier_web/runtime_deps/pyproject.toml'),
+               'hostGraphSha256': graph_sha256,
+               'workerDeclarationSha256': hashlib.sha256(runtime_manifest.encode('utf-8')).hexdigest(),
                'runtimeLockSha256': digest(collector / 'uv.lock'),
                'sharedRuntimeLockSha256': digest(Path(runtime_lock)) if runtime_lock else None,
                'frozenSourcesSha256': digest(Path(frozen_sources)) if frozen_sources else None}
@@ -142,17 +192,22 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
 
 def candidate(*, distributions, host_resolution, source, output, frozen_sources=None,
               runtime_lock=None, uv='uv', freeze_only=False, mac_signing_identity=None,
-              native_prerequisites=None):
+              native_prerequisites=None, application_checkout=None):
     if not freeze_only and (frozen_sources is None or runtime_lock is None):
         raise ValueError('Native payload builds require the shared frozen source receipt')
     wheel, output, collector, uv = prepare_collection(
         distributions=distributions, host_resolution=host_resolution, source=source,
-        output=output, frozen_sources=frozen_sources, runtime_lock=runtime_lock, uv=uv)
+        output=output, frozen_sources=frozen_sources, runtime_lock=runtime_lock, uv=uv,
+        application_checkout=application_checkout)
     collection = output / 'collection/collection.json'
     if freeze_only:
         frozen = freeze_sources(json.loads(collection.read_bytes()))
         (output / 'frozen-sources.json').write_text(json.dumps(frozen, indent=2) + '\n')
         shutil.copyfile(output / 'collector-project/uv.lock', output / 'runtime-seed.lock')
+        receipt_path = output / 'producer-inputs.json'
+        receipt = json.loads(receipt_path.read_bytes())
+        receipt['collectedFrozenSourcesSha256'] = digest(output / 'frozen-sources.json')
+        receipt_path.write_text(json.dumps(receipt, indent=2) + '\n')
         return {'source': source, 'sources': len(frozen), 'frozenSources': str(output / 'frozen-sources.json')}
     project, inputs, host, archive = (output / name for name in ('closure', 'inputs', 'host', 'archive'))
     prepare_project(collection=collection, seed_lock=output / 'collector-project/uv.lock',
@@ -191,6 +246,7 @@ def main():
     for name in ('distributions', 'host-resolution', 'output'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--source', required=True)
+    parser.add_argument('--application-checkout', type=Path)
     parser.add_argument('--frozen-sources', type=Path)
     parser.add_argument('--runtime-lock', type=Path)
     parser.add_argument('--freeze-only', action='store_true')

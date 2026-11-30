@@ -20,6 +20,19 @@ def test_artifact_run_cannot_substitute_source_or_incomplete_evidence(change):
         inputs.validate_run({**run, **change}, repository="microsoft/amplifier-unified", source="a" * 40)
 
 
+@pytest.mark.parametrize('change', [{}, {'head_sha':'b'*40}, {'run_attempt':2}, {'id':None},
+                                    {'path':'.github/workflows/unrelated.yml'}, {'conclusion':'failure'}])
+def test_original_application_run_is_independent_of_native_producer(change):
+    run={'repository':{'full_name':'microsoft/amplifier-unified'},'head_sha':'a'*40,
+         'status':'completed','conclusion':'success','run_attempt':1,'id':123,'path':'.github/workflows/release.yml'}
+    if change:
+        with pytest.raises(ValueError):inputs.validate_application_run({**run,**change},source='a'*40,attempt='1')
+    else:
+        assert inputs.validate_application_run(run,source='a'*40,attempt='1') == {
+            'repository':'microsoft/amplifier-unified','revision':'a'*40,'run_id':'123','run_attempt':'1',
+            'workflow':'.github/workflows/release.yml','status':'completed','conclusion':'success'}
+
+
 def test_downloaded_host_uses_canonical_local_archive_not_build_machine_paths(tmp_path):
     archive = tmp_path / "archive/amplifier-unified-1.2.3-windows-x86_64.zip"
     archive.parent.mkdir()

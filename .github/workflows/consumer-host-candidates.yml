@@ -11,6 +11,11 @@ on:
         description: Original build run, or blank to build a private candidate with the normal release tools
         type: string
         required: false
+      application_attempt:
+        description: Exact original application run attempt
+        type: string
+        default: '1'
+        required: false
       target:
         description: Native target to qualify (all for the complete matrix)
         type: choice
@@ -28,6 +33,9 @@ on:
       application_run_id:
         type: string
         default: ''
+      application_attempt:
+        type: string
+        default: '1'
       target:
         type: string
         default: all
@@ -41,6 +49,10 @@ on:
 permissions:
   contents: read
   actions: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   select-targets:
@@ -124,10 +136,17 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUTF8: '1'
       GIT_TERMINAL_PROMPT: '0'
+      APPLICATION_RUN: ${{ inputs.application_run_id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: inputs.application_run_id != ''
+        with:
+          ref: ${{ inputs.source }}
+          path: application-source
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -147,12 +166,32 @@ jobs:
           path: original-host-resolution
           run-id: ${{ inputs.application_run_id || github.run_id }}
           github-token: ${{ github.token }}
+      - name: Verify original application preparation identity
+        if: inputs.application_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLICATION_RUN: ${{ inputs.application_run_id }}
+          APPLICATION_ATTEMPT: ${{ inputs.application_attempt || '1' }}
+          APPLICATION_SOURCE: ${{ inputs.source }}
+        run: |
+          gh api "repos/microsoft/amplifier-unified/actions/runs/$APPLICATION_RUN" > application-run-api.json
+          python - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from consumer_desktop_inputs import validate_application_run
+          selected = validate_application_run(json.loads(Path('application-run-api.json').read_text()), source=os.environ['APPLICATION_SOURCE'], attempt=os.environ['APPLICATION_ATTEMPT'])
+          Path('application-run.json').write_text(json.dumps(selected, indent=2) + '\n')
+          PY
       - name: Collect and freeze real Work source choices once
         env:
           APPLICATION_SOURCE: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
         run: |
           uv pip install --system 'packaging==25.0'
-          python -B scripts/build_consumer_candidate.py --freeze-only --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --output "$RUNNER_TEMP/frozen-consumer"
+          application=()
+          if [[ -n "$APPLICATION_RUN" ]]; then test -f application-run.json; application=(--application-checkout "$GITHUB_WORKSPACE/application-source"); fi
+          python -B scripts/build_consumer_candidate.py "${application[@]}" --freeze-only --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --output "$RUNNER_TEMP/frozen-consumer"
+          if [[ -f application-run.json ]]; then cp application-run.json "$RUNNER_TEMP/frozen-consumer/application-run.json"; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: consumer-frozen-sources
@@ -160,6 +199,7 @@ jobs:
             ${{ runner.temp }}/frozen-consumer/frozen-sources.json
             ${{ runner.temp }}/frozen-consumer/runtime-seed.lock
             ${{ runner.temp }}/frozen-consumer/producer-inputs.json
+            ${{ runner.temp }}/frozen-consumer/application-run.json
             ${{ runner.temp }}/frozen-consumer/collection/collection.json
           if-no-files-found: error
 
@@ -174,6 +214,7 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUTF8: '1'
       GIT_TERMINAL_PROMPT: '0'
+      APPLICATION_RUN: ${{ inputs.application_run_id }}
       APPLICATION_SOURCE: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
     defaults:
       run:
@@ -181,7 +222,13 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: inputs.application_run_id != ''
+        with:
+          ref: ${{ inputs.source }}
+          path: application-source
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -245,7 +292,10 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then signing=(--mac-signing-identity=-); fi
           native=()
           if [[ "$EXPECTED_TARGET" == windows-aarch64 ]]; then native=(--native-prerequisites "$RUNNER_TEMP/consumer-native-prerequisites/native-prerequisites.json"); fi
-          python -B scripts/build_consumer_candidate.py --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --frozen-sources frozen-consumer/frozen-sources.json --runtime-lock frozen-consumer/runtime-seed.lock --output "$RUNNER_TEMP/native-consumer" "${signing[@]}" "${native[@]}"
+          application=()
+          if [[ -n "$APPLICATION_RUN" ]]; then test -f frozen-consumer/application-run.json; application=(--application-checkout "$GITHUB_WORKSPACE/application-source"); fi
+          python -B scripts/build_consumer_candidate.py "${application[@]}" --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --frozen-sources frozen-consumer/frozen-sources.json --runtime-lock frozen-consumer/runtime-seed.lock --output "$RUNNER_TEMP/native-consumer" "${signing[@]}" "${native[@]}"
+          if [[ -f frozen-consumer/application-run.json ]]; then cp frozen-consumer/application-run.json "$RUNNER_TEMP/native-consumer/application-run.json"; fi
       - name: Run actual Work first chat with all external networking disabled
         if: runner.os == 'Linux'
         run: |
@@ -288,6 +338,7 @@ jobs:
             ${{ runner.temp }}/native-consumer/linux-setup
             ${{ runner.temp }}/native-consumer/candidate.json
             ${{ runner.temp }}/native-consumer/producer-inputs.json
+            ${{ runner.temp }}/native-consumer/application-run.json
             ${{ runner.temp }}/native-consumer/collector-project/pyproject.toml
             ${{ runner.temp }}/native-consumer/collector-project/uv.lock
             ${{ runner.temp }}/native-consumer/collection/collection.json

@@ -6,6 +6,8 @@ import tomllib
 import os
 import subprocess
 import sys
+import zipfile
+import hashlib
 
 import pytest
 
@@ -85,3 +87,85 @@ def test_workflow_selects_only_requested_native_targets(tmp_path, target, expect
         rows = json.loads(output.read_text().split('=', 1)[1])['include']
         assert len(rows) == expected
         assert target == 'all' or rows[0]['target'] == target
+
+
+def application_fixture(tmp_path):
+    checkout = tmp_path/'application'; checkout.mkdir()
+    declaration = checkout/'amplifier_web/runtime_deps/pyproject.toml'
+    declaration.parent.mkdir(parents=True)
+    raw = b'[project]\nname="selected-worker"\nversion="1"\nrequires-python=">=3.13"\ndependencies=["selected-library==2"]\n[tool.uv]\nsources={}\n'
+    declaration.write_bytes(raw)
+    subprocess.run(['git', 'init', '-q', str(checkout)], check=True)
+    subprocess.run(['git', '-C', str(checkout), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(checkout), '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'Selected application'], check=True)
+    source = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
+    wheel = tmp_path/'selected.whl'
+    with zipfile.ZipFile(wheel, 'w') as z:
+        z.writestr('amplifier_web/runtime_deps/pyproject.toml', raw)
+    return checkout, source, SimpleNamespace(path=wheel, sha256=candidate.digest(wheel)), raw
+
+
+@pytest.mark.parametrize('change', ['none', 'source', 'dirty', 'wheel'])
+def test_application_declaration_binds_real_checkout_and_original_wheel(tmp_path, change):
+    checkout, source, wheel, raw = application_fixture(tmp_path)
+    if change == 'source': source = 'a'*40
+    if change == 'dirty': (checkout/'amplifier_web/runtime_deps/pyproject.toml').write_bytes(raw+b'# changed\n')
+    if change == 'wheel':
+        with zipfile.ZipFile(wheel.path, 'w') as z:
+            z.writestr('amplifier_web/runtime_deps/pyproject.toml', raw+b'# substituted\n')
+    if change == 'none':
+        assert candidate.application_manifest(wheel, source, checkout) == raw.decode()
+    else:
+        with pytest.raises(ValueError): candidate.application_manifest(wheel, source, checkout)
+
+
+def test_separate_application_never_inherits_producer_runtime_or_source_overrides(tmp_path, monkeypatch):
+    checkout, source, wheel, raw = application_fixture(tmp_path)
+    host = tmp_path/'host';host.mkdir();host_receipt(host)
+    output = tmp_path/'output';commands=[]
+    monkeypatch.setattr(candidate, 'application_wheel', lambda *a: wheel)
+    monkeypatch.setattr(candidate.shutil, 'which', lambda *a: sys.executable)
+    def run(command, **kwargs):
+        commands.append([str(x) for x in command])
+        if 'lock' in command: (output/'collector-project/uv.lock').write_text('version=1\n')
+    monkeypatch.setattr(candidate, 'run', run)
+    candidate.prepare_collection(distributions=tmp_path, host_resolution=host, source=source,
+                                 output=output, application_checkout=checkout)
+    manifest = tomllib.loads((output/'collector-project/pyproject.toml').read_text())
+    assert manifest['project']['dependencies'] == ['selected-library==2', 'amplifier-unified @ '+wheel.path.as_uri()]
+    assert '--source-overrides' not in commands[-1]
+    receipt = json.loads((output/'producer-inputs.json').read_text())
+    assert receipt['applicationSource'] == source
+    assert receipt['producerSource'] != source
+    assert receipt['workerDeclarationSha256'] == hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize('changed', [None, 'source', 'applicationSource', 'producerSource', 'appWheelSha256',
+                                   'hostGraphSha256', 'workerDeclarationSha256', 'runtimeLockSha256', 'collectedFrozenSourcesSha256'])
+def test_frozen_inputs_bind_distinct_app_producer_and_original_bytes(tmp_path, changed):
+    lock=tmp_path/'runtime-seed.lock';lock.write_bytes(b'original locked inputs')
+    frozen=tmp_path/'frozen-sources.json';frozen.write_bytes(b'[]')
+    wheel=SimpleNamespace(sha256='c'*64);source='a'*40;producer='b'*40;manifest='original worker'
+    receipt={'source':source,'applicationSource':source,'producerSource':producer,'appWheelSha256':wheel.sha256,
+             'hostGraphSha256':'d'*64,'workerDeclarationSha256':hashlib.sha256(manifest.encode()).hexdigest(),
+             'runtimeLockSha256':candidate.digest(lock),'collectedFrozenSourcesSha256':candidate.digest(frozen)}
+    if changed:receipt[changed]='substituted'
+    (tmp_path/'producer-inputs.json').write_text(json.dumps(receipt))
+    def verify():candidate.verify_frozen_inputs(frozen,lock,wheel=wheel,source=source,worker_manifest=manifest,producer=producer,host_graph_sha256='d'*64)
+    if changed:
+        with pytest.raises(ValueError,match='Frozen producer inputs'):verify()
+    else:verify()
+
+
+def test_native_workflow_keeps_app_and_producer_checkouts_separate():
+    import yaml
+    workflow=yaml.safe_load((Path(__file__).parents[1]/'.github/workflows/consumer-host-candidates.yml').read_text())
+    for name in ('freeze','native'):
+        steps=workflow['jobs'][name]['steps']
+        checkouts=[s['with'] for s in steps if s.get('uses','').startswith('actions/checkout')]
+        assert checkouts[0]['ref']=='${{ github.sha }}'
+        assert checkouts[1]['ref']=='${{ inputs.source }}'
+        assert checkouts[1]['path']=='application-source'
+        build=next(s['run'] for s in steps if 'scripts/build_consumer_candidate.py' in s.get('run',''))
+        assert 'if [[ -n "$APPLICATION_RUN" ]]; then test -f ' in build
+        assert '--application-checkout "$GITHUB_WORKSPACE/application-source"' in build
