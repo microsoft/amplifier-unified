@@ -17,6 +17,7 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX account and priva
 @pytest.fixture
 def value(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("AMPLIFIER_HOME", str(tmp_path / ".amplifier"))
     return {"schemaVersion": 1, "operation": "seed", "case": "mac-ordinary-ui",
             "privateDirectory": str(tmp_path / "private"), "expectedVersion": "0.136.3",
             "expectedRevision": "a" * 40, "connectionFile": str(tmp_path / "connection.json"),
@@ -35,8 +36,9 @@ def test_request_is_finite_and_cannot_select_install_or_replay(value, change):
 
 def operator(value, host, monkeypatch):
     binding = {"home": str(Path.home() / "app"), "workspace": str(Path.home() / "workspace"),
+               "shared": str(Path.home() / ".amplifier"), "kind": "script",
                "servicePath": str(Path.home() / "service.plist"), "serviceSha256": "b" * 64}
-    monkeypatch.setattr(proof, "service_binding", lambda: binding)
+    monkeypatch.setattr(proof, "installation_binding", lambda value: binding)
     op = proof.Operator(value, host=host)
     monkeypatch.setattr(op, "guard", lambda: {})
     return op
@@ -90,8 +92,8 @@ def test_listener_pin_is_checked_before_reading_control_credential(monkeypatch):
     connection = SimpleNamespace(connect=lambda: calls.append("connect"),
         sock=SimpleNamespace(getpeercert=lambda binary_form: b"different leaf"),
         close=lambda: calls.append("close"))
-    monkeypatch.setattr(proof.http.client, "HTTPSConnection", lambda *a, **kw: connection)
-    monkeypatch.setattr(proof, "read", lambda *a, **kw: pytest.fail("credential read before listener verification"))
+    monkeypatch.setattr(proof.api.http.client, "HTTPSConnection", lambda *a, **kw: connection)
+    monkeypatch.setattr(proof.api, "read", lambda *a, **kw: pytest.fail("credential read before listener verification"))
     with pytest.raises(ValueError, match="certificate"):
         host.http("GET", "/api/health")
     assert calls == ["connect", "close"]
@@ -100,10 +102,11 @@ def test_listener_pin_is_checked_before_reading_control_credential(monkeypatch):
 def completed():
     return {"id": "owned", "collaborationGeneration": {"id": "g", "inputIds": ["new-input"],
         "terminal": True, "completed": True}, "messages": [{"role": "assistant", "text": "MAC-AFTER-1234", "generationId": "g"}],
-        "execution": {"nodes": [{"id": "call", "kind": "llm", "generationId": "g"}], "turns": []}}
+        "execution": {"nodes": [{"id": "call", "kind": "llm", "generationId": "g",
+                                  "provider": "openai", "model": proof.MODEL}], "turns": []}}
 
 
-@pytest.mark.parametrize("change", ["wrong-input", "incomplete", "old-response", "wrong-text", "no-provider"])
+@pytest.mark.parametrize("change", ["wrong-input", "incomplete", "old-response", "wrong-text", "no-provider", "no-model-identity"])
 def test_terminal_proof_requires_this_input_actual_response_and_provider_call(change):
     row = completed()
     if change == "wrong-input":
@@ -114,8 +117,10 @@ def test_terminal_proof_requires_this_input_actual_response_and_provider_call(ch
         row["messages"][0]["generationId"] = "earlier"
     elif change == "wrong-text":
         row["messages"][0]["text"] = "Other response"
-    else:
+    elif change == "no-provider":
         row["execution"]["nodes"] = []
+    else:
+        row["execution"]["nodes"][0].pop("model")
     with pytest.raises(ValueError):
         proof.turn_proof(row, "new-input", "MAC-AFTER-1234")
 
@@ -125,6 +130,7 @@ def test_terminal_proof_labels_real_inference_and_exact_input():
     assert result["terminal"] == "completed" and result["providerRequestCount"] == 1
     assert result["completedGenerations"] == 1 and result["inputId"] == "new-input"
     assert result["endpoint"] == "https://api.openai.com/v1"
+    assert result["provider"] == "openai" and result["model"] == proof.MODEL
 
 
 @pytest.mark.parametrize("change", ["history", "stop", "held", "model", "identity"])
@@ -228,3 +234,41 @@ def test_actual_seed_payloads_validate_against_service_actions(value, monkeypatc
     assert op.run()["ok"]
     assert actions == ["providers.save", "session.create", "session.naming", "conversation.stop", "conversation.send"]
     assert op.ledger["sessionId"] == actual
+
+
+@pytest.mark.parametrize("state", ["stopped", "not configured", "running"])
+def test_fresh_observe_before_seed_reports_actual_readiness_without_a_ledger(value, monkeypatch, state):
+    from amplifier_web import deployment_service, installation_health
+    value.update(operation="observe", installationRoot=str(Path.home() / "Amplifier"))
+    monkeypatch.setattr(proof, "installation_binding", lambda value: {"home": str(Path.home() / "app"), "kind": "consumer"})
+    monkeypatch.setattr(installation_health, "service_state", lambda home: state)
+    monkeypatch.setattr(deployment_service, "managed", lambda home: True)
+    monkeypatch.setattr(proof, "Host", lambda home: SimpleNamespace(home=home))
+    monkeypatch.setattr(proof, "authenticated_health", lambda host, value: {
+        "version": "0.137.7", "revision": "b" * 40, "dataIdentity": "actual"})
+    result = proof.observe_unseeded(value)
+    assert result["initialized"] is False and result["continuity"] is None and result["consumer"] is True
+    assert result["authenticated"] is (state == "running")
+    assert result["serviceReady"] is (state == "running")
+    assert result["version"] == ("0.137.7" if state == "running" else None)
+    assert not Path(value["privateDirectory"]).exists()
+
+
+def test_initialize_requires_completed_consumer_and_keeps_its_shared_root(value, monkeypatch):
+    value["operation"] = "initialize"
+    root = Path.home() / "Amplifier"
+    binding = {"home": str(root / "app"), "workspace": str(root / "workspace"),
+               "shared": str(root / "shared"), "kind": "consumer", "root": str(root)}
+    monkeypatch.setattr(proof, "installation_binding", lambda value: binding)
+    op = proof.Operator(value, host=SimpleNamespace())
+    assert op.ledger["binding"] == binding
+    assert os.environ["AMPLIFIER_HOME"] == str(root / "shared")
+    assert Path.home() != root
+
+
+def test_initialize_never_labels_a_legacy_script_installation_fresh(value, monkeypatch):
+    value["operation"] = "initialize"
+    monkeypatch.setattr(proof, "installation_binding", lambda value: {"kind": "script"})
+    with pytest.raises(ValueError, match="completed fresh"):
+        proof.Operator(value, host=SimpleNamespace())
+    assert not (Path(value["privateDirectory"]) / "consumer-macos-ui-state.json").exists()

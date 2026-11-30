@@ -4,69 +4,84 @@ Read one JSON request on stdin. The GUI owner installs and starts Amplifier;
 this helper never installs it, changes its service, or substitutes inference.
 The stop-baseline phase alone asks the original service owner to stop.
 Run with an installed app's Python and AMPLIFIER_CONSUMER_UI_DISPOSABLE=1.
+
+GUI fixture interface (all stdout is one bounded JSON result):
+
+* Every request has schemaVersion: 1, operation, case (lowercase identifier),
+  privateDirectory (private folder inside the real account HOME),
+  expectedVersion and expectedRevision (exact 40-character commit).
+* seed/initialize also require connectionFile and nonce; chat requires a new
+  nonce. Nonces contain 8..80 uppercase letters, digits or hyphens.
+* connectionFile is an owner-only JSON file containing exactly apiKey, baseUrl
+  (https://api.openai.com/v1) and model (gpt-6.2-sol). Its contents never enter
+  the proof ledger or stdout. The GUI owner removes this temporary file.
+* installationRoot may name the exact completed Setup result. Supply it for
+  fresh readiness before service registration. The canonical installation
+  reader validates the record, launcher, bootstrap and saved writable paths.
+
+Fresh: real Setup UI -> ordinary service start -> observe -> initialize ->
+observe -> chat with another nonce -> cleanup. observe may run before start:
+it then reports serviceReady:false, authenticated:false and continuity:null;
+it never fabricates a saved chat or a readiness pass. initialize is the normal
+seed operation restricted to a completed consumer installation.
+
+Install-over: real pinned install.sh in normal HOME -> seed -> stop-baseline ->
+real Setup UI -> explicit ordinary service start -> observe -> chat -> cleanup.
+stop-baseline reports automaticDrain:false. Both seed operations obtain one
+real reply, Stop the chat, and queue one held input. chat verifies that history,
+Stop, selection and the held input survived, then sends only its new nonce.
+
+seed/initialize/chat return chat.terminal, provider, model, providerRequestCount,
+completedGenerations, sessionId, inputId, generationId, nonce and assistantText.
+Provider/model come from the actual completed call's accounting. continuity
+contains saved identity, TLS, history, Stop, input and selection witnesses.
+
+Interpreter lookup is from the installation, never PATH or a source checkout.
+For legacy uv, read this account's generated launch-agent ProgramArguments:
+use the interpreter of a '-m amplifier_web' command, or resolve the named
+amplifier-unified entry point and read its generated Python shebang (including
+the uv shell wrapper's exec line when present). Do not guess uv's tool folder.
+For consumer Setup, read the completed result root/consumer-installation.json:
+the interpreter is <bootstrap>/bin/python3.13. Keep both this file and its
+consumer_api_model.py companion together when invoking that interpreter.
+
+cleanup archives only this case's chat and removes only its temporary provider.
+It retains proof and returns a teardown description; it does not uninstall or
+delete data. After proof capture, the GUI owner can remove the exact still-bound
+service through the installation's normal 'service uninstall'. No product-owned
+POSIX trust-removal action exists here: dispose the assigned guest/account via
+its original lifecycle owner. Never remove trust by certificate display name.
+
+An uncertain action is never replayed. Reopening the same case observes its
+original command ID and receipt; a saved command with no receipt stays fenced.
 """
 from __future__ import annotations
 
-import hashlib
-import http.client
+import importlib.util
 import json
 import os
 from pathlib import Path
 import plistlib
 import re
-import sqlite3
-import ssl
-import stat
 import sys
 import time
 import uuid
-from contextlib import closing
 
-OPERATIONS = {"seed", "observe", "chat", "stop-baseline", "cleanup"}
-MODEL = "gpt-6.2-sol"
-ENDPOINT = "https://api.openai.com/v1"
+# Resolve only the companion fixture, even when installed Python uses -I.
+_API_SPEC = importlib.util.spec_from_file_location("consumer_api_model", Path(__file__).with_name("consumer_api_model.py"))
+api = importlib.util.module_from_spec(_API_SPEC)
+_API_SPEC.loader.exec_module(api)
+MODEL, ENDPOINT, LIMIT = api.MODEL, api.ENDPOINT, api.LIMIT
+Host, accepted, digest, read, write, turn_proof = api.Host, api.accepted, api.digest, api.read, api.write, api.turn_proof
+
+OPERATIONS = {"initialize", "seed", "observe", "chat", "stop-baseline", "cleanup"}
 LABEL = "com.microsoft.amplifier-unified"
-LIMIT = 8 * 1024 * 1024
-
-
-def digest(value):
-    raw = value if isinstance(value, bytes) else json.dumps(value, sort_keys=True, separators=(",", ":"),
-                                                          ensure_ascii=False).encode()
-    return hashlib.sha256(raw).hexdigest()
-
-
-def read(path, *, secret=False):
-    path = Path(path)
-    info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
-            or info.st_size > LIMIT or info.st_mode & (0o077 if secret else 0o022)):
-        raise ValueError("An owned proof or identity file is not private and ordinary.")
-    raw = path.read_bytes()
-    after = path.lstat()
-    if any(getattr(info, key) != getattr(after, key) for key in
-           ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")):
-        raise ValueError("A proof or identity file changed while being read.")
-    return raw
-
-
-def write(path, value):
-    raw = json.dumps(value, sort_keys=True, indent=2).encode() + b"\n"
-    temporary = path.with_name(path.name + "." + uuid.uuid4().hex)
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(raw)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def request(value):
     required = {"schemaVersion", "operation", "case", "privateDirectory", "expectedVersion", "expectedRevision"}
     if (not isinstance(value, dict) or not required <= value.keys()
-            or value.keys() - required - {"connectionFile", "nonce"}
+            or value.keys() - required - {"connectionFile", "nonce", "installationRoot"}
             or type(value["schemaVersion"]) is not int or value["schemaVersion"] != 1
             or value["operation"] not in OPERATIONS
             or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", value["case"])
@@ -76,10 +91,14 @@ def request(value):
     path = Path(value["privateDirectory"])
     if not path.is_absolute() or path != path.resolve() or not path.is_relative_to(Path.home()):
         raise ValueError("Proof files must use an ordinary folder in the disposable account.")
-    if value["operation"] == "seed" and "connectionFile" not in value:
+    if value["operation"] in {"initialize", "seed"} and "connectionFile" not in value:
         raise ValueError("Seed requires a private connection file.")
-    if value["operation"] in {"seed", "chat"} and not re.fullmatch(r"[A-Z0-9-]{8,80}", value.get("nonce", "")):
+    if value["operation"] in {"initialize", "seed", "chat"} and not re.fullmatch(r"[A-Z0-9-]{8,80}", value.get("nonce", "")):
         raise ValueError("A short distinct verification nonce is required.")
+    if "installationRoot" in value:
+        root = Path(value["installationRoot"])
+        if not root.is_absolute() or root != root.resolve() or not root.is_relative_to(Path.home()):
+            raise ValueError("The selected installation must belong to the disposable account.")
     return value
 
 
@@ -105,86 +124,74 @@ def service_binding():
             "serviceSha256": digest(raw)}
 
 
-class Host:
-    def __init__(self, home):
-        self.home = Path(home)
-        from amplifier_web.deployment import load_server_config
-        self.port = load_server_config(self.home)["port"]
-        certificate = read(self.home / "config/tls/leaf.crt")
-        self.leaf = digest(ssl.PEM_cert_to_DER_cert(certificate.decode()))
-        self.context = ssl.create_default_context(cafile=str(self.home / "config/tls/ca.crt"))
-
-    def http(self, method, path, payload=None):
-        connection = http.client.HTTPSConnection("localhost", self.port, context=self.context, timeout=120)
-        try:
-            # Authenticate this exact local listener before reading/sending a credential.
-            connection.connect()
-            if digest(connection.sock.getpeercert(binary_form=True)) != self.leaf:
-                raise ValueError("The local listener changed its certificate.")
-            token = read(self.home / "config/auth/control-token", secret=True).decode().strip()
-            connection.request(method, path, json.dumps(payload) if payload is not None else None,
-                {"Authorization": "Bearer " + token, "Content-Type": "application/json",
-                 "X-Amplifier-State-Transport": "delta-v1"})
-            response = connection.getresponse()
-            raw = response.read(LIMIT + 1)
-            if response.status != 200 or len(raw) > LIMIT:
-                raise RuntimeError("The app did not return a bounded successful response.")
-            return json.loads(raw)
-        finally:
-            connection.close()
-
-    def database(self):
-        path = self.home / "app.sqlite3"
-        # SQLite reads only; all effects below use the app's actions.
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("The owned app database is unavailable.")
-        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
-        db.execute("PRAGMA query_only=ON")
-        deadline = time.monotonic() + 10
-        db.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
-        return db
-
-    def command(self, identity):
-        with closing(self.database()) as db:
-            row = db.execute("SELECT receipt FROM commands WHERE id=?", (identity,)).fetchone()
-            # Presence without a receipt is deliberately different from absence.
-            return (True, json.loads(row[0]) if row[0] else None) if row else (False, None)
-
-    def archived(self, identity):
-        from amplifier_web.cold_display import load
-        with closing(self.database()) as db:
-            row = db.execute("SELECT value FROM state_records WHERE kind='global' AND id='conversationOrganization'").fetchone()
-            value = json.loads(row[0]) if row else {}
-            if "$resource" in value:
-                value = load(db, value)
-            if value.get("present") is True:
-                value = value["value"]
-            return identity in value.get("archived", {})
-
-    def session(self, identity):
-        from amplifier_web.cold_display import load
-        from amplifier_web.session_projection import hydrate
-        with closing(self.database()) as db:
-            row = db.execute("SELECT value FROM state_records WHERE kind='session' AND id=?", (identity,)).fetchone()
-            if row is None:
-                return None
-            value = json.loads(row[0])
-            if "$resource" in value:
-                value = load(db, value)
-            if value.get("present") is True:
-                value = value["value"]
-            state = {"sessions": [value]}
-            hydrate(self.home, state, db)
-            value = state["sessions"][0]
-            return {key: value.get(key) for key in ("id", "title", "workspace", "runtimeSessionId", "nativeProject",
-                "selection", "nextMessage", "nextMessageRevision", "interruptionRevision", "queuedMessages",
-                "collaborationGeneration", "generations", "messages", "execution", "archivedAt", "status")}
+def installation_binding(value):
+    """Resolve fresh setup's explicit result or the existing service, never cwd/PATH."""
+    root = Path(value["installationRoot"]) if value.get("installationRoot") else None
+    service = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
+    bound = service_binding() if service.exists() else None
+    if root is None and bound is None:
+        raise ValueError("Pass installationRoot from the completed Setup result before background startup.")
+    if root is not None:
+        from amplifier_web import consumer_installation as setup
+        home = setup.installation_home(root)
+    else:
+        home = Path(bound["home"])
+    if (home / "config/consumer-installation.json").exists():
+        from amplifier_web import consumer_installation as setup
+        record = setup.record(home)
+        if root is not None and Path(record["root"]) != root:
+            raise ValueError("Setup's selected root differs from the completed installation.")
+        root = Path(record["root"])
+        paths = setup.paths(root, record)
+        if not record["target"].startswith("darwin-") or any(
+                not p.is_relative_to(Path.home()) for p in [root, *paths.values()]):
+            raise ValueError("The completed installation does not belong to this Mac account.")
+        if bound is not None and Path(bound["home"]) != home:
+            raise ValueError("The service and the completed installation name different data.")
+        return {**(bound or {"servicePath": None, "serviceSha256": None}),
+                **{key: str(path) for key, path in paths.items()}, "root": str(root), "kind": "consumer",
+                "python": str(Path(record["bootstrap"]) / "bin/python3.13")}
+    if root is not None:
+        raise ValueError("Setup has no completed consumer installation yet.")
+    return {**bound, "kind": "script", "shared": str(Path.home() / ".amplifier")}
 
 
-def accepted(receipt):
-    if not isinstance(receipt, dict) or receipt.get("accepted") is not True:
-        raise RuntimeError("The original action has no accepted receipt; inspect it without replay.")
-    return receipt
+def use_bound_shared_home(binding):
+    # A reader helper must use the same canonical transcript root as this host.
+    # Fresh consumer installs intentionally use their own shared folder; a
+    # migrated script installation keeps its saved original shared folder.
+    os.environ["AMPLIFIER_HOME"] = binding["shared"]
+
+
+def authenticated_health(host, value):
+    health = host.http("GET", "/api/health")
+    from amplifier_web.auth import data_identity
+    if (health.get("ok") is not True or health.get("app") != "amplifier-unified"
+            or health.get("version") != value["expectedVersion"]
+            or health.get("revision") != value["expectedRevision"]
+            or health.get("dataIdentity") != data_identity(host.home)):
+        raise ValueError("The authenticated app does not match the expected installation.")
+    state = host.http("GET", "/api/state")
+    updates = state.get("updates") or {}
+    if (any(updates.get(k) for k in ("pendingApp", "pendingRelease", "pendingRestart"))
+            or updates.get("phase") in {"checking", "staging", "installing", "activating", "restarting"}
+            or (updates.get("drain") or {}).get("phase") in {"waiting", "draining", "replacing"}):
+        raise ValueError("An ordinary update still owns the app; observe after it settles.")
+    return {key: health.get(key) for key in ("version", "revision", "instanceId", "dataIdentity")}
+
+
+def observe_unseeded(value):
+    """Read actual installation readiness without creating an owned chat ledger."""
+    from amplifier_web import deployment_service, installation_health
+    bound = installation_binding(value)
+    home = Path(bound["home"])
+    state = installation_health.service_state(home)
+    result = {"ok": True, "initialized": False, "authenticated": False, "consumer": bound["kind"] == "consumer",
+              "status": state, "serviceReady": False, "version": None, "revision": None, "continuity": None}
+    if state == "running":
+        result.update(authenticated_health(Host(home), value), authenticated=True,
+                      serviceReady=deployment_service.managed(home))
+    return result
 
 
 class Operator:
@@ -201,34 +208,24 @@ class Operator:
             if self.ledger.get("case") != value["case"] or self.ledger.get("account") != str(Path.home()):
                 raise ValueError("This proof belongs to another case or account.")
         else:
-            if value["operation"] != "seed":
+            if value["operation"] not in {"seed", "initialize"}:
                 raise ValueError("Read the existing seed proof before continuing.")
-            binding = service_binding()
+            binding = installation_binding(value)
+            if value["operation"] == "initialize" and binding["kind"] != "consumer":
+                raise ValueError("Initialize needs the completed fresh consumer installation.")
             self.ledger = {"schemaVersion": 1, "case": value["case"], "account": str(Path.home()),
                 "binding": binding, "sessionId": str(uuid.uuid5(uuid.NAMESPACE_URL, "consumer-macos:" + value["case"])),
                 "providerId": "consumer-ui-" + value["case"], "actions": {}}
             self.save()
         self.home = Path(self.ledger["binding"]["home"])
+        use_bound_shared_home(self.ledger["binding"])
         self.host = host or Host(self.home)
 
     def save(self):
         write(self.path, self.ledger)
 
     def guard(self):
-        health = self.host.http("GET", "/api/health")
-        from amplifier_web.auth import data_identity
-        if (health.get("ok") is not True or health.get("app") != "amplifier-unified"
-                or health.get("version") != self.request["expectedVersion"]
-                or health.get("revision") != self.request["expectedRevision"]
-                or health.get("dataIdentity") != data_identity(self.home)):
-            raise ValueError("The authenticated app does not match the expected installation.")
-        state = self.host.http("GET", "/api/state")
-        updates = state.get("updates") or {}
-        if (any(updates.get(k) for k in ("pendingApp", "pendingRelease", "pendingRestart"))
-                or updates.get("phase") in {"checking", "staging", "installing", "activating", "restarting"}
-                or (updates.get("drain") or {}).get("phase") in {"waiting", "draining", "replacing"}):
-            raise ValueError("An ordinary update still owns the app; observe after it settles.")
-        return {key: health.get(key) for key in ("version", "revision", "instanceId", "dataIdentity")}
+        return authenticated_health(self.host, self.request)
 
     def action(self, step, name, args):
         identity = "consumer-macos-" + self.ledger["case"] + "-" + step
@@ -328,7 +325,7 @@ class Operator:
                     "serviceReady": False, "status": state, "version": None, "revision": None,
                     "continuity": self.continuity(), "actions": self.ledger["actions"]}
         health = self.guard()
-        if operation == "seed":
+        if operation in {"seed", "initialize"}:
             if "baseline" in self.ledger:
                 return {"ok": True, "outcome": "existing seed observed", "continuity": self.continuity()}
             connection = json.loads(read(self.request["connectionFile"], secret=True))
@@ -369,7 +366,8 @@ class Operator:
                 "serviceReady": deployment_service.managed(self.home) and installation_health.service_state(self.home) == "running",
                 "continuity": now, "actions": self.ledger["actions"]}
         if operation == "stop-baseline":
-            if service_binding() != self.ledger["binding"] or self.ledger.get("baselineStop"):
+            if (self.ledger["binding"]["kind"] != "script"
+                    or installation_binding(self.request) != self.ledger["binding"] or self.ledger.get("baselineStop")):
                 raise ValueError("The legacy service was changed or its original stop already needs inspection.")
             self.ledger["baselineStop"] = "submitting"
             self.save()
@@ -394,28 +392,11 @@ class Operator:
         self.action("remove-provider", "providers.remove", {"id": self.ledger["providerId"], "scope": "global"})
         return {"ok": True, "archived": self.host.archived(row["id"]),
                 "sessionId": row["id"], "privateEvidenceRetained": True,
-                "installationRemoval": "owned disposable account lifecycle remains with GUI fixture"}
-
-
-def turn_proof(row, identity, nonce):
-    generation = row.get("collaborationGeneration") or {}
-    if (not generation.get("terminal") or generation.get("completed") is not True
-            or identity not in generation.get("inputIds", [])):
-        raise ValueError("No completed generation belongs to the original input.")
-    replies = [item.get("text", "").strip() for item in row.get("messages") or []
-               if item.get("role") == "assistant" and item.get("generationId") == generation.get("id")]
-    nodes = (row.get("execution") or {}).get("nodes") or {}
-    if isinstance(nodes, dict):
-        nodes = list(nodes.values())
-    turns = {item["id"] for item in (row.get("execution") or {}).get("turns", []) if item.get("inputId") == identity}
-    calls = [item for item in nodes if item.get("kind") == "llm" and (
-        item.get("generationId") == generation.get("id") or item.get("admissionInputId") == identity
-        or item.get("turnId") in turns)]
-    if nonce not in replies or not calls:
-        raise ValueError("The completed turn lacks an exact real model response and provider-call evidence.")
-    return {"terminal": "completed", "inference": "live OpenAI API", "endpoint": ENDPOINT,
-        "providerRequestCount": len(calls), "completedGenerations": 1, "sessionId": row["id"],
-        "inputId": identity, "generationId": generation["id"], "nonce": nonce, "assistantText": nonce}
+                "installationRemoval": "owned disposable account lifecycle remains with GUI fixture",
+                "teardown": {"automaticDeletion": False,
+                    "service": "Use this installation's amplifier-unified --data-dir <home> service uninstall after proof capture.",
+                    "trust": "No product-owned POSIX trust removal action is available; dispose the assigned test guest/account through its original owner.",
+                    "files": "No recursive data deletion is performed by this helper. Retain proof, then destroy only the assigned disposable guest/account."}}
 
 
 def main():
@@ -423,14 +404,13 @@ def main():
     if (sys.platform != "darwin" or os.environ.get("AMPLIFIER_CONSUMER_UI_DISPOSABLE") != "1"
             or Path.home() != Path(pwd.getpwuid(os.getuid()).pw_dir)):
         raise ValueError("Run only in the assigned disposable Mac desktop account with its normal HOME.")
-    if Path(os.environ.get("AMPLIFIER_HOME", Path.home() / ".amplifier")) != Path.home() / ".amplifier":
-        raise ValueError("The prior script installation must keep this account's normal shared home.")
     value = request(json.loads(sys.stdin.buffer.read(65537)))
     from filelock import FileLock
     directory = Path(value["privateDirectory"])
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     with FileLock(directory / ".consumer-macos-ui.lock", timeout=0, mode=0o600):
-        result = Operator(value).run()
+        result = (observe_unseeded(value) if value["operation"] == "observe"
+                  and not (directory / "consumer-macos-ui-state.json").exists() else Operator(value).run())
     print(json.dumps({"schemaVersion": 1, "operation": value["operation"], **result}, sort_keys=True))
 
 
