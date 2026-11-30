@@ -91,7 +91,7 @@ def run(args):
     try:
         from consumer_wsl_boot import main
         return main(args.output, args.host_artifact, args.startup_lifecycle, args.legacy_version,
-                    connection, args.legacy_revision)
+                    connection, args.legacy_revision, args.baseline_artifact)
     finally:
         if connection is not None:
             cleanup()
@@ -102,6 +102,7 @@ if __name__ == "__main__":
     parser.add_argument("--cleanup", action="store_true")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--host-artifact", type=Path)
+    parser.add_argument("--baseline-artifact", type=Path)
     parser.add_argument("--startup-lifecycle", action="store_true")
     parser.add_argument("--legacy-version")
     parser.add_argument("--legacy-revision")

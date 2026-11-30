@@ -7,6 +7,22 @@ on:
         description: Optional exact Linux x64 candidate run containing the canonical .run installer
         type: string
         required: false
+      baseline_run_id:
+        description: Optional successful original attempt-1 Linux x64 baseline run for sealed update and rollback
+        type: string
+        required: false
+      baseline_source:
+        description: Exact baseline producer and payload revision (required with baseline_run_id)
+        type: string
+        required: false
+      baseline_artifact_id:
+        description: Exact original consumer-host-linux-x86_64 artifact ID
+        type: string
+        required: false
+      baseline_artifact_sha256:
+        description: Exact SHA256 of that original GitHub artifact ZIP
+        type: string
+        required: false
       legacy_version:
         description: Exact public bash-installer baseline for migration in the same owned WSL account
         type: string
@@ -49,11 +65,22 @@ jobs:
           path: ${{ runner.temp }}/wsl-host-input
           run-id: ${{ inputs.host_run_id }}
           github-token: ${{ github.token }}
+      - name: Verify and acquire the exact original sealed update baseline
+        if: inputs.baseline_run_id != '' || inputs.baseline_source != '' || inputs.baseline_artifact_id != '' || inputs.baseline_artifact_sha256 != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
+          BASELINE_SOURCE: ${{ inputs.baseline_source }}
+          BASELINE_ARTIFACT_ID: ${{ inputs.baseline_artifact_id }}
+          BASELINE_ARTIFACT_SHA256: ${{ inputs.baseline_artifact_sha256 }}
+        run: python -B tests/fixtures/consumer_wsl_update.py --output (Join-Path $env:RUNNER_TEMP 'wsl-update-baseline')
       - name: Import one task distro, boot, and verify localhost TLS across its restart
         shell: pwsh
         env:
           AMPLIFIER_CONSUMER_WSL_TRIAL: hosted-disposable
           HOST_RUN_ID: ${{ inputs.host_run_id }}
+          BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
           STARTUP_LIFECYCLE: ${{ inputs.startup_lifecycle }}
           LEGACY_VERSION: ${{ inputs.legacy_version }}
           LEGACY_REVISION: ${{ inputs.legacy_revision }}
@@ -62,6 +89,7 @@ jobs:
         run: |
           $extra = @()
           if ($env:HOST_RUN_ID) { $extra = @('--host-artifact', (Join-Path $env:RUNNER_TEMP 'wsl-host-input')) }
+          if ($env:BASELINE_RUN_ID) { $extra += @('--baseline-artifact', (Join-Path $env:RUNNER_TEMP 'wsl-update-baseline')) }
           if ($env:STARTUP_LIFECYCLE -eq 'true') { $extra += @('--startup-lifecycle') }
           if ($env:HOST_RUN_ID -and $env:LEGACY_VERSION) { $extra += @('--legacy-version', $env:LEGACY_VERSION) }
           if ($env:LEGACY_REVISION) { $extra += @('--legacy-revision', $env:LEGACY_REVISION) }

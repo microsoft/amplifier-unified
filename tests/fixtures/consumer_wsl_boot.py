@@ -46,13 +46,18 @@ def registered_names(result):
 
 
 def main(output, host_artifact=None, startup_lifecycle=False, legacy_version=None,
-         api_connection=None, legacy_revision=None):
+         api_connection=None, legacy_revision=None, baseline_artifact=None):
     if (sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
             or os.environ.get("AMPLIFIER_CONSUMER_WSL_TRIAL") != "hosted-disposable"):
         raise RuntimeError("Use the explicitly opted-in disposable hosted Windows runner")
     if api_connection is not None and host_artifact is None:
         raise ValueError("A real API proof needs the exact selected consumer host artifact")
+    if baseline_artifact is not None:
+        from consumer_wsl_update import baseline, payload
+        if host_artifact is None:
+            raise ValueError("A sealed update baseline needs the exact newer host artifact")
+        baseline(baseline_artifact, payload(host_artifact))  # Before any distro effect.
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     work = Path(tempfile.mkdtemp(prefix="amplifier-wsl-", dir=Path(tempfile.gettempdir()).resolve()))
@@ -176,7 +181,7 @@ server.serve_forever()
             report["host"] = qualify(artifact=host_artifact, output=output, distro=distro,
                                      command=command, linux=linux, python=python, decoded=decoded,
                                      legacy_version=legacy_version, api_connection=api_connection,
-                                     legacy_revision=legacy_revision)
+                                     legacy_revision=legacy_revision, baseline_artifact=baseline_artifact)
         if startup_lifecycle:
             from consumer_wsl_startup import qualify as qualify_startup
             report["startup"] = qualify_startup(output=output, distro=distro, command=command,
@@ -227,6 +232,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--host-artifact", type=Path, help="Exact Linux x64 candidate artifact containing linux-setup/*.run")
+    parser.add_argument("--baseline-artifact", type=Path, help="Verified original older Linux x64 artifact for sealed update and rollback")
     parser.add_argument("--startup-lifecycle", action="store_true", help="Replay the production sign-in task with a synthetic keeper in the owned distro")
     parser.add_argument("--legacy-version", help="Also qualify migration from this exact published bash-install version")
     parser.add_argument("--api-connection", type=Path,
@@ -234,4 +240,4 @@ if __name__ == "__main__":
     parser.add_argument("--legacy-revision", help="Exact published baseline revision required with API migration proof")
     args = parser.parse_args()
     raise SystemExit(main(args.output, args.host_artifact, args.startup_lifecycle, args.legacy_version,
-                         args.api_connection, args.legacy_revision))
+                         args.api_connection, args.legacy_revision, args.baseline_artifact))

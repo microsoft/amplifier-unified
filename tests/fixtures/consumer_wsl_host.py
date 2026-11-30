@@ -16,7 +16,7 @@ import uuid
 
 
 def qualify(*, artifact, output, distro, command, linux, python, decoded, legacy_version=None,
-            api_connection=None, legacy_revision=None):
+            api_connection=None, legacy_revision=None, baseline_artifact=None):
     artifact = Path(artifact).resolve()
     receipt = json.loads((artifact / "linux-setup/linux-installer.json").read_bytes())
     name = receipt["installer"]
@@ -111,6 +111,10 @@ with p.open('w') as stream: c.write(stream)
         linux(["useradd", "--create-home", "--user-group", "--uid", str(uid), "--shell", "/bin/bash", user], "host-create-user")
         linux(["loginctl", "enable-linger", user], "host-user-linger")
         linux(["systemctl", "start", f"user@{uid}.service"], "host-user-manager")
+        if baseline_artifact is not None:
+            from consumer_wsl_update import qualify as qualify_update
+            report["sealedUpdate"] = qualify_update(baseline_artifact=baseline_artifact, artifact=artifact,
+                receipt=receipt, home=home, user=user, linux=linux, decoded=decoded, output=output)
         if api_connection is not None or legacy_version:
             python("from pathlib import Path; import os; " +
                    f"p=Path({resource_file!r}); p.write_text({json.dumps(resource)!r}); " +
@@ -231,6 +235,8 @@ with p.open('w') as stream: c.write(stream)
         raise
     finally:
         report["limits"] = ["Actual Linux installer and systemd user host inside a hosted WSL2 distro.",
+                            ("Separate sealed update/rollback uses exact local payload selection; no public discovery or service replacement success is claimed."
+                             if baseline_artifact is not None else "No older sealed payload was supplied; update activation was not tested."),
                             "Work first chat has real runtime/provider code with synthetic loopback inference and no external network.",
                             ("Separate online phases record actual configured API replies and retained chat continuity."
                              if api_connection is not None else "No live API model request; no private connection file was supplied."),

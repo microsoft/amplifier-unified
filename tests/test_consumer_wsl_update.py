@@ -1,0 +1,174 @@
+"""Exact original baseline identity is required before owned WSL update effects."""
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import zipfile
+
+import pytest
+
+spec = importlib.util.spec_from_file_location("consumer_wsl_update",
+    Path(__file__).parent / "fixtures/consumer_wsl_update.py")
+fixture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixture)
+
+
+def originals():
+    manifest = json.dumps({"source": "a" * 40, "version": "0.134.2", "target": fixture.TARGET}).encode()
+    inner = io.BytesIO()
+    with zipfile.ZipFile(inner, "w") as archive:
+        archive.writestr("bundle.json", manifest)
+    candidate = {"revision": "a" * 40, "version": "0.134.2", "target": fixture.TARGET,
+                 "sha256": hashlib.sha256(inner.getvalue()).hexdigest(),
+                 "manifestSha256": hashlib.sha256(manifest).hexdigest()}
+    outer = io.BytesIO()
+    stem = "archive/amplifier-unified-0.134.2-" + fixture.TARGET
+    with zipfile.ZipFile(outer, "w") as archive:
+        archive.writestr("candidate.json", json.dumps(candidate))
+        archive.writestr(stem + ".zip", inner.getvalue())
+        archive.writestr(stem + ".manifest.json", manifest)
+    selection = {"run": "123", "source": "a" * 40, "artifact": "456",
+                 "sha256": hashlib.sha256(outer.getvalue()).hexdigest()}
+    run = {"id": 123, "run_attempt": 1, "head_sha": "a" * 40, "status": "completed",
+           "conclusion": "success", "repository": {"full_name": fixture.REPOSITORY},
+           "path": ".github/workflows/consumer-host-candidates.yml"}
+    artifact = {"id": 456, "expired": False, "name": "consumer-host-" + fixture.TARGET,
+                "digest": "sha256:" + selection["sha256"], "workflow_run": {"id": 123, "head_sha": "a" * 40}}
+    return selection, run, artifact, outer.getvalue(), candidate
+
+
+def transport(monkeypatch, run, artifact, content):
+    def api(args):
+        return json.dumps(run if args[-1].endswith("runs/123") else artifact).encode()
+    def download(args, *, stdout, check):
+        assert args[-1].endswith("/artifacts/456/zip") and check
+        stdout.write(content)
+    monkeypatch.setattr(fixture.subprocess, "check_output", api)
+    monkeypatch.setattr(fixture.subprocess, "run", download)
+
+
+def test_exact_original_download_binds_inner_payload_and_removes_redundant_zip(tmp_path, monkeypatch):
+    selection, run, artifact, content, candidate = originals()
+    transport(monkeypatch, run, artifact, content)
+    folder = tmp_path / "baseline"
+    fixture.acquire(folder, selection)
+    assert not (folder / "original-artifact.zip").exists()
+    observed = fixture.baseline(folder, {"revision": "b" * 40, "version": "0.138.0"})
+    assert observed["sha256"] == candidate["sha256"]
+    assert observed["revision"] == selection["source"]
+    assert json.loads((folder / "original-baseline.json").read_bytes())["selection"] == selection
+
+
+@pytest.mark.parametrize("field,value", [("run_attempt", 2), ("head_sha", "b" * 40),
+    ("status", "in_progress"), ("conclusion", "failure"), ("path", ".github/workflows/other.yml")])
+def test_wrong_original_run_refused_before_download(tmp_path, monkeypatch, field, value):
+    selection, run, artifact, content, _ = originals()
+    run[field] = value
+    transport(monkeypatch, run, artifact, content)
+    monkeypatch.setattr(fixture.subprocess, "run", lambda *a, **k: pytest.fail("No download permitted"))
+    with pytest.raises(ValueError, match="original native artifact"):
+        fixture.acquire(tmp_path / "absent", selection)
+    assert not (tmp_path / "absent").exists()
+
+
+@pytest.mark.parametrize("field,value", [("id", 789), ("expired", True),
+    ("name", "consumer-host-linux-aarch64"), ("digest", "sha256:" + "f" * 64),
+    ("workflow_run", {"id": 789, "head_sha": "a" * 40})])
+def test_wrong_original_artifact_refused(field, value):
+    selection, run, artifact, _, _ = originals()
+    artifact[field] = value
+    with pytest.raises(ValueError, match="original native artifact"):
+        fixture.provenance(selection, run, artifact)
+
+
+def test_changed_download_is_retained_without_extracting_or_guest_effect(tmp_path, monkeypatch):
+    selection, run, artifact, content, _ = originals()
+    transport(monkeypatch, run, artifact, content + b"changed")
+    with pytest.raises(ValueError, match="downloaded original GitHub artifact digest"):
+        fixture.acquire(tmp_path / "baseline", selection)
+    assert sorted(p.name for p in (tmp_path / "baseline").iterdir()) == ["original-artifact.zip"]
+
+
+@pytest.mark.parametrize("fault", ["source", "target", "archive", "manifest", "same-source", "not-older"])
+def test_invalid_baseline_cannot_reach_guest(tmp_path, monkeypatch, fault):
+    selection, run, artifact, content, _ = originals()
+    transport(monkeypatch, run, artifact, content)
+    folder = tmp_path / "baseline"
+    fixture.acquire(folder, selection)
+    candidate = {"revision": "b" * 40, "version": "0.138.0"}
+    row = json.loads((folder / "candidate.json").read_bytes())
+    if fault in {"source", "target"}:
+        row["revision" if fault == "source" else "target"] = "c" * 40 if fault == "source" else "linux-aarch64"
+        (folder / "candidate.json").write_text(json.dumps(row))
+    elif fault in {"archive", "manifest"}:
+        path = next((folder / "archive").glob("*.zip" if fault == "archive" else "*.json"))
+        path.write_bytes(path.read_bytes() + b"changed")
+    elif fault == "same-source":
+        candidate["revision"] = row["revision"]
+    else:
+        candidate["version"] = "0.134.2"
+    def forbidden(*args, **kwargs):
+        pytest.fail("No guest operation before exact older payload validation")
+    with pytest.raises(ValueError):
+        fixture.qualify(baseline_artifact=folder, artifact=tmp_path / "absent-candidate", receipt=candidate,
+            home="/home/owned", user="owned", linux=forbidden, decoded=forbidden, output=tmp_path)
+
+
+def test_lifecycle_uses_same_owned_distro_and_returns_rollback_evidence(tmp_path, monkeypatch):
+    older = {"revision": "a" * 40, "version": "0.134.2", "sha256": "1" * 64,
+             "manifestSha256": "2" * 64, "archive": str(tmp_path / "older.zip")}
+    newer = {"revision": "b" * 40, "version": "0.138.0", "sha256": "3" * 64,
+             "manifestSha256": "4" * 64, "archive": str(tmp_path / "newer.zip")}
+    monkeypatch.setattr(fixture, "baseline", lambda *args: older)
+    monkeypatch.setattr(fixture, "payload", lambda *args, **kwargs: newer)
+    (tmp_path / "original-baseline.json").write_text('{"selection":"fixture"}')
+    result = {"source": newer["revision"], "archiveSha256": newer["sha256"],
+              "baselineVersion": older["version"], "candidateVersion": newer["version"],
+              "finalActiveGeneration": None,
+              "ordinaryUpdaterRollback": "verified original payload restored; work gate reopened"}
+    calls = []
+    def linux(args, label, **kwargs):
+        calls.append((args, label))
+        return SimpleNamespace(stdout=json.dumps(result) if args[0] == "cat" else "/mounted/original")
+    observed = fixture.qualify(baseline_artifact=tmp_path, artifact=tmp_path,
+        receipt={**newer, "delivery": newer}, home="/home/owned", user="owned",
+        linux=linux, decoded=lambda value: value, output=tmp_path)
+    invocation = next(args for args, label in calls if label == "sealed-update-lifecycle")
+    assert invocation[:4] == ["unshare", "--net", "sh", "-c"]
+    assert invocation[4] == 'ip link set lo up; exec "$@"'
+    assert invocation[6:10] == ["runuser", "--user", "owned", "--"]
+    assert invocation[invocation.index("--baseline-version") + 1] == "0.134.2"
+    assert invocation[invocation.index("--version") + 1] == "0.138.0"
+    assert observed["finalActiveGeneration"] is None
+
+
+def test_workflow_acquires_baseline_before_provider_secret_is_available():
+    import yaml
+    source = Path(__file__).parents[1] / ".github/workflows/consumer-wsl-acceptance.yml"
+    steps = yaml.load(source.read_text(), Loader=yaml.BaseLoader)["jobs"]["wsl"]["steps"]
+    acquisition = next(i for i, step in enumerate(steps) if "consumer_wsl_update.py" in step.get("run", ""))
+    model = next(i for i, step in enumerate(steps) if "CONSUMER_QUALIFICATION_OPENAI_API_KEY" in step.get("env", {}))
+    assert acquisition < model
+    assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in steps[acquisition]["env"]
+    assert "GH_TOKEN" not in steps[model]["env"]
+    assert "--baseline-artifact" in steps[model]["run"]
+
+
+def test_baseline_is_checked_before_creating_or_starting_any_distro(tmp_path, monkeypatch):
+    selected = importlib.util.spec_from_file_location("baseline_boot_guard",
+        Path(__file__).parent / "fixtures/consumer_wsl_boot.py")
+    boot = importlib.util.module_from_spec(selected)
+    selected.loader.exec_module(boot)
+    monkeypatch.setattr(boot.sys, "platform", "win32")
+    for key, value in {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+                       "AMPLIFIER_CONSUMER_WSL_TRIAL": "hosted-disposable"}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setitem(sys.modules, "consumer_wsl_update", fixture)
+    monkeypatch.setattr(boot.subprocess, "run", lambda *args, **kwargs: pytest.fail("No distro effect allowed"))
+    with pytest.raises(FileNotFoundError):
+        boot.main(tmp_path / "output", host_artifact=tmp_path / "missing-candidate",
+                  baseline_artifact=tmp_path / "missing-baseline")
+    assert not (tmp_path / "output").exists()

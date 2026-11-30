@@ -24,7 +24,7 @@ def hosted(tmp_path, monkeypatch):
                       "GITHUB_RUN_ATTEMPT": "1", "RUNNER_TEMP": str(tmp_path)}.items():
         monkeypatch.setenv(key, value)
     args = SimpleNamespace(live_api=True, host_artifact=tmp_path / "artifact", output=tmp_path / "evidence",
-        legacy_version="0.137.7", legacy_revision="a" * 40, startup_lifecycle=False)
+        legacy_version="0.137.7", legacy_revision="a" * 40, startup_lifecycle=False, baseline_artifact=None)
     return args
 
 
@@ -67,7 +67,7 @@ def test_private_key_does_not_reach_guest_environment_and_is_removed_on_failure(
     key = "synthetic-private-key-never-sent"
     monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", key)
     monkeypatch.setattr(fixture, "native", fake_native)
-    def guest(output, artifact, startup, legacy, connection, revision):
+    def guest(output, artifact, startup, legacy, connection, revision, baseline):
         assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ
         assert not connection.is_relative_to(output)
         value = json.loads(connection.read_bytes())
