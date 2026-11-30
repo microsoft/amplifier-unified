@@ -30,11 +30,16 @@ def test_wheel_compatibility_import_cannot_observe_or_control(tmp_path):
     source = 'compat/update-probe/amplifier_ui_use'
     project = tmp_path / 'project'
     shutil.copytree(ROOT / source, project / source)
+    # A source import during a check must not ship machine-specific bytecode.
+    cache = project / source / '__pycache__'
+    cache.mkdir(exist_ok=True)
+    (cache / 'browser.cpython-313.pyc').write_bytes(b'not a release input')
     (project / 'pyproject.toml').write_text(
         '[project]\nname="upgrade-compatibility-test"\nversion="0.0.0"\n'
         '[tool.hatch.build.targets.wheel]\nbypass-selection=true\n'
         '[tool.hatch.build.targets.wheel.force-include]\n'
-        f'{json.dumps(source)}={json.dumps(mappings[source])}\n'
+        + '\n'.join(f'{json.dumps(key)}={json.dumps(value)}'
+                    for key, value in mappings.items() if key.startswith(source + '/')) + '\n'
     )
     [wheel] = WheelBuilder(str(project)).build(directory=str(tmp_path), versions=['standard'])
     installed = tmp_path / 'installed'

@@ -12,6 +12,11 @@ on:
       - tests/test_runtime_profile_inputs.py
       - amplifier_web/updates.py
       - amplifier_web/app_updates.py
+      - amplifier_web/app_replacement.py
+      - amplifier_web/update_readiness.py
+      - amplifier_web/app_features.py
+      - compat/update-probe/**
+      - tests/test_retired_optional_feature_probe.py
       - amplifier_web/update_health.py
       - amplifier_web/update_restart.py
       - amplifier_web/browser_demand.py
@@ -41,7 +46,7 @@ jobs:
           python-version: '3.13'
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - run: uv sync --locked --group dev
-      - run: uv run --no-sync pytest -q -p no:cacheprovider tests/test_update_stage_keys.py tests/test_update_stage_config.py tests/test_update_stage_config_removal.py tests/test_update_activation_states.py tests/test_update_retry_recheck.py tests/test_update_restart_windows.py tests/test_update_activation_retry.py tests/test_update_current_health.py
+      - run: uv run --no-sync pytest -q -p no:cacheprovider tests/test_update_stage_keys.py tests/test_update_stage_config.py tests/test_update_stage_config_removal.py tests/test_update_activation_states.py tests/test_update_retry_recheck.py tests/test_update_restart_windows.py tests/test_update_activation_retry.py tests/test_update_current_health.py tests/test_retired_optional_feature_probe.py
   # The job name is kept; it now also runs the two forced-restart cases, the two cases of a
   # chat's own setup that failed, and the eleven cases of the removal of a stage's config copies.
   native-windows-private-stage-keys-no-skips:
