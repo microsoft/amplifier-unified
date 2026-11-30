@@ -150,6 +150,17 @@ class Host:
             # Presence without a receipt is deliberately different from absence.
             return (True, json.loads(row[0]) if row[0] else None) if row else (False, None)
 
+    def archived(self, identity):
+        from amplifier_web.cold_display import load
+        with closing(self.database()) as db:
+            row = db.execute("SELECT value FROM state_records WHERE kind='global' AND id='conversationOrganization'").fetchone()
+            value = json.loads(row[0]) if row else {}
+            if "$resource" in value:
+                value = load(db, value)
+            if value.get("present") is True:
+                value = value["value"]
+            return identity in value.get("archived", {})
+
     def session(self, identity):
         from amplifier_web.cold_display import load
         from amplifier_web.session_projection import hydrate
@@ -329,9 +340,14 @@ class Operator:
             self.action("provider", "providers.save", {"id": provider, "module": "provider-openai", "scope": "global",
                 "apiKey": connection["apiKey"], "config": {"default_model": MODEL, "base_url": ENDPOINT}})
             del connection
-            self.action("create", "session.create", {"id": self.ledger["sessionId"], "bundle": "work", "select": False,
+            created = self.action("create", "session.create", {"id": self.ledger["sessionId"], "bundle": "work", "select": False,
                 "title": "Consumer Setup " + self.ledger["case"], "location": {"kind": "managed"},
                 "selection": {"instance": provider, "model": MODEL}})
+            identity = created.get("sessionId") or (created.get("result") or {}).get("sessionId")
+            if not isinstance(identity, str) or str(uuid.UUID(identity)) != identity:
+                raise ValueError("The original creation receipt has no canonical chat identity.")
+            self.ledger["sessionId"] = identity
+            self.save()
             self.action("naming", "session.naming", {"id": self.ledger["sessionId"], "automatic": False})
             proof = self.turn("seed-turn")
             self.action("stop", "conversation.stop", {"sessionId": self.ledger["sessionId"]})
@@ -376,7 +392,7 @@ class Operator:
             raise ValueError("Wait for the owned turn to settle before cleanup.")
         self.action("archive", "session.archive", {"id": row["id"]})
         self.action("remove-provider", "providers.remove", {"id": self.ledger["providerId"], "scope": "global"})
-        return {"ok": True, "archived": bool(self.host.session(row["id"]).get("archivedAt")),
+        return {"ok": True, "archived": self.host.archived(row["id"]),
                 "sessionId": row["id"], "privateEvidenceRetained": True,
                 "installationRemoval": "owned disposable account lifecycle remains with GUI fixture"}
 

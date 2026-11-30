@@ -170,3 +170,61 @@ def test_stop_with_original_uncertain_record_only_observes(value, monkeypatch):
     monkeypatch.setattr(op, "continuity", lambda: {"held": True})
     assert op.run() == {"ok": True, "status": "stopped", "automaticDrain": False,
                        "outcome": "Original stop observed without replay", "continuity": {"held": True}}
+
+
+async def test_real_app_accepts_exact_creation_receipt_stop_and_held_send(tmp_path):
+    """Real action validation and durable receipts; no runtime/model is present."""
+    from amplifier_web.service import AppService
+    sid = "c67d0880-a329-570b-9ebf-9faf906cd04e"
+    app = AppService(tmp_path / "app", workspace=tmp_path)
+    try:
+        receipt = await app.dispatch("session.create", {"id": sid, "title": "Consumer Setup schema",
+            "bundle": "work", "select": False, "location": {"kind": "managed"}},
+            origin="ui", command_id="consumer-schema-create")
+        assert receipt["accepted"] and receipt["sessionId"] == sid and receipt["result"]["sessionId"] == sid
+        await app.dispatch("session.naming", {"id": sid, "automatic": False},
+                           origin="ui", command_id="consumer-schema-naming")
+        await app.dispatch("conversation.stop", {"sessionId": sid},
+                           origin="ui", command_id="consumer-schema-stop")
+        row = app._session(sid)
+        revision = row["interruptionRevision"]
+        receipt = await app.dispatch("conversation.send", {"sessionId": sid, "deliveryMode": "after_turn",
+            "text": "Keep this held", "expectedInterruptionRevision": revision},
+            origin="ui", command_id="consumer-schema-held")
+        assert receipt["accepted"] and receipt["inputId"] == "consumer-schema-held"
+        assert receipt["delivery"] == "queued" and receipt["result"]["queuedMessages"]["status"] == "held"
+        assert row["interruptionRevision"] == revision and row["queuedMessages"]["items"][0]["id"] == "consumer-schema-held"
+        assert app.runtime is None
+        saved = json.loads(app.db.execute("SELECT receipt FROM commands WHERE id=?", ("consumer-schema-held",)).fetchone()[0])
+        assert saved["inputId"] == receipt["inputId"] and saved["delivery"] == "queued"
+        archived = await app.dispatch("session.archive", {"id": sid}, origin="ui", command_id="consumer-schema-archive")
+        assert archived["result"] == {"id": sid, "archived": True}
+        host = proof.Host.__new__(proof.Host)
+        host.home = tmp_path / "app"
+        assert host.command("consumer-schema-held") == (True, saved)
+        assert host.archived(sid) is True
+        assert host.session(sid)["queuedMessages"]["status"] == "held"
+    finally:
+        await app.close()
+
+
+def test_actual_seed_payloads_validate_against_service_actions(value, monkeypatch):
+    from amplifier_web.service import ACTION_DEFINITIONS
+    from jsonschema import validate
+    op = operator(value, SimpleNamespace(), monkeypatch)
+    connection = Path(value["connectionFile"])
+    connection.write_text(json.dumps({"apiKey": "synthetic-no-network", "baseUrl": proof.ENDPOINT, "model": proof.MODEL}))
+    connection.chmod(0o600)
+    actual = "793a264e-d2eb-5703-8654-966b0f59fd03"
+    actions = []
+    def action(step, name, args):
+        validate(args, ACTION_DEFINITIONS[name][1])
+        actions.append(name)
+        return {"accepted": True, **({"sessionId": actual} if name == "session.create" else {})}
+    monkeypatch.setattr(op, "action", action)
+    monkeypatch.setattr(op, "owned", lambda: {"id": actual, "interruptionRevision": 1})
+    monkeypatch.setattr(op, "turn", lambda step: {"terminal": "completed"})
+    monkeypatch.setattr(op, "snapshot", lambda: {"queue": {"status": "held"}, "inputIds": ["held"], "stopStates": {actual: 1}})
+    assert op.run()["ok"]
+    assert actions == ["providers.save", "session.create", "session.naming", "conversation.stop", "conversation.send"]
+    assert op.ledger["sessionId"] == actual
