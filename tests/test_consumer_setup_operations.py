@@ -72,7 +72,7 @@ async def test_unknown_start_is_not_replayed_by_retry_or_reopen(selected, monkey
         "prepare-fresh": prepared, "unknown": first, "reopened-unknown": reopened}, indent=2))
 
 
-@pytest.mark.parametrize("phase", ["preparing", "activating", "starting"])
+@pytest.mark.parametrize("phase", ["preparing", "stopping", "activating", "starting"])
 async def test_process_death_keeps_unknown_operation_without_repeating_effects(selected, monkeypatch, phase):
     root, request, calls = selected
     result = await operations.request(request)
@@ -191,8 +191,9 @@ async def test_nonprivate_parent_is_refused_before_any_setup_write(selected):
     assert not destination.exists()
 
 
+@pytest.mark.parametrize("pause", ["refused", "stopped", "unknown"])
 async def test_script_waiting_install_and_explicit_start_preserve_operation_and_stop(
-        legacy, delivery, monkeypatch, tmp_path):
+        legacy, delivery, monkeypatch, tmp_path, pause):
     from amplifier_web import consumer_adoption as adoption
     root = legacy["root"]
     locations = {key: legacy[key] for key in ("home", "shared", "ownership", "workspace", "bootstrap")}
@@ -208,12 +209,33 @@ async def test_script_waiting_install_and_explicit_start_preserve_operation_and_
         "revision": SOURCE, "version": VERSION, "target": TARGET, "selection": witness})
     assert prepared["status"] == "prepared", prepared
     handle = prepared["operation"]
+    pause_calls = []
+    async def pause_owner(selected_root):
+        assert selected_root == root
+        assert installation._read(root / operations.RECORD)["phase"] == "stopping"
+        pause_calls.append(selected_root)
+        if pause == "refused":
+            raise adoption.PauseRefused("Wait for the selected work to finish, then Continue.")
+        if pause == "unknown":
+            raise TimeoutError("The normal stop result was lost")
+        legacy["state"]["phase"] = "stopped"
+        return {"stopped": True, "stopRequested": True}
+    monkeypatch.setattr(adoption, "pause_existing", pause_owner)
     legacy["state"]["phase"] = "running"
     waiting = await operations.activate(handle)
-    assert waiting["status"] == "waiting" and waiting["canActivate"]
-    assert not legacy["state"]["installs"]
-    legacy["state"]["phase"] = "stopped"
-    installed = await operations.activate(handle)
+    if pause == "unknown":
+        assert waiting["status"] == "unknown" and not waiting["canActivate"]
+        await operations.activate(handle)
+        assert len(pause_calls) == 1 and not legacy["state"]["installs"]
+        return
+    if pause == "refused":
+        assert waiting["status"] == "waiting" and waiting["canActivate"]
+        assert not legacy["state"]["installs"]
+        legacy["state"]["phase"] = "stopped"
+        installed = await operations.activate(handle)
+    else:
+        installed = waiting
+    assert len(pause_calls) == 1
     assert installed["status"] == "installed" and installed["canStart"], installed
     assert legacy["state"]["phase"] == "stopped" and legacy["state"]["installs"] == 1
     before = (legacy["home"] / "app.sqlite3").read_bytes()

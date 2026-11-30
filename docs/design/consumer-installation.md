@@ -55,13 +55,16 @@ saved work/configuration and original service identity, acquires the existing
 repair/native writer/pointer locks, and replaces only the software binding and
 service registration. An uncertain manager result is observed, never repeated.
 
-Older script hosts have no general race-safe Setup admission hold. Setup therefore
-waits for their normal service owner to stop them. A stale idle observation is not
-authority to terminate later work. The operation reports `waiting` and
-`canActivate: true` before replacement effects; an explicit Continue can then
-recheck and activate. New work, configuration, Stop or queue changes refuse the
-old preparation. A process lost during preparation/activation/start is unknown,
-with no automatic replay after reopening Setup.
+For a recognized idle script host, the explicit Update action records its pause
+intent and asks the original service's normal stop owner to shut it down. That
+owner fences host admission and preserves durable work. Setup checks the exact
+registration and saved state before the call, then confirms stopped state and
+absence of live worker leases before replacement. Discovery never stops a host.
+New or active work, configuration, Stop or queue changes refuse the old
+preparation. A known pre-effect refusal reports `waiting` and `canActivate: true`;
+Continue rechecks the original operation. An uncertain stop or a process lost
+during preparation/activation/start is unknown, with no automatic replay after
+reopening Setup.
 
 An omitted startup choice during migration preserves the discovery observation:
 an already stopped host stays stopped. A successful no-start migration is

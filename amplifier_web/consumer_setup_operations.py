@@ -160,11 +160,25 @@ async def activate(operation):
         if saved["phase"] not in {"prepared", "waiting"}:
             return await observe(operation)
         if saved["kind"] == "script":
-            # Legacy hosts do not expose a race-safe setup admission hold.
-            # Never turn an earlier idle read into authority to stop later work.
             state = installation_health.service_state(Path(saved["home"]))
-            if state != "stopped":
-                saved.update(phase="waiting", message="Stop Amplifier using its existing service controls, then choose Continue. Your chats and settings will be kept.")
+            if state == "running":
+                # This explicit Update action can pause the selected idle host
+                # through its original normal owner. Record intent before the
+                # manager call, and never replay an unconfirmed stop.
+                saved.update(phase="stopping", message="Pausing Amplifier to finish the update.")
+                _save(root, saved)
+                try:
+                    await adoption.pause_existing(root)
+                except adoption.PauseRefused as error:
+                    saved.update(phase="waiting", message=str(error))
+                    _save(root, saved)
+                    return _result(saved, service={"state": state, "ready": False})
+                except Exception as error:
+                    saved.update(phase="unknown", message=f"Could not confirm the pause: {error} Check progress before recovery.")
+                    _save(root, saved)
+                    return _result(saved)
+            elif state != "stopped":
+                saved.update(phase="waiting", message="Amplifier's background service could not be identified as running or stopped. Check its service status before continuing; your chats and settings are kept.")
                 _save(root, saved)
                 return _result(saved, service={"state": state, "ready": False})
         saved.update(phase="activating", message="Finishing Amplifier setup.")
@@ -195,7 +209,7 @@ async def observe(operation):
     from . import consumer_adoption as adoption
     from .consumer_setup import _observe
     root, saved = _handle(operation)
-    if saved["phase"] in {"preparing", "activating", "starting"}:
+    if saved["phase"] in {"preparing", "stopping", "activating", "starting"}:
         return _result(saved, status="unknown", message="Setup may still be running or may have been interrupted. Check progress; do not start another installation.")
     if saved["phase"] in {"prepared", "waiting", "failed", "rolled-back"}:
         return _result(saved)
