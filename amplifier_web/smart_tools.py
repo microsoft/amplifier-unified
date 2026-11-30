@@ -368,6 +368,7 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
 
     async def command(self, action, args, command_id, origin="ui", *, defer_publish=False):
         args = copy.deepcopy(args)
+        args["_commandId"] = command_id
         operation = {
             "id": command_id, "action": action, "origin": origin,
             "target": {key: args[key] for key in ("id", "name", "repository", "ref", "path", "sessionId", "uri", "names", "query") if key in args},
@@ -396,7 +397,8 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             if getattr(self.service,'diagnostics',None):
                 self.service.diagnostics.record('smartTools',{'event':'smart-tool:operation','data':{'operationId':command_id,'action':action,'origin':origin,'status':operation['status'],'serverId':args.get('id'),'durationMs':round((time.time()-operation['createdAt'])*1000)}},session_id=owner.get('runtimeSessionId') or owner.get('id'),workspace=owner.get('workspace'))
         try:
-            result = self._redact(_bounded(await (self.install_batch(args, operation) if action == "smartTools.installBatch" else self.execute(action, args, origin=origin))))
+            from .smart_tool_lifecycle import bounded_result
+            result = self._redact(bounded_result(await (self.install_batch(args, operation) if action == "smartTools.installBatch" else self.execute(action, args, origin=origin))))
             is_error = isinstance(result, dict) and result.get("isError") is True
             error = " ".join(item.get("text", "") for item in result.get("content", []) if item.get("type") == "text")[:1500] if is_error else None
             await self._change(lambda _: finish(status="failed" if is_error else "completed", result=result, error=error), defer_publish=defer_publish)
@@ -411,6 +413,14 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             if isinstance(exc, ConnectionUnavailable):
                 operation.update(failureReason='connection_unavailable', requestState='not_sent')
             error = self._redact(str(exc))[:1500]
+            computers = getattr(self.service, 'computers', None)
+            if action == 'smartTools.call' and computers and computers.recognized(args.get('id'), args.get('name')):
+                result = self._redact(getattr(exc, 'receipt', None) or {
+                    'isError': True, 'content': [{'type': 'text', 'text': error}],
+                    'structuredContent': {'message': error, 'code': getattr(exc, 'code', None) or 'computer_request_failed',
+                                          'operationId': command_id}})
+                await self._change(lambda _: finish(status="failed", error=error, result=result), defer_publish=defer_publish)
+                return result
             await self._change(lambda _: finish(status="failed", error=error), defer_publish=defer_publish)
             return None
 
@@ -492,6 +502,14 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             await self.disconnect(args["id"])
             return {"id": args["id"], "status": "disconnected"}
         if name == "call":
+            from .computers import CALL, INTERRUPT, TOOLS
+            catalog = {tool.get('name') for tool in self._server(args['id']).get('tools', [])}
+            if {CALL, INTERRUPT}.issubset(catalog) and args['name'] in TOOLS:
+                sid = args.get('sessionId')
+                receipt = await self.service.computers._dispatch('computers.call', {
+                    'sessionId': sid, 'deviceId': args['id'], 'name': args['name'],
+                    'arguments': args.get('arguments', {})}, origin, sid, args.get('_commandId'))
+                return receipt['result']
             return await self.call_tool(args["id"], args["name"], args.get("arguments", {}), origin=origin, timeout_seconds=args.get("timeoutSeconds", 60), allowed_tools=args.get("_allowedTools"), expected_configuration=args.get("_configuration"), expected_catalog=args.get("catalogRevision"))
         if name in {"resources", "readResource"}:
             return await self.resource_request(args["id"], "read" if name == "readResource" else args.get("kind", "list"), uri=args.get("uri"), cursor=args.get("cursor"), expected_configuration=args.get("_configuration"))

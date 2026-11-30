@@ -402,8 +402,26 @@ def apply_provider_environment(plan):
         os.environ['COPILOT_AGENT_TOKEN']=_copilot_credential
 
 
+from ..builtin_behaviors import RETIRED_CONTROL_MODULES, retire_control_context, retire_control_modules
+
+
+def _retire_control_plan(bundle):
+    node = retire_control_modules({'tools': bundle.tools, 'hooks': bundle.hooks,
+                                  'agents': bundle.agents, 'context': bundle.context})
+    bundle.tools, bundle.hooks, bundle.agents, bundle.context = node['tools'], node['hooks'], node['agents'], node['context']
+    # Foundation resolves these owner-qualified includes only after composition.
+    # Removing resolved paths alone would let the same retired prose return later.
+    bundle._pending_context = retire_control_context(bundle._pending_context)
+    return bundle
+
+
 def _apply_settings(bundle, config):
     settings = config.settings
+    for owner in ('modules', 'config'):
+        for kind in ('tools', 'hooks'):
+            if any(row.get('module') in RETIRED_CONTROL_MODULES
+                   for row in settings.get(owner, {}).get(kind, [])):
+                raise ValueError('The configured legacy computer controller is retired. Remove that module setting and use Computers → Amplifier Reach.')
     # Generic list merging replaces config arrays. Keep the bundle's explicit
     # filesystem denials across that merge so host policy can enforce them.
     search_declarations = {
@@ -446,10 +464,6 @@ def _apply_settings(bundle, config):
                 if routing.get("overrides"):
                     patch["overrides"] = routing["overrides"]
                 hook["config"] = merge(hook.get("config", {}), patch)
-    from ..decision_settings import apply as apply_decisions
-    apply_decisions(bundle, settings)
-    from .ui_use_config import configure_bundle
-    configure_bundle(bundle)
     overrides = settings.get("overrides", {})
     unavailable_image_providers = []
     for kind in ("providers", "tools", "hooks"):
@@ -526,7 +540,7 @@ def _apply_settings(bundle, config):
     bind_sources({"providers": bundle.providers, "agents": bundle.agents}, getattr(config, "module_sources", {}))
     # Host provenance only: this is not a declaration to mount the removed rows.
     bundle._host_unavailable_image_providers = unavailable_image_providers
-    return bundle
+    return _retire_control_plan(bundle)
 
 
 def is_snapshot(bundle):
@@ -823,7 +837,7 @@ async def compose_configured_bundle(registry, loaded, config, *, execution_works
     components = required_components()
     if not snapshot:
         from ..builtin_behaviors import (
-            SHELL_BEHAVIOR_URI, IMAGEGEN_BEHAVIOR_URI, COMPUTER_USE_BEHAVIOR_URI,
+            SHELL_BEHAVIOR_URI, IMAGEGEN_BEHAVIOR_URI,
             CONTEXT_INTELLIGENCE_BEHAVIOR_URI, ROUTING_BEHAVIOR_URI,
             default_behavior_uri, resolve_builtin_behavior,
         )
@@ -859,12 +873,11 @@ async def compose_configured_bundle(registry, loaded, config, *, execution_works
                 # Shipped skills are additive discovery, not permission to
                 # replace the selected loader, visibility or context budget.
                 loaded, selected = capability_defaults(loaded, selected, {})
-            elif canonical in {COMPUTER_USE_BEHAVIOR_URI, CONTEXT_INTELLIGENCE_BEHAVIOR_URI, ROUTING_BEHAVIOR_URI}:
+            elif canonical in {CONTEXT_INTELLIGENCE_BEHAVIOR_URI, ROUTING_BEHAVIOR_URI}:
                 if not any(row.get("module") == "hook-context-intelligence" for row in loaded.hooks):
                     context_defaults.update(row.get("id") or row.get("instance_id") or row["module"]
                                             for row in selected.hooks if row.get("module") == "hook-context-intelligence")
                 loaded, selected = capability_defaults(loaded, selected, {
-                    'tool-computer-use': {'read_only': True},
                     'hook-context-intelligence': {
                         # Merely installing the behavior must not adopt ambient
                         # server credentials. Explicit scoped destinations win
@@ -876,7 +889,7 @@ async def compose_configured_bundle(registry, loaded, config, *, execution_works
                         'project_slug': project_slug(config.workspace),
                     },
                 })
-            if canonical in {SHELL_BEHAVIOR_URI, COMPUTER_USE_BEHAVIOR_URI, CONTEXT_INTELLIGENCE_BEHAVIOR_URI, ROUTING_BEHAVIOR_URI}:
+            if canonical in {SHELL_BEHAVIOR_URI, CONTEXT_INTELLIGENCE_BEHAVIOR_URI, ROUTING_BEHAVIOR_URI}:
                 components.select_defaults(selected, loaded, config.module_sources)
             else:
                 components.select_bundle(selected, config.module_sources)
@@ -926,6 +939,7 @@ async def compose_configured_bundle(registry, loaded, config, *, execution_works
     loaded._host_write_policy_source = write_policy_source
     # Credentials and safety policy remain local host responsibilities. They
     # do not add modules or replace the saved source/model/routing selections.
+    loaded = _retire_control_plan(loaded)
     loaded = _apply_host_policy(loaded, config, execution_workspace=execution_workspace)
     for key in (("providers", "tools", "hooks", "session", "agents") if snapshot else ("session", "agents")):
         setattr(loaded, key, _expand_module_configuration(getattr(loaded, key)))
@@ -1113,6 +1127,7 @@ def apply_runtime_plan(loaded, edited, config, execution_workspace):
     # rather than trusting provenance imported from bundle data.
     loaded._host_write_policy_source = WritePolicySource(loaded, config, snapshot=True,
                                                         execution_workspace=execution_workspace)
+    loaded = _retire_control_plan(loaded)
     loaded = _apply_host_policy(loaded, config, execution_workspace=execution_workspace)
     for key in ("providers", "tools", "hooks", "session", "agents"):
         if key in edited:

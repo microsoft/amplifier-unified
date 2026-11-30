@@ -21,7 +21,6 @@ import pytest
     ("application_generations.py", "verify_candidate"),
     ("windows_app_recovery.py", "restore"),
     ("windows_consumer.py", "audit"),
-    ("app_features.py", "_managed_browser_path"),
     ("decision_accounts.py", "_catalog_snapshot"),
     ("bundles.py", "git"),
     ("feedback.py", "github_api"),

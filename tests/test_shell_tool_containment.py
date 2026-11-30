@@ -49,7 +49,7 @@ def clean_imports(monkeypatch):
     # Restore the actual list object and prior module entries even on failure.
     # Direct-script worker imports must not leave sibling aliases behind either.
     siblings = {"shell_tool_containment", "runtime_protocol", "message_delivery",
-                "response_completion", "ownership", "computer_episodes"}
+                "response_completion", "ownership"}
     def owned(name):
         return (name == TARGET or name.startswith(TARGET + ".")
                 or name in siblings or name == "other_shell_fixture")

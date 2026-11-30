@@ -148,24 +148,16 @@ can explain a future capture. Existing captures are never backfilled.
 
 ### Passive final-fit budget attribution
 
-Computer screenshot projection is prepared before `SurfaceProvider` calls its
-existing delivery/fitting owner. When the independently released hook advertises
-`computer_use.prepare_request`, the host retains its image-source validator with
-the bounded prepared record. The hook's no-op projection preserves object identity;
-already-projected blocks pass unchanged through its ordinary provider wrapper.
-Ordinary CLI/Agent clients do not need the Unified integration.
+`SurfaceProvider` prepares media through `host.media.prepare_media` after ordinary
+surface delivery preparation. The host retains the prepared candidate's validator
+with its fitted request. Core/Foundation's media graph owns image references and
+source lifetime; the current provider, model, construction and request bindings
+remain part of admission.
 
-Delivery requires both the host integration and the selected component graph.
-The app lock records accepted OpenAI `c8104f327b9286bff49c589f804969a5a9d0ba9d`
-and computer-use `951181f829cd6b3de7653a31bf8826f8a0b76456` for its affected
-development/optional dependencies. The computer hook also comes from the selected
-Foundation behavior/cache; updating the app's desktop-tool package alone does not
-replace that hook. Existing qualified workers preserve their installed graph.
-After app adoption, the normal included-component update must qualify and activate
-the selected provider and hook/tool revisions before claiming these fixes are
-loaded. Explicit pins, forks and excluded behaviors remain protected. Verify
-installed graph/source receipts and then a naturally occurring call; an app version
-or a moving `main` declaration is not loaded-dependency evidence.
+Existing qualified workers retain their installed component graph. Verify its
+source receipts and a naturally occurring call before attributing a change to
+that worker; an app version or moving `main` declaration alone does not identify
+its loaded dependencies.
 
 Image validation is **execution evidence, not optional diagnostic evidence**. It
 runs synchronously after metadata/admission and before provider entry, including
@@ -183,15 +175,12 @@ contexts. The bundled inspector's `begin` callback is synchronous; an unexpected
 async replacement is omitted, not awaited after final validation. Storage remains
 background work and terminal persistence still drains its exact pending write.
 
-The explicit cross-repository fixture is
-`tests/fixtures/computer_projection_worker.py`. It requires the reviewed
-computer-use hook/tool, Live/Boundary modules and OpenAI SDK/provider in an isolated
-prepared environment. Run with `PYTHONPATH=tests:$PYTHONPATH python -m pytest
-tests/fixtures/computer_projection_worker.py`; missing prerequisites fail rather
-than skip. It generates PNGs through the canonical tool with a fake backend,
-intercepts HTTP and forbids sockets. This is candidate-graph proof, not a live
-desktop/vendor claim or permission to change installed dependencies. Ordinary
-host guard regressions remain in `tests/test_request_projection.py`.
+Current guard regressions are in `tests/test_request_projection.py`, covering
+post-await changes and recovery without a numeric ticket. The actual
+Core/Foundation media graph is exercised by `tests/test_native_media_registration.py`
+and selected-model/source boundaries by `tests/test_media_model_scope.py`.
+These offline fixtures establish their stated construction and admission behavior;
+they do not establish live desktop capture or vendor service behavior.
 
 `SurfaceProvider` already owns a full fitted `ChatRequest` serialization. Its
 private capture ticket shares that exact immutable string (no second prompt copy)

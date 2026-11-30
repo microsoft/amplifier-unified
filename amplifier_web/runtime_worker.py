@@ -115,12 +115,9 @@ class Worker:
         self.tool_sources = None
         if __package__:
             from .ownership import WorkerOwnership
-            from .computer_episodes import ComputerEpisodes
         else:
             from ownership import WorkerOwnership
-            from computer_episodes import ComputerEpisodes
         self.ownership = WorkerOwnership(self, lambda data: publish(data))
-        self.computer_episodes = ComputerEpisodes(lambda event: publish(event))
 
     async def ask(self, prompt, options, identity=None):
         identity = identity or str(uuid.uuid4())
@@ -151,6 +148,9 @@ class Worker:
     async def bridge(self, operation, args):
         from amplifier_web.performance_diagnostics import PhaseTiming, active_tool, TIMING_ENABLED
         timeout = 60
+        if operation == "dispatch" and (args.get("action") == "computers.call" or
+                args.get("action") == "smartTools.call" and args.get("args", {}).get("name", "").startswith("amplifier_reach_")):
+            timeout = None
         if operation == "capacity.admit" and args.get('waitForCapacity'):
             # The host owns the configurable wait deadline; default waits
             # until capacity or cancellation. Teardown cancels this future.
@@ -617,12 +617,6 @@ class Worker:
                     await install_app_access(child_coordinator, self.app_access_bridge(child_coordinator,
                                                                                       assignment=assignment),
                                              execution_role='native_child')
-                    self.computer_episodes.install(child_coordinator,
-                        lambda: self.computer_execution(child_coordinator))
-                    children = self.session.coordinator.get_capability('live.children')
-                    row = children.rows.get(child_coordinator.session_id) if children else None
-                    if row and row.get('_computer_stopped') == child_coordinator.get_capability('web.worker_run'):
-                        self.computer_episodes.fence(child_coordinator, terminate=True)
                 return install_child_access
             register("web.app_access.install", capture_child_access)
         if assigned is None and callable(register):
@@ -645,34 +639,6 @@ class Worker:
             register("web.peer_continuation_ready", peer_continuation_ready)
         return bridge
 
-    def computer_execution(self, coordinator, *, explicit=None):
-        """Capture native ownership before desktop readiness/selector awaits."""
-        session, runtime, gate = self.session, self.runtime, self.activation_gate
-        activation, epoch = self.activation, self.stop_revision
-        if not session or not runtime or not gate:
-            return None
-        root = session.coordinator
-        child_origin = coordinator.get_capability('web.child_execution')
-        child = child_origin() if coordinator is not root and callable(child_origin) else None
-        if coordinator is not root and child is None:
-            return None
-        local_runtime = coordinator.get_capability('live.runtime') if child else runtime
-        generation = getattr(local_runtime, 'generation', None)
-        control = explicit or self.control_invocations.get(asyncio.current_task())
-        if coordinator is root and not generation and not (
-                control and control['coordinator'] is coordinator and control['valid']()):
-            return None
-        key = ((generation or {}).get('id') if local_runtime else
-               coordinator.get_capability('web.worker_run'))
-        def valid():
-            return (self.session is session and self.runtime is runtime and self.activation_gate is gate
-                and self.activation is activation and gate.current_valid and self.stop_revision == epoch
-                and not self.ownership.yielding
-                and not runtime.closed and not runtime.stop_requested
-                and not coordinator.cancellation.is_cancelled
-                and (child_origin() == child if child else session.coordinator is coordinator)
-                and (getattr(local_runtime, 'generation', None) is generation if local_runtime else True))
-        return (key, valid) if valid() else None
 
     def observe(self, event):
         """Publish lifecycle metadata, never provider reasoning or tool inputs."""
@@ -695,17 +661,6 @@ class Worker:
             binding = self.context_bindings.get(event['input_id'], {})
             event['interruptionRevision'] = binding.get('interruptionRevision',
                 (self.start_config or {}).get('interruptionRevision', 0))
-        episode_terminal = event.get('type') in {'generation.finished', 'generation.failed', 'generation.detached'}
-        if episode_terminal and root_session_id and root_generation and self.session:
-            sponsor = self.session.coordinator.get_capability('web.computer_episodes')
-            if sponsor:
-                sponsor.observe(event)
-        elif episode_terminal and root_session_id and event_root_id == root_session_id and self.session:
-            children = self.session.coordinator.get_capability('live.children')
-            child = children.sessions.get(event_session_id) if children else None
-            sponsor = child.coordinator.get_capability('web.computer_episodes') if child else None
-            if sponsor:
-                sponsor.observe(event)
         if root_generation and event.get('type') == 'generation.started':
             # Explicit inputs carry the host epoch captured at transport
             # admission. Native child/job follow-ups inherit this process's
@@ -1023,7 +978,6 @@ class Worker:
                     from amplifier_web.app_guidance import install_app_access
                     await install_app_access(coordinator, host.app_access_bridge(coordinator),
                         execution_role='root' if coordinator is host.session.coordinator else 'native_child')
-                    host.computer_episodes.install(coordinator, lambda: host.computer_execution(coordinator))
                     from amplifier_web.host.session import SelectedProvider
                     transform = coordinator.get_capability('web.provider_transform')
                     if isinstance(getattr(loop,'root_provider',None), SelectedProvider):
@@ -1092,7 +1046,6 @@ class Worker:
                 from amplifier_web.runtime_controls import RuntimeControls
                 from amplifier_module_loop_live.runtime import Runtime
             self.home = app_home()
-            self.computer_episodes.restore_stop(self.home, config.get('ownerSessionId') or config["id"])
             report_directory = self.home / "runtime-reports" / config["id"]
             from amplifier_web.runtime_qualification import active_install_overrides
             # Caller policy is inherited exactly, even when it names an app path.
@@ -1218,8 +1171,6 @@ class Worker:
             with startup_timing.phase('worker.app.access'):
                 await install_app_access(self.session.coordinator, self.app_access_bridge(self.session.coordinator),
                                          execution_role='root')
-                root_coordinator = self.session.coordinator
-                self.computer_episodes.install(root_coordinator, lambda: self.computer_execution(root_coordinator))
                 self.install_collaboration_checkpoint(self.session.coordinator)
             # loop-live propagates this host through its existing ContextVar to
             # delegated sessions. Observe their public lifecycle without changing
@@ -1353,7 +1304,6 @@ class Worker:
         if self.naming and self.naming.pending and not self.naming.pending.done(): waiting.append('naming')
         if self.ownership.yielding or self.shutdown.is_set(): waiting.append('ownership')
         if kernels and kernels.records: waiting.append('kernels')
-        if not self.computer_episodes.receipt()["settled"]: waiting.append('computer')
         return waiting
 
     def idle(self):
@@ -1457,10 +1407,6 @@ class Worker:
                 and not runtime.closed and not runtime.stop_requested
                 and not coordinator.cancellation.is_cancelled
                 and (coordinator.get('tools') or {}).get(name) is tool)
-        sponsor = coordinator.get_capability('web.computer_episodes')
-        if sponsor and name in {'computer', 'desktop', 'ui_use'}:
-            sponsor.controls[task] = (identity, self.computer_execution(coordinator,
-                explicit={'coordinator': coordinator, 'valid': valid}))
         @contextmanager
         def bind(arguments):
             if not valid() or task in self.control_invocations:
@@ -1592,29 +1538,10 @@ class Worker:
             return
         if op == "stop":
             self.stop_revision += 1
-            self.computer_episodes.fence()
             if self.session:
                 cancel = getattr(self.session.coordinator.get('context'), 'cancel_settled_compaction', None)
                 if callable(cancel):
                     cancel()
-        if op == "computer.stop":
-            # Independent input path: do not await a selector, native worker,
-            # serialized control or the next model/tool hook.
-            self.computer_episodes.fence(halt=True)
-            return
-        if op == "computer.resume":
-            self.computer_episodes.resume()
-            return
-        if op == "worker.stop" and self.session:
-            children = self.session.coordinator.get_capability('live.children')
-            row = children.rows.get(data.get('worker_id')) if children else None
-            if row:
-                # Retain cancellation before session construction or sponsor
-                # installation. A resumed run replaces this exact row/run.
-                row['_computer_stopped'] = row['runId']
-            child = children.sessions.get(data.get('worker_id')) if children else None
-            if child:
-                self.computer_episodes.fence(child.coordinator, terminate=True)
         memory_control = op == 'control' and data.get('operation') == 'memory.consolidate'
         naming_control = op == 'control' and data.get('operation') == 'session.naming'
         steering_control = op == 'control' and data.get('operation') in {'coordination.steer', 'conversation.steer'}
@@ -1948,12 +1875,6 @@ class Worker:
                     update=data.get('update') is True, configuration=data.get('configuration') is True,
                     expected=(data.get('receipt') or {}).get(
                         'configurationWait' if data.get('configuration') else 'updateWait'))
-            elif op == "desktop.readiness":
-                if not self.controls:
-                    result = {"status": "unavailable", "reason": "Conversation tools are not mounted."}
-                else:
-                    from amplifier_web.desktop_readiness import worker_report
-                    result = worker_report(self.controls)
             elif not self.session or not self.execution:
                 raise RuntimeError("Session is not ready")
             elif op in {"delivery", "retry"} and (
@@ -2155,22 +2076,10 @@ class Worker:
         try:
             await self.shutdown.wait()
         finally:
-            self.computer_episodes.fence()
             for task in [read, self.start_task, self.execution, *self.tasks]:
                 if task and not task.done():
                     task.cancel()
             await asyncio.gather(*(t for t in [read, self.start_task, self.execution, *self.tasks] if t), return_exceptions=True)
-            receipt = await self.computer_episodes.close()
-            if not receipt["settled"]:
-                publish({"type": "computer.settlement", **receipt})
-                # Keep actual cleanup ownership in this process. RuntimeManager
-                # already bounds Stop (15s, then exact process-group/job cleanup);
-                # process death is not a native release acknowledgement.
-                await self.computer_episodes.join()
-                if not self.computer_episodes.receipt()["settled"]:
-                    from amplifier_web.computer_episodes import SettlementPending
-                    raise SettlementPending(self.computer_episodes.receipt())
-                publish({"type": "computer.settlement", **self.computer_episodes.receipt()})
             try:
                 await self.checkpoint_terminal_outcome()
             finally:

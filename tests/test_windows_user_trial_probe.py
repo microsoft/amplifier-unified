@@ -33,18 +33,13 @@ def test_fixture_and_embedded_provider_compile_and_require_maintained_modules():
     assert any(value.startswith("amplifier-module-context-simple @") for value in requirements)
 
 
-def test_current_default_ui_use_graph_remains_declared_and_audited():
+def test_retired_control_graph_is_absent_from_host_worker_and_probe():
     import tomllib
-    host = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    worker = tomllib.loads((ROOT / "amplifier_web/runtime_deps/pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert any(value.startswith("amplifier-bundle-ui-use @ ") for value in host["dependencies"])
-    assert any(value.startswith("amplifier-bundle-ui-use @ ") for value in worker["dependencies"])
-    assert any(value.startswith("qrcode") for value in host["dependencies"])
-    for name in ("amplifier_ui_use", "amplifier_module_tool_ui_use"):
-        assert probe.IMPORTS[name] == "amplifier-bundle-ui-use"
-    assert probe.IMPORTS["qrcode"] == "qrcode"
-    # This is installed-package provenance, not a claim that the UI-use tool or
-    # optional browser/decision backend was mounted or exercised on Windows.
+    for path in ('pyproject.toml', 'amplifier_web/runtime_deps/pyproject.toml'):
+        dependencies = tomllib.loads((ROOT / path).read_text())['project']['dependencies']
+        assert not any('bundle-ui-use' in row or 'tool-computer-use' in row or 'hook-computer-use' in row for row in dependencies)
+    assert 'amplifier_ui_use' not in probe.IMPORTS
+    assert probe.IMPORTS['qrcode'] == 'qrcode'
 
 
 def test_scripted_provider_passes_real_metadata_constructor_before_mount(monkeypatch):

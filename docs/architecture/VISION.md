@@ -218,3 +218,14 @@ this principle to provenance, freshness, personal memory and validation.
 | 2026-10-30 | Make operator-selected Full access cover unattended and system-delegated work. | User-requested standing authorization and removal of recurring human gates. |
 | 2026-10-29 | Make scaling and semantic preservation explicit in performance evidence. | [Implementation and review guidance](../validation/performance.md); user-requested regression safeguards. |
 | 2026-10-02 | Initial destination for protocol adoption and decomposition. | [Design packet and source assessment](README.md). |
+
+## Computer control direction
+
+Amplifier Reach is the single browser and desktop capability owner. Unified provides
+a computer choice in chat, compact activity with Interrupt, optional preview, and a
+Computers list that hands setup to Amplifier Reach. Already-ready installations are
+reused. Native distribution assembles the selected independent component instead of
+reimplementing its installer, controller or permissions. View-only browser sharing
+remains available without a helper. The old UI-use/control-extension stack is retired.
+The [Computers contract](../../contracts/computers.v1.md) owns this approved direction;
+platform and release receipts establish implemented coverage.

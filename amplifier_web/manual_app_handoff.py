@@ -260,7 +260,7 @@ async def _verify_installation(manager, binding, target, proof):
     from .update_diagnostics import probe_record
     proof['payload'] = await _offloop(_payload, proof)
     output = await app_updates.process(target[2], '-I', '-c', app_updates.PROBE,
-        *binding['extras'], **app_updates.browser_process_options(manager, binding['extras']), timeout=30)
+        *binding['extras'], timeout=30)
     report = probe_record(output)
     _require(report and report.get('ok') is True and report.get('isolated') is True
              and report.get('stage') == 'complete' and report.get('version') == binding['version'])

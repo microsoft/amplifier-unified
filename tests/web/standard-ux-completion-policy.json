@@ -3293,14 +3293,16 @@
     },
     {
       "workflow": "voice.screen",
-      "disposition": "advanced-only-proposed",
-      "rationale": "Computer access and screen capture controls are behind Chat Advanced; supplemental actual browser proof retained. Ordinary Privacy desktop-readiness links remain separately included.",
+      "disposition": "ordinary-composer-view-only-sharing",
+      "rationale": "The composer Computer picker exposes Share screen — view only. Browser sharing remains separate from Amplifier Reach control; no application fifteen-minute renewal. Browser permission, selected live track, chat/client binding and explicit End sharing still govern capture. The former Privacy desktop-readiness and Chat Advanced control surfaces are retired.",
       "sourceRefs": [
-        "frontend/src/chat-pages.jsx:85",
-        "frontend/src/chat-pages.jsx:89"
+        "contracts/computers.v1.md",
+        "https://github.com/microsoft/amplifier-client-web/blob/deea1466dfce1664b0fea3377885319bbaf4c5e8/src/computers.jsx",
+        "https://github.com/microsoft/amplifier-client-web/blob/deea1466dfce1664b0fea3377885319bbaf4c5e8/src/voice-visual.jsx",
+        "amplifier_web/computer_visual.py"
       ],
-      "reviewer": "root",
-      "review": "Accepted as scoped navigation accounting only, not full outcome completion."
+      "reviewer": "integration-owner",
+      "review": "User-directed UX replacement. Frozen outcomes remain accountable; synthetic media evidence does not establish OS chooser or physical-device permission acceptance."
     },
     {
       "workflow": "accessibility.keyboard",

@@ -51,8 +51,6 @@ IMPORTS = {
     "amplifier_web.runtime": "amplifier-unified",
     "amplifier_web.runtime_worker": "amplifier-unified",
     "amplifier_web.host.session": "amplifier-unified",
-    "amplifier_ui_use": "amplifier-bundle-ui-use",
-    "amplifier_module_tool_ui_use": "amplifier-bundle-ui-use",
     "qrcode": "qrcode",
     "amplifier_core": "amplifier-core",
     "amplifier_foundation": "amplifier-foundation",

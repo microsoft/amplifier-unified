@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from amplifier_foundation import Bundle
 
 from amplifier_web.host import session as host
 from amplifier_web.host.session import compose_configured_bundle
@@ -47,8 +48,9 @@ def mounted_host(tmp_path, monkeypatch):
         config=mounted_config, cleanup=AsyncMock(), execute=AsyncMock())
     prepared = SimpleNamespace(mount_plan={"session": {"orchestrator": {"module": "loop-live"}}},
                                create_session=AsyncMock(return_value=session))
-    loaded = SimpleNamespace(hooks=[], to_mount_plan=lambda: copy.deepcopy(prepared.mount_plan),
-                             prepare=AsyncMock(return_value=prepared))
+    loaded = Bundle(name="resume-fixture")
+    loaded.to_mount_plan = lambda: copy.deepcopy(prepared.mount_plan)
+    loaded.prepare = AsyncMock(return_value=prepared)
     registry = SimpleNamespace(list_registered=lambda: {}, find=lambda _: None, register=Mock(), save=Mock(),
                                load=AsyncMock(return_value=loaded))
     configurator = SimpleNamespace(apply_saved_settings=AsyncMock(), take_snapshot=Mock())
@@ -352,9 +354,9 @@ async def test_root_preparation_advertises_only_existing_human_transport(mounted
 async def test_host_binds_instruction_paths_after_overrides_except_frozen_snapshots(mounted_host, monkeypatch, frozen):
     h = mounted_host
     observed = []
-    class Root:
-        instruction = 'Original root.'
-        hooks = []
+    class Root(Bundle):
+        def __init__(self):
+            super().__init__(name='instruction-fixture', instruction='Original root.')
         def to_mount_plan(self):
             return {**copy.deepcopy(h.prepared.mount_plan), 'instruction': self.instruction}
         async def prepare(self, **kwargs):
@@ -384,7 +386,7 @@ async def test_host_binds_instruction_paths_after_overrides_except_frozen_snapsh
         ]
     # The source object is not given the host's context paths.
     assert root.instruction == 'Edited root.'
-    assert not hasattr(root, 'context')
+    assert root.context == {}
 
 
 async def test_prepared_new_chat_selection_reaches_public_controls_and_first_request(mounted_host):

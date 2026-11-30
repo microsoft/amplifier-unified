@@ -406,6 +406,7 @@ class ClientViews:
             if appearance.get('availability') != 'failed':
                 snapshot['view'] = {**snapshot.get('view', {}), **{
                     key: value for key, value in appearance['effective'].items() if key in ('scheme', 'layout')}}
+        snapshot["computers"] = self.service.computers.project(snapshot.get("selectedSessionId"))
         snapshot["computerVisual"] = self.service.computer_visual.project(self.current.get())
         snapshot["draftAttachments"] = copy.deepcopy(record.get("attachments", {}).get("", []))
         snapshot["attachmentDraftId"] = self.attachment_draft_id()

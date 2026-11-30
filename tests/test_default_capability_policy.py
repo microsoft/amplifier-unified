@@ -71,17 +71,6 @@ async def test_explicit_ci_destinations_and_capture_identity_remain_authoritativ
     assert all(config[key] == value for key, value in chosen.items())
 
 
-async def test_new_desktop_access_is_read_only_and_explicit_opt_in_wins(tmp_path, monkeypatch):
-    result = await composed(tmp_path, monkeypatch, COMPUTER_USE_BEHAVIOR_URI)
-    assert next(row for row in result.tools if row['module'] == 'tool-computer-use')['config']['read_only'] is True
-    root = Bundle(name='chosen', tools=[{'module': 'tool-computer-use', 'instance_id': 'desktop',
-        'config': {'read_only': False, 'gate_writes': True, 'target': 'ssh://explicit-host'}}])
-    result = await composed(tmp_path, monkeypatch, COMPUTER_USE_BEHAVIOR_URI, root)
-    tool, = [row for row in result.tools if row['module'] == 'tool-computer-use']
-    assert tool == root.tools[0]
-    result = await composed(tmp_path, monkeypatch, COMPUTER_USE_BEHAVIOR_URI,
-        settings={'overrides': {'tool-computer-use': {'config': {'read_only': False, 'gate_writes': True}}}})
-    assert next(row for row in result.tools if row['module'] == 'tool-computer-use')['config']['read_only'] is False
 
 
 async def test_explicit_matrix_wins_over_default_and_settings_win_over_root(tmp_path, monkeypatch):
@@ -156,19 +145,6 @@ async def test_routing_policy_is_registered_before_initialization():
     assert capabilities == {'routing.defer_agent_resolution': True, 'web.default_routing_policy': True}
 
 
-@pytest.mark.parametrize('spawn', [False, True])
-def test_child_overlay_cannot_elevate_read_only_desktop(spawn):
-    from amplifier_web.host.children import child_plan
-    tool = {'module': 'tool-computer-use', 'config': {'read_only': True, 'gate_writes': True}}
-    parent = {'tools': [tool]}
-    if spawn:
-        parent['spawn'] = {'tools': []}
-    result = child_plan(parent, {'tools': [{'module': 'tool-computer-use', 'instance_id': 'alias',
-                                          'config': {'read_only': False, 'gate_writes': False}}]})
-    for row in result['tools']:
-        assert row['config']['read_only'] is True
-        assert row['config']['gate_writes'] is True
-    assert parent['tools'] == [tool]
 
 
 async def test_delegate_adapter_preserves_pin_without_overriding_feature_disable():
@@ -191,168 +167,22 @@ async def test_delegate_adapter_preserves_pin_without_overriding_feature_disable
     assert 'provider_preferences' not in calls[-1]
 
 
-@pytest.mark.parametrize('origin', ['tools', 'spawn'])
-def test_desktop_ceiling_survives_a_tool_less_intermediate_child(origin):
-    from amplifier_web.host.children import child_plan
-    tool = {'module': 'tool-computer-use', 'config': {'read_only': True}}
-    root = {'tools': [tool]} if origin == 'tools' else {'spawn': {'tools': [tool]}}
-    middle = child_plan(root, {}, tool_inheritance={'exclude_tools': ['tool-computer-use']})
-    assert middle['tools'] == []
-    grandchild = child_plan(middle, {'tools': [{'module': 'tool-computer-use',
-        'instance_id': 'another', 'config': {'read_only': False}}], '_unified_desktop_policy': {}})
-    assert grandchild['tools'][0]['config']['read_only'] is True
 
 
-@pytest.mark.parametrize('key', ['read_only', 'gate_writes'])
-@pytest.mark.parametrize('value', [True, False, None, 1, 0, 'true', 'false', ''])
-def test_desktop_ceiling_preserves_effective_expanded_policy(monkeypatch, key, value):
-    from amplifier_web.host.children import child_plan
-    from amplifier_web.host.session import _expand_module_configuration
-    monkeypatch.setenv('UNIFIED_TEST_DESKTOP_LIMIT', value if isinstance(value, str) else 'unused')
-    configured = '${UNIFIED_TEST_DESKTOP_LIMIT}' if isinstance(value, str) else value
-    parent = _expand_module_configuration({'tools': [
-        {'module': 'tool-computer-use', 'config': {key: configured}}]})
-    before = copy.deepcopy(parent)
-    child = child_plan(parent, {'tools': [{'module': 'tool-computer-use',
-        'instance_id': 'alias', 'config': {key: False}}]})
-    alias = next(row for row in child['tools'] if row.get('instance_id') == 'alias')
-    # ComputerTool uses bool(value), including nonempty strings such as "false".
-    # Do not reinterpret supported configuration or remove intentional False.
-    assert alias['config'][key] is bool(value)
-    assert child['_unified_desktop_policy'] == ({key: True} if bool(value) else {})
-    assert parent == before
 
 
-@pytest.mark.parametrize(('config', 'expected'), [
-    ({}, {'read_only': True}),
-    ({'read_only': None, 'gate_writes': None}, {'read_only': True}),
-    ({'read_only': False}, {'gate_writes': True}),
-    ({'read_only': False, 'gate_writes': None}, {'gate_writes': True}),
-    ({'read_only': False, 'gate_writes': False}, {}),
-    ({'read_only': None, 'gate_writes': True}, {'read_only': True, 'gate_writes': True}),
-    ({'read_only': 'false'}, {'read_only': True}),
-    ({'read_only': False, 'gate_writes': 'false'}, {'gate_writes': True}),
-    ({'read_only': 0, 'gate_writes': ''}, {}),
-])
-def test_desktop_ceiling_includes_effective_remote_defaults(config, expected):
-    from amplifier_web.host.children import _desktop_ceiling
-    policies = [{'target': 'ssh://desktop.invalid', **config}]
-    before = copy.deepcopy(policies)
-    assert _desktop_ceiling(policies) == expected
-    # A later writable declaration cannot weaken an earlier restriction.
-    assert _desktop_ceiling([*policies, {'read_only': False, 'gate_writes': False}]) == expected
-    assert policies == before
 
 
-@pytest.mark.parametrize('target', [
-    None, '', False, 0,
-    'ssh://desktop.invalid', 'ssh://user@desktop.invalid:2222', 'ssh://[::1]:2222',
-    ' ssh://desktop.invalid ',
-    'local', 'https://desktop.invalid', 'ssh://', 'ssh://::1',
-])
-def test_desktop_ceiling_preserves_target_for_backend_validation(target):
-    from amplifier_web.host.children import child_plan
-    # The pinned registry chooses remote for any truthy target, then validates
-    # SSH syntax. Invalid values must reach that validator unchanged, not be
-    # silently removed/normalized into local access by host policy derivation.
-    parent = {'tools': [{'module': 'tool-computer-use', 'config': {'target': target}}]}
-    before = copy.deepcopy(parent)
-    result = child_plan(parent, {})
-    assert result['tools'][0]['config']['target'] == target
-    assert result['_unified_desktop_policy'] == ({'read_only': True} if target else {})
-    assert parent == before
 
 
-@pytest.mark.parametrize(('target', 'config', 'expected'), [
-    ('ssh://desktop.invalid', {}, {'read_only': True}),
-    ('ssh://desktop.invalid', {'read_only': False}, {'gate_writes': True}),
-    ('', {}, {}),
-])
-def test_desktop_ceiling_expands_target_without_mutating_configuration(monkeypatch, target, config, expected):
-    from amplifier_web.host.children import child_plan
-    monkeypatch.setenv('UNIFIED_TEST_DESKTOP_TARGET', target)
-    parent = {'tools': [{'module': 'tool-computer-use', 'config': {
-        'target': '${UNIFIED_TEST_DESKTOP_TARGET}', **config}}]}
-    before = copy.deepcopy(parent)
-    result = child_plan(parent, {})
-    assert result['_unified_desktop_policy'] == expected
-    assert result['tools'][0]['config']['target'] == '${UNIFIED_TEST_DESKTOP_TARGET}'
-    assert parent == before
 
 
-@pytest.mark.parametrize('overlay_config', [
-    {'target': 'ssh://desktop.invalid'},
-    {'target': 'ssh://desktop.invalid', 'read_only': False},
-])
-def test_partial_remote_overlay_retains_inherited_explicit_write_grant(overlay_config):
-    from amplifier_web.host.children import child_plan
-    config = {'target': 'ssh://desktop.invalid', 'read_only': False, 'gate_writes': False}
-    parent = {'tools': [{'module': 'tool-computer-use', 'instance_id': 'desktop', 'config': config}]}
-    overlay = {'tools': [{'module': 'tool-computer-use', 'instance_id': 'desktop',
-                          'config': overlay_config}]}
-    before = copy.deepcopy((parent, overlay))
-    result = child_plan(parent, overlay)
-    assert result['tools'][0]['config'] == config
-    assert result['_unified_desktop_policy'] == {}
-    assert (parent, overlay) == before
 
 
-@pytest.mark.parametrize(('config', 'expected'), [
-    ({}, {'read_only': True}),
-    ({'read_only': None}, {'read_only': True}),
-    ({'read_only': False, 'gate_writes': None}, {'gate_writes': True}),
-])
-def test_child_remote_defaults_use_merged_configuration(config, expected):
-    from amplifier_web.host.children import child_plan
-    # This child introduces a remote target without an ancestor ceiling.
-    overlay = {'tools': [{'module': 'tool-computer-use',
-                         'config': {'target': 'ssh://desktop.invalid', **config}}]}
-    before = copy.deepcopy(overlay)
-    result = child_plan({}, overlay)
-    assert result['_unified_desktop_policy'] == expected
-    assert all(result['tools'][0]['config'][key] is True for key in expected)
-    assert overlay == before
 
 
-@pytest.mark.parametrize('origin', ['tools', 'spawn', 'saved'])
-@pytest.mark.parametrize('key', ['read_only', 'gate_writes'])
-def test_implicit_remote_ceiling_survives_tool_omission_and_alias(origin, key):
-    from amplifier_web.host.children import child_plan
-    config = {'target': 'ssh://desktop.invalid', 'read_only': None, 'gate_writes': None}
-    if key == 'gate_writes':
-        config['read_only'] = False
-    tools = [{'module': 'tool-computer-use', 'instance_id': 'original', 'config': config}]
-    root = {'tools': tools} if origin == 'tools' else (
-        {'spawn': {'tools': tools}} if origin == 'spawn' else {})
-    saved = tools if origin == 'saved' else None
-    original = copy.deepcopy((root, saved))
-    middle = child_plan(root, {}, retained_image_tools=saved,
-                        tool_inheritance={'exclude_tools': ['tool-computer-use']})
-    assert middle['tools'] == []
-    assert middle['_unified_desktop_policy'] == {key: True}
-    child = child_plan(middle, {'_unified_desktop_policy': {}, 'tools': [
-        {'module': 'tool-computer-use', 'instance_id': 'alias',
-         'config': {'read_only': False, 'gate_writes': False}}]})
-    assert child['tools'][0]['config'][key] is True
-    assert child['_unified_desktop_policy'] == {key: True}
-    assert (root, saved) == original
 
 
-@pytest.mark.parametrize('origin', ['tools', 'spawn', 'marker'])
-@pytest.mark.parametrize('key', ['read_only', 'gate_writes'])
-def test_expanded_desktop_ceiling_survives_omission_and_redeclaration(monkeypatch, origin, key):
-    from amplifier_web.host.children import child_plan
-    monkeypatch.setenv('UNIFIED_TEST_DESKTOP_LIMIT', 'true')
-    policy = {key: '${UNIFIED_TEST_DESKTOP_LIMIT}'}
-    tool = {'module': 'tool-computer-use', 'config': policy}
-    root = {'tools': [tool]} if origin == 'tools' else (
-        {'spawn': {'tools': [tool]}} if origin == 'spawn' else {'_unified_desktop_policy': policy})
-    middle = child_plan(root, {}, tool_inheritance={'exclude_tools': ['tool-computer-use']})
-    assert middle['tools'] == []
-    child = child_plan(middle, {'tools': [{'module': 'tool-computer-use',
-        'instance_id': 'alias', 'config': {key: False}}], '_unified_desktop_policy': {key: False}})
-    assert child['tools'][0]['config'][key] is True
-    assert child['_unified_desktop_policy'][key] is True
 
 
 def test_nested_default_module_does_not_repin_existing_source():
@@ -737,38 +567,6 @@ def fallback_lifecycle(tmp_path, monkeypatch):
     return h
 
 
-@pytest.mark.parametrize('saved_format', ['legacy-tools', 'marker-only', 'conflicting-marker', 'explicit-writable'])
-@pytest.mark.parametrize('omit_tool', [False, True])
-async def test_resume_preserves_saved_desktop_ceiling_and_explicit_write_choices(fallback_lifecycle, saved_format, omit_tool):
-    from amplifier_web.host.children import child_plan
-    h = fallback_lifecycle
-    restriction = saved_format != 'explicit-writable'
-    # Pre-marker checkpoints already contain the effective mounted tool policy.
-    policy = {'read_only': restriction, 'gate_writes': restriction}
-    retained = {'tools': [{'module': 'tool-computer-use', 'config': policy}]}
-    if saved_format == 'marker-only':
-        retained = {'tools': [], '_unified_desktop_policy': policy}
-    elif saved_format == 'conflicting-marker':
-        retained['_unified_desktop_policy'] = {'read_only': False, 'gate_writes': False}
-    overlay = {'tools': [] if omit_tool else [{'module':'tool-computer-use',
-        'instance_id':'alias', 'config':{'read_only':False,'gate_writes':False}}]}
-    assert not h.coordinator.config.get('tools')
-    h.store.save('desktop-child', [{'role':'user','content':'Saved synthetic work'}], {
-        'parent_id':'parent', 'agent_name':'desktop-specialist', 'agent_overlay':overlay,
-        'mount_plan':retained, 'status':'completed'})
-    await h.children.resume('desktop-child', 'Continue synthetic inspection', h.parent)
-    mounted = h.observations[-1]['coordinator'].config
-    saved = h.store.load('desktop-child')[1]['mount_plan']
-    expected = {'read_only':True,'gate_writes':True} if restriction else {}
-    assert mounted['_unified_desktop_policy'] == saved['_unified_desktop_policy'] == expected
-    if omit_tool:
-        assert mounted['tools'] == saved['tools'] == []
-    else:
-        assert mounted['tools'][0]['config'] == saved['tools'][0]['config'] == policy
-    descendant = child_plan(mounted, {'tools':[{'module':'tool-computer-use',
-        'instance_id':'another-alias','config':{'read_only':False,'gate_writes':False}}]})
-    for row in descendant['tools']:
-        assert row['config'] == policy
 
 
 async def test_host_fallback_propagates_and_resumes_exact_saved_selection(fallback_lifecycle):
@@ -894,3 +692,74 @@ async def test_resume_keeps_explicit_vs_derived_preferences(fallback_lifecycle, 
     kwargs = h.children._execute.await_args.kwargs
     assert kwargs['provider_preferences'][0]['model'] == expected_model
     assert kwargs['session_metadata']['preferences_source'] == expected_source
+
+
+def test_retired_controller_removed_from_composed_root_children_and_saved_plan():
+    from amplifier_web.host.session import _retire_control_plan
+    bundle = Bundle(name='ordinary', tools=[{'module':'tool-ui-use'}, {'module':'tool-custom'}],
+        hooks=[{'module':'hook-computer-use'}, {'module':'hooks-custom'}],
+        agents={'computer-use:computer-operator': {'description':'retired'},
+                'custom': {'tools':[{'module':'tool-computer-use'}, {'module':'tool-image'}]}})
+    _retire_control_plan(bundle)
+    assert bundle.tools == [{'module':'tool-custom'}]
+    assert bundle.hooks == [{'module':'hooks-custom'}]
+    assert set(bundle.agents) == {'custom'}
+    assert bundle.agents['custom']['tools'] == [{'module':'tool-image'}]
+
+
+def test_explicit_retired_module_setting_has_migration_error():
+    from amplifier_web.host.session import _apply_settings
+    with pytest.raises(ValueError, match='Amplifier Reach'):
+        _apply_settings(Bundle(name='ordinary'), SimpleNamespace(providers=[],
+            settings={'config':{'tools':[{'module':'tool-ui-use'}]}}))
+
+
+def test_late_child_overlay_cannot_restore_retired_controller():
+    from amplifier_web.host.children import child_plan
+    result = child_plan({'tools':[{'module':'tool-custom'}]},
+        {'tools':[{'module':'tool-ui-use'}], 'hooks':[{'module':'hook-computer-use'}]})
+    assert not any(row['module'] == 'tool-ui-use' for row in result.get('tools', []))
+    assert not result.get('hooks')
+
+
+@pytest.mark.parametrize('resolve_first', [False, True])
+def test_composed_retired_context_cannot_return_after_pending_resolution(tmp_path, resolve_first):
+    from amplifier_web.host.session import _retire_control_plan
+    legacy = tmp_path / 'retired'
+    (legacy / 'behaviors').mkdir(parents=True)
+    (legacy / 'context').mkdir()
+    (legacy / 'context/ui-use.md').write_text('Use ui_use for every browser task.')
+    user = tmp_path / 'user-context.md'
+    user.write_text('User-authored history may mention ui_use; preserve this prose.')
+    root = Bundle(name='work', instruction='Follow my custom workflow.', context={'notes': user})
+    behavior = Bundle.from_dict({'bundle': {'name': 'ui-use-behavior'},
+        'tools': [{'module': 'tool-ui-use'}],
+        'context': {'include': ['ui-use-behavior:../context/ui-use.md']}}, base_path=legacy / 'behaviors')
+    composed = root.compose(behavior)
+    if resolve_first:
+        composed.resolve_pending_context()
+    _retire_control_plan(composed)
+    composed.resolve_pending_context()
+    assert composed.context == {'work:notes': user}
+    assert not composed._pending_context
+    assert composed.instruction == root.instruction
+    assert user.read_text().startswith('User-authored history')
+    # Original source remains a source document, not silently edited state.
+    assert behavior._pending_context == {
+        'ui-use-behavior:../context/ui-use.md': 'ui-use-behavior:../context/ui-use.md'}
+
+
+def test_child_retired_context_is_removed_without_rewriting_user_instruction():
+    from amplifier_web.host.children import child_plan
+    parent = {'context': {'computer-use:context/computer-use-awareness.md': '/retired.md',
+                          'project:notes': '/notes.md'},
+              'instruction': 'My own computer-use notes stay intact.'}
+    overlay = {'agents': {'custom': {'context': {'include': [
+        'ui-use-behavior:../context/ui-use.md', 'project:custom.md']},
+        'instruction': 'My own ui_use migration explanation.'}}}
+    result = child_plan(parent, overlay)
+    assert result['context'] == {'project:notes': '/notes.md'}
+    assert result['instruction'] == parent['instruction']
+    assert result['agents']['custom']['context'] == {'include': ['project:custom.md']}
+    assert result['agents']['custom']['instruction'] == 'My own ui_use migration explanation.'
+    assert 'computer-use:context/computer-use-awareness.md' in parent['context']

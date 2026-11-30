@@ -1275,7 +1275,7 @@ class UpdateManager:
 
     async def featureInstall(self, feature, hostInstanceId, request_id):
         from .app_features import FEATURES, record
-        from .app_updates import stage, activate, installed_extras, prepare_browser
+        from .app_updates import stage, activate, installed_extras
         request_id = request_id or uuid.uuid4().hex
         try:
             if hostInstanceId != self.service.instance_id:
@@ -1288,17 +1288,8 @@ class UpdateManager:
                 raise ValueError('Another update is pending. Finish or inspect that update before adding a feature.')
             async with self.lock:
                 if feature in installed_extras():
-                    browser_receipt = None
-                    if feature == 'managed-browser':
-                        import sys
-                        self.diagnostics.begin('application', self.running_identity.get('revision'))
-                        await record(self, request_id, 'staging', feature=feature,
-                            detail='Preparing the browser binary in this service’s own cache.')
-                        browser_receipt = await prepare_browser(self, sys.executable, [feature])
                     await record(self, request_id, 'already_installed', feature=feature,
-                        **({'managedBrowser':browser_receipt} if browser_receipt else {}),
-                        detail='Browser launch verified using '+browser_receipt['selection']+' executable; refresh browser readiness.' if browser_receipt
-                            else 'The optional package is already installed. Decision support also requires current conversation components.')
+                        detail='The optional decision-provider package is already installed.')
                     return
                 await record(self, request_id, 'staging', feature=feature,
                     detail='Qualifying '+FEATURES[feature]+' against this same app and its existing components.')

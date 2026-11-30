@@ -1,5 +1,9 @@
 # UI-use in normal Unified chats — October 20, 2026
 
+**Retained historical evidence.** UI-use and this controller preview were retired in
+0.137.0. Current setup and control use [Amplifier Reach](../clients/computers.md).
+The versions, measurements and procedures below describe the former implementation.
+
 The preview now includes main **0.25.0**, commit
 `361cf121ab0ab71bacd253ce3b92688fcac81e61`, updated on October 22. The current
 client build is `5ae1db42e9f1baca`. See the dated qualifications below; the
@@ -18,7 +22,7 @@ improvement; the tested desktop tasks completed through ordinary vision recovery
 
 ## Recorded trial flow
 
-For current setup, follow [browser tasks and optional decision services](../clients/browser-and-decision-setup.md).
+For current setup, follow [Computers](../clients/computers.md).
 These historical trials used a new chat with the Work bundle including UI-use,
 an isolated synthetic form and desktop fixture, and Jev explicitly configured
 for browser and computer selection. No special tool names were needed.
@@ -124,7 +128,7 @@ Missing optional backends fall back to ordinary selection. Missing executors
 return a recovery choice. A pinned connected account/device never silently moves
 to a different browser. Possible unknown effects are not replayed automatically.
 
-See [UI-use host contract](../../contracts/ui-use.v1.md) and
+See [the historical UI-use contract](https://github.com/microsoft/amplifier-unified/blob/8054cfe27b15feb3b824292e559f5a3827461634/contracts/ui-use.v1.md) and
 [device connection contract](../../contracts/device-connections.v1.md).
 
 ## Measured live flows

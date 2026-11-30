@@ -92,6 +92,7 @@ class Connection:
         self.ready = asyncio.get_running_loop().create_future()
         self.handshake_timeout = handshake_timeout
         self.failure = None
+        self.client = None
         self.challenge = None
         self.catalog_epoch = 0
         self.account_guard = None
@@ -180,7 +181,7 @@ class Connection:
                     from mcp.client.streamable_http import streamable_http_client
                     protect_diagnostics()
                     http = await stack.enter_async_context(httpx2.AsyncClient(
-                        headers=self.secrets, auth=self.auth, timeout=30, trust_env=False,
+                        headers=self.secrets, auth=self.auth, timeout=httpx2.Timeout(30, read=None), trust_env=False,
                         event_hooks={"request": [self._request], "response": [self._response]}, follow_redirects=False))
                     transport = streamable_http_client(self.config["url"], http_client=http)
                 else:
@@ -188,10 +189,11 @@ class Connection:
                     transport = stdio_client(StdioServerParameters(command=self.config["command"],
                         args=self.config.get("args", []), env=self.secrets,
                         cwd=self.config.get("cwd") or None), errlog=errlog)
-                client = await stack.enter_async_context(Client(observed(transport, self), read_timeout_seconds=self.handshake_timeout,
+                client = await stack.enter_async_context(Client(observed(transport, self), read_timeout_seconds=None,
                     extensions=[advertise("io.modelcontextprotocol/ui", {"mimeTypes": [APP_MIME]}),
                                 advertise("io.amplifier/account-identity", {"version": 1})],
                     message_handler=self._message, cache=None))
+                self.client = client
                 instructions = client.instructions or ""
                 self.ready.set_result({"protocolVersion": client.protocol_version,
                     "serverInfo": _json(client.server_info), "capabilities": _json(client.server_capabilities),
@@ -249,6 +251,7 @@ class Connection:
             if current and not current.done():
                 current.set_exception(ValueError("The MCP connection closed. Work was not replayed."))
         finally:
+            self.client = None
             while not self.queue.empty():
                 pending = self.queue.get_nowait()
                 if not pending[3].done():
@@ -256,6 +259,23 @@ class Connection:
             if self.changed:
                 await self.changed(self, "closed")
             _private_diagnostics.reset(diagnostic_scope)
+
+    async def interrupt(self, name, arguments, *, timeout=30, expected_epoch=None):
+        """A control request on the live session, independent of its work queue."""
+        from .smart_tools import _json
+        if name != 'amplifier_reach_interrupt':
+            raise ValueError('Only Amplifier Reach Interrupt bypasses the tool queue.')
+        client = self.client
+        if client is None or self.task.done() or self.failure:
+            raise ValueError('The computer connection closed before Interrupt was sent.')
+        async with asyncio.timeout(timeout):
+            if self.account_guard:
+                await self.account_guard(client)
+            if self.client is not client or (expected_epoch is not None and expected_epoch != self.catalog_epoch):
+                raise ValueError('The computer connection changed before Interrupt. Reconnect and inspect its state.')
+            # MCP multiplexes request IDs. Reach dispatches this control request
+            # concurrently so the original caller can cancel its local model wait.
+            return _json(await client.call_tool(name, arguments, read_timeout_seconds=timeout))
 
     async def request(self, method, *args, timeout=60, expected_epoch=None, dispatch_guard=None, **kwargs):
         if self.task.done() or self.failure:

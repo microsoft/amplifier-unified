@@ -10,7 +10,6 @@ ROUTING_BEHAVIOR_URI = "git+https://github.com/microsoft/amplifier-bundle-routin
 DEFAULT_BEHAVIORS = {
     SHELL_BEHAVIOR_URI: "Unified shell",
     IMAGEGEN_BEHAVIOR_URI: "Image generation",
-    COMPUTER_USE_BEHAVIOR_URI: "Computer use",
     CONTEXT_INTELLIGENCE_BEHAVIOR_URI: "Context intelligence",
     ROUTING_BEHAVIOR_URI: "Model routing",
 }
@@ -46,6 +45,9 @@ def app_behaviors(settings):
     if "app" in bundle:
         behaviors, seen = [], set()
         for uri in bundle["app"]:
+            if (isinstance(uri, str) and uri.startswith("git+https://github.com/microsoft/amplifier-bundle-computer-use")
+                    and urlsplit(uri.removeprefix("git+")).path.rsplit("@", 1)[0].removesuffix(".git") == "/microsoft/amplifier-bundle-computer-use"):
+                continue  # Retired built-in controller; historical settings remain inspectable.
             canonical = default_behavior_uri(uri)
             if canonical is None or canonical not in seen:
                 behaviors.append(uri)
@@ -65,3 +67,37 @@ def resolve_builtin_behavior(uri):
         # Keep the repository boundary explicit for Foundation namespace lookup.
         return resource_root().as_uri() + "#subdirectory=behaviors/unified-shell.yaml"
     return uri
+
+
+RETIRED_CONTROL_MODULES = frozenset({'tool-ui-use', 'tool-computer-use', 'hook-computer-use'})
+RETIRED_CONTROL_CONTEXT = frozenset({
+    'ui-use-behavior:../context/ui-use.md',
+    'computer-use:context/computer-use-awareness.md',
+})
+
+
+def retire_control_context(context):
+    """Remove known controller-owned includes, never search or rewrite user prose."""
+    if not isinstance(context, dict):
+        return context
+    result = {key: value for key, value in context.items() if key not in RETIRED_CONTROL_CONTEXT}
+    if isinstance(result.get('include'), list):
+        result['include'] = [value for value in result['include']
+                             if not isinstance(value, str) or value not in RETIRED_CONTROL_CONTEXT]
+    return result
+
+
+def retire_control_modules(node):
+    """Trim unsupported built-ins from a composed plan; source documents stay intact."""
+    for kind in ('tools', 'hooks'):
+        if kind in node:
+            node[kind] = [row for row in node[kind] if row.get('module') not in RETIRED_CONTROL_MODULES]
+    if 'context' in node:
+        node['context'] = retire_control_context(node['context'])
+    agents = node.get('agents', {})
+    for name in list(agents):
+        if name == 'computer-use:computer-operator':
+            del agents[name]
+        elif isinstance(agents[name], dict):
+            retire_control_modules(agents[name])
+    return node

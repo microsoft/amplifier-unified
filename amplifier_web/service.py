@@ -69,7 +69,6 @@ def command_fingerprint(action, args, origin, client_id, *, caller_session_id=No
 
 
 ACTION_DEFINITIONS = {
-    "desktop.readiness": ("Inspect the serving host's native observation preflight and already-mounted conversation tools. No activation, capture, permission prompt, worker startup or provider change. Browser account/tab context is reported only when the owning transport exposes it.", schema({"sessionId": string(200)}, [])),
     "runtime.dependencies": ("Inspect exact host and already-running session runtime paths, public artifact package versions, and optional rendering tools. Set verifyImports to probe the six public authoring libraries in isolated child processes. Does not install dependencies, start a session, select a chat or prove rendering success.", schema({"sessionId": string(200), "verifyImports": {"type": "boolean"}}, [])),
     "terminal.prepare": ("Prepare a private, short-lived terminal setup download for a configured service address. Installs on the computer where the user runs it; does not install on the server.", schema({"server": string(500), "platform": {"enum": ["macos-arm64", "linux-arm64"]}, "name": string(80)}, ["server", "platform", "name"])),
     "terminal.devices": ("List enrolled terminal connections without revealing credentials.", schema({})),
@@ -181,7 +180,6 @@ ACTION_DEFINITIONS = {
     "providers.save": ("Add or edit a provider connection",schema({"sessionId":string(200),"id":string(200),"module":string(200),"source":string(4000),"config":{"type":"object"},"apiKey":string(16000),"apiKeyEnv":string(200),"useGitHubCli":{"type":"boolean"},"scope":{"enum":["global","project","local"]}},["module","config"])),
     "providers.finishSetup": ("Save a connection's default model and optional reasoning effort while preserving credentials, other provider fields and model rules. Omitted effort preserves it; null uses the provider default, distinct from the literal effort none. expectedModel rejects a stale default edit. Optionally initialize balanced routing only for the first connection without custom routing.",schema({"sessionId":string(200),"id":string(200),"model":string(200),"effort":{"type":["string","null"],"maxLength":100},"expectedModel":string(200),"scope":{"enum":["global","project","local"]},"initializeRouting":{"type":"boolean"}},["id","model"])),
     "providers.decisionModels": ("List installed optional decision backends and saved per-surface preferences. No inference or credential discovery.", schema({"sessionId":string(200),"workspace":string(4000),"location":LOCATION}, [])),
-    "providers.configureDecisions": ("Save an explicit browser, computer, or both selection preference for new sessions. Both saves the same choice for the two independent purposes atomically. Standard remains the default. Requires separately composed UI-use tools; decision selection also requires a decision backend. Does not install or enable tools or change approvals.", schema({"sessionId":string(200),"purpose":{"enum":["browser","computer","both"]},"mode":{"enum":["standard","decision"]},"allowExternalState":{"type":"boolean"},"backend":schema({"provider":string(100),"model":string(200),"endpoint":string(2000)},["provider","model"]),"scope":{"enum":["global","project","local"]}},["purpose","mode","scope"])),
     "providers.imageModels": ("Discover compatible image models through a saved connection without generating an image",schema({"location":LOCATION,"id":string(200),"sessionId":string(200),"workspace":string(4000),"refresh":{"type":"boolean"}},["id"])),
     "providers.remove": ("Remove a provider connection",schema({"sessionId":string(200),"id":string(200),"scope":{"enum":["global","project","local"]}},["id"])),
     "providers.testMessage": ("Send a small real inference request using a saved provider and model. May incur provider usage charges. Creates no conversation.",schema({"id":string(200),"sessionId":string(200),"workspace":string(4000),"model":string(200)},["id"])),
@@ -243,7 +241,7 @@ ACTION_DEFINITIONS = {
     "maintenance.resetCleanup": ("Retry older successful reset recovery cleanup without repeating the reset",schema({},[])),
     "maintenance.repair": ("Repair runtime dependency installation while idle",schema()),
     "updates.app": ("Stage a published application release and restart when idle",schema()),
-    "updates.featureInstall": ("Explicitly add optional browser, decision-provider or native observation support to the same serving app revision, preserving installed dependencies and extras. Qualifies an isolated candidate, installs and restarts through existing idle/queue guards. Does not configure a model, grant OS permission or grant control. Inspect updates.featureResults for the durable outcome; do not replay an unknown result.", schema({"feature":{"enum":["native-desktop","managed-browser","decisions-openai","decisions-azure","decisions-jev","decisions-local"]},"hostInstanceId":string(200)})),
+    "updates.featureInstall": ("Explicitly add optional decision-provider support to the same serving app revision, preserving installed dependencies and extras. Qualifies an isolated candidate, installs and restarts through existing idle/queue guards. Does not configure a model, grant OS permission or grant control. Inspect updates.featureResults for the durable outcome; do not replay an unknown result.", schema({"feature":{"enum":["decisions-openai","decisions-azure","decisions-jev","decisions-local"]},"hostInstanceId":string(200)})),
     "updates.smartToolRollback": ("Restore the previous installed Smart Tool revision when idle; preserves conversation history.", schema({"id":string(200)},["id"])),
     "updates.smartToolRetry": ("Retry one failed Smart Tool update using its current update resultId (or previous installation ID when no resultId is present). Healthy tools are not repeated.", schema({"id":string(200)},["id"])),
     "updates.smartToolSkip": ("Skip one failed Smart Tool revision using its current update resultId (or previous installation ID when no resultId is present). Retain the current installation; newer revisions remain eligible.", schema({"id":string(200)},["id"])),
@@ -303,6 +301,8 @@ ACTION_DEFINITIONS.update(theme_library_definitions(schema, string))
 
 from .smart_canvas import definitions as smart_tool_definitions
 ACTION_DEFINITIONS.update(smart_tool_definitions(schema, string))
+from .computers import Computers, definitions as computer_definitions
+ACTION_DEFINITIONS.update(computer_definitions(schema, string))
 from .conversation_library import definitions as library_definitions
 LIBRARY_ACTIONS = library_definitions(schema, string)
 ACTION_DEFINITIONS.update(LIBRARY_ACTIONS)
@@ -468,7 +468,7 @@ for _access, _actions in {
         "worktree.create", "worktree.attach", "worktree.handoff",
         "coordination.review",
         *INTEGRATION_EVIDENCE_ACTIONS,
-        "workspace.deleteFiles", "desktop.readiness", "configuration.inspect", "session.recover", "approval.respond",
+        "workspace.deleteFiles", "configuration.inspect", "session.recover", "approval.respond",
         "canvas.show", "canvas.openFile", "canvas.openAttachment", "canvas.openGif", "canvas.select", "canvas.reference",
         *MESSAGE_INTERACTIONS,
         *operation_definitions(), *observation_definitions(schema, string),
@@ -582,6 +582,7 @@ class AppService:
         self.update_manager = None
         self.management = None
         self.smart_tools = None
+        self.computers = Computers(self)
         self.smart_canvas = None
         self.queues = set()
         self.queue_tokens = {}
@@ -2480,9 +2481,15 @@ class AppService:
         if action in {'session.deletePreview', 'session.delete'}:
             from .managed_deletion import dispatch as delete_managed_chat
             return await delete_managed_chat(self, action, args, origin, include_state)
-        if action == 'desktop.readiness':
-            from .desktop_readiness import dispatch as desktop_readiness
-            return await desktop_readiness(self, args, origin, expected_revision, caller_session_id)
+        if action == 'smartTools.call' and self.computers.recognized(args.get('id'), args.get('name')):
+            # Reuse the durable generic operation owner but return its actual
+            # image content. A Reach task has no arbitrary host task deadline.
+            return await self.computers.dispatch('computers.call', {
+                'deviceId': args['id'], 'sessionId': args.get('sessionId') or caller_session_id,
+                'name': args['name'], 'arguments': args.get('arguments', {})},
+                origin, caller_session_id, command_id)
+        if action.startswith('computers.'):
+            return await self.computers.dispatch(action, args, origin, caller_session_id, command_id)
         if action in INTEGRATION_EVIDENCE_ACTIONS:
             from .integration_evidence import dispatch as integration_dispatch
             return await integration_dispatch(self, action, args, origin, command_id, caller_session_id)
@@ -5350,14 +5357,16 @@ class AppService:
         if current is not None and not current():
             return
         if self._session(sid, hydrate=False).get('externalAgent'):
-            return await self.external_conversations.stop(sid)
+            return await asyncio.gather(self.computers.interrupt(sid), self.external_conversations.stop(sid))
         # The Stop revision is already durable. Release invalidated inbox slots
         # even while the actual worker interruption is slow or unavailable.
         await self.collaboration.drain(sid)
         if current is not None and not current():
             return
         if self.runtime:
-            await self.runtime.stop(sid)
+            await asyncio.gather(self.computers.interrupt(sid), self.runtime.stop(sid))
+        else:
+            await self.computers.interrupt(sid)
         await self._observe_stop("runtime.status", {"sessionId": sid, "status": "stopped",
             **({'stopBoundary': boundary} if boundary is not None else {})}, current)
         # Once the exact Stop has settled, ordinary queued input can be examined
@@ -6291,8 +6300,7 @@ class AppService:
             from .linked_instances import agent_route
             self.collaboration.active_binding(self._session(session_id, hydrate=False))
             return await agent_route(self.linked_instances, operation, args)
-        if operation == 'ui.use':
-            return await self.ui_use.call(session_id, args.get('operation'), args.get('args', {}))
+
         if operation == 'context.prepare':
             from .preparation_context import OPERATIONS, SECTION_TIMEOUT
             async def read(name):
@@ -6513,9 +6521,9 @@ class AppService:
                 if action_args.get('sessionId',session_id) != session_id:
                     raise AppError('Recall actions must identify the calling conversation.',409)
                 action_args['sessionId'] = session_id
-            if args['action'] == 'desktop.readiness':
+            if args['action'].startswith('computers.'):
                 if action_args.get('sessionId', session_id) != session_id:
-                    raise AppError('Desktop readiness must target the calling conversation.', 409)
+                    raise AppError('Computer access must target the calling conversation.', 409)
                 action_args['sessionId'] = session_id
             if args['action'].startswith(('voice.visual.', 'computer.visual.')):
                 if action_args.get('sessionId', session_id) != session_id:

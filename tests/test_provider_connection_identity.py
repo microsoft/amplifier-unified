@@ -191,6 +191,7 @@ _PROCESS = r'''
 import asyncio, json, os, sys
 from pathlib import Path
 from types import SimpleNamespace
+from amplifier_foundation import Bundle
 from amplifier_web.host.config import load_config, expand_environment
 from amplifier_web.host.session import apply_provider_environment, _apply_settings
 from amplifier_web.provider_catalog import configured_binding, mounted_catalog_keys, implementation_identity
@@ -213,7 +214,7 @@ if request['mode'] == 'host':
 else:
     config = load_config(workspace, home=home)
     if request['mode'] in ('composed_worker', 'prepared_worker'):
-        bundle = SimpleNamespace(providers=[], tools=[], hooks=[], agents={}, session={})
+        bundle = Bundle(name="provider-identity-fixture")
         _apply_settings(bundle, config)
         rows = bundle.providers
     else:
@@ -516,9 +517,9 @@ def test_source_less_saved_connection_matches_actual_host_composition(tmp_path, 
     from amplifier_web.host.config import load_config
     from amplifier_web.host.session import _apply_settings
     from amplifier_web.provider_catalog import conversation_bindings
-    from types import SimpleNamespace
+    from amplifier_foundation import Bundle
     config = load_config(tmp_path, home=tmp_path / 'app')
-    bundle = SimpleNamespace(providers=[], tools=[], hooks=[], agents={}, session={})
+    bundle = Bundle(name="provider-identity-fixture")
     _apply_settings(bundle, config)
     saved = tmp_path / 'app' / 'sessions' / 'fixture' / 'configuration.json'
     saved.parent.mkdir(parents=True)

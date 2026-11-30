@@ -483,13 +483,6 @@
       ]
     },
     {
-      "id": "desktop-readiness",
-      "command": [
-        "node",
-        "tests/web/desktop-readiness-browser.mjs"
-      ]
-    },
-    {
       "id": "memory-personalization",
       "command": [
         "node",
@@ -1317,7 +1310,6 @@
     "composer-return",
     "composer-return-mounted",
     "surface-context",
-    "desktop-readiness",
     "memory-personalization",
     "publishing",
     "portability",

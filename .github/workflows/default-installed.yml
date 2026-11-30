@@ -6,10 +6,6 @@ on:
         description: Run only the published 0.55.0 Mac shared-source acceptance
         type: boolean
         default: false
-      desktop_safety:
-        description: Run the separate fixed 22+3 desktop proof instead of the IC-13 baseline
-        type: boolean
-        default: false
       root_guest:
         description: Run only the eight isolated Linux UID-separated guest cases
         type: boolean
@@ -21,9 +17,6 @@ on:
   workflow_call:
     inputs:
       mac_packaged:
-        type: boolean
-        default: false
-      desktop_safety:
         type: boolean
         default: false
       root_guest:
@@ -54,12 +47,11 @@ jobs:
       - name: Reject conflicting fixed stages before preparation
         shell: bash
         env:
-          DESKTOP_SAFETY: ${{ inputs.desktop_safety }}
           ROOT_GUEST: ${{ inputs.root_guest }}
           INSTALLED_PWA: ${{ inputs.installed_pwa }}
         run: |
           selected=0
-          for choice in "$DESKTOP_SAFETY" "$ROOT_GUEST" "$INSTALLED_PWA"; do
+          for choice in "$ROOT_GUEST" "$INSTALLED_PWA"; do
             if [[ "$choice" == true ]]; then selected=$((selected + 1)); fi
           done
           if (( selected > 1 )); then echo "Select one fixed stage" >&2; exit 1; fi
@@ -89,13 +81,11 @@ jobs:
       - name: Run the manual installed-wheel owner, never the live host runtime
         shell: bash
         env:
-          DESKTOP_SAFETY: ${{ inputs.desktop_safety }}
           ROOT_GUEST: ${{ inputs.root_guest }}
           INSTALLED_PWA: ${{ inputs.installed_pwa }}
         run: |
           set -o pipefail
           extra=()
-          if [[ "$DESKTOP_SAFETY" == true ]]; then extra+=(--desktop-safety); fi
           if [[ "$ROOT_GUEST" == true ]]; then extra+=(--root-guest); fi
           if [[ "$INSTALLED_PWA" == true ]]; then extra+=(--installed-pwa); fi
           python scripts/qualify_default_installed.py run \

@@ -34,10 +34,9 @@ It retains saved provider accounts but mounts their package-owned decision hooks
 without adding a chat provider or weakening Core's provider validation. Exact
 source/account credentials and child/resume binding remain authoritative. A hook
 may report an account unavailable only after complete rollback and explicit host
-acceptance; safe diagnostics explain the failure while configured ordinary UI-use
-selection may continue. Unknown, cancelled or unsafe mount receipts abort
+acceptance; safe diagnostics explain the failure while the configured caller may continue without that optional backend. Unknown, cancelled or unsafe mount receipts abort
 initialization. The host does not excuse arbitrary hook failures or use a backend
-left behind by a rejected mount. See [the UI-use contract](../contracts/ui-use.v1.md).
+left behind by a rejected mount. See [saved decision accounts](clients/decision-accounts.md).
 
 Root explicit selection, default selection, named child accounts, inherited and
 resumed selections are checked before executing work. A broken selected account

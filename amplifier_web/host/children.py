@@ -35,24 +35,6 @@ def _module_id(row):
     return row.get("module") or row.get("id")
 
 
-def _desktop_ceiling(policies):
-    """Union effective ComputerTool restrictions, including remote defaults."""
-    from .config import expand_environment
-    ceiling = {}
-    for policy in policies:
-        config = expand_environment(policy)
-        # Computer Use's registry selects the remote path for a truthy target.
-        # Leave target parsing/errors to that registry: never mount, probe, or
-        # rewrite an invalid target into a usable local/default configuration.
-        remote = bool(config.get("target"))
-        read_only = config.get("read_only")
-        read_only = remote if read_only is None else bool(read_only)
-        gate_writes = config.get("gate_writes")
-        gate_writes = remote and not read_only if gate_writes is None else bool(gate_writes)
-        for key, restricted in (("read_only", read_only), ("gate_writes", gate_writes)):
-            if restricted:
-                ceiling[key] = True
-    return ceiling
 
 
 def _restrict_child_tools(rows, policies, working_dir, modules):
@@ -117,16 +99,6 @@ def child_plan(parent, overlay, *, tool_inheritance=None, hook_inheritance=None,
     spawn = parent.get("spawn") or {}
     if retained_image_tools is not None and not isinstance(retained_image_tools, list):
         raise ValueError("Saved child tools must be a list of module declarations.")
-    desktop_policies = [parent.get("_unified_desktop_policy", {})]
-    for rows in (parent.get("tools", []), spawn.get("tools", []), retained_image_tools or []):
-        desktop_policies.extend(row.get("config", {}) for row in rows
-                                if isinstance(row, dict) and row.get("module") == "tool-computer-use")
-    # Partial overlays inherit same-instance configuration. Preserve their
-    # explicit restrictions now, but derive defaults only after that merge.
-    desktop_policies.extend({key: row.get("config", {}).get(key)
-                             for key in ("read_only", "gate_writes")}
-                            for row in overlay.get("tools", [])
-                            if isinstance(row, dict) and row.get("module") == "tool-computer-use")
     image_policies = [parent.get("_unified_image_policy", {})]
     if retained_image_policy is not None:
         image_policies.append(retained_image_policy)
@@ -209,17 +181,6 @@ def child_plan(parent, overlay, *, tool_inheritance=None, hook_inheritance=None,
         if row.get("module") == "tool-search":
             row["config"] = restrict_search(row.get("config", {}), files=file_policies,
                 searches=search_configs, paths=lambda values: policy_paths(values, working_dir or Path.cwd()))
-    # Child overlays and instance aliases cannot grant desktop writes that the
-    # parent did not opt into. Explicit root settings remain the authority.
-    desktop_policies.extend(row.get("config", {}) for row in result.get("tools", [])
-                            if row.get("module") == "tool-computer-use")
-    desktop_ceiling = _desktop_ceiling(desktop_policies)
-    # Retain ceilings even when an intermediate child omits the desktop tool.
-    # Neither an overlay nor a new instance ID can erase ancestor restrictions.
-    result["_unified_desktop_policy"] = desktop_ceiling
-    for row in result.get("tools", []):
-        if row.get("module") == "tool-computer-use":
-            row.setdefault("config", {}).update(desktop_ceiling)
     if agent_filter == "none":
         result["agents"] = {}
     elif isinstance(agent_filter, list):
@@ -238,7 +199,8 @@ def child_plan(parent, overlay, *, tool_inheritance=None, hook_inheritance=None,
     if ceiling is not None:
         result["_unified_agent_ceiling"] = copy.deepcopy(ceiling)
         result["agents"] = {name: value for name, value in result["agents"].items() if name in ceiling}
-    return copy.deepcopy(result)
+    from ..builtin_behaviors import retire_control_modules
+    return copy.deepcopy(retire_control_modules(result))
 
 
 def _check_retained_image_selection(plan, retained_plan):
@@ -390,10 +352,6 @@ class Children:
     def _runtime(self, row):
         def observe(event):
             kind = event["type"]
-            child = self.sessions.get(row["sessionId"])
-            sponsor = child.coordinator.get_capability("web.computer_episodes") if child else None
-            if sponsor:
-                sponsor.observe(event)
             if kind == "session.ready":
                 row.update(status="running", steering=event.get("steering"), native=event.get("native", False))
             elif kind == "input.delivered":
@@ -568,17 +526,6 @@ class Children:
             current_overlay = parent.coordinator.config.get("agents", {}).get(agent, {}) if agent != "self" else {}
             authorized = child_plan(parent.coordinator.config, current_overlay, working_dir=cwd)
             plan = restore_child_accounts(plan, retained_plan, authorized)
-        if isinstance(retained_plan, dict):
-            # A resumed child must not lose its prior write ceiling merely
-            # because its immediate parent currently omits the tool.
-            # child_plan also retains declarations from older checkpoints that
-            # predate the marker; neither representation can weaken the other.
-            retained_desktop = _desktop_ceiling([retained_plan.get("_unified_desktop_policy", {})])
-            ceiling = plan.setdefault("_unified_desktop_policy", {})
-            ceiling.update(retained_desktop)
-            for tool in plan.get("tools", []):
-                if tool.get("module") == "tool-computer-use":
-                    tool.setdefault("config", {}).update(ceiling)
         components = getattr(getattr(prepared, "bundle", None), "_host_components", None)
         if components is not None:
             # Late and resumed overlays follow the same supported-loop policy
@@ -644,11 +591,13 @@ class Children:
         effective = compose_bundles(prepared.bundle, overlay_bundle)
         # Preserve the qualified file boundaries in the prepared bundle as well
         # as its mount plan, including child tool-inheritance exclusions.
-        file_modules = {"tool-image", "tool-filesystem", "tool-apply-patch", "tool-search", "tool-computer-use"}
+        file_modules = {"tool-image", "tool-filesystem", "tool-apply-patch", "tool-search"}
         effective.tools = [row for row in effective.tools if row.get("module") not in file_modules]
         effective.tools.extend(copy.deepcopy(row) for row in plan.get("tools", [])
                                if row.get("module") in file_modules)
         effective.agents = copy.deepcopy(plan.get("agents", {}))
+        from .session import _retire_control_plan
+        effective = _retire_control_plan(effective)
         if components is not None:
             components.apply(effective)
         child_prepared = replace(prepared, mount_plan=plan, bundle=effective)
@@ -883,41 +832,8 @@ class Children:
                 row.pop("runtime", None)
                 row.pop('_input_sources', None)
                 row.pop("_computerCleanup", None)
-            if child:
-                sponsor = child.coordinator.get_capability("web.computer_episodes")
-                if sponsor:
-                    async def deferred():
-                        receipt = await sponsor.close(interrupted=row["status"] != "completed")
-                        if not receipt["settled"]:
-                            await sponsor.join()
-                        await release_child()
-                    # Own cleanup before any cancellable wait. A failed or
-                    # cancelled child awaiter cannot erase backend/ledger custody.
-                    cleanup = sponsor.registry.retain_cleanup(coordinator, row["runId"], deferred)
-                    row["_computerCleanup"] = cleanup
-                    def cleanup_status(_=None):
-                        try:
-                            sponsor.registry.emit({"type": "computer.settlement",
-                                                   **sponsor.registry.receipt(settlement_only=True)})
-                        except Exception:
-                            pass  # Reporting cannot rewrite the original task result.
-                    cleanup.add_done_callback(cleanup_status)
-                    from ..computer_episodes import wait_settlement
-                    try:
-                        await wait_settlement({cleanup})
-                    finally:
-                        if not cleanup.done() or (id(coordinator), row["runId"]) in sponsor.registry.cleanups:
-                            # Execution and cleanup outcomes are separate; retain
-                            # custody and report it even on a newly cancelled wait.
-                            cleanup_status()
-                    # The owned task already performed ordinary cleanup.
-                    return_cleanup = True
-                else:
-                    return_cleanup = False
-            else:
-                return_cleanup = False
-            if not return_cleanup:
-                await release_child()
+
+            await release_child()
 
     async def control(self, identity, action, text="", input_id=None, attachments=()):
         row = self.rows.get(identity)
@@ -927,13 +843,6 @@ class Children:
             raise ValueError("Unknown worker action")
         if action == "finish" and (not row["persistent"] or row["status"] != "idle"):
             raise ValueError("Wait for a persistent worker's idle report before finishing")
-        if action in {"finish", "cancel"}:
-            row["_computer_stopped"] = row.get("runId")
-            child = self.sessions.get(identity)
-            sponsor = child.coordinator.get_capability("web.computer_episodes") if child else None
-            if sponsor:
-                sponsor.terminated = True
-                sponsor.finish(interrupted=action == "cancel")
         if not row["persistent"]:
             if action != "cancel":
                 raise ValueError("This finite worker accepts cancellation; resume it for a new instruction")

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from amplifier_foundation import Bundle
 from test_host_session_resume import mounted_host as mounted_host
 
 pytest.importorskip('amplifier_module_loop_live')
@@ -46,8 +47,8 @@ def test_filesystem_read_policy_restricts_all_search_operations(tmp_path, allowe
 def test_shared_settings_preserve_bundle_and_per_tool_boundaries(tmp_path):
     original = {'allowed_paths': ['src'], 'denied_paths': ['src/private'],
                 'grep': {'allowed_paths': ['src/code'], 'denied_paths': ['src/code/secret']}}
-    bundle = SimpleNamespace(tools=[{'module': 'tool-search', 'config': copy.deepcopy(original)}],
-                             agents={}, providers=[], hooks=[], session={})
+    bundle = Bundle(name='search-settings-fixture',
+                    tools=[{'module': 'tool-search', 'config': copy.deepcopy(original)}])
     settings = {'config': {'tools': [{'module': 'tool-search', 'config': {'allowed_paths': None,
                 'denied_paths': ['src/shared'], 'grep': {'allowed_paths': None, 'max_results': 9}}}]}}
     config = SimpleNamespace(workspace=tmp_path, settings=settings, providers=[])

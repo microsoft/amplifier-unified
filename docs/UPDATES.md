@@ -654,12 +654,8 @@ Successful replacement verification atomically converts the marker to the normal
 pending restart. If the process exits earlier, a healthy new host can reconcile a
 complete marker only by proving the exact app source/revision, extras, dependency
 graph and authenticated listener/data identity, and repeating the isolated
-package/import verification in that new host's interpreter. Managed-browser
-recovery uses the same prepared browser cache as candidate and activation checks,
-even when the restarted service has no browser-cache environment setting. A
-failed browser probe retains the admission fence. The receipt and
-installed inventory are rechecked after the probe before work resumes. This
-verification does not install packages or capture desktop content. The original process cannot
+package/import verification in that new host's interpreter. The receipt and installed inventory are rechecked after the probe before work
+resumes. This verification does not install packages or capture desktop content. The original process cannot
 acknowledge its own in-place replacement. Repair a damaged installation to the
 retained qualified candidate before restarting; no installer or task input is
 automatically replayed. An older `activating` application receipt with missing or
@@ -667,57 +663,17 @@ invalid restart evidence stays blocked as unqualified replacement uncertainty.
 It cannot be cleared by inferred success or package presence; incomplete evidence
 requires operator qualification. Ecosystem rollback does not repair app code.
 
-**Settings → Desktop & browser** offers an explicit **Install native screen
-observation** action after checking the current host. The shared action is
-`updates.featureInstall` with `feature="native-desktop"` and the checked
-`hostInstanceId`. This narrowly adds the absent optional feature to the same
-packaged Microsoft app revision. It does not select a newer app release, upgrade
-existing components, remove existing extras such as TUI, or grant OS permission
-or desktop control. A development checkout or custom source is not eligible.
-The existing installation-owner check also requires the actual serving uv tool
-environment and its active launcher to match before any replacement.
+## Computer support
 
-For a receipt-backed wheel installation, feature additions retain its exact
-release URL and checksum even when a newer release exists. Historical Git
-installations retain their exact Git revision. The initial installer's local
-wheel has no update-generation receipt: its source stamp is visible, but the
-existing feature-install limitation remains until an ordinary owned update
-establishes the qualification. No enrollment record or separate artifact registry
-is introduced.
-
-An older running app that does not expose this action must first adopt a reviewed
-ordinary app release containing it. That update preserves the older installation's
-selected extras. Check the newly serving app identity, then request the optional
-feature against that identity. Do not inject an installer into an old process or
-create pending updater state to bypass this adoption order.
-
-Qualification records the actual app source and installed dependencies, builds
-an isolated generation, and preserves every baseline distribution with exact
-per-candidate resolver requirements. It checks imports, packaged assets, exact
-app provenance, the complete component graph, and dependency version constraints
-including activated transitive extras. A conflict fails qualification rather
-than upgrading the baseline. Candidate and serving metadata are rechecked before
-the existing lifecycle/idle/queue guards admit replacement. The prior actual app
-reference remains in the normal recovery record; ecosystem rollback behavior is
-unchanged. Resolver receipts apply only to this feature addition: later ordinary
-updates continue checking published Microsoft app releases and current configured
-component sources.
-
-The accepted action returns a stable `requestId`. Both users and agents read its
-durable result in `updates.featureResults` (the latest 20 requests). Admission
-persists `queued` together with the command receipt, so an exit before the task
-starts becomes `interrupted` without replay. Qualification, activation and pending
-restart remain distinct from success. Exact command retries reuse their receipt.
-Inspect an uncertain/interrupted operation before requesting a new one. A saved
-qualified generation retains the existing guarded activation path; malformed
-restart intent is retired by the normal restart-repair handling.
-
-For this same-app addition, a healthy successor must match the original app
-source and revision, desired extras and exact qualified dependency digest, as
-well as the usual authenticated listener/data/process identity. Until then the
-restart gate remains closed. Success preserves any unrelated newer app update
-already listed. Installing the library does not satisfy Screen Recording consent:
-check setup again and grant observation separately for a connected voice call.
+Browser and desktop support is provided by Amplifier Reach. **Settings → Computers**
+opens its setup and manages connections through its public interface. Unified no
+longer installs the old `native-desktop` or `managed-browser` control features.
+Ordinary app updates preserve unrelated selected extras and account configuration;
+old feature-install receipts remain historical evidence, not a pending instruction
+to reinstall the retired controller. Native distribution and Amplifier Reach share
+the selected component's installation owner and preserve its identity and grants.
+See [Computers](clients/computers.md) for setup and [its contract](../contracts/computers.v1.md)
+for the replacement boundary.
 
 ## Publishing application releases
 

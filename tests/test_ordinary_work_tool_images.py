@@ -167,12 +167,7 @@ async def test_real_prepared_host_child_tool_install_keeps_configurator_construc
         assert type(original_worker).__name__ == "WorkerControl"
         assert original_worker.registry is coordinator.get_capability("live.children")
         assert coordinator.get_capability("web.collaboration.checkpoint") is True
-        assert coordinator.get_capability("web.computer_episodes") is host.worker.computer_episodes.sponsors[coordinator]
         assert coordinator.get_capability("web.activity") is True
-        ui_tool = coordinator.get("tools", "ui_use")
-        assert type(ui_tool).__name__ == "WorkCheckedTool"
-        original_ui = coordinator.get_capability("web.work_inspect_tool")("ui_use", ui_tool)
-        assert type(original_ui).__name__ == "UIUseTool"
         assert type(coordinator.get_capability("web.file_source_guard")).__name__ == "FileSourceGuard"
         transformed = coordinator.get_capability("web.provider_transform")(provider)
         assert type(transformed).__name__ == "SurfaceProvider"
@@ -180,7 +175,6 @@ async def test_real_prepared_host_child_tool_install_keeps_configurator_construc
         assert provider._amplifier_web_observed is True
         assert await session.execute("Read the authorized local image") == "offline completion"
         assert host.sealed
-        assert coordinator.get("tools", "ui_use") is ui_tool
         assert not coordinator.get_capability("web.media.adapters")
         assert provider.observed[-1] == [("tool", "call-first-image", original)]
         assert checks == [("read_file", {"file_path": str(path)})]
@@ -229,7 +223,7 @@ async def test_app_access_does_not_accept_an_interposed_adapter_endpoint(tmp_pat
         coordinator = session.coordinator
         # An unrelated queued edge cannot be forgiven by settling app access:
         # the actual Foundation prior/current/source guard must still refuse.
-        media.replace_adapter(coordinator, "tools", "ui_use", object(), object())
+        media.replace_adapter(coordinator, "tools", "read_file", object(), object())
         async def bridge(operation, args):
             pytest.fail("No app operation belongs to failed construction")
         with pytest.raises(ValueError, match="adapter prior endpoint does not match actual loaded slot"):

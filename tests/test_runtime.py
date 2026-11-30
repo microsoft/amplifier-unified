@@ -4475,7 +4475,7 @@ def test_default_runtime_probe_public_pass_requires_outer_cleanup_proof():
             fixture.validate_report({**public, 'outerJob': {**outer, **patch}})
 
 
-@pytest.mark.parametrize('mismatch', [None, 'version', 'commit', 'ui-use-version', 'ui-use-commit'])
+@pytest.mark.parametrize('mismatch', [None, 'version', 'commit'])
 def test_default_runtime_probe_binds_imports_to_real_lock(tmp_path, mismatch):
     fixture = _default_runtime_probe_module()
     rows, imports = [], {}
@@ -4490,10 +4490,6 @@ def test_default_runtime_probe_binds_imports_to_real_lock(tmp_path, mismatch):
         imports['amplifier_foundation']['version'] = '2.0.3'
     elif mismatch == 'commit':
         imports['amplifier_foundation']['commit'] = 'b' * 40
-    elif mismatch == 'ui-use-version':
-        imports['amplifier_ui_use']['version'] = '2.0.3'
-    elif mismatch == 'ui-use-commit':
-        imports['amplifier_module_tool_ui_use']['commit'] = 'b' * 40
     if mismatch:
         with pytest.raises(AssertionError):
             fixture.verify_worker_lock(tmp_path, imports)

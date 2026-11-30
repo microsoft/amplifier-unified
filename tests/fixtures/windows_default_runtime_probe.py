@@ -39,8 +39,6 @@ IMPORTS = {
     "amplifier_core": "amplifier-core",
     "amplifier_foundation": "amplifier-foundation",
     "amplifier_module_loop_live": "amplifier-module-loop-live",
-    "amplifier_ui_use": "amplifier-bundle-ui-use",
-    "amplifier_module_tool_ui_use": "amplifier-bundle-ui-use",
 }
 CHECKS = ("installedHost", "coldDefaultCommand", "workerIdentity", "scriptedTurn",
           "workerProvenance", "ownedJobCleanup")

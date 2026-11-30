@@ -645,7 +645,7 @@ async def credential_host(mounted_host, monkeypatch):
     h.loader_calls, sessions = [], []
     loop._select_provider = lambda mounted: loop.root_provider or min(
         mounted.values(), key=lambda provider: provider.priority)
-    from amplifier_foundation import SessionConfigurator
+    from amplifier_foundation import Bundle, SessionConfigurator
     SessionConfigurator(h.session, h.prepared).snapshot = lambda: {}
 
     class Info(SimpleNamespace):
@@ -663,10 +663,9 @@ async def credential_host(mounted_host, monkeypatch):
         h.schema_calls.append(module)
         return SchemaProvider
 
-    class Root:
+    class Root(Bundle):
         def __init__(self, plan):
-            for key, value in copy.deepcopy(plan).items():
-                setattr(self, key, value)
+            super().__init__(name="credential-host-fixture", **copy.deepcopy(plan))
 
         def to_mount_plan(self):
             return copy.deepcopy({key: getattr(self, key)

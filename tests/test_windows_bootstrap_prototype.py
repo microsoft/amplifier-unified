@@ -280,8 +280,8 @@ class SourceCapsuleTests(unittest.TestCase):
             self.assertEqual(result, capsule.build(wheels, base / "second", **args))
             spec = capsule.validate_source(payload)
             self.assertEqual(len(spec["packages"]), 60)
-            self.assertEqual(len(spec["expected"]), 65)
-            self.assertEqual(len(spec["git"]), 5)
+            self.assertEqual(len(spec["expected"]), 64)
+            self.assertEqual(len(spec["git"]), 4)
             self.assertEqual(len(spec["buildPackages"]), 6)
             self.assertEqual((payload / "uv.lock").read_bytes(), args["lock"].read_bytes())
             self.assertEqual((payload / "production-requirements.txt").read_bytes(),
@@ -293,8 +293,8 @@ class SourceCapsuleTests(unittest.TestCase):
             self.assertNotIn("git+", hashed)
             self.assertIn("uv==0.13.4 ", hashed)
             git = (payload / "git-requirements.txt").read_text()
-            self.assertEqual(len(git.splitlines()), 5)
-            self.assertEqual(git.count("git+https://github.com/microsoft/"), 5)
+            self.assertEqual(len(git.splitlines()), 4)
+            self.assertEqual(git.count("git+https://github.com/microsoft/"), 4)
             self.assertIn("amplifier-bundle-context-intelligence[client] @ ", git)
             self.assertIn("#subdirectory=modules/hooks-session-naming", git)
             for forbidden in ("-e ", "--editable", "@main", "amplifier-unified @"):

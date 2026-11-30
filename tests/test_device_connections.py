@@ -16,7 +16,18 @@ from test_service import Runtime
 
 
 @pytest.fixture
-def manager(tmp_path):
+def manager(tmp_path, monkeypatch):
+    from amplifier_web import device_capabilities as capabilities
+    monkeypatch.setitem(capabilities.GRANTS, "fixture.observe", "Read fixture")
+    monkeypatch.setitem(capabilities.GRANTS, "fixture.act", "Write fixture")
+    monkeypatch.setitem(capabilities.ACTIONS, "fixture.observe", ("fixture.observe", {}))
+    monkeypatch.setitem(capabilities.ACTIONS, "fixture.click", ("fixture.act", {"selector": 500}))
+    monkeypatch.setitem(capabilities.ACTIONS, "fixture.type", ("fixture.act", {"selector": 500, "text": 4000}))
+    monkeypatch.setattr(capabilities, "TRANSIENT_ACTIONS", capabilities.TRANSIENT_ACTIONS | {"fixture.observe"})
+    monkeypatch.setitem(capabilities.GRANTS, 'fixture.task', 'Read fixture task')
+    for name in ['fixture.task.observe', 'fixture.task.screenshot']:
+        monkeypatch.setitem(capabilities.ACTIONS, name, ('fixture.task', {}))
+    monkeypatch.setattr(capabilities, 'TRANSIENT_ACTIONS', capabilities.TRANSIENT_ACTIONS | {'fixture.task.observe', 'fixture.task.screenshot'})
     devices = TerminalDevices(tmp_path)
     return Connections(devices, Pairings(devices), 'test-secret', owned_root=tmp_path)
 
@@ -59,50 +70,32 @@ def test_connection_scope_setup_and_private_store(manager):
         manager.submit(operation(device))
 
 
-@pytest.mark.parametrize('access', [[], ['arbitrary.shell'], ['browser.act'], [123], 'connection.ping'])
+@pytest.mark.parametrize('access', [[], ['arbitrary.shell'], [123], 'connection.ping'])
 def test_unknown_or_incomplete_grants_rejected(manager, access):
     with pytest.raises(web.HTTPBadRequest):
         manager.begin({'name': 'Client', 'appId': 'fixture', 'challenge': challenge(secrets.token_urlsafe(32)), 'grants': access})
 
 
-def test_incremental_grants_require_new_proof_and_approval(manager):
-    device = enrollment(manager)
-    verifier = secrets.token_urlsafe(32)
-    payload = {'appId': 'fixture', 'grants': ['browser.observe', 'browser.act'], 'challenge': challenge(verifier)}
-    pending = manager.begin(payload, upgrade=device['deviceID'], token=device['token'])
-    assert manager.device(device['deviceID'])['grants'] == ['connection.ping']
-    with pytest.raises(web.HTTPForbidden):
-        manager.pairings.poll(pending['id'], secrets.token_urlsafe(32))
-    manager.pairings.decide(pending['id'], False)
-    assert manager.device(device['deviceID'])['grants'] == ['connection.ping']
-    pending = manager.begin(payload, upgrade=device['deviceID'], token=device['token'])
-    manager.pairings.decide(pending['id'], True)
-    result = manager.pairings.poll(pending['id'], verifier)
-    assert result['deviceID'] == device['deviceID'] and result['token'] == device['token']
-    assert result['grants'] == ['browser.act', 'browser.observe', 'connection.ping']
-    assert len(manager.devices.listing()) == 1
-    other = enrollment(manager)
-    assert manager.device(other['deviceID'])['grants'] == ['connection.ping']
 
 
 def test_advertisement_is_bounded_by_grants_and_readiness(manager):
     device = enrollment(manager)
     with pytest.raises(web.HTTPForbidden):
         manager.heartbeat(device['deviceID'], {'instanceId': 'one', 'targets': [
-            {'id': 'tab', 'revision': 'doc', 'label': 'Tab', 'ready': True, 'capabilities': ['browser.act']}]})
+            {'id': 'tab', 'revision': 'doc', 'label': 'Tab', 'ready': True, 'capabilities': ['fixture.act']}]})
     ready(manager, device)
     with pytest.raises(web.HTTPConflict):
         manager.submit(operation(device, revision='other-document'))
     with pytest.raises(web.HTTPForbidden):
-        manager.submit(operation(device, action='browser.observe'))
+        manager.submit(operation(device, action='fixture.observe'))
     with pytest.raises(web.HTTPBadRequest):
         manager.submit(operation(device, action='javascript.evaluate', args={'source': 'anything'}))
 
 
 async def test_receipt_idempotency_and_no_redelivery(manager):
-    device = enrollment(manager, ['browser.observe', 'browser.act'])
+    device = enrollment(manager, ['fixture.observe', 'fixture.act'])
     ready(manager, device)
-    command = operation(device, action='browser.click', args={'selector': '#save'})
+    command = operation(device, action='fixture.click', args={'selector': '#save'})
     accepted = manager.submit(command)
     assert manager.submit(command) == accepted
     with pytest.raises(web.HTTPConflict):
@@ -120,9 +113,9 @@ async def test_receipt_idempotency_and_no_redelivery(manager):
 
 
 async def test_unknown_outcomes_restart_and_late_receipts(manager):
-    device = enrollment(manager, ['browser.observe', 'browser.act'])
+    device = enrollment(manager, ['fixture.observe', 'fixture.act'])
     ready(manager, device)
-    command = operation(device, action='browser.click', args={'selector': '#save'})
+    command = operation(device, action='fixture.click', args={'selector': '#save'})
     manager.submit(command)
     delivered = (await manager.poll(device['deviceID']))['operation']
     manager.operations[command['id']]['deadline'] = time.time() - 1
@@ -134,7 +127,7 @@ async def test_unknown_outcomes_restart_and_late_receipts(manager):
     assert restarted.listing()[0]['connected'] is False
     assert manager.devices.identify(device['token']) == device['deviceID']
     ready(restarted, device, instance='after-restart')
-    second = operation(device, action='browser.click', args={'selector': '#next'})
+    second = operation(device, action='fixture.click', args={'selector': '#next'})
     restarted.submit(second)
     # Receiving new work cannot replay the uncertain previous effect.
     assert (await restarted.poll(device['deviceID']))['operation']['id'] == second['id']
@@ -185,9 +178,9 @@ def test_rotation_retry_grace_and_revocation(manager):
 
 @pytest.mark.parametrize('error', [OSError, PermissionError, ValueError, NotImplementedError])
 def test_failed_durable_admission_is_not_cached_as_accepted(manager, monkeypatch, error):
-    device = enrollment(manager, ['browser.observe', 'browser.act'])
+    device = enrollment(manager, ['fixture.observe', 'fixture.act'])
     ready(manager, device)
-    command = operation(device, action='browser.click', args={'selector': '#save'})
+    command = operation(device, action='fixture.click', args={'selector': '#save'})
     from amplifier_web import device_connections
     original = device_connections.write_private
     def fail(*args, **kwargs):
@@ -208,9 +201,9 @@ def test_durable_connection_writes_keep_the_explicit_host_root(manager, monkeypa
         writes.append(path)
         original(path, text, owned_root=owned_root)
     monkeypatch.setattr(device_connections, 'write_private', private)
-    device = enrollment(manager, ['browser.observe', 'browser.act'])
+    device = enrollment(manager, ['fixture.observe', 'fixture.act'])
     ready(manager, device)
-    command = operation(device, action='browser.click', args={'selector': '#save'})
+    command = operation(device, action='fixture.click', args={'selector': '#save'})
     assert manager.submit(command)['status'] == 'queued'
     restarted = Connections(manager.devices, Pairings(manager.devices), 'test-secret',
                             owned_root=manager.owned_root)
@@ -218,41 +211,6 @@ def test_durable_connection_writes_keep_the_explicit_host_root(manager, monkeypa
     assert writes == [manager.path, manager.path]
 
 
-async def test_ui_stop_fences_all_queued_delivery_when_private_writes_fail(manager, monkeypatch):
-    from types import SimpleNamespace
-    from amplifier_web import device_connections, ui_use
-    device = enrollment(manager, ['browser.observe', 'browser.act'])
-    ready(manager, device)
-    commands = [operation(device, action='browser.click', args={'selector': '#save'}) for _ in range(2)]
-    for command in commands:
-        manager.submit(command)
-    host = ui_use.UIUse(SimpleNamespace(data_dir=manager.owned_root), manager)
-    host.pending['chat'] = {command['id'] for command in commands}
-    failures = []
-    def refuse(path, *args, **kwargs):
-        failures.append(path)
-        raise PermissionError('Synthetic private publication refusal')
-    with monkeypatch.context() as patch:
-        patch.setattr(device_connections, 'write_private', refuse)
-        patch.setattr(ui_use, 'write_private', refuse)
-        with pytest.raises(PermissionError):
-            host.stop('chat', True)
-    assert host.stopped == {'chat'}
-    assert len(failures) == 3  # Both cancellations and the Stop receipt were attempted.
-    assert all(manager.lookup(command['id'])['status'] == 'cancelled' for command in commands)
-    # Even another failed ledger write cannot restore deliverable disk rows.
-    with monkeypatch.context() as patch:
-        patch.setattr(device_connections, 'write_private', refuse)
-        with pytest.raises(PermissionError):
-            manager.save()
-    assert all(manager.lookup(command['id'])['status'] == 'cancelled' for command in commands)
-    poll = asyncio.create_task(manager.poll(device['deviceID']))
-    await asyncio.sleep(0)
-    manager.events[device['deviceID']].set()
-    assert (await asyncio.wait_for(poll, 1))['operation'] is None
-    restarted = Connections(manager.devices, Pairings(manager.devices), 'test-secret',
-                            owned_root=manager.owned_root)
-    assert all(restarted.lookup(command['id'])['status'] == 'cancelled' for command in commands)
 
 
 async def test_public_contract_authentication_and_web_consent(aiohttp_client, tmp_path):
@@ -267,7 +225,7 @@ async def test_public_contract_authentication_and_web_consent(aiohttp_client, tm
     cookie = {'Cookie': SESSION_COOKIE + '=' + new_session(app['session_secret'])}
     verifier = secrets.token_urlsafe(32)
     payload = {'name': '<Browser>', 'appId': 'independent-test', 'challenge': challenge(verifier),
-               'grants': ['browser.observe', 'browser.act']}
+               'grants': ['connection.ping']}
     extension = {'Origin': 'chrome-extension://' + 'a' * 32, 'Sec-Fetch-Site': 'cross-site'}
     pending_response = await client.post(PREFIX + '/enroll', json=payload, headers=extension)
     assert pending_response.status == 200
@@ -276,7 +234,7 @@ async def test_public_contract_authentication_and_web_consent(aiohttp_client, tm
     assert (await client.get(pending['verificationPath'], allow_redirects=False)).status == 307
     consent = await client.get(pending['verificationPath'], headers=cookie)
     text = await consent.text()
-    assert '&lt;Browser&gt;' in text and 'Click and type' in text and pending['code'] in text
+    assert '&lt;Browser&gt;' in text and 'Check this app' in text and pending['code'] in text
     csrf = re.search(r'name="csrf" value="([^"]+)"', text)[1]
     assert (await client.post(pending['verificationPath'], headers=cookie, data={'decision': 'allow'})).status == 403
     # Old chat consent must never approve a broader new enrollment.
@@ -331,7 +289,7 @@ async def test_denial_code_entry_and_upgrade_revocation(aiohttp_client, tmp_path
     manager.pairings.decide(pending['id'], False)
     assert manager.pairings.poll(pending['id'], verifier)['status'] == 'denied'
     device = enrollment(manager)
-    upgrade = manager.begin({'appId': 'other-client', 'grants': ['browser.observe'],
+    upgrade = manager.begin({'appId': 'other-client', 'grants': ['connection.ping'],
                              'challenge': challenge(verifier)}, upgrade=device['deviceID'], token=device['token'])
     manager.devices.revoke(device['deviceID'])
     with pytest.raises(web.HTTPGone):
@@ -341,14 +299,14 @@ async def test_denial_code_entry_and_upgrade_revocation(aiohttp_client, tmp_path
 
 async def test_live_observations_do_not_fill_durable_history_or_starve_input(manager, monkeypatch):
     from amplifier_web.device_connections import MAX_TRANSIENT_PER_DEVICE
-    device = enrollment(manager, ['browser.observe', 'browser.act', 'browser.task'])
+    device = enrollment(manager, ['fixture.observe', 'fixture.act', 'fixture.task'])
     ready(manager, device)
     writes = []
     original = manager.save
     monkeypatch.setattr(manager, 'save', lambda: (writes.append(True), original())[1])
     first = None
     for _ in range(1005):
-        row = manager.submit(operation(device, action='browser.task.screenshot'))
+        row = manager.submit(operation(device, action='fixture.task.screenshot'))
         first = first or row['id']
         delivered = (await manager.poll(device['deviceID']))['operation']
         assert delivered['retention'] == 'transient'
@@ -362,10 +320,10 @@ async def test_live_observations_do_not_fill_durable_history_or_starve_input(man
     assert not manager.path.exists()
     # A hot viewer may have at most two reads in flight, leaving room for input.
     for _ in range(2):
-        manager.submit(operation(device, action='browser.task.screenshot'))
+        manager.submit(operation(device, action='fixture.task.screenshot'))
     with pytest.raises(web.HTTPTooManyRequests):
-        manager.submit(operation(device, action='browser.task.observe'))
-    command = operation(device, action='browser.click', args={'selector': '#save'})
+        manager.submit(operation(device, action='fixture.task.observe'))
+    command = operation(device, action='fixture.click', args={'selector': '#save'})
     manager.submit(command)
     assert (await manager.poll(device['deviceID']))['operation']['id'] == command['id']
     assert set(manager.operations) == {command['id']}
@@ -406,9 +364,9 @@ async def test_transient_global_bound_expiry_restart_and_matching_receipts(manag
 
 
 async def test_effectful_delivery_keeps_full_pending_bound_and_read_cache_respects_payload_limit(manager):
-    device = enrollment(manager, ['browser.observe', 'browser.act'])
+    device = enrollment(manager, ['fixture.observe', 'fixture.act'])
     ready(manager, device)
-    read = operation(device, action='browser.observe')
+    read = operation(device, action='fixture.observe')
     manager.submit(read)
     delivered = (await manager.poll(device['deviceID']))['operation']
     with pytest.raises(web.HTTPBadRequest):
@@ -416,26 +374,54 @@ async def test_effectful_delivery_keeps_full_pending_bound_and_read_cache_respec
             'status': 'completed', 'result': {'text': 'x' * 262144}})
     assert manager.lookup(read['id'])['status'] == 'delivered'
     for _ in range(9):
-        manager.submit(operation(device, action='browser.click', args={'selector': '#save'}))
+        manager.submit(operation(device, action='fixture.click', args={'selector': '#save'}))
     with pytest.raises(web.HTTPTooManyRequests):
-        manager.submit(operation(device, action='browser.click', args={'selector': '#save'}))
+        manager.submit(operation(device, action='fixture.click', args={'selector': '#save'}))
     manager.stop(device['deviceID'])
     assert manager.lookup(read['id'])['status'] == 'unknown'
     assert all(row['status'] == 'cancelled' for row in manager.operations.values())
 
 
 async def test_result_limit_counts_utf8_and_handles_escaped_surrogates(manager):
-    device = enrollment(manager, ['browser.observe'])
+    device = enrollment(manager, ['fixture.observe'])
     ready(manager, device)
-    command = operation(device, action='browser.observe')
+    command = operation(device, action='fixture.observe')
     manager.submit(command)
     delivered = (await manager.poll(device['deviceID']))['operation']
     receipt = {'id': command['id'], 'lease': delivered['lease'], 'status': 'completed',
                'result': {'text': '\U0001f642' * 60000 + '\ud800'}}
     assert manager.result(device['deviceID'], receipt)['status'] == 'completed'
-    other = operation(device, action='browser.observe')
+    other = operation(device, action='fixture.observe')
     manager.submit(other)
     delivered = (await manager.poll(device['deviceID']))['operation']
     with pytest.raises(web.HTTPBadRequest):
         manager.result(device['deviceID'], {'id': other['id'], 'lease': delivered['lease'],
             'status': 'completed', 'result': {'text': '\U0001f642' * 65536}})
+
+
+def test_retired_browser_actions_and_grants_are_unavailable():
+    from amplifier_web.device_capabilities import grants, action, GRANTS, ACTIONS
+    assert set(GRANTS)==set(ACTIONS)=={'connection.ping'}
+    for name in ['browser.observe','browser.act','browser.task']:
+        with pytest.raises(web.HTTPBadRequest): grants([name])
+    for name in ['browser.click','browser.type','browser.task.act']:
+        with pytest.raises(web.HTTPBadRequest): action(name,{})
+
+async def test_retired_saved_grant_cannot_advertise_or_deliver_control(manager, monkeypatch):
+    from amplifier_web import device_capabilities as capabilities
+    device = enrollment(manager, ['fixture.act'])
+    ready(manager, device)
+    queued = manager.submit(operation(device, action='fixture.click', args={'selector':'button'}))
+    delivered = manager.submit(operation(device, action='fixture.click', args={'selector':'other'}))
+    row = manager.lookup(delivered['id'])
+    row['status'] = 'delivered'
+    manager.save_row(row)
+    # Simulate the saved capability being removed by an application upgrade.
+    monkeypatch.delitem(capabilities.GRANTS, 'fixture.act')
+    monkeypatch.delitem(capabilities.ACTIONS, 'fixture.click')
+    with pytest.raises(web.HTTPForbidden):
+        ready(manager, device)
+    manager.refresh()
+    assert manager.lookup(queued['id'])['status'] == 'cancelled'
+    assert manager.lookup(delivered['id'])['status'] == 'unknown'
+    assert 'Amplifier Reach' in manager.lookup(delivered['id'])['detail']

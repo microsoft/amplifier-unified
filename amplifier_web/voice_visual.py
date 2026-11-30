@@ -60,8 +60,8 @@ class VoiceVisual:
     def current(self, sid, call_id):
         self.active(sid, call_id)
         grant = self.grant
-        if not grant or grant["sessionId"] != sid or grant["callId"] != call_id or grant["expiresAt"] < time.time():
-            self.fail("Choose a screen source in Chat controls → Computer use first; permission is limited to this call.")
+        if not grant or grant["sessionId"] != sid or grant["callId"] != call_id:
+            self.fail("Choose Share screen in this chat first. Screen sharing is view-only and ends when you stop sharing.")
         if grant["source"]["kind"] == "native-foreground":
             from .host_identity import require_local_host
             try:
@@ -146,7 +146,7 @@ class VoiceVisual:
             self.revoke()
             self.grant = {"id": uuid.uuid4().hex, "sessionId": sid, "callId": call_id, "clientId": client,
                           "source": source,
-                          "grantedAt": time.time(), "expiresAt": time.time()+900,
+                          "grantedAt": time.time(), "expiresAt": None,
                           "scope": self.permission_scope}
             self.publish()
             return copy.deepcopy(self.grant)

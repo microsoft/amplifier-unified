@@ -223,7 +223,6 @@ async def test_nested_child_keeps_original_assignment_when_installed_during_late
     grandchild = coordinator('native-grandchild')
     # The synthetic coordinator is deliberately not Core/hashable. Computer
     # sponsorship is unrelated to this assignment/role installer probe.
-    monkeypatch.setattr(worker.computer_episodes, 'install', lambda *args: None)
     await original_install(grandchild)
     captured = []
     async def transport(operation, args): captured.append(args)

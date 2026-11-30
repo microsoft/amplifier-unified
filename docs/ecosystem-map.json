@@ -1,39 +1,67 @@
 {
   "citations": [
     {
-      "git_blob": "e751153b8ae1c64ba45bd7a099d87afd109e4053",
-      "path": "README.md",
-      "ref": "54c457a059812d290c781c55e4edf84cb33ad937",
-      "sha256": "38dca4661e0fe588edb6215a5214f93f3e5887de67b918de6120f9005f1dfc06",
-      "url": "https://github.com/microsoft/amplifier-unified/blob/54c457a059812d290c781c55e4edf84cb33ad937/README.md"
-    },
-    {
-      "git_blob": "9d4d27651c39cd9987e39a2c74622ab09bc506ba",
-      "path": "components/README.md",
-      "ref": "54c457a059812d290c781c55e4edf84cb33ad937",
-      "sha256": "5debebb028e42134cd9e62200fbcdfa8592a434f7f4b0eae6b704641571da1ed",
-      "url": "https://github.com/microsoft/amplifier-unified/blob/54c457a059812d290c781c55e4edf84cb33ad937/components/README.md"
-    },
-    {
-      "git_blob": "c6047268da78c4be9fec56d2168cda8d7d03ba5f",
-      "path": "docs/architecture/README.md",
-      "ref": "54c457a059812d290c781c55e4edf84cb33ad937",
-      "sha256": "46afa28ad7501801d6ad5266f92098f1b75160a14ef6a57a9e46d601b1a1c78c",
-      "url": "https://github.com/microsoft/amplifier-unified/blob/54c457a059812d290c781c55e4edf84cb33ad937/docs/architecture/README.md"
-    },
-    {
-      "git_blob": "f84179f10d775eed6c0867be84f66502d23dfcff",
-      "path": "pyproject.toml",
-      "ref": "54c457a059812d290c781c55e4edf84cb33ad937",
-      "sha256": "737f5bfcf0f1bdb0a262e52f7a5cfb59c542c04ea0ac742c2540fb6b4072f0f6",
-      "url": "https://github.com/microsoft/amplifier-unified/blob/54c457a059812d290c781c55e4edf84cb33ad937/pyproject.toml"
-    },
-    {
       "git_blob": "6a8bbcf76ef11fda970c0bc0480e3c3b2d1565d8",
       "path": "README.md",
       "ref": "5114e5ecee18dfdc6af70876846adb0291fe2f1b",
       "sha256": "bba979b2d9c060f53ccd5c2154baf4575e2e57f45067a6cae5203261bb7c5696",
       "url": "https://github.com/bkrabach/amplifier-shell-sdk/blob/5114e5ecee18dfdc6af70876846adb0291fe2f1b/README.md"
+    },
+    {
+      "git_blob": "5f66f1bf713a3ecdbf3eb7b8a6509749dd264e43",
+      "path": "docs/design/consumer-installation.md",
+      "ref": "15b9f6c9f8960479bee0f29a0996fdd838c4bd19",
+      "sha256": "93640006274f2e3d543f9a2682225f3310b76515d9b4796d61f930ecef6461c9",
+      "url": "https://github.com/microsoft/amplifier-unified/blob/15b9f6c9f8960479bee0f29a0996fdd838c4bd19/docs/design/consumer-installation.md"
+    },
+    {
+      "git_blob": "024509d8758c33aa9fb253ed041cb8c1ad7c2e7d",
+      "path": "packaging/consumer/README.md",
+      "ref": "15b9f6c9f8960479bee0f29a0996fdd838c4bd19",
+      "sha256": "79b6d905aa1668d3d3ec89041714726e3ddf0af397334b2150a30199e655f121",
+      "url": "https://github.com/microsoft/amplifier-unified/blob/15b9f6c9f8960479bee0f29a0996fdd838c4bd19/packaging/consumer/README.md"
+    },
+    {
+      "git_blob": "674e2440ee331e9dff5ed3f266f5d719131a6bf3",
+      "path": "README.md",
+      "ref": "f663a835dcf17dc471d3720476d49e543152400d",
+      "sha256": "128d236ae7b3ad89975bc782489dad557cbb517ffa80513c1c07029196f50a7f",
+      "url": "https://github.com/microsoft/amplifier-unified/blob/f663a835dcf17dc471d3720476d49e543152400d/README.md"
+    },
+    {
+      "git_blob": "3cc77ad43639378d48a8a366d7a1b52615d6244e",
+      "path": "components/README.md",
+      "ref": "f663a835dcf17dc471d3720476d49e543152400d",
+      "sha256": "1599be1a6fab6bce87b9aff46bbf4322a2043b7abe2b9c24fa6aa63c18f9828f",
+      "url": "https://github.com/microsoft/amplifier-unified/blob/f663a835dcf17dc471d3720476d49e543152400d/components/README.md"
+    },
+    {
+      "git_blob": "c6047268da78c4be9fec56d2168cda8d7d03ba5f",
+      "path": "docs/architecture/README.md",
+      "ref": "f663a835dcf17dc471d3720476d49e543152400d",
+      "sha256": "46afa28ad7501801d6ad5266f92098f1b75160a14ef6a57a9e46d601b1a1c78c",
+      "url": "https://github.com/microsoft/amplifier-unified/blob/f663a835dcf17dc471d3720476d49e543152400d/docs/architecture/README.md"
+    },
+    {
+      "git_blob": "d8d57c9905cf19c633c50a29cfc465b44c874786",
+      "path": "pyproject.toml",
+      "ref": "f663a835dcf17dc471d3720476d49e543152400d",
+      "sha256": "3bdb30bca074370fa9350e6db9475ea0fb774d967549dc938299ef4e91eac66b",
+      "url": "https://github.com/microsoft/amplifier-unified/blob/f663a835dcf17dc471d3720476d49e543152400d/pyproject.toml"
+    },
+    {
+      "git_blob": "5248306a79e5271dad60120eff0a17fa16177860",
+      "path": "contracts/computers.v1.md",
+      "ref": "f663a835dcf17dc471d3720476d49e543152400d",
+      "sha256": "3d6dc202e5b35b5728ed424ff3fdc3b9f2cb80d648b17a2464491755aa117d69",
+      "url": "https://github.com/microsoft/amplifier-unified/blob/f663a835dcf17dc471d3720476d49e543152400d/contracts/computers.v1.md"
+    },
+    {
+      "git_blob": "db806e868c010f28d0f4086c8cd71a8ac30ba9f9",
+      "path": "amplifier_web/computers.py",
+      "ref": "f663a835dcf17dc471d3720476d49e543152400d",
+      "sha256": "60751923442cd41af5aa1c721c4d2660af60594cbd69d9df9e524e98dba682ad",
+      "url": "https://github.com/microsoft/amplifier-unified/blob/f663a835dcf17dc471d3720476d49e543152400d/amplifier_web/computers.py"
     }
   ],
   "consumer_cta": {
@@ -65,8 +93,8 @@
     },
     {
       "from": "self",
-      "relation": "uses",
-      "to": "bundles"
+      "relation": "integrates",
+      "to": "reach"
     },
     {
       "from": "self",
@@ -84,12 +112,12 @@
     {
       "id": "host",
       "kind": "internal",
-      "label": "Web host & conversation state"
+      "label": "Host, state & optional native packages"
     },
     {
       "id": "web",
       "kind": "external",
-      "label": "Amplifier Web Client",
+      "label": "Selected web client assets / PWA",
       "repository": "microsoft/amplifier-client-web"
     },
     {
@@ -105,9 +133,10 @@
       "repository": "microsoft/amplifier-core"
     },
     {
-      "id": "bundles",
+      "id": "reach",
       "kind": "external",
-      "label": "Configured bundles & tools"
+      "label": "Amplifier Reach",
+      "repository": "bkrabach/amplifier-smart-tool-reach"
     },
     {
       "id": "shell-sdk",
@@ -117,18 +146,24 @@
     }
   ],
   "notes": [
-    "Current app uses Core AmplifierSession through Foundation prepared bundles.",
+    "Current app uses Core AmplifierSession through Foundation prepared bundles and configured tools. Amplifier Reach is a separate tool process; Unified does not import its model runtime.",
     "Do not depict amplifier-unified-host, amplifier-unified-client-web or AHP as already replacing current app architecture; the architecture packet explicitly keeps that adoption a secondary track.",
     "amplifier-client-web is the sole authoring owner; Unified prepares an exact public repository revision and ships its verified built assets. Source merge is not automatic app delivery.",
     "Role mapping describes responsibility, not a claim that every Constellation family contract has been qualified.",
-    "The independently authored Shell SDK supplies trusted browser extension helpers. Unified retains host contracts, validation and activation; source publication and explicit app input selection remain separate."
+    "The independently authored Shell SDK supplies trusted UI-component helpers. Unified retains host contracts, validation and activation; source publication and explicit app input selection remain separate.",
+    "Draft consumer packaging includes private Python, captured worker/module dependencies and the selected web client in one canonical host archive. Standalone host and optional full Mac/Windows clients reuse those exact bytes; the host retains service, updates, rollback and state ownership.",
+    "The web client is served by the host, not a separately installed service. Headless Linux and WSL use the corresponding host payload and remote browser/PWA; WSL and native platform acceptance are separate.",
+    "Client-only installations remain independent. Custom tools and bundles use the explicit extension preparation path; complete baseline packaging does not claim every optional extension is offline.",
+    "These packaging and HTTPS/discovery changes are candidate implementation, not evidence of signed public installer availability or qualification on every platform.",
+    "Amplifier Reach owns browser and desktop control, device links, profiles, access modes, activity yield and interruption. Unified uses its public caller through the existing MCP connection and presents per-conversation computer selection, activity and optional preview. Browser screen sharing is view-only.",
+    "Unified selects a released Amplifier Reach caller and its public bootstrap. Source acceptance, package selection, installed qualification and app release are separate. Retired controller modules are removed from composed runtime plans; user-authored bundle files and unrelated tools are preserved."
   ],
   "product_site": {
     "label": "Visit product website",
     "url": "https://unified.amplifier.ms/"
   },
   "purpose": "Work with AI across conversations, tools and shared visual surfaces using your configured accounts.",
-  "ref": "54c457a059812d290c781c55e4edf84cb33ad937",
+  "ref": "f663a835dcf17dc471d3720476d49e543152400d",
   "repository": "microsoft/amplifier-unified",
   "roles": [
     "Experience",
@@ -140,7 +175,7 @@
     "label": "Install Amplifier Unified",
     "url": "https://github.com/microsoft/amplifier-unified#install"
   },
-  "summary": "A complete AI workspace with its own web host, selected browser client, and configurable Amplifier execution.",
+  "summary": "The host and conversation owner, serving its selected web client and PWA; optional complete native packages reuse this same host.",
   "supports_roles": [
     "Agent Instance",
     "Tool",

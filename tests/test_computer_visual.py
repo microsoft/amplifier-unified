@@ -217,7 +217,8 @@ async def test_source_can_be_chosen_during_voice_and_remains_after_call(computer
         assert app._session(sid)['messages'][-1]['inputId'] == 'spoken-input'
         await app.set_voice_status({'status':'ended'})
         assert visual.grant == row
+        # A browser's ongoing share has no separate fifteen-minute host expiry.
         visual.grant['expiresAt'] = time.time()-1
-        assert not app.computer_visual.project('browser-one')['available']
+        assert app.computer_visual.project('browser-one')['available']
     finally:
         app.voice_service = None

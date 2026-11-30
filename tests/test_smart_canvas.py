@@ -14,6 +14,9 @@ class Tools:
         service.state['smartTools'] = {'servers':[{'id':'one','name':'Counter','command':'counter', 'args':[], 'env':{},
             'tools':[{'name':'read','inputSchema':{'type':'object'},'_meta':{'ui':{'resourceUri':'ui://counter'}}}]}], 'operations':[]}
         self.schemas = {'one':copy.deepcopy(service.state['smartTools']['servers'][0]['tools'])}
+    @property
+    def state(self):
+        return self.service.state['smartTools']
     async def read_app(self, identity, uri):
         return {'html':'<!doctype html><h1>Independent</h1>','tools':['read'],'csp':{},'permissions':{}}
     async def command(self, action, args, identity, origin, *, defer_publish=False):

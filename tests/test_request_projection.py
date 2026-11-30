@@ -1,4 +1,4 @@
-"""Prepared image guards are execution checks, independent of numeric capture."""
+"""Prepared media guards are execution checks, independent of numeric capture."""
 import asyncio
 from types import SimpleNamespace
 
@@ -9,18 +9,38 @@ from test_context_inspection import observed, request
 from test_provider_capture import NoWorkDelivery
 
 
+@pytest.fixture
+def prepared_media(monkeypatch):
+    """Provide a fitted media candidate at the current host preparation seam.
+
+    The source/owner checks are synthetic; these cases exercise SurfaceProvider's
+    dispatch guards after awaited metadata/admission, including provider retries.
+    """
+    import copy
+    from amplifier_web.host import media
+    state = {'valid': True, 'owner': object()}
+
+    async def prepare(coordinator, provider, value, *, request_options=None):
+        owner = state['owner']
+        def validate():
+            if not state['valid'] or state['owner'] is not owner:
+                raise ValueError('Prepared media source or owner is no longer current')
+        return SimpleNamespace(request=value.model_copy(deep=True), provider=provider,
+            options=copy.deepcopy(media.effective_options(value, request_options)),
+            bind_canonical=lambda value: None, validate=validate, release=lambda: None)
+
+    monkeypatch.setattr(media, 'prepare_media', prepare)
+    return state
+
+
 @pytest.mark.parametrize('boundary', ['metadata', 'admission'])
 @pytest.mark.parametrize('mutation', ['source', 'owner', 'request', 'options'])
 @pytest.mark.parametrize('observer_enabled', [False, True])
 async def test_projection_refuses_post_await_change_without_work_or_ticket(
-        tmp_path, boundary, mutation, observer_enabled):
+        tmp_path, boundary, mutation, observer_enabled, prepared_media):
     observer, events, provider = observed(tmp_path, recording=False)
-    state = {'valid': True, 'value': None}
-    def validate():
-        if not state['valid']:raise ValueError('Prepared computer screenshot is no longer current')
-    def project(value):return value, validate
-    state['project'] = project
-    coordinator = SimpleNamespace(get_capability=lambda name: state['project'])
+    state = prepared_media
+    coordinator = SimpleNamespace(get_capability=lambda name: None)
     delivery = NoWorkDelivery()
     original = delivery.finalize_work
     async def finalize(value, **kwargs):
@@ -37,7 +57,7 @@ async def test_projection_refuses_post_await_change_without_work_or_ticket(
     async def change():
         await asyncio.sleep(0)
         if mutation == 'source':state['valid'] = False
-        elif mutation == 'owner':state['project'] = lambda value: (value, None)
+        elif mutation == 'owner':state['owner'] = object()
         elif mutation == 'request':state['value'].messages[-1].content += 'changed'
         else:options['custom']['limit'] = 2
     if boundary == 'metadata':
@@ -46,7 +66,7 @@ async def test_projection_refuses_post_await_change_without_work_or_ticket(
         provider.get_info = get_info
     else:
         events.admission_guard = lambda row: change()
-    with pytest.raises(ValueError, match='(screenshot|projection)'):
+    with pytest.raises(ValueError, match='(media|screenshot|projection)'):
         await surface.complete(value, **options)
     assert provider.calls == []
     assert value.model_dump_json() == before
@@ -54,10 +74,9 @@ async def test_projection_refuses_post_await_change_without_work_or_ticket(
     await observer.drain()
 
 
-async def test_projection_encoding_shared_with_capture(tmp_path, monkeypatch):
+async def test_projection_encoding_shared_with_capture(tmp_path, monkeypatch, prepared_media):
     observer, events, provider = observed(tmp_path, recording=False)
-    coordinator = SimpleNamespace(get_capability=lambda name: project)
-    def project(value):return value, lambda: None
+    coordinator = SimpleNamespace(get_capability=lambda name: None)
     surface = SurfaceProvider(provider, NoWorkDelivery(), coordinator=coordinator)
     value=request('X'*1_000_100)
     await surface.request_budget(value)
@@ -73,7 +92,7 @@ async def test_projection_encoding_shared_with_capture(tmp_path, monkeypatch):
     assert observer.store.read()['selected']['budgetStatus']=='captured'
 
 
-async def test_suspending_diagnostic_cannot_open_post_validation_gap(tmp_path):
+async def test_suspending_diagnostic_cannot_open_post_validation_gap(tmp_path, prepared_media):
     observer, events, provider = observed(tmp_path, recording=False)
     state={'called':False}
     async def unsafe_begin(*args):
@@ -81,15 +100,16 @@ async def test_suspending_diagnostic_cannot_open_post_validation_gap(tmp_path):
         await asyncio.sleep(0)
         raise AssertionError('Must never suspend at final entry')
     observer.begin=unsafe_begin
-    def project(value):return value, lambda: None
     surface=SurfaceProvider(provider,NoWorkDelivery(),
-        coordinator=SimpleNamespace(get_capability=lambda name:project))
+        coordinator=SimpleNamespace(get_capability=lambda name: None))
     value=request()
     await surface.request_budget(value);await surface.complete(value)
     assert not state['called'] and len(provider.calls)==1
 
 
-async def test_recovery_revalidates_source_without_reusing_numeric_ticket(tmp_path,monkeypatch):
+@pytest.mark.parametrize("invalidate_on_retry", [False, True])
+async def test_recovery_revalidates_source_without_reusing_numeric_ticket(
+        tmp_path, monkeypatch, prepared_media, invalidate_on_retry):
     from amplifier_web.request_recovery import RecoveringProvider
     from amplifier_web import request_recovery, provider_capture
     from amplifier_core.llm_errors import ProviderUnavailableError
@@ -101,19 +121,31 @@ async def test_recovery_revalidates_source_without_reusing_numeric_ticket(tmp_pa
         attempts=0
         async def complete(self,value,**kwargs):
             self.attempts+=1
-            if self.attempts==1:raise ProviderUnavailableError('fixture unavailable',retryable=True)
+            if self.attempts == 1:
+                if invalidate_on_retry:
+                    prepared_media['valid'] = False
+                raise ProviderUnavailableError('fixture unavailable', retryable=True)
             return await super().complete(value,**kwargs)
     raw=RetryProvider();observed_provider=events.instrument_provider('root',raw)
-    validations=[]
-    def project(value):return value,lambda:validations.append(True)
-    c=SimpleNamespace(get_capability=lambda name:project if name=='computer_use.prepare_request' else None,
+    c=SimpleNamespace(get_capability=lambda name: None,
         hooks=SimpleNamespace(emit=lambda *args,**kwargs:asyncio.sleep(0)))
     recovery=RecoveringProvider(observed_provider,c);provider_capture.bind_wrapper(recovery,observed_provider)
     surface=SurfaceProvider(recovery,NoWorkDelivery(),coordinator=c)
-    value=request();await surface.request_budget(value);await surface.complete(value)
+    value = request()
+    await surface.request_budget(value)
+    if invalidate_on_retry:
+        with pytest.raises(ValueError, match='media source'):
+            await surface.complete(value)
+        assert raw.attempts == 1
+    else:
+        await surface.complete(value)
+        assert raw.attempts == 2
     await observer.drain()
-    assert raw.attempts==2 and len(validations)==2
-    assert observer.store.read()['selected']['budget']=={}
+    selected = observer.store.read()['selected']
+    if invalidate_on_retry:
+        assert selected is None  # No successful request can contribute budget evidence.
+    else:
+        assert selected['budget'] == {}
 
 
 async def test_projection_scope_rejects_reentry_and_releases_inherited_references():

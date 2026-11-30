@@ -80,7 +80,7 @@ result and limitations. The platform repo retains sanitized evidence and gaps.
 | DSK2: establish compatibility floor | Host + each independently released client | Exact released-host matrix including pairing absence, unsupported protocol, revocation and bounded observations; no inferred minimum |
 | DSK3: qualify Windows client scope | Windows client repo; shared DC/CX/CS and public APIs | Platform vision/contracts, OS mechanism choices, explicit supported subset, fixture peer and Windows DJ1–7 evidence before parity claims |
 | DSK4: integrated workspace | Client + bundled web owners; separate design | Versioned trusted-origin bridge, sign-in, files and navigation acceptance; no arbitrary native API exposure |
-| DSK5: optional device execution | Shared UI-use/provider and canonical computer-use owners, host authorization, platform client | Separately revocable execution grants, exact device/profile/tab identity, local Stop/Take over and unknown-effect recovery; chat credentials alone are insufficient |
+| DSK5: optional device execution | Amplifier Reach public caller/helper, native packaging and Unified presentation | Reuse the existing helper and setup owner; preserve exact device/profile/tab identity, access mode, activity yield, transient Interrupt and unknown-effect recovery. Chat sign-in alone grants no computer control |
 
 DSK4–5 are future design work, not preview release prerequisites. A Windows client
 need not copy Mac widgets or a Mac-specific companion to satisfy the supported

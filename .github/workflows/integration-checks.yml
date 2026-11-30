@@ -7,10 +7,6 @@ on:
         description: Run only the manual installed-default owner (no automatic matrix)
         type: boolean
         default: false
-      desktop_safety:
-        description: With default_installed, run only the separate 22+3 desktop safety proof
-        type: boolean
-        default: false
       root_guest:
         description: Run only the manual isolated-root guest owner
         type: boolean
@@ -34,7 +30,6 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && (inputs.default_installed || inputs.root_guest || inputs.installed_pwa)
     uses: ./.github/workflows/default-installed.yml
     with:
-      desktop_safety: ${{ inputs.desktop_safety }}
       root_guest: ${{ inputs.root_guest }}
       installed_pwa: ${{ inputs.installed_pwa }}
     secrets:
