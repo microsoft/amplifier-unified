@@ -474,6 +474,7 @@ jobs:
             ${{ runner.temp }}/native-consumer/inputs/wheel-receipts.json
             ${{ runner.temp }}/native-consumer/inputs/uv.lock
             ${{ runner.temp }}/native-consumer/first-chat/first-chat-result.json
+            ${{ runner.temp }}/native-consumer/first-chat/local-browser-trust-result.json
             ${{ runner.temp }}/native-consumer/first-chat/payload-before.json
             ${{ runner.temp }}/native-consumer/first-chat/payload-after.json
             ${{ runner.temp }}/native-consumer/baseline-verification/evidence

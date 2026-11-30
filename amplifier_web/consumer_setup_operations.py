@@ -265,7 +265,53 @@ async def start(operation):
     return _result(saved)
 
 
+async def local_browser_trust(value):
+    """Admit native trust consent only for the currently ready local identity."""
+    from .consumer_network import local_browser_material
+    from .consumer_setup import _observe
+
+    if any(not isinstance(value[key], str) or not Path(value[key]).is_absolute() for key in ("root", "home")):
+        raise ValueError("Choose the installed folder shown by Setup.")
+    root = installation._root(value["root"])
+    home = installation.installation_home(root)
+    installed = installation.record(home)
+    if (str(root) != value["root"] or str(home) != value["home"]
+            or installed.get("root") != str(root) or installed.get("home") != str(home)):
+        raise ValueError("The installed binding belongs to another folder.")
+    proof, witness = local_browser_material(home, value["origin"], value["caFingerprint"], value["leafFingerprint"])
+    # The extracted setup payload is not the installed process. Its verified
+    # launcher owns service identity and authenticated health observation.
+    current = await _observe(installed["launcher"])
+    service, network = current.get("service"), current.get("network")
+    if (not isinstance(service, dict) or not isinstance(network, dict)
+            or not isinstance(service.get("health"), dict)
+            or current.get("ok") is not True or current.get("root") != str(root)
+            or current.get("home") != str(home) or current.get("launcher") != installed["launcher"]
+            or service.get("registered") is not True or service.get("ready") is not True
+            or service.get("health", {}).get("ok") is not True
+            or network.get("origin") not in {f"https://localhost:{proof['port']}",
+                                            f"https://{proof['stableName']}:{proof['port']}"}
+            or network.get("caFingerprint") != proof["caFingerprint"]):
+        raise ValueError("Amplifier has not confirmed the same ready local connection. Check progress first.")
+    repeated = local_browser_material(home, value["origin"], value["caFingerprint"], value["leafFingerprint"])
+    if repeated != (proof, witness) or installation.record(home) != installed:
+        raise ValueError("The installed connection changed. Check Setup again before confirming browser access.")
+    return {"schemaVersion": 1, "action": "local-browser-trust", "ok": True, "root": str(root), **proof}
+
+
 async def request(value):
+    if isinstance(value, dict) and value.get("action") == "local-browser-trust":
+        # A recognized read-only request has a distinct failure shape. Native
+        # packaging can distinguish an unavailable validator from a refusal.
+        try:
+            if (os.name == "nt" or type(value.get("schemaVersion")) is not int or value["schemaVersion"] != 1
+                    or set(value) != {"schemaVersion", "action", "root", "home", "origin",
+                                      "caFingerprint", "leafFingerprint"}):
+                raise ValueError("Unsupported local browser request")
+            return await local_browser_trust(value)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            return {"schemaVersion": 1, "action": "local-browser-trust", "ok": False,
+                    "trust": "not_requested", "message": "Could not confirm this installation's ready local connection. Check progress before confirming browser access."}
     if (not isinstance(value, dict) or type(value.get("schemaVersion")) is not int
             or value["schemaVersion"] != 1):
         raise ValueError("This setup request is not supported.")

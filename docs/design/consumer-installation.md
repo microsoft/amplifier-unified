@@ -88,6 +88,22 @@ an actual model response are separate checks. Rollback preserves later work and
 restores only exact unchanged old bindings while stopped. It never restores an old
 database or starts either version implicitly.
 
+Before native browser-trust consent, `local-browser-trust` takes the verified
+installed `root` and `home`, exact `origin`, and uppercase colon-separated
+SHA-256 DER fingerprints (`caFingerprint` and `leafFingerprint`). This read-only setup
+action observes through the verified installed launcher and checks the same
+ready, authenticated service, saved consumer identity, certificate/key validity,
+and critical CA name constraints restricted to localhost, its own stable name,
+and the two loopback addresses. It repeats the material and binding reads around
+that observation. A successful response binds the same root, home, origin and
+fingerprints, plus the saved installation UUID, stable name, port and
+`trust: "not_requested"`. Recognized failures also carry `action:
+"local-browser-trust"`, `ok: false` and `trust: "not_requested"`, with a nonzero
+command exit; an unknown action or absent module cannot pass packaging admission.
+The native client still owns consent, trust-store changes,
+browser verification and recovery. This action never accepts a remote connection
+offer, starts a host, regenerates TLS or changes trust.
+
 ## Acceptance and independent publication
 
 Each platform records the exact application/producer revisions and original
