@@ -52,4 +52,3 @@ startup reports an incomplete migration without blocking unrelated chat setup.
 Until that migration is repaired, retained legacy rows can still affect the CLI.
 Removing a connection disables it in the chosen scope; it does not erase shared
 credentials or silently bind an existing selected backend to another account.
-
