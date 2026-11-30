@@ -105,3 +105,39 @@ def test_terminal_generation_requires_matching_actual_model_accounting(value, mo
     else:
         with pytest.raises(ValueError, match="actual model accounting"):
             selected.turn("seed-turn")
+
+
+@pytest.mark.parametrize("outcome", ["settles", "different-source", "timeout"])
+def test_maintenance_observation_is_bounded_read_only_and_keeps_source_binding(value, monkeypatch, outcome):
+    from amplifier_web import auth
+    monkeypatch.setattr(auth, "data_identity", lambda home: "owned-data")
+    monkeypatch.setattr(proof.time, "sleep", lambda seconds: None)
+    ticks = iter([0, 181] if outcome == "timeout" else [0, 1])
+    monkeypatch.setattr(proof.time, "monotonic", lambda: next(ticks))
+    reads = []
+    health_count = 0
+
+    def http(method, path):
+        nonlocal health_count
+        assert method == "GET"
+        reads.append(path)
+        if path == "/api/health":
+            health_count += 1
+            return {"ok": True, "app": "amplifier-unified", "version": value["expectedVersion"],
+                    "revision": "b" * 40 if outcome == "different-source" and health_count == 2 else value["expectedRevision"],
+                    "dataIdentity": "owned-data"}
+        return {"updates": {"phase": "checking" if health_count == 1 else "idle"}}
+
+    selected = proof.Proof(value, host=SimpleNamespace(http=http))
+    if outcome == "settles":
+        assert selected.health()["revision"] == value["expectedRevision"]
+        assert reads == ["/api/health", "/api/state"] * 2
+    elif outcome == "different-source":
+        with pytest.raises(ValueError, match="selected installation"):
+            selected.health()
+        assert reads == ["/api/health", "/api/state", "/api/health"]
+    else:
+        with pytest.raises(TimeoutError, match="has not settled"):
+            selected.health()
+        assert reads == ["/api/health", "/api/state"]
+    assert selected.ledger["actions"] == {}
