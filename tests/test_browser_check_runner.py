@@ -24,6 +24,16 @@ def current_plan():
     return runner.load_plan(ROOT, ROOT / 'tests/web/browser-checks.json')[0]
 
 
+def before_control_retirement(order):
+    """Compare frozen order hashes allowing only the retired host-owned check."""
+    assert 'desktop-readiness' not in order
+    historical = list(order)
+    position = historical.index('surface-context') + 1
+    assert historical[position] == 'memory-personalization'
+    historical.insert(position, 'desktop-readiness')
+    return historical
+
+
 def queued_messages_browser_addition(rows, readiness_scripts=()):
     return selected_client_browser_addition(
         rows, readiness_scripts, 'queued-messages', current=True)
@@ -1198,10 +1208,10 @@ def test_linked_instances_has_one_client_owner_and_preserves_prior_order():
     assert host['scenarioOrder'][index - 1:index + 2] == [
         'device-pairing', 'linked-instances', 'standard-ux-keyboard-reflow']
     previous = [name for name in host['scenarioOrder'] if name not in {'linked-instances', 'session-health-retry-preparation', 'peer-rollup'} | suggestion_readiness_browser_addition(plan['scenarios']) | queued_messages_browser_addition(plan['scenarios'])]
-    assert len(previous) == len(set(previous)) == 179
-    assert hashlib.sha256(json.dumps(previous).encode()).hexdigest() == (
+    assert len(previous) == len(set(previous)) == 178
+    assert hashlib.sha256(json.dumps(before_control_retirement(previous)).encode()).hexdigest() == (
         '162ea1e700375b94b7ef9123f738c5475451f8e93374b9d660dd2a425d1ad9c8')
-    assert len(plan['scenarios']) == len({row['id'] for row in plan['scenarios']}) == 182 + len(suggestion_readiness_browser_addition(plan['scenarios'])) + len(queued_messages_browser_addition(plan['scenarios']))
+    assert len(plan['scenarios']) == len({row['id'] for row in plan['scenarios']}) == 181 + len(suggestion_readiness_browser_addition(plan['scenarios'])) + len(queued_messages_browser_addition(plan['scenarios']))
     assert 'linked-instances' not in {row['id'] for row in coverage_plan()['scenarios']}
     assert proof['registrySha256'] == {'unified': runner.digest(host_path),
                                       'client': runner.digest(client_path)}
@@ -1365,10 +1375,10 @@ def test_update_configuration_hold_has_one_host_owner_and_preserves_prior_order(
     # Exact order from 474dc80, before this sole new host scenario was added.
     later = browser_additions_after_update_configuration_hold(plan['scenarios'])
     previous = [name for name in host['scenarioOrder'] if name not in identities | later]
-    assert len(previous) == len(set(previous)) == 173
-    assert hashlib.sha256(json.dumps(previous).encode()).hexdigest() == (
+    assert len(previous) == len(set(previous)) == 172
+    assert hashlib.sha256(json.dumps(before_control_retirement(previous)).encode()).hexdigest() == (
         '17d7f2322aa99c4b6bd51f78bd2a49f88c388ffd09e921278a75aec279acc602')
-    assert len(plan['scenarios']) == 173 + len(identities) + len(later)
+    assert len(plan['scenarios']) == 172 + len(identities) + len(later)
     assert (ROOT / 'tests/web/update-configuration-hold-browser.mjs').is_file()
     assert not identities & {row['id'] for row in coverage_plan()['scenarios']}
 
@@ -1421,8 +1431,8 @@ def test_context_degradation_has_one_client_owner_and_preserves_prior_order():
                       | browser_additions_after_update_configuration_hold(plan['scenarios']))
     previous = [name for name in host['scenarioOrder']
                 if name not in {'context-degradation'} | later_ids]
-    assert len(previous) == len(set(previous)) == 172
-    assert hashlib.sha256(json.dumps(previous).encode()).hexdigest() == (
+    assert len(previous) == len(set(previous)) == 171
+    assert hashlib.sha256(json.dumps(before_control_retirement(previous)).encode()).hexdigest() == (
         'fb68878eafdfb0410141ac5237253e6510be1f261d831db154106ee1eda378d1')
     assert [row['id'] for row in plan['scenarios']] == host['scenarioOrder']
     assert 'context-degradation' not in {row['id'] for row in coverage_plan()['scenarios']}
@@ -1478,17 +1488,18 @@ def test_retained_activity_is_composed_once_and_preserves_all_prior_scenario_ord
     assert [row for row in plan['scenarios'] if owns(row)] == [{**expected, 'cwd': '.build/web-client'}]
     assert [row['id'] for row in plan['scenarios']] == host['scenarioOrder']
     # Independent accepted 1c963e70 order: adding one owner must neither move nor
-    # drop any of the 171 existing IDs, including the original changelog placement.
+    # drop any of the 170 remaining IDs, including the original changelog placement.
+    # Only desktop-readiness was retired; retain the independent historical hash.
     assert context_degradation_browser_addition(plan['scenarios']) == {'context-degradation'}
     later_ids = (update_configuration_hold_browser_addition(plan['scenarios'])
                       | browser_additions_after_update_configuration_hold(plan['scenarios']))
     preceding_order = [name for name in host['scenarioOrder']
                        if name not in {'retained-activity', 'context-degradation'} | later_ids]
-    assert len(preceding_order) == len(set(preceding_order)) == 171
-    assert hashlib.sha256(json.dumps(preceding_order).encode()).hexdigest() == 'a7038948908313656b5a9017c5677406b912c89ec911c7cb5e3b704edb80177e'
+    assert len(preceding_order) == len(set(preceding_order)) == 170
+    assert hashlib.sha256(json.dumps(before_control_retirement(preceding_order)).encode()).hexdigest() == 'a7038948908313656b5a9017c5677406b912c89ec911c7cb5e3b704edb80177e'
     assert len([row for row in plan['scenarios']
-                if row['id'] not in {'context-degradation'} | later_ids]) == 172
-    assert len(plan['scenarios']) == len({row['id'] for row in plan['scenarios']}) == 173 + len(later_ids)
+                if row['id'] not in {'context-degradation'} | later_ids]) == 171
+    assert len(plan['scenarios']) == len({row['id'] for row in plan['scenarios']}) == 172 + len(later_ids)
     assert proof['registrySha256'] == {'unified': runner.digest(host_path), 'client': runner.digest(client_path)}
     assert proof['clientSelectionSha256'] == runner.digest(ROOT / 'components/web-client.source.json')
     assert (client_path.parent / 'retained-activity-browser.mjs').is_file()
@@ -2164,13 +2175,14 @@ def test_source_browser_duplicates_have_one_owner_and_package_overlaps_remain():
     immediate_addition = immediate_direction_browser_addition(plan['scenarios'], readiness_scripts)
     waiting_addition = navigation_waiting_browser_addition(plan['scenarios'], readiness_scripts)
     delivery_addition = delivery_warning_browser_addition(plan['scenarios'], readiness_scripts)
-    # Freeze all three prior counts; validate each new owner before subtracting
+    # Subtract only the retired desktop-readiness script from the frozen counts.
+    # Validate each new owner before subtracting
     # the additions so missing or duplicated coverage cannot disappear.
     previous_scripts = ((readiness_scripts | extended_scripts) - relocated_readiness.keys() - {state_stream, update_delivery}
                         - provider_additions - fixture_additions - canvas_additions - context_addition - immediate_addition - delivery_addition - waiting_addition)
-    assert len(previous_scripts - {attachment, cancellation, shared_landing, tool_details, tool_previews, attachment_experience, pin_reorder, approval, dormant, shared_work} - feature_additions - voice_additions) == 146
-    assert len(previous_scripts - {shared_work, 'tests/delegate-work-stream-browser.mjs', 'tests/client-traffic-browser.mjs'} - voice_additions) == 164
-    assert len(previous_scripts) == 171
+    assert len(previous_scripts - {attachment, cancellation, shared_landing, tool_details, tool_previews, attachment_experience, pin_reorder, approval, dormant, shared_work} - feature_additions - voice_additions) == 145
+    assert len(previous_scripts - {shared_work, 'tests/delegate-work-stream-browser.mjs', 'tests/client-traffic-browser.mjs'} - voice_additions) == 163
+    assert len(previous_scripts) == 170
     assert 'tests/update-effects-browser.mjs' in extended_scripts - readiness_scripts
     assert 'tests/adaptive-work-browser.mjs' in extended_scripts - readiness_scripts
     assert sum(row['command'] == ['node', 'tests/adaptive-work-browser.mjs']
@@ -4159,9 +4171,9 @@ def test_current_composed_registry_owns_every_executable_and_both_mixed_suites()
     lifecycle_ids = {row['id'] for row in lifecycle_additions}
     assert [row for row in plan['scenarios'] if row['id'] in lifecycle_ids] == lifecycle_additions
     preceding = [row for row in plan['scenarios'] if row['id'] not in navigation_ids | client_addition_ids | retained_ids | appearance_ids | responsive_ids | notices_ids | lifecycle_ids | preview_ids | approval_ids | multiparty_ids | shared_room_ids | repair_ids | layout_ids | pass2_ids | changelog_ids | activity_ids | context_ids | later_ids]
-    assert len(preceding) == len({row['id'] for row in preceding}) == 147
-    assert len(plan['scenarios']) == len({row['id'] for row in plan['scenarios']}) == 152 + len(appearance_ids) + len(responsive_ids) + len(notices_ids) + len(preview_ids) + len(approval_ids) + len(multiparty_ids) + len(shared_room_ids) + len(lifecycle_ids) + len(repair_ids) + len(layout_ids) + len(pass2_ids) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(later_ids)
-    assert len(plan['scenarios']) == 147 + len(navigation_ids) + len(client_addition_ids) + len(retained_ids) + len(appearance_ids) + len(responsive_ids) + len(notices_ids) + len(preview_ids) + len(approval_ids) + len(multiparty_ids) + len(shared_room_ids) + len(lifecycle_ids) + len(repair_ids) + len(layout_ids) + len(pass2_ids) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(later_ids)
+    assert len(preceding) == len({row['id'] for row in preceding}) == 146
+    assert len(plan['scenarios']) == len({row['id'] for row in plan['scenarios']}) == 151 + len(appearance_ids) + len(responsive_ids) + len(notices_ids) + len(preview_ids) + len(approval_ids) + len(multiparty_ids) + len(shared_room_ids) + len(lifecycle_ids) + len(repair_ids) + len(layout_ids) + len(pass2_ids) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(later_ids)
+    assert len(plan['scenarios']) == 146 + len(navigation_ids) + len(client_addition_ids) + len(retained_ids) + len(appearance_ids) + len(responsive_ids) + len(notices_ids) + len(preview_ids) + len(approval_ids) + len(multiparty_ids) + len(shared_room_ids) + len(lifecycle_ids) + len(repair_ids) + len(layout_ids) + len(pass2_ids) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(later_ids)
     assert sum(row.get('cwd') == '.build/web-client' for row in preceding) == 14
     suggestion_ids = transcript_suggestion_browser_addition(plan['scenarios'])
     linked_ids = linked_instances_browser_addition(plan['scenarios'])
