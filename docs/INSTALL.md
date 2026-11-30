@@ -13,9 +13,9 @@ A pending row has no installer link yet.
 | Windows 11, Intel or AMD | — | Pending |
 | Mac, Apple silicon | — | Pending |
 | Mac, Intel | — | Pending |
-| Linux, Intel or AMD (x86-64) | — | Pending |
+| Linux, Intel or AMD (x86-64) | 0.138.2 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.2/amplifier-unified-0.138.2-linux-x86_64.run) |
 | Linux, ARM64 | 0.138.2 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.2/amplifier-unified-0.138.2-linux-aarch64.run) |
-| WSL 2 | — | Pending |
+| WSL 2, Intel or AMD (x86-64) | 0.138.2 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.2/amplifier-unified-0.138.2-linux-x86_64.run) |
 
 Already using Amplifier? Use **Settings → Updates** for routine updates. To move
 an earlier script installation to the full installer, follow
@@ -101,9 +101,9 @@ set up certificate trust for it. Existing HTTPS installations retain their
 certificate identity. New installations use HTTPS.
 
 Let active work finish before continuing. On Mac, Linux, and WSL, choosing
-**Update** asks the existing service to stop normally. On Windows, follow Setup's
-instruction to stop Amplifier before continuing. If the installation is left
-stopped, use **Start Amplifier** when you are ready.
+**Update** asks the existing service to stop normally. On Windows, choosing
+**Install** does this for a recognized installation before migration. If the
+installation is left stopped, use **Start Amplifier** when you are ready.
 
 A custom background service or changed installation folders may not be recognized.
 If Setup cannot confirm ownership, it leaves the existing installation in place
