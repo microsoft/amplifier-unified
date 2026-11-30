@@ -126,7 +126,17 @@ def runtime_project(root, runtime, evidence=None):
                 if item.get('subdirectory'):
                     origins[item['name']]['subdirectory'] = item['subdirectory']
         uv['override-dependencies'] = [overrides[key] for key in sorted(overrides)]
-        source = '\n'.join(json.dumps(key) + ' = ' + toml_value(value) for key, value in config.items()) + '\n'
+        # uv add edits these tables before resolution. A root inline table is
+        # valid TOML, but uv cannot add dependencies or sources to that shape.
+        def table(value, path=()):
+            lines = ['[' + '.'.join(json.dumps(key) for key in path) + ']'] if path else []
+            lines.extend(json.dumps(key) + ' = ' + toml_value(item)
+                         for key, item in value.items() if not isinstance(item, dict))
+            for key, item in value.items():
+                if isinstance(item, dict):
+                    lines.extend(['', table(item, (*path, key))])
+            return '\n'.join(lines)
+        source = table(config).lstrip('\n') + '\n'
     (runtime / 'pyproject.toml').write_text(source)
     (runtime / 'build-constraints.txt').write_text(constraint + '\n')
 

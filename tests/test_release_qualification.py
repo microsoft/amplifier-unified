@@ -3341,3 +3341,83 @@ worker-only={git="https://github.com/example/worker", rev="main"}
     (evidence/'qualified-overrides.txt').write_text('uvloop==9.9.9\n')
     with pytest.raises(ValueError, match='evidence changed'):
         qualification.runtime_project(tmp_path, tmp_path/'refused', evidence)
+
+
+def test_evidence_bound_runtime_project_supports_uv_editable_additions_and_offline_lock(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+    from amplifier_web.app_component_graph import digest, requirements
+
+    uv = shutil.which('uv')
+    assert uv, 'uv must be on PATH to check mutation of the generated runtime project'
+
+    def package(name, version, dependencies=()):
+        folder = tmp_path / 'packages' / name
+        folder.mkdir(parents=True)
+        (folder / 'pyproject.toml').write_text(
+            '[project]\nname=' + json.dumps(name) + '\nversion=' + json.dumps(version)
+            + '\nrequires-python=">=3.11"\ndependencies=' + json.dumps(list(dependencies)) + '\n')
+        return folder
+
+    worker = package('fixture-worker', '1.0.0')
+    shared = package('fixture-shared', '1.2.3', ['fixture-worker'])
+    recipes = package('fixture-recipes', '2.0.0', ['fixture-shared>=1'])
+    source = tmp_path / 'amplifier_web/runtime_deps'
+    source.mkdir(parents=True)
+    (source / 'pyproject.toml').write_text('''[project]
+name="runtime-fixture"
+version="0.0.0"
+requires-python=">=3.11"
+dependencies=["fixture-worker"]
+[tool.uv]
+package=false
+no-build-package=["amplifier-core"]
+override-dependencies=["fixture-worker>=1"]
+[tool.uv.sources]
+fixture-worker={path=''' + json.dumps(str(worker)) + '''}
+''')
+    graph = [
+        {'name': 'fixture-shared', 'version': '1.2.3'},
+        {'name': 'original-host-source', 'version': '3.0.0',
+         'url': 'https://example.invalid/original-host', 'revision': 'a' * 40,
+         'subdirectory': 'modules/provider'},
+        {'name': 'uvloop', 'version': '0.21.0'},
+    ]
+    evidence = tmp_path / 'original'
+    evidence.mkdir()
+    (evidence / 'resolution.json').write_text(json.dumps(
+        {'ok': True, 'resolved': graph, 'graphSha256': digest(graph)}))
+    (evidence / 'qualified-overrides.txt').write_text(requirements(graph))
+    original_evidence = {path.name: path.read_bytes() for path in evidence.iterdir()}
+    monkeypatch.setattr(qualification.importlib.metadata, 'version', lambda name: '1.9.0')
+    runtime = tmp_path / 'runtime'
+    qualification.runtime_project(tmp_path, runtime, evidence)
+    generated = tomllib.loads((runtime / 'pyproject.toml').read_text())
+    expected_overrides = {'fixture-worker>=1', *requirements(graph).splitlines()}
+    expected_origin = {'git': graph[1]['url'], 'rev': graph[1]['revision'],
+                       'subdirectory': graph[1]['subdirectory']}
+    environment = {**os.environ, 'UV_OFFLINE': '1', 'UV_PYTHON_DOWNLOADS': 'never',
+                   'UV_CACHE_DIR': str(tmp_path / 'uv-cache')}
+
+    def run(*arguments):
+        completed = subprocess.run([uv, *arguments, '--project', str(runtime), '--offline', '--no-index'],
+                                   env=environment, text=True, capture_output=True, timeout=30)
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+
+    for added in (shared, recipes):
+        run('add', '--frozen', '--editable', str(added))
+        current = tomllib.loads((runtime / 'pyproject.toml').read_text())
+        policy = current['tool']['uv']
+        assert set(policy['override-dependencies']) == expected_overrides
+        assert policy['sources']['original-host-source'] == expected_origin
+        assert policy['sources']['fixture-worker'] == generated['tool']['uv']['sources']['fixture-worker']
+        assert policy['sources'][added.name]['editable'] is True
+        assert policy['no-build-package'] == ['amplifier-core']
+        assert policy['build-constraint-dependencies'] == ['maturin==1.9.0']
+    assert set(current['project']['dependencies']) == {'fixture-worker', 'fixture-shared', 'fixture-recipes'}
+    run('lock', '--python', sys.executable)
+    locked = tomllib.loads((runtime / 'uv.lock').read_text())
+    assert {row['name']: row['version'] for row in locked['package']} == {
+        'runtime-fixture': '0.0.0', 'fixture-worker': '1.0.0',
+        'fixture-shared': '1.2.3', 'fixture-recipes': '2.0.0'}
+    assert {path.name: path.read_bytes() for path in evidence.iterdir()} == original_evidence
