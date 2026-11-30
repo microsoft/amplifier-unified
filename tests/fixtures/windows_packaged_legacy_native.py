@@ -346,6 +346,53 @@ def verify(args):
          "taskStarted": False, "limits": "Hosted native startup/reopen; no provider response, browser, UI or external fork qualification."})
 
 
+def verify_script_restoration(root, operation, original_task, original_spec):
+    from amplifier_web import windows_consumer_adoption as adoption, windows_service
+    _, row, identity, _ = adoption._operation(operation)
+    observed, spec = windows_service._read(root / "app")
+    assert row["phase"] == "rolled-back" and identity["task"] == original_task["xml"]
+    assert spec == original_spec, "Rollback changed the original task definition"
+    assert isinstance(row.get("restoredTask"), str), "Rollback did not retain its registered task witness"
+    assert observed["xml"] == row["restoredTask"], "The restored task changed after its confirmed registration"
+    assert observed["state"] == 3 and observed["instances"] == 0
+
+
+def capture_script_failure(root, program, output):
+    """Retain bounded task witnesses, not configuration, credentials or history."""
+    from amplifier_web import windows_consumer_adoption as adoption, windows_consumer_paths as locations
+    from amplifier_web import windows_service
+    records = ((adoption.OPERATION, "operation", (
+        "schemaVersion", "kind", "id", "root", "home", "phase", "startup", "identitySha256",
+        "newTask", "registeredTask", "restoredTask")),
+        (locations.IDENTITY, "identity", ("schemaVersion", "kind", "root", "paths", "task")))
+    evidence = {"scope": "projected private records; full bounded original record hashes; no settings or credentials"}
+    for filename, name, fields in records:
+        try:
+            raw = locations.raw(program, filename)  # Existing private file, at most 1 MiB.
+            value = json.loads(raw)
+            selected = {key: value[key] for key in fields if key in value}
+            for key in ("task", "newTask", "registeredTask", "restoredTask"):
+                if selected.get(key) is not None:
+                    # An unexpected executable/argument may itself contain a
+                    # secret. Keep only a hash when full owned-task validation fails.
+                    xml = selected[key]
+                    try:
+                        windows_service.owned_spec(xml, windows_service._owner(), root / "app")
+                    except Exception as error:
+                        selected[key] = {"sha256": hashlib.sha256(str(xml).encode()).hexdigest(),
+                                         "validationErrorType": type(error).__name__}
+            evidence[name] = {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw), "fields": selected}
+        except Exception as error:
+            evidence[name] = {"readErrorType": type(error).__name__}
+    try:
+        current, spec = windows_service._read(root / "app")
+        evidence["currentTask"] = {key: current[key] for key in ("exists", "xml", "state", "instances", "lastResult") if key in current}
+        evidence["currentTask"]["fullOwnershipValidated"] = spec is not None
+    except Exception as error:
+        evidence["currentTask"] = {"readErrorType": type(error).__name__}
+    save(output / "script-adoption-failure-state.json", evidence)
+
+
 def adopt(args):
     """Run the real candidate over externally retained roots, then restore them."""
     from amplifier_web import windows_consumer, windows_consumer_adoption as adoption
@@ -389,7 +436,7 @@ def adopt(args):
         identity = json.loads((program / "consumer-adoption.json").read_bytes())
         assert identity["retainedWorkerResult"] == {"status": "ready"}
         await adoption.rollback(ready["operation"])
-        assert windows_service._read(root / "app")[0]["xml"] == original_task["xml"]
+        verify_script_restoration(root, ready["operation"], original_task, original_spec)
         assert_preserved(root, before["preserved"])
         save(output / "script-adoption.json", {"status": "PASS", "source": receipt["revision"],
             "version": receipt["version"], "separateProgramRoot": True, "originalFoldersPreserved": True,
@@ -511,6 +558,15 @@ def run(args):
             call([python, "-B", "-I", *common, "--phase", "verify"], env=env, cwd=root)
     except BaseException as error:
         save(output / "failure.json", {"status": "FAIL", "errorType": type(error).__name__, "detail": str(error)[-8000:]})
+        if args.script_adoption:
+            program = root.with_name(root.name + "-app")
+            if program.is_dir():
+                try:
+                    capture_script_failure(root, program, output)
+                except Exception as diagnostic_error:
+                    # Keep the original failure and cleanup even if evidence
+                    # storage itself fails; never print private file contents.
+                    print("Script failure capture failed: " + type(diagnostic_error).__name__, file=sys.stderr)
         raise
     finally:
         # Never remove an uncertain registered task or the root it references.

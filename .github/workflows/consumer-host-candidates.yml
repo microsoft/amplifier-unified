@@ -21,6 +21,10 @@ on:
         type: choice
         default: all
         options: [all, linux-x86_64, linux-aarch64, darwin-x86_64, darwin-aarch64, windows-x86_64, windows-aarch64]
+      windows_installed_acceptance:
+        description: Run scheduled-host installation and classic migration checks after packaging
+        type: boolean
+        default: true
       windows_baseline_run_id:
         description: Optional earlier Windows x64 candidate run for actual installed update/rollback qualification
         type: string
@@ -51,6 +55,9 @@ on:
       target:
         type: string
         default: all
+      windows_installed_acceptance:
+        type: boolean
+        default: true
       windows_baseline_run_id:
         type: string
         default: ''
@@ -293,7 +300,7 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File tests/fixtures/wsl_capability.ps1 -Output (Join-Path $env:RUNNER_TEMP 'wsl-capabilities.json')
       - name: Validate explicit later baseline scan selection
-        if: matrix.target == 'windows-x86_64'
+        if: matrix.target == 'windows-x86_64' && inputs.windows_installed_acceptance
         shell: pwsh
         env:
           BASELINE_RUN_ID: ${{ inputs.windows_baseline_run_id }}
@@ -304,14 +311,14 @@ jobs:
             if ($env:BASELINE_RUN_ID -cnotmatch '^[1-9][0-9]*$' -or $env:BASELINE_SCAN_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:BASELINE_SCAN_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Select the exact baseline run, later scan run and receipt hash.' }
           }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        if: matrix.target == 'windows-x86_64' && inputs.windows_baseline_scan_run_id != ''
+        if: matrix.target == 'windows-x86_64' && inputs.windows_installed_acceptance && inputs.windows_baseline_scan_run_id != ''
         with:
           name: windows-host-acceptance
           path: ${{ runner.temp }}/selected-baseline-scan
           run-id: ${{ inputs.windows_baseline_scan_run_id }}
           github-token: ${{ github.token }}
       - name: Acquire the exact earlier Windows candidate for a fresh baseline trial
-        if: matrix.target == 'windows-x86_64' && inputs.windows_baseline_run_id != ''
+        if: matrix.target == 'windows-x86_64' && inputs.windows_installed_acceptance && inputs.windows_baseline_run_id != ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: consumer-host-windows-x86_64
@@ -319,7 +326,7 @@ jobs:
           run-id: ${{ inputs.windows_baseline_run_id }}
           github-token: ${{ github.token }}
       - name: Read the retained baseline compiler source
-        if: matrix.target == 'windows-x86_64' && inputs.windows_baseline_run_id != ''
+        if: matrix.target == 'windows-x86_64' && inputs.windows_installed_acceptance && inputs.windows_baseline_run_id != ''
         id: baseline
         shell: pwsh
         run: |
@@ -327,7 +334,7 @@ jobs:
           if ($plan.kind -ne 'windows-consumer-packaged' -or $plan.source -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid retained baseline producer identity' }
           "source=$($plan.source)" >> $env:GITHUB_OUTPUT
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: matrix.target == 'windows-x86_64' && inputs.windows_baseline_run_id != ''
+        if: matrix.target == 'windows-x86_64' && inputs.windows_installed_acceptance && inputs.windows_baseline_run_id != ''
         with:
           ref: ${{ steps.baseline.outputs.source }}
           path: retained-baseline-producer
@@ -387,8 +394,33 @@ jobs:
           # Namespace lifetime is this child process only. The hosted runner and
           # its job transport keep their original network configuration.
           sudo unshare --net -- bash -c 'ip link set lo up; exec "$@"' -- "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/native-consumer/first-chat"
-      - name: Exercise native Windows installation and owned scheduled host
+      - name: Record selected Windows acceptance scope
         if: matrix.target == 'windows-x86_64'
+        env:
+          INSTALLED_ACCEPTANCE: ${{ inputs.windows_installed_acceptance }}
+        run: |
+          python -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          selected = os.environ['INSTALLED_ACCEPTANCE'] == 'true'
+          path = Path(os.environ['RUNNER_TEMP']) / 'native-consumer/windows-acceptance-scope.json'
+          with path.open('x') as stream:
+              json.dump({'schemaVersion': 1, 'installedAcceptance': 'requested' if selected else 'not-requested',
+                         'firstChatScope': 'scheduled-host' if selected else 'sealed-payload',
+                         'publicAcceptance': False}, stream, indent=2)
+          PY
+      - name: Check the sealed Windows Work worker without installing a service
+        if: matrix.target == 'windows-x86_64' && !inputs.windows_installed_acceptance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'native-consumer'
+          $candidate = Get-Content -LiteralPath (Join-Path $root 'candidate.json') -Raw | ConvertFrom-Json
+          $payload = Join-Path $root 'host'
+          & (Join-Path $payload 'python/python.exe') -B -I tests/fixtures/consumer_windows_first_chat.py --payload $payload --manifest-sha256 $candidate.manifestSha256 --output (Join-Path $root 'first-chat')
+          if ($LASTEXITCODE -ne 0) { throw 'Sealed Windows worker or owned firewall cleanup failed; inspect original evidence.' }
+      - name: Exercise native Windows installation and owned scheduled host
+        if: matrix.target == 'windows-x86_64' && inputs.windows_installed_acceptance
         shell: pwsh
         env:
           BASELINE_RUN_ID: ${{ inputs.windows_baseline_run_id }}
@@ -420,7 +452,7 @@ jobs:
           & $controller -B -I tests/fixtures/windows_packaged_host_native.py --archive $candidate.archive --archive-sha256 $candidate.sha256 --manifest-sha256 $candidate.manifestSha256 --producer (Join-Path $root 'windows-setup') --output (Join-Path $root 'native-install-evidence') @baseline
           if ($LASTEXITCODE -ne 0) { throw 'Native packaged host acceptance failed; inspect exact cleanup and result receipts.' }
       - name: Qualify existing classic Setup and retained worker without package-network access
-        if: matrix.target == 'windows-x86_64' && inputs.windows_wheel_cache_run_id != ''
+        if: matrix.target == 'windows-x86_64' && inputs.windows_installed_acceptance && inputs.windows_wheel_cache_run_id != ''
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -462,6 +494,8 @@ jobs:
             ${{ runner.temp }}/native-consumer/defender-readiness.json
             ${{ runner.temp }}/native-consumer/linux-setup
             ${{ runner.temp }}/native-consumer/candidate.json
+            ${{ runner.temp }}/native-consumer/windows-acceptance-scope.json
+            ${{ runner.temp }}/native-consumer/first-chat-control
             ${{ runner.temp }}/native-consumer/producer-inputs.json
             ${{ runner.temp }}/native-consumer/application-run.json
             ${{ runner.temp }}/native-consumer/collector-project/pyproject.toml
@@ -474,6 +508,7 @@ jobs:
             ${{ runner.temp }}/native-consumer/inputs/wheel-receipts.json
             ${{ runner.temp }}/native-consumer/inputs/uv.lock
             ${{ runner.temp }}/native-consumer/first-chat/first-chat-result.json
+            ${{ runner.temp }}/native-consumer/first-chat/local-browser-trust-result.json
             ${{ runner.temp }}/native-consumer/first-chat/payload-before.json
             ${{ runner.temp }}/native-consumer/first-chat/payload-after.json
             ${{ runner.temp }}/native-consumer/baseline-verification/evidence

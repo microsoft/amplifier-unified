@@ -2,6 +2,47 @@
 import argparse,asyncio,errno,json,os,socket,subprocess,sys,threading,time,uuid
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
+
+def local_browser_boundary(payload, digest, task):
+    """Probe the composed local-trust action before any provider/worker setup."""
+    root=task/'local-trust-absent'; home=root/'app'
+    request_path=task/'local-trust-request.json'
+    result={'schemaVersion':1,'action':'local-browser-trust','ok':False}
+    request_created=False
+    try:
+        if os.path.lexists(root) or os.path.lexists(home):
+            raise RuntimeError('Local-trust boundary requires an absent owned installation')
+        request={'schemaVersion':1,'action':'local-browser-trust','root':str(root),'home':str(home),
+                 'origin':'https://localhost:8941','caFingerprint':':'.join(['00']*32),
+                 'leafFingerprint':':'.join(['00']*32)}
+        descriptor=os.open(request_path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        request_created=True
+        with os.fdopen(descriptor,'w') as stream:
+            json.dump(request,stream)
+        completed=subprocess.run([sys.executable,'-B','-I','-m','amplifier_web.consumer_setup',
+                                  '--request',str(request_path)],capture_output=True,timeout=45)
+        result['exitCode']=completed.returncode
+        if len(completed.stdout)>65536:
+            raise RuntimeError('Local-trust boundary returned an oversized response')
+        response=json.loads(completed.stdout)
+        result['response']=response
+        if (completed.returncode==0 or not isinstance(response,dict)
+                or type(response.get('schemaVersion')) is not int or response['schemaVersion']!=1
+                or response.get('action')!='local-browser-trust' or response.get('ok') is not False
+                or response.get('trust')!='not_requested' or not isinstance(response.get('message'),str)
+                or not response['message']):
+            raise RuntimeError('The composed payload did not recognize the local-trust refusal boundary')
+        if os.path.lexists(root) or os.path.lexists(home):
+            raise RuntimeError('Local-trust preview created an installation')
+        validate_bundle(payload,expected_sha256=digest)
+        result.update(ok=True,installationAbsent=True,payloadUnchanged=True)
+    except Exception as error:
+        result.update(errorType=type(error).__name__,error=str(error))
+        raise
+    finally:
+        if request_created: request_path.unlink(missing_ok=True)
+        (task/'local-browser-trust-result.json').write_text(json.dumps(result,indent=2))
+
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--payload',type=Path,required=True)
 parser.add_argument('--manifest-sha256',required=True)
@@ -51,6 +92,8 @@ payload_before=fixture_diagnostics['payload_snapshot'](payload)
 (task/'payload-before.json').write_text(json.dumps(payload_before,indent=2))
 if Path(sys.executable).resolve()!=(payload/initial['python']).resolve():
     raise RuntimeError('Run using this payload private interpreter')
+if sys.platform=='darwin':
+    local_browser_boundary(payload,digest,task)
 for key in list(os.environ):
     if key.lower() in {'http_proxy','https_proxy','all_proxy'}: os.environ.pop(key)
 state=task/'first-chat-home'; shared=task/'first-chat-shared'; workspace=task/'first-chat-workspace'

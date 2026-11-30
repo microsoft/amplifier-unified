@@ -224,6 +224,50 @@ def test_native_workflow_keeps_app_and_producer_checkouts_separate():
         assert '--application-checkout "$GITHUB_WORKSPACE/application-source"' in build
 
 
+@pytest.mark.parametrize('installed', [True, False])
+@pytest.mark.parametrize('target', ['windows-x86_64', 'windows-aarch64', 'linux-x86_64'])
+def test_windows_package_only_selection_preserves_package_gates_and_worker_coverage(installed, target):
+    import yaml
+    workflow = yaml.load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text(),
+                         Loader=yaml.BaseLoader)
+    for trigger in ('workflow_dispatch', 'workflow_call'):
+        selection = workflow['on'][trigger]['inputs']['windows_installed_acceptance']
+        assert selection['type'] == 'boolean' and selection['default'] == 'true'
+    steps = workflow['jobs']['native']['steps']
+
+    def enabled(step):
+        condition = step.get('if', 'true')
+        expression = (condition.replace('matrix.target', 'target')
+                      .replace('inputs.windows_installed_acceptance', 'installed')
+                      .replace('inputs.windows_wheel_cache_run_id', 'cache')
+                      .replace('inputs.windows_baseline_scan_run_id', 'baseline_scan')
+                      .replace('inputs.windows_baseline_run_id', 'baseline')
+                      .replace('&&', ' and ').replace('!inputs.', 'not inputs.'))
+        expression = expression.replace('!installed', 'not installed').replace('true', 'True')
+        return bool(eval(expression, {'__builtins__': {}}, dict(target=target, installed=installed,
+                    cache='123', baseline='456', baseline_scan='789')))
+
+    named = {step.get('name'): step for step in steps}
+    for name in ('Materialize native wheels and seal the complete payload',):
+        assert enabled(named[name])  # Full graph/compiler/scan stay in the ordinary builder.
+    for name in ('Refresh hosted Defender definitions before building the scanned artifacts',
+                 'Reuse original qualified Windows wheel bytes as a hash-checked cache'):
+        assert enabled(named[name]) == (target == 'windows-x86_64')
+    for name in ('Exercise native Windows installation and owned scheduled host',
+                 'Qualify existing classic Setup and retained worker without package-network access',
+                 'Validate explicit later baseline scan selection',
+                 'Acquire the exact earlier Windows candidate for a fresh baseline trial',
+                 'Read the retained baseline compiler source'):
+        assert enabled(named[name]) == (target == 'windows-x86_64' and installed)
+    worker = named['Check the sealed Windows Work worker without installing a service']
+    assert enabled(worker) == (target == 'windows-x86_64' and not installed)
+    assert 'consumer_windows_first_chat.py' in worker['run'] and '$LASTEXITCODE -ne 0' in worker['run']
+    artifact = named['Retain exact candidate assets and finite producer evidence']
+    assert artifact['if'] == 'always()'
+    assert 'first-chat-control' in artifact['with']['path']
+    assert 'windows-acceptance-scope.json' in artifact['with']['path']
+
+
 @pytest.mark.parametrize('prepare,freeze,selected,cancelled,expected', [
     ('success', 'success', 'success', False, True),
     ('skipped', 'success', 'success', False, True),

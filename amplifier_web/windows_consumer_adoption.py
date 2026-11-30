@@ -188,6 +188,18 @@ def _new_task(root, identity):
     return service.task_xml(new)
 
 
+def _registered_task(observed, expected, home):
+    """Validate Scheduler's serialization before making it an exact witness."""
+    if (not isinstance(observed, dict) or observed.get("exists") is not True
+            or not isinstance(observed.get("xml"), str)):
+        raise ValueError("The registered start entry was not confirmed. Keep the setup records.")
+    sid = service._owner()
+    wanted = service.owned_spec(expected, sid, home)
+    if service.owned_spec(observed["xml"], sid, home) != wanted:
+        raise ValueError("The registered start entry differs from the prepared installation.")
+    return observed["xml"]
+
+
 def _operation(operation):
     from .windows_files import address
     if (not isinstance(operation, dict) or set(operation) != {"id", "root"}
@@ -214,6 +226,12 @@ def _operation(operation):
             or type(row.get("startup")) is not bool
             or row.get("phase") not in {"prepared", "activating", "active", "starting", "rolled-back"}):
         raise ValueError("The prepared installation operation changed.")
+    for name, expected in (("registeredTask", row["newTask"]), ("restoredTask", identity["task"])):
+        if row.get(name) is not None:
+            _registered_task({"exists": True, "xml": row[name]}, expected, Path(row["home"]))
+    if (row["phase"] == "prepared" and any(row.get(name) is not None for name in ("registeredTask", "restoredTask"))
+            or row["phase"] in {"active", "starting"} and row.get("registeredTask") is None):
+        raise ValueError("The registered start entry was not confirmed. Keep the setup records.")
     return root, row, identity, content
 
 
@@ -295,7 +313,7 @@ async def prepare(destination, selection, *, delivery, revision, version, target
                "identitySha256": hashlib.sha256(raw).hexdigest(), "oldReceipt": receipt,
                "oldQualification": original_proof, "newReceipt": new_receipt,
                "newQualification": {**original_proof, "receiptDigest": payload._digest(new_receipt)},
-               "newTask": _new_task(root, identity)}
+               "newTask": _new_task(root, identity), "registeredTask": None, "restoredTask": None}
         earlier = _read(root, locations.IDENTITY)
         if earlier is not None and earlier != raw:
             raise ValueError("Another preparation already recorded this installation.")
@@ -308,17 +326,19 @@ def _binding(row):
     return _json({"schemaVersion": 1, "root": row["root"], "identitySha256": row["identitySha256"]})
 
 
-def _save(root, row, before, phase):
-    updated = {**row, "phase": phase}
+def _save(root, row, before, phase, **changes):
+    updated = {**row, **changes, "phase": phase}
     _set(root, OPERATION, before, _json(updated))
     return updated, _json(updated)
 
 
-def _restore(root, row, identity):
+def _restore(root, row, identity, content):
     home = Path(row["home"])
     observed, spec = service._read(home)
+    original_task = row.get("restoredTask") or identity["task"]
+    registered_task = row.get("registeredTask")
     if spec is not None:
-        if observed["xml"] not in (identity["task"], row["newTask"]):
+        if observed["xml"] not in (original_task, registered_task):
             raise ValueError("The start entry changed after setup; rollback kept its original evidence.")
         _stopped(home, observed["xml"])
     original_pointer = _decoded(identity["pointer"])
@@ -337,15 +357,20 @@ def _restore(root, row, identity):
         elif value not in (old, new):
             raise ValueError("The data binding or app selection changed; rollback was withheld.")
         current.append(value)
-    if spec is not None and observed["xml"] == row["newTask"]:
-        service._scheduler("remove", spec.sid, previous=observed["xml"])
+    if spec is not None and observed["xml"] == registered_task:
+        removed = service._scheduler("remove", spec.sid, previous=observed["xml"])
+        if removed.get("exists") is not False:
+            raise ValueError("Removal of the installed start entry was not confirmed. Keep the setup records.")
     for (owner, name, old, _), value in zip(changes, current):
         _set(owner, name, value, old)
     observed, spec = service._read(home)
     if spec is None:
         old = service.owned_spec(identity["task"], service._owner(), home)
-        service._scheduler("create", old.sid, xml=identity["task"])
-    _stopped(home, identity["task"])
+        restored = service._scheduler("create", old.sid, xml=identity["task"])
+        original_task = _registered_task(restored, identity["task"], home)
+        row, content = _save(root, row, content, row["phase"], restoredTask=original_task)
+    _stopped(home, original_task)
+    return row, content
 
 
 async def activate(operation):
@@ -365,21 +390,27 @@ async def activate(operation):
         if json.loads(old_receipt) != row["oldReceipt"] or json.loads(old_proof) != row["oldQualification"]:
             raise ValueError("The staged program changed after preparation.")
         row, content = _save(root, row, content, "activating")
+        old = service.owned_spec(identity["task"], service._owner(), home)
+        # A lost Scheduler result is not permission to issue another mutation.
+        # Preserve the pending operation until an explicit, exactly bound rollback.
+        removed = service._scheduler("remove", old.sid, previous=identity["task"])
+        if removed.get("exists") is not False:
+            raise ValueError("Removal of the earlier start entry was not confirmed. Keep the setup records.")
         try:
-            old = service.owned_spec(identity["task"], service._owner(), home)
-            service._scheduler("remove", old.sid, previous=identity["task"])
             _set(home, POINTER, _decoded(identity["pointer"]), None)
             _set(root, payload.QUALIFICATION, old_proof, _json(row["newQualification"]))
             _set(root, payload.RECEIPT, old_receipt, _json(row["newReceipt"]))
             _set(home, locations.BINDING, None, _binding(row))
-            service._scheduler("create", old.sid, xml=row["newTask"])
-            _stopped(home, row["newTask"])
-            payload.record(home)
-            row, content = _save(root, row, content, "active")
         except Exception:
-            _restore(root, row, identity)
+            row, content = _restore(root, row, identity, content)
             _save(root, row, content, "rolled-back")
             raise
+        registered = service._scheduler("create", old.sid, xml=row["newTask"])
+        task = _registered_task(registered, row["newTask"], home)
+        row, content = _save(root, row, content, "activating", registeredTask=task)
+        _stopped(home, task)
+        payload.record(home)
+        row, content = _save(root, row, content, "active")
     if row["startup"]:
         return await start(operation)
     return await observe(operation)
@@ -390,13 +421,15 @@ async def observe(operation):
     if row["phase"] in {"active", "starting"}:
         value = await payload.observe_installed(root)
         observed, spec = service._read(Path(row["home"]))
-        stopped = spec is not None and observed["xml"] == row["newTask"] and observed.get("state") == 3 and observed.get("instances") == 0
+        matches = spec is not None and observed["xml"] == row["registeredTask"]
+        stopped = matches and observed.get("state") == 3 and observed.get("instances") == 0
         installed = row["phase"] == "active" and stopped
-        return {**_result(row, "ready" if value.get("ok") else "installed" if installed else "unknown",
-                          "Amplifier is ready." if value.get("ok") else
+        ready = matches and value.get("ok")
+        return {**_result(row, "ready" if ready else "installed" if installed else "unknown",
+                          "Amplifier is ready." if ready else
                           "Amplifier is installed and remains stopped. Start it when you are ready." if installed else
                           "The start result is not confirmed. Check progress before trying again."),
-                "canStart": installed, "serviceStarted": bool(value.get("ok")),
+                "canStart": installed, "serviceStarted": bool(ready),
                 "service": value["service"], "network": value["network"]}
     if row["phase"] == "prepared":
         return _result(row, "prepared", "The new program is prepared; the earlier installation is unchanged.")
@@ -413,7 +446,7 @@ async def start(operation):
         root, row, _, content = _operation(operation)
         if row["phase"] != "active":
             return await observe(operation)
-        _stopped(Path(row["home"]), row["newTask"])
+        _stopped(Path(row["home"]), row["registeredTask"])
         payload.record(Path(row["home"]))
         row, _ = _save(root, row, content, "starting")
     # The canonical task owner checks the exact current registration again.
@@ -433,10 +466,11 @@ async def rollback(operation):
     # A partially interrupted change may have no task. The repair/pointer locks
     # still exclude a manual host, and the snapshot still fences newer intent.
     current = observed.get("xml") if spec else None
-    if current not in (None, identity["task"], row["newTask"]):
+    if current not in (None, row.get("restoredTask") or identity["task"], row.get("registeredTask")):
         raise ValueError("Another service owns this installation; rollback was withheld.")
     with _exclusive(root, identity, current_task=current):
-        _restore(root, row, identity)
+        row, content = _save(root, row, content, "activating")
+        row, content = _restore(root, row, identity, content)
         _save(root, row, content, "rolled-back")
     return await observe(operation)
 

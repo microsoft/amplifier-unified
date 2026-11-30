@@ -1,5 +1,6 @@
 """Portable contracts for the hosted retained-generation fixture, no downloads."""
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 import hashlib
 import importlib.util
 import json
@@ -8,8 +9,12 @@ from types import SimpleNamespace
 import shutil
 import sys
 import zipfile
+from xml.etree import ElementTree as ET
 
 import pytest
+
+from tests.test_windows_consumer_adoption import staged, prepare as prepare_adoption, serialized_scheduler
+from tests.test_windows_consumer_upgrade import old_installation
 
 PATH = Path(__file__).parent / "fixtures/windows_packaged_legacy_native.py"
 spec = importlib.util.spec_from_file_location("legacy_native_fixture", PATH)
@@ -427,3 +432,106 @@ def test_script_case_uses_original_state_without_a_completed_upgrade_journal(leg
     assert {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
     assert json.loads((t.args.output / "script-program.json").read_bytes()) == {
         "root": str(root.with_name(root.name + "-app")), "parent": str(root)}
+
+
+@pytest.mark.parametrize('mode', ['format', 'defaults'])
+async def test_script_restoration_accepts_only_original_spec_and_registered_xml(staged, monkeypatch, mode):
+    from amplifier_web import windows_consumer_adoption as adoption
+    t = staged
+    serialized_scheduler(t, monkeypatch, mode)
+    prepared = await prepare_adoption(t)
+    await adoption.activate(prepared['operation'])
+    await adoption.rollback(prepared['operation'])
+    assert t.old.task['xml'] != t.old.original_task['xml']
+    fixture.verify_script_restoration(t.old.root, prepared['operation'], t.old.original_task, t.old.spec)
+
+
+@pytest.mark.parametrize('change', ['definition', 'later-serialization', 'saved-witness'])
+async def test_script_restoration_refuses_changed_task_identity(staged, monkeypatch, change):
+    from amplifier_web import windows_consumer_adoption as adoption, windows_service as service
+    t = staged
+    serialized_scheduler(t, monkeypatch)
+    prepared = await prepare_adoption(t)
+    await adoption.activate(prepared['operation'])
+    await adoption.rollback(prepared['operation'])
+    if change == 'definition':
+        t.old.task['xml'] = service.task_xml(replace(t.old.spec, workspace=str(t.old.root / 'other-workspace')))
+    elif change == 'later-serialization':
+        t.old.task['xml'] = t.old.task['xml'].replace('2026-11-30T22:00:00', '2026-11-30T22:01:00')
+    else:
+        path = t.root / adoption.OPERATION
+        row = json.loads(path.read_bytes())
+        row['restoredTask'] = None
+        put(path, row)
+    with pytest.raises(AssertionError):
+        fixture.verify_script_restoration(t.old.root, prepared['operation'], t.old.original_task, t.old.spec)
+
+
+async def test_failure_capture_retains_exact_task_witnesses_but_not_configuration(staged, monkeypatch):
+    from amplifier_web import windows_consumer_adoption as adoption, windows_consumer_paths as locations
+    t = staged
+    serialized_scheduler(t, monkeypatch)
+    prepared = await prepare_adoption(t)
+    await adoption.activate(prepared['operation'])
+    for filename in (adoption.OPERATION, locations.IDENTITY):
+        path = t.root / filename
+        value = json.loads(path.read_bytes())
+        value['configuration'] = {'apiKey': 'fixture-secret-must-not-be-exported'}
+        put(path, value)
+    output = t.root / 'failure-evidence'
+    fixture.capture_script_failure(t.old.root, t.root, output)
+    raw = (output / 'script-adoption-failure-state.json').read_bytes()
+    assert b'fixture-secret-must-not-be-exported' not in raw
+    value = json.loads(raw)
+    assert value['operation']['fields']['registeredTask'] == t.old.task['xml']
+    assert value['identity']['fields']['task'] == t.old.original_task['xml']
+    assert value['currentTask']['xml'] == t.old.task['xml']
+    assert value['currentTask']['fullOwnershipValidated'] is True
+    assert value['operation']['sha256'] == fixture.sha(t.root / adoption.OPERATION)
+    assert value['identity']['sha256'] == fixture.sha(t.root / locations.IDENTITY)
+
+
+async def test_failure_capture_hashes_unvalidated_task_text_without_exporting_it(staged):
+    from amplifier_web import windows_consumer_adoption as adoption, windows_service as service
+    t = staged
+    await prepare_adoption(t)
+    tree = ET.fromstring(t.old.task['xml'])
+    tree.find('/'.join(service._q(part) for part in ('Actions', 'Exec', 'Command'))).text = 'fixture-secret-in-unowned-command'
+    t.old.task['xml'] = ET.tostring(tree, encoding='unicode')
+    path = t.root / adoption.OPERATION
+    row = json.loads(path.read_bytes())
+    row['newTask'] = t.old.task['xml']
+    put(path, row)
+    output = t.root / 'failure-evidence'
+    fixture.capture_script_failure(t.old.root, t.root, output)
+    raw = (output / 'script-adoption-failure-state.json').read_bytes()
+    assert b'fixture-secret-in-unowned-command' not in raw
+    value = json.loads(raw)
+    assert 'validationErrorType' in value['operation']['fields']['newTask']
+    assert 'readErrorType' in value['currentTask'] and 'xml' not in value['currentTask']
+
+
+def test_script_failure_is_captured_before_owned_roots_are_removed(legacy_controller, monkeypatch):
+    t = legacy_controller
+    t.state['failScript'] = True
+    call = fixture.call
+    captures = []
+    def with_program(argv, **options):
+        text = [str(item) for item in argv]
+        if '--phase' in text and text[text.index('--phase') + 1] == 'script':
+            root = Path(text[text.index('--root') + 1])
+            program = root.with_name(root.name + '-app')
+            program.mkdir()
+            put(t.args.output / 'script-program.json', {'root': str(program), 'parent': str(root)})
+        return call(argv, **options)
+    def capture(root, program, output):
+        assert root.is_dir() and program.is_dir()
+        captures.append((root, program, output))
+    monkeypatch.setattr(fixture, 'call', with_program)
+    monkeypatch.setattr(fixture, 'capture_script_failure', capture)
+    with pytest.raises(RuntimeError, match='not confirmed'):
+        fixture.run(t.args)
+    assert len(captures) == 1
+    root, program, output = captures[0]
+    assert not root.exists() and not program.exists()
+    assert json.loads((output / 'cleanup.json').read_bytes())['scriptProgramRemoved'] is True

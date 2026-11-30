@@ -6,9 +6,12 @@ Existing manually configured hosts are never adopted by this installer helper.
 """
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import uuid
 
 from filelock import FileLock
@@ -17,6 +20,119 @@ from . import deployment, tls, windows_files
 
 _IDENTITY = "consumer-network.json"
 _TLS = {"method": "ca", "cert": "config/tls/leaf.crt", "key": "config/tls/leaf.key"}
+
+
+def local_browser_material(home, origin, ca_fingerprint, leaf_fingerprint):
+    """Read exact local consumer certificates before native browser consent.
+
+    This proves the limited namespace of a root, not installed browser trust.
+    The caller separately observes the installed service and repeats this read
+    around that observation. No files, certificate stores or hosts are changed.
+    """
+    from cryptography import x509
+    from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+    from cryptography.hazmat.primitives import hashes
+    from .consumer_bundles import _object
+    from .consumer_setup_discovery import _directory, _read as read_owned
+
+    if (not isinstance(origin, str)
+            or any(not isinstance(value, str) or not re.fullmatch(r"(?:[0-9A-F]{2}:){31}[0-9A-F]{2}", value)
+                   for value in (ca_fingerprint, leaf_fingerprint))):
+        raise ValueError("Choose the exact local certificates shown by Setup.")
+    root = _directory(home)
+    for path in (root / "config", root / "config/tls", root / "config/linked-instances"):
+        _directory(path)
+    names = ("config/server.yaml", "config/consumer-network.json", "config/linked-instances/v1.json",
+             "config/tls/ca.crt", "config/tls/leaf.crt", "config/tls/ca.key", "config/tls/leaf.key")
+    material = {name: read_owned(root / name) for name in names}
+    if any(len(material[name]) > 32768 for name in names if name.endswith((".crt", ".key"))):
+        raise ValueError("The local certificate material is too large.")
+    identity = _identity(material["config/consumer-network.json"])
+    ledger = json.loads(material["config/linked-instances/v1.json"], object_pairs_hook=_object)
+    if (not isinstance(ledger, dict) or type(ledger.get("version")) is not int or ledger["version"] != 1
+            or ledger.get("instanceId") != identity["installationId"]):
+        raise ValueError("The saved consumer and installation identities differ.")
+    expected_origins = {f"https://localhost:{identity['port']}",
+                        f"https://{identity['stableName']}:{identity['port']}"}
+    if origin not in expected_origins or deployment.validate_origin(origin) != origin:
+        raise ValueError("Browser trust is limited to this installation's own local address.")
+    config = deployment.load_server_config(root, create=False)
+    if (config["tls"] != _TLS or config["port"] != identity["port"]
+            or set(config["public_origins"]) != expected_origins):
+        raise ValueError("This installation no longer has its consumer HTTPS settings.")
+    ca_raw, leaf_raw = material["config/tls/ca.crt"], material["config/tls/leaf.crt"]
+    try:
+        roots, leaves = x509.load_pem_x509_certificates(ca_raw), x509.load_pem_x509_certificates(leaf_raw)
+        if len(roots) != 1 or len(leaves) != 1:
+            raise ValueError("Expected one local CA and one server certificate")
+        ca, leaf = roots[0], leaves[0]
+        fingerprints = [":".join(f"{byte:02X}" for byte in certificate.fingerprint(hashes.SHA256()))
+                        for certificate in (ca, leaf)]
+        if fingerprints != [ca_fingerprint, leaf_fingerprint]:
+            raise ValueError("The local certificates changed before confirmation")
+        _local_certificate_names(ca, leaf, identity["stableName"])
+        if tls.ssl_context(root, config) is None or not all(
+                check.get("ok") is True for check in tls.certificate_checks(root, config)):
+            raise ValueError("The configured certificates or signing keys do not verify")
+    except (ValueError, TypeError, InvalidSignature, UnsupportedAlgorithm,
+            x509.ExtensionNotFound, x509.DuplicateExtension) as error:
+        raise ValueError("The local certificates are not this installation's constrained HTTPS identity.") from error
+    # Include the private keys only as change witnesses, never in the response.
+    witness = {name: hashlib.sha256(raw).hexdigest() for name, raw in material.items()}
+    if any(read_owned(root / name) != raw for name, raw in material.items()):
+        raise ValueError("The local connection changed while Setup checked it.")
+    return {"home": str(root), "origin": origin, "installationId": identity["installationId"],
+            "stableName": identity["stableName"], "port": identity["port"],
+            "caFingerprint": ca_fingerprint, "leafFingerprint": leaf_fingerprint,
+            "trust": "not_requested"}, witness
+
+
+def _local_certificate_names(ca, leaf, stable_name):
+    """Refuse any CA that could grant trust outside this consumer's names."""
+    from cryptography import x509
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+    from datetime import UTC, datetime
+
+    now = datetime.now(UTC)
+    common_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Amplifier Unified Local CA")])
+    basic = ca.extensions.get_extension_for_class(x509.BasicConstraints)
+    usage = ca.extensions.get_extension_for_class(x509.KeyUsage)
+    constraints = ca.extensions.get_extension_for_class(x509.NameConstraints)
+    if (ca.subject != common_name or ca.issuer != common_name or not basic.critical
+            or not basic.value.ca or basic.value.path_length != 0
+            or not usage.critical or not usage.value.key_cert_sign or not usage.value.crl_sign
+            or usage.value.digital_signature or usage.value.content_commitment
+            or usage.value.key_encipherment or usage.value.data_encipherment or usage.value.key_agreement
+            or not constraints.critical or constraints.value.excluded_subtrees
+            or not ca.not_valid_before_utc <= now < ca.not_valid_after_utc
+            or not leaf.not_valid_before_utc <= now < leaf.not_valid_after_utc):
+        raise ValueError("The local CA shape or validity differs")
+    expected_dns = {"localhost", stable_name}
+    expected_ips = {ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address("::1")}
+    permitted = constraints.value.permitted_subtrees or []
+    dns, addresses = set(), set()
+    for name in permitted:
+        if isinstance(name, x509.DNSName):
+            dns.add(name.value)
+        elif (isinstance(name, x509.IPAddress)
+              and isinstance(name.value, (ipaddress.IPv4Network, ipaddress.IPv6Network))
+              and name.value.num_addresses == 1):
+            addresses.add(name.value.network_address)
+        else:
+            raise ValueError("The local CA permits a broader namespace")
+    if dns != expected_dns or addresses != expected_ips or len(permitted) != 4:
+        raise ValueError("The local CA permits names outside this installation")
+    ca.verify_directly_issued_by(ca)
+    leaf.verify_directly_issued_by(ca)
+    names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    leaf_basic = leaf.extensions.get_extension_for_class(x509.BasicConstraints)
+    leaf_usage = leaf.extensions.get_extension_for_class(x509.KeyUsage).value
+    if (not leaf_basic.critical or leaf_basic.value.ca or leaf_usage.key_cert_sign
+            or list(leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value)
+            != [ExtendedKeyUsageOID.SERVER_AUTH]
+            or set(names.get_values_for_type(x509.DNSName)) != expected_dns
+            or set(names.get_values_for_type(x509.IPAddress)) != expected_ips or len(names) != 4):
+        raise ValueError("The server certificate differs from this installation's local names")
 
 
 def existing_network(home):
