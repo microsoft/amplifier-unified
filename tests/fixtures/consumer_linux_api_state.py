@@ -26,7 +26,7 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from consumer_api_model import ENDPOINT, MODEL, Host, accepted, digest, read, turn_proof, write
+from consumer_api_model import ENDPOINT, MODEL, Host, accepted, digest, read, tls_material, turn_proof, write
 from consumer_script_migration import guarded
 
 
@@ -182,7 +182,7 @@ class Proof:
         return {"dataIdentity": data_identity(self.home), "model": row.get("selection"),
             "stop": row.get("interruptionRevision", 0), "queue": queue,
             "historyRows": len(history), "historyDigest": digest(history),
-            "tls": digest(read(self.home / "config/tls/ca.crt")),
+            "tls": self.host.tls_fingerprint, "tlsFiles": tls_material(self.home),
             "server": digest(read(self.home / "config/server.yaml")),
             "browserIdentity": digest(read(self.home / "config/auth/session-secret", secret=True))}
 

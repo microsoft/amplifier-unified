@@ -141,3 +141,84 @@ def test_maintenance_observation_is_bounded_read_only_and_keeps_source_binding(v
             selected.health()
         assert reads == ["/api/health", "/api/state"]
     assert selected.ledger["actions"] == {}
+
+
+@pytest.mark.parametrize("change", [
+    {"bind": ["0.0.0.0"]}, {"bind": ["192.0.2.10"]}, {"bind": []},
+    {"public_origins": ["http://localhost:18462"]},
+    {"tls": {"method": "none", "cert": "unexpected.crt", "key": ""}},
+])
+def test_http_fixture_rejects_unrecognized_routing_before_token_read(tmp_path, monkeypatch, change):
+    import consumer_api_model as api
+    from amplifier_web import deployment, update_readiness
+    config = {"port": 18462, "bind": ["127.0.0.1"], "public_origins": [],
+              "tls": {"method": "none", "cert": "", "key": ""}, **change}
+    monkeypatch.setattr(deployment, "load_server_config", lambda home, **kw: config)
+    monkeypatch.setattr(api, "read", lambda *a, **kw: pytest.fail("No token/TLS read before routing admission"))
+    monkeypatch.setattr(update_readiness, "probe_targets", lambda *a: pytest.fail("Invalid routing must refuse first"))
+    with pytest.raises(ValueError, match="recognized local HTTP"):
+        api.Host(tmp_path)
+
+
+@pytest.mark.parametrize("url", ["http://example.test:18462/api/health", "http://192.0.2.1:18462/api/health",
+    "http://127.0.0.1:18462/other", "http://127.0.0.1:18462/api/health?redirect=1"])
+def test_http_fixture_requires_canonical_numeric_loopback_probe(tmp_path, monkeypatch, url):
+    import consumer_api_model as api
+    from amplifier_web import deployment, update_readiness
+    config = {"port": 18462, "bind": ["127.0.0.1"], "public_origins": [],
+              "tls": {"method": "none", "cert": "", "key": ""}}
+    monkeypatch.setattr(deployment, "load_server_config", lambda home, **kw: config)
+    monkeypatch.setattr(update_readiness, "probe_targets", lambda manager: ([url], None))
+    monkeypatch.setattr(api, "read", lambda *a, **kw: pytest.fail("No credential read"))
+    with pytest.raises(ValueError):
+        api.Host(tmp_path)
+
+
+def test_http_connected_peer_must_match_before_credential_read(monkeypatch):
+    import consumer_api_model as api
+    selected = api.Host.__new__(api.Host)
+    selected.home = Path("/unused"); selected.port = 18462
+    selected.plain_loopback = True; selected.connection_host = "127.0.0.1"
+    connection = SimpleNamespace(connect=lambda: None, close=lambda: None,
+        sock=SimpleNamespace(getpeername=lambda: ("192.0.2.1", 18462)))
+    monkeypatch.setattr(api.http.client, "HTTPConnection", lambda *a, **kw: connection)
+    monkeypatch.setattr(api, "read", lambda *a, **kw: pytest.fail("Credential read before peer check"))
+    with pytest.raises(ValueError, match="loopback target"):
+        selected.http("GET", "/api/health")
+
+
+@pytest.mark.parametrize("status", [200, 302])
+def test_real_loopback_http_ignores_proxy_and_never_follows_redirect(tmp_path, monkeypatch, status):
+    import consumer_api_model as api
+    from amplifier_web import deployment
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    seen = []
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("Authorization")))
+            self.send_response(status)
+            self.send_header("Location", "http://192.0.2.1/never-follow")
+            self.end_headers(); self.wfile.write(b'{"ok":true}')
+        def log_message(self, *args): pass
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    task = threading.Thread(target=server.serve_forever, daemon=True); task.start()
+    token = tmp_path / "config/auth/control-token"; token.parent.mkdir(parents=True)
+    token.write_text("synthetic-owned-token"); token.chmod(0o600)
+    config = {"port": server.server_port, "bind": ["127.0.0.1"], "public_origins": [],
+              "tls": {"method": "none", "cert": "", "key": ""}}
+    monkeypatch.setattr(deployment, "load_server_config", lambda home, **kw: config)
+    monkeypatch.setenv("HTTP_PROXY", "http://192.0.2.1:9")
+    monkeypatch.setenv("http_proxy", "http://192.0.2.1:9")
+    monkeypatch.setenv("NO_PROXY", "")
+    try:
+        selected = api.Host(tmp_path)
+        assert selected.tls_fingerprint is None and not (tmp_path / "config/tls").exists()
+        if status == 200:
+            assert selected.http("GET", "/api/health") == {"ok": True}
+        else:
+            with pytest.raises(RuntimeError, match="successful response"):
+                selected.http("GET", "/api/health")
+        assert seen == [("/api/health", "Bearer synthetic-owned-token")]
+    finally:
+        server.shutdown(); server.server_close(); task.join(5)

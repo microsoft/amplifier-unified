@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,8 @@ import stat
 import time
 import uuid
 from contextlib import closing
+from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 MODEL = "gpt-6.2-sol"
 ENDPOINT = "https://api.openai.com/v1"
@@ -56,25 +59,68 @@ def write(path, value):
         temporary.unlink(missing_ok=True)
 
 
+def tls_material(home):
+    """Retain absence as evidence, as well as every existing TLS file digest."""
+    folder = Path(home) / "config/tls"
+    if folder.is_symlink():
+        raise ValueError("The owned TLS folder must not be a link")
+    if not folder.exists():
+        return {"exists": False, "files": {}}
+    return {"exists": True, "files": {path.name: hashlib.sha256(read(path, secret=path.suffix == '.key')).hexdigest()
+            for path in sorted(folder.iterdir())}}
+
+
 class Host:
     def __init__(self, home):
         self.home = Path(home)
-        from amplifier_web.deployment import load_server_config
-        self.port = load_server_config(self.home)["port"]
+        from amplifier_web.deployment import load_server_config, is_loopback
+        config = load_server_config(self.home, create=False)
+        self.port = config["port"]
+        self.plain_loopback = config["tls"]["method"] == "none"
+        if self.plain_loopback:
+            if (os.name == "nt" or config["tls"].get("cert") or config["tls"].get("key")
+                    or config["public_origins"] or not config["bind"]
+                    or not all(is_loopback(bind) for bind in config["bind"])):
+                raise ValueError("Only the recognized local HTTP installation is supported.")
+            from amplifier_web.update_readiness import probe_targets
+            manager = SimpleNamespace(home=self.home,
+                service=SimpleNamespace(server_config=config, port=self.port))
+            urls, pin = probe_targets(manager)
+            if not urls or pin is not None:
+                raise ValueError("The local HTTP listener has no canonical probe target.")
+            addresses = [urlsplit(url) for url in urls]
+            if any(address.scheme != "http" or address.port != self.port
+                   or address.path != "/api/health" or address.query or address.fragment
+                   or address.username or address.password
+                   or not ipaddress.ip_address(address.hostname).is_loopback for address in addresses):
+                raise ValueError("The HTTP probe target is not numeric loopback.")
+            self.connection_host = addresses[0].hostname
+            self.tls_fingerprint = None
+            return
         certificate = read(self.home / "config/tls/leaf.crt")
         self.leaf = digest(ssl.PEM_cert_to_DER_cert(certificate.decode()))
+        self.tls_fingerprint = digest(read(self.home / "config/tls/ca.crt"))
         self.context = ssl.create_default_context(cafile=str(self.home / "config/tls/ca.crt"))
 
     def http(self, method, path, payload=None):
-        connection = http.client.HTTPSConnection("localhost", self.port, context=self.context, timeout=120)
+        if not path.startswith("/api/"):
+            raise ValueError("Use a local API path, never a remote URL.")
+        plain = getattr(self, "plain_loopback", False)
+        connection = (http.client.HTTPConnection(self.connection_host, self.port, timeout=120) if plain else
+                      http.client.HTTPSConnection("localhost", self.port, context=self.context, timeout=120))
         try:
-            # Authenticate this exact local listener before reading/sending a credential.
+            # Establish the accepted endpoint before reading a credential: the HTTPS
+            # leaf pin or the canonical numeric-loopback HTTP peer.
             connection.connect()
-            if digest(connection.sock.getpeercert(binary_form=True)) != self.leaf:
+            if plain:
+                peer = ipaddress.ip_address(connection.sock.getpeername()[0])
+                if not peer.is_loopback or peer != ipaddress.ip_address(self.connection_host):
+                    raise ValueError("The local HTTP connection changed its loopback target.")
+            elif digest(connection.sock.getpeercert(binary_form=True)) != self.leaf:
                 raise ValueError("The local listener changed its certificate.")
             token = read(self.home / "config/auth/control-token", secret=True).decode().strip()
             connection.request(method, path, json.dumps(payload) if payload is not None else None,
-                {"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                {"Authorization": "Bearer " + token, "Content-Type": "application/json", "Host": f"localhost:{self.port}",
                  "X-Amplifier-State-Transport": "delta-v1"})
             response = connection.getresponse()
             raw = response.read(LIMIT + 1)
