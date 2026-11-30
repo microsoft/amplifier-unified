@@ -104,10 +104,12 @@ def ensure_observers(service):
 
 
 class ExecutionOwner:
-    def __init__(self, service, *, workspace, bundle, origin, enable_mcp=False):
+    def __init__(self, service, *, workspace, bundle, origin, enable_mcp=False, initial_selection=None, initial_title=None):
         self.service = service
         self.workspace = Path(workspace).resolve(strict=True)
         self.bundle = bundle
+        self.initial_title = initial_title
+        self.initial_selection = initial_selection
         # Trusted construction supplies the principal; peer input cannot change it.
         self.origin = origin
         self.mcp_capabilities = {"http": True} if enable_mcp else None
@@ -153,6 +155,8 @@ class ExecutionOwner:
             raise ValueError("This execution owner is bound to a different workspace")
         receipt = await self.service.dispatch("session.create", {
             "workspace": str(self.workspace), "bundle": self.bundle, "select": False,
+            **({"title": self.initial_title} if self.initial_title else {}),
+            **({"selection": self.initial_selection} if self.initial_selection else {}),
         }, origin=self.origin, include_state=False)
         identity = receipt["result"]["sessionId"]
         return await self._attach_session(identity, mcp_servers)

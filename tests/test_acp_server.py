@@ -437,3 +437,25 @@ async def test_agent_options_target_exact_attachment_and_use_cached_choices(host
     finally:
         await peer.socket.close()
         await other.socket.close()
+
+
+async def test_owner_initial_model_selection_only_applies_to_new_session(host):
+    app, _, _, path = host
+    service = app['service']
+    peer = await connect(host, provider='anthropic', model='explicit-default', title='ACP session')
+    try:
+        identity = await peer.new(path)
+        assert service._session(identity)['titleSource'] == 'manual'
+        assert service._session(identity)['selection'] == {
+            'instance': 'anthropic', 'model': 'explicit-default',
+        }
+    finally:
+        await peer.socket.close()
+
+    peer = await connect(host, provider='anthropic', model='different-default')
+    try:
+        response = await peer.call('session/resume', sessionId=identity, cwd=str(path), mcpServers=[])
+        assert 'result' in response, response
+        assert service._session(identity)['selection']['model'] == 'explicit-default'
+    finally:
+        await peer.socket.close()

@@ -427,6 +427,14 @@ async def attach(request):
             raise ValueError('workspace must be an existing absolute directory.')
         workspace = workspace.resolve(strict=True)
         bundle = request.query.get('bundle') or request.app['service'].state['settings']['bundle']
+        provider, model = request.query.get('provider'), request.query.get('model')
+        if (provider is not None or model is not None) and (
+                not provider or not model or len(provider) > 200 or len(model) > 500):
+            raise ValueError('Provide both a provider and a model for the initial selection.')
+        selection = {'instance': provider, 'model': model} if provider else None
+        title = request.query.get('title')
+        if title is not None and (not title.strip() or len(title) > 200):
+            raise ValueError('Provide a nonempty initial title of at most 200 characters.')
         if not isinstance(bundle, str) or not bundle.strip():
             raise ValueError('A configured bundle is required.')
     except (ValueError, OSError) as error:
@@ -434,7 +442,7 @@ async def attach(request):
     socket = web.WebSocketResponse(max_msg_size=MAX_MESSAGE_BYTES)
     await socket.prepare(request)
     owner = ExecutionOwner(request.app['service'], workspace=workspace, bundle=bundle,
-                           origin='ui', enable_mcp=True)
+                           origin='ui', enable_mcp=True, initial_selection=selection, initial_title=title)
     connection = AgentSideConnection(HostAgent(owner), WebSocketTransport(socket), listening=False)
     done = asyncio.Event()
     request.app['acp_connections'][socket] = done
