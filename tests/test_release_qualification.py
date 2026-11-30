@@ -199,13 +199,16 @@ def test_runtime_project_constrains_the_recorded_build_backend(tmp_path, monkeyp
 def test_workflow_consolidates_checks_without_sharing_publication_credentials():
     workflow = yaml.load((ROOT / '.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)
     jobs = workflow['jobs']
-    assert set(jobs) == {'prepare', 'windows-consumer', 'release'}
+    assert set(jobs) == {'prepare', 'windows-consumer', 'release', 'platform'}
     assert workflow['permissions'] == {'contents': 'read'}
     assert jobs['prepare']['permissions'] == {'contents': 'read', 'actions': 'read'}
     assert jobs['windows-consumer']['needs'] == 'prepare'
     assert jobs['windows-consumer']['permissions'] == {'contents': 'read'}
     assert jobs['release']['needs'] == ['prepare', 'windows-consumer']
     assert jobs['release']['permissions'] == {'contents': 'write', 'actions': 'read'}
+    assert jobs['platform']['permissions'] == {'contents': 'write', 'actions': 'read'}
+    assert 'inputs.platform_only == true' in jobs['platform']['if']
+    assert 'inputs.platform_only != true' in jobs['prepare']['if']
     steps = jobs['prepare']['steps']
     commands = '\n'.join(step.get('run', '') for step in steps)
     dependency_steps = [step for step in steps if 'uv sync --locked --group dev --group artifacts' in step.get('run', '')]
@@ -2981,6 +2984,7 @@ def test_release_job_checks_the_windows_plan_after_its_download_and_before_publi
     assert step['if'] == steps[download]['if'] == (
         "hashFiles('scripts/windows_consumer_release.py') != ''"
         " && needs.prepare.outputs.windows_complete != 'true'"
+        " && needs.prepare.outputs.independent != 'true'"
     )
     assert steps[download]['with']['path'] == 'dist'
     assert step['run'] == ('python "$RUNNER_TEMP/release-tools/release_qualification.py" verify-consumer '
