@@ -65,6 +65,15 @@ def api_requests(args, resource, output, root):
     }
 
 
+def confirm_script_stopped(run, label):
+    result = run(["systemctl", "--user", "show", "amplifier-unified.service",
+                  "--property=ActiveState,MainPID"], label, timeout=10)
+    values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if values != {"ActiveState": "inactive", "MainPID": "0"}:
+        raise RuntimeError("The owned script service has not confirmed its stopped state")
+    return {"activeState": values["ActiveState"], "mainPid": int(values["MainPID"])}
+
+
 def prepare_script_baseline(run, launcher, ownership):
     """Seed an existing-chat trial with ordinary local HTTPS configuration."""
     # A brand-new script host has not created chat ownership storage yet. This
@@ -74,11 +83,13 @@ def prepare_script_baseline(run, launcher, ownership):
     # Unlike start/status, the normal stop command confirms completion by exit
     # status and emits no JSON, even with --json.
     run([launcher, "service", "stop"], "baseline-stop-for-tls")
+    stopped = confirm_script_stopped(run, "baseline-stopped-state")
     run([launcher, "setup-tls", "default"], "baseline-local-tls")
     started = run([launcher, "service", "start", "--json"], "baseline-https-start", json_result=True)
     if started.get("ok") is not True:
         raise RuntimeError("The ordinary script service did not start with local HTTPS")
     return {"kind": "seeded-existing-chat", "ownership": str(ownership),
+            "stoppedBeforeTls": stopped,
             "tls": "Explicit setup-tls default while stopped; ordinary service start",
             "emptyScriptDiscovery": "Not exercised"}
 
@@ -197,6 +208,7 @@ def main(args):
         if api:
             report["apiBefore"] = model("api-before")
         run([launcher, "service", "stop"], "script-normal-stop")
+        report["stoppedBeforeMigration"] = confirm_script_stopped(run, "script-stopped-state")
         before = state(legacy_python, "retained-before", seed=True)
         assert before["state"]["interruptionRevision"] > 0
         assert before["state"]["queuedMessages"]["status"] == "held"
