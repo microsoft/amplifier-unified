@@ -1,0 +1,81 @@
+"""Migration qualification cannot use a normal account or replace prior state."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+spec = importlib.util.spec_from_file_location("consumer_script_migration",
+    Path(__file__).parent / "fixtures/consumer_script_migration.py")
+fixture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixture)
+
+
+@pytest.fixture
+def resource(tmp_path, monkeypatch):
+    account = tmp_path / "task-account"
+    account.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: account)
+    monkeypatch.setattr(fixture.sys, "platform", "linux")
+    monkeypatch.setattr(os, "getuid", lambda: 20073, raising=False)
+    monkeypatch.setenv("AMPLIFIER_CONSUMER_SCRIPT_TRIAL", "a" * 32)
+    path = tmp_path / "resource.json"
+    path.write_text(json.dumps({"kind": "owned-consumer-installation-trial", "uid": 20073,
+                               "home": str(account), "taskId": "a" * 32}))
+    return path, account
+
+
+@pytest.mark.parametrize("fault", ["normal-account", "missing-opt-in", "different-home"])
+def test_migration_fixture_requires_owned_account_before_any_effect(resource, monkeypatch, fault):
+    path, account = resource
+    if fault == "normal-account":
+        monkeypatch.setattr(os, "getuid", lambda: 1000)
+    elif fault == "missing-opt-in":
+        monkeypatch.delenv("AMPLIFIER_CONSUMER_SCRIPT_TRIAL")
+    else:
+        value = json.loads(path.read_bytes()); value["home"] += "-other"
+        path.write_text(json.dumps(value))
+    monkeypatch.setattr(fixture.subprocess, "run", lambda *args, **kwargs: pytest.fail("No process allowed"))
+    with pytest.raises(RuntimeError, match="explicitly owned"):
+        fixture.main(SimpleNamespace(resource=path))
+    assert not list(account.iterdir())
+
+
+def test_existing_account_state_is_never_replaced(resource, monkeypatch):
+    path, account = resource
+    (account / ".amplifier").mkdir()
+    marker = account / ".amplifier/keep"
+    marker.write_text("existing shared settings")
+    # environment() is a child-process-only setup; keep this test's environment
+    # under monkeypatch ownership while retaining its filesystem guard.
+    monkeypatch.setattr(fixture, "environment", lambda: (
+        account / ".amplifier-unified", account / ".amplifier", account / "workspace"))
+    monkeypatch.setattr(fixture.subprocess, "run", lambda *args, **kwargs: pytest.fail("No process allowed"))
+    with pytest.raises(RuntimeError, match="fresh task account"):
+        fixture.main(SimpleNamespace(resource=path))
+    assert marker.read_text() == "existing shared settings"
+
+
+async def test_retention_probe_uses_real_private_history_and_keeps_held_stop(resource, monkeypatch):
+    path, account = resource
+    monkeypatch.setattr(os, "getuid", lambda: account.stat().st_uid)
+    monkeypatch.setattr(fixture, "guarded", lambda ignored: json.loads(path.read_bytes()))
+    home, shared, workspace = account / "app", account / "shared", account / "workspace"
+    for folder in (home, shared, workspace):
+        folder.mkdir(mode=0o700)
+    for name, folder in {"AMPLIFIER_WEB_HOME": home, "AMPLIFIER_HOME": shared,
+                         "AMPLIFIER_SESSION_STATE_HOME": account / "ownership"}.items():
+        monkeypatch.setenv(name, str(folder))
+    monkeypatch.setattr(fixture, "environment", lambda: (home, shared, workspace))
+    from amplifier_web.consumer_network import prepare_consumer_network
+    prepare_consumer_network(home)
+    identity = account / "fixture-identity.json"
+    before = await fixture.retained_state(path, identity, seed=True)
+    after = await fixture.retained_state(path, identity, seed=False)
+    assert after == before
+    assert before["state"]["interruptionRevision"] > 0
+    assert before["state"]["queuedMessages"]["status"] == "held"
+    assert before["runtimeStarted"] is False
+    assert any(name.endswith("transcript.jsonl") for name in before["files"])

@@ -11,9 +11,10 @@ from pathlib import Path
 import socket
 import ssl
 import urllib.request
+import uuid
 
 
-def qualify(*, artifact, output, distro, command, linux, python, decoded):
+def qualify(*, artifact, output, distro, command, linux, python, decoded, legacy_version=None):
     artifact = Path(artifact).resolve()
     receipt = json.loads((artifact / "linux-setup/linux-installer.json").read_bytes())
     name = receipt["installer"]
@@ -146,6 +147,35 @@ with p.open('w') as stream: c.write(stream)
         after = decoded(linux(["hostname", "-I"], "host-address-after-restart").stdout)
         report["addresses"] = {"before": before, "after": after, "changed": before != after}
         report["distroRestart"] = {"authenticatedHealth": health, "sameTlsIdentity": True}
+        if legacy_version:
+            # Reuse this fixture's account and immutable payload. Normal
+            # uninstall removes only its just-qualified fresh service; the
+            # package remains as the verified interpreter for the next case.
+            selected_user([launcher, "service", "uninstall"], "host-fresh-service-uninstall")
+            task_id = uuid.uuid4().hex
+            resource = {"kind": "owned-consumer-installation-trial", "uid": uid,
+                        "home": home, "taskId": task_id, "distro": distro}
+            for source in (fixtures / "consumer_script_migration.py", fixtures.parents[1] / "scripts/install.sh"):
+                mapped = decoded(linux(["wslpath", "-a", str(source)], "migration-source-" + source.name).stdout)
+                python("from pathlib import Path; import shutil,os; " +
+                       f"p=Path({home!r})/{source.name!r}; shutil.copyfile({mapped!r},p); " +
+                       f"os.chown(p,{uid},{uid}); p.chmod(0o500)", "migration-copy-" + source.name)
+            resource_file = home + "/migration-resource.json"
+            python("from pathlib import Path; import os; " +
+                   f"p=Path({resource_file!r}); p.write_text({json.dumps(resource)!r}); " +
+                   f"os.chown(p,{uid},{uid}); p.chmod(0o600)", "migration-resource")
+            try:
+                selected_user(["env", "AMPLIFIER_CONSUMER_SCRIPT_TRIAL=" + task_id,
+                    private_python, "-B", "-I", home + "/consumer_script_migration.py", "--resource", resource_file,
+                    "--private-python", private_python, "--installer", home + "/install.run",
+                    "--legacy-script", home + "/install.sh", "--legacy-version", legacy_version,
+                    "--output", home + "/script-migration", "--port", str(port)],
+                    "host-script-migration", timeout=1500)
+            finally:
+                migration = json_file(home + "/script-migration/result.json", "host-script-migration-result")
+            if migration.get("ok") is not True or not migration.get("cleanup", {}).get("ownedServiceStopped"):
+                raise RuntimeError("The WSL public-script migration did not finish and stop its owned service")
+            report["scriptMigration"] = migration
         report["ok"] = True
     except Exception as error:
         report["error"] = type(error).__name__ + ": " + str(error)

@@ -43,7 +43,7 @@ def registered_names(result):
     return {line.strip() for line in text.splitlines() if line.strip()}
 
 
-def main(output, host_artifact=None, startup_lifecycle=False):
+def main(output, host_artifact=None, startup_lifecycle=False, legacy_version=None):
     if (sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
             or os.environ.get("AMPLIFIER_CONSUMER_WSL_TRIAL") != "hosted-disposable"):
@@ -169,7 +169,8 @@ server.serve_forever()
         if host_artifact is not None:
             from consumer_wsl_host import qualify
             report["host"] = qualify(artifact=host_artifact, output=output, distro=distro,
-                                     command=command, linux=linux, python=python, decoded=decoded)
+                                     command=command, linux=linux, python=python, decoded=decoded,
+                                     legacy_version=legacy_version)
         if startup_lifecycle:
             from consumer_wsl_startup import qualify as qualify_startup
             report["startup"] = qualify_startup(output=output, distro=distro, command=command,
@@ -219,5 +220,6 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--host-artifact", type=Path, help="Exact Linux x64 candidate artifact containing linux-setup/*.run")
     parser.add_argument("--startup-lifecycle", action="store_true", help="Replay the production sign-in task with a synthetic keeper in the owned distro")
+    parser.add_argument("--legacy-version", help="Also qualify migration from this exact published bash-install version")
     args = parser.parse_args()
-    raise SystemExit(main(args.output, args.host_artifact, args.startup_lifecycle))
+    raise SystemExit(main(args.output, args.host_artifact, args.startup_lifecycle, args.legacy_version))
