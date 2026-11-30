@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -57,7 +58,33 @@ def firewall(operation, group, programs=()):
                 env={**os.environ, 'PACKAGED_FIREWALL_INPUT': value})
 
 
-def child(root, output, cleanup=False, firewall_group=None):
+def connection_export(home):
+    from amplifier_web.consumer_connection import (
+        digest, encode, export_connection, validate_connection)
+    offer = export_connection(home)
+    offer_digest = digest(offer)
+    validate_connection(offer, expected_digest=offer_digest)
+    return {'installationId': offer['installationId'], 'origin': offer['origin'],
+            'sha256': offer_digest, 'publicBytes': len(encode(offer)),
+            'trustImported': False, 'browserAcceptance': False}
+
+
+def connection_evidence(root, *, baseline_source=None, candidate_source=None):
+    """A new connection contract belongs to the candidate, not its old baseline."""
+    from amplifier_web import windows_consumer_payload as native
+    source = native.read(root)['revision']
+    assert re.fullmatch(r'[a-f0-9]{40}', source)
+    if candidate_source is not None:
+        assert re.fullmatch(r'[a-f0-9]{40}', candidate_source)
+    if baseline_source is not None:
+        assert source == baseline_source and candidate_source is not None and source != candidate_source
+        return {'status': 'deferred-to-candidate', 'baselineSource': source,
+                'candidateSource': candidate_source}
+    assert candidate_source is None or source == candidate_source
+    return {'status': 'passed', 'source': source, **connection_export(root / 'app')}
+
+
+def child(root, output, cleanup=False, firewall_group=None, baseline_source=None, candidate_source=None):
     assert sys.platform == 'win32' and Path(sys.prefix) == root / 'host/python'
     helper = load('packaged_helpers', ROOT / 'tests/fixtures/manual_app_handoff_native.py')
     helper.require_ci()
@@ -126,16 +153,8 @@ def child(root, output, cleanup=False, firewall_group=None):
                 return value
             report['firstStatus'] = status()
             report['stage'] = 'installed public connection export'
-            from amplifier_web.consumer_connection import (
-                digest, encode, export_connection, validate_connection)
-            offer = export_connection(home)
-            offer_digest = digest(offer)
-            validate_connection(offer, expected_digest=offer_digest)
-            report['connectionExport'] = {
-                'installationId': offer['installationId'], 'origin': offer['origin'],
-                'sha256': offer_digest, 'publicBytes': len(encode(offer)),
-                'trustImported': False, 'browserAcceptance': False,
-            }
+            report['connectionExport'] = connection_evidence(
+                root, baseline_source=baseline_source, candidate_source=candidate_source)
             task = windows_service.task_state(home)
             assert task['instances'] == 1
             report['task'] = task
@@ -296,8 +315,10 @@ def run(args):
         report['firewallRules'] = int(firewall('add', group, programs))
         assert report['firewallRules'] == len(programs)
         report['stage'] = 'installed subject'
+        phase = (['--baseline-source', baseline_plan['source'], '--candidate-source', candidate['source']]
+                 if candidate is not None else [])
         raw = call([root / 'host/python/python.exe', '-B', '-I', __file__, '--child', root, '--output', output,
-                    '--windows-firewall-group', group],
+                    '--windows-firewall-group', group, *phase],
                    cwd=root, timeout=1200)
         report['subject'] = json.loads(raw)
         assert report['subject']['status'] == 'PASS'
@@ -363,10 +384,14 @@ def main():
     parser.add_argument('--baseline-current-verifier', action='store_true')
     parser.add_argument('--automatic-refresh', action='store_true')
     parser.add_argument('--child', type=Path)
+    parser.add_argument('--baseline-source')
+    parser.add_argument('--candidate-source')
     parser.add_argument('--windows-firewall-group')
     parser.add_argument('--cleanup-child', type=Path)
     args = parser.parse_args()
-    result = child(args.child or args.cleanup_child, args.output, cleanup=bool(args.cleanup_child), firewall_group=args.windows_firewall_group) if (args.child or args.cleanup_child) else run(args)
+    result = child(args.child or args.cleanup_child, args.output, cleanup=bool(args.cleanup_child),
+                   firewall_group=args.windows_firewall_group, baseline_source=args.baseline_source,
+                   candidate_source=args.candidate_source) if (args.child or args.cleanup_child) else run(args)
     print(json.dumps(result))
 
 

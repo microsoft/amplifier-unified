@@ -368,6 +368,9 @@ async def refresh(root, evidence, group, fixture, *, automatic=False):
         assert rebound['bootstrap'] == generations.bootstrap_identity(root / 'host/python')
         assert marker.read_bytes() == original_data
         assert owner.unfinished(home) is None
+        result['stage'] = 'installed candidate public connection export'
+        result['connectionExport'] = fixture.connection_evidence(
+            root, candidate_source=staged['candidate']['source'])
         if automatic:
             result['stage'] = 'updated Work first chat'
             fixture.save(evidence / 'update-result.json', result)
