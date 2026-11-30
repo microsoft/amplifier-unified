@@ -24,6 +24,7 @@ from materialize_consumer_inputs import acquire_checkout, build_environment, git
 from retained_dependency_inputs import merge_registry_wheels, backend_source_records
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
+from package_consumer_host import read_wheel
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / 'tests/fixtures/retained_windows_runtime'
@@ -155,6 +156,39 @@ def copy_base(folder, output, receipt, source, version):
     return proof
 
 
+
+SUPPLEMENT = {'run': '46402040840', 'producerSource': 'a45194afbbe0e60cc28b6cd2e8d9bedc4af8035e',
+              'qualificationSha256': 'ce8d689d5813bd5697cb769e638369e7252ce9efff6ddf301ee6d88e3f1bb660'}
+
+
+def reuse_supplement(folder, output, wheel):
+    matches = [p for p in folder.rglob('qualification.json') if base.digest(p) == SUPPLEMENT['qualificationSha256']]
+    if len(matches) != 1:
+        raise ValueError('Expected the exact original retained-profile qualification')
+    proof = json.loads(matches[0].read_bytes())
+    if (proof.get('ok') is not True or proof.get('kind') != 'retained-profile-supplement'
+            or proof.get('producerSource') != SUPPLEMENT['producerSource']):
+        raise ValueError('Retained qualification source differs')
+    original = matches[0].parent / 'delivery'
+    base.verify_inputs(original, proof['files'])
+    prior = read_wheel(original / 'amplifier_unified-0.137.1-py3-none-any.whl')
+    if (sorted(map(str, prior.requirements)) != sorted(map(str, wheel.requirements))
+            or prior.requires_python != wheel.requires_python or prior.extras != wheel.extras
+            or base.wheel_runtime(prior.path) != base.wheel_runtime(wheel.path)):
+        raise ValueError('New application declarations require a separately acquired dependency closure')
+    shutil.copytree(original, output)
+    if (output / wheel.path.name).exists():
+        raise ValueError('Product qualification requires a distinct new application wheel')
+    shutil.copyfile(wheel.path, output / wheel.path.name)
+    return proof, output / prior.path.name
+
+
+def product_probe(python, phase, *, fixture, project, output, previous_wheel, source, env):
+    base.run([python, '-B', '-I', ROOT / 'scripts/windows_registry_product_probe.py', phase,
+              '--fixture', fixture, '--project', project, '--output', output,
+              '--previous-wheel', previous_wheel, '--source', source], env=env)
+
+
 def merge_files(source, destination):
     for path in source.iterdir():
         if not path.is_file() or path.is_symlink():
@@ -184,44 +218,54 @@ def build(args):
     output = args.output.resolve()
     output.mkdir(exist_ok=False)
     delivery = output / 'delivery'
-    original = copy_base(args.base_artifact, delivery, receipt, args.source, args.version)
+    if args.reuse_retained:
+        original, previous_wheel = reuse_supplement(args.base_artifact, delivery, wheel)
+    else:
+        original = copy_base(args.base_artifact, delivery, receipt, args.source, args.version)
     base.save(output / 'base-qualification.json', original)
     base.save(output / 'retained-input-receipt.json', receipt)
     base.save(output / 'canonical-command-shape.json', commands)
-    shutil.copytree(FIXTURE, delivery / 'retained-profile')
+    if not args.reuse_retained:
+        shutil.copytree(FIXTURE, delivery / 'retained-profile')
+    elif base.digest(delivery / 'retained-profile/input-receipt.json') != base.digest(FIXTURE / 'input-receipt.json'):
+        raise ValueError('Retained profile changed after the original qualification')
     uv = shutil.which(args.uv)
     if not uv:
         raise ValueError('The pinned build uv is unavailable')
     env = build_environment()
     source_cache = output / 'exact-source-checkouts'
-    acquire = output / 'retained-acquisition'
-    prepare_project(FIXTURE, acquire, bindings, source_cache)
-    online_env = {**env, 'UV_CACHE_DIR': str(output / 'acquisition-cache')}
-    base.run(lock_command(uv, acquire, commands), env=online_env)
-    acquisition_lock = tomllib.loads((acquire / 'uv.lock').read_text())
-    verify_selected(acquisition_lock, expected)
-    shutil.copyfile(acquire / 'uv.lock', delivery / 'retained-acquisition.lock')
-    # All marker branches, not only installed Windows distributions, supply
-    # their original registry metadata. No foreign wheel is installed here.
-    base.save(delivery / 'retained-registry-wheels.json', {
-        'lockSha256': base.digest(acquire / 'uv.lock'),
-        'wheels': merge_registry_wheels(acquisition_lock, delivery / 'wheelhouse')})
-    backend = output / 'retained-backends'
-    backend.mkdir()
-    sources = backend_source_records(acquisition_lock, bindings, acquire, source_cache)
-    base.save(backend / 'runtime-sources.json', {'sources': sources})
-    (backend / 'delivery').mkdir()
-    base.locked_backend_wheels(uv, backend, backend, wheel.path, online_env)
-    merge_files(backend / 'delivery/build-wheels', delivery / 'build-wheels')
-    for name in ('build-backends.json', 'build-backends.lock'):
-        shutil.copyfile(backend / 'delivery' / name, delivery / ('retained-' + name))
-    # Observe a real online sync too, after preserving its resolved original
-    # lock; it does not substitute for the fresh, blocked-index proof below.
-    base.run(sync_command(uv, acquire), env=online_env)
-    rows = json.loads(base.run([acquire / '.venv/Scripts/python.exe', '-B', '-I', '-c', base.PROBE], capture=True, env=online_env))
-    verify_installed(project_config, rows)
-    base.installed_components(rows, expected)
-    base.save(output / 'retained-acquisition-installed.json', rows)
+    if args.reuse_retained:
+        acquisition_lock = tomllib.loads((delivery / 'retained-acquisition.lock').read_text())
+        verify_selected(acquisition_lock, expected)
+    else:
+        acquire = output / 'retained-acquisition'
+        prepare_project(FIXTURE, acquire, bindings, source_cache)
+        online_env = {**env, 'UV_CACHE_DIR': str(output / 'acquisition-cache')}
+        base.run(lock_command(uv, acquire, commands), env=online_env)
+        acquisition_lock = tomllib.loads((acquire / 'uv.lock').read_text())
+        verify_selected(acquisition_lock, expected)
+        shutil.copyfile(acquire / 'uv.lock', delivery / 'retained-acquisition.lock')
+        # All marker branches, not only installed Windows distributions, supply
+        # their original registry metadata. No foreign wheel is installed here.
+        base.save(delivery / 'retained-registry-wheels.json', {
+            'lockSha256': base.digest(acquire / 'uv.lock'),
+            'wheels': merge_registry_wheels(acquisition_lock, delivery / 'wheelhouse')})
+        backend = output / 'retained-backends'
+        backend.mkdir()
+        sources = backend_source_records(acquisition_lock, bindings, acquire, source_cache)
+        base.save(backend / 'runtime-sources.json', {'sources': sources})
+        (backend / 'delivery').mkdir()
+        base.locked_backend_wheels(uv, backend, backend, wheel.path, online_env)
+        merge_files(backend / 'delivery/build-wheels', delivery / 'build-wheels')
+        for name in ('build-backends.json', 'build-backends.lock'):
+            shutil.copyfile(backend / 'delivery' / name, delivery / ('retained-' + name))
+        # Observe a real online sync too, after preserving its resolved original
+        # lock; it does not substitute for the fresh, blocked-index proof below.
+        base.run(sync_command(uv, acquire), env=online_env)
+        rows = json.loads(base.run([acquire / '.venv/Scripts/python.exe', '-B', '-I', '-c', base.PROBE], capture=True, env=online_env))
+        verify_installed(project_config, rows)
+        base.installed_components(rows, expected)
+        base.save(output / 'retained-acquisition-installed.json', rows)
     inventory = {p.relative_to(delivery).as_posix(): base.digest(p) for p in delivery.rglob('*') if p.is_file()}
     if any(inventory.get(name) != digest for name, digest in original['files'].items()):
         raise ValueError('Supplement changed original base delivery bytes')
@@ -260,7 +304,15 @@ print(json.dumps(out))''' % (base.PACKAGES,)
         test_env['UV_CACHE_DIR'] = str(fresh / 'worker-cache')
         worker = fresh / 'retained-worker'
         prepare_project(FIXTURE, worker, bindings, source_cache)
+        product = output / 'product-qualification'
+        if args.reuse_retained:
+            product.mkdir()
+            product_probe(app_python, 'prepare', fixture=FIXTURE, project=worker, output=product,
+                          previous_wheel=previous_wheel, source=args.source, env=test_env)
         base.run(lock_command(uv, worker, commands), env=test_env)
+        if args.reuse_retained:
+            product_probe(app_python, 'lock', fixture=FIXTURE, project=worker, output=product,
+                          previous_wheel=previous_wheel, source=args.source, env=test_env)
         resolved = tomllib.loads((worker / 'uv.lock').read_text())
         if git_identities(resolved) != git_identities(acquisition_lock):
             raise ValueError('Git sources changed between acquisition and offline qualification')
@@ -268,6 +320,9 @@ print(json.dumps(out))''' % (base.PACKAGES,)
         base.run(sync_command(uv, worker), env=test_env)
         worker_python = worker / '.venv/Scripts/python.exe'
         rows = json.loads(base.run([worker_python, '-B', '-I', '-c', base.PROBE], capture=True, env=test_env))
+        if args.reuse_retained:
+            product_probe(app_python, 'installed', fixture=FIXTURE, project=worker, output=product,
+                          previous_wheel=previous_wheel, source=args.source, env=test_env)
         installed_requirements = verify_installed(project_config, rows)
         base.installed_components(rows, expected)
         base.run([uv, 'pip', 'check', '--python', worker_python], env=test_env)
@@ -277,15 +332,17 @@ print(json.dumps(out))''' % (base.PACKAGES,)
         counter.prove_unused()
         base.verify_inputs(delivery, inventory)
         base.save(output / 'qualification.json', {
-            'ok': True, 'kind': 'retained-profile-supplement', 'source': args.source, 'version': args.version,
+            'ok': True, 'kind': 'retained-profile-product' if args.reuse_retained else 'retained-profile-supplement', 'source': args.source, 'version': args.version,
             'producerSource': base.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, capture=True).strip(),
             'target': base.native_target(), 'python': sys.version, 'uv': base.run([uv, '--version'], capture=True).strip(),
             'appWheelSha256': wheel.sha256, 'selectedComponents': expected,
-            'base': receipt['base'], 'baseFilesUnchanged': True,
+            'base': SUPPLEMENT if args.reuse_retained else receipt['base'], 'baseFilesUnchanged': True,
+            **({'productLayer': {phase: {'path': 'product-qualification/product-'+phase+'.json',
+                   'sha256': base.digest(product/('product-'+phase+'.json'))} for phase in ('prepare','lock','final')}} if args.reuse_retained else {}),
             'retainedInputReceiptSha256': base.digest(FIXTURE / 'input-receipt.json'),
             'workerDeclarationSha256': base.digest(FIXTURE / 'pyproject.toml'),
             'workerBaselineLockSha256': base.digest(FIXTURE / 'uv.lock'),
-            'workerAcquisitionLockSha256': base.digest(acquire / 'uv.lock'),
+            'workerAcquisitionLockSha256': base.digest(delivery / 'retained-acquisition.lock'),
             'workerResolvedLockSha256': base.digest(worker / 'uv.lock'),
             'configuredRequirementsInstalled': installed_requirements,
             'ordinaryAppInstall': True, 'lockedWorkerInstall': True, 'freshCaches': True,
@@ -311,6 +368,7 @@ def main():
     for name in ('source', 'version', 'context-source', 'streaming-source'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--uv', default='uv')
+    parser.add_argument('--reuse-retained', action='store_true')
     build(parser.parse_args())
 
 

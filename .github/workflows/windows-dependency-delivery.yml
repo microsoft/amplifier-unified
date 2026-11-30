@@ -1,11 +1,13 @@
 name: Qualify local Windows dependency delivery
 on:
   push:
-    branches: [qualify/arcade-offline-dependencies-20261130, qualify/arcade-offline-dependencies-framing-20261130, qualify/arcade-offline-dependencies-closure-20261130, qualify/arcade-retained-dependencies-20261130]
+    branches: [qualify/arcade-offline-dependencies-20261130, qualify/arcade-offline-dependencies-framing-20261130, qualify/arcade-offline-dependencies-closure-20261130, qualify/arcade-retained-dependencies-20261130, qualify/arcade-product-registry-20261130]
     paths:
       - .github/workflows/windows-dependency-delivery.yml
       - scripts/windows_dependency_delivery.py
       - scripts/windows_retained_dependency_delivery.py
+      - scripts/windows_registry_product_probe.py
+      - tests/test_windows_registry_product_probe.py
       - scripts/retained_dependency_inputs.py
       - tests/fixtures/retained_windows_runtime/**
       - tests/test_windows_retained_dependency_delivery.py
@@ -31,6 +33,14 @@ on:
         description: Accepted full Context Git revision
         required: true
         type: string
+      application_attempt:
+        description: Exact original distribution run attempt
+        type: string
+        default: '1'
+      reuse_retained:
+        description: Qualify actual new product policy using unchanged retained delivery and original prepare-only wheel
+        type: boolean
+        default: false
       retained_profile:
         description: Qualify the exact retained configured runtime against unchanged base delivery
         type: boolean
@@ -55,7 +65,7 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install pytest packaging
-      - run: python -m pytest --noconftest tests/test_windows_dependency_delivery.py tests/test_retained_dependency_inputs.py tests/test_windows_retained_dependency_delivery.py -q
+      - run: python -m pytest --noconftest tests/test_windows_dependency_delivery.py tests/test_retained_dependency_inputs.py tests/test_windows_retained_dependency_delivery.py tests/test_windows_registry_product_probe.py -q
   native:
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
@@ -64,6 +74,8 @@ jobs:
       SOURCE: ${{ inputs.source }}
       VERSION: ${{ inputs.version }}
       ORIGINAL_RUN: ${{ inputs.application_run_id }}
+      ORIGINAL_ATTEMPT: ${{ inputs.application_attempt }}
+      REUSE_RETAINED: ${{ inputs.reuse_retained }}
       CONTEXT_SOURCE: ${{ inputs.context_source }}
       STREAMING_SOURCE: ${{ inputs.streaming_source }}
       PYTHONDONTWRITEBYTECODE: '1'
@@ -79,7 +91,7 @@ jobs:
         with:
           version: '0.13.7'
           enable-cache: false
-      - name: Verify published source and original release before downloading
+      - name: Verify application source and original distribution owner
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -94,6 +106,14 @@ jobs:
           original = api('actions/runs/'+run)
           assert original['head_sha'] == source and original['conclusion'] == 'success'
           assert original['path'] == '.github/workflows/release.yml'
+          assert original['run_attempt'] == int(os.environ['ORIGINAL_ATTEMPT'])
+          Path('application-input-run.json').write_text(json.dumps(original,indent=2))
+          if os.environ['REUSE_RETAINED']=='true':
+              assert original['event']=='workflow_dispatch'
+              Path('application-selection.json').write_text(json.dumps({'source':source,'version':version,
+                  'run':run,'attempt':original['run_attempt'],'publicationVerified':False,
+                  'wheel':{'name':'amplifier_unified-'+version+'-py3-none-any.whl'}},indent=2))
+              raise SystemExit(0)
           release = api('releases/tags/v'+version)
           assert not release['draft'] and release['published_at']
           assert api('commits/v'+version)['sha'] == source
@@ -117,7 +137,7 @@ jobs:
           name: host-source-resolution
           path: original-host-resolution
       - name: Verify the immutable base delivery owner
-        if: inputs.retained_profile
+        if: inputs.retained_profile || inputs.reuse_retained
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -126,6 +146,8 @@ jobs:
           from pathlib import Path
           receipt=json.loads(Path('tests/fixtures/retained_windows_runtime/input-receipt.json').read_bytes())
           expected=receipt['base']
+          if __import__('os').environ['REUSE_RETAINED']=='true':
+              expected={'run':'46402040840','producerSource':'a45194afbbe0e60cc28b6cd2e8d9bedc4af8035e'}
           run=json.loads(subprocess.check_output(['gh','api','repos/microsoft/amplifier-unified/actions/runs/'+expected['run']]))
           assert run['head_sha']==expected['producerSource'] and run['conclusion']=='success'
           assert run['run_attempt']==1 and run['event']=='workflow_dispatch'
@@ -133,26 +155,42 @@ jobs:
           Path('retained-base-run.json').write_text(json.dumps(run,indent=2))
           PYBASE
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        if: inputs.retained_profile
+        if: inputs.retained_profile && !inputs.reuse_retained
         with:
           repository: microsoft/amplifier-unified
           github-token: ${{ github.token }}
           run-id: '46395385803'
           name: windows-local-dependencies
           path: original-base-delivery
-      - name: Compare original wheel with published bytes
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.reuse_retained
+        with:
+          repository: microsoft/amplifier-unified
+          github-token: ${{ github.token }}
+          run-id: '46402040840'
+          name: windows-local-dependencies
+          path: original-base-delivery
+      - name: Bind original wheel to selected source and publication when required
         run: |
           python - <<'PY'
-          import hashlib,json
+          import hashlib,json,os,zipfile
           from pathlib import Path
-          value=json.loads(Path('published-selection.json').read_text())
+          selected=Path('application-selection.json' if os.environ['REUSE_RETAINED']=='true' else 'published-selection.json')
+          value=json.loads(selected.read_text())
           wheel=Path('original-distributions')/value['wheel']['name']
-          assert 'sha256:'+hashlib.sha256(wheel.read_bytes()).hexdigest()==value['wheel']['digest']
+          actual='sha256:'+hashlib.sha256(wheel.read_bytes()).hexdigest()
+          if os.environ['REUSE_RETAINED']=='true':
+              with zipfile.ZipFile(wheel) as archive:
+                  assert json.loads(archive.read('amplifier_web/release-source.json'))['revision']==value['source']
+              value['wheel']['digest']=actual
+              selected.write_text(json.dumps(value,indent=2))
+          else:
+              assert actual==value['wheel']['digest']
           PY
       - name: Prepare only build helper dependencies
         run: python -m pip install packaging
       - name: Collect, export and qualify the ordinary no-index install
-        if: ${{ !inputs.retained_profile }}
+        if: ${{ !inputs.retained_profile && !inputs.reuse_retained }}
         run: |
           python -B scripts/windows_dependency_delivery.py \
             --source "$SOURCE" --version "$VERSION" \
@@ -160,9 +198,11 @@ jobs:
             --distributions original-distributions --host-resolution original-host-resolution \
             --output "$RUNNER_TEMP/windows-dependencies" 2>&1 | tee dependency-build.log
       - name: Qualify the complete retained-profile supplement
-        if: inputs.retained_profile
+        if: inputs.retained_profile || inputs.reuse_retained
         run: |
-          python -B scripts/windows_retained_dependency_delivery.py \
+          extra=()
+          if [[ "$REUSE_RETAINED" == true ]]; then extra+=(--reuse-retained); fi
+          python -B scripts/windows_retained_dependency_delivery.py "${extra[@]}" \
             --source "$SOURCE" --version "$VERSION" \
             --context-source "$CONTEXT_SOURCE" --streaming-source "$STREAMING_SOURCE" \
             --distributions original-distributions --base-artifact original-base-delivery \
@@ -174,8 +214,11 @@ jobs:
           if-no-files-found: error
           path: |
             published-selection.json
+            application-selection.json
+            application-input-run.json
             dependency-build.log
             retained-base-run.json
             ${{ runner.temp }}/windows-dependencies/delivery
             ${{ runner.temp }}/windows-dependencies/*.json
             ${{ runner.temp }}/windows-dependencies/retained-offline-resolved.lock
+            ${{ runner.temp }}/windows-dependencies/product-qualification/*.json
