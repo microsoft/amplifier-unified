@@ -81,7 +81,7 @@ def mount_probe(tmp_path_factory):
     return invoke
 
 
-def test_real_five_behavior_mount_has_shipped_balanced_resolver(mount_probe):
+def test_real_default_behavior_mount_has_shipped_balanced_resolver(mount_probe):
     result = mount_probe("mount")
     assert result.returncode == 0, _diagnostics(result)
     rows = _records(result)

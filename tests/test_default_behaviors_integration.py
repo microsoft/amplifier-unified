@@ -32,7 +32,6 @@ import yaml
 REPOSITORIES = {
     "foundation": "amplifier-foundation",
     "context-intelligence": "amplifier-bundle-context-intelligence",
-    "computer-use": "amplifier-bundle-computer-use",
     "routing-matrix": "amplifier-bundle-routing-matrix",
     "skills": "amplifier-bundle-skills",
     "modes": "amplifier-bundle-modes",
@@ -294,7 +293,7 @@ def offline_defaults(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_real_five_behaviors_keep_modules_agents_context_and_namespace_anchors(
+async def test_real_default_behaviors_keep_modules_agents_context_and_namespace_anchors(
     offline_defaults,
 ):
     env = offline_defaults
@@ -303,18 +302,19 @@ async def test_real_five_behaviors_keep_modules_agents_context_and_namespace_anc
     expected = {
         defaults.SHELL_BEHAVIOR_URI,
         defaults.IMAGEGEN_BEHAVIOR_URI,
-        defaults.COMPUTER_USE_BEHAVIOR_URI,
         defaults.CONTEXT_INTELLIGENCE_BEHAVIOR_URI,
         defaults.ROUTING_BEHAVIOR_URI,
     }
     assert set(config.app_bundles) == expected
     tools = {row["module"] for row in bundle.tools}
     hooks = {row["module"] for row in bundle.hooks}
-    assert {"tool-skills", "tool-image", "tool-computer-use",
-            "tool-context-intelligence-transcript"} <= tools
-    assert {"hook-computer-use", "hook-context-intelligence", "hooks-routing"} <= hooks
-    assert {"computer-use:computer-operator",
-            "context-intelligence:session-navigator"} <= bundle.agents.keys()
+    assert {"tool-skills", "tool-image", "tool-context-intelligence-transcript"} <= tools
+    assert {"hook-context-intelligence", "hooks-routing"} <= hooks
+    assert "context-intelligence:session-navigator" in bundle.agents
+    assert not {"tool-ui-use", "tool-computer-use"} & tools
+    assert "hook-computer-use" not in hooks
+    assert "computer-use:computer-operator" not in bundle.agents
+    assert not any(key.startswith(("computer-use:", "ui-use-behavior:")) for key in bundle.context)
 
     from amplifier_web.host.session import load_configured_bundle
     contexts = {Path(path).resolve() for path in bundle.context.values()}
@@ -332,8 +332,7 @@ async def test_real_five_behaviors_keep_modules_agents_context_and_namespace_anc
         assert behavior.agents.keys() <= bundle.agents.keys(), uri
         assert {Path(path).resolve() for path in behavior.context.values()} <= contexts, uri
 
-    for namespace in ("unified", "imagegen", "computer-use",
-                      "context-intelligence", "routing-matrix"):
+    for namespace in ("unified", "imagegen", "context-intelligence", "routing-matrix"):
         assert Path(bundle.source_base_paths[namespace]).resolve() == env.roots[namespace]
     # Full CI carries its instructions in agent/tool definitions, not a root
     # context file. The per-behavior comparison above checks every actual
@@ -346,12 +345,12 @@ async def test_real_five_behaviors_keep_modules_agents_context_and_namespace_anc
     from amplifier_foundation.sources import SimpleSourceResolver
     with pytest.raises(pytest.fail.Exception, match="Unmapped source"):
         await SimpleSourceResolver().resolve(
-            defaults.COMPUTER_USE_BEHAVIOR_URI.replace("@main", "@unmapped-ref")
+            defaults.CONTEXT_INTELLIGENCE_BEHAVIOR_URI.replace("@main", "@unmapped-ref")
         )
 
 
 @pytest.mark.asyncio
-async def test_real_defaults_are_local_only_and_desktop_is_read_only(offline_defaults):
+async def test_real_defaults_are_local_only_without_legacy_controller(offline_defaults):
     env = offline_defaults
     _, bundle, _ = await env.compose()
     ci = _row(bundle.hooks, "hook-context-intelligence")["config"]
@@ -361,7 +360,7 @@ async def test_real_defaults_are_local_only_and_desktop_is_read_only(offline_def
     from amplifier_web.session_files import capture_dir, project_slug
     assert ci["base_path"] == str(capture_dir(env.workspace, "root").parents[3])
     assert ci["project_slug"] == project_slug(env.workspace)
-    assert _row(bundle.tools, "tool-computer-use")["config"]["read_only"] is True
+    assert not {"tool-computer-use", "tool-ui-use"} & {row["module"] for row in bundle.tools}
     # Preserve the selected image behavior's routed default and paid-call policy.
     # Composition does not select a provider or make an image request.
     image = _row(bundle.tools, "tool-image")["config"]
@@ -371,7 +370,7 @@ async def test_real_defaults_are_local_only_and_desktop_is_read_only(offline_def
 
 
 @pytest.mark.asyncio
-async def test_real_defaults_preserve_explicit_ci_desktop_and_routing_policy(
+async def test_real_defaults_preserve_explicit_ci_image_and_routing_policy(
     offline_defaults,
 ):
     env = offline_defaults
@@ -383,7 +382,6 @@ async def test_real_defaults_preserve_explicit_ci_desktop_and_routing_policy(
         "project_slug": "explicit-project",
         "base_path": str(env.workspace / "explicit-captures"),
     }
-    desktop = {"read_only": False, "gate_writes": True}
     image = {"backend": "images", "allow_paid": False}
     root_patch = {
         "hooks": [
@@ -391,14 +389,12 @@ async def test_real_defaults_preserve_explicit_ci_desktop_and_routing_policy(
             {"module": "hooks-routing", "config": {"default_matrix": "quality"}},
         ],
         "tools": [
-            {"module": "tool-computer-use", "config": desktop},
             {"module": "tool-image", "config": image},
         ],
     }
     original = copy.deepcopy(root_patch)
     _, root_selected, _ = await env.compose(root_patch=root_patch)
     assert _row(root_selected.hooks, "hook-context-intelligence")["config"] == ci
-    assert _row(root_selected.tools, "tool-computer-use")["config"] == desktop
     actual_image = _row(root_selected.tools, "tool-image")["config"]
     assert all(actual_image[key] == value for key, value in image.items())
     assert _row(root_selected.hooks, "hooks-routing")["config"]["default_matrix"] == "quality"
@@ -409,7 +405,6 @@ async def test_real_defaults_preserve_explicit_ci_desktop_and_routing_policy(
     settings = {
         "overrides": {
             "hook-context-intelligence": {"config": ci},
-            "tool-computer-use": {"config": desktop},
             "tool-image": {"config": image},
         },
         "routing": {"matrix": "economy"},
@@ -419,8 +414,6 @@ async def test_real_defaults_preserve_explicit_ci_desktop_and_routing_policy(
     )
     actual_ci = _row(scoped.hooks, "hook-context-intelligence")["config"]
     assert all(actual_ci[key] == value for key, value in ci.items())
-    actual_desktop = _row(scoped.tools, "tool-computer-use")["config"]
-    assert all(actual_desktop[key] == value for key, value in desktop.items())
     actual_image = _row(scoped.tools, "tool-image")["config"]
     assert all(actual_image[key] == value for key, value in image.items())
     assert _row(scoped.hooks, "hooks-routing")["config"]["default_matrix"] == "economy"

@@ -6,13 +6,11 @@ Run outside the checkout with pytest --import-mode=importlib. Missing prerequisi
 skip explicitly; checkout/editable imports, source mismatches and safety failures
 FAIL. No downloads, provider calls, module mounting or real desktop access.
 
-The unchanged composition fixture supplies all canonical default manifests. The
-real upstream resolver and ComputerTool packages must match the prepared sources
-byte-for-byte. Qualification setup owns verification of these repository pins:
-  context-intelligence: a80ce69d0e96e9a343501f238dcd867350dd9aa2
-  computer-use:         08faa0cf17876be47d7a272e702769c4702dcba5
-These tests do not independently attest Git revisions or test desktop disclosure,
-platform backends, transport delivery, or nested Core session persistence.
+The composition fixture supplies all canonical default manifests. The real
+context-intelligence resolver must match its prepared source byte-for-byte.
+Qualification setup records the selected repository revisions; this test does
+not attest Git history or qualify native control, transport delivery or nested
+Core session persistence. Legacy computer controllers are not required or mounted.
 """
 from __future__ import annotations
 
@@ -181,85 +179,11 @@ async def test_runtime_ci_explicit_target_survives_composition_validation_and_se
 
 
 @pytest.mark.asyncio
-async def test_runtime_computer_read_only_denies_writes_before_backend_effects(
-    runtime_defaults, monkeypatch,
-):
-    env = runtime_defaults
-    _require_distribution("Pillow")
-    module = _upstream(env, "computer-use", "tool-computer-use",
-                       "amplifier_module_tool_computer_use", "amplifier-module-tool-computer-use")
-    backend_api = importlib.import_module(module.__name__ + ".backend")
-
-    class FakeBackend:
-        name = "runtime-safety-fake"
-        is_remote = False
-        # Current backend contract checks this explicit capability even when
-        # no coexistence guard is active; the fake never delivers real input.
-        type_text_guarded = False
-
-        def __init__(self):
-            self.calls = []
-
-        def list_monitors(self):
-            self.calls.append(("list_monitors",))
-            return [backend_api.MonitorInfo("fake", 0, 0, 800, 600, primary=True)]
-
-        def cursor_position(self):
-            self.calls.append(("cursor_position",))
-            return 20, 30
-
-        def type_text(self, text, guard=None):
-            self.calls.append(("type_text", text))
-
-        def __getattr__(self, name):
-            # A missing backend method is a test failure, never a real-platform
-            # fallback or a normal ToolResult failure that could mask a leak.
-            pytest.fail(f"Unexpected fake-backend access: {name}")
-
-    # Disclosure is explicitly outside this test: replace only the external
-    # announcement builder. Constructor, execute, policy and dispatch stay real.
-    monkeypatch.setattr(module, "_build_announcement", lambda *args, **kwargs: None)
-    _, bundle, _ = await env.compose()
-    config = _support._row(bundle.tools, "tool-computer-use")["config"]
-    assert config["read_only"] is True
-    original = copy.deepcopy(config)
-    backend = FakeBackend()
-    tool = module.ComputerTool(backend, config=copy.deepcopy(config))
-    tool.resolve_display()  # Real geometry resolution, but exclusively fake data.
-    backend.calls.clear()
-
-    # Positive read control: an unconditional refusal must not pass this test.
-    read = await tool.execute({"action": "cursor_position"})
-    assert read.success is True, read.error
-    assert backend.calls == [("cursor_position",)]
-    backend.calls.clear()
-    writes = [
-        {"action": action, "coordinate": [20, 30]}
-        for action in ("mouse_move", "left_click", "right_click", "middle_click",
-                       "double_click", "triple_click", "left_mouse_down", "left_mouse_up")
-    ] + [
-        {"action": "left_click_drag", "start_coordinate": [10, 10], "coordinate": [20, 30]},
-        {"action": "scroll", "scroll_direction": "down", "scroll_amount": 1},
-        {"action": "key", "text": "Return", "repeat": 2},
-        {"action": "hold_key", "text": "Shift", "duration": 0.01},
-        {"action": "type", "text": "synthetic input"},
-        {"action": "focus_window", "handle": "fake-window"},
-    ]
-    for payload in writes:
-        result = await tool.execute(payload)
-        assert result.success is False, payload
-        assert result.error == {
-            "type": "PermissionError",
-            "message": "write blocked: computer-use is mounted read_only",
-        }, (payload, result.error)
-        assert backend.calls == [], (payload, backend.calls)
-
-    # Discriminating write control: change only read_only on a second instance.
-    # This proves type_text reaches the fake backend when policy allows it.
-    writable = module.ComputerTool(backend, config={**copy.deepcopy(config), "read_only": False})
-    writable.resolve_display()
-    backend.calls.clear()
-    allowed = await writable.execute({"action": "type", "text": "synthetic input"})
-    assert allowed.success is True, allowed.error
-    assert backend.calls == [("type_text", "synthetic input")]
-    assert config == original
+async def test_runtime_defaults_require_no_retired_controller(runtime_defaults):
+    _, bundle, _ = await runtime_defaults.compose()
+    tools = {row["module"] for row in bundle.tools}
+    assert {"tool-skills", "tool-image", "tool-context-intelligence-transcript"} <= tools
+    assert not {"tool-computer-use", "tool-ui-use"} & tools
+    assert "hook-computer-use" not in {row["module"] for row in bundle.hooks}
+    assert "computer-use:computer-operator" not in bundle.agents
+    assert not any(key.startswith(("computer-use:", "ui-use-behavior:")) for key in bundle.context)

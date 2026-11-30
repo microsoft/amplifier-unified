@@ -441,9 +441,8 @@ async def inputs(guarded_environment, monkeypatch):
         (row["owner"], row["module"], row["source"]) for row in declared
     ]
     root_rows = [row for owner, row in rows if ".agents." not in owner and ".spawn." not in owner]
-    desktop = _support._row(plan["tools"], "tool-computer-use")["config"]
-    assert desktop["read_only"] is True and desktop.get("target") in (None, "", "local")
-    assert {"tool-skills", "tool-image", "tool-computer-use", "hook-computer-use",
+    assert not {"tool-computer-use", "hook-computer-use", "tool-ui-use"} & {row["module"] for row in root_rows}
+    assert {"tool-skills", "tool-image",
             "tool-context-intelligence-transcript", "hook-context-intelligence", "hooks-routing"} <= {
                 row["module"] for row in root_rows
             }
@@ -598,13 +597,7 @@ async def mounted(inputs, monkeypatch):
         assert {("session:start", "routing-resolve"),
                 ("session:resume", "routing-resolve-resume"),
                 ("provider:request", "routing-context")} <= routing["hooks"]
-        desktop = next(row for row in mounts if row["module"] == "tool-computer-use")
-        assert desktop["config"]["read_only"] is True
-        if "computer_use_unavailable" in tools:
-            assert tools["computer_use_unavailable"].description.strip()
-            assert not {"computer", "desktop"} & tools.keys()
-        else:
-            assert {"computer", "desktop"} <= tools.keys()
+        assert not {"computer", "desktop", "computer_use_unavailable", "ui_use"} & tools.keys()
         assert ci_resolvers, "Real CI mount's constructor was not observed with the session coordinator"
         assert os.environ["AMPLIFIER_CONTEXT_INTELLIGENCE_SERVER_URL"] == "https://ambient.invalid"
         for resolver in ci_resolvers:
@@ -703,7 +696,8 @@ async def test_export(mounted):
     matrix = resources["routingMatrix"]
     assert matrix["roles"] and set(matrix["baseRoles"]) == set(expected)
     namespaces = {row["namespace"] for row in resources["namespaces"]}
-    assert {"unified", "imagegen", "computer-use", "context-intelligence",
+    assert "computer-use" not in namespaces and "ui-use-behavior" not in namespaces
+    assert {"unified", "imagegen", "context-intelligence",
             "routing-matrix", "foundation"} <= namespaces
     assert set(mounted.prepared.bundle.context) <= {row["name"] for row in resources["context"]}, resources["warnings"]
     document = exported_frontmatter(exported["content"])
