@@ -1,8 +1,10 @@
 """Actual public bash install followed by packaged setup in one disposable account.
 
 The caller owns this account and its separate user service manager. Public
-bootstrap downloads are allowed; this case does not claim network isolation or
-an API-model reply. The separate packaged Work fixture covers offline startup.
+bootstrap downloads are allowed. With a private connection file and exact old
+and candidate revisions, the case records a real API reply before migration and
+a second reply in that same chat afterward. The separate packaged Work fixture
+covers offline startup; this case does not claim network isolation.
 """
 from __future__ import annotations
 
@@ -39,6 +41,28 @@ def environment():
     # A fixture never inherits a production source-store placement.
     os.environ.pop("AMPLIFIER_SOURCE_STORE", None)
     return home, shared, workspace
+
+
+def api_requests(args, resource, output, root):
+    """Validate optional real-model inputs before any installation effect."""
+    connection = getattr(args, "connection_file", None)
+    if connection is None:
+        return None
+    from consumer_linux_api_state import request
+    common = {"schemaVersion": 1, "resource": str(Path(args.resource).resolve()),
+              "case": args.api_case, "privateDirectory": str(output / "api-state")}
+    old = {"expectedVersion": args.legacy_version, "expectedRevision": args.legacy_revision}
+    new = {"expectedVersion": args.candidate_version, "expectedRevision": args.candidate_revision,
+           "installationRoot": str(root)}
+    if args.before_nonce == args.after_nonce:
+        raise ValueError("Use different real-model verification nonces before and after migration")
+    return {
+        "api-before": request({**common, **old, "operation": "seed", "connectionFile": str(connection.resolve()),
+                               "nonce": args.before_nonce}),
+        "api-observe": request({**common, **new, "operation": "observe"}),
+        "api-after": request({**common, **new, "operation": "chat", "nonce": args.after_nonce}),
+        "api-cleanup": request({**common, **new, "operation": "cleanup"}),
+    }
 
 
 async def retained_state(resource, identity_file, *, seed):
@@ -102,6 +126,7 @@ def main(args):
     output = args.output.resolve()
     if not output.is_relative_to(Path.home()):
         raise ValueError("Keep fixture evidence in its owned account")
+    api = api_requests(args, resource, output, root)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     workspace.mkdir(mode=0o700)
     shared.mkdir(mode=0o700)
@@ -110,9 +135,9 @@ def main(args):
               "installerSha256": hashlib.sha256(args.installer.read_bytes()).hexdigest()}
     launcher = None
 
-    def run(command, label, *, timeout=600, json_result=False):
+    def run(command, label, *, timeout=600, json_result=False, input=None):
         completed = subprocess.run([str(part) for part in command], cwd=workspace,
-                                   capture_output=True, text=True, timeout=timeout)
+                                   capture_output=True, text=True, timeout=timeout, input=input)
         (output / (label + ".stdout")).write_text(completed.stdout)
         (output / (label + ".stderr")).write_text(completed.stderr)
         if completed.returncode:
@@ -123,6 +148,13 @@ def main(args):
         return run([python, "-B", "-I", Path(__file__).resolve(), "--resource", args.resource,
                     "--state", "seed" if seed else "inspect", "--identity", output / "identity.json"],
                    label, json_result=True)
+
+    def model(label):
+        proof = run([args.private_python, "-B", "-I", Path(__file__).with_name("consumer_linux_api_state.py")],
+                    label, json_result=True, input=json.dumps(api[label]))
+        if proof.get("ok") is not True:
+            raise RuntimeError(label + " did not complete; inspect the original private receipts")
+        return proof
 
     try:
         # Reserve an explicit local address before the old script runs, using
@@ -135,6 +167,8 @@ def main(args):
         report["scriptHealth"] = run([launcher, "service", "status", "--json", "--wait", "30"], "script-health", json_result=True)
         assert report["scriptHealth"]["ok"] is True
         legacy_python = launcher.resolve().parent / "python"
+        if api:
+            report["apiBefore"] = model("api-before")
         run([launcher, "service", "stop", "--json"], "script-normal-stop", json_result=True)
         before = state(legacy_python, "retained-before", seed=True)
         assert before["state"]["interruptionRevision"] > 0
@@ -157,6 +191,12 @@ def main(args):
         # This is a separate explicit user action, not setup reviving Stop.
         report["explicitStart"] = run([launcher, "service", "start", "--json"], "explicit-service-start", json_result=True)
         assert report["explicitStart"]["ok"] is True
+        if api:
+            report["apiContinuity"] = model("api-observe")
+            report["apiAfter"] = model("api-after")
+            if report["apiBefore"]["chat"]["sessionId"] != report["apiAfter"]["chat"]["sessionId"]:
+                raise RuntimeError("The migrated API reply belongs to another chat")
+            report["apiCleanup"] = model("api-cleanup")
         report["ok"] = True
     except BaseException as error:
         report["error"] = type(error).__name__ + ": " + str(error)
@@ -172,13 +212,16 @@ def main(args):
                 report["ok"] = False
                 report["cleanup"] = {"ownedServiceStopped": False, "error": str(error)}
         report["limits"] = ["Actual public script install and exact packaged setup; no live user state.",
-                            "Synthetic native history, held input and Stop; no API model request or browser trust claim.",
+                            ("Actual API replies in the same saved chat, plus synthetic native history, held input and Stop."
+                             if api else "Synthetic native history, held input and Stop; no API model request."),
+                            "No interactive browser trust claim.",
                             "Public script bootstrap needs outbound networking; offline packaged startup is qualified separately."]
         (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
     return 0 if report["ok"] else 1
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--resource", type=Path, required=True)
     parser.add_argument("--state", choices=("seed", "inspect"))
@@ -186,6 +229,13 @@ if __name__ == "__main__":
     for option in ("private-python", "installer", "legacy-script", "output"):
         parser.add_argument("--" + option, type=Path)
     parser.add_argument("--legacy-version")
+    parser.add_argument("--connection-file", type=Path)
+    parser.add_argument("--legacy-revision")
+    parser.add_argument("--candidate-version")
+    parser.add_argument("--candidate-revision")
+    parser.add_argument("--api-case", default="linux-script-migration")
+    parser.add_argument("--before-nonce")
+    parser.add_argument("--after-nonce")
     parser.add_argument("--port", type=int, default=18462)
     selected = parser.parse_args()
     if selected.state:

@@ -79,3 +79,28 @@ async def test_retention_probe_uses_real_private_history_and_keeps_held_stop(res
     assert before["state"]["queuedMessages"]["status"] == "held"
     assert before["runtimeStarted"] is False
     assert any(name.endswith("transcript.jsonl") for name in before["files"])
+
+
+def test_api_migration_phases_bind_one_saved_chat_and_exact_versions(resource, monkeypatch):
+    path, account = resource
+    monkeypatch.syspath_prepend(str(Path(__file__).parent / "fixtures"))
+    # Real invocation requires the resource itself inside the disposable account.
+    owned_resource = account / "resource.json"
+    owned_resource.write_bytes(path.read_bytes())
+    args = SimpleNamespace(resource=owned_resource, connection_file=account / "connection.json",
+        api_case="linux-script", legacy_version="0.137.7", legacy_revision="a" * 40,
+        candidate_version="0.138.0", candidate_revision="b" * 40,
+        before_nonce="BEFORE-MIGRATION-1234", after_nonce="AFTER-MIGRATION-1234")
+    requests = fixture.api_requests(args, {}, account / "proof", account / "Packaged Amplifier")
+    before, after = requests["api-before"], requests["api-after"]
+    assert before["operation"] == "seed" and "installationRoot" not in before
+    assert after["operation"] == "chat" and after["expectedRevision"] == "b" * 40
+    assert before["privateDirectory"] == after["privateDirectory"] and before["case"] == after["case"]
+    assert before["nonce"] != after["nonce"]
+    assert requests["api-observe"]["operation"] == "observe"
+    assert requests["api-cleanup"]["operation"] == "cleanup"
+    assert "connectionFile" not in after
+    assert not (account / "proof").exists()
+    args.after_nonce = args.before_nonce
+    with pytest.raises(ValueError, match="different"):
+        fixture.api_requests(args, {}, account / "proof", account / "Packaged Amplifier")
