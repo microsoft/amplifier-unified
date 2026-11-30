@@ -11,8 +11,50 @@ from pathlib import Path
 import re
 import socket
 import ssl
+import subprocess
 import urllib.request
 import uuid
+
+
+def committed_script(repository, revision, output):
+    """Copy the selected public Git blob, never Windows checkout line endings."""
+    repository, output = Path(repository), Path(output)
+    if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise ValueError("Select the exact public script revision")
+
+    def git(*arguments, check=True):
+        return subprocess.run(["git", "-C", str(repository), *arguments],
+                              capture_output=True, check=check, timeout=60)
+
+    fetched = False
+    if git("cat-file", "-e", revision + "^{commit}", check=False).returncode:
+        # A hosted checkout is shallow. Fetch this exact public object only;
+        # never move the fixture checkout or infer a baseline from a branch.
+        git("fetch", "--no-tags", "--depth=1",
+            "https://github.com/microsoft/amplifier-unified.git", revision)
+        fetched = True
+    if git("rev-parse", revision + "^{commit}").stdout.decode().strip() != revision:
+        raise ValueError("The selected public script commit differs")
+    blob = git("rev-parse", revision + ":scripts/install.sh").stdout.decode().strip()
+    if not re.fullmatch(r"[a-f0-9]{40}", blob):
+        raise ValueError("The selected public script blob is invalid")
+    size = int(git("cat-file", "-s", blob).stdout)
+    if not 0 < size <= 1024 * 1024:
+        raise ValueError("The public script blob exceeds the fixture limit")
+    raw = git("cat-file", "blob", blob).stdout
+    if len(raw) != size or b"\r" in raw:
+        raise ValueError("The public Bash script must retain its committed LF bytes")
+    folder = output / "legacy-script"
+    folder.mkdir(exist_ok=False)
+    path = folder / "install.sh"
+    with path.open("xb") as stream:
+        stream.write(raw)
+    proof = {"revision": revision, "path": "scripts/install.sh", "blob": blob,
+             "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
+             "fetchedExactRevision": fetched,
+             "selection": "exact committed public script bytes; no EOL conversion"}
+    (folder / "source.json").write_text(json.dumps(proof, indent=2) + "\n")
+    return path, proof
 
 
 def migration_diagnostics(*, home, uid, linux, decoded, output):
@@ -84,6 +126,10 @@ def qualify(*, artifact, output, distro, command, linux, python, decoded, legacy
     report = {"ok": False, "source": receipt["revision"], "version": receipt["version"],
               "installerSha256": receipt["sha256"], "archiveSha256": receipt["delivery"]["sha256"],
               "manifestSha256": receipt["delivery"]["manifestSha256"], "phases": []}
+    legacy_script = None
+    if legacy_version:
+        legacy_script, report["legacyScriptSource"] = committed_script(
+            fixtures.parents[1], legacy_revision or receipt["revision"], output)
 
     def selected_user(args, label, timeout=120, check=True, input=None):
         return command(["--distribution", distro, "--user", user, "--exec", "env",
@@ -241,7 +287,7 @@ with p.open('w') as stream: c.write(stream)
             # uninstall removes only its just-qualified fresh service; the
             # package remains as the verified interpreter for the next case.
             selected_user([launcher, "service", "uninstall"], "host-fresh-service-uninstall")
-            for source in (fixtures / "consumer_script_migration.py", fixtures.parents[1] / "scripts/install.sh"):
+            for source in (fixtures / "consumer_script_migration.py", legacy_script):
                 mapped = decoded(linux(["wslpath", "-a", str(source)], "migration-source-" + source.name).stdout)
                 python("from pathlib import Path; import shutil,os; " +
                        f"p=Path({home!r})/{source.name!r}; shutil.copyfile({mapped!r},p); " +
@@ -270,6 +316,8 @@ with p.open('w') as stream: c.write(stream)
                 migration = json_file(home + "/script-migration/result.json", "host-script-migration-result")
             if migration.get("ok") is not True or not migration.get("cleanup", {}).get("ownedServiceStopped"):
                 raise RuntimeError("The WSL public-script migration did not finish and stop its owned service")
+            if migration.get("scriptSha256") != report["legacyScriptSource"]["sha256"]:
+                raise RuntimeError("WSL did not execute the selected public script bytes")
             report["scriptMigration"] = migration
         report["ok"] = True
     except Exception as error:

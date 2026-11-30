@@ -13,6 +13,77 @@ fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
 
 
+@pytest.mark.parametrize("autocrlf", ["true", "false"])
+def test_public_script_uses_requested_commit_not_windows_checkout(tmp_path, autocrlf):
+    repository = tmp_path / "repository"
+    repository.mkdir()
+
+    def git(*arguments):
+        return subprocess.run(["git", "-C", str(repository), *arguments],
+                              capture_output=True, check=True).stdout.decode().strip()
+
+    git("init")
+    git("config", "core.autocrlf", autocrlf)
+    script = repository / "scripts/install.sh"
+    script.parent.mkdir()
+    original = b'#!/bin/bash\ncase "$1" in\n  --help) echo original;;\nesac\n'
+    script.write_bytes(original)
+    git("add", "scripts/install.sh")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-m", "Exact legacy source")
+    revision = git("rev-parse", "HEAD")
+    script.write_bytes(original.replace(b"original", b"newer"))
+    git("add", "scripts/install.sh")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-m", "Different current source")
+    script.unlink()
+    git("checkout", "--", "scripts/install.sh")
+    if autocrlf == "true":
+        assert b"\r\n" in script.read_bytes()
+    output = tmp_path / "evidence"
+    output.mkdir()
+
+    selected, proof = fixture.committed_script(repository, revision, output)
+
+    assert selected.read_bytes() == original
+    assert proof["revision"] == revision
+    assert proof["blob"] == git("rev-parse", revision + ":scripts/install.sh")
+    assert proof["sha256"] == hashlib.sha256(original).hexdigest()
+    assert proof["fetchedExactRevision"] is False
+    assert (output / "legacy-script/source.json").is_file()
+    assert b"newer" in script.read_bytes()  # Selection never changes the checkout.
+
+
+def test_unavailable_script_revision_fetches_only_that_object_and_never_substitutes(tmp_path, monkeypatch):
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    subprocess.run(["git", "-C", str(repository), "init"], check=True, capture_output=True)
+    revision = "a" * 40
+    calls = []
+    real_run = subprocess.run
+
+    def run(arguments, **kwargs):
+        calls.append(arguments)
+        if "fetch" in arguments:
+            raise subprocess.CalledProcessError(128, arguments, stderr=b"Exact source unavailable")
+        return real_run(arguments, **kwargs)
+
+    monkeypatch.setattr(fixture.subprocess, "run", run)
+    with pytest.raises(subprocess.CalledProcessError):
+        fixture.committed_script(repository, revision, tmp_path)
+    assert calls[-1] == ["git", "-C", str(repository), "fetch", "--no-tags", "--depth=1",
+                         "https://github.com/microsoft/amplifier-unified.git", revision]
+    assert len(calls) == 2
+    assert not (tmp_path / "legacy-script").exists()
+
+
+def test_script_selection_requires_an_exact_revision_before_any_effect(tmp_path, monkeypatch):
+    monkeypatch.setattr(fixture.subprocess, "run", lambda *args, **kwargs: pytest.fail("No Git operation"))
+    with pytest.raises(ValueError, match="exact public script revision"):
+        fixture.committed_script(tmp_path, "main", tmp_path)
+    assert not (tmp_path / "legacy-script").exists()
+
+
 @pytest.mark.parametrize("fault", ["platform", "path", "bytes"])
 def test_wrong_selected_installer_never_runs_in_distro(tmp_path, fault):
     setup = tmp_path / "linux-setup"
