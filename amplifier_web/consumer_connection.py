@@ -155,8 +155,11 @@ def install_browser_trust(value: dict, *, expected_digest: str) -> dict:
             outcome = windows_trust.add_root(der)
     else:
         # security uses Security.framework's ordinary user authentication prompt.
-        # Scope the trust to TLS for this stable name in the person's login
-        # keychain. Never modify System.keychain or answer the prompt.
+        # The validated critical NameConstraints bound this root's authority to
+        # this installation and local addresses. Use SSL-only user trust:
+        # Chromium ignores macOS trust rules with a hostname PolicyString (-s).
+        # Keep exact-host verification below. Never modify System.keychain or
+        # answer the prompt.
         with tempfile.TemporaryDirectory(prefix="amplifier-connect-") as temporary:
             cert = Path(temporary) / "host-root.pem"
             cert.write_bytes(root.public_bytes(serialization.Encoding.PEM))
@@ -164,7 +167,7 @@ def install_browser_trust(value: dict, *, expected_digest: str) -> dict:
             name = urlsplit(value["origin"]).hostname
             result = subprocess.run([
                 "/usr/bin/security", "add-trusted-cert", "-r", "trustRoot", "-p", "ssl",
-                "-s", name, "-k", str(Path.home() / "Library/Keychains/login.keychain-db"),
+                "-k", str(Path.home() / "Library/Keychains/login.keychain-db"),
                 str(cert)], capture_output=True, check=False)
             outcome = "added" if result.returncode == 0 else "not_added"
             if outcome == "added":

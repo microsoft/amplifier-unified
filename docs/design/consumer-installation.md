@@ -234,12 +234,21 @@ browser sign-in are distinct steps. Connection records retain the exact trusted
 root so Forget can target that certificate, with shared-use accounting, instead
 of deleting certificates by display name.
 
-Consumer roots are constrained to the installation's names. The receiving Mac
-adds per-user SSL trust for the stable hostname; Windows uses the person's own
-root store and its native confirmation. Existing Windows key-less identities and
-their replacement rules remain intact. POSIX leaf renewal preserves the root and
-stable names. A replacement root needs a fresh verified connection flow. Name or
-DHCP changes alone must not ask the person to install another certificate.
+Consumer roots must have critical name constraints covering only the stable
+installation name and permitted local names/individual addresses, and a critical
+CA constraint with path length zero. The receiving Mac adds SSL-only trust in the
+person's login keychain. The certificate enforces the name boundary; the importer
+does not add macOS's hostname `PolicyString`, which
+[Chromium ignores when selecting trusted roots](https://chromium.googlesource.com/chromium/src/+/d32b6631bf49ee8adcc6750369ca853fb25be61a/net/cert/internal/trust_store_mac.cc#113).
+This replaces the former remote-host-only OS rule with the certificate's permitted
+scope, including localhost and loopback addresses, as on Windows. It does not add
+system-wide trust or accept an unconstrained root. The helper still verifies the
+actual server certificate for the exact selected hostname after import. Windows
+uses the person's own root store and its native confirmation. Existing Windows
+key-less identities and their replacement rules remain intact. POSIX leaf renewal
+preserves the root and stable names. A replacement root needs a fresh verified
+connection flow. Name or DHCP changes alone must not ask the person to install
+another certificate.
 
 The current candidate exports a public connection file from the authenticated
 host. Its setup page shows a comparison code. The Mac app and standalone Host

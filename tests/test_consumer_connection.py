@@ -1,9 +1,11 @@
 import copy
+import ipaddress
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
 
 from amplifier_web import consumer_connection as connection, consumer_network, deployment, tls
 
@@ -171,7 +173,52 @@ def test_normal_leaf_renewal_preserves_consumer_root_and_name_constraints(tmp_pa
     assert renewed["origin"] == original["origin"]
 
 
-def test_macos_setup_limits_trust_and_checks_os_result(host, monkeypatch):
+@pytest.mark.parametrize("change", [
+    "unconstrained", "noncritical_names", "foreign_dns", "ip_subnet",
+    "foreign_ip", "intermediate_ca", "noncritical_ca",
+])
+def test_macos_rejects_broader_root_authority_before_probe_or_trust(host, monkeypatch, change):
+    home, offer = host
+    root = x509.load_pem_x509_certificate(offer["rootCertificate"].encode())
+    key = serialization.load_pem_private_key((home / "config/tls/ca.key").read_bytes(), password=None)
+    builder = (x509.CertificateBuilder().subject_name(root.subject).issuer_name(root.issuer)
+               .public_key(root.public_key()).serial_number(root.serial_number)
+               .not_valid_before(root.not_valid_before_utc).not_valid_after(root.not_valid_after_utc))
+    for extension in root.extensions:
+        value, critical = extension.value, extension.critical
+        if isinstance(value, x509.NameConstraints):
+            if change == "unconstrained":
+                continue
+            if change == "noncritical_names":
+                critical = False
+            extra = {
+                "foreign_dns": x509.DNSName("unrelated.example"),
+                "ip_subnet": x509.IPAddress(ipaddress.ip_network("127.0.0.0/8")),
+                "foreign_ip": x509.IPAddress(ipaddress.ip_network("192.0.2.1/32")),
+            }.get(change)
+            if extra is not None:
+                value = x509.NameConstraints([*value.permitted_subtrees, extra], value.excluded_subtrees)
+        elif isinstance(value, x509.BasicConstraints):
+            if change == "intermediate_ca":
+                value = x509.BasicConstraints(ca=True, path_length=1)
+            elif change == "noncritical_ca":
+                critical = False
+        builder = builder.add_extension(value, critical)
+    changed_root = builder.sign(key, hashes.SHA256())
+    # Both signatures and the independently confirmed offer digest are valid;
+    # the rejection must come from the broader certificate authority itself.
+    changed_root.verify_directly_issued_by(changed_root)
+    x509.load_pem_x509_certificate(offer["serverCertificate"].encode()).verify_directly_issued_by(changed_root)
+    changed = {**offer, "rootCertificate": changed_root.public_bytes(serialization.Encoding.PEM).decode()}
+    monkeypatch.setattr(connection.sys, "platform", "darwin")
+    monkeypatch.setattr(connection, "_probe", lambda *a: pytest.fail("Do not contact an unapproved authority"))
+    monkeypatch.setattr(connection.subprocess, "run", lambda *a, **k: pytest.fail("Do not change OS trust"))
+    with pytest.raises(ValueError, match="certificate"):
+        connection.install_browser_trust(changed, expected_digest=connection.digest(changed))
+
+
+@pytest.mark.parametrize("verify_status, expected_trust", [(0, "added"), (1, "not_verified")])
+def test_macos_setup_limits_trust_and_checks_os_result(host, monkeypatch, verify_status, expected_trust):
     _, offer = host
     calls = []
     monkeypatch.setattr(connection.sys, "platform", "darwin")
@@ -180,16 +227,19 @@ def test_macos_setup_limits_trust_and_checks_os_result(host, monkeypatch):
     def run(argv, **kwargs):
         calls.append(argv)
         assert Path(argv[-1] if argv[1] == "add-trusted-cert" else argv[3]).is_file()
-        return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=0 if argv[1] == "add-trusted-cert" else verify_status)
 
     monkeypatch.setattr(connection.subprocess, "run", run)
     result = connection.install_browser_trust(offer, expected_digest=connection.digest(offer))
     assert calls[0] == "probe"
     assert calls[1][0:2] == ["/usr/bin/security", "add-trusted-cert"]
-    assert calls[1][calls[1].index("-s") + 1] in offer["origin"]
-    assert "System.keychain" not in " ".join(calls[1])
-    assert calls[2][1] == "verify-cert"
-    assert result["trust"] == "added" and result["browserVerified"] is False
+    assert calls[1][2:-1] == ["-r", "trustRoot", "-p", "ssl", "-k",
+                             str(Path.home() / "Library/Keychains/login.keychain-db")]
+    # No hostname PolicyString on the trust anchor: Chromium skips that shape.
+    # The OS result must still validate the actual leaf for this exact hostname.
+    assert calls[2][1:3] == ["verify-cert", "-c"]
+    assert calls[2][4:] == ["-p", "ssl", "-s", connection.urlsplit(offer["origin"]).hostname]
+    assert result["trust"] == expected_trust and result["browserVerified"] is False
     assert not Path(calls[1][-1]).exists()
 
 
