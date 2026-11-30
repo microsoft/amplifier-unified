@@ -221,6 +221,33 @@ def test_continuity_rejects_original_history_and_intent_changes(value, monkeypat
         op.continuity()
 
 
+@pytest.mark.parametrize("material", [None, "ca.crt", "ca.key", "leaf.crt", "leaf.key"])
+def test_default_http_snapshot_preserves_absent_tls_material(value, monkeypatch, material):
+    from amplifier_web import auth
+    monkeypatch.setattr(auth, "data_identity", lambda home: "owned-data")
+    op = operator(value, SimpleNamespace(tls_fingerprint=None), monkeypatch)
+    config = op.home / "config"
+    config.mkdir(parents=True, mode=0o700)
+    (config / "server.yaml").write_text("tls: {method: none, cert: '', key: ''}\n")
+    (config / "server.yaml").chmod(0o600)
+    row = {"id": "owned", "selection": {"model": proof.MODEL},
+           "interruptionRevision": 1, "queuedMessages": {"status": "held", "items": [{"id": "held"}]}}
+    monkeypatch.setattr(op, "owned", lambda: row)
+    monkeypatch.setattr(op, "transcript", lambda row: [{"role": "user", "content": "keep"}])
+    before = op.snapshot()
+    assert before["tlsFingerprint"] is None
+    assert not (config / "tls").exists()
+    op.ledger["baseline"] = before
+    assert op.continuity() == before
+    (config / "tls").mkdir(mode=0o700)
+    if material:
+        added = config / "tls" / material
+        added.write_text("unexpected certificate material")
+        added.chmod(0o600)
+    with pytest.raises(ValueError, match="installation identity changed"):
+        op.continuity()
+
+
 def test_stopped_host_observation_does_not_claim_authenticated_ready(value, monkeypatch):
     op = operator(value, SimpleNamespace(), monkeypatch)
     op.request["operation"] = "observe"

@@ -25,8 +25,8 @@ it then reports serviceReady:false, authenticated:false and continuity:null;
 it never fabricates a saved chat or a readiness pass. initialize is the normal
 seed operation restricted to a completed consumer installation.
 
-Install-over: real pinned install.sh in normal HOME -> ordinary HTTPS baseline
-preparation -> seed -> real Setup UI with the original host running -> observe
+Install-over: real pinned install.sh in normal HOME with its default local HTTP
+configuration unchanged -> seed -> real Setup UI with the original host running -> observe
 -> chat -> cleanup. The separate stop-baseline operation remains available for
 stopped-host cases; the running-host UI journey does not call it. Both seed operations obtain one
 real reply, Stop the chat, and queue one held input. chat verifies that history,
@@ -35,7 +35,9 @@ Stop, selection and the held input survived, then sends only its new nonce.
 seed/initialize/chat return chat.terminal, provider, model, providerRequestCount,
 completedGenerations, sessionId, inputId, generationId, nonce and assistantText.
 Provider/model come from the actual completed call's accounting. continuity
-contains saved identity, TLS, history, Stop, input and selection witnesses.
+contains saved identity, TLS material (including its absence for default HTTP),
+history, Stop, input and selection witnesses. Existing HTTPS cases retain their
+certificate proof; the helper never configures TLS for a script baseline.
 
 Interpreter lookup is from the installation, never PATH or a source checkout.
 For legacy uv, read this account's generated launch-agent ProgramArguments:
@@ -278,7 +280,8 @@ class Operator:
         row = self.owned()
         rows = self.transcript(row)
         queue = row.get("queuedMessages") or {}
-        return {"dataIdentity": data_identity(self.home), "tlsFingerprint": digest(read(self.home / "config/tls/ca.crt")),
+        return {"dataIdentity": data_identity(self.home), "tlsFingerprint": self.host.tls_fingerprint,
+            "tlsFiles": api.tls_material(self.home),
             "serverSettingsSha256": digest(read(self.home / "config/server.yaml")), "chatIds": [row["id"]],
             "inputIds": [item["id"] for item in queue.get("items", [])],
             "modelSelections": {row["id"]: row.get("selection")},
