@@ -20,8 +20,12 @@ _TLS = {"method": "ca", "cert": "config/tls/leaf.crt", "key": "config/tls/leaf.k
 
 
 def existing_network(home):
-    """Keep the existing secure origin and identity; never create or rotate it."""
+    """Keep the existing local address or HTTPS identity without changing it."""
     config = deployment.load_server_config(home, create=False)
+    if config["tls"]["method"] == "none":
+        if not deployment.config_path(home).is_file():
+            raise ValueError("Keep the existing host's connection settings before using setup.")
+        return {"mode": "retained-loopback-http", "origin": _existing_local_origin(home, config)}
     origins = [origin for origin in config["public_origins"] if origin.startswith("https://")]
     preferred = f"https://localhost:{config['port']}"
     fingerprint = tls.ca_fingerprint(home)
@@ -39,8 +43,11 @@ def _existing_local_origin(home, config):
     from .update_readiness import probe_targets
 
     try:
-        if config["tls"] != _TLS or not all(deployment.is_loopback(bind) for bind in config["bind"]):
-            raise ValueError("Local app-owned HTTPS is required")
+        secure = config["tls"] == _TLS
+        local_http = (os.name != "nt" and config["tls"] == {"method": "none", "cert": "", "key": ""}
+                      and not config["public_origins"])
+        if not (secure or local_http) or not all(deployment.is_loopback(bind) for bind in config["bind"]):
+            raise ValueError("An existing local connection is required")
         # This is the same source as CLI open when public_origins is empty.
         # No listener is started, network request sent or credential read.
         urls, _ = probe_targets(SimpleNamespace(home=home, service=SimpleNamespace(
@@ -48,12 +55,13 @@ def _existing_local_origin(home, config):
         if not urls:
             raise ValueError("No existing local address")
         origin = deployment.validate_origin(urls[0].removesuffix("/api/health"))
-        checks = tls.certificate_checks(home, {**config, "public_origins": [origin]})
-        if not all(check.get("ok") is True for check in checks):
-            raise ValueError("The existing certificate does not verify for local entry")
+        if secure:
+            checks = tls.certificate_checks(home, {**config, "public_origins": [origin]})
+            if not all(check.get("ok") is True for check in checks):
+                raise ValueError("The existing certificate does not verify for local entry")
         return origin
     except (OSError, ValueError, TypeError) as error:
-        raise ValueError("Keep this host's secure connection working before using setup. Its settings were kept.") from error
+        raise ValueError("Keep this host's connection working before using setup. Its settings were kept.") from error
 
 
 def _read(root: Path, relative: str, *, limit: int = 8192) -> bytes | None:

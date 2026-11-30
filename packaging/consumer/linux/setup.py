@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import runpy
 import shlex
 import subprocess
 import sys
+from urllib.parse import urlsplit
 
 
 def desktop_entry(launcher: Path, destination: Path):
@@ -38,6 +40,21 @@ def desktop_entry(launcher: Path, destination: Path):
 
 def browser_guidance(result):
     """Offer the local public certificate without importing trust or private keys."""
+    network = result["network"]
+    origin = network["origin"]
+    address = urlsplit(origin)
+    if network.get("mode") == "retained-loopback-http":
+        # Only the canonical retained loopback response omits CA metadata.
+        # No certificate guide or trust-store work belongs to this address.
+        if (set(network) != {"mode", "origin"} or address.scheme != "http" or not address.hostname
+                or not ipaddress.ip_address(address.hostname).is_loopback
+                or address.username is not None or address.password is not None
+                or address.path or address.query or address.fragment
+                or address.port is None or not 1 <= address.port <= 65535):
+            raise ValueError("Setup did not return the existing local address")
+        return None
+    if "mode" in network or address.scheme != "https":
+        raise ValueError("Setup did not return a supported connection address")
     root = Path(result["root"])
     folder = root / "browser-setup"
     folder.mkdir(mode=0o700, exist_ok=True)
@@ -59,7 +76,6 @@ def browser_guidance(result):
     # Fingerprint is the ordinary TLS owner's certificate fingerprint, not a
     # hash of the PEM transport formatting. The guide is created on this host.
     fingerprint = result["network"]["caFingerprint"]
-    origin = result["network"]["origin"]
     guide = folder / "index.html"
     text = ("<!doctype html><meta charset=utf-8><title>Amplifier browser setup</title>"
             "<h1>Your Amplifier host uses HTTPS</h1><p>The host is installed. This installer has not changed your computer's certificate trust.</p>"
@@ -81,10 +97,14 @@ def browser_guidance(result):
 
 def open_browser_setup(guide):
     """Show the existing local trust instructions before the HTTPS entry."""
+    return open_browser(Path(guide).as_uri())
+
+
+def open_browser(address):
     opened = subprocess.run([
         sys.executable, "-B", "-I", "-c",
         "import sys, webbrowser; sys.exit(0 if webbrowser.open(sys.argv[1]) else 1)",
-        Path(guide).as_uri()], timeout=60)
+        address], timeout=60)
     return opened.returncode == 0
 
 
@@ -146,7 +166,7 @@ def perform_setup(python, base, selected, args, destination):
                 "message": "No existing installation was found. Run without --adopt-existing to create one."}
     if kind == "script" and not args.adopt_existing:
         print("An existing Amplifier installation was found at " + str(discovered.get("home", destination)) + ".")
-        print("Setup will keep its conversations, settings, workspace and secure address.")
+        print("Setup will keep its conversations, settings, workspace and address.")
         if not sys.stdin.isatty():
             return {**discovered, "ok": False, "status": "waiting",
                     "message": "Run with --adopt-existing to confirm keeping and adopting this installation."}
@@ -212,7 +232,9 @@ def main(argv=None):
     installed = result.get("ok") is True and (result.get("status") == "ready" or (
         result.get("status") == "installed" and result.get("service", {}).get("requested") is False))
     if installed:
-        result["browserSetup"] = browser_guidance(result)
+        guidance = browser_guidance(result)
+        if guidance is not None:
+            result["browserSetup"] = guidance
         launcher = Path(result["launcher"])
         if args.windows_sign_in and result["service"].get("ready") is not True:
             result["windowsStartup"] = {"registered": False, "outcome": "not-requested"}
@@ -238,13 +260,16 @@ def main(argv=None):
                 raise ValueError("The desktop data folder must be absolute")
             result["shortcut"] = desktop_entry(launcher, data / "applications/amplifier-unified.desktop")
         if result["service"].get("ready") is True and not (args.headless or args.no_open or args.foreground or args.no_start):
-            result["browserLaunchRequested"] = open_browser_setup(result["browserSetup"]["guide"])
-            result["browserEntry"] = "setup-guide"
-        result["browserTrustVerified"] = False
+            result["browserLaunchRequested"] = (open_browser_setup(guidance["guide"]) if guidance is not None
+                                                 else open_browser(result["network"]["origin"]))
+            result["browserEntry"] = "setup-guide" if guidance is not None else "local-address"
+        if guidance is not None:
+            result["browserTrustVerified"] = False
         print("Amplifier is installed. " + ("The background host is ready." if result["service"].get("ready") else "Start it when you are ready."))
-        print("Secure address: " + result["network"]["origin"])
-        print("Browser trust is a separate operating-system step; this installer has not changed the system trust store.")
-        print("Browser setup guide: " + result["browserSetup"]["guide"])
+        print("Address: " + result["network"]["origin"])
+        if guidance is not None:
+            print("Browser trust is a separate operating-system step; this installer has not changed the system trust store.")
+            print("Browser setup guide: " + guidance["guide"])
         print("Launch again: " + shlex.quote(str(launcher)))
         if args.windows_sign_in and result["windowsStartup"].get("registered") is True:
             print("Windows sign-in startup keeps this WSL host available while you are signed in. It does not run before sign-in.")
