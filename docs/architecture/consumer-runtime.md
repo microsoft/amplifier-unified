@@ -227,7 +227,8 @@ discoverable. Retry inspects and reuses identical bytes without replacing them.
 
 Discovery pages only these bridge assets, within a fixed metadata budget, and
 checks the advertised asset inventory as well as each readiness record. It does
-not depend on the ordering of GitHub's historical release list. A missing target
+not restrict later targets to the bridge's original coverage or depend on the
+ordering of GitHub's historical release list. A missing target
 remains pending. A ready different platform
 does not make this installation eligible, and an older candidate cannot downgrade
 the installed version. If discovery cannot establish a result within its bounded

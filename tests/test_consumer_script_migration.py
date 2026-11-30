@@ -104,3 +104,59 @@ def test_api_migration_phases_bind_one_saved_chat_and_exact_versions(resource, m
     args.after_nonce = args.before_nonce
     with pytest.raises(ValueError, match="different"):
         fixture.api_requests(args, {}, account / "proof", account / "Packaged Amplifier")
+
+
+def test_script_baseline_uses_ordinary_stopped_tls_setup_before_api(tmp_path):
+    ownership = tmp_path / "ownership"
+    launcher = tmp_path / "amplifier-unified"
+    calls = []
+
+    def run(command, label, **options):
+        assert ownership.is_dir()
+        if label == "baseline-stop-for-tls":
+            assert not options.get("json_result")
+        calls.append((command, label))
+        if label == "baseline-stopped-state":
+            assert options["timeout"] == 10
+            return SimpleNamespace(stdout="MainPID=0\nActiveState=inactive\n")
+        return {"ok": True}
+
+    result = fixture.prepare_script_baseline(run, launcher, ownership)
+    assert [command[1:] for command, _ in calls if command[0] == launcher] == [
+        ["service", "stop"], ["setup-tls", "default"], ["service", "start", "--json"]]
+    assert result["emptyScriptDiscovery"] == "Not exercised"
+    assert ownership.stat().st_mode & 0o777 == 0o700
+    with pytest.raises(FileExistsError):
+        fixture.prepare_script_baseline(run, launcher, ownership)
+    assert len(calls) == 4
+
+
+def test_script_baseline_does_not_continue_after_failed_https_start(tmp_path):
+    def run(command, label, **options):
+        if label == "baseline-stopped-state":
+            return SimpleNamespace(stdout="MainPID=0\nActiveState=inactive\n")
+        return {"ok": label != "baseline-https-start"}
+
+    with pytest.raises(RuntimeError, match="did not start"):
+        fixture.prepare_script_baseline(run, tmp_path / "amplifier-unified", tmp_path / "ownership")
+
+
+def test_script_baseline_requires_confirmed_stop_before_tls_setup(tmp_path):
+    calls = []
+
+    def run(command, label, **options):
+        calls.append(label)
+        raise RuntimeError("normal stop did not complete")
+
+    with pytest.raises(RuntimeError, match="did not complete"):
+        fixture.prepare_script_baseline(run, tmp_path / "amplifier-unified", tmp_path / "ownership")
+    assert calls == ["baseline-stop-for-tls"]
+
+
+@pytest.mark.parametrize("output", ["", "ActiveState=active\nMainPID=100\n", "ActiveState=inactive\nMainPID=100\n"])
+def test_migration_requires_observed_stop_before_tls_or_state_seed(output):
+    def run(command, label, **options):
+        return SimpleNamespace(stdout=output)
+
+    with pytest.raises(RuntimeError, match="stopped state"):
+        fixture.confirm_script_stopped(run, "stopped-state")

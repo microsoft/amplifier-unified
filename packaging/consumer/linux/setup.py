@@ -79,6 +79,15 @@ def browser_guidance(result):
             "trustChanged": False, "browserVerified": False}
 
 
+def open_browser_setup(guide):
+    """Show the existing local trust instructions before the HTTPS entry."""
+    opened = subprocess.run([
+        sys.executable, "-B", "-I", "-c",
+        "import sys, webbrowser; sys.exit(0 if webbrowser.open(sys.argv[1]) else 1)",
+        Path(guide).as_uri()], timeout=60)
+    return opened.returncode == 0
+
+
 def setup_action(python, base, request):
     """Call the canonical owner once; an unconfirmed effect is never replayed."""
     request_path = base / ("setup-" + request["action"] + ".json")
@@ -229,8 +238,8 @@ def main(argv=None):
                 raise ValueError("The desktop data folder must be absolute")
             result["shortcut"] = desktop_entry(launcher, data / "applications/amplifier-unified.desktop")
         if result["service"].get("ready") is True and not (args.headless or args.no_open or args.foreground or args.no_start):
-            opened = subprocess.run([str(launcher), "open"], timeout=60)
-            result["browserLaunchRequested"] = opened.returncode == 0
+            result["browserLaunchRequested"] = open_browser_setup(result["browserSetup"]["guide"])
+            result["browserEntry"] = "setup-guide"
         result["browserTrustVerified"] = False
         print("Amplifier is installed. " + ("The background host is ready." if result["service"].get("ready") else "Start it when you are ready."))
         print("Secure address: " + result["network"]["origin"])

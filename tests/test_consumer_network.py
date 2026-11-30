@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from cryptography import x509
 
-from amplifier_web import consumer_network, deployment
+from amplifier_web import consumer_network, deployment, tls
 
 
 def snapshot(root):
@@ -88,6 +88,57 @@ def test_existing_manually_configured_host_is_untouched(tmp_path):
     with pytest.raises(ValueError, match="already has server configuration"):
         consumer_network.prepare_consumer_network(tmp_path)
     assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("bind, origin", [("127.0.0.1", "https://127.0.0.1:18462"),
+                                         ("::1", "https://[::1]:18462")])
+def test_script_local_https_adoption_keeps_normal_browser_address_and_all_files(tmp_path, bind, origin):
+    config = deployment.load_server_config(tmp_path, overrides={"port": 18462, "bind": [bind]})
+    tls.setup_local_ca(tmp_path, config)
+    before = snapshot(tmp_path)
+    assert deployment.load_server_config(tmp_path)["public_origins"] == []
+    result = consumer_network.existing_network(tmp_path)
+    assert result["origin"] == origin
+    assert result["caFingerprint"] == tls.ca_fingerprint(tmp_path)
+    assert snapshot(tmp_path) == before
+
+
+def test_existing_named_https_origin_keeps_its_selection(tmp_path):
+    config = deployment.load_server_config(tmp_path, overrides={"port": 18462})
+    config["public_origins"] = ["https://owned.example:18462"]
+    tls.setup_local_ca(tmp_path, config)
+    before = snapshot(tmp_path)
+    assert consumer_network.existing_network(tmp_path)["origin"] == "https://owned.example:18462"
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("fault", ["other-ca", "wrong-local-name", "external-certificate", "missing-leaf", "wildcard-bind"])
+def test_local_origin_inference_refuses_unknown_or_mismatched_https_without_changes(tmp_path, fault):
+    home = tmp_path / "host"
+    config = deployment.load_server_config(home, overrides={"port": 18462})
+    config = tls.setup_local_ca(home, config)
+    if fault == "other-ca":
+        other = tmp_path / "other"
+        tls.setup_local_ca(other, deployment.load_server_config(other))
+        (home / "config/tls/ca.crt").write_bytes((other / "config/tls/ca.crt").read_bytes())
+    elif fault == "wrong-local-name":
+        config["bind"] = ["127.0.0.2"]
+        deployment.save_server_config(home, config)
+    elif fault == "external-certificate":
+        for name in ("leaf.crt", "leaf.key"):
+            (home / name).write_bytes((home / "config/tls" / name).read_bytes())
+        config["tls"] = {"method": "ca", "cert": "leaf.crt", "key": "leaf.key"}
+        deployment.save_server_config(home, config)
+    elif fault == "missing-leaf":
+        (home / "config/tls/leaf.crt").unlink()
+    else:
+        # Preserve a malformed prior config too; do not invent a public origin.
+        path = deployment.config_path(home)
+        path.write_text(path.read_text().replace("127.0.0.1", "0.0.0.0"))
+    before = snapshot(home)
+    with pytest.raises(ValueError):
+        consumer_network.existing_network(home)
+    assert snapshot(home) == before
 
 
 def test_changed_consumer_network_is_not_reset(tmp_path):

@@ -25,10 +25,35 @@ def existing_network(home):
     origins = [origin for origin in config["public_origins"] if origin.startswith("https://")]
     preferred = f"https://localhost:{config['port']}"
     fingerprint = tls.ca_fingerprint(home)
-    if not origins or not fingerprint or not tls.tls_ready(home, config):
+    if not fingerprint or not tls.tls_ready(home, config):
         raise ValueError("Keep this host's secure connection working before using setup. Its settings were kept.")
+    if not origins:
+        origins = [_existing_local_origin(home, config)]
     return {"origin": preferred if preferred in origins else origins[0],
             "caFingerprint": fingerprint, "caCertificate": str(tls.tls_dir(home) / "ca.crt")}
+
+
+def _existing_local_origin(home, config):
+    """Use ordinary local browser entry without publishing another address."""
+    from types import SimpleNamespace
+    from .update_readiness import probe_targets
+
+    try:
+        if config["tls"] != _TLS or not all(deployment.is_loopback(bind) for bind in config["bind"]):
+            raise ValueError("Local app-owned HTTPS is required")
+        # This is the same source as CLI open when public_origins is empty.
+        # No listener is started, network request sent or credential read.
+        urls, _ = probe_targets(SimpleNamespace(home=home, service=SimpleNamespace(
+            server_config=config, port=config["port"])))
+        if not urls:
+            raise ValueError("No existing local address")
+        origin = deployment.validate_origin(urls[0].removesuffix("/api/health"))
+        checks = tls.certificate_checks(home, {**config, "public_origins": [origin]})
+        if not all(check.get("ok") is True for check in checks):
+            raise ValueError("The existing certificate does not verify for local entry")
+        return origin
+    except (OSError, ValueError, TypeError) as error:
+        raise ValueError("Keep this host's secure connection working before using setup. Its settings were kept.") from error
 
 
 def _read(root: Path, relative: str, *, limit: int = 8192) -> bytes | None:

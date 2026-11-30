@@ -1,6 +1,7 @@
 """Complete-payload transaction regressions; Windows transport has separate CI."""
 from contextlib import contextmanager
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -12,6 +13,52 @@ from amplifier_web import application_generations as generations, consumer_updat
 from amplifier_web import windows_consumer_payload as native
 from amplifier_web import windows_launcher_refresh as refresh, windows_service as service
 from amplifier_web.consumer_runtime import load_runtime
+
+
+@pytest.fixture
+def native_fixture():
+    path = Path(__file__).parent / 'fixtures/windows_packaged_host_native.py'
+    spec = importlib.util.spec_from_file_location('packaged_host_phase_fixture', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_only_exact_selected_prior_baseline_defers_new_connection_export(native_fixture, monkeypatch, tmp_path):
+    monkeypatch.setattr(native, 'read', lambda root: {'revision': 'a' * 40})
+    def unavailable(home):
+        raise ModuleNotFoundError('The selected old package predates consumer_connection')
+    monkeypatch.setattr(native_fixture, 'connection_export', unavailable)
+    assert native_fixture.connection_evidence(tmp_path, baseline_source='a' * 40, candidate_source='b' * 40) == {
+        'status': 'deferred-to-candidate', 'baselineSource': 'a' * 40, 'candidateSource': 'b' * 40}
+    for baseline, candidate in (('c' * 40, 'b' * 40), ('a' * 40, 'a' * 40), ('a' * 40, None)):
+        with pytest.raises(AssertionError):
+            native_fixture.connection_evidence(tmp_path, baseline_source=baseline, candidate_source=candidate)
+
+
+@pytest.mark.parametrize('expected', [None, 'b' * 40])
+def test_fresh_and_updated_candidate_require_connection_export(native_fixture, monkeypatch, tmp_path, expected):
+    monkeypatch.setattr(native, 'read', lambda root: {'revision': 'b' * 40})
+    calls = []
+    def exported(home):
+        calls.append(home)
+        return {'installationId': 'owned', 'sha256': 'd' * 64}
+    monkeypatch.setattr(native_fixture, 'connection_export', exported)
+    proof = native_fixture.connection_evidence(tmp_path, candidate_source=expected)
+    assert proof == {'status': 'passed', 'source': 'b' * 40, 'installationId': 'owned', 'sha256': 'd' * 64}
+    assert calls == [tmp_path / 'app']
+    def missing(home):
+        raise ModuleNotFoundError('consumer_connection')
+    monkeypatch.setattr(native_fixture, 'connection_export', missing)
+    with pytest.raises(ModuleNotFoundError, match='consumer_connection'):
+        native_fixture.connection_evidence(tmp_path, candidate_source=expected)
+
+
+def test_candidate_connection_proof_refuses_a_still_installed_baseline(native_fixture, monkeypatch, tmp_path):
+    monkeypatch.setattr(native, 'read', lambda root: {'revision': 'a' * 40})
+    monkeypatch.setattr(native_fixture, 'connection_export', lambda home: pytest.fail('Wrong source must not export'))
+    with pytest.raises(AssertionError):
+        native_fixture.connection_evidence(tmp_path, candidate_source='b' * 40)
 
 
 def payload(folder, version, revision):

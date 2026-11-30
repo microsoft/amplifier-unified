@@ -17,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import zipfile
@@ -52,6 +53,72 @@ def mac_setup_names(version, target):
     stem = f'amplifier-unified-setup-{version}-{target}'
     return {'archive': stem + '.zip', 'diskImage': stem + '.dmg', 'receipt': stem + '.json',
             'archiveNotary': stem + '.zip.notary.json', 'diskImageNotary': stem + '.dmg.notary.json'}
+
+
+def linux_setup_names(version, target):
+    stem = f'amplifier-unified-{version}-{target}'
+    return {'installer': stem + '.run', 'receipt': stem + '.installer.json'}
+
+
+def verify_linux_setup(paths, *, host, manifest, source, version, target):
+    """Bind the original installer to its sealed archive without running it."""
+    from package_consumer_linux import header
+    names = linux_setup_names(version, target)
+    value = load(paths['receipt'])
+    delivery = {'target': target,
+        'url': f'https://github.com/{UNIFIED}/releases/download/v{version}/amplifier-unified-{version}-{target}.zip',
+        'sha256': host['sha256'], 'manifestSha256': host['manifestSha256']}
+    selected = {'schemaVersion': 1, 'version': version, 'revision': source, 'target': target, 'delivery': delivery}
+    if (not target.startswith('linux-') or any(value.get(key) != item for key, item in selected.items())
+            or value.get('kind') != 'linux-user-installer' or value.get('installer') != names['installer']
+            or value.get('hostArchiveUnchanged') is not True
+            or not isinstance(value.get('bootstrap'), dict) or not value['bootstrap']
+            or not SOURCE.fullmatch(str(value.get('pythonSupportRevision', '')))
+            or value.get('bootstrap') != manifest['build_inputs'].get('python')
+            or value.get('pythonSupportRevision') != manifest['build_inputs'].get('python_support_revision')
+            or sha(paths['installer']) != value.get('sha256')):
+        raise ValueError('Linux installer differs from its original sealed host selection')
+    if paths['installer'].stat().st_size > MAX_ARTIFACT:
+        raise ValueError('Oversized original Linux installer')
+    with paths['installer'].open('rb') as stream:
+        prefix = bytearray()
+        while len(prefix) <= 65536:
+            line = stream.readline(65537)
+            prefix.extend(line)
+            if line == b'__AMPLIFIER_PAYLOAD__\n':
+                break
+            if not line:
+                raise ValueError('Missing original Linux installer payload')
+        else:
+            raise ValueError('Oversized original Linux installer header')
+        offset = stream.tell()
+        if bytes(prefix) != header(target, hashlib.file_digest(stream, 'sha256').hexdigest()):
+            raise ValueError('Linux installer header or embedded payload changed')
+        stream.seek(offset)
+        seen, total, bound = set(), 0, set()
+        with tarfile.open(fileobj=stream, mode='r|gz') as package:
+            for member in package:
+                name = member.name
+                path = PurePosixPath(name)
+                total += member.size
+                if (not member.isfile() or member.sparse is not None or name in seen
+                        or not name or '\\' in name or path.is_absolute() or '..' in path.parts
+                        or path.as_posix() != name or len(seen) >= 100000 or total > MAX_ARTIFACT):
+                    raise ValueError('Unsafe original Linux installer member')
+                seen.add(name)
+                if name == 'delivery.json':
+                    if member.size > MAX_JSON:
+                        raise ValueError('Oversized Linux installer selection')
+                    if json.loads(package.extractfile(member).read(), object_pairs_hook=_object) != selected:
+                        raise ValueError('Linux installer embedded selection changed')
+                    bound.add(name)
+                elif name == 'host.zip':
+                    if hashlib.file_digest(package.extractfile(member), 'sha256').hexdigest() != host['sha256']:
+                        raise ValueError('Linux installer embedded host archive changed')
+                    bound.add(name)
+        if bound != {'delivery.json', 'host.zip'}:
+            raise ValueError('Linux installer lacks its original host and selection')
+    return names
 
 
 def setup_selection(value):
@@ -453,8 +520,12 @@ def verify_delivery(dist, receipt, *, root):
         raise ValueError('Native producer evidence differs from selected update targets')
     expected = {}
     for row in rows:
+        proof = next(p for p in producers if p['target'] == row['target'])
         if row['target'] == 'windows-x86_64':
             expected.update({name: (row['target'], 'windows-setup') for name in windows_names(version)})
+        elif row['target'].startswith('linux-') and 'linuxSetup' in proof:
+            expected.update({name: (row['target'], 'linux-setup-' + key)
+                             for key, name in linux_setup_names(version, row['target']).items()})
         elif row['target'].startswith('darwin-'):
             expected.update({f'amplifier-unified-{version}-{row["target"]}.{suffix}': (row['target'], kind)
                              for suffix, kind in [('signing.json', 'mac-host-receipt'), ('notary.json', 'mac-host-notary')]})
@@ -474,6 +545,9 @@ def verify_delivery(dist, receipt, *, root):
         raise ValueError('Native update requires original signing and notarization receipts')
     for row in rows:
         proof = next(p for p in producers if p['target'] == row['target'])
+        if 'linuxSetup' in proof and (not row['target'].startswith('linux-')
+                or proof['linuxSetup'] != linux_setup_names(version, row['target'])):
+            raise ValueError('Linux installer original selection changed')
         owners = [
             ('host', UNIFIED, 'consumer-host-' + row['target'], 'consumer-host-candidates.yml'),
             ('frozen', UNIFIED, 'consumer-frozen-sources', 'consumer-host-candidates.yml')]
@@ -521,7 +595,11 @@ def verify_delivery(dist, receipt, *, root):
             verify_windows(dist, row, proof, version=version, source=source)
             continue
         if row['target'].startswith('linux-'):
-            continue  # Original archive/inventory and frozen producer inputs were verified.
+            if 'linuxSetup' in proof:
+                verify_linux_setup({key: dist / name for key, name in proof['linuxSetup'].items()},
+                    host=row, manifest=load(dist / row['manifest'], limit=MAX_MANIFEST_BYTES),
+                    source=source, version=version, target=row['target'])
+            continue  # Historical runtime-only handoffs retain their original scope.
         prefix = f'amplifier-unified-{version}-{row["target"]}'
         signed = load(dist / (prefix + '.signing.json'))
         # Reuse the same signed-host validator with only the original final assets.
@@ -712,6 +790,15 @@ def assemble(value, *, root, dist, work, github, application_proof, evidence=Non
                     or host.get('version') != value['version']):
                 raise ValueError('Linux candidate differs from the original selected application')
             host['archive'] = str(folder / 'archive' / f'amplifier-unified-{value["version"]}-{target}.zip')
+            names = linux_setup_names(value['version'], target)
+            paths = {'installer': folder / 'linux-setup' / names['installer'],
+                     'receipt': folder / 'linux-setup/linux-installer.json'}
+            manifest = load(folder / 'archive' / (Path(host['archive']).stem + '.manifest.json'), limit=MAX_MANIFEST_BYTES)
+            proof['linuxSetup'] = verify_linux_setup(paths, host=host, manifest=manifest,
+                source=value['source'], version=value['version'], target=target)
+            for key, name in names.items():
+                shutil.copyfile(paths[key], staged / name)
+                extras.append({'name': name, 'sha256': sha(staged / name), 'target': target, 'kind': 'linux-setup-' + key})
             hosts.append({k: host[k] for k in ('target', 'archive', 'sha256', 'manifestSha256')})
         else:
             signed = work / (target + '-signed')

@@ -65,6 +65,35 @@ def api_requests(args, resource, output, root):
     }
 
 
+def confirm_script_stopped(run, label):
+    result = run(["systemctl", "--user", "show", "amplifier-unified.service",
+                  "--property=ActiveState,MainPID"], label, timeout=10)
+    values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if values != {"ActiveState": "inactive", "MainPID": "0"}:
+        raise RuntimeError("The owned script service has not confirmed its stopped state")
+    return {"activeState": values["ActiveState"], "mainPid": int(values["MainPID"])}
+
+
+def prepare_script_baseline(run, launcher, ownership):
+    """Seed an existing-chat trial with ordinary local HTTPS configuration."""
+    # A brand-new script host has not created chat ownership storage yet. This
+    # explicitly owned fixture is about retaining a saved chat, not discovery
+    # of an unused script installation with missing folders.
+    ownership.mkdir(mode=0o700, parents=True, exist_ok=False)
+    # Unlike start/status, the normal stop command confirms completion by exit
+    # status and emits no JSON, even with --json.
+    run([launcher, "service", "stop"], "baseline-stop-for-tls")
+    stopped = confirm_script_stopped(run, "baseline-stopped-state")
+    run([launcher, "setup-tls", "default"], "baseline-local-tls")
+    started = run([launcher, "service", "start", "--json"], "baseline-https-start", json_result=True)
+    if started.get("ok") is not True:
+        raise RuntimeError("The ordinary script service did not start with local HTTPS")
+    return {"kind": "seeded-existing-chat", "ownership": str(ownership),
+            "stoppedBeforeTls": stopped,
+            "tls": "Explicit setup-tls default while stopped; ordinary service start",
+            "emptyScriptDiscovery": "Not exercised"}
+
+
 async def retained_state(resource, identity_file, *, seed):
     guarded(resource)
     home, shared, workspace = environment()
@@ -171,12 +200,15 @@ def main(args):
         run([args.private_python, "-B", "-I", "-c", code], "baseline-port")
         launcher = Path.home() / ".local/bin/amplifier-unified"
         run(["bash", args.legacy_script, "--version", args.legacy_version, "--no-open", "--anonymous"], "actual-script-install", timeout=1200)
+        report["baselinePreparation"] = prepare_script_baseline(
+            run, launcher, Path(os.environ["AMPLIFIER_SESSION_STATE_HOME"]))
         report["scriptHealth"] = run([launcher, "service", "status", "--json", "--wait", "30"], "script-health", json_result=True)
         assert report["scriptHealth"]["ok"] is True
         legacy_python = launcher.resolve().parent / "python"
         if api:
             report["apiBefore"] = model("api-before")
-        run([launcher, "service", "stop", "--json"], "script-normal-stop", json_result=True)
+        run([launcher, "service", "stop"], "script-normal-stop")
+        report["stoppedBeforeMigration"] = confirm_script_stopped(run, "script-stopped-state")
         before = state(legacy_python, "retained-before", seed=True)
         assert before["state"]["interruptionRevision"] > 0
         assert before["state"]["queuedMessages"]["status"] == "held"
@@ -188,7 +220,7 @@ def main(args):
         assert migrated["ok"] is True and migrated["kind"] == "script" and migrated["status"] == "installed"
         assert migrated["home"] == str(home) and migrated["service"]["ready"] is False
         assert migrated["service"]["requested"] is False
-        assert migrated["network"]["origin"] == f"https://localhost:{args.port}"
+        assert migrated["network"]["origin"] == report["scriptHealth"]["url"]
         assert not (root / "app").exists()
         report["migration"] = migrated
         after = state(args.private_python, "retained-after")

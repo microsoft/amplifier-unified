@@ -122,18 +122,25 @@ class Proof:
 
     def health(self):
         from amplifier_web.auth import data_identity
-        health = self.host.http("GET", "/api/health")
-        if (health.get("ok") is not True or health.get("app") != "amplifier-unified"
-                or health.get("version") != self.value["expectedVersion"]
-                or health.get("revision") != self.value["expectedRevision"]
-                or health.get("dataIdentity") != data_identity(self.home)):
-            raise ValueError("The authenticated app is not the selected installation.")
-        updates = self.host.http("GET", "/api/state").get("updates") or {}
-        if (any(updates.get(key) for key in ("pendingApp", "pendingRestart", "pendingRelease"))
-                or updates.get("phase") in {"checking", "staging", "installing", "activating", "restarting"}
-                or (updates.get("drain") or {}).get("phase") in {"waiting", "draining", "replacing"}):
-            raise ValueError("Observe again after the ordinary update has settled.")
-        return {key: health.get(key) for key in ("version", "revision", "instanceId", "dataIdentity")}
+        deadline = time.monotonic() + 180
+        while True:
+            health = self.host.http("GET", "/api/health")
+            if (health.get("ok") is not True or health.get("app") != "amplifier-unified"
+                    or health.get("version") != self.value["expectedVersion"]
+                    or health.get("revision") != self.value["expectedRevision"]
+                    or health.get("dataIdentity") != data_identity(self.home)):
+                raise ValueError("The authenticated app is not the selected installation.")
+            updates = self.host.http("GET", "/api/state").get("updates") or {}
+            busy = (any(updates.get(key) for key in ("pendingApp", "pendingRestart", "pendingRelease"))
+                    or updates.get("phase") in {"checking", "staging", "installing", "activating", "restarting"}
+                    or (updates.get("drain") or {}).get("phase") in {"waiting", "draining", "replacing"})
+            if not busy:
+                return {key: health.get(key) for key in ("version", "revision", "instanceId", "dataIdentity")}
+            # Saving the first provider can start ordinary maintenance. Observe
+            # that transition without another action or any uncertain replay.
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Ordinary maintenance has not settled; inspect its saved state before continuing.")
+            time.sleep(1)
 
     def action(self, step, name, args):
         identity = "consumer-linux-" + self.ledger["case"] + "-" + step
