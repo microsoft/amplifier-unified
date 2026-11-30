@@ -504,9 +504,17 @@ def test_existing_scenario_commands_environments_and_distinct_modes_are_preserve
     recovery_ids = {row['id'] for row in recovery_additions}
     assert [row for row in rows if row['id'] in recovery_ids] == recovery_additions
     original = [row for row in historical_rows if row['id'] not in additions and row['id'] not in recovery_ids]
-    assert len(original) == 65 and len(historical_rows) == 132
-    # Preserve the preceding total after validating all exact additive owners.
-    assert len([row for row in rows if row['id'] not in navigation_ids | sidebar_ids | client_addition_ids | lifecycle_ids | {'context-inspector-layout', 'delivery-warning', 'legacy-outbox-notice', 'delivery-reconciliation', 'delivery-new-chat', 'navigation-waiting', 'canvas-versions', 'question-resume'}]) == 138
+    # The 2026-11-29 controller retirement removes this active journey. Insert
+    # its exact old row only into the historical hash comparison below; it is
+    # never registered, executed, or counted as passed by the current plan.
+    assert 'desktop-readiness' not in {row['id'] for row in rows}
+    assert not (ROOT / 'tests/web/desktop-readiness-browser.mjs').exists()
+    position = next(i for i, row in enumerate(original) if row['id'] == 'surface-context') + 1
+    original.insert(position, {'id': 'desktop-readiness',
+                              'command': ['node', 'tests/desktop-readiness-browser.mjs']})
+    assert len(original) == 65 and len(historical_rows) == 131
+    # Preserve independent active coverage after that one explicit retirement.
+    assert len([row for row in rows if row['id'] not in navigation_ids | sidebar_ids | client_addition_ids | lifecycle_ids | {'context-inspector-layout', 'delivery-warning', 'legacy-outbox-notice', 'delivery-reconciliation', 'delivery-new-chat', 'navigation-waiting', 'canvas-versions', 'question-resume'}]) == 137
     # Existing scenarios retain their commands; only evidence ownership changes.
     evidence = {
         'bundle': {'AMPLIFIER_BUNDLE_SCREENSHOT': '{root}/output/browser-checks/bundle-mobile.png'},
@@ -4450,7 +4458,10 @@ def test_layout_pass2_assembly_retains_prior_order_and_binds_all_four_selected_o
         voice-work-message external-multiparty shared-room
     '''.split()
     assert len(preceding_order) == len(set(preceding_order)) == 165
-    assert [name for name in host['scenarioOrder'] if name not in new_ids | changelog_ids | activity_ids | context_ids | later_ids | {'external-approval', 'attachment-preview'}] == preceding_order
+    active_preceding_order = [name for name in preceding_order if name != 'desktop-readiness']
+    assert len(active_preceding_order) == 164
+    assert 'desktop-readiness' not in host['scenarioOrder']
+    assert [name for name in host['scenarioOrder'] if name not in new_ids | changelog_ids | activity_ids | context_ids | later_ids | {'external-approval', 'attachment-preview'}] == active_preceding_order
     # Preserve the prior spacing/hierarchy placements independently of where the
     # newly validated draft-focus journey is inserted into the host order.
     before_focus = [name for name in host['scenarioOrder'] if name not in changelog_ids | activity_ids | context_ids | later_ids | {'settings-draft-focus', 'external-approval', 'attachment-preview'}]
@@ -4458,7 +4469,7 @@ def test_layout_pass2_assembly_retains_prior_order_and_binds_all_four_selected_o
                         before_focus.index('delivery-warning')] == ['settings-action-spacing']
     assert before_focus[-2:] == ['shared-room', 'work-hierarchy']
     assert [row['id'] for row in plan['scenarios']] == host['scenarioOrder']
-    assert len(plan['scenarios']) == len(host['scenarioOrder']) == 165 + len(new_ids) + 2 + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(later_ids) == 170 + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(later_ids)
+    assert len(plan['scenarios']) == len(host['scenarioOrder']) == 164 + len(new_ids) + 2 + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(later_ids) == 169 + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(later_ids)
     assert proof['registrySha256'] == {'unified': runner.digest(host_path), 'client': runner.digest(client_path)}
     assert proof['clientSelectionSha256'] == runner.digest(ROOT / 'components/web-client.source.json')
     assert not identities & {row['id'] for row in coverage_plan()['scenarios']}
@@ -4669,3 +4680,19 @@ def attachment_preview_browser_addition(rows, readiness_scripts=()):
     assert owners == [expected], 'attachment-preview: expected one exact client owner'
     assert coverage_paths(script) not in readiness_scripts, 'attachment-preview: duplicate readiness owner'
     return {expected['id']}
+
+
+def test_amplifier_reach_crosswalk_preserves_frozen_ux_and_updates_current_scope():
+    inventory = json.loads((ROOT / 'tests/web/standard-ux-inventory.json').read_text())
+    assert inventory['status'] == 'frozen-v1'
+    policy = json.loads((ROOT / 'tests/web/standard-ux-completion-policy.json').read_text())
+    screen, = [row for row in policy['scopeDispositions'] if row['workflow'] == 'voice.screen']
+    assert screen['disposition'] == 'ordinary-composer-view-only-sharing'
+    ledger = json.loads((ROOT / 'tests/web/standard-ux-inventory-deltas.json').read_text())
+    delta, = [row for row in ledger['changes'] if row['id'] == 'delta.amplifier-reach-computers']
+    assert delta['retiredBrowserScenarios'] == ['desktop-readiness']
+    assert {row['id'] for row in delta['workflowsAdded']} == {
+        'computers.select', 'computers.work', 'computers.setup'}
+    assert delta['preservedWorkflowOutcomes'] == {'voice.screen': [0, 1, 2, 3]}
+    assert source_test('tests/computers-host-browser.mjs').is_file()
+    assert source_test('tests/computers.test.mjs').is_file()

@@ -2960,6 +2960,116 @@
       "qualification": "docs/workspaces/contracts/execution.v2-candidate.md#cooperative-resource-reservations--2026-10-13",
       "evidenceOwners": ["tests/test_resource_reservations.py", "tests/web/resource-reservations-browser.mjs"],
       "limits": ["Retired is not passed. Frozen baselines, counts and historical evidence are unchanged.", "Real inventory, allocations, machine/native admission and physical cleanup retain their separate guards."]
+    },
+    {
+      "id": "delta.amplifier-reach-computers",
+      "date": "2026-11-29",
+      "reason": "Replace duplicate native/browser controllers and readiness/model setup with a conversation Computer picker and the standalone Amplifier Reach public caller. Keep no-install sharing explicitly view only.",
+      "clientSource": {
+        "repository": "https://github.com/microsoft/amplifier-client-web",
+        "revision": "deea1466dfce1664b0fea3377885319bbaf4c5e8"
+      },
+      "retiredBrowserScenarios": [
+        "desktop-readiness"
+      ],
+      "removedControls": [
+        "Desktop readiness",
+        "UI-use controller setup",
+        "UI-use decision-model settings",
+        "Application fifteen-minute screen-sharing renewal"
+      ],
+      "preservedWorkflowOutcomes": {
+        "voice.screen": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "workflowsAdded": [
+        {
+          "id": "computers.select",
+          "title": "Choose a computer and optional exact window or tab",
+          "entryPath": [
+            "Chat composer",
+            "Computer"
+          ],
+          "expectedResults": [
+            "Ready, offline and setup-needed states are explicit; listing does not capture content.",
+            "The complete observed target belongs to this conversation and survives switching between chats.",
+            "Selecting a device is sufficient; target selection is optional until a target-specific operation."
+          ],
+          "existingTests": [
+            {
+              "path": "https://github.com/microsoft/amplifier-client-web/blob/deea1466dfce1664b0fea3377885319bbaf4c5e8/tests/computers.test.mjs",
+              "relation": "Component state, late-result and mutation fencing"
+            },
+            {
+              "path": "https://github.com/microsoft/amplifier-client-web/blob/deea1466dfce1664b0fea3377885319bbaf4c5e8/tests/computers-host-browser.mjs",
+              "relation": "Actual Unified HTTP/AHP and SDK MCP with synthetic device"
+            }
+          ]
+        },
+        {
+          "id": "computers.work",
+          "title": "Observe activity, optionally preview, and interrupt current work",
+          "entryPath": [
+            "Chat composer",
+            "Computer activity"
+          ],
+          "expectedResults": [
+            "View is explicit and displays separately typed MCP image content for the selected target.",
+            "Interrupt reaches the active conversation attempt independently of pending work.",
+            "Fresh observation and new work proceed without a persistent Stop or Resume gate.",
+            "New foreground/window identity comes from the public caller, never a window-title guess."
+          ],
+          "existingTests": [
+            {
+              "path": "https://github.com/microsoft/amplifier-client-web/blob/deea1466dfce1664b0fea3377885319bbaf4c5e8/tests/computers-host-browser.mjs",
+              "relation": "Independent concurrent Interrupt and typed preview at real host/MCP boundary"
+            },
+            {
+              "path": "tests/test_computers.py",
+              "relation": "Conversation ownership, concurrent activity, typed model images and cancellation"
+            }
+          ]
+        },
+        {
+          "id": "computers.setup",
+          "title": "Reuse or configure Amplifier Reach without duplicate settings",
+          "entryPath": [
+            "Settings",
+            "Computers"
+          ],
+          "expectedResults": [
+            "A saved connection reconnects without unnecessary new pairing.",
+            "Setup and management hand off to Amplifier Reach instead of embedding another permission/model UI.",
+            "A helper-local URL is never opened as the remote viewing browser’s localhost or leaked to a model transcript."
+          ],
+          "existingTests": [
+            {
+              "path": "https://github.com/microsoft/amplifier-client-web/blob/deea1466dfce1664b0fea3377885319bbaf4c5e8/tests/computers-host-browser.mjs",
+              "relation": "Saved reconnect and remote-viewer handoff boundary"
+            },
+            {
+              "path": "tests/test_computers.py",
+              "relation": "Strict caller readiness and local-only handoff refusal"
+            }
+          ]
+        }
+      ],
+      "sourceRefs": [
+        "contracts/computers.v1.md",
+        "amplifier_web/computers.py",
+        "amplifier_web/computer_result.py",
+        "https://github.com/microsoft/amplifier-client-web/blob/deea1466dfce1664b0fea3377885319bbaf4c5e8/src/computers.jsx",
+        "https://github.com/microsoft/amplifier-client-web/blob/deea1466dfce1664b0fea3377885319bbaf4c5e8/src/voice-visual.jsx"
+      ],
+      "limits": [
+        "Frozen inventory/control counts, paths, hashes and historical evidence remain unchanged. Retirement is not a pass of removed workflows.",
+        "Current component and real Unified HTTP/MCP fixtures use a synthetic conversation runtime; synthetic media is not a native OS sharing-permission check.",
+        "Installed device, provider and packaged selected-client acceptance retain their own exact identities and evidence. This crosswalk is not itself an execution result."
+      ]
     }
   ]
 }
