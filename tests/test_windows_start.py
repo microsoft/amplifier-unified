@@ -392,11 +392,19 @@ def test_setups_entries_wait_for_an_uninstall_and_are_not_added_for_the_installa
     the entries again, for an installation that was deleted a moment later.
     """
     from amplifier_web import windows_consumer_shell
-    from amplifier_web.windows_files import address
+    from amplifier_web.windows_files import address, directory
+    from amplifier_web.deployment import write_private
     root = address(tmp_path / "installation")
-    root.mkdir()
+    if os.name == "nt":
+        # The retained-path reader uses real private files too. An ordinary
+        # mkdir on the elevated runner belongs to Administrators, unlike setup.
+        with directory(root, owned_root=root, create=True):
+            pass
+    else:
+        root.mkdir(mode=0o700)
+        monkeypatch.setattr(consumer.locations, "raw", lambda folder, name: (folder / name).read_bytes())
     record = root / consumer.RECEIPT
-    record.write_text("{}")
+    write_private(record, "{}", owned_root=root)
 
     def installation(folder):
         json.loads(record.read_text())  # The launcher's record: gone when the uninstall deleted it.
@@ -424,7 +432,8 @@ def test_setups_entries_wait_for_an_uninstall_and_are_not_added_for_the_installa
     assert added == []  # No Start-menu or Apps-list entry for the deleted installation.
     assert times["answered"] >= times["deleted"]  # Setup's step waited for the uninstall.
     # With no uninstall at work, and the records whole, the entries are added.
-    record.write_text("{}")
+    write_private(record, "{}", owned_root=root)
+    assert consumer.locations.home(root) == root / "app"
     assert consumer.integrate(root) == {"shortcuts": 4} and added == [(root, "1.0.0")]
 
 
