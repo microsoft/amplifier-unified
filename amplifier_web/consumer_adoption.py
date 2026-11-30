@@ -29,6 +29,10 @@ def _hash(value):
 validate_identity = setup.adoption_identity
 
 
+class PauseRefused(ValueError):
+    """Pre-effect refusal: no service stop or registration change was attempted."""
+
+
 def _directory(value):
     path = setup._root(value)
     info = path.stat()
@@ -60,7 +64,8 @@ def _record(db, kind, identity):
     return value
 
 
-def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_reader=None):
+def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_reader=None,
+              allow_idle_workers=False):
     from .update_blockers import working_sessions
     from .generation_leases import references
     from .session_projection import hydrate
@@ -82,7 +87,8 @@ def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_
         sessions = state["sessions"]
         updates = _record(db, "global", "updates")
         settings = _record(db, "global", "settings")
-        if (working_sessions(SimpleNamespace(state=state)) or lease_reader(home)
+        live_leases = lease_reader(home)
+        if (working_sessions(SimpleNamespace(state=state)) or (live_leases and not allow_idle_workers)
                 or any((row.get("collaborationGeneration") or {}).get("terminal") is False for row in sessions)):
             raise ValueError("Wait for existing work and its workers to finish before using this setup.")
         if (any(updates.get(key) for key in ("pendingApp", "pendingRestart", "pendingReplacement",
@@ -164,7 +170,7 @@ async def prepare_existing(archive, destination, *, home, shared, ownership, wor
         raise ValueError("Keep the packaged application outside the existing data folders.")
     if os.path.lexists(home / setup.BINDING):
         raise ValueError("This host already has an installation owner; use its normal updater.")
-    snapshot = _snapshot(home, locations=locations)
+    snapshot = _snapshot(home, locations=locations, allow_idle_workers=True)
     path, original_service = services.registration(home)
     original_pointer = (home / "updates/application-active.json")
     saved_pointer = original_pointer.read_bytes() if original_pointer.exists() else None
@@ -195,7 +201,8 @@ async def prepare_existing(archive, destination, *, home, shared, ownership, wor
         if outcome.get("status") != "ready":
             raise ValueError("The retained conversation runtime could not reopen offline; the old host was kept.")
     receipt.update(retainedWorker=retained, retainedWorkerResult=outcome)
-    if (_snapshot(home, locations=locations) != snapshot or services.registration(home) != (path, original_service)
+    if (_snapshot(home, locations=locations, allow_idle_workers=True) != snapshot
+            or services.registration(home) != (path, original_service)
             or (original_pointer.read_bytes() if original_pointer.exists() else None) != saved_pointer):
         raise ValueError("The existing installation changed during preparation; nothing was replaced.")
     backup = root / "adoption-backup"
@@ -228,7 +235,7 @@ async def prepare_existing(archive, destination, *, home, shared, ownership, wor
             if _hash(raw) != checksum:
                 raise ValueError("Shared settings changed while their backup was saved.")
             write_file(target_path, raw, mode=0o600)
-    if _snapshot(home, locations=locations) != snapshot:
+    if _snapshot(home, locations=locations, allow_idle_workers=True) != snapshot:
         raise ValueError("Existing work changed while its backup was saved; nothing was replaced.")
     value["adoption"]["phase"] = "prepared"
     setup._write(root / setup.RECORD, value)
@@ -246,6 +253,81 @@ def _saved(root, value):
             or (_hash(original_pointer) if original_pointer is not None else None) != receipt["pointerSha256"]):
         raise ValueError("The saved installation proof changed; preserve it for recovery.")
     return original_service, original_pointer
+
+
+async def pause_existing(root):
+    """Stop an unchanged idle host once, through its existing service owner.
+
+    The durable request precedes the service call. A lost result is never a
+    reason to repeat that call, even when a later observation looks stopped.
+    """
+    root = setup._root(root)
+    with FileLock(root / ".consumer-install.lock", timeout=0, mode=0o600):
+        value = setup._read(root / setup.RECORD)
+        receipt = value.get("adoption", {})
+        if value.get("phase") != "prepared" or receipt.get("phase") != "prepared":
+            raise RuntimeError("Setup already requested a service change; observe its result before recovery.")
+        try:
+            original_service, pointer = _saved(root, value)
+            locations = setup.paths(root, value)
+            home = locations["home"]
+
+            def unchanged(*, allow_idle_workers, service):
+                validate_identity(root, value)
+                if (generations.bootstrap_identity(receipt["bootstrap"]["prefix"]) != receipt["bootstrap"]
+                        or services.registration(home) != (Path(receipt["servicePath"]), service)
+                        or os.path.lexists(home / setup.BINDING)):
+                    raise ValueError("The original launcher, service or data binding changed; it was kept.")
+                current_pointer = home / "updates/application-active.json"
+                if (current_pointer.read_bytes() if current_pointer.exists() else None) != pointer:
+                    raise ValueError("The existing application selection changed; it was kept.")
+                if _snapshot(home, locations=locations, allow_idle_workers=allow_idle_workers) != receipt["snapshot"]:
+                    raise ValueError("Work, Stop or settings changed; the existing installation was kept.")
+
+            unchanged(allow_idle_workers=True, service=original_service)
+            state = installation_health.service_state(home)
+            if state == "stopped":
+                with _stopped(value):
+                    unchanged(allow_idle_workers=False, service=original_service)
+                return {"stopped": True, "home": str(home), "stopRequested": False}
+            if state != "running":
+                raise ValueError("The existing service is not steadily running or stopped; observe it before setup.")
+            path, original, expected_service = services.shutdown_registration(
+                home, expected_registration_sha256=receipt["serviceSha256"])
+            if (path, original) != (Path(receipt["servicePath"]), original_service):
+                raise ValueError("The service changed before its stop; it was kept.")
+            unchanged(allow_idle_workers=True, service=original_service)
+        except Exception as error:
+            raise PauseRefused(str(error)) from error
+
+        receipt["phase"] = "stop-requested"
+        receipt["shutdownServiceSha256"] = _hash(expected_service)
+        setup._write(root / setup.RECORD, value)
+        try:
+            await asyncio.to_thread(services.command, "stop", home,
+                                   expected_registration_sha256=receipt["serviceSha256"])
+            if installation_health.service_state(home) != "stopped":
+                raise RuntimeError("The normal service stop is not confirmed; it will not be repeated.")
+            with _stopped(value):
+                unchanged(allow_idle_workers=False, service=expected_service)
+                if expected_service != original_service:
+                    # The normal Linux owner can add only KillMode=mixed. Keep
+                    # both receipts, so rollback does not undo its safe policy.
+                    from .deployment import write_file
+                    backup = root / "adoption-backup"
+                    write_file(backup / "service-before-stop", original_service, mode=0o600)
+                    write_file(backup / "service", expected_service, mode=0o600)
+                    identity = setup._read(backup / "identity.json")
+                    identity["serviceSha256"] = receipt["serviceSha256"] = _hash(expected_service)
+                    setup._write(backup / "identity.json", identity)
+                    receipt["identitySha256"] = _hash((backup / "identity.json").read_bytes())
+                receipt["phase"] = "prepared"
+                setup._write(root / setup.RECORD, value)
+        except BaseException:
+            receipt["phase"] = "stop-unknown"
+            setup._write(root / setup.RECORD, value)
+            raise
+    return {"stopped": True, "home": str(home), "stopRequested": True}
 
 
 async def activate_existing(root, *, startup=True):

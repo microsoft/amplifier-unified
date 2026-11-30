@@ -492,12 +492,50 @@ def managed_restart_command() -> tuple[str, ...]:
     return ("systemctl", "--user", "--no-block", "restart", UNIT_NAME)
 
 
-def command(name: str, data_dir: Path | None = None) -> None:
+def shutdown_registration(data_dir: Path, *, expected_registration_sha256: str):
+    """Read the exact registration and the sole normal-stop adjustment allowed.
+
+    This is a preflight, not a service mutation. Custom shutdown policies stay
+    with their original owner; setup must not guess how they stop workers.
+    """
+    path, original = registration(data_dir)
+    _expected_registration(original, expected_registration_sha256)
+    if sys.platform == "darwin":
+        return path, original, original
+    content = original.decode("utf-8")
+    if sys.platform != "linux" or not _generated_unit_matches(content, data_dir):
+        raise ValueError("The existing service needs its normal owner before setup can stop it.")
+    section, header, policies = "", None, []
+    lines = content.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        value = line.strip()
+        if value.startswith("[") and value.endswith("]"):
+            section = value
+            if section == "[Service]":
+                header = index
+        elif section == "[Service]" and value.partition("=")[0].strip() == "KillMode":
+            policies.append(value.partition("=")[2].strip())
+        elif section == "[Service]" and value.partition("=")[0].strip() in {"ExecStop", "ExecStopPost", "KillSignal"}:
+            raise ValueError("The existing service has a custom shutdown policy; its owner must stop it.")
+    if policies == ["mixed"]:
+        return path, original, original
+    if policies or header is None or "\r" in content:
+        raise ValueError("The existing service has a custom shutdown policy; its owner must stop it.")
+    lines[header] = lines[header].rstrip("\n") + "\nKillMode=mixed\n"
+    return path, original, "".join(lines).encode("utf-8")
+
+
+def command(name: str, data_dir: Path | None = None, *, expected_registration_sha256: str | None = None) -> None:
+    checked = None
+    if expected_registration_sha256 is not None:
+        if name != "stop" or data_dir is None or sys.platform not in {"linux", "darwin"}:
+            raise ValueError("An exact registration stop requires its original POSIX data folder.")
+        checked = shutdown_registration(data_dir, expected_registration_sha256=expected_registration_sha256)
     if sys.platform == "win32":
         from . import windows_service
         return windows_service.command(name, data_dir)
     if sys.platform == "darwin":
-        if not managed_launchd():
+        if not (managed_launchd(data_dir) if data_dir is not None else managed_launchd()):
             raise RuntimeError("Amplifier Unified's generated launch agent is not installed.")
         uid = os.getuid()
         if name == "start":
@@ -508,6 +546,8 @@ def command(name: str, data_dir: Path | None = None) -> None:
             else:
                 _launchd_bootstrap(uid)
         elif name == "stop":
+            if checked is not None and registration(data_dir) != checked[:2]:
+                raise ValueError("The service changed before its stop; it was kept.")
             _launchd_bootout(uid)
         elif name == "restart":
             _launchd_bootout(uid)
@@ -522,10 +562,12 @@ def command(name: str, data_dir: Path | None = None) -> None:
         else:
             raise ValueError(f"Unknown service command: {name}")
         return
-    if not managed_unit():
+    if not (managed_unit(data_dir) if data_dir is not None else managed_unit()):
         raise RuntimeError("Amplifier Unified's generated service is not installed.")
     if name in {"start", "stop", "restart"}:
         prepare_managed_shutdown(data_dir)
+    if checked is not None and registration(data_dir) != (checked[0], checked[2]):
+        raise ValueError("The service changed while preparing its stop; no stop was issued.")
     if name == "start":
         _systemctl("start", UNIT_NAME)
     elif name == "stop":
