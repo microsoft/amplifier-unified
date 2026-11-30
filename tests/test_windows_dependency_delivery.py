@@ -152,3 +152,39 @@ def test_guard_flush_failure_restores_original_bytes(tmp_path, monkeypatch):
         delivery.package_guard(tmp_path)
     assert path.read_bytes() == original
     assert json.loads((tmp_path / 'package-domain-cleanup.json').read_text())['restored'] is True
+
+
+def test_actual_update_probe_frame_is_parsed(tmp_path, monkeypatch):
+    import subprocess
+    from amplifier_web.update_diagnostics import PROBE_PREFIX
+    facts = {'ok': True, 'version': '0.137.1', 'stage': 'complete', 'workerImportsAvailable': True}
+    raw = ('startup diagnostic\n' + PROBE_PREFIX + json.dumps(facts) + '\n').encode()
+    # Generate the actual protocol frame through a real subprocess, then
+    # exercise the same retained-response/parser seam as the native candidate.
+    process = subprocess.run([sys.executable, '-c', 'import sys;sys.stdout.buffer.write(' + repr(raw) + ')'], capture_output=True, check=True)
+    calls = []
+    def probe(command, **kwargs):
+        calls.append(command)
+        return process
+    monkeypatch.setattr(delivery.subprocess, 'run', probe)
+    assert delivery.probe_candidate(Path('candidate-python'), tmp_path, version='0.137.1', env={}) == facts
+    assert calls[0][-1] == 'from amplifier_web.app_updates import PROBE;exec(PROBE)'
+    assert json.loads((tmp_path/'ordinary-app-capabilities-raw.json').read_text())['stdout'] == raw.decode()
+
+
+@pytest.mark.parametrize('raw,code', [
+    (b'AMPLIFIER_UPDATE_PROBE={"ok":false,"version":"0.137.1","stage":"assets"}\n', 1),
+    (b'{"ok":true,"version":"0.137.1"}\n', 0),
+    (b'AMPLIFIER_UPDATE_PROBE={"ok":true,"version":"0.137.0"}\n', 0),
+    (b'AMPLIFIER_UPDATE_PROBE={"ok":false,"version":"0.137.1"}\n', 0),
+    (b'x' * 65537, 0),
+])
+def test_bad_or_missing_probe_frame_refuses_and_retains_original(tmp_path, monkeypatch, raw, code):
+    monkeypatch.setattr(delivery.subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout=raw, stderr=b'bounded failure', returncode=code))
+    with pytest.raises(ValueError):
+        delivery.probe_candidate(Path('candidate-python'), tmp_path, version='0.137.1', env={})
+    evidence = json.loads((tmp_path/'ordinary-app-capabilities-raw.json').read_text())
+    assert evidence['stdoutBytes'] == len(raw)
+    assert len(evidence['stdout']) <= 65536
+    assert evidence['exitCode'] == code
+    assert evidence['truncated'] == (len(raw) > 65536)

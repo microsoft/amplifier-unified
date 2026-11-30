@@ -215,6 +215,38 @@ def verify_inputs(folder, inventory):
         raise ValueError('Dependency delivery bytes differ from their inventory')
 
 
+def capability_record(output, expected_version):
+    """Read the normal updater's framed protocol, never assume bare JSON."""
+    from amplifier_web.update_diagnostics import probe_record
+    if len(output) > 64 * 1024:
+        raise ValueError('Candidate capability output exceeds its bound')
+    report = probe_record(output)
+    if not report or report.get('ok') is not True or report.get('version') != expected_version:
+        raise ValueError('The exact app failed its ordinary candidate capability probe')
+    return report
+
+
+def probe_candidate(python, output, *, version, env):
+    """Retain bounded original response even when the probe or parsing fails."""
+    command = [str(python), '-B', '-I', '-c',
+               'from amplifier_web.app_updates import PROBE;exec(PROBE)']
+    try:
+        result = subprocess.run(command, env=env, capture_output=True, timeout=120)
+        stdout, stderr, code = result.stdout, result.stderr, result.returncode
+    except subprocess.TimeoutExpired as error:
+        stdout, stderr, code = error.stdout or b'', error.stderr or b'', None
+    save(output / 'ordinary-app-capabilities-raw.json', {
+        'exitCode': code, 'timedOut': code is None,
+        'stdoutBytes': len(stdout), 'stdoutSha256': hashlib.sha256(stdout).hexdigest(),
+        'stderrBytes': len(stderr), 'stderrSha256': hashlib.sha256(stderr).hexdigest(),
+        'stdout': stdout[:65536].decode('utf-8', errors='replace'),
+        'stderr': stderr[:65536].decode('utf-8', errors='replace'),
+        'truncated': len(stdout) > 65536 or len(stderr) > 65536})
+    if code != 0:
+        raise ValueError('The exact app capability process did not succeed')
+    return capability_record(stdout, version)
+
+
 def installed_components(rows, expected):
     found = {}
     for row in rows:
@@ -270,6 +302,7 @@ def build(args):
         shutil.copyfile(inputs / name, delivery / name)
     shutil.copyfile(output / 'frozen-sources.json', delivery / 'frozen-sources.json')
     locked_backend_wheels(uv, inputs, output, wheel.path, env)
+    shutil.copyfile(project / 'pyproject.toml', delivery / 'worker-project.toml')
     inventory = {p.relative_to(delivery).as_posix(): digest(p) for p in delivery.rglob('*') if p.is_file()}
     guard = counter = None
     try:
@@ -302,10 +335,7 @@ print(json.dumps(out))''' % (PACKAGES,)
         candidate_python = fresh / 'tools/amplifier-unified/Scripts/python.exe'
         # Run this candidate's own normal capability probe, not the producer
         # checkout's app code or the outgoing host's historical probe.
-        capability = json.loads(run([candidate_python, '-B', '-I', '-c',
-            'from amplifier_web.app_updates import PROBE;exec(PROBE)'], env=test_env, capture=True))
-        if capability.get('ok') is not True or capability.get('version') != args.version:
-            raise ValueError('The exact app failed its ordinary candidate capability probe')
+        capability = probe_candidate(candidate_python, output, version=args.version, env=test_env)
         save(output / 'ordinary-app-capabilities.json', capability)
         stamp = json.loads(run([candidate_python, '-B', '-I', '-c',
             'import amplifier_web,json;from pathlib import Path;print((Path(amplifier_web.__file__).parent/"release-source.json").read_text())'],
@@ -322,7 +352,7 @@ print(json.dumps(out))''' % (PACKAGES,)
         test_env['UV_PROJECT_ENVIRONMENT'] = str(fresh / 'worker')
         worker_project = fresh / 'worker-project'
         worker_project.mkdir()
-        shutil.copyfile(project / 'pyproject.toml', worker_project / 'pyproject.toml')
+        shutil.copyfile(delivery / 'worker-project.toml', worker_project / 'pyproject.toml')
         run([uv, 'lock', '--project', worker_project, '--python', sys.executable], env=test_env)
         run([uv, 'sync', '--locked', '--no-dev', '--no-install-project', '--no-editable',
              '--project', worker_project, '--python', sys.executable], env=test_env)
