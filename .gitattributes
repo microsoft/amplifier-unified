@@ -15,6 +15,7 @@
 /tests/web/** source-context=tests
 /amplifier_web/status_protocol/** source-context=generated linguist-vendored=true linguist-generated=true -text
 /components/status-emitter.source.json source-context=configuration
+/components/reach.source.json source-context=configuration
 /scripts/**/tests/** source-context=tests
 /components/recall.source.json source-context=configuration
 /components/recall-delivery/** source-context=generated linguist-vendored=true linguist-generated=true -text

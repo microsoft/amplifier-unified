@@ -247,41 +247,6 @@ def tool_effects(root):
     return rows
 
 
-TRIAL_TOOL_MESSAGES = {
-    "work_precondition": "Current Work requirements or host execution scope are unavailable.",
-    "work_timeout": "The host execution check timed out before it completed.",
-    "work_connection": "The host execution check lost its connection before it completed.",
-    "consumed": "This native tool call was already consumed.",
-    "missing_tool": "Tool 'write_file' not found",
-    "access_denied": "Access denied",
-    "os_error": "OS error writing file:",
-    "write_error": "Error writing file:",
-    "dispatch_error": "Internal error executing tool:",
-}
-
-
-def trial_write_fact(history):
-    """Retain a bounded diagnosis of the synthetic write, never result text/paths."""
-    rows = [row for row in history
-            if row.get("role") == "tool" and row.get("tool_call_id") == "trial-write"]
-    result = {"count": len(rows), "kind": "absent"}
-    if not rows:
-        return result
-    text = rows[-1].get("content")
-    if not isinstance(text, str):
-        return {**result, "kind": "structured"}
-    try:
-        value = json.loads(text)
-    except ValueError:
-        value = None
-    if isinstance(value, dict) and "file_path" in value and "bytes" in value:
-        return {**result, "kind": "write_receipt"}
-    for label, message in TRIAL_TOOL_MESSAGES.items():
-        if message in text:
-            return {**result, "kind": label}
-    return {**result, "kind": "other_error" if text.startswith("Error:") else "other"}
-
-
 def trial_history_rows(history):
     """Keep every tool/assistant effect and each delivered user input.
 
@@ -825,13 +790,8 @@ def validate_public(value):
     for item in value.get("hosts", []):
         assert set(item) <= common | {"installed", "innerJobsSettled", "network",
                                       "networkDiagnostics", "turnStep", "lastAction", "errors", "workerFacts",
-                                      "runtimeStartup", "trialWrite"}
+                                      "runtimeStartup"}
         checks(item)
-        if "trialWrite" in item:
-            fact = item["trialWrite"]
-            assert set(fact) == {"count", "kind"}
-            number(fact["count"])
-            assert fact["kind"] in {*TRIAL_TOOL_MESSAGES, "absent", "structured", "write_receipt", "other_error", "other"}
         if "turnStep" in item:
             assert item["turnStep"] in TURN_STEPS
         if "lastAction" in item:
@@ -1526,7 +1486,6 @@ async def journey(root, wheel, report, guard, phase):
             assert calls[-1] == {"pid": row["process"].pid, "access": "full"}
             report["turnStep"] = "guard_identity"
             assert row["process"].pid != row["windows_owner"].job.identity.guard_pid
-            report["trialWrite"] = trial_write_fact(SessionHistoryStore(directory).load_messages())
             report["turnStep"] = "output_utf8"
             assert output.read_text(encoding="utf-8") == MARKER + "\n"
             history = SessionHistoryStore(directory).load_messages()

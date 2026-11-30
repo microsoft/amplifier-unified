@@ -1,10 +1,9 @@
 # Device connection PoC — isolated qualification, October 20, 2026
 
-**Historical connection baseline.** The subsequent [normal-chat UI-use integration](ui-use-integration-20261020.md)
-adds managed browsers, optional decision selection, canonical desktop execution,
-in-app controls and extension 0.2.0 across-page tasks. Its guide and receipt are
-the current preview instructions; the measurements and limitations below describe
-the earlier connection-only qualification.
+**Retained historical evidence.** This records the retired controller and extension.
+Their executors and dedicated fixtures were removed in 0.137.0. Use the current
+[Computers guide](../clients/computers.md) and Amplifier Reach; the preview steps
+below are not installation instructions for current releases.
 
 The generic connection service, bundled setup page, development browser
 extension and independent reference client are implemented and qualified in an

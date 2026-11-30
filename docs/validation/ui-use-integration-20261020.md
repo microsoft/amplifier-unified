@@ -1,5 +1,9 @@
 # UI-use in normal Unified chats — October 20, 2026
 
+**Retained historical evidence.** UI-use and this controller preview were retired in
+0.137.0. Current setup and control use [Amplifier Reach](../clients/computers.md).
+The versions, measurements and procedures below describe the former implementation.
+
 The preview now includes main **0.25.0**, commit
 `361cf121ab0ab71bacd253ce3b92688fcac81e61`, updated on October 22. The current
 client build is `5ae1db42e9f1baca`. See the dated qualifications below; the
