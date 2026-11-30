@@ -1,9 +1,12 @@
 """Portable fixture-contract checks; actual qualification is the Windows job."""
 import ast
 import asyncio
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
+import sys
 import pytest
 
 
@@ -105,3 +108,57 @@ def test_pending_audits_uses_fixed_labels_not_task_names_locals_or_paths(fixture
             release.set()
             await task
     asyncio.run(run())
+
+
+def test_synthetic_diagnostics_keep_known_frames_without_private_prose(fixture_module):
+    capture = fixture_module.CommandDiagnostics()
+    raw = (b'private-key-canary\n' * 7000 +
+           b'  File "C:\\private-key-canary\\tests\\fixtures\\consumer_windows_network.py", line 40, in prove\n'
+           b'    request = "private-key-canary"\n'
+           b'  File "C:\\private-key-canary.py", line 1, in private_key_canary\n'
+           b'PermissionError: [WinError 5] private-key-canary\n')
+    capture.feed(raw[:40000]); capture.feed(raw[40000:])
+    result = capture.record()
+    assert result['bytes'] == len(raw)
+    assert result['sha256'] == hashlib.sha256(raw).hexdigest()
+    assert result['truncated'] and result['examinedTailBytes'] == 65536
+    assert result['retainedBytes'] == 0
+    assert result['frames'] == [{'file': 'tests/fixtures/consumer_windows_network.py',
+                                  'line': 40, 'function': 'prove'}]
+    assert result['exceptions'] == [{'class': 'PermissionError', 'WinError': 5}]
+    assert 'private-key-canary' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('diagnostics', [False, True])
+def test_owned_child_failure_settles_and_diagnostics_are_opt_in(tmp_path, monkeypatch, fixture_module, diagnostics):
+    evidence = tmp_path / 'evidence'; evidence.mkdir()
+    (evidence / 'ownership.json').write_text('{"jobsSettled":true}')
+    monkeypatch.setattr(fixture_module, 'evidence', lambda: evidence)
+    closed = []
+
+    async def exercise():
+        stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
+        stdout.feed_data(b'private-output-canary\n'); stdout.feed_eof()
+        stderr.feed_data(b'ValueError: private-output-canary\n'); stderr.feed_eof()
+        async def wait():
+            await asyncio.sleep(0)
+        async def close():
+            closed.append(True)
+            return SimpleNamespace(active_processes=0, payload_returncode=1)
+        job = SimpleNamespace(stdout=stdout, stderr=stderr, wait=wait, close=close,
+                              tree_empty=True, io_finalized=True)
+        async def start(*args, **kwargs):
+            return job
+        monkeypatch.setitem(sys.modules, 'amplifier_web.windows_jobs',
+                            SimpleNamespace(WindowsOwnedProcess=SimpleNamespace(start=start)))
+        with pytest.raises(AssertionError):
+            await fixture_module.owned_command(['synthetic-fixture'], tmp_path,
+                env={}, cwd=tmp_path, timeout=1, diagnostics=diagnostics)
+    asyncio.run(exercise())
+    record = json.loads((evidence / 'preparation-command.json').read_text())
+    assert closed == [True] and record['settled'] and record['exitCode'] == 1
+    assert ('diagnostics' in record) is diagnostics
+    assert 'private-output-canary' not in json.dumps(record)
+    if diagnostics:
+        assert record['diagnostics']['stderr']['exceptions'] == [{'class': 'ValueError'}]
+        assert record['diagnostics']['stdout']['bytes'] == len(b'private-output-canary\n')

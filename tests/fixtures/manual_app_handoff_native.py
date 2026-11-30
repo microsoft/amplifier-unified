@@ -6,6 +6,7 @@ No production native verifier, owner identity, uv target or listener is mocked.
 """
 import argparse
 import asyncio
+import builtins
 from contextlib import asynccontextmanager, contextmanager
 import ctypes
 import hashlib
@@ -14,6 +15,7 @@ from importlib import metadata
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import stat
@@ -149,8 +151,57 @@ def failure(report, error):
         trace = trace.tb_next
 
 
-async def owned_command(argv, root, *, env, cwd, timeout):
+class CommandDiagnostics:
+    """Bounded synthetic-child facts, never private output or exception prose."""
+    limit = 65536
+
+    def __init__(self):
+        self.count = 0
+        self.digest = hashlib.sha256()
+        self.tail = bytearray()
+
+    def feed(self, chunk):
+        self.count += len(chunk)
+        self.digest.update(chunk)
+        self.tail.extend(chunk)
+        del self.tail[:-self.limit]
+
+    def record(self):
+        source = Path(__file__).resolve().parents[2]
+        classes = {name for name, value in vars(builtins).items()
+                   if isinstance(value, type) and issubclass(value, BaseException)}
+        frames, errors = [], []
+        for line in self.tail.decode('utf-8', errors='replace').splitlines():
+            frame = re.fullmatch(r'  File "([^"\r\n]+)", line ([1-9][0-9]{0,8}), in ([A-Za-z_<>][A-Za-z0-9_<>]{0,127})', line)
+            if frame:
+                filename, number, function = frame.groups()
+                matched = re.search(r'(?:^|/)((?:tests/fixtures|amplifier_web)/(?:[A-Za-z_][A-Za-z0-9_]*/)*[A-Za-z_][A-Za-z0-9_]*\.py)$', filename.replace('\\', '/'))
+                if matched:
+                    relative = matched[1]
+                    path = source / relative
+                    if path.is_file() and not path.is_symlink():
+                        text = path.read_text(encoding='utf-8')
+                        known = function in {'<module>', '<listcomp>', '<dictcomp>', '<setcomp>', '<genexpr>'}
+                        known |= re.search(r'\bdef\s+' + re.escape(function) + r'\s*\(', text) is not None
+                        if known and int(number) <= len(text.splitlines()):
+                            frames.append({'file': relative, 'line': int(number), 'function': function})
+            name = line.split(':', 1)[0]
+            if name in classes:
+                item = {'class': name}
+                code = re.search(r'\[(Errno|WinError) ([0-9]{1,9})\]', line)
+                if code:
+                    item[code[1]] = int(code[2])
+                errors.append(item)
+        return {'bytes': self.count, 'sha256': self.digest.hexdigest(),
+                'retainedBytes': 0, 'examinedTailBytes': len(self.tail),
+                'truncated': self.count > self.limit,
+                'frames': frames[-32:], 'exceptions': errors[-8:]}
+
+
+async def owned_command(argv, root, *, env, cwd, timeout, diagnostics=False):
     """Contain setup descendants too; a timeout never proves tree settlement."""
+    if type(diagnostics) is not bool:
+        raise TypeError('Diagnostic selection must be explicit')
     try:
         from amplifier_web.windows_jobs import WindowsOwnedProcess
     except ImportError:
@@ -165,11 +216,15 @@ async def owned_command(argv, root, *, env, cwd, timeout):
     save(evidence() / 'ownership.json', ownership)
     job = await WindowsOwnedProcess.start(argv, cwd=str(cwd), env=env, trusted_python=sys._base_executable)
     observed = bytearray()
-    async def drain(stream):
+    captures = [CommandDiagnostics(), CommandDiagnostics()] if diagnostics else None
+    async def drain(stream, index):
         while chunk := await stream.read(65536):
             if len(observed) < 65536:
                 observed.extend(chunk[:65536-len(observed)])
-    readers = [asyncio.create_task(drain(stream)) for stream in (job.stdout, job.stderr)]
+            if captures is not None:
+                captures[index].feed(chunk)
+    readers = [asyncio.create_task(drain(stream, index))
+               for index, stream in enumerate((job.stdout, job.stderr))]
     try:
         await asyncio.wait_for(job.wait(), timeout)
     finally:
@@ -177,11 +232,16 @@ async def owned_command(argv, root, *, env, cwd, timeout):
         await asyncio.gather(*readers)
         ownership['jobsSettled'] = result.active_processes == 0 and job.tree_empty and job.io_finalized
         save(evidence() / 'ownership.json', ownership)
-        save(evidence() / 'preparation-command.json', {
+        record = {
             'settled': ownership['jobsSettled'], 'exitCode': result.payload_returncode,
             'unexpectedArgument': b'unexpected argument' in observed,
             'dependencyResolutionFailure': b'No solution found' in observed,
-            'networkFailure': any(value in observed for value in (b'Failed to fetch', b'failed to download'))})
+            'networkFailure': any(value in observed for value in (b'Failed to fetch', b'failed to download'))}
+        if captures is not None:
+            record['diagnostics'] = {'schemaVersion': 1,
+                'scope': 'Synthetic hosted child; known source frames and builtin exception classes only',
+                'stdout': captures[0].record(), 'stderr': captures[1].record()}
+        save(evidence() / 'preparation-command.json', record)
     assert ownership['jobsSettled'] and result.payload_returncode == 0
 
 
