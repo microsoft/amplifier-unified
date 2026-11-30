@@ -169,3 +169,36 @@ def test_native_workflow_keeps_app_and_producer_checkouts_separate():
         build=next(s['run'] for s in steps if 'scripts/build_consumer_candidate.py' in s.get('run',''))
         assert 'if [[ -n "$APPLICATION_RUN" ]]; then test -f ' in build
         assert '--application-checkout "$GITHUB_WORKSPACE/application-source"' in build
+
+
+@pytest.mark.parametrize('prepare,freeze,selected,cancelled,expected', [
+    ('success', 'success', 'success', False, True),
+    ('skipped', 'success', 'success', False, True),
+    ('skipped', 'failure', 'success', False, False),
+    ('skipped', 'skipped', 'success', False, False),
+    ('skipped', 'success', 'failure', False, False),
+    ('skipped', 'success', 'skipped', False, False),
+    ('success', 'success', 'success', True, False),
+    ('skipped', 'success', 'success', True, False),
+])
+def test_native_job_runs_after_reused_application_without_ignoring_failure_or_cancel(
+        prepare, freeze, selected, cancelled, expected):
+    import yaml
+    workflow = yaml.safe_load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text())
+    native = workflow['jobs']['native']
+    assert set(native['needs']) == {'freeze', 'select-targets'}
+    # Evaluate this small workflow guard with GitHub's implicit ancestor-success
+    # rule. A skipped prepare must not suppress a successfully frozen native job.
+    condition = native.get('if', 'success()').removeprefix('${{').removesuffix('}}').strip()
+    status_check = any(name + '()' in condition for name in ('success', 'failure', 'cancelled', 'always'))
+    expression = (condition.replace('needs.freeze.result', 'freeze')
+                  .replace('needs.select-targets.result', 'selected')
+                  .replace('cancelled()', 'cancelled').replace('always()', 'True')
+                  .replace('success()', 'ancestors_succeeded').replace('failure()', 'ancestors_failed')
+                  .replace('&&', ' and ').replace('||', ' or ').replace('!', 'not '))
+    ancestors_succeeded = prepare == freeze == selected == 'success' and not cancelled
+    values = dict(freeze=freeze, selected=selected, cancelled=cancelled,
+                  ancestors_succeeded=ancestors_succeeded,
+                  ancestors_failed='failure' in (prepare, freeze, selected))
+    allowed = (status_check or ancestors_succeeded) and eval(expression.strip(), {'__builtins__': {}}, values)
+    assert bool(allowed) is expected

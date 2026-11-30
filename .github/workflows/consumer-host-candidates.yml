@@ -205,6 +205,9 @@ jobs:
 
   native:
     needs: [freeze, select-targets]
+    # Reusing an original application deliberately skips prepare-candidate.
+    # Override the inherited success() check, but preserve cancellation/failure.
+    if: ${{ !cancelled() && needs.freeze.result == 'success' && needs.select-targets.result == 'success' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
