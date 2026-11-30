@@ -1,0 +1,906 @@
+{
+  "schema": 1,
+  "packages": [
+    {
+      "name": "aiohappyeyeballs",
+      "version": "2.7.1"
+    },
+    {
+      "name": "aiohttp",
+      "version": "3.14.5"
+    },
+    {
+      "name": "aiosignal",
+      "version": "1.4.0"
+    },
+    {
+      "name": "amplifier-bundle-context-intelligence",
+      "version": "0.2.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-context-intelligence",
+        "ref": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+        "revision": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+        "dirty": false,
+        "trackedContentSha256": "71338037424a4dc7942210cb2c9bd3b08717911887922a1422ca679cbc7752f5",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "amplifier-bundle-redaction",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-redaction",
+        "ref": "27ba34fe5dc2deccd61ec8bf13282560632721f8",
+        "revision": "27ba34fe5dc2deccd61ec8bf13282560632721f8",
+        "dirty": false,
+        "trackedContentSha256": "4462fbd25888bf9e2a5f4c2716602ec086bd78eb30c8f12016a689730d0092f9",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "amplifier-bundle-ui-use",
+      "version": "0.1.0.dev0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-ui-use",
+        "vcs_info": {
+          "vcs": "git",
+          "commit_id": "5e3b08b8e06a6095314200476d387508ddb32f67",
+          "requested_revision": "5e3b08b8e06a6095314200476d387508ddb32f67"
+        }
+      }
+    },
+    {
+      "name": "amplifier-core",
+      "version": "2.0.2"
+    },
+    {
+      "name": "amplifier-foundation",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-foundation",
+        "ref": "b74d819275c11ddcfd6625c59969e6bb4be6619e",
+        "revision": "b74d819275c11ddcfd6625c59969e6bb4be6619e",
+        "dirty": false,
+        "trackedContentSha256": "1c754dbce4d44baf09e0f8da310a52e6e6fac6917da4b3a5ad67eba08f107d76",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "amplifier-memory",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-memory",
+        "vcs_info": {
+          "vcs": "git",
+          "commit_id": "5ac75ac85b9972e06936630e347023af107fd364",
+          "requested_revision": "5ac75ac85b9972e06936630e347023af107fd364"
+        }
+      }
+    },
+    {
+      "name": "amplifier-module-context-managed",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-context-managed",
+        "ref": "8432c0d047bd76e0511563454bf7f55d274e7061",
+        "revision": "8432c0d047bd76e0511563454bf7f55d274e7061",
+        "dirty": false,
+        "trackedContentSha256": "a19cfca5c3a0c9e398c87dab28ea3d83cc6e29b0162c841c964a4bc69bc5bd75",
+        "subdirectory": "modules/context-managed"
+      }
+    },
+    {
+      "name": "amplifier-module-context-simple",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-context-simple",
+        "ref": "67b3170c47e63f490f5524a2a0ebd500cfd3a73c",
+        "revision": "67b3170c47e63f490f5524a2a0ebd500cfd3a73c",
+        "dirty": false,
+        "trackedContentSha256": "db327921d9bbae35c272e817d06ed5f04a3f9f622d639295591300af98a44c6d",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "amplifier-module-hook-computer-use",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-computer-use",
+        "ref": "89333b0dd569345cc2f232576ed4dce95e827f97",
+        "revision": "89333b0dd569345cc2f232576ed4dce95e827f97",
+        "dirty": false,
+        "trackedContentSha256": "7814b531bf3f383b2602566380b6b3cdf3892f4f56cc515f9d6a57abef2874a3",
+        "subdirectory": "modules/hook-computer-use"
+      }
+    },
+    {
+      "name": "amplifier-module-hook-context-intelligence",
+      "version": "0.1.3",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-context-intelligence",
+        "ref": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+        "revision": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+        "dirty": false,
+        "trackedContentSha256": "71338037424a4dc7942210cb2c9bd3b08717911887922a1422ca679cbc7752f5",
+        "subdirectory": "modules/hook-context-intelligence"
+      }
+    },
+    {
+      "name": "amplifier-module-hook-redaction",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-redaction",
+        "ref": "27ba34fe5dc2deccd61ec8bf13282560632721f8",
+        "revision": "27ba34fe5dc2deccd61ec8bf13282560632721f8",
+        "dirty": false,
+        "trackedContentSha256": "4462fbd25888bf9e2a5f4c2716602ec086bd78eb30c8f12016a689730d0092f9",
+        "subdirectory": "modules/hook-redaction"
+      }
+    },
+    {
+      "name": "amplifier-module-hook-server-data-ops-lockdown",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-context-intelligence",
+        "ref": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+        "revision": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+        "dirty": false,
+        "trackedContentSha256": "71338037424a4dc7942210cb2c9bd3b08717911887922a1422ca679cbc7752f5",
+        "subdirectory": "modules/hook-server-data-ops-lockdown"
+      }
+    },
+    {
+      "name": "amplifier-module-hooks-approval",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-hooks-approval",
+        "ref": "c149f1e09757567d0dfc82a83bf21ac274a2061d",
+        "revision": "c149f1e09757567d0dfc82a83bf21ac274a2061d",
+        "dirty": false,
+        "trackedContentSha256": "f008bc9393880abf03f0af2fe436e00113be3205a3a4c288816409cde3eb5345",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "amplifier-module-hooks-deprecation",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-foundation",
+        "ref": "b74d819275c11ddcfd6625c59969e6bb4be6619e",
+        "revision": "b74d819275c11ddcfd6625c59969e6bb4be6619e",
+        "dirty": false,
+        "trackedContentSha256": "1c754dbce4d44baf09e0f8da310a52e6e6fac6917da4b3a5ad67eba08f107d76",
+        "subdirectory": "modules/hooks-deprecation"
+      }
+    },
+    {
+      "name": "amplifier-module-hooks-logging",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-hooks-logging",
+        "vcs_info": {
+          "vcs": "git",
+          "commit_id": "a4efafc834938ea53006808313e840b1136cb296",
+          "requested_revision": "a4efafc834938ea53006808313e840b1136cb296"
+        }
+      }
+    },
+    {
+      "name": "amplifier-module-hooks-mode",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-modes",
+        "ref": "a29ebceb72f02f4340290346d5a4fe0cf486dfec",
+        "revision": "a29ebceb72f02f4340290346d5a4fe0cf486dfec",
+        "dirty": false,
+        "trackedContentSha256": "f70a8003fecd5139b863b1b62862ecd9781647c27c9ea0a1154568667587d48c",
+        "subdirectory": "modules/hooks-mode"
+      }
+    },
+    {
+      "name": "amplifier-module-hooks-routing",
+      "version": "0.1.1",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-routing-matrix",
+        "ref": "9d9d1cb17ac958a011c99b80096034663fd245b3",
+        "revision": "9d9d1cb17ac958a011c99b80096034663fd245b3",
+        "dirty": false,
+        "trackedContentSha256": "fd24a54fa57af2f045a6217c30282dd3ce5078da03f0366fadd6bad356287f0f",
+        "subdirectory": "modules/hooks-routing"
+      }
+    },
+    {
+      "name": "amplifier-module-hooks-session-naming",
+      "version": "0.2.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-foundation",
+        "vcs_info": {
+          "vcs": "git",
+          "commit_id": "b74d819275c11ddcfd6625c59969e6bb4be6619e",
+          "requested_revision": "b74d819275c11ddcfd6625c59969e6bb4be6619e"
+        },
+        "subdirectory": "modules/hooks-session-naming"
+      }
+    },
+    {
+      "name": "amplifier-module-hooks-status-context",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-hooks-status-context",
+        "ref": "4ccba516d0b8d93c56f9ced588817ea8b15002ba",
+        "revision": "4ccba516d0b8d93c56f9ced588817ea8b15002ba",
+        "dirty": false,
+        "trackedContentSha256": "eee046c0e482df593803bd6ed5078df50a31cbff2ca82cb70284221b672086a7",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "amplifier-module-hooks-streaming-ui",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-hooks-streaming-ui",
+        "ref": "7e41e44160aea17c93a9278ac940bbc77eb7ccbc",
+        "revision": "7e41e44160aea17c93a9278ac940bbc77eb7ccbc",
+        "dirty": false,
+        "trackedContentSha256": "8bef6fba47cf66db2fa4c4dbe36a2255d2b3dc1ba6ad4f21881178f40bf9f367",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "amplifier-module-hooks-todo-display",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-foundation",
+        "ref": "b74d819275c11ddcfd6625c59969e6bb4be6619e",
+        "revision": "b74d819275c11ddcfd6625c59969e6bb4be6619e",
+        "dirty": false,
+        "trackedContentSha256": "1c754dbce4d44baf09e0f8da310a52e6e6fac6917da4b3a5ad67eba08f107d76",
+        "subdirectory": "modules/hooks-todo-display"
+      }
+    },
+    {
+      "name": "amplifier-module-hooks-todo-reminder",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-hooks-todo-reminder",
+        "ref": "5bd0f4d5c3e9db521e7d954df3f869c26f0e2a80",
+        "revision": "5bd0f4d5c3e9db521e7d954df3f869c26f0e2a80",
+        "dirty": false,
+        "trackedContentSha256": "dfae7115a4a100530596a049c24ff26c72e303bb4225638932788f15c6e6ff02",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "amplifier-module-loop-live",
+      "version": "0.2.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-loop-live",
+        "vcs_info": {
+          "vcs": "git",
+          "commit_id": "aec2182fb426a288ddb0d1af0a8b6584dad18048",
+          "requested_revision": "aec2182fb426a288ddb0d1af0a8b6584dad18048"
+        }
+      }
+    },
+    {
+      "name": "amplifier-module-loop-streaming",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-loop-streaming",
+        "vcs_info": {
+          "vcs": "git",
+          "commit_id": "02134a12b3c1de941ef06b5ddf33611739249f2c",
+          "requested_revision": "02134a12b3c1de941ef06b5ddf33611739249f2c"
+        }
+      }
+    },
+    {
+      "name": "amplifier-module-provider-anthropic",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-provider-anthropic",
+        "vcs_info": {
+          "vcs": "git",
+          "commit_id": "da3497908b220548550e8006696c3b64506b2977",
+          "requested_revision": "da3497908b220548550e8006696c3b64506b2977"
+        }
+      }
+    },
+    {
+      "name": "amplifier-module-provider-gemini",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-provider-gemini",
+        "vcs_info": {
+          "vcs": "git",
+          "commit_id": "1dba4d5ece90e18fa34f6da38dcb8e9c21642701",
+          "requested_revision": "1dba4d5ece90e18fa34f6da38dcb8e9c21642701"
+        }
+      }
+    },
+    {
+      "name": "amplifier-module-provider-github-copilot",
+      "version": "2.8.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-provider-github-copilot",
+        "vcs_info": {
+          "vcs": "git",
+          "commit_id": "e9401fdba43a963d8f49a701bd1280cbe14ccb21",
+          "requested_revision": "e9401fdba43a963d8f49a701bd1280cbe14ccb21"
+        }
+      }
+    },
+    {
+      "name": "amplifier-module-provider-openai",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-provider-openai",
+        "ref": "59ac059279788569160b6ef0972e54cd385c0b4a",
+        "revision": "59ac059279788569160b6ef0972e54cd385c0b4a",
+        "dirty": false,
+        "trackedContentSha256": "50159d53cb6d71ffbf8084e3147621c66fbddf9c421a3be53af9328aeaa6c4e4",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "amplifier-module-provider-openai-chatgpt",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-provider-openai-chatgpt",
+        "ref": "fdd6c1c8c186b2e9d655e327ec5f7d0e67ec0b2b",
+        "revision": "fdd6c1c8c186b2e9d655e327ec5f7d0e67ec0b2b",
+        "dirty": false,
+        "trackedContentSha256": "374229ef13a6dbcd03f8b7db18a7e99529eaeca3a880adb930485bdec4c0d59f",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "amplifier-module-tool-apply-patch",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-filesystem",
+        "ref": "874b09a4a30f22102cd4926cab10b681700c6a8d",
+        "revision": "874b09a4a30f22102cd4926cab10b681700c6a8d",
+        "dirty": false,
+        "trackedContentSha256": "7f16feb2b53d61a029ef143ebdb9e8baa89fb37d29b01fe64e16704d47a30707",
+        "subdirectory": "modules/tool-apply-patch"
+      }
+    },
+    {
+      "name": "amplifier-module-tool-bash",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-tool-bash",
+        "ref": "3ca72d04386d2035a4a0f163f1421fa39be8e02e",
+        "revision": "3ca72d04386d2035a4a0f163f1421fa39be8e02e",
+        "dirty": false,
+        "trackedContentSha256": "b640a8cb47b4618387b5ea5d4d09ef2296c0e54675787637a6b21b5768ab6c6e",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "amplifier-module-tool-computer-use",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-computer-use",
+        "ref": "89333b0dd569345cc2f232576ed4dce95e827f97",
+        "revision": "89333b0dd569345cc2f232576ed4dce95e827f97",
+        "dirty": false,
+        "trackedContentSha256": "7814b531bf3f383b2602566380b6b3cdf3892f4f56cc515f9d6a57abef2874a3",
+        "subdirectory": "modules/tool-computer-use"
+      }
+    },
+    {
+      "name": "amplifier-module-tool-context-intelligence-query",
+      "version": "0.1.3",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-context-intelligence",
+        "ref": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+        "revision": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+        "dirty": false,
+        "trackedContentSha256": "71338037424a4dc7942210cb2c9bd3b08717911887922a1422ca679cbc7752f5",
+        "subdirectory": "modules/tool-context-intelligence-query"
+      }
+    },
+    {
+      "name": "amplifier-module-tool-context-intelligence-set-filters",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-context-intelligence",
+        "ref": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+        "revision": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+        "dirty": false,
+        "trackedContentSha256": "71338037424a4dc7942210cb2c9bd3b08717911887922a1422ca679cbc7752f5",
+        "subdirectory": "modules/tool-context-intelligence-set-filters"
+      }
+    },
+    {
+      "name": "amplifier-module-tool-context-intelligence-transcript",
+      "version": "0.1.1",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-context-intelligence",
+        "ref": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+        "revision": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+        "dirty": false,
+        "trackedContentSha256": "71338037424a4dc7942210cb2c9bd3b08717911887922a1422ca679cbc7752f5",
+        "subdirectory": "modules/tool-context-intelligence-transcript"
+      }
+    },
+    {
+      "name": "amplifier-module-tool-delegate",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-foundation",
+        "ref": "b74d819275c11ddcfd6625c59969e6bb4be6619e",
+        "revision": "b74d819275c11ddcfd6625c59969e6bb4be6619e",
+        "dirty": false,
+        "trackedContentSha256": "1c754dbce4d44baf09e0f8da310a52e6e6fac6917da4b3a5ad67eba08f107d76",
+        "subdirectory": "modules/tool-delegate"
+      }
+    },
+    {
+      "name": "amplifier-module-tool-exec",
+      "version": "0.1.1",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-tool-exec",
+        "ref": "6dfa11f1f8b171a57ccb54d3a5a347d85fd1086d",
+        "revision": "6dfa11f1f8b171a57ccb54d3a5a347d85fd1086d",
+        "dirty": false,
+        "trackedContentSha256": "211b03513a842b1f8baea324126281c662035b6da2eef3fb6616209982cfc1c9",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "amplifier-module-tool-filesystem",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-tool-filesystem",
+        "ref": "29ab75b32a5a7c066bb366f43d2c0353a87e814b",
+        "revision": "29ab75b32a5a7c066bb366f43d2c0353a87e814b",
+        "dirty": false,
+        "trackedContentSha256": "f85493209381a36928689c3a8aa909ab6c1958581289f988cef5c34029f0df91",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "amplifier-module-tool-image",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-imagegen",
+        "ref": "8acd3773102b77378c0d46da53a901f8297a38fc",
+        "revision": "8acd3773102b77378c0d46da53a901f8297a38fc",
+        "dirty": false,
+        "trackedContentSha256": "4efe27268f3f88614b98db6d3d8ed1120ec99012c8d52ac50b8a296827e2f85c",
+        "subdirectory": "modules/tool-image"
+      }
+    },
+    {
+      "name": "amplifier-module-tool-mode",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-modes",
+        "ref": "a29ebceb72f02f4340290346d5a4fe0cf486dfec",
+        "revision": "a29ebceb72f02f4340290346d5a4fe0cf486dfec",
+        "dirty": false,
+        "trackedContentSha256": "f70a8003fecd5139b863b1b62862ecd9781647c27c9ea0a1154568667587d48c",
+        "subdirectory": "modules/tool-mode"
+      }
+    },
+    {
+      "name": "amplifier-module-tool-recipes",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-recipes",
+        "ref": "49dbbb38c1b80eb92ecc6a635d874ff4f41be42d",
+        "revision": "49dbbb38c1b80eb92ecc6a635d874ff4f41be42d",
+        "dirty": false,
+        "trackedContentSha256": "5ad2ed2bcda72cb8018c60c2cdcc41eaa7f1a9a42c332d4f7a0632fd577a75b0",
+        "subdirectory": "modules/tool-recipes"
+      }
+    },
+    {
+      "name": "amplifier-module-tool-search",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-tool-search",
+        "ref": "ccd11795f6bb47853cfd1761b126f3b40d95a517",
+        "revision": "ccd11795f6bb47853cfd1761b126f3b40d95a517",
+        "dirty": false,
+        "trackedContentSha256": "37df80da89bae9b39f1bc71f5309b5091386215deafd7061aa8c1855162d0812",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "amplifier-module-tool-server-data-ops",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-context-intelligence",
+        "ref": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+        "revision": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+        "dirty": false,
+        "trackedContentSha256": "71338037424a4dc7942210cb2c9bd3b08717911887922a1422ca679cbc7752f5",
+        "subdirectory": "modules/tool-server-data-ops"
+      }
+    },
+    {
+      "name": "amplifier-module-tool-skills",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-skills",
+        "ref": "5f05f98c60b5a1b3d17b7f6038014ab4df858c77",
+        "revision": "5f05f98c60b5a1b3d17b7f6038014ab4df858c77",
+        "dirty": false,
+        "trackedContentSha256": "25cade9addce56052c9ad15887079e4b552a6f6fd9862453f0b5b1beee3e807c",
+        "subdirectory": "modules/tool-skills"
+      }
+    },
+    {
+      "name": "amplifier-module-tool-todo",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-tool-todo",
+        "ref": "894c6d3fa5a7a12d075533602817763d785d8963",
+        "revision": "894c6d3fa5a7a12d075533602817763d785d8963",
+        "dirty": false,
+        "trackedContentSha256": "516dc0205192dcda60bc096f13f9003ee4fafc9f429c21afd964f22910edab02",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "amplifier-module-tool-transcript",
+      "version": "0.1.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-bundle-context-managed",
+        "ref": "8432c0d047bd76e0511563454bf7f55d274e7061",
+        "revision": "8432c0d047bd76e0511563454bf7f55d274e7061",
+        "dirty": false,
+        "trackedContentSha256": "a19cfca5c3a0c9e398c87dab28ea3d83cc6e29b0162c841c964a4bc69bc5bd75",
+        "subdirectory": "modules/tool-transcript"
+      }
+    },
+    {
+      "name": "amplifier-module-tool-web",
+      "version": "1.0.0",
+      "source": {
+        "url": "https://github.com/microsoft/amplifier-module-tool-web",
+        "ref": "2a58cf71f6f941f5b5ef28d59564f5d47af5f294",
+        "revision": "2a58cf71f6f941f5b5ef28d59564f5d47af5f294",
+        "dirty": false,
+        "trackedContentSha256": "03f66625ef90099fd3909e2ad965e7dd449cfe2f5fb46b44617c6d4fc8830766",
+        "subdirectory": "."
+      }
+    },
+    {
+      "name": "annotated-types",
+      "version": "0.8.0"
+    },
+    {
+      "name": "anthropic",
+      "version": "1.17.0"
+    },
+    {
+      "name": "anyio",
+      "version": "4.16.0"
+    },
+    {
+      "name": "attrs",
+      "version": "26.1.0"
+    },
+    {
+      "name": "azure-core",
+      "version": "1.41.0"
+    },
+    {
+      "name": "azure-identity",
+      "version": "1.27.0"
+    },
+    {
+      "name": "beautifulsoup4",
+      "version": "4.15.0"
+    },
+    {
+      "name": "brotli",
+      "version": "1.2.1"
+    },
+    {
+      "name": "certifi",
+      "version": "2026.10.23"
+    },
+    {
+      "name": "cffi",
+      "version": "2.1.1"
+    },
+    {
+      "name": "charset-normalizer",
+      "version": "3.5.2"
+    },
+    {
+      "name": "click",
+      "version": "8.5.0"
+    },
+    {
+      "name": "cryptography",
+      "version": "50.0.2"
+    },
+    {
+      "name": "ddgs",
+      "version": "9.10.0"
+    },
+    {
+      "name": "distro",
+      "version": "1.9.0"
+    },
+    {
+      "name": "docstring-parser",
+      "version": "0.18.0"
+    },
+    {
+      "name": "et-xmlfile",
+      "version": "2.0.0"
+    },
+    {
+      "name": "fake-useragent",
+      "version": "2.2.0"
+    },
+    {
+      "name": "filelock",
+      "version": "4.2.10"
+    },
+    {
+      "name": "frozenlist",
+      "version": "1.8.0"
+    },
+    {
+      "name": "github-copilot-sdk",
+      "version": "1.0.15"
+    },
+    {
+      "name": "google-auth",
+      "version": "2.62.1"
+    },
+    {
+      "name": "google-genai",
+      "version": "2.34.0"
+    },
+    {
+      "name": "h11",
+      "version": "0.16.0"
+    },
+    {
+      "name": "h2",
+      "version": "4.4.1"
+    },
+    {
+      "name": "hpack",
+      "version": "4.2.0"
+    },
+    {
+      "name": "httpcore",
+      "version": "1.0.9"
+    },
+    {
+      "name": "httpcore2",
+      "version": "2.16.0"
+    },
+    {
+      "name": "httpx",
+      "version": "0.28.1"
+    },
+    {
+      "name": "httpx2",
+      "version": "2.16.0"
+    },
+    {
+      "name": "hyperframe",
+      "version": "6.1.0"
+    },
+    {
+      "name": "idna",
+      "version": "3.20"
+    },
+    {
+      "name": "jiter",
+      "version": "0.18.0"
+    },
+    {
+      "name": "jsonschema",
+      "version": "4.26.0"
+    },
+    {
+      "name": "jsonschema-specifications",
+      "version": "2025.9.1"
+    },
+    {
+      "name": "lxml",
+      "version": "6.1.3"
+    },
+    {
+      "name": "markdown-it-py",
+      "version": "4.3.0"
+    },
+    {
+      "name": "mdurl",
+      "version": "0.1.2"
+    },
+    {
+      "name": "msal",
+      "version": "1.39.0"
+    },
+    {
+      "name": "msal-extensions",
+      "version": "1.3.1"
+    },
+    {
+      "name": "multidict",
+      "version": "7.2.1"
+    },
+    {
+      "name": "openai",
+      "version": "3.46.0"
+    },
+    {
+      "name": "openpyxl",
+      "version": "3.1.5"
+    },
+    {
+      "name": "opentelemetry-api",
+      "version": "1.45.2"
+    },
+    {
+      "name": "packaging",
+      "version": "26.3"
+    },
+    {
+      "name": "pathspec",
+      "version": "1.1.1"
+    },
+    {
+      "name": "pillow",
+      "version": "13.0.0"
+    },
+    {
+      "name": "primp",
+      "version": "0.15.0"
+    },
+    {
+      "name": "propcache",
+      "version": "0.5.4"
+    },
+    {
+      "name": "pyasn1",
+      "version": "0.6.5"
+    },
+    {
+      "name": "pyasn1-modules",
+      "version": "0.4.2"
+    },
+    {
+      "name": "pycparser",
+      "version": "3.12"
+    },
+    {
+      "name": "pydantic",
+      "version": "2.14.3"
+    },
+    {
+      "name": "pydantic-core",
+      "version": "2.50.4"
+    },
+    {
+      "name": "pygments",
+      "version": "2.21.0"
+    },
+    {
+      "name": "pyjwt",
+      "version": "2.15.1"
+    },
+    {
+      "name": "pypdf",
+      "version": "6.21.4"
+    },
+    {
+      "name": "python-dateutil",
+      "version": "4.0.0"
+    },
+    {
+      "name": "python-docx",
+      "version": "1.2.0"
+    },
+    {
+      "name": "python-pptx",
+      "version": "1.0.2"
+    },
+    {
+      "name": "pyyaml",
+      "version": "6.0.3"
+    },
+    {
+      "name": "quickjs-ng",
+      "version": "0.18.0.1"
+    },
+    {
+      "name": "referencing",
+      "version": "0.37.0"
+    },
+    {
+      "name": "reportlab",
+      "version": "4.5.1"
+    },
+    {
+      "name": "requests",
+      "version": "2.34.2"
+    },
+    {
+      "name": "rich",
+      "version": "15.0.0"
+    },
+    {
+      "name": "rpds-py",
+      "version": "2026.9.1"
+    },
+    {
+      "name": "sniffio",
+      "version": "1.3.1"
+    },
+    {
+      "name": "socksio",
+      "version": "1.0.0"
+    },
+    {
+      "name": "soupsieve",
+      "version": "4.1"
+    },
+    {
+      "name": "tenacity",
+      "version": "9.1.4"
+    },
+    {
+      "name": "tomli",
+      "version": "2.5.0"
+    },
+    {
+      "name": "tree-sitter",
+      "version": "0.25.2"
+    },
+    {
+      "name": "tree-sitter-bash",
+      "version": "0.25.1"
+    },
+    {
+      "name": "truststore",
+      "version": "0.10.5"
+    },
+    {
+      "name": "typing-extensions",
+      "version": "4.16.0"
+    },
+    {
+      "name": "typing-inspection",
+      "version": "0.4.5"
+    },
+    {
+      "name": "tzdata",
+      "version": "2026.6"
+    },
+    {
+      "name": "urllib3",
+      "version": "2.8.0"
+    },
+    {
+      "name": "uv",
+      "version": "0.13.7"
+    },
+    {
+      "name": "websockets",
+      "version": "15.0.1"
+    },
+    {
+      "name": "xlsxwriter",
+      "version": "3.3.1"
+    },
+    {
+      "name": "yarl",
+      "version": "1.25.1"
+    }
+  ]
+}

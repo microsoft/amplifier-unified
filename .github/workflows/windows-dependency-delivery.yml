@@ -1,10 +1,15 @@
 name: Qualify local Windows dependency delivery
 on:
   push:
-    branches: [qualify/arcade-offline-dependencies-20261130, qualify/arcade-offline-dependencies-framing-20261130, qualify/arcade-offline-dependencies-closure-20261130]
+    branches: [qualify/arcade-offline-dependencies-20261130, qualify/arcade-offline-dependencies-framing-20261130, qualify/arcade-offline-dependencies-closure-20261130, qualify/arcade-retained-dependencies-20261130]
     paths:
       - .github/workflows/windows-dependency-delivery.yml
       - scripts/windows_dependency_delivery.py
+      - scripts/windows_retained_dependency_delivery.py
+      - scripts/retained_dependency_inputs.py
+      - tests/fixtures/retained_windows_runtime/**
+      - tests/test_windows_retained_dependency_delivery.py
+      - tests/test_retained_dependency_inputs.py
       - scripts/collect_consumer_inputs.py
       - scripts/build_consumer_candidate.py
       - tests/test_windows_dependency_delivery.py
@@ -26,6 +31,10 @@ on:
         description: Accepted full Context Git revision
         required: true
         type: string
+      retained_profile:
+        description: Qualify the exact retained configured runtime against unchanged base delivery
+        type: boolean
+        default: false
       streaming_source:
         description: Accepted full Streaming Git revision
         required: true
@@ -46,7 +55,7 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install pytest packaging
-      - run: python -m pytest --noconftest tests/test_windows_dependency_delivery.py -q
+      - run: python -m pytest --noconftest tests/test_windows_dependency_delivery.py tests/test_retained_dependency_inputs.py tests/test_windows_retained_dependency_delivery.py -q
   native:
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2025
@@ -107,6 +116,30 @@ jobs:
           run-id: ${{ inputs.application_run_id }}
           name: host-source-resolution
           path: original-host-resolution
+      - name: Verify the immutable base delivery owner
+        if: inputs.retained_profile
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PYBASE'
+          import json, subprocess
+          from pathlib import Path
+          receipt=json.loads(Path('tests/fixtures/retained_windows_runtime/input-receipt.json').read_bytes())
+          expected=receipt['base']
+          run=json.loads(subprocess.check_output(['gh','api','repos/microsoft/amplifier-unified/actions/runs/'+expected['run']]))
+          assert run['head_sha']==expected['producerSource'] and run['conclusion']=='success'
+          assert run['run_attempt']==1 and run['event']=='workflow_dispatch'
+          assert run['path']=='.github/workflows/windows-dependency-delivery.yml'
+          Path('retained-base-run.json').write_text(json.dumps(run,indent=2))
+          PYBASE
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: inputs.retained_profile
+        with:
+          repository: microsoft/amplifier-unified
+          github-token: ${{ github.token }}
+          run-id: '46395385803'
+          name: windows-local-dependencies
+          path: original-base-delivery
       - name: Compare original wheel with published bytes
         run: |
           python - <<'PY'
@@ -119,11 +152,20 @@ jobs:
       - name: Prepare only build helper dependencies
         run: python -m pip install packaging
       - name: Collect, export and qualify the ordinary no-index install
+        if: ${{ !inputs.retained_profile }}
         run: |
           python -B scripts/windows_dependency_delivery.py \
             --source "$SOURCE" --version "$VERSION" \
             --context-source "$CONTEXT_SOURCE" --streaming-source "$STREAMING_SOURCE" \
             --distributions original-distributions --host-resolution original-host-resolution \
+            --output "$RUNNER_TEMP/windows-dependencies" 2>&1 | tee dependency-build.log
+      - name: Qualify the complete retained-profile supplement
+        if: inputs.retained_profile
+        run: |
+          python -B scripts/windows_retained_dependency_delivery.py \
+            --source "$SOURCE" --version "$VERSION" \
+            --context-source "$CONTEXT_SOURCE" --streaming-source "$STREAMING_SOURCE" \
+            --distributions original-distributions --base-artifact original-base-delivery \
             --output "$RUNNER_TEMP/windows-dependencies" 2>&1 | tee dependency-build.log
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
@@ -133,5 +175,7 @@ jobs:
           path: |
             published-selection.json
             dependency-build.log
+            retained-base-run.json
             ${{ runner.temp }}/windows-dependencies/delivery
             ${{ runner.temp }}/windows-dependencies/*.json
+            ${{ runner.temp }}/windows-dependencies/retained-offline-resolved.lock

@@ -1,0 +1,375 @@
+{
+  "schema": 1,
+  "bindings": [
+    {
+      "package": "amplifier-bundle-context-intelligence",
+      "version": "0.2.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-context-intelligence",
+      "revision": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-bundle-context-intelligence-f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+      "directory": "retained-sources/amplifier-bundle-context-intelligence-f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+      "originalDirectorySha256": "8369aa065163da21dd946f4afc3f93ba11ac1b20490e23d72fae948a2b5e716d"
+    },
+    {
+      "package": "amplifier-bundle-redaction",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-redaction",
+      "revision": "27ba34fe5dc2deccd61ec8bf13282560632721f8",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-bundle-redaction-27ba34fe5dc2deccd61ec8bf13282560632721f8",
+      "directory": "retained-sources/amplifier-bundle-redaction-27ba34fe5dc2deccd61ec8bf13282560632721f8",
+      "originalDirectorySha256": "0131f523047571c488b545aeb765e35f9a0b5f25e7e349dcfe312e1086132590"
+    },
+    {
+      "package": "amplifier-foundation",
+      "version": "1.0.0",
+      "repository": "https://github.com/microsoft/amplifier-foundation",
+      "revision": "b74d819275c11ddcfd6625c59969e6bb4be6619e",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-foundation-b74d819275c11ddcfd6625c59969e6bb4be6619e",
+      "directory": "retained-sources/amplifier-foundation-b74d819275c11ddcfd6625c59969e6bb4be6619e",
+      "originalDirectorySha256": "61e9367fdfbc3a5c725d2e8e871cad05e31ba1d01a42df08d0719b42224243c2"
+    },
+    {
+      "package": "amplifier-module-context-managed",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-context-managed",
+      "revision": "8432c0d047bd76e0511563454bf7f55d274e7061",
+      "subdirectory": "modules/context-managed",
+      "checkout": "retained-sources/amplifier-bundle-context-managed-8432c0d047bd76e0511563454bf7f55d274e7061",
+      "directory": "retained-sources/amplifier-bundle-context-managed-8432c0d047bd76e0511563454bf7f55d274e7061/modules/context-managed",
+      "originalDirectorySha256": "6fe0ddd9b96208eb4d57fd63199b0b3d01ff1d69e6480abc4ef35115f6d6a72d"
+    },
+    {
+      "package": "amplifier-module-context-simple",
+      "version": "1.0.0",
+      "repository": "https://github.com/microsoft/amplifier-module-context-simple",
+      "revision": "67b3170c47e63f490f5524a2a0ebd500cfd3a73c",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-module-context-simple-67b3170c47e63f490f5524a2a0ebd500cfd3a73c",
+      "directory": "retained-sources/amplifier-module-context-simple-67b3170c47e63f490f5524a2a0ebd500cfd3a73c",
+      "originalDirectorySha256": "9da4bea18569f66e1263e79d5cedcabc1b62b34bd681f420362261df0237fa57"
+    },
+    {
+      "package": "amplifier-module-hook-computer-use",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-computer-use",
+      "revision": "89333b0dd569345cc2f232576ed4dce95e827f97",
+      "subdirectory": "modules/hook-computer-use",
+      "checkout": "retained-sources/amplifier-bundle-computer-use-89333b0dd569345cc2f232576ed4dce95e827f97",
+      "directory": "retained-sources/amplifier-bundle-computer-use-89333b0dd569345cc2f232576ed4dce95e827f97/modules/hook-computer-use",
+      "originalDirectorySha256": "3e25a6464ef60cc1215ff0cd467e7d0403ca1d43eab389d1f5f322e574698159"
+    },
+    {
+      "package": "amplifier-module-hook-context-intelligence",
+      "version": "0.1.3",
+      "repository": "https://github.com/microsoft/amplifier-bundle-context-intelligence",
+      "revision": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+      "subdirectory": "modules/hook-context-intelligence",
+      "checkout": "retained-sources/amplifier-bundle-context-intelligence-f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+      "directory": "retained-sources/amplifier-bundle-context-intelligence-f93097fdc5fe721d8195b6b2220ba99ce326a63b/modules/hook-context-intelligence",
+      "originalDirectorySha256": "a486d499f32aaa167f1caa3084c94581db70a8d40de40fe45423631905561bd1"
+    },
+    {
+      "package": "amplifier-module-hook-redaction",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-redaction",
+      "revision": "27ba34fe5dc2deccd61ec8bf13282560632721f8",
+      "subdirectory": "modules/hook-redaction",
+      "checkout": "retained-sources/amplifier-bundle-redaction-27ba34fe5dc2deccd61ec8bf13282560632721f8",
+      "directory": "retained-sources/amplifier-bundle-redaction-27ba34fe5dc2deccd61ec8bf13282560632721f8/modules/hook-redaction",
+      "originalDirectorySha256": "e896f1b4f7f0c76418065a95cdf20e9e127285fba5d31e461c04406ff834f7ac"
+    },
+    {
+      "package": "amplifier-module-hook-server-data-ops-lockdown",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-context-intelligence",
+      "revision": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+      "subdirectory": "modules/hook-server-data-ops-lockdown",
+      "checkout": "retained-sources/amplifier-bundle-context-intelligence-f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+      "directory": "retained-sources/amplifier-bundle-context-intelligence-f93097fdc5fe721d8195b6b2220ba99ce326a63b/modules/hook-server-data-ops-lockdown",
+      "originalDirectorySha256": "6326196c49312a380e5a83dc93265bc5db109ee6fc30c083d040aa9fe9125e92"
+    },
+    {
+      "package": "amplifier-module-hooks-approval",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-module-hooks-approval",
+      "revision": "c149f1e09757567d0dfc82a83bf21ac274a2061d",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-module-hooks-approval-c149f1e09757567d0dfc82a83bf21ac274a2061d",
+      "directory": "retained-sources/amplifier-module-hooks-approval-c149f1e09757567d0dfc82a83bf21ac274a2061d",
+      "originalDirectorySha256": "422c0585b2510293cfea36d21791d3132e4a1d27c0eb3f22c0030ad14f2ee708"
+    },
+    {
+      "package": "amplifier-module-hooks-deprecation",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-foundation",
+      "revision": "b74d819275c11ddcfd6625c59969e6bb4be6619e",
+      "subdirectory": "modules/hooks-deprecation",
+      "checkout": "retained-sources/amplifier-foundation-b74d819275c11ddcfd6625c59969e6bb4be6619e",
+      "directory": "retained-sources/amplifier-foundation-b74d819275c11ddcfd6625c59969e6bb4be6619e/modules/hooks-deprecation",
+      "originalDirectorySha256": "557df39fe25afe77c40b98c18c15ca3f862ed637955bc0336bccb0ab78d743ab"
+    },
+    {
+      "package": "amplifier-module-hooks-mode",
+      "version": "1.0.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-modes",
+      "revision": "a29ebceb72f02f4340290346d5a4fe0cf486dfec",
+      "subdirectory": "modules/hooks-mode",
+      "checkout": "retained-sources/amplifier-bundle-modes-a29ebceb72f02f4340290346d5a4fe0cf486dfec",
+      "directory": "retained-sources/amplifier-bundle-modes-a29ebceb72f02f4340290346d5a4fe0cf486dfec/modules/hooks-mode",
+      "originalDirectorySha256": "9930752a285740d2e7271569b6af48caee4838516aae104f039d17cbcc9c07e0"
+    },
+    {
+      "package": "amplifier-module-hooks-routing",
+      "version": "0.1.1",
+      "repository": "https://github.com/microsoft/amplifier-bundle-routing-matrix",
+      "revision": "9d9d1cb17ac958a011c99b80096034663fd245b3",
+      "subdirectory": "modules/hooks-routing",
+      "checkout": "retained-sources/amplifier-bundle-routing-matrix-9d9d1cb17ac958a011c99b80096034663fd245b3",
+      "directory": "retained-sources/amplifier-bundle-routing-matrix-9d9d1cb17ac958a011c99b80096034663fd245b3/modules/hooks-routing",
+      "originalDirectorySha256": "eca88ec92186db8c1df6c358e5b0bae88e929b48227b8396afba01501b07820a"
+    },
+    {
+      "package": "amplifier-module-hooks-status-context",
+      "version": "1.0.0",
+      "repository": "https://github.com/microsoft/amplifier-module-hooks-status-context",
+      "revision": "4ccba516d0b8d93c56f9ced588817ea8b15002ba",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-module-hooks-status-context-4ccba516d0b8d93c56f9ced588817ea8b15002ba",
+      "directory": "retained-sources/amplifier-module-hooks-status-context-4ccba516d0b8d93c56f9ced588817ea8b15002ba",
+      "originalDirectorySha256": "97de88e247c3cb528d7919b12043588a150b0ec7f4d6e23e11eefafa34c9129f"
+    },
+    {
+      "package": "amplifier-module-hooks-streaming-ui",
+      "version": "1.0.0",
+      "repository": "https://github.com/microsoft/amplifier-module-hooks-streaming-ui",
+      "revision": "7e41e44160aea17c93a9278ac940bbc77eb7ccbc",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-module-hooks-streaming-ui-7e41e44160aea17c93a9278ac940bbc77eb7ccbc",
+      "directory": "retained-sources/amplifier-module-hooks-streaming-ui-7e41e44160aea17c93a9278ac940bbc77eb7ccbc",
+      "originalDirectorySha256": "df5eb45c45fc9c6742c84980048eb2c033dec2cb83e6894e836cbbb14c5d98cf"
+    },
+    {
+      "package": "amplifier-module-hooks-todo-display",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-foundation",
+      "revision": "b74d819275c11ddcfd6625c59969e6bb4be6619e",
+      "subdirectory": "modules/hooks-todo-display",
+      "checkout": "retained-sources/amplifier-foundation-b74d819275c11ddcfd6625c59969e6bb4be6619e",
+      "directory": "retained-sources/amplifier-foundation-b74d819275c11ddcfd6625c59969e6bb4be6619e/modules/hooks-todo-display",
+      "originalDirectorySha256": "a68f6c083230ac5a6664bf815d1d87fb52972d46f641031ab5471e248606d947"
+    },
+    {
+      "package": "amplifier-module-hooks-todo-reminder",
+      "version": "1.0.0",
+      "repository": "https://github.com/microsoft/amplifier-module-hooks-todo-reminder",
+      "revision": "5bd0f4d5c3e9db521e7d954df3f869c26f0e2a80",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-module-hooks-todo-reminder-5bd0f4d5c3e9db521e7d954df3f869c26f0e2a80",
+      "directory": "retained-sources/amplifier-module-hooks-todo-reminder-5bd0f4d5c3e9db521e7d954df3f869c26f0e2a80",
+      "originalDirectorySha256": "1270ae5c7e17af1c7ecb77099ede9a37eb851db6ec0b50924e7f3f7aeaf91b56"
+    },
+    {
+      "package": "amplifier-module-provider-openai",
+      "version": "1.0.0",
+      "repository": "https://github.com/microsoft/amplifier-module-provider-openai",
+      "revision": "59ac059279788569160b6ef0972e54cd385c0b4a",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-module-provider-openai-59ac059279788569160b6ef0972e54cd385c0b4a",
+      "directory": "retained-sources/amplifier-module-provider-openai-59ac059279788569160b6ef0972e54cd385c0b4a",
+      "originalDirectorySha256": "7b80e07f718c21cd497628059398c80641d45e5c2dfe6f126c1745e5388e4f41"
+    },
+    {
+      "package": "amplifier-module-provider-openai-chatgpt",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-module-provider-openai-chatgpt",
+      "revision": "fdd6c1c8c186b2e9d655e327ec5f7d0e67ec0b2b",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-module-provider-openai-chatgpt-fdd6c1c8c186b2e9d655e327ec5f7d0e67ec0b2b",
+      "directory": "retained-sources/amplifier-module-provider-openai-chatgpt-fdd6c1c8c186b2e9d655e327ec5f7d0e67ec0b2b",
+      "originalDirectorySha256": "3fdaf1eba926adbcc716aebc657b5713932aae6225e3885fce048b3bc4b01724"
+    },
+    {
+      "package": "amplifier-module-tool-apply-patch",
+      "version": "1.0.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-filesystem",
+      "revision": "874b09a4a30f22102cd4926cab10b681700c6a8d",
+      "subdirectory": "modules/tool-apply-patch",
+      "checkout": "retained-sources/amplifier-bundle-filesystem-874b09a4a30f22102cd4926cab10b681700c6a8d",
+      "directory": "retained-sources/amplifier-bundle-filesystem-874b09a4a30f22102cd4926cab10b681700c6a8d/modules/tool-apply-patch",
+      "originalDirectorySha256": "05dd7c91c8ba0138a8a51bad5478426c5df8e598a82232203fa16a84f1977b2e"
+    },
+    {
+      "package": "amplifier-module-tool-bash",
+      "version": "1.0.0",
+      "repository": "https://github.com/microsoft/amplifier-module-tool-bash",
+      "revision": "3ca72d04386d2035a4a0f163f1421fa39be8e02e",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-module-tool-bash-3ca72d04386d2035a4a0f163f1421fa39be8e02e",
+      "directory": "retained-sources/amplifier-module-tool-bash-3ca72d04386d2035a4a0f163f1421fa39be8e02e",
+      "originalDirectorySha256": "ac9ca375c1c22b9bbcee62e3de91bcbe67cd4cf3758657ef1f9bfc57c949d4fc"
+    },
+    {
+      "package": "amplifier-module-tool-computer-use",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-computer-use",
+      "revision": "89333b0dd569345cc2f232576ed4dce95e827f97",
+      "subdirectory": "modules/tool-computer-use",
+      "checkout": "retained-sources/amplifier-bundle-computer-use-89333b0dd569345cc2f232576ed4dce95e827f97",
+      "directory": "retained-sources/amplifier-bundle-computer-use-89333b0dd569345cc2f232576ed4dce95e827f97/modules/tool-computer-use",
+      "originalDirectorySha256": "7eaf4ff5583150ce88a50a13c81029e98110abc9e2dd5ea9e8481f28b5e83aca"
+    },
+    {
+      "package": "amplifier-module-tool-context-intelligence-query",
+      "version": "0.1.3",
+      "repository": "https://github.com/microsoft/amplifier-bundle-context-intelligence",
+      "revision": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+      "subdirectory": "modules/tool-context-intelligence-query",
+      "checkout": "retained-sources/amplifier-bundle-context-intelligence-f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+      "directory": "retained-sources/amplifier-bundle-context-intelligence-f93097fdc5fe721d8195b6b2220ba99ce326a63b/modules/tool-context-intelligence-query",
+      "originalDirectorySha256": "c74dce16eb6a24309d64d3b3cada96785ccc0320c0ac60055ac6b5a390c9a723"
+    },
+    {
+      "package": "amplifier-module-tool-context-intelligence-set-filters",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-context-intelligence",
+      "revision": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+      "subdirectory": "modules/tool-context-intelligence-set-filters",
+      "checkout": "retained-sources/amplifier-bundle-context-intelligence-f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+      "directory": "retained-sources/amplifier-bundle-context-intelligence-f93097fdc5fe721d8195b6b2220ba99ce326a63b/modules/tool-context-intelligence-set-filters",
+      "originalDirectorySha256": "10ec6cbf5990fc0b69a37245b2a775d7e3aa1c19c58b292c1775183b11cc8874"
+    },
+    {
+      "package": "amplifier-module-tool-context-intelligence-transcript",
+      "version": "0.1.1",
+      "repository": "https://github.com/microsoft/amplifier-bundle-context-intelligence",
+      "revision": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+      "subdirectory": "modules/tool-context-intelligence-transcript",
+      "checkout": "retained-sources/amplifier-bundle-context-intelligence-f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+      "directory": "retained-sources/amplifier-bundle-context-intelligence-f93097fdc5fe721d8195b6b2220ba99ce326a63b/modules/tool-context-intelligence-transcript",
+      "originalDirectorySha256": "99b921d318a077990fcf669293f068da096b6a4689abd70d9357653b317e4e7d"
+    },
+    {
+      "package": "amplifier-module-tool-delegate",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-foundation",
+      "revision": "b74d819275c11ddcfd6625c59969e6bb4be6619e",
+      "subdirectory": "modules/tool-delegate",
+      "checkout": "retained-sources/amplifier-foundation-b74d819275c11ddcfd6625c59969e6bb4be6619e",
+      "directory": "retained-sources/amplifier-foundation-b74d819275c11ddcfd6625c59969e6bb4be6619e/modules/tool-delegate",
+      "originalDirectorySha256": "65b01de2374523f071b12ec1a0ad40baab62915a8418c6b4db21ee0f5bc205b6"
+    },
+    {
+      "package": "amplifier-module-tool-exec",
+      "version": "0.1.1",
+      "repository": "https://github.com/microsoft/amplifier-module-tool-exec",
+      "revision": "6dfa11f1f8b171a57ccb54d3a5a347d85fd1086d",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-module-tool-exec-6dfa11f1f8b171a57ccb54d3a5a347d85fd1086d",
+      "directory": "retained-sources/amplifier-module-tool-exec-6dfa11f1f8b171a57ccb54d3a5a347d85fd1086d",
+      "originalDirectorySha256": "47c21dfef69f510bf7f09af86fe44f1110f3cf490ef65ec4d62e0c3573baaae1"
+    },
+    {
+      "package": "amplifier-module-tool-filesystem",
+      "version": "1.0.0",
+      "repository": "https://github.com/microsoft/amplifier-module-tool-filesystem",
+      "revision": "29ab75b32a5a7c066bb366f43d2c0353a87e814b",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-module-tool-filesystem-29ab75b32a5a7c066bb366f43d2c0353a87e814b",
+      "directory": "retained-sources/amplifier-module-tool-filesystem-29ab75b32a5a7c066bb366f43d2c0353a87e814b",
+      "originalDirectorySha256": "cc4bd04959d33cd5c3d00c8a1903dd289598bd3da71f13d3dd326f66ee502519"
+    },
+    {
+      "package": "amplifier-module-tool-image",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-imagegen",
+      "revision": "8acd3773102b77378c0d46da53a901f8297a38fc",
+      "subdirectory": "modules/tool-image",
+      "checkout": "retained-sources/amplifier-bundle-imagegen-8acd3773102b77378c0d46da53a901f8297a38fc",
+      "directory": "retained-sources/amplifier-bundle-imagegen-8acd3773102b77378c0d46da53a901f8297a38fc/modules/tool-image",
+      "originalDirectorySha256": "63eb725b83091dcf5bbca04062912356dd2c34c08e595d230fd2ae4bfd82386c"
+    },
+    {
+      "package": "amplifier-module-tool-mode",
+      "version": "1.0.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-modes",
+      "revision": "a29ebceb72f02f4340290346d5a4fe0cf486dfec",
+      "subdirectory": "modules/tool-mode",
+      "checkout": "retained-sources/amplifier-bundle-modes-a29ebceb72f02f4340290346d5a4fe0cf486dfec",
+      "directory": "retained-sources/amplifier-bundle-modes-a29ebceb72f02f4340290346d5a4fe0cf486dfec/modules/tool-mode",
+      "originalDirectorySha256": "b792806be4a2d7951bb343812ce5755f83bfbeb475d24dd5e5ed1235dd1f9992"
+    },
+    {
+      "package": "amplifier-module-tool-recipes",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-recipes",
+      "revision": "49dbbb38c1b80eb92ecc6a635d874ff4f41be42d",
+      "subdirectory": "modules/tool-recipes",
+      "checkout": "retained-sources/amplifier-bundle-recipes-49dbbb38c1b80eb92ecc6a635d874ff4f41be42d",
+      "directory": "retained-sources/amplifier-bundle-recipes-49dbbb38c1b80eb92ecc6a635d874ff4f41be42d/modules/tool-recipes",
+      "originalDirectorySha256": "0c92ce683b4cca2b6d56a51d24c2d97d2318aec82f4c55554c5be66eecb904cd"
+    },
+    {
+      "package": "amplifier-module-tool-search",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-module-tool-search",
+      "revision": "ccd11795f6bb47853cfd1761b126f3b40d95a517",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-module-tool-search-ccd11795f6bb47853cfd1761b126f3b40d95a517",
+      "directory": "retained-sources/amplifier-module-tool-search-ccd11795f6bb47853cfd1761b126f3b40d95a517",
+      "originalDirectorySha256": "d400736a8071ca8f2edf38443c282697e9b80f08ce65a85563465ea246b248fe"
+    },
+    {
+      "package": "amplifier-module-tool-server-data-ops",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-context-intelligence",
+      "revision": "f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+      "subdirectory": "modules/tool-server-data-ops",
+      "checkout": "retained-sources/amplifier-bundle-context-intelligence-f93097fdc5fe721d8195b6b2220ba99ce326a63b",
+      "directory": "retained-sources/amplifier-bundle-context-intelligence-f93097fdc5fe721d8195b6b2220ba99ce326a63b/modules/tool-server-data-ops",
+      "originalDirectorySha256": "ba1eb49759f7528e188d7461141ab7f5750578ba29e40f682db1739c4ec111e9"
+    },
+    {
+      "package": "amplifier-module-tool-skills",
+      "version": "1.0.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-skills",
+      "revision": "5f05f98c60b5a1b3d17b7f6038014ab4df858c77",
+      "subdirectory": "modules/tool-skills",
+      "checkout": "retained-sources/amplifier-bundle-skills-5f05f98c60b5a1b3d17b7f6038014ab4df858c77",
+      "directory": "retained-sources/amplifier-bundle-skills-5f05f98c60b5a1b3d17b7f6038014ab4df858c77/modules/tool-skills",
+      "originalDirectorySha256": "0494b39515a2a81855c491231a4249cc63894ca955caeec1c0d7a56586136971"
+    },
+    {
+      "package": "amplifier-module-tool-todo",
+      "version": "1.0.0",
+      "repository": "https://github.com/microsoft/amplifier-module-tool-todo",
+      "revision": "894c6d3fa5a7a12d075533602817763d785d8963",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-module-tool-todo-894c6d3fa5a7a12d075533602817763d785d8963",
+      "directory": "retained-sources/amplifier-module-tool-todo-894c6d3fa5a7a12d075533602817763d785d8963",
+      "originalDirectorySha256": "f5d904153f638f088d2e8040bed2e5113d6ce614e28fed8459899cfb440edaf9"
+    },
+    {
+      "package": "amplifier-module-tool-transcript",
+      "version": "0.1.0",
+      "repository": "https://github.com/microsoft/amplifier-bundle-context-managed",
+      "revision": "8432c0d047bd76e0511563454bf7f55d274e7061",
+      "subdirectory": "modules/tool-transcript",
+      "checkout": "retained-sources/amplifier-bundle-context-managed-8432c0d047bd76e0511563454bf7f55d274e7061",
+      "directory": "retained-sources/amplifier-bundle-context-managed-8432c0d047bd76e0511563454bf7f55d274e7061/modules/tool-transcript",
+      "originalDirectorySha256": "2f4e896c736389048375448cd33eca2747742f171930554659306e1176a860dc"
+    },
+    {
+      "package": "amplifier-module-tool-web",
+      "version": "1.0.0",
+      "repository": "https://github.com/microsoft/amplifier-module-tool-web",
+      "revision": "2a58cf71f6f941f5b5ef28d59564f5d47af5f294",
+      "subdirectory": "",
+      "checkout": "retained-sources/amplifier-module-tool-web-2a58cf71f6f941f5b5ef28d59564f5d47af5f294",
+      "directory": "retained-sources/amplifier-module-tool-web-2a58cf71f6f941f5b5ef28d59564f5d47af5f294",
+      "originalDirectorySha256": "3d0359db6684fdb3f14a36594c5ff5a0ea55fe5c40dd1a8fb7e4f3cdb92f7d42"
+    }
+  ]
+}

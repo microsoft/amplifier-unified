@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "files": {
+    "command-shape.json": "9f982d6b3391412000c80e09d291280c49e7910979835c9c495887d20c6848ed",
+    "retained-source-bindings.json": "81e28960bfea3b4e8e226317c6da3bc2683ca58722e63a81e2b60e70388d410c",
+    "uv.lock": "7e265366f8bc0b8ad1285362916ae4e04e112e54a8fe10461e5363a77fc8d1ee",
+    "source-policy.json": "eec9f000222a01f87f5ee18e2fcaef9ab113e3fc032e4342a13d20774e56ab8e",
+    "installed-source-graph.json": "55fa05f09f9c4dc618fd48209c9949426bc97fe787e2921ac497e16b6279bd7e",
+    "pyproject.toml": "eef57732d52c92934a97e9617f14a37a8dd5c3934195a2f1ba08fa8a71d8318d",
+    "README.txt": "bfa86acc8fc4ccee30cfec43aa0c6a07bc14beb96ebb79fc6fe00b14e8cd72f3"
+  },
+  "original": {
+    "pyprojectSha256": "eef57732d52c92934a97e9617f14a37a8dd5c3934195a2f1ba08fa8a71d8318d",
+    "lockSha256": "f468af3043bdc3a45d9323b79d91911b5a17084fac1bacb0f4053dd0965edb39"
+  },
+  "sanitization": {
+    "onlyDirectoryStringsChanged": 148,
+    "exactPublicSourceBindings": 37,
+    "allOtherParsedTomlEqual": true,
+    "publicRepositoriesVerified": 34
+  },
+  "base": {
+    "run": "46395385803",
+    "producerSource": "996543bfca73f9ae6b4119c6dd6eb976c4c079b0",
+    "qualificationSha256": "372df21cceb50e9fbaa24cd5137edd8dfbe6efbe371a1743620c293eb9e65df6"
+  },
+  "expectedComponents": {
+    "amplifier-bundle-context-managed": "8dd863ef73b1687717c8e0bd69e66a3acb40982a",
+    "amplifier-module-loop-streaming": "5022b3c8f1fe767309c7c165dc252ea5473a8938"
+  }
+}
