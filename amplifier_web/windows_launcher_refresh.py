@@ -59,6 +59,8 @@ class NoHold(RuntimeError):
 
 def _python(prefix, windowless=False):
     if _WINDOWS:
+        if (Path(prefix).parent / "bundle.json").is_file():
+            return Path(prefix) / ("pythonw.exe" if windowless else "python.exe")
         return Path(prefix) / "Scripts" / ("pythonw.exe" if windowless else "python.exe")
     return Path(prefix) / "bin/python"
 
@@ -174,7 +176,11 @@ def plan(service, home):
     from .app_release_artifacts import filename, verify
     from .app_updates import validated_extras, version_tuple
     home, prefix = Path(home), Path(service.launcher)
-    if prefix.name != "amplifier-unified" or not _python(prefix, windowless=True).is_file():
+    from .windows_consumer_payload import prefix as payload_prefix, record as payload_record
+    packaged = prefix == payload_prefix(home.parent)
+    if packaged:
+        payload_record(home)
+    if (not packaged and prefix.name != "amplifier-unified") or not _python(prefix, windowless=True).is_file():
         raise Refused("The start-at-sign-in task does not start an Amplifier launcher that this command knows.")
     old = launcher_facts(prefix)
     target = generations.active(home)
@@ -197,6 +203,18 @@ def plan(service, home):
     if (version_tuple(old["version"]) and version_tuple(version)
             and version_tuple(old["version"]) > version_tuple(version)):
         raise Refused(f"The launcher (version {old['version']}) is newer than the active app version ({version}).")
+    if packaged:
+        if not validated.get("consumerBundle"):
+            raise Refused("A complete host launcher requires a complete qualified host update.")
+        generations.verify_candidate(target)
+        from .consumer_updates import selected_runtime
+        runtime = selected_runtime(target["folder"], validated)
+        if runtime.manifest["target"] != "windows-x86_64":
+            raise Refused("The selected launcher update is for another platform.")
+        return {"action": "refresh", "packaged": True, "old": old, "target": target,
+                "validated": validated, "graph": validated["componentGraph"], "extras": validated.get("extras", []),
+                "source": runtime.folder, "entries": [], "store": home.parent, "wheel": None,
+                "new": {"version": version, "revision": revision}}
     if not artifact:
         raise Refused("The active app version was not installed from an official release file.")
     try:
@@ -232,7 +250,7 @@ def _consumer(home, prefix):
     """Setup's own receipts, when setup made this installation."""
     root = Path(home).parent
     if (Path(home).name == "app" and (root / "consumer-install.json").is_file()
-            and _same(prefix, root / "tools/amplifier-unified")):
+            and (_same(prefix, root / "tools/amplifier-unified") or _same(prefix, root / "host/python"))):
         return root
     return None
 
@@ -419,11 +437,15 @@ async def refresh(service, home, *, check=False, recover=False, wait=180, proces
 
 def _outside(service):
     if service.inside_host():
-        raise Refused("This command was started from inside the running app. The refresh stops the app, "
-                      "which would end this command too. Start it from outside the app.")
+        error = Refused("This command was started from inside the running app. The refresh stops the app, "
+                        "which would end this command too. Start it from outside the app.")
+        error.ancestry = {"operation": "host-descendant"}
+        raise error
     if _same(sys.prefix, service.launcher):
-        raise Refused("This command was started with the launcher's own Python. Start it with the Python "
-                      "of the active app version.")
+        error = Refused("This command was started with the launcher's own Python. Start it with the Python "
+                        "of the active app version.")
+        error.ancestry = {"operation": "launcher-python"}
+        raise error
 
 
 def _refuse_stale(home, registration):
@@ -473,7 +495,9 @@ async def _run(service, home, wait, process, *, request=None):
                             for name, raw in receipts.items()},
                "entries": {str(path): _digest(path) for path in selected["entries"]},
                "unused": str(_free(selected["store"] / "launcher-not-used")),
-               "wheel": None if wheel.exists() else str(wheel)}
+               "wheel": None if wheel is None or wheel.exists() else str(wheel)}
+    if selected.get("packaged"):
+        journal["packaged"] = True
     # Everything that a rollback needs is saved before the first effect. If this
     # process is ended, the next run puts the previous state back from it.
     _write(home, _services(home) / JOURNAL, json.dumps(journal))
@@ -496,63 +520,22 @@ async def _run(service, home, wait, process, *, request=None):
                 or pointer.read_bytes() != base64.b64decode(journal["pointer"])):
             raise Refused("The installation changed while Amplifier stopped.")
         state["step"] = "copying the release file"
-        if wheel.exists():
+        if selected.get("packaged"):
+            await _refresh_payload(service, home, selected, previous, root, receipts, process, stopped, state)
+        elif wheel.exists():
             if _sha(wheel) != selected["source"]["sha256"]:
                 raise ValueError("Another file has the release file's name.")
         else:
             # The first change in the installation folder itself.
             await _settled(_copy, selected["source"]["path"], wheel)
-        artifact = {**{key: selected["source"][key] for key in ("url", "sha256")}, "path": str(wheel)}
-        state["step"] = "keeping the previous launcher"
-        await stopped()
-        await _move(prefix, previous)
-        state["step"] = "installing the launcher"
-        from .reset import repository_environment
-        environment = repository_environment({
-            **os.environ, "PATH": service.tool_path, **service.launch_roots,
-            "AMPLIFIER_GITHUB_ACCESS": service.github_access})
-        environment.update(UV_TOOL_DIR=str(prefix.parent), UV_TOOL_BIN_DIR=str(selected["bin"]),
-                           UV_NO_CONFIG="1", UV_NO_PROGRESS="1", UV_NO_BUILD_PACKAGE="amplifier-core")
-        await process(selected["uv"], "tool", "install", "--force", "--python", str(selected["python"]),
-                      "--link-mode", "copy", "--overrides", str(selected["requirements"]),
-                      "--with-requirements", str(selected["requirements"]),
-                      install_requirement(selected["new"]["revision"], selected["extras"], artifact),
-                      env=environment, timeout=900)
-        state["step"] = "checking the new launcher"
-        python = _python(prefix)
-        if not python.is_file() or not _python(prefix, windowless=True).is_file():
-            raise ValueError("The new launcher has no Python entry.")
-        probe = probe_record(await process(python, "-I", "-c", PROBE, env=environment, timeout=120))
-        if not probe or probe.get("ok") is not True or probe.get("version") != selected["new"]["version"]:
-            raise ValueError("The new launcher does not start as the expected version.")
-        if await components.read_graph(process, python, artifact=artifact) != selected["graph"]:
-            raise ValueError("The new launcher's packages differ from the app's packages.")
-        # The new launcher's own reader must accept the active app before it owns it.
-        if not await generations.can_read_candidate(process, prefix, _python(target["prefix"]),
-                                                    validated, home=home):
-            raise ValueError("The new launcher cannot read the active app version.")
-        fresh = launcher_facts(prefix)
-        if fresh["revision"] != selected["new"]["revision"] or fresh["identity"] == old["identity"]:
-            raise ValueError("The new launcher identity is not the expected one.")
-        state["step"] = "binding the app to the new launcher"
-        await stopped()
-        generations.rebind(home, old["identity"], prefix)
-        if root is not None:
-            state["step"] = "updating setup's records"
-            receipt = json.loads(receipts["consumer-install.json"])
-            receipt.update(version=selected["new"]["version"], revision=selected["new"]["revision"],
-                           artifact=artifact, graph=selected["graph"])
-            await _settled(_write, root, root / "consumer-install.json", json.dumps(receipt))
-            await process(python, "-I", "-B", "-m", "amplifier_web.windows_consumer", "--root", str(root),
-                          "--audit", env=environment, timeout=300)
+        if not selected.get("packaged"):
+            await _refresh_wheel(service, home, selected, previous, root, receipts, process, stopped, state, wheel)
         state["step"] = "starting Amplifier"
         await asyncio.to_thread(service.start)
         # A first start of new files can be slow: one more wait while the task still runs.
         if not (await service.ready(wait) or (await asyncio.to_thread(service.running)
                                               and await service.ready(wait))):
             raise RuntimeError("The app did not become ready with the new launcher.")
-        # From here the refresh stands. A record that says so is never rolled
-        # back, even if it cannot be removed afterwards.
         state["step"] = "recording the result"
         _write(home, _services(home) / JOURNAL, json.dumps({**journal, "done": True}))
     except BaseException as error:
@@ -573,9 +556,94 @@ async def _run(service, home, wait, process, *, request=None):
         _record(home, {"result": "refreshed", "from": facts["launcher"], "to": fresh, "previous": str(previous)})
     return {"ok": True, "changed": True, "action": "refresh", "launcher": fresh, "app": fresh,
             "previousLauncher": str(previous), "state": "refreshed", "running": True, "ready": True,
-            "message": f"The launcher now has version {fresh['version']} (it had {old['version']}). "
-                       "Amplifier is running. The previous launcher is kept in this folder, which you "
-                       f"can delete later: {previous}"}
+            "message": "The launcher was updated and Amplifier is ready."}
+
+
+async def _refresh_payload(service, home, selected, previous, root, receipts, process, stopped, state):
+    """Replace a complete payload inside the existing refresh transaction."""
+    from . import application_generations as generations
+    from .consumer_bundles import stage_bundle
+    from .consumer_runtime import load_runtime
+    from .consumer_updates import qualify_runtime
+    prefix, validated = Path(service.launcher), selected["validated"]
+    delivery = validated["consumerBundle"]
+    await stopped()
+    state["step"] = "keeping the previous launcher"
+    await _move(prefix.parent, previous)
+    state["step"] = "copying the complete host"
+    await _settled(lambda: stage_bundle(selected["source"], prefix.parent,
+        expected_sha256=delivery["manifestSha256"], target=delivery["target"]))
+    runtime = load_runtime(prefix.parent, expected_sha256=delivery["manifestSha256"])
+    state["step"] = "checking the new launcher"
+    qualified = await qualify_runtime(runtime, run=process)
+    if qualified["componentDigest"] != validated["componentDigest"]:
+        raise ValueError("The complete launcher's packages differ from the active app.")
+    fresh = launcher_facts(prefix)
+    if fresh["revision"] != selected["new"]["revision"] or fresh["identity"] == selected["old"]["identity"]:
+        raise ValueError("The complete launcher identity is not the expected one.")
+    state["step"] = "updating setup's records"
+    receipt = json.loads(receipts["consumer-install.json"])
+    receipt.update(version=selected["new"]["version"], revision=selected["new"]["revision"], delivery=delivery)
+    await _settled(_write, root, root / "consumer-install.json", json.dumps(receipt))
+    await process(runtime.python, "-B", "-I", "-m", "amplifier_web.windows_consumer", "--root", str(root),
+                  "--audit", env={**os.environ, **runtime.environment()}, timeout=300)
+    if not await generations.can_read_candidate(process, prefix, generations.executable(selected["target"]),
+                                                validated, home=home):
+        raise ValueError("The complete launcher cannot read the active app version.")
+    await stopped()
+    state["step"] = "binding the app to the new launcher"
+    generations.rebind(home, selected["old"]["identity"], prefix)
+
+
+async def _refresh_wheel(service, home, selected, previous, root, receipts, process, stopped, state, wheel):
+    from . import app_component_graph as components, application_generations as generations
+    from .app_updates import PROBE, install_requirement
+    from .update_diagnostics import probe_record
+    prefix, target, validated = Path(service.launcher), selected["target"], selected["validated"]
+    old = selected["old"]
+    artifact = {**{key: selected["source"][key] for key in ("url", "sha256")}, "path": str(wheel)}
+    state["step"] = "keeping the previous launcher"
+    await stopped()
+    await _move(prefix, previous)
+    state["step"] = "installing the launcher"
+    from .reset import repository_environment
+    environment = repository_environment({
+        **os.environ, "PATH": service.tool_path, **service.launch_roots,
+        "AMPLIFIER_GITHUB_ACCESS": service.github_access})
+    environment.update(UV_TOOL_DIR=str(prefix.parent), UV_TOOL_BIN_DIR=str(selected["bin"]),
+                       UV_NO_CONFIG="1", UV_NO_PROGRESS="1", UV_NO_BUILD_PACKAGE="amplifier-core")
+    await process(selected["uv"], "tool", "install", "--force", "--python", str(selected["python"]),
+                  "--link-mode", "copy", "--overrides", str(selected["requirements"]),
+                  "--with-requirements", str(selected["requirements"]),
+                  install_requirement(selected["new"]["revision"], selected["extras"], artifact),
+                  env=environment, timeout=900)
+    state["step"] = "checking the new launcher"
+    python = _python(prefix)
+    if not python.is_file() or not _python(prefix, windowless=True).is_file():
+        raise ValueError("The new launcher has no Python entry.")
+    probe = probe_record(await process(python, "-I", "-c", PROBE, env=environment, timeout=120))
+    if not probe or probe.get("ok") is not True or probe.get("version") != selected["new"]["version"]:
+        raise ValueError("The new launcher does not start as the expected version.")
+    if await components.read_graph(process, python, artifact=artifact) != selected["graph"]:
+        raise ValueError("The new launcher's packages differ from the app's packages.")
+    # The new launcher's own reader must accept the active app before it owns it.
+    if not await generations.can_read_candidate(process, prefix, _python(target["prefix"]),
+                                                validated, home=home):
+        raise ValueError("The new launcher cannot read the active app version.")
+    fresh = launcher_facts(prefix)
+    if fresh["revision"] != selected["new"]["revision"] or fresh["identity"] == old["identity"]:
+        raise ValueError("The new launcher identity is not the expected one.")
+    state["step"] = "binding the app to the new launcher"
+    await stopped()
+    generations.rebind(home, old["identity"], prefix)
+    if root is not None:
+        state["step"] = "updating setup's records"
+        receipt = json.loads(receipts["consumer-install.json"])
+        receipt.update(version=selected["new"]["version"], revision=selected["new"]["revision"],
+                       artifact=artifact, graph=selected["graph"])
+        await _settled(_write, root, root / "consumer-install.json", json.dumps(receipt))
+        await process(python, "-I", "-B", "-m", "amplifier_web.windows_consumer", "--root", str(root),
+                      "--audit", env=environment, timeout=300)
 
 
 def _current(path):
@@ -626,6 +694,10 @@ def _pending(home, journal, *, unused=True):
         for name, text in (journal.get("consumer") or {}).items():
             if _current(root / name) != (None if text is None else base64.b64decode(text)):
                 return True
+        if journal.get("packaged") is True:
+            from .windows_consumer_payload import runtime, qualification
+            runtime(root)
+            qualification(root)
         target = generations.active(home)
         return (generations.bootstrap_identity(prefix) != journal["old"] or target is None
                 or target["bootstrap"] != journal["old"]
@@ -645,6 +717,7 @@ async def _undo(service, home, journal, wait, *, earlier=False):
     home = Path(home)
     prefix, previous, unused = Path(journal["prefix"]), Path(journal["previous"]), Path(journal["unused"])
     root = Path(journal["root"]) if journal.get("root") else None
+    storage = prefix.parent if journal.get("packaged") is True else prefix
     saved = base64.b64decode(journal["pointer"])
     receipts = {name: None if text is None else base64.b64decode(text)
                 for name, text in (journal.get("consumer") or {}).items()}
@@ -677,13 +750,13 @@ async def _undo(service, home, journal, wait, *, earlier=False):
                     elif _current(root / name) != raw:
                         await _settled(_write, root, root / name, raw)
                 if previous.exists():
-                    if prefix.exists():
-                        await _move(prefix, unused)
-                    await _move(previous, prefix)
+                    if storage.exists():
+                        await _move(storage, unused)
+                    await _move(previous, storage)
                 # The new launcher is set aside now, by this run or by an earlier
                 # rollback that was ended. Its record names the start programs it added.
                 await _settled(_restore_entries, prefix, journal["entries"],
-                               _entry_points(unused) if unused.exists() else [])
+                               _entry_points(unused) if unused.exists() and not journal.get("packaged") else [])
             except Exception:
                 problems.append("the previous launcher could not be put back")
         if not problems and _pending(home, journal, unused=False):
@@ -932,7 +1005,22 @@ async def automatic(home, request_id, *, service, wait=180, process=None,
                 if request.get("registration") != service.registration:
                     _retire_task(home)
                     return {}
-                _outside(service)
+                try:
+                    _outside(service)
+                except Refused as error:
+                    # Only a new, unchanged request with no earlier work can
+                    # settle as a pre-effect refusal. Recovery/terminal records
+                    # remain authoritative, including unknown prior effects.
+                    current = read_json(home, REQUEST)
+                    prior = read_json(home, RECORD)
+                    if (current == request and current.get("status") == "open"
+                            and current.get("registration") == service.registration
+                            and unfinished(home) is None
+                            and (prior is None or prior.get("request") != request_id)):
+                        _automatic_record(home, request, state="settled", result="refused",
+                                          step="checking refresh custody", errorType=type(error).__name__,
+                                          preflightFailure=_custody_failure(error))
+                    raise  # Preserve the helper's failure exit, without a dialog.
                 if journal_kind(home, service.registration) == "stale":
                     set_stale_aside(home)
                 journal, record = unfinished(home), read_json(home, RECORD)
@@ -967,6 +1055,34 @@ async def automatic(home, request_id, *, service, wait=180, process=None,
     return result
 
 
+MAX_START_SECONDS = 180
+
+
+def _custody_failure(error):
+    """Finite private diagnostic facts, never paths or exception messages."""
+    value = {"operation": "outside-check"}
+    facts = getattr(error, "ancestry", None)
+    if isinstance(facts, dict):
+        if facts.get("operation") in {
+            "host-descendant", "launcher-python", "reading-host", "opening-host", "matching-host",
+            "opening-caller", "checking-ancestor", "querying-parent", "opening-parent", "checking-parent",
+        }:
+            value["operation"] = facts["operation"]
+        pid = facts.get("processId")
+        if type(pid) is int and 0 < pid < 2 ** 32:
+            value["processId"] = pid
+    cause = error.__cause__
+    if isinstance(cause, (OSError, ValueError, KeyError, TypeError)):
+        name = type(cause).__name__
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", name):
+            value["causeType"] = name
+        for key in ("errno", "winerror"):
+            number = getattr(cause, key, None)
+            if type(number) is int and -(2 ** 31) <= number < 2 ** 32:
+                value[key] = number
+    return value
+
+
 class TaskService:
     """The owned start-at-sign-in task: where the launcher is, and how the app stops and starts."""
 
@@ -978,9 +1094,12 @@ class TaskService:
             raise Refused("No Amplifier start-at-sign-in task exists for this data folder and this Windows account.")
         self.spec = spec
         self.registration = spec.registration_id
-        self.launcher = Path(spec.python).parent.parent
+        from .windows_consumer_payload import bootstrap as task_bootstrap
+        self.launcher = task_bootstrap(spec.python, home)
         self.tool_path, self.launch_roots = spec.tool_path, dict(spec.launch_roots)
         self.github_access = spec.github_access
+        self._start_pending = False
+        self._started_run = None
 
     def running(self):
         value, spec = self._service._read(self.home)
@@ -989,18 +1108,57 @@ class TaskService:
         return value.get("instances", 0) != 0
 
     def inside_host(self):
-        # A process that the app started is a descendant of its host.
-        from .windows_task_runtime import parent_pid, read
-        record, pid, seen = read(self.spec), os.getpid(), set()
-        while record and pid and pid not in seen:
-            if pid == record["pid"]:
-                return True
-            seen.add(pid)
-            try:
-                pid = parent_pid(pid)
-            except (OSError, ProcessLookupError):
-                break
-        return False
+        # Toolhelp parent IDs outlive their processes and may be reused. Keep
+        # native handles and check birth order before accepting any parent edge.
+        from .windows_task_runtime import parent_pid, read, process, matches
+        if not self.running():
+            return False
+        reason = "The command's process ancestry could not be confirmed; no refresh was started."
+        operation, process_id = "reading-host", None
+        try:
+            record = read(self.spec)
+            if record is None:
+                raise Refused(reason)
+            with ExitStack() as held:
+                operation, process_id = "opening-host", record["pid"]
+                host = held.enter_context(process(record["pid"]))
+                operation = "matching-host"
+                if not matches(record, host) or host["exited"]():
+                    raise Refused(reason)
+                operation, process_id = "opening-caller", os.getpid()
+                current = held.enter_context(process(os.getpid(), query_only=True))
+                seen = set()
+                for _ in range(64):
+                    operation = "checking-ancestor"
+                    if current is None or current["pid"] in seen:
+                        raise Refused(reason)
+                    process_id = current["pid"]
+                    seen.add(current["pid"])
+                    if current["pid"] == host["pid"]:
+                        return True
+                    if int(current["created"]) < int(host["created"]):
+                        # The verified host was born after this caller/ancestor.
+                        return False
+                    operation = "querying-parent"
+                    parent = parent_pid(current["pid"])
+                    if not parent:
+                        return False
+                    operation, process_id = "opening-parent", parent
+                    older = held.enter_context(process(parent, query_only=True))
+                    operation = "checking-parent"
+                    if older is None or int(older["created"]) > int(current["created"]):
+                        # An unrelated reused intermediate ID does not establish
+                        # what the now-missing original parent descended from.
+                        raise Refused(reason)
+                    current = older
+                raise Refused(reason)
+        except Refused as error:
+            error.ancestry = {"operation": operation, "processId": process_id}
+            raise
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            refused = Refused(reason)
+            refused.ancestry = {"operation": operation, "processId": process_id}
+            raise refused from error
 
     def handoff_in_flight(self):
         from .windows_app_recovery import read
@@ -1008,7 +1166,13 @@ class TaskService:
         return bool(value and value["status"] in {"prepared", "restoring"})
 
     def stop(self):
-        self._service.command("stop", self.home)
+        if self._start_pending:
+            raise RuntimeError("The new host's identity is not confirmed; reconcile before stopping.")
+        if self._started_run is None:
+            self._service.command("stop", self.home)
+        else:
+            self.stop_exact(self._started_run)
+            self._started_run = None
 
     def run(self):
         from .windows_task_runtime import read, process, matches
@@ -1028,7 +1192,36 @@ class TaskService:
         self._service._stop(value, spec, expected=run)
 
     def start(self):
-        self._service.command("start", self.home)
+        from .windows_task_runtime import read, process, matches
+        if self._start_pending:
+            raise RuntimeError("The previous start is unconfirmed; reconcile before retrying.")
+        value, spec = self._service._read(self.home)
+        if spec != self.spec or value.get("instances") != 0:
+            raise RuntimeError("The owned task is not stopped; no fresh start was requested.")
+        previous = read(spec)
+        self._start_pending, self._started_run = True, None
+        # Scheduler acceptance precedes the host's private identity. An immediate
+        # rollback must not send Stop using the retained, already exited receipt.
+        accepted = self._service._scheduler("start", spec.sid, previous=value["xml"], require_stopped=True)
+        seen_instance = accepted.get("instances") == 1
+        deadline = time.monotonic() + MAX_START_SECONDS
+        while True:
+            current, installed = self._service._read(self.home)
+            count = current.get("instances")
+            if installed != spec or count not in (0, 1) or (seen_instance and count == 0):
+                raise RuntimeError("The fresh task stopped or changed before its host was confirmed.")
+            seen_instance = seen_instance or count == 1
+            record = read(spec)
+            if count == 1 and record is not None and (previous is None or record["run"] != previous["run"]):
+                with process(record["pid"]) as actual:
+                    if actual and matches(record, actual) and not actual["exited"]():
+                        self._started_run = run_identity(record)
+                        self._start_pending = False
+                        return
+                raise RuntimeError("The new host's native process identity was not confirmed.")
+            if time.monotonic() >= deadline:
+                raise RuntimeError("The new host did not publish its identity; reconcile before retrying.")
+            time.sleep(0.1)
 
     async def ready(self, wait):
         from .installation_health import status

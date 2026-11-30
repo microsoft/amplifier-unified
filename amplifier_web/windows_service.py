@@ -153,7 +153,9 @@ class TaskSpec:
         return cls(**json.loads(base64.b64decode(value, validate=True).decode("utf-8")))
 
     def arguments(self) -> str:
-        command = subprocess.list2cmdline(["-I", "-m", "amplifier_web.windows_service", "--run", self.encoded()])
+        packaged = PureWindowsPath(self.python).parent == PureWindowsPath(self.data_dir).parent / "host/python"
+        command = subprocess.list2cmdline([*(["-B"] if packaged else []), "-I", "-m",
+                                          "amplifier_web.windows_service", "--run", self.encoded()])
         if len(command.encode("utf-16-le")) // 2 > 30000:
             raise ValueError("Task action exceeds the Windows command-line budget.")
         return command
@@ -411,7 +413,13 @@ try {
         switch ($p.op) {
             'create' { $task = $folder.RegisterTask($p.name, $p.xml, 2, $p.sid, $null, 3, $null) }
             'replace' { $task = $folder.RegisterTask($p.name, $p.xml, 4, $p.sid, $null, 3, $null) }
-            'start' { if ($task.GetInstances(0).Count -eq 0) { $null = $task.Run($null) } }
+            'start' {
+                $instances = $task.GetInstances(0).Count
+                if ($p.requireStopped -and $instances -ne 0) {
+                    throw 'Task appeared before the requested fresh start; reconcile status'
+                }
+                if ($instances -eq 0) { $null = $task.Run($null) }
+            }
             'remove' { $folder.DeleteTask($p.name, 0); $task = $null }
             'retire' { $folder.DeleteTask($p.name, 0); $task = $null }
             default { throw 'Unsupported operation' }
@@ -448,13 +456,17 @@ def _powershell() -> str:
     return str(PureWindowsPath(buffer.value) / "WindowsPowerShell/v1.0/powershell.exe")
 
 
-def _scheduler(op: str, sid: str, *, previous=None, xml=None, name=None) -> dict:
+def _scheduler(op: str, sid: str, *, previous=None, xml=None, name=None, require_stopped=False) -> dict:
     if _owner() != sid:
         raise WindowsServiceError("The task owner does not match the process token.")
     if op not in {"query", "create", "replace", "start", "remove", "retire"}:
         raise ValueError("Unknown task operation.")
+    if type(require_stopped) is not bool or (require_stopped and op != "start"):
+        raise ValueError("A stopped task is required only for a fresh start.")
     payload = json.dumps({"op": op, "sid": sid, "name": name or task_name(sid),
-                          "previous": previous, "xml": xml}, ensure_ascii=True).encode("ascii")
+                          "previous": previous, "xml": xml,
+                          **({"requireStopped": require_stopped} if op == "start" else {})},
+                         ensure_ascii=True).encode("ascii")
     if len(payload) > 4 * LIMIT:
         raise ValueError("Task request is too large.")
     try:
@@ -552,7 +564,8 @@ def _background_python(data_dir=None):
             prefix = Path(bootstrap["prefix"])
             if bootstrap_identity(prefix) != bootstrap:
                 raise WindowsServiceError("The stable task bootstrap changed; registration refused.")
-            path = prefix / "Scripts/python.exe"
+            from .windows_consumer_payload import bootstrap_python
+            path = bootstrap_python(prefix, data_dir)
     if path.name.lower() not in {"python.exe", "pythonw.exe"}:
         raise WindowsServiceError("The background host requires an installed CPython interpreter.")
     windowless = path.with_name("pythonw.exe")
@@ -695,7 +708,8 @@ def update_owner(data_dir):
         return None
     # The task's stable bootstrap must support qualified immutable generations.
     from .application_generations import supports
-    if not supports(Path(spec.python).parent.parent):
+    from .windows_consumer_payload import bootstrap as task_bootstrap
+    if not supports(task_bootstrap(spec.python, spec.data_dir)):
         return None
     return spec
 
@@ -723,9 +737,13 @@ def installed_target(data_dir):
     python, _ = _launch_python(spec)
     if not Path(sys.executable).samefile(python):
         raise WindowsServiceError("The running app differs from the qualified background launch.")
-    bootstrap = address(Path(spec.python).parent.parent)
+    from .windows_consumer_payload import bootstrap as task_bootstrap, prefix as payload_prefix, record
+    bootstrap = address(task_bootstrap(spec.python, data_dir))
     with directory(bootstrap, owned_root=bootstrap):
         bootstrap_identity(bootstrap)
+    if bootstrap == payload_prefix(Path(data_dir).parent):
+        value = record(data_dir)
+        return bootstrap, Path(value["launcher"])
     launcher = bootstrap / "Scripts/amplifier-unified.exe"
     with directory(launcher.parent, owned_root=bootstrap) as pinned:
         if not pinned.read_private(launcher.name, limit=1024 * 1024).startswith(b"MZ"):
@@ -817,15 +835,16 @@ def _run(encoded: str) -> None:
 
 def _launch_python(spec):
     """Select only this installation's canonical verified app generation."""
-    from .application_generations import active, bootstrap_identity, verify_candidate
-    bootstrap = Path(spec.python).parent.parent
+    from .application_generations import active, bootstrap_identity, verify_candidate, executable
+    from .windows_consumer_payload import bootstrap as task_bootstrap
+    bootstrap = task_bootstrap(spec.python, spec.data_dir)
     target = active(spec.data_dir)
     if target is None:
         return spec.python, None
     if target.get("bootstrap") != bootstrap_identity(bootstrap):
         raise WindowsServiceError("The application generation belongs to another installation.")
     verify_candidate(target)
-    python = target["prefix"] / "Scripts/pythonw.exe"
+    python = executable(target).with_name("pythonw.exe")
     if not python.is_file():
         raise WindowsServiceError("The qualified windowless application entry is missing.")
     return str(python), target
@@ -917,7 +936,7 @@ async def _launch_owned_host(spec, python, restart, *, stop_runs=()):
         return None, 0, False
     previous = runtime.read(spec)
     owner = await WindowsOwnedProcess.start(
-        [python, "-I", "-m", "amplifier_web.windows_service", "--host", spec.encoded()],
+        [python, "-B", "-I", "-m", "amplifier_web.windows_service", "--host", spec.encoded()],
         cwd=spec.workspace, env=dict(os.environ), trusted_python=sys._base_executable)
     owner.stdin.close()
     # The host owns task-output.log. Drain startup output separately so neither
@@ -1050,6 +1069,8 @@ def _serve_host(spec):
     if (installed != spec or value.get("state") != 4
             or not Path(sys.executable).samefile(python)):
         raise WindowsServiceError("The actual host differs from the owned qualified task launch.")
+    from .windows_consumer_payload import apply_environment
+    apply_environment(spec.data_dir, _target)
     sys.argv = [python, "--no-open", "--data-dir", spec.data_dir,
                 "--workspace", spec.workspace, "serve"]
     from .windows_task_runtime import PrivateLog, Runner

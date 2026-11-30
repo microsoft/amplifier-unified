@@ -43,8 +43,35 @@ validation, installed-record readback, worker selection, handoff and update
 recovery with synthetic state. They do not establish a live macOS upgrade. That
 requires the exact retained bootstrap and newly built payload, with observed
 service health, served assets, worker behavior and preserved installation identity.
-This runtime change supplies no fresh installer, adoption operation or Windows
-setup integration. Native acceptance remains attached to the exact produced payload.
+Native acceptance remains attached to the exact produced payload.
+
+Windows Setup consumes the same canonical complete ZIP and manifest. Its packaged
+path expands the selected interpreter, host and Work sources without a package
+registry resolver. The existing private uv/Git helpers, service owner, shortcuts,
+application generations and rollback remain the owners of their existing roles.
+GitHub delivery is still required unless the exact archive is supplied beside Setup.
+Packaged Windows launchers set uv/pip no-index policy; this does not block provider
+traffic or prove operating-system-wide network denial. Unsupported configured
+dependencies cannot silently fall back to PyPI.
+
+For an earlier **Setup-owned** Windows installation, Setup asks the person to use
+Stop Amplifier first. The handoff verifies the original receipt, qualification,
+task/native process identity and stable bootstrap. It qualifies the new sealed
+payload and, when present, reopens the exact retained conversation interpreter
+offline before changing the task. The existing installation mutex, app-pointer
+lock and launcher-refresh journal bind a recoverable transition to the same data
+folder. The component pointer, configured sources, chats, Stop state, TLS, ports
+and credentials are never replaced. A missing/unready retained worker refuses the
+handoff; it does not clear a component generation to select the default Work graph.
+Original program files and task/receipt bytes remain for failure recovery. Recovery
+requires the exact original Setup selection and a stopped matching task, and does
+not automatically retry the upgrade or start a chat. Arbitrary uv installations
+are outside this Setup handoff contract.
+
+Release acceptance must include an actual native legacy Setup installation with a
+retained component generation/custom source choice, offline startup after handoff,
+and rollback/state preservation. A fresh sealed first-chat check alone is not that
+proof. The unsigned preview remains distinct from signed Windows public acceptance.
 
 
 ## Release the original update payload

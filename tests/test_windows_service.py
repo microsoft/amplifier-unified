@@ -1286,7 +1286,7 @@ def test_owned_launch_never_infers_settlement_from_redirector_exit(monkeypatch, 
         stdin = SimpleNamespace(close=lambda: events.append("stdin-close"))
         @classmethod
         async def start(cls, argv, **kwargs):
-            assert argv == [value.python, "-I", "-m", "amplifier_web.windows_service",
+            assert argv == [value.python, "-B", "-I", "-m", "amplifier_web.windows_service",
                             "--host", value.encoded()]
             assert kwargs["trusted_python"] == sys._base_executable
             assert kwargs["cwd"] == value.workspace

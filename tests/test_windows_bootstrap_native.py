@@ -113,6 +113,40 @@ def consumer_plan():
                 "delivery": {key: artifact[key] for key in ("url", "sha256")}}]}
 
 
+def complete_plan():
+    return {"schema": 2, "kind": "windows-consumer-packaged", "source": "b" * 40, "version": "1.2.3",
+            "bytes": 1024, "delivery": {"url": "https://github.com/microsoft/amplifier-unified/releases/download/v1.2.3/amplifier-unified-1.2.3-windows-x86_64.zip",
+                "sha256": "a" * 64, "manifestSha256": "c" * 64, "target": "windows-x86_64"}}
+
+
+def test_complete_plan_binds_archive_and_command_at_native_build_boundary(tmp_path):
+    import base64
+    plan = complete_plan()
+    with pytest.raises(ValueError, match="Compile"):
+        builder.sources(SCRIPTS, consumer=plan)
+    command = b"MZ fixture native command, never executed"
+    report = builder.prepare(SCRIPTS, tmp_path / "complete", consumer=plan, command=command)
+    pins = (tmp_path / "complete/NativePins.cs").read_text()
+    assert base64.b64encode(builder.consumer_plan(plan)).decode() in pins
+    assert base64.b64encode(command).decode() in pins
+    assert report["consumerNativeAcceptance"] is False and report["signed"] is False
+
+
+@pytest.mark.parametrize("change", ["schema", "source", "version", "url", "target", "hash", "size", "extra"])
+def test_complete_native_plan_refuses_unbound_inputs(change):
+    plan = complete_plan()
+    if change == "schema": plan["schema"] = True
+    elif change == "source": plan["source"] = "main"
+    elif change == "version": plan["version"] = "2.0.0"
+    elif change == "url": plan["delivery"]["url"] = "https://files.pythonhosted.org/host.zip"
+    elif change == "target": plan["delivery"]["target"] = "darwin-x86_64"
+    elif change == "hash": plan["delivery"]["manifestSha256"] = "not a digest"
+    elif change == "size": plan["bytes"] = True
+    else: plan["command"] = "arbitrary executable"
+    with pytest.raises(ValueError):
+        builder.consumer_plan(plan)
+
+
 def test_consumer_no_argument_plan_is_embedded_at_build_not_a_moving_download(tmp_path):
     import base64
     plan = consumer_plan()
@@ -156,3 +190,49 @@ def test_consumer_build_plan_refuses_unbound_or_executable_inputs(change):
         plan["graph"].append({"name": "z-package", "version": "1.0", "delivery": {}})
     with pytest.raises(ValueError):
         builder.consumer_plan(plan)
+
+
+def test_complete_setup_routes_legacy_receipt_to_explicit_upgrade_without_fresh_install():
+    source = (SCRIPTS / "windows_bootstrap_native.cs").read_text()
+    route = source[source.index('static bool OffersPackagedUpgrade'):source.index('static void UpgradeConsumer')]
+    assert 'Text(plan,"kind")!="windows-consumer-packaged"' in route
+    assert 'Text(installed,"kind")=="windows-consumer-preview"' in route
+    assert 'owned.HoldFile(receipt,false)' in route
+    window = source[source.index('static int UpgradeWindow'):source.index('static int OpenInstalled')]
+    assert 'keep its chats and settings' in window and 'Stop Amplifier' in window
+    assert window.index('DialogResult.Yes') < window.index('UpgradeConsumer(root)')
+    assert 'SecondRun(root,false,true,false)' in window
+    assert 'OffersPackagedUpgrade(root)?UpgradeWindow(root):OpenInstalled(root)' in source
+    assert 'InstallConsumer(' not in window and 'RemoveUnfinished(' not in window
+
+
+def test_complete_upgrade_stages_exact_bytes_and_defers_service_changes_to_payload_owner():
+    source = (SCRIPTS / "windows_bootstrap_native.cs").read_text()
+    upgrade = source[source.index('static void UpgradeConsumer'):source.index('static int UpgradeWindow')]
+    assert 'consumer-upgrade-selection.json' in upgrade
+    assert 'File.ReadAllBytes(selection).SequenceEqual(selected)' in upgrade
+    assert upgrade.index('PrivateText(selection,Utf8.GetString(selected))') < upgrade.index('Extract(archive,host')
+    assert 'if(!Directory.Exists(host))' in upgrade and 'else Storage.EnsureDirectory(host)' in upgrade
+    assert 'CheckHash(archive,Text(delivery,"sha256"))' in upgrade
+    assert 'CheckHash(manifest,Text(delivery,"manifestSha256"))' in upgrade
+    assert 'File.ReadAllBytes(command).SequenceEqual(bytes)' in upgrade
+    assert upgrade.index('CheckHash(manifest') < upgrade.index('Child(python')
+    assert '"-B","-I","-m",\n                    "amplifier_web.windows_consumer_upgrade","--root",root,"--selection",selection' in upgrade
+    assert 'result["committed"] is bool && (bool)result["committed"]' in upgrade
+    for forbidden in ('"tool","install"', '"pip"', 'Helper(', 'RemoveUnfinished(', 'Delete(', 'consumer-install.json"),Json.Serialize', 'schtasks'):
+        assert forbidden not in upgrade
+    assert 'Text(previous,' not in upgrade  # Pending receipt contains no helper fields.
+    assert 'result["ok"] is bool && (bool)result["ok"]' in upgrade
+    assert 'Text(result,"revision")==Text(plan,"source")' in upgrade
+    assert 'ChildPrefix="upgrade-"+attempt+"-child-"' in upgrade
+
+
+def test_packaged_upgrade_pending_journal_requires_same_selection_before_reentry():
+    source = (SCRIPTS / "windows_bootstrap_native.cs").read_text()
+    route = source[source.index('static bool OffersPackagedUpgrade'):source.index('static void UpgradeConsumer')]
+    assert 'launcher-refresh-journal.json' in route
+    assert 'pending.TryGetValue("done",out done)' in route
+    assert 'Text(pending,"kind")=="packaged-upgrade" && Text(pending,"root")==root' in route
+    assert 'Hash(selection)==Text(pending,"selectionSha256")' in route
+    assert 'SequenceEqual(Convert.FromBase64String(NativePins.ConsumerPlan))' in route
+    assert route.index('Text(pending,"kind")') < route.index('return true;')

@@ -176,7 +176,8 @@ def _facts(manager, follow):
     spec = windows_service.update_owner(manager.home)
     if spec is None:
         return None
-    prefix = Path(spec.python).parent.parent
+    from .windows_consumer_payload import bootstrap as task_bootstrap
+    prefix = task_bootstrap(spec.python, manager.home)
     target = generations.active(manager.home)
     run = runtime.read(spec)
     if not run or run['pid'] != os.getpid():
@@ -189,7 +190,8 @@ def _facts(manager, follow):
     app = {**_target(target), 'version': validated['version']}
     left, right = version_tuple(old['version']), version_tuple(app['version'])
     return {'launcher': {'version': old['version']}, 'identity': old['identity'],
-        'app': app, 'python': str(Path(target['prefix']) / 'Scripts/pythonw.exe'),
+        'app': app, 'python': str(generations.executable(target).with_name('pythonw.exe')
+                                 if validated.get('consumerBundle') else Path(target['prefix']) / 'Scripts/pythonw.exe'),
         'root': refresh._consumer(manager.home, prefix), 'confirmed': None,
         'behind': bool(left and right and right > left and differs(prefix, target['prefix'])['differs'])}
 

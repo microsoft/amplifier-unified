@@ -1,4 +1,4 @@
-"""Trusted, stdlib-only bootstrap. Execute this exact file with Python -I -S.
+"""Trusted, stdlib-only bootstrap. Execute this exact file with Python -B -I -S.
 
 The interpreter must be the explicit host-owned DIRECT/base executable, not
 a Windows venv redirector; READY must identify the original creation PID.

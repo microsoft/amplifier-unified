@@ -239,10 +239,19 @@ def request_restart(spec, target):
 
 
 @contextmanager
-def process(pid):
-    """Retain a query/SYNCHRONIZE handle; access denied is not absence."""
+def process(pid, *, query_only=False):
+    """Retain native identity; only the default handle can probe exit state.
+
+    Ancestry needs creation time and image, which require only
+    PROCESS_QUERY_LIMITED_INFORMATION. Asking a Scheduler-owned ancestor for
+    SYNCHRONIZE can be denied even when its identity is readable. The host and
+    Stop owners keep that right and their existing liveness proof. No access
+    denial becomes absence, and no failed open is retried with weaker rights.
+    """
     if os.name != "nt":
         raise RuntimeError("Windows process identity requires native Windows.")
+    if type(query_only) is not bool:
+        raise ValueError("Choose an explicit process-handle capability.")
     from ctypes import wintypes as W
     kernel = C.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
@@ -252,7 +261,7 @@ def process(pid):
     kernel.QueryFullProcessImageNameW.argtypes = [W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD)]
     kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
     kernel.WaitForSingleObject.restype = W.DWORD
-    handle = kernel.OpenProcess(0x1000 | 0x100000, False, pid)
+    handle = kernel.OpenProcess(0x1000 | (0 if query_only else 0x100000), False, pid)
     if not handle:
         if C.get_last_error() == 87:
             yield None
@@ -272,8 +281,11 @@ def process(pid):
                 raise C.WinError(C.get_last_error())
             return result == 0
 
-        yield {"pid": pid, "created": str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime),
-               "image": buffer.value, "exited": exited}
+        identity = {"pid": pid, "created": str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime),
+                    "image": buffer.value}
+        if not query_only:
+            identity["exited"] = exited
+        yield identity
     finally:
         if not kernel.CloseHandle(handle):
             raise C.WinError(C.get_last_error())

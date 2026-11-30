@@ -89,7 +89,7 @@ namespace UnifiedBootstrap {
             bool integrate=args.Length==7;
             string[] expected=integrate
                 ? new[]{"-I","-B","-m","amplifier_web.windows_consumer","--root",root,"--integrate"}
-                : new[]{"-I","-m","amplifier_web.windows_consumer","--root",root};
+                : new[]{"-B","-I","-m","amplifier_web.windows_consumer","--root",root};
             if(root==null || args.Length!=expected.Length) return 9;
             for(int index=0;index<args.Length;index++) if(args[index]!=expected[index]) return 9;
             int wait, code;

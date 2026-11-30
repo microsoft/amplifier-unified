@@ -208,6 +208,41 @@ def processes(pattern):
     return sorted(int(item) for item in result.stdout.split())
 
 
+def ancestry_observation(runtime, spec):
+    """Finite read-only identities after refusal; no environment or arguments."""
+    from contextlib import ExitStack
+    result = {"when": "after-refusal", "callerPid": os.getpid(), "chain": []}
+    fields = ("schema", "registration", "run", "pid", "created", "image", "phase")
+    try:
+        record = runtime.read(spec)
+        result["hostReceipt"] = None if record is None else {key: record.get(key) for key in fields}
+        if result["hostReceipt"] is not None:
+            result["hostReceipt"]["image"] = str(result["hostReceipt"].get("image", ""))[:1024]
+        with ExitStack() as held:
+            def identity(pid):
+                value = held.enter_context(runtime.process(pid))
+                if value is None:
+                    return None
+                return {"pid": value["pid"], "created": value["created"], "image": value["image"][:1024],
+                        "exited": value["exited"]()}
+            result["hostProcess"] = identity(record["pid"]) if record else None
+            pid, seen = os.getpid(), set()
+            for _ in range(32):
+                if not pid or pid in seen:
+                    break
+                seen.add(pid)
+                row = {"pid": pid, "process": identity(pid)}
+                result["chain"].append(row)
+                if row["process"] is None:
+                    break
+                pid = row["parentPid"] = runtime.parent_pid(pid)
+            else:
+                result["bounded"] = True
+    except Exception as error:
+        result["errorType"] = type(error).__name__[:64]
+    return result
+
+
 def end_processes(pattern):
     found = processes(pattern)
     for pid in found:
@@ -718,7 +753,11 @@ def run(case="follow"):
             assert isinstance(port, int) and spec is not None
             assert os.path.samefile(Path(spec.python).parent.parent, launcher) and spec.supervised
             # The manual command's own decision, on this real layout and this real task.
-            decision = asyncio.run(refresher.refresh(refresher.TaskService(home), home, check=True))
+            try:
+                decision = asyncio.run(refresher.refresh(refresher.TaskService(home), home, check=True))
+            except refresher.Refused:
+                report["refusalAncestry"] = ancestry_observation(runtime, spec)
+                raise
             assert decision["ok"] and decision["action"] == "refresh" and not decision["changed"], decision
             # A launcher from before this change lacks files that the list names
             # now. The comparison reports them, and the launcher differs.

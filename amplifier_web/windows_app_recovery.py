@@ -88,7 +88,8 @@ def prepare(spec, restart, recovery):
     from .application_generations import active, bootstrap_identity
     from .windows_task_runtime import validate
     validate(restart["run"], spec.registration_id)
-    bootstrap = Path(spec.python).parent.parent
+    from .windows_consumer_payload import bootstrap as task_bootstrap
+    bootstrap = task_bootstrap(spec.python, spec.data_dir)
     promoted = active(spec.data_dir)
     previous = pointer(recovery["pointer"]) if recovery is not None else None
     immediate_previous = {k: v for k, v in previous.items() if k != "previous"} if previous else None
@@ -109,7 +110,8 @@ def _target(home, value):
     if value is None:
         return None
     folder = directory(home, value["revision"], value["generation"])
-    return {**value, "folder": folder, "prefix": folder / "tools/amplifier-unified"}
+    return {**value, "folder": folder,
+            "prefix": folder / ("payload/python" if value.get("consumerBundle") else "tools/amplifier-unified")}
 
 
 def restore(spec, restart):
@@ -119,7 +121,8 @@ def restore(spec, restart):
     value = read(spec)
     if not value or value["restart"] != restart or value["status"] != "prepared":
         raise ValueError("No exact unused Windows recovery binding exists.")
-    bootstrap = Path(spec.python).parent.parent
+    from .windows_consumer_payload import bootstrap as task_bootstrap, prefix as payload_prefix
+    bootstrap = task_bootstrap(spec.python, spec.data_dir)
     promoted = generations.active(spec.data_dir)
     if pointer(promoted) != value["promoted"] or generations.bootstrap_identity(bootstrap) != value["bootstrap"]:
         raise ValueError("Application launch target changed before recovery.")
@@ -130,11 +133,23 @@ def restore(spec, restart):
     if previous:
         generations.verify_candidate(previous)
     # Verify the actual old graph, including archive provenance, before selection.
-    result = subprocess.run([str(prefix / "Scripts/python.exe"), "-I", "-c", components.GRAPH_PROBE],
+    packaged = None
+    if previous and previous.get("consumerBundle"):
+        from .consumer_updates import selected_runtime
+        packaged = selected_runtime(previous["folder"], json.loads((previous["folder"] / "validated.json").read_text()))
+    elif previous is None and bootstrap == payload_prefix(Path(spec.data_dir).parent):
+        from .windows_consumer_payload import runtime
+        packaged = runtime(Path(spec.data_dir).parent)
+    python = packaged.python if packaged else prefix / "Scripts/python.exe"
+    result = subprocess.run([str(python), "-B", "-I", "-c", components.GRAPH_PROBE],
                             capture_output=True, text=True, timeout=30, check=False,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    graph = components.normalized(json.loads(result.stdout),
-        **({"artifact": value["artifact"]} if value["artifact"] is not None else {})) if result.returncode == 0 else None
+    if result.returncode == 0 and packaged:
+        from .consumer_updates import component_graph
+        graph = component_graph(json.loads(result.stdout), packaged)
+    else:
+        graph = components.normalized(json.loads(result.stdout),
+            **({"artifact": value["artifact"]} if value["artifact"] is not None else {})) if result.returncode == 0 else None
     if graph != value["graph"]:
         raise ValueError("The previous application graph changed; no rollback was attempted.")
     _write(spec, {**value, "status": "restoring"})

@@ -85,7 +85,8 @@ def _identity(root, delivery, version, revision, target, *, existing=None):
 def record(home):
     """Validate the installation's binding and stable launcher, without network."""
     if os.name == "nt":
-        raise ValueError("This runtime supports existing POSIX consumer installations; use the Windows installation owner.")
+        from .windows_consumer_payload import record as native_record
+        return native_record(home)
     home = _root(home)
     binding = _read(home / BINDING)
     if not isinstance(binding, dict) or set(binding) != {"schemaVersion", "root"} or binding["schemaVersion"] != 1:
@@ -138,7 +139,8 @@ def baseline_qualification(home):
 def installed_target(home):
     """Resolve this serving process's proven original launcher and bootstrap."""
     if os.name == "nt":
-        raise ValueError("This runtime supports existing POSIX consumer installations; use the Windows installation owner.")
+        from .windows_consumer_payload import installed_target as native_target
+        return native_target(home)
     from .application_generations import active, executable
     value = record(home)
     baseline = baseline_runtime(home)

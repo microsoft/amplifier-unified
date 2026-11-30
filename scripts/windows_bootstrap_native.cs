@@ -64,6 +64,7 @@ namespace UnifiedBootstrap {
         static bool Installed;
         static string LogPath;
         static int ChildSequence;
+        static string ChildPrefix="child-";
         static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
 
         static void Need(bool value, string message) { if (!value) throw new InvalidDataException(message); }
@@ -162,11 +163,11 @@ namespace UnifiedBootstrap {
             }
             throw new IOException("Artifact redirect limit.");
         }
-        static void Extract(string archive, string destination) {
+        static void Extract(string archive, string destination, int entryLimit=4096, long expandedLimit=536870912) {
             Storage.CreateDirectory(destination);
             long expanded=0; var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             using(var zip=ZipFile.OpenRead(archive)) {
-                Need(zip.Entries.Count<=4096,"Archive entry limit.");
+                Need(zip.Entries.Count<=entryLimit,"Archive entry limit.");
                 foreach(var entry in zip.Entries) {
                     var name=entry.FullName.Replace('/','\\');
                     Need(!String.IsNullOrEmpty(name) && !Path.IsPathRooted(name) && !name.Contains(":") &&
@@ -177,7 +178,7 @@ namespace UnifiedBootstrap {
                     var target=Path.GetFullPath(Path.Combine(destination,name));
                     Need(target.StartsWith(destination+"\\",StringComparison.OrdinalIgnoreCase),"Archive escaped its root.");
                     if(name.EndsWith("\\",StringComparison.Ordinal)) { Storage.EnsureDirectory(target.TrimEnd('\\')); continue; }
-                    expanded=checked(expanded+entry.Length); Need(expanded<=536870912,"Expanded archive limit.");
+                    expanded=checked(expanded+entry.Length); Need(expanded<=expandedLimit,"Expanded archive limit.");
                     Storage.EnsureDirectory(Path.GetDirectoryName(target));
                     using(var input=entry.Open()) using(var output=Storage.CreateFile(target)) {
                         CopyBounded(input,output,entry.Length); Need(output.Length==entry.Length,"Truncated archive entry."); output.Flush(true);
@@ -244,7 +245,7 @@ namespace UnifiedBootstrap {
                 if(process.ExitCode!=0) {
                     // These are sensitive, bounded PRIVATE diagnostics, never
                     // public status fields. Do not discard the only failure cause.
-                    string name="child-"+sequence.ToString(CultureInfo.InvariantCulture);
+                    string name=ChildPrefix+sequence.ToString(CultureInfo.InvariantCulture);
                     PrivateText(Path.Combine(Storage.Root,name+".stderr.txt"),stderr.Result);
                     PrivateText(Path.Combine(Storage.Root,name+".failure.json"),Json.Serialize(new Dictionary<string,object> {
                         {"stage",Stage},{"exitCode",process.ExitCode},{"stderrFile",name+".stderr.txt"},
@@ -577,7 +578,7 @@ namespace UnifiedBootstrap {
                 dynamic shortcut=shell.CreateShortcut(path);
                 try {
                     shortcut.TargetPath=entry;
-                    shortcut.Arguments="-I -m amplifier_web.windows_consumer --root "+Quote(root)+operation;
+                    shortcut.Arguments="-B -I -m amplifier_web.windows_consumer --root "+Quote(root)+operation;
                     shortcut.WorkingDirectory=Path.Combine(root,"workspace");
                     shortcut.Description="Amplifier Unified - start or reopen your background app";
                     shortcut.Save();
@@ -585,20 +586,48 @@ namespace UnifiedBootstrap {
             } finally {System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shell);}
             Storage.HoldFile(path,false);return path;
         }
-        static string InstallConsumer(string encoded, string root, string state) {
+        static string HashFile(string path) {
+            using(var input=File.OpenRead(path)) using(var digest=SHA256.Create())
+                return BitConverter.ToString(digest.ComputeHash(input)).Replace("-","").ToLowerInvariant();
+        }
+        static string ConsumerPython(string root, bool windowless) {
+            string receipt=Path.Combine(root,"consumer-install.json");
+            string legacy=Path.Combine(root,"tools","amplifier-unified","Scripts",windowless?"pythonw.exe":"python.exe");
+            // Retained folders predate the packaged selector. Keep their existing
+            // program lookup and missing-program diagnostic; PinInstalled still
+            // proves the completed private folder before either program starts.
+            if(!File.Exists(receipt)) return legacy;
+            Need(new FileInfo(receipt).Length<=1048576,"Consumer receipt exceeds limit.");
+            var value=Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(receipt));
+            bool packaged=Text(value,"kind")=="windows-consumer-packaged";
+            return packaged?Path.Combine(root,"host","python",windowless?"pythonw.exe":"python.exe"):legacy;
+        }
+        static Dictionary<string,object> ConsumerSelection(string encoded) {
             byte[] planBytes=Convert.FromBase64String(encoded);
             Need(planBytes.Length<=262144,"Consumer plan exceeds limit.");
             var plan=Json.Deserialize<Dictionary<string,object>>(Utf8.GetString(planBytes));
-            Need(plan!=null && Text(plan,"kind")=="windows-consumer-preview" &&
-                plan["schema"] is int && (int)plan["schema"]==1 &&
+            bool packaged=plan!=null && Text(plan,"kind")=="windows-consumer-packaged";
+            Need(plan!=null && (packaged || Text(plan,"kind")=="windows-consumer-preview") &&
+                plan["schema"] is int && (int)plan["schema"]==(packaged?2:1) &&
                 Regex.IsMatch(Text(plan,"source"),"^[a-f0-9]{40}$") &&
                 Regex.IsMatch(Text(plan,"version"),@"^\d+\.\d+\.\d+$") &&
-                Regex.IsMatch(Text(plan,"python"),@"^3\.13\.\d+$"),"Invalid consumer release plan.");
-            var artifact=Object(plan,"artifact");
+                (packaged || Regex.IsMatch(Text(plan,"python"),@"^3\.13\.\d+$")),"Invalid consumer release plan.");
+            var artifact=Object(plan,packaged?"delivery":"artifact");
             string version=Text(plan,"version");
-            string name="amplifier_unified-"+version+"-py3-none-any.whl";
-            Need(Text(artifact,"url")=="https://github.com/microsoft/amplifier-unified/releases/download/v"+version+"/"+name &&
+            string asset=packaged?"amplifier-unified-"+version+"-windows-x86_64.zip":"amplifier_unified-"+version+"-py3-none-any.whl";
+            Need(Text(artifact,"url")=="https://github.com/microsoft/amplifier-unified/releases/download/v"+version+"/"+asset &&
                 Regex.IsMatch(Text(artifact,"sha256"),"^[a-f0-9]{64}$"),"Invalid consumer artifact.");
+            if(packaged) Need(Text(artifact,"target")=="windows-x86_64" &&
+                Regex.IsMatch(Text(artifact,"manifestSha256"),"^[a-f0-9]{64}$") && NativePins.ConsumerCommand.Length>0,
+                "Invalid complete host selection.");
+            return plan;
+        }
+        static string InstallConsumer(string encoded, string root, string state) {
+            var plan=ConsumerSelection(encoded);
+            bool packaged=Text(plan,"kind")=="windows-consumer-packaged";
+            var artifact=Object(plan,packaged?"delivery":"artifact");
+            string version=Text(plan,"version");
+            string name=packaged?"host.zip":"amplifier_unified-"+version+"-py3-none-any.whl";
             string python=null,shortcut=null;
             bool created=false;
             try {
@@ -637,14 +666,42 @@ namespace UnifiedBootstrap {
                 env["AMPLIFIER_CONTEXT_INTELLIGENCE_BASE_PATH"]=Path.Combine(root,"capture");
                 env["AMPLIFIER_UNIFIED_IMPORT_HOME"]=Path.Combine(root,"import");
                 env["AMPLIFIER_SOURCE_STORE"]=Path.Combine(root,SourceStore);
-                Stage="Installing Python";
-                string patch=Text(plan,"python");
-                Child(uv,new[]{"python","install",patch,"--no-bin","--no-registry"},env);
-                string basePython=Child(uv,new[]{"python","find","--no-project","--managed-python",patch},env);
-                Need(basePython.StartsWith(Path.Combine(root,"python")+"\\",StringComparison.OrdinalIgnoreCase),"Interpreter escaped private installation.");
-                Child(basePython,new[]{"-I","-S","-c","import sys,sysconfig,struct; assert sys.platform=='win32' and '.'.join(map(str,sys.version_info[:3]))==sys.argv[1] and sys.version_info[:2]==(3,13) and struct.calcsize('P')==8 and not sysconfig.get_config_var('Py_GIL_DISABLED')",patch},env);
+                string basePython;
+                if(packaged) {
+                    Stage="Unpacking Amplifier";
+                    string archive=Path.Combine(root,"host.zip");
+                    // A full native client places the exact selected archive beside setup.
+                    string included=Path.Combine(Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location),"host.zip");
+                    CopyOrDownload(File.Exists(included)?included:Text(artifact,"url"),archive,8589934592L);
+                    CheckHash(archive,Text(artifact,"sha256"));
+                    Need((plan["bytes"] is int || plan["bytes"] is long) &&
+                        new FileInfo(archive).Length==Convert.ToInt64(plan["bytes"]),"Complete host size differs.");
+                    Extract(archive,Path.Combine(root,"host"),200001,8589934592L);
+                    CheckHash(Path.Combine(root,"host","bundle.json"),Text(artifact,"manifestSha256"));
+                    basePython=Path.Combine(root,"host","python","python.exe");
+                    Storage.EnsureDirectory(Path.Combine(root,"bin"));
+                    string command=Path.Combine(root,"bin","amplifier-unified.exe");
+                    using(var output=Storage.CreateFile(command)) {
+                        byte[] bytes=Convert.FromBase64String(NativePins.ConsumerCommand); output.Write(bytes,0,bytes.Length); output.Flush(true);
+                    }
+                    Storage.HoldFile(command,false);
+                } else {
+                    Stage="Installing Python";
+                    string patch=Text(plan,"python");
+                    Child(uv,new[]{"python","install",patch,"--no-bin","--no-registry"},env);
+                    basePython=Child(uv,new[]{"python","find","--no-project","--managed-python",patch},env);
+                    Need(basePython.StartsWith(Path.Combine(root,"python")+"\\",StringComparison.OrdinalIgnoreCase),"Interpreter escaped private installation.");
+                    Child(basePython,new[]{"-I","-S","-c","import sys,sysconfig,struct; assert sys.platform=='win32' and '.'.join(map(str,sys.version_info[:3]))==sys.argv[1] and sys.version_info[:2]==(3,13) and struct.calcsize('P')==8 and not sysconfig.get_config_var('Py_GIL_DISABLED')",patch},env);
+                }
                 Stage="Installing Git and shell tools (this takes a few minutes)";
                 Need(PrivateGit(basePython,gitArchive,env)==git,"Private Git entry differs.");
+                if(packaged) {
+                    python=basePython;
+                    string command=Path.Combine(root,"bin","amplifier-unified.exe");
+                    PrivateText(Path.Combine(root,"consumer-install.json"),Json.Serialize(new Dictionary<string,object>{
+                        {"schema",2},{"kind","windows-consumer-packaged"},{"version",version},{"revision",Text(plan,"source")},
+                        {"delivery",artifact},{"launcherSha256",HashFile(command)},{"uv",uv},{"git",git}}));
+                } else {
                 Stage="Downloading Amplifier";
                 string wheel=Path.Combine(root,name);CopyOrDownload(Text(artifact,"url"),wheel,134217728);
                 CheckHash(wheel,Text(artifact,"sha256"));
@@ -660,13 +717,14 @@ namespace UnifiedBootstrap {
                     {"schema",1},{"kind","windows-consumer-preview"},{"version",version},{"revision",Text(plan,"source")},
                     {"artifact",new Dictionary<string,object>{{"url",Text(artifact,"url")},{"sha256",Text(artifact,"sha256")},{"path",wheel}}},
                     {"graph",plan["graph"]},{"uv",uv},{"git",git}}));
+                }
                 Stage="Checking the installation";
                 Child(python,new[]{"-I","-B","-m","amplifier_web.windows_consumer","--root",root,"--audit"},env);
-                Child(uv,new[]{"pip","check","--python",python},env);
+                if(!packaged) Child(uv,new[]{"pip","check","--python",python},env);
                 // The checked installation is usable from here. After its first
                 // start it holds the person's chats and settings: a later setup
                 // run opens this folder and never removes it.
-                PrivateText(Path.Combine(root,Complete),Json.Serialize(new Dictionary<string,object>{{"schema",1},{"version",version}}));
+                PrivateText(Path.Combine(root,Complete),Json.Serialize(new Dictionary<string,object>{{"schema",1},{"version",version},{"packaged",packaged}}));
                 Installed=true;
                 Stage="Adding Amplifier to the Start menu";
                 Child(python,new[]{"-I","-B","-m","amplifier_web.windows_consumer","--root",root,"--integrate"},env);
@@ -708,8 +766,8 @@ namespace UnifiedBootstrap {
                 MessageBoxButtons.OK,MessageBoxIcon.Error);
         }
         static ProcessStartInfo AppStart(string root) {
-            return new ProcessStartInfo(Path.Combine(root,"tools","amplifier-unified","Scripts","pythonw.exe"),
-                "-I -m amplifier_web.windows_consumer --root "+Quote(root)) {
+            return new ProcessStartInfo(ConsumerPython(root,true),
+                "-B -I -m amplifier_web.windows_consumer --root "+Quote(root)) {
                     UseShellExecute=true,WorkingDirectory=Path.Combine(root,"workspace")};
         }
         internal static bool AddEntries(string root) {
@@ -719,7 +777,7 @@ namespace UnifiedBootstrap {
             // it while that program runs. With its output read here, a failure is
             // an exit code and not a second message from that program.
             try {
-                string python=Path.Combine(root,"tools","amplifier-unified","Scripts","python.exe");
+                string python=ConsumerPython(root,false);
                 var integrate=new ProcessStartInfo(python,
                     "-I -B -m amplifier_web.windows_consumer --root "+Quote(root)+" --integrate") {
                     UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,
@@ -905,6 +963,117 @@ namespace UnifiedBootstrap {
                 "Setup did not start Amplifier, because it found an uninstall record in this folder:\n"+root+"\n\n"+
                 "Restart Windows. Then run this setup file again.";
         }
+        static bool OffersPackagedUpgrade(string root) {
+            var plan=ConsumerSelection(NativePins.ConsumerPlan);
+            if(Text(plan,"kind")!="windows-consumer-packaged") return false;
+            using(var owned=Existing(root)) {
+                string receipt=Path.Combine(root,"consumer-install.json");
+                owned.HoldFile(receipt,false);
+                Need(new FileInfo(receipt).Length<=1048576,"Consumer receipt exceeds limit.");
+                var installed=Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(receipt,Utf8));
+                string journal=Path.Combine(root,"app","config","services","launcher-refresh-journal.json");
+                if(File.Exists(journal)) {
+                    owned.HoldFile(journal,false);
+                    Need(new FileInfo(journal).Length<=1048576,"Launcher journal exceeds limit.");
+                    var pending=Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(journal,Utf8));
+                    object done;
+                    if(!pending.TryGetValue("done",out done) || !(done is bool) || !(bool)done) {
+                        Need(pending.ContainsKey("schema") && pending["schema"] is int && (int)pending["schema"]==2 &&
+                            Text(pending,"kind")=="packaged-upgrade" && Text(pending,"root")==root,
+                            "Another launcher operation needs recovery.");
+                        string selection=Path.Combine(root,"consumer-upgrade-selection.json");owned.HoldFile(selection,false);
+                        Need(File.ReadAllBytes(selection).SequenceEqual(Convert.FromBase64String(NativePins.ConsumerPlan)) &&
+                            Hash(selection)==Text(pending,"selectionSha256"),"Another packaged upgrade is pending.");
+                        return true; // Same Python owner observes/reconciles its pending effects first.
+                    }
+                }
+                return Text(installed,"kind")=="windows-consumer-preview";
+            }
+        }
+        static void UpgradeConsumer(string root) {
+            var plan=ConsumerSelection(NativePins.ConsumerPlan);
+            Need(Text(plan,"kind")=="windows-consumer-packaged","Complete host upgrade required.");
+            var delivery=Object(plan,"delivery");
+            byte[] selected=Convert.FromBase64String(NativePins.ConsumerPlan);
+            string selection=Path.Combine(root,"consumer-upgrade-selection.json");
+            string host=Path.Combine(root,"host"),archive=Path.Combine(root,"host.zip");
+            string command=Path.Combine(root,"bin","amplifier-unified.exe");
+            using(Storage=Existing(root)) {
+                Stage="Preparing the Amplifier update";
+                // Existing files remain intact. Only the exact same compiled
+                // selection may resume; Python owns its stopped-service journal.
+                if(File.Exists(selection)) {
+                    Storage.HoldFile(selection,false);
+                    Need(File.ReadAllBytes(selection).SequenceEqual(selected),"Another packaged upgrade is already staged.");
+                } else {
+                    Need(!Directory.Exists(host) && !File.Exists(host),"Existing host payload has no upgrade selection.");
+                    PrivateText(selection,Utf8.GetString(selected));
+                }
+                if(!Directory.Exists(host)) {
+                    Need(!File.Exists(host),"Host payload path is not a folder.");
+                    if(!File.Exists(archive)) {
+                        string included=Path.Combine(Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location),"host.zip");
+                        CopyOrDownload(File.Exists(included)?included:Text(delivery,"url"),archive,8589934592L);
+                    }
+                    Storage.HoldFile(archive,false);
+                    CheckHash(archive,Text(delivery,"sha256"));
+                    Need(new FileInfo(archive).Length==Convert.ToInt64(plan["bytes"]),"Complete host size differs.");
+                    Extract(archive,host,200001,8589934592L);
+                } else Storage.EnsureDirectory(host);
+                string manifest=Path.Combine(host,"bundle.json");
+                Storage.HoldFile(manifest,false);
+                CheckHash(manifest,Text(delivery,"manifestSha256"));
+                Storage.EnsureDirectory(Path.Combine(root,"bin"));
+                byte[] bytes=Convert.FromBase64String(NativePins.ConsumerCommand);
+                if(File.Exists(command)) {
+                    Storage.HoldFile(command,false);
+                    Need(File.ReadAllBytes(command).SequenceEqual(bytes),"Existing native command differs from this upgrade.");
+                } else {
+                    using(var output=Storage.CreateFile(command)) {output.Write(bytes,0,bytes.Length);output.Flush(true);}
+                    Storage.HoldFile(command,false);
+                }
+                // Keep the canonical existing helpers. Python checks the old receipt
+                // and task; a pending receipt intentionally contains no helper fields.
+                var env=EnvironmentFor(Path.Combine(root,"uv","uv.exe"),Path.Combine(root,"git","cmd","git.exe"));
+                env["AMPLIFIER_SOURCE_STORE"]=Path.Combine(root,Directory.Exists(Path.Combine(root,EarlierSourceStore))?EarlierSourceStore:SourceStore);
+                string attempt=Guid.NewGuid().ToString("N");
+                LogPath=Path.Combine(root,"upgrade-"+attempt+".log");PrivateText(LogPath,"");
+                ChildPrefix="upgrade-"+attempt+"-child-";
+                Stage="Updating the stopped Amplifier installation";
+                string python=Path.Combine(host,"python","python.exe");
+                var result=Json.Deserialize<Dictionary<string,object>>(Child(python,new[]{"-B","-I","-m",
+                    "amplifier_web.windows_consumer_upgrade","--root",root,"--selection",selection},env));
+                Need(result!=null && result.ContainsKey("ok") && result["ok"] is bool && (bool)result["ok"] &&
+                    result.ContainsKey("committed") && result["committed"] is bool && (bool)result["committed"] &&
+                    Text(result,"version")==Text(plan,"version") && Text(result,"revision")==Text(plan,"source"),
+                    "The installation owner did not confirm the upgrade.");
+                Storage.Validate();
+            }
+        }
+        static int UpgradeWindow(string root) {
+            if(Say("Update this Amplifier installation and keep its chats and settings?\n\n"+
+                "First use Stop Amplifier in the Start menu and wait for your work to stop. "+
+                "Setup will use the complete application package and reopen Amplifier after the update.",
+                MessageBoxButtons.YesNo,MessageBoxIcon.Information)!=DialogResult.Yes) return 0;
+            int result=1;bool settled=false;
+            using(var form=new Form {Text="Amplifier Unified Setup",ClientSize=new Size(540,140),
+                FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false}) {
+                var label=new Label {Left=20,Top=20,Width=500,Height=55,Text="Preparing the Amplifier update..."};
+                var bar=new ProgressBar {Left=20,Top=85,Width=500,Style=ProgressBarStyle.Marquee};
+                form.Controls.Add(label);form.Controls.Add(bar);
+                var timer=new System.Windows.Forms.Timer {Interval=250};
+                timer.Tick+=(sender,e)=>{label.Text=Stage+"...\n\nKeep this window open.";};
+                form.FormClosing+=(sender,e)=>{if(!settled)e.Cancel=true;};
+                form.Shown+=async(sender,e)=>{
+                    timer.Start();
+                    try {await Task.Run(()=>UpgradeConsumer(root));result=0;}
+                    catch(Exception error) {ShowStop(error);}
+                    finally {settled=true;timer.Stop();form.Close();}
+                };
+                Application.Run(form);timer.Dispose();
+            }
+            return result==0?SecondRun(root,false,true,false):result;
+        }
         static int OpenInstalled(string root) {
             // A second setup run adds missing Start-menu and Apps-list entries
             // again and starts the app. It never installs again and never removes
@@ -1014,7 +1183,10 @@ namespace UnifiedBootstrap {
                 string root,state;
                 try { root=Precheck(out state); }
                 catch(Exception error) { ShowStop(error); return 1; }
-                if(state=="installed") return OpenInstalled(root);
+                if(state=="installed") {
+                    try {return OffersPackagedUpgrade(root)?UpgradeWindow(root):OpenInstalled(root);}
+                    catch(Exception error) {ShowStop(error);return 1;}
+                }
                 return InstallWindow(root,state);
             }
         }
