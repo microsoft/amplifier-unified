@@ -23,14 +23,12 @@ ROOT = Path(__file__).resolve().parents[1]
 GUARD = ROOT / "amplifier_web/windows_launch_guard.py"
 PYTHON = str(Path(sys.executable).absolute())
 BASE_PYTHON = sys._base_executable
-HOST_PLATFORM, REAL_POPEN = sys.platform, subprocess.Popen
 
 
 def check_disposable_interpreter_flags(flags):
     """Run the emitted bootstrap flags in a disposable CPython, no packages."""
     import venv
-    with patch.object(sys, "_base_executable", BASE_PYTHON), patch.object(sys, "platform", HOST_PLATFORM), \
-            patch.object(subprocess, "Popen", REAL_POPEN), tempfile.TemporaryDirectory() as temporary:
+    with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         prefix = root / "python"
         venv.EnvBuilder(with_pip=False).create(prefix)
@@ -41,6 +39,14 @@ def check_disposable_interpreter_flags(flags):
         code = "import sys; sys.path.insert(0, sys.argv[1]); import sealed_probe; assert sealed_probe.VALUE == 42; assert sys.dont_write_bytecode"
         subprocess.run([str(python), *flags, "-c", code, str(source)], check=True, capture_output=True, timeout=30)
         assert sorted(p.name for p in source.iterdir()) == ["sealed_probe.py"]
+
+
+class SealedBootstrapTests(unittest.TestCase):
+    def test_owned_bootstrap_flags_keep_imported_source_unchanged(self):
+        # The launch-order/console tests below bind these exact flags to each
+        # emitted command. Run their interpreter consequence outside the fake
+        # Win32 transport (which replaces STARTUPINFO and cannot launch Python).
+        check_disposable_interpreter_flags(("-B", "-I", "-S"))
 
 
 def frame(config):
@@ -609,7 +615,6 @@ class LaunchOrderingTests(unittest.IsolatedAsyncioTestCase):
             "configured", "spawn", "identity", "assigned", "membership", "GO"])
         self.assertEqual(self.spawn_args[:4], (BASE_PYTHON, "-B", "-I", "-S"))
         self.assertEqual(Path(self.spawn_args[4]), GUARD)
-        check_disposable_interpreter_flags(self.spawn_args[1:4])
         self.assertEqual(self.spawn_kwargs["cwd"], str(Path(BASE_PYTHON).parent))
         self.assertEqual(self.spawn_kwargs["env"], {"SystemRoot": "synthetic"})
         self.assertTrue(self.spawn_kwargs["close_fds"])
@@ -1043,7 +1048,6 @@ class HiddenConsoleTests(unittest.TestCase):
         self.assertEqual(hidden_console.ensure_hidden_console(), {"status": "attached"})
         argv = popen.call_args.args[0]
         self.assertEqual(argv[:4], [str(folder / "python.exe"), "-B", "-I", "-S"])
-        check_disposable_interpreter_flags(argv[1:4])
         self.assertEqual(popen.call_args.kwargs["creationflags"], 0x08000000)
         # Console membership first. The earlier pipe/absent handles and the
         # control handler follow at once. Only then may the helper end.
