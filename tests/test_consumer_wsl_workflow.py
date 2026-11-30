@@ -14,6 +14,10 @@ spec = importlib.util.spec_from_file_location("consumer_wsl_workflow",
     Path(__file__).parent / "fixtures/consumer_wsl_workflow.py")
 fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
+helper_spec = importlib.util.spec_from_file_location("manual_app_handoff_native",
+    Path(__file__).parent / "fixtures/manual_app_handoff_native.py")
+native_helper = importlib.util.module_from_spec(helper_spec)
+helper_spec.loader.exec_module(native_helper)
 
 
 @pytest.fixture
@@ -21,10 +25,24 @@ def hosted(tmp_path, monkeypatch):
     monkeypatch.setattr(fixture.sys, "platform", "win32")
     for key, value in {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
                       "AMPLIFIER_CONSUMER_WSL_TRIAL": "hosted-disposable", "GITHUB_RUN_ID": "1234",
-                      "GITHUB_RUN_ATTEMPT": "1", "RUNNER_TEMP": str(tmp_path)}.items():
+                      "GITHUB_RUN_ATTEMPT": "1", "RUNNER_TEMP": str(tmp_path / "runner-temp"),
+                      "TEMP": str(tmp_path)}.items():
         monkeypatch.setenv(key, value)
+    ownership = SimpleNamespace(current="Administrators", entries=0)
+    @contextmanager
+    def account_owner():
+        original = ownership.current
+        ownership.current = "TokenUser"
+        ownership.entries += 1
+        try:
+            yield
+        finally:
+            ownership.current = original
+    monkeypatch.setattr(native_helper, "token_user_default_owner", account_owner)
+    monkeypatch.setitem(sys.modules, "manual_app_handoff_native", native_helper)
     args = SimpleNamespace(live_api=True, host_artifact=tmp_path / "artifact", output=tmp_path / "evidence",
-        legacy_version="0.137.7", legacy_revision="a" * 40, startup_lifecycle=False, baseline_artifact=None)
+        legacy_version="0.137.7", legacy_revision="a" * 40, startup_lifecycle=False, baseline_artifact=None,
+        ownership=ownership)
     return args
 
 
@@ -42,18 +60,26 @@ def test_live_requirements_fail_before_private_file_or_guest_effect(hosted, monk
         fixture.run(hosted)
     assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ
     assert not list(hosted.output.parent.iterdir())
+    assert hosted.ownership.entries == 0
 
 
-def fake_native():
+def fake_native(ownership, *, failure=None):
     @contextmanager
     def directory(folder, *, owned_root, create=False):
         assert owned_root == folder
         if create:
+            assert ownership.current == "TokenUser"
+            if failure == "directory":
+                raise PermissionError("Synthetic private directory refusal")
             folder.mkdir(mode=0o700)
         def publish(name, content):
+            assert ownership.current == "TokenUser"
+            if failure == name:
+                raise PermissionError("Synthetic private publication refusal")
             with (folder / name).open("xb") as stream:
                 stream.write(content)
         def remove(name, expected):
+            assert ownership.current == "Administrators"
             path = folder / name
             if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
                 raise ValueError("Changed private file")
@@ -66,8 +92,9 @@ def fake_native():
 def test_private_key_does_not_reach_guest_environment_and_is_removed_on_failure(hosted, monkeypatch):
     key = "synthetic-private-key-never-sent"
     monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", key)
-    monkeypatch.setattr(fixture, "native", fake_native)
+    monkeypatch.setattr(fixture, "native", lambda: fake_native(hosted.ownership))
     def guest(output, artifact, startup, legacy, connection, revision, baseline):
+        assert hosted.ownership.current == "Administrators"
         assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ
         assert not connection.is_relative_to(output)
         value = json.loads(connection.read_bytes())
@@ -78,7 +105,54 @@ def test_private_key_does_not_reach_guest_environment_and_is_removed_on_failure(
     with pytest.raises(RuntimeError, match="Synthetic guest failure"):
         fixture.run(hosted)
     assert not fixture.owner()[0].exists()
+    assert hosted.ownership.current == "Administrators" and hosted.ownership.entries == 1
     fixture.cleanup()  # The always-run workflow cleanup is idempotent afterward.
+
+
+def test_private_creation_uses_account_temp_and_restores_owner_before_guest(hosted, monkeypatch):
+    monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "synthetic-never-sent")
+    monkeypatch.setattr(fixture, "native", lambda: fake_native(hosted.ownership))
+    runner_temp = Path(os.environ["RUNNER_TEMP"])
+    runner_temp.mkdir()
+    marker = runner_temp / "keep.txt"
+    marker.write_bytes(b"Existing runner state must not be repaired or used for the key")
+    before = marker.read_bytes()
+    def guest(output, artifact, startup, legacy, connection, revision, baseline):
+        assert hosted.ownership.current == "Administrators"
+        assert connection.parent.parent == Path(os.environ["TEMP"])
+        assert not connection.is_relative_to(runner_temp)
+        assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ
+        return 0
+    monkeypatch.setitem(sys.modules, "consumer_wsl_boot", SimpleNamespace(main=guest))
+    assert fixture.run(hosted) == 0
+    assert not fixture.owner()[0].exists()
+    assert marker.read_bytes() == before and list(runner_temp.iterdir()) == [marker]
+    assert hosted.ownership.current == "Administrators" and hosted.ownership.entries == 1
+
+
+@pytest.mark.parametrize("failure", ["directory", "connection.json"])
+def test_private_creation_failure_restores_owner_and_never_starts_guest(hosted, monkeypatch, failure):
+    monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "synthetic-never-sent")
+    monkeypatch.setattr(fixture, "native", lambda: fake_native(hosted.ownership, failure=failure))
+    monkeypatch.setitem(sys.modules, "consumer_wsl_boot",
+                        SimpleNamespace(main=lambda *args: pytest.fail("No guest after private refusal")))
+    with pytest.raises(PermissionError, match="Synthetic private"):
+        fixture.run(hosted)
+    assert hosted.ownership.current == "Administrators" and hosted.ownership.entries == 1
+    assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ
+    assert not fixture.owner()[0].exists()
+
+
+def test_unsafe_account_temp_never_falls_back_to_runner_temp(hosted, monkeypatch):
+    alias = hosted.output.parent / "alias"
+    alias.symlink_to(hosted.output.parent, target_is_directory=True)
+    monkeypatch.setenv("TEMP", str(alias))
+    monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "synthetic-never-sent")
+    monkeypatch.setattr(fixture, "native", lambda: pytest.fail("No private creation below an alias"))
+    with pytest.raises(AssertionError):
+        fixture.run(hosted)
+    assert hosted.ownership.entries == 0
+    assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ
 
 
 def test_false_opt_in_never_provisions_or_sends_configured_key(hosted, monkeypatch):
