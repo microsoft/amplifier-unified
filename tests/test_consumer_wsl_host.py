@@ -2,7 +2,9 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -52,3 +54,50 @@ def test_api_proof_inputs_are_checked_before_guest_effects(tmp_path, fault):
         fixture.qualify(artifact=artifact, output=output, distro="task", command=forbidden,
             linux=forbidden, python=forbidden, decoded=forbidden,
             api_connection=connection, legacy_version="0.137.7")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executes the Linux guest's owned-file reader")
+def test_migration_diagnostics_retains_only_bounded_installer_output(tmp_path):
+    home = tmp_path / "account"
+    folder = home / "script-migration"
+    folder.mkdir(mode=0o700, parents=True)
+    (folder / "actual-script-install.stdout").write_text("x" * 70000 + "bootstrap failed")
+    (folder / "actual-script-install.stderr").write_text("Before installing Amplifier, this computer needs: git.")
+    for path in folder.iterdir():
+        path.chmod(0o600)
+    (home / "api-connection.json").write_text("PRIVATE CONNECTION MUST NOT BE COLLECTED")
+    (folder / "api-before.stdout").write_text("MODEL OUTPUT MUST NOT BE COLLECTED")
+    output = tmp_path / "evidence"
+    output.mkdir()
+
+    def linux(args, label, timeout):
+        assert label == "host-script-migration-diagnostics"
+        return subprocess.run(args, capture_output=True, check=True, timeout=timeout)
+
+    result = fixture.migration_diagnostics(home=str(home), uid=os.getuid(), linux=linux,
+        decoded=lambda raw: raw.decode(), output=output)
+    assert set(result) == {"actual-script-install.stdout", "actual-script-install.stderr"}
+    assert result["actual-script-install.stdout"]["truncated"] is True
+    assert len(result["actual-script-install.stdout"]["text"]) == 65536
+    assert result["actual-script-install.stdout"]["text"].endswith("bootstrap failed")
+    assert "needs: git" in result["actual-script-install.stderr"]["text"]
+    retained = (output / "host-script-migration-diagnostics.json").read_text()
+    assert "PRIVATE CONNECTION" not in retained and "MODEL OUTPUT" not in retained
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executes the Linux guest's owned-file reader")
+def test_migration_diagnostics_refuses_alias_and_records_missing_output(tmp_path):
+    home = tmp_path / "account"
+    folder = home / "script-migration"
+    folder.mkdir(mode=0o700, parents=True)
+    private = home / "api-connection.json"
+    private.write_text("DO NOT READ THIS")
+    (folder / "actual-script-install.stdout").symlink_to(private)
+    output = tmp_path / "evidence"
+    output.mkdir()
+    result = fixture.migration_diagnostics(home=str(home), uid=os.getuid(),
+        linux=lambda args, label, timeout: subprocess.run(args, capture_output=True, check=True, timeout=timeout),
+        decoded=lambda raw: raw.decode(), output=output)
+    assert result["actual-script-install.stdout"] == {"refused": "not an owned ordinary file"}
+    assert result["actual-script-install.stderr"] == {"missing": True}
+    assert "DO NOT READ" not in json.dumps(result)

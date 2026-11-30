@@ -174,8 +174,10 @@ def main(args):
     def run(command, label, *, timeout=600, json_result=False, input=None):
         completed = subprocess.run([str(part) for part in command], cwd=workspace,
                                    capture_output=True, text=True, timeout=timeout, input=input)
-        (output / (label + ".stdout")).write_text(completed.stdout)
-        (output / (label + ".stderr")).write_text(completed.stderr)
+        for suffix, text in ((".stdout", completed.stdout), (".stderr", completed.stderr)):
+            log = output / (label + suffix)
+            log.write_text(text)
+            log.chmod(0o600)
         if completed.returncode:
             raise RuntimeError(label + " failed; inspect its private retained output")
         return json.loads(completed.stdout.splitlines()[-1]) if json_result else completed
@@ -206,7 +208,9 @@ def main(args):
                 "deployment.load_server_config(Path(" + repr(str(home)) + "),overrides={'port':" + str(args.port) + "})")
         run([args.private_python, "-B", "-I", "-c", code], "baseline-port")
         launcher = Path.home() / ".local/bin/amplifier-unified"
-        run(["bash", args.legacy_script, "--version", args.legacy_version, "--no-open", "--anonymous"], "actual-script-install", timeout=1200)
+        # Keep the underlying bootstrap failure in private fixture output;
+        # the installer's temporary log disappears with the owned distro.
+        run(["bash", args.legacy_script, "--version", args.legacy_version, "--no-open", "--anonymous", "--verbose"], "actual-script-install", timeout=1200)
         report["baselinePreparation"] = prepare_script_baseline(
             run, launcher, Path(os.environ["AMPLIFIER_SESSION_STATE_HOME"]), https=getattr(args, "https_baseline", False))
         report["scriptHealth"] = run([launcher, "service", "status", "--json", "--wait", "30"], "script-health", json_result=True)

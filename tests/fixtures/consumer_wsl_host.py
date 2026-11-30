@@ -15,6 +15,41 @@ import urllib.request
 import uuid
 
 
+def migration_diagnostics(*, home, uid, linux, decoded, output):
+    """Retain bounded bootstrap output before the owned distro is removed.
+
+    These files precede provider setup. Never collect the API connection,
+    configuration, model logs, or the rest of the disposable home.
+    """
+    code = r"""from pathlib import Path
+import json,stat,sys
+folder=Path(sys.argv[1])/'script-migration'; uid=int(sys.argv[2]); limit=65536
+info=folder.lstat()
+if not stat.S_ISDIR(info.st_mode) or info.st_uid!=uid or info.st_mode & 0o022:
+    raise ValueError('The migration output directory is not owned and ordinary')
+result={}
+for name in ('actual-script-install.stdout','actual-script-install.stderr'):
+    path=folder/name
+    try: info=path.lstat()
+    except FileNotFoundError:
+        result[name]={'missing':True}; continue
+    if not stat.S_ISREG(info.st_mode) or info.st_uid!=uid or info.st_nlink!=1 or info.st_mode & 0o022:
+        result[name]={'refused':'not an owned ordinary file'}; continue
+    with path.open('rb') as stream:
+        stream.seek(max(0,info.st_size-limit)); raw=stream.read(limit)
+    after=path.lstat()
+    if any(getattr(info,key)!=getattr(after,key) for key in ('st_dev','st_ino','st_size','st_mtime_ns','st_ctime_ns')):
+        raise ValueError('The installer output changed while being read')
+    result[name]={'bytes':info.st_size,'truncated':info.st_size>limit,'text':raw.decode('utf-8','replace')}
+print(json.dumps(result))
+"""
+    completed = linux(["python3", "-B", "-c", code, home, str(uid)],
+                      "host-script-migration-diagnostics", timeout=30)
+    result = json.loads(decoded(completed.stdout))
+    (output / "host-script-migration-diagnostics.json").write_text(json.dumps(result, indent=2) + "\n")
+    return result
+
+
 def qualify(*, artifact, output, distro, command, linux, python, decoded, legacy_version=None,
             api_connection=None, legacy_revision=None, baseline_artifact=None):
     artifact = Path(artifact).resolve()
@@ -225,6 +260,13 @@ with p.open('w') as stream: c.write(stream)
                     "--output", home + "/script-migration", "--port", str(port), *model_args],
                     "host-script-migration", timeout=2100 if model_args else 1500)
             finally:
+                try:
+                    report["scriptMigrationDiagnostics"] = migration_diagnostics(
+                        home=home, uid=uid, linux=linux, decoded=decoded, output=output)
+                except Exception as error:
+                    # Keep the original failure if collection also fails. The
+                    # distro owner still performs its normal cleanup.
+                    report["scriptMigrationDiagnostics"] = {"collectionError": type(error).__name__}
                 migration = json_file(home + "/script-migration/result.json", "host-script-migration-result")
             if migration.get("ok") is not True or not migration.get("cleanup", {}).get("ownedServiceStopped"):
                 raise RuntimeError("The WSL public-script migration did not finish and stop its owned service")
