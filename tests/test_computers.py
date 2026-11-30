@@ -157,17 +157,63 @@ async def test_decision_interrupt_reaches_same_live_caller_while_model_waits(ser
 
 async def test_setup_cli_reads_chunked_json_and_respects_missing_explicit_caller(service,monkeypatch):
     original = asyncio.create_subprocess_exec
+    receipt = {'ready':False, 'status':'startup_unconfirmed',
+        'error':{'effect':'unknown', 'message':'Inspect the existing startup before retrying.'}}
     monkeypatch.setattr(Computers, 'executable', staticmethod(lambda:sys.executable))
     async def fixture(*args, **kwargs):
+        body = json.dumps(receipt)
         return await original(sys.executable, '-I', '-c',
-            "import time;print('{',end='',flush=True);time.sleep(.03);print('\"ready\":true}')", **kwargs)
+            f"import sys,time;body={body!r};print(body[:8],end='',flush=True);time.sleep(.03);print(body[8:]);sys.exit(2)", **kwargs)
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', fixture)
-    assert await service.computers.cli('connections') == {'ready':True}
+    assert await service.computers.cli('installation', 'ensure') == receipt
     monkeypatch.setattr(Computers, 'executable', staticmethod(lambda:None))
     monkeypatch.setenv('AMPLIFIER_REACH_EXECUTABLE','/missing/explicit')
     from amplifier_web.errors import AppError
     with pytest.raises(AppError, match='configured'):
         await service.computers.ensure_caller()
+
+
+async def test_setup_cli_cancellation_reaps_its_child(tmp_path, monkeypatch):
+    original = asyncio.create_subprocess_exec
+    started = tmp_path / 'started'
+    children = []
+    monkeypatch.setattr(Computers, 'executable', staticmethod(lambda:sys.executable))
+    async def fixture(*args, **kwargs):
+        child = await original(sys.executable, '-I', '-c',
+            f"from pathlib import Path;import time;Path({str(started)!r}).touch();time.sleep(60)", **kwargs)
+        children.append(child)
+        return child
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', fixture)
+    task = asyncio.create_task(Computers(None).cli('installation', 'ensure'))
+    try:
+        async with asyncio.timeout(5):
+            while not started.exists():
+                await asyncio.sleep(.01)
+        assert not task.done() and children[0].returncode is None
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert children[0].returncode is not None
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_setup_cli_output_limit_still_reaps_its_child(monkeypatch):
+    from amplifier_web.errors import AppError
+    original = asyncio.create_subprocess_exec
+    children = []
+    monkeypatch.setattr(Computers, 'executable', staticmethod(lambda:sys.executable))
+    async def fixture(*args, **kwargs):
+        child = await original(sys.executable, '-I', '-c',
+            "import sys,time;sys.stdout.write('x'*1048577);sys.stdout.flush();time.sleep(60)", **kwargs)
+        children.append(child)
+        return child
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', fixture)
+    with pytest.raises(AppError, match='too much data'):
+        await Computers(None).cli('installation', 'ensure')
+    assert children[0].returncode is not None
 
 async def test_computer_command_recovery_does_not_replay_or_alias_different_input(service):
     args={'sessionId':'chat-a','name':CALL,'arguments':{'method':'caller.readiness'}}

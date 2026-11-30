@@ -119,19 +119,22 @@ class Computers:
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             stdin=asyncio.subprocess.DEVNULL, limit=1_048_577)
         try:
-            async with asyncio.timeout(30):
-                chunks, size = [], 0
-                while chunk := await process.stdout.read(min(65_536, 1_048_577 - size)):
-                    size += len(chunk)
-                    if size > 1_048_576:
-                        raise AppError('Computer setup returned too much data.', 409)
-                    chunks.append(chunk)
-                await process.wait()
-                value = json.loads(b''.join(chunks))
-                if not isinstance(value, (dict, list)):
-                    raise ValueError('Invalid setup response')
-                return value
-        except (TimeoutError, ValueError) as exc:
+            # The public setup operation owns its startup deadline and any
+            # unconfirmed-outcome receipt. Caller cancellation still terminates
+            # this subprocess below; do not race setup with a second timer.
+            chunks, size = [], 0
+            while chunk := await process.stdout.read(min(65_536, 1_048_577 - size)):
+                size += len(chunk)
+                if size > 1_048_576:
+                    raise AppError('Computer setup returned too much data.', 409)
+                chunks.append(chunk)
+            await process.wait()
+            value = json.loads(b''.join(chunks))
+            if not isinstance(value, (dict, list)):
+                raise ValueError('Invalid setup response')
+            # Reach can exit nonzero with a useful structured not-ready result.
+            return value
+        except ValueError as exc:
             raise AppError('Amplifier Reach setup did not finish. Check its installation before trying again.', 409) from exc
         finally:
             if process.returncode is None:
