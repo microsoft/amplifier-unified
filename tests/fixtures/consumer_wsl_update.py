@@ -128,6 +128,7 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, linux, decoded,
     destination = home + "/sealed-update"
     copies = {"baseline.zip": Path(older["archive"]), "candidate.zip": Path(newer["archive"]),
               "consumer_installed_lifecycle.py": fixtures / "consumer_installed_lifecycle.py",
+              "consumer_linux_network.py": fixtures / "consumer_linux_network.py",
               "consumer_bundles.py": fixtures.parents[1] / "amplifier_web/consumer_bundles.py"}
     linux(["install", "-d", "-m", "700", "-o", user, "-g", user, destination], "update-owned-directory")
     for name, path in copies.items():
@@ -141,13 +142,17 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, linux, decoded,
             "expected_archive_sha256=sys.argv[2],expected_sha256=sys.argv[3],target='linux-x86_64')")
     linux(["runuser", "--user", user, "--", "python3", "-B", "-c", code, destination,
            older["sha256"], older["manifestSha256"]], "update-stage-old-interpreter", timeout=240)
+    original_namespace = decoded(linux(["readlink", "/proc/self/ns/net"], "update-original-network-namespace").stdout)
+    if not re.fullmatch(r"net:\[[0-9]+\]", original_namespace):
+        raise ValueError("The owning fixture could not observe its original network namespace")
     args = ["runuser", "--user", user, "--", destination + "/seed/python/bin/python3.13", "-B", "-I",
             destination + "/consumer_installed_lifecycle.py", "--archive", destination + "/candidate.zip",
             "--archive-sha256", newer["sha256"], "--manifest-sha256", newer["manifestSha256"],
             "--source", newer["revision"], "--version", newer["version"], "--target", TARGET,
             "--baseline-archive", destination + "/baseline.zip", "--baseline-sha256", older["sha256"],
             "--baseline-manifest-sha256", older["manifestSha256"], "--baseline-source", older["revision"],
-            "--baseline-version", older["version"], "--output", destination + "/result"]
+            "--baseline-version", older["version"], "--output", destination + "/result",
+            "--linux-host-network-namespace", original_namespace]
     linux(["unshare", "--net", "sh", "-c", 'ip link set lo up; exec "$@"', "consumer-wsl-update", *args],
           "sealed-update-lifecycle", timeout=600)
     result = json.loads(decoded(linux(["cat", destination + "/result/result.json"], "sealed-update-result").stdout))

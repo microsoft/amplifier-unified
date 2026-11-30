@@ -22,6 +22,7 @@ parser.add_argument('--baseline-source', required=True)
 parser.add_argument('--baseline-version', required=True)
 parser.add_argument('--output', type=Path, required=True)
 parser.add_argument('--phase', choices=('setup', 'lifecycle'), default='setup')
+parser.add_argument('--linux-host-network-namespace', help='Original namespace observed by the owner before entering isolation')
 args = parser.parse_args()
 ROOT = args.output.resolve()
 ARCHIVE = args.archive.resolve()
@@ -34,10 +35,11 @@ BASELINE_DELIVERY = {'url': f'https://github.com/microsoft/amplifier-unified/rel
                      'sha256': args.baseline_sha256, 'manifestSha256': args.baseline_manifest_sha256, 'target': args.target}
 BINDING = {'archive': str(ARCHIVE), 'source': SOURCE, 'version': VERSION,
            'delivery': DELIVERY, 'baseline': BASELINE_DELIVERY, 'baselineSource': args.baseline_source}
-if sys.platform != 'linux' or os.readlink('/proc/self/ns/net') == os.readlink('/proc/1/ns/net'):
+if sys.platform != 'linux':
     raise RuntimeError('Run in an owned fresh network namespace, never the host namespace')
-if [name for _, name in socket.if_nameindex()] != ['lo']:
-    raise RuntimeError('The qualification namespace must contain only loopback')
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from consumer_linux_network import prove
+prove(args.linux_host_network_namespace)
 if args.phase == 'setup':
     ROOT.mkdir(parents=True, mode=0o700, exist_ok=False)
     (ROOT / 'fixture.json').write_text(json.dumps(BINDING))
