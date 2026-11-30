@@ -7,6 +7,7 @@ No provider call, public selection, runtime patch or replay is performed here.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -16,6 +17,39 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from consumer_api_model import Host, digest, read, tls_material, write
 from consumer_script_migration import guarded
+
+
+async def seed_baseline_state(service, root):
+    """Use the selected .134.2 owners; waiting messages did not exist there."""
+    from amplifier_web.host.storage import SessionStore
+    from amplifier_foundation.session import SharedSessionStore
+    if importlib.util.find_spec("amplifier_web.message_queue") is not None:
+        raise ValueError("This retained-state case requires the audited pre-queue baseline")
+    home, workspace = root / "app", root / "workspace"
+    await service.dispatch("session.create", {"title": "WSL update retained state", "bundle": "work"})
+    session = service._session(hydrate=False)
+    sid = session["id"]
+    service._message(session, "user", "Keep this earlier WSL update message")
+    await service.dispatch("conversation.stop", {"sessionId": sid})
+    if session.get("interruptionRevision", 0) <= 0 or "queuedMessages" in session:
+        raise ValueError("The baseline did not preserve Stop and waiting-queue absence")
+    service._save_changes(sessions={sid})
+    store = SessionStore.for_app(home, workspace)
+    held = SharedSessionStore(workspace, sid, root=root / "ownership").acquire(app="consumer-wsl-update")
+    try:
+        store.save(sid, [{"role": "user", "content": "Earlier WSL update question"},
+                         {"role": "assistant", "content": "Earlier synthetic answer"}],
+                   {"working_dir": str(workspace), "name": "WSL update retained state"})
+    finally:
+        held.release()
+    return {"sessionId": sid, "nativeHistory": str(store.directory(sid)),
+            "waitingQueue": {"support": "absent-in-baseline", "preservation": "absence"}}
+
+
+def retained_baseline(saved, stage):
+    """Do not report a held queue for a baseline that never supported one."""
+    return (stage.get("waitingQueue") == {"support": "absent-in-baseline", "preservation": "absence"}
+            and saved.get("interruptionRevision", 0) > 0 and saved.get("queuedMessages") is None)
 
 
 def completed(health, updates, stage):
@@ -69,13 +103,13 @@ def main(args):
     host = Host(home)
     before = snapshot(host, stage)
     saved = before["session"]
-    if (saved["interruptionRevision"] <= 0 or saved["queuedMessages"].get("status") != "held"
-            or len(saved["queuedMessages"].get("items", [])) != 1):
-        raise ValueError("The update case has no retained Stop and held-input witness")
+    if not retained_baseline(saved, stage):
+        raise ValueError("The update case has no retained Stop and baseline queue-absence witness")
     write(args.output / "before.json", before)
     report = {"ok": False, "selection": "exact local original; no public discovery",
               "baselineVersion": stage["baselineVersion"], "version": stage["version"],
-              "source": stage["source"], "generation": stage["generation"], "before": before}
+              "source": stage["source"], "generation": stage["generation"], "before": before,
+              "waitingQueue": stage["waitingQueue"]}
 
     def run(arguments, label, timeout=120):
         result = subprocess.run([str(value) for value in arguments], capture_output=True,
