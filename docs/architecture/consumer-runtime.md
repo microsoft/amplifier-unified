@@ -65,8 +65,10 @@ and credentials are never replaced. A missing/unready retained worker refuses th
 handoff; it does not clear a component generation to select the default Work graph.
 Original program files and task/receipt bytes remain for failure recovery. Recovery
 requires the exact original Setup selection and a stopped matching task, and does
-not automatically retry the upgrade or start a chat. Arbitrary uv installations
-are outside this Setup handoff contract.
+not automatically retry the upgrade or start a chat. Recognized script-installed
+services use the separate [same-system adoption path](../design/consumer-installation.md),
+which retains their external data roots and validates the original service owner.
+Arbitrary unbound uv folders are not installation discovery inputs.
 
 Release acceptance must include an actual native legacy Setup installation with a
 retained component generation/custom source choice, offline startup after handoff,
