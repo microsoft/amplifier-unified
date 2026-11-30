@@ -190,7 +190,11 @@ independent publication; a note saying that a bridge was released is insufficien
 After that bridge is public, a later source may enable
 `tool.amplifier.release.independent_platforms = true`. Its `native_targets` declare
 the supported delivery targets; they no longer require every platform to be ready
-at the same time. Publish the original application wheel and source archive once,
+at the same time. Later releases may add targets beyond the bridge's original
+set. The bridge keeps its own nonempty supported target set, immutable source and
+original assets; new targets use their independently qualified delivery records
+and advertisements without rewriting that bridge or requiring a new complete one.
+Publish the original application wheel and source archive once,
 with their immutable checksums and `application-delivery.json`. Independent
 releases remain `latest=false`, preserving the complete bridge for old updaters.
 Ordinary package installations use the qualified application delivery. Complete

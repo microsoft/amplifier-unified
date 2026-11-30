@@ -117,14 +117,17 @@ def test_changed_existing_bytes_refuse_before_any_upload(channel,changed):
     assert not any(call[:3]==('gh','release','upload') for call in c.calls)
 
 
-@pytest.mark.parametrize('change',['missing-proof','source','targets','missing-payload','duplicate'])
+@pytest.mark.parametrize('change',['missing-proof','source','empty-targets','unknown-target','malformed-target',
+                                  'missing-payload','duplicate'])
 def test_missing_or_incomplete_bridge_refuses_before_mutation(channel,change):
     c=channel;c.target('windows-x86_64')
     if change=='missing-proof':del c.old[platform.BRIDGE]
     elif change=='missing-payload':del c.old['amplifier-unified-1.0.0-darwin-aarch64.zip']
     else:
         if change=='source':c.bridge['source']='c'*40
-        elif change=='targets':c.bridge['targets']=['windows-x86_64']
+        elif change=='empty-targets':c.bridge['targets']=[]
+        elif change=='unknown-target':c.bridge['targets']=['unimplemented-target']
+        elif change=='malformed-target':c.bridge['targets']=[{}]
         else:c.bridge['targets'].append('windows-x86_64')
         c.old[platform.BRIDGE]=json.dumps(c.bridge).encode()
     with pytest.raises(ValueError):publish(c)
@@ -143,24 +146,34 @@ def test_only_complete_ordinary_publication_emits_bridge(channel):
     assert json.loads(result[0].read_bytes())=={**c.bridge,'version':'2.0.0','source':c.source}
 
 
-def test_independent_base_keeps_latest_bridge_and_does_not_build_preview_setup(repository,monkeypatch):
+def test_independent_base_keeps_latest_bridge_and_does_not_build_preview_setup(repository,monkeypatch,channel):
     root=repository
     monkeypatch.setitem(sys.modules, release.__name__, release)
-    p=root/'pyproject.toml';p.write_text(p.read_text()+'\n[tool.amplifier.release]\nnative_delivery=true\nnative_targets=["windows-x86_64"]\nindependent_platforms=true\n')
+    p=root/'pyproject.toml';p.write_text(p.read_text()+'\n[tool.amplifier.release]\nnative_delivery=true\n'
+        'native_targets=["windows-x86_64","darwin-aarch64","darwin-x86_64","linux-aarch64","linux-x86_64"]\n'
+        'independent_platforms=true\n')
     (root/'scripts').mkdir();(root/'scripts/consumer_release_handoff.py').write_text('# selected source owner')
     (root/'scripts/platform_release.py').write_text('# independent publisher owner')
     (root/'scripts/windows_consumer_release.py').write_text('# must never invoke legacy build')
     git(root,'add','.');git(root,'commit','-m','independent policy')
     source=git(root,'rev-parse','HEAD');dist=distributions(root);calls=[];bridge_checks=[]
     monkeypatch.setattr(release,'complete_host_assets',lambda *a:[])
-    monkeypatch.setattr(platform,'require_bridge',lambda *a,**k:bridge_checks.append(True) or {'version':'1.0.0','source':'a'*40,'assets':[]})
-    monkeypatch.setattr(platform,'check_advertisements',lambda *a,**k:None)
+    require_bridge=platform.require_bridge
+    def checked_bridge(*args,**kwargs):
+        bridge_checks.append(True)
+        return require_bridge(*args,**kwargs)
+    monkeypatch.setattr(platform,'require_bridge',checked_bridge)
     monkeypatch.setattr(platform,'advertise',lambda *a,**k:None)
+    original_bridge=dict(channel.old)
     def run(*args,**kwargs):
         if args[:2]==('git','show'):return git(root,'show',args[2])
         calls.append(args)
         if args[:3]==('git','rev-parse','HEAD'):return source
-        if args[:2]==('git','ls-remote'):return source+'\trefs/tags/v1.2.3'
+        if args[:2]==('git','ls-remote'):
+            if args[3]=='refs/tags/v1.0.0':return channel.owner.run(*args,**kwargs)
+            return source+'\trefs/tags/v1.2.3'
+        if args[:2]==('gh','api') or args[:3]==('gh','release','download'):
+            return channel.owner.run(*args,**kwargs)
         if args[:3]==('gh','release','list'):return '[]'
         return ''
     monkeypatch.setattr(release,'run',run)
@@ -169,6 +182,24 @@ def test_independent_base_keeps_latest_bridge_and_does_not_build_preview_setup(r
     upload=next(c for c in calls if c[:3]==('gh','release','upload'))
     assert str(dist/platform.availability.APPLICATION) in upload
     assert not any('Setup' in str(arg) for call in calls for arg in call)
+    assert channel.old==original_bridge
+
+
+@pytest.mark.parametrize('target',['linux-aarch64','linux-x86_64','darwin-x86_64'])
+def test_new_platform_advertises_without_rewriting_original_bridge_coverage(channel,target):
+    c=channel; policy=c.root/'pyproject.toml'
+    policy.write_text(policy.read_text().replace('"windows-x86_64"]','"windows-x86_64","'+target+'"]'))
+    original_bridge=dict(c.old); original_app=dict(c.public)
+    marker=c.target(target)
+    result=publish(c)
+    assert result['published'] is True and marker.name in c.public
+    advertisement=platform.availability.advertisement_name('2.0.0',target)
+    record=json.loads(c.old[advertisement])
+    assert record['target']==target and record['record']=={'name':marker.name,'sha256':platform.sha(marker)}
+    assert json.loads(c.old[platform.BRIDGE])==c.bridge
+    assert all(c.old[name]==raw for name,raw in original_bridge.items())
+    assert all(c.public[name]==raw for name,raw in original_app.items())
+    assert not any(call[:3] in {('gh','release','edit'),('gh','release','delete')} for call in c.calls)
 
 
 def test_platform_workflow_uses_originals_and_serial_publisher_without_base_rebuild():
