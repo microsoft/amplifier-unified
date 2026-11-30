@@ -214,6 +214,25 @@ def test_real_uv_tool_install_uses_local_constraints_for_git_dependency(tmp_path
     assert any(installed.rglob("fixture_support-1.0.0.dist-info/METADATA"))
 
 
+def test_classic_helpers_cannot_write_bytecode_into_new_sealed_payload(tmp_path):
+    host = tmp_path / "host"
+    (host / "python/Lib").mkdir(parents=True)
+    (host / "python/python.exe").write_bytes(b"private interpreter")
+    (host / "python/Lib/old_helper.py").write_bytes(b"pass\n")
+    put(host / "bundle.json", {"files": [{"path": name} for name in (
+        "python/python.exe", "python/Lib/old_helper.py")]})
+    old = fixture.classic_base(tmp_path)
+    assert old == tmp_path / "python/classic-base/python.exe"
+    assert old.read_bytes() == (host / "python/python.exe").read_bytes()
+    bytecode = old.parent / "Lib/__pycache__/old_helper.cpython-313.pyc"
+    bytecode.parent.mkdir()
+    bytecode.write_bytes(b"created by an earlier isolated helper")
+    evidence = fixture.inventory_evidence(tmp_path, tmp_path / "evidence", "audited-classic")
+    assert evidence["payload"] == {"count": 0, "paths": []}
+    assert evidence["classicBase"] == {"count": 1, "paths": ["Lib/__pycache__/old_helper.cpython-313.pyc"]}
+    assert not (host / "python/Lib/__pycache__").exists()
+
+
 @pytest.fixture
 def completed(tmp_path, monkeypatch):
     from amplifier_web import app_worker_qualification as worker, windows_consumer_payload as payload

@@ -179,6 +179,30 @@ def install_classic_tool(uv, python, wheel, requirements, wheelhouse, *, env, ro
           "--with-requirements", requirements, wheel], env=env, cwd=root)
 
 
+def classic_base(root):
+    # A pre-existing classic installation has its own mutable Python. Its
+    # ordinary isolated helpers may write stdlib bytecode. Making the newly
+    # sealed payload its base invents a dependency on files Setup has not yet
+    # delivered and lets those earlier helpers mutate the candidate inventory.
+    base = root / "python/classic-base"
+    shutil.copytree(root / "host/python", base)
+    return base / "python.exe"
+
+
+def inventory_evidence(root, output, phase):
+    manifest = json.loads((root / "host/bundle.json").read_bytes())
+    expected = {row["path"] for row in manifest["files"]} | {"bundle.json"}
+    def added(folder, names):
+        paths = sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*")
+                       if path.is_file() and path.relative_to(folder).as_posix() not in names)
+        return {"count": len(paths), "paths": paths[:200]}
+    python_names = {name.removeprefix("python/") for name in expected if name.startswith("python/")}
+    report = {"phase": phase, "payload": added(root / "host", expected),
+              "classicBase": added(root / "python/classic-base", python_names)}
+    save(output / ("inventory-" + phase + ".json"), report)
+    return report
+
+
 def preserved_files(root, project):
     """Hash private synthetic contents; never include their data in receipts."""
     paths = []
@@ -334,6 +358,7 @@ def run(args):
                     pass
             stage_archive(candidate["archive"], root / "host", expected_archive_sha256=candidate["sha256"],
                           expected_sha256=candidate["manifestSha256"], target="windows-x86_64")
+            old_python = classic_base(root)
             shutil.copyfile(args.uv, root / "uv/uv.exe")
             git = Path(call(["git", "--exec-path"])).parents[2]
             shutil.copytree(git, root / "git", dirs_exist_ok=True)
@@ -344,7 +369,7 @@ def run(args):
             requirement_file = root / "dependencies.txt"
             requirement_file.write_text("".join(row["name"] + "==" + row["version"] + "\n" for row in bound["wheels"]))
             wheelhouse = Path(bound["wheelhouse"])
-            install_classic_tool(uv, python, root / args.application_wheel.name,
+            install_classic_tool(uv, old_python, root / args.application_wheel.name,
                                  requirement_file, wheelhouse, env=env, root=root)
             classic_python = root / "tools/amplifier-unified/Scripts/python.exe"
             project_name, generation = "q-" + uuid.uuid4().hex, uuid.uuid4().hex
@@ -353,18 +378,21 @@ def run(args):
                 pass
             dependencies = [row["name"] + "==" + row["version"] for row in bound["wheels"]]
             (project / "pyproject.toml").write_text('[project]\nname="retained-native-fixture"\nversion="0.0.0"\nrequires-python=">=3.13"\ndependencies=' + json.dumps(dependencies) + '\n')
-            call([uv, "venv", "--offline", "--python", python, project / ".venv"], env=env, cwd=root)
+            call([uv, "venv", "--offline", "--python", old_python, project / ".venv"], env=env, cwd=root)
             call([uv, "pip", "install", "--offline", "--no-index", "--no-deps", "--find-links", wheelhouse,
                   "--python", project / ".venv/Scripts/python.exe", "--requirements", requirement_file], env=env, cwd=root)
             for selected_python in (classic_python, project / ".venv/Scripts/python.exe"):
                 call([uv, "pip", "check", "--python", selected_python], env=env, cwd=root)
+            inventory_evidence(root, output, "installed-classic")
             # The newly created venv executables are now covered too. Existing
             # native rule verifier proves exact active rules, not just flags.
             fixture.firewall("add", group, sorted(root.rglob("*.exe")))
             common = [Path(__file__), "--root", root, "--output", output]
             call([classic_python, "-B", "-I", *common, "--phase", "classic"], env=env, cwd=root)
+            inventory_evidence(root, output, "audited-classic")
             call([python, "-B", "-I", *common, "--phase", "retained", "--project", project_name,
                   "--generation", generation, "--firewall-group", group], env=env, cwd=root)
+            inventory_evidence(root, output, "prepared-retained")
             save(root / "consumer-upgrade-selection.json", {"schema": 2, "kind": plan["kind"],
                  "version": plan["version"], "source": plan["source"], "delivery": plan["delivery"]})
             result = json.loads(call([python, "-B", "-I", "-m", "amplifier_web.windows_consumer_upgrade",
@@ -376,6 +404,8 @@ def run(args):
         raise
     finally:
         # Never remove an uncertain registered task or the root it references.
+        if (root / "host/bundle.json").is_file():
+            inventory_evidence(root, output, "final")
         python = root / "host/python/python.exe"
         if python.is_file():
             try:
