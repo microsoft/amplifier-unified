@@ -67,6 +67,7 @@ jobs:
           uv pip install --python "$RUNNER_TEMP/published-install/bin/python" "$RUNNER_TEMP"/published-assets/*.whl
           cd "$RUNNER_TEMP"
           env -u PYTHONPATH "$RUNNER_TEMP/published-install/bin/python" -I -c 'from amplifier_web.app_updates import PROBE; exec(PROBE)'
+          python "$GITHUB_WORKSPACE/scripts/upgrade_probe_checks.py" --python "$RUNNER_TEMP/published-install/bin/python" --version "$RELEASE_VERSION"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

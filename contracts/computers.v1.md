@@ -90,6 +90,11 @@ user-authored bundle files and unrelated tools. A new explicit request for a ret
 controller explains the Amplifier Reach replacement; it does not silently select
 another controller or replay old work.
 
+Upgrade compatibility may retain inert import names and isolated health checks
+required by already-published updaters. These expose no control tools, grants or
+services and do not reactivate retired capabilities. Old update records retain
+their original evidence while the new host recognizes only current features.
+
 ## Acceptance
 
 - A fresh installed Unified package selects and operates Amplifier Reach through its

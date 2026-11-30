@@ -19,7 +19,7 @@ def qualified(target):
                 return False
         elif 'artifact' in proof:
             return False
-        validated_extras(proof['extras'])
+        validated_extras(proof['extras'], allow_retired=True)
         return (isinstance(target.get('sourceInstanceId'), str) and bool(target['sourceInstanceId'])
             and app['name'] == 'amplifier-unified' and app.get('url') == SOURCE and not app.get('subdirectory')
             and app['version'] == target['version'] and app.get('revision') == target['revision']
@@ -32,12 +32,12 @@ def qualified(target):
 def matches_running(manager, target):
     """Package presence alone never clears an uncertain replacement."""
     from .app_features import running_application
-    from .app_updates import components, installed_extras
+    from .app_updates import components, installed_extras, supported_extras
     if not qualified(target):
         return False
     proof = target['qualification']
     return (running_application(manager) == proof['app']
-        and installed_extras() == proof['extras']
+        and installed_extras() == supported_extras(proof['extras'])
         and components.digest(components.installed_graph()) == proof['dependencyDigest'])
 
 

@@ -233,6 +233,14 @@ repeat an unknown installation.
 
 ## Current implementation and operational behavior
 
+Published updaters execute their own embedded health probe inside the candidate
+environment. Upgrade qualification must therefore run the unchanged previous
+probe as well as the candidate's current probe. The retained 0.136.3 fixture runs
+against built and downloaded release wheels outside the checkout. Its legacy
+imports are covered by the inert names documented in
+[`compat/update-probe`](../compat/update-probe/README.md); they do not restore
+the retired control tools. Candidate failure still retains the running host.
+
 Available updates are listed immediately at the top of Settings. The application has its own card showing the installed version even before the first check, plus the latest published release after a successful check. The complete source inventory is behind **Show all sources**; failed checks are called out separately. Successfully installed application releases are removed from the pending count on restart. An installation newer than the published release is identified explicitly; application updates follow stable GitHub Releases, not every commit on main.
 
 Automatic update checks default to every **4 hours**. Under **Update preferences**, choose every **1 hour**, **4 hours**, **8 hours**, or **daily**. Existing saved schedules remain unchanged on upgrade, including the previous daily default and older 6-hour or weekly choices. Older choices are shown with an explanation until replaced. Resetting app settings restores the 4-hour check interval while leaving automatic installation off.

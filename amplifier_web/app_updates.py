@@ -20,13 +20,16 @@ from . import app_release_artifacts as artifacts
 
 REPOSITORY='microsoft/amplifier-unified'
 SOURCE='https://github.com/'+REPOSITORY
+RETIRED_EXTRAS=frozenset({'native-desktop', 'managed-browser'})
 
 PROBE = r'''import json,os,sys
 facts={"ok":False,"stage":"imports","isolated":bool(sys.flags.isolated),"pythonVersion":"%s.%s.%s"%sys.version_info[:3]}
 try:
  from pathlib import Path
  extras=sys.argv[1:]
- assert len(extras)==len(set(extras)) and all(extra in {"tui","decisions-openai","decisions-azure","decisions-jev","decisions-local"} for extra in extras)
+ # An older updater may record these retired extras in a validated generation.
+ # Accept their historical names, without claiming either capability here.
+ assert len(extras)==len(set(extras)) and all(extra in {"native-desktop","managed-browser","tui","decisions-openai","decisions-azure","decisions-jev","decisions-local"} for extra in extras)
  import amplifier_web
  from amplifier_web import __version__
  from amplifier_web.server import create_app
@@ -180,12 +183,18 @@ def git_environment():
 
 
 
-def validated_extras(extras):
+def validated_extras(extras, *, allow_retired=False):
+    allowed = set(OPTIONAL_EXTRAS) | (RETIRED_EXTRAS if allow_retired else set())
     if (not isinstance(extras,list) or
-        any(not isinstance(extra,str) or extra not in OPTIONAL_EXTRAS for extra in extras) or
+        any(not isinstance(extra,str) or extra not in allowed for extra in extras) or
         len(extras)!=len(set(extras))):
         raise ValueError('Unsupported optional application features')
     return sorted(extras)
+
+def supported_extras(recorded):
+    """Compare an old qualification without rewriting its original receipt."""
+    return [extra for extra in validated_extras(recorded, allow_retired=True)
+            if extra not in RETIRED_EXTRAS]
 
 def install_requirement(revision,extras,artifact=None):
     extras=validated_extras(extras)
