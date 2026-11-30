@@ -116,6 +116,13 @@ and [package smoke 46528218234](https://github.com/microsoft/amplifier-unified/a
 Record later measurements alongside their originals instead of replacing this
 baseline with an estimate.
 
+Application 0.138.4 took **11m38.4s** (698.382587 seconds) from preparation through
+smoke, including a stale Windows progress-message assertion, its correction and
+the repeated required checks. Its automatic publication workflow through smoke
+took **3m21s**. This was slower than 0.138.3 and also missed the five-minute total
+target. The originals are [publication 46531499385](https://github.com/microsoft/amplifier-unified/actions/runs/46531499385)
+and [package smoke 46531935282](https://github.com/microsoft/amplifier-unified/actions/runs/46531935282).
+
 ## Version choice and release notes
 
 The release owner chooses the version from the combined changes since the last
