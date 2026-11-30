@@ -21,6 +21,7 @@ on:
       - amplifier_web/application_generations.py
       - amplifier_web/consumer_bundles.py
       - amplifier_web/consumer_installation.py
+      - amplifier_web/consumer_recovery.py
       - amplifier_web/consumer_runtime.py
       - amplifier_web/consumer_updates.py
       - amplifier_web/installation_runtime.py
@@ -30,6 +31,7 @@ on:
       - tests/test_consumer_bundles.py
       - tests/test_consumer_generation_handoff.py
       - tests/test_consumer_installation_record.py
+      - tests/test_consumer_recovery.py
       - tests/test_runtime_retained_policy.py
       - tests/test_consumer_runtime.py
       - tests/test_consumer_update_lifecycle.py
@@ -79,6 +81,7 @@ jobs:
           tests/test_update_activation_states.py tests/test_update_retry_recheck.py tests/test_update_restart_windows.py
           tests/test_update_activation_retry.py tests/test_update_current_health.py tests/test_retired_optional_feature_probe.py
           tests/test_consumer_bundles.py tests/test_consumer_generation_handoff.py tests/test_consumer_installation_record.py
+          tests/test_consumer_recovery.py
           tests/test_runtime_retained_policy.py tests/test_consumer_runtime.py tests/test_consumer_update_lifecycle.py tests/test_consumer_updates.py
           tests/test_consumer_worker_selection.py tests/test_installation_packaged_runtime.py
   # The job name is kept; it now also runs the two forced-restart cases, the two cases of a

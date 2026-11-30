@@ -64,6 +64,11 @@ def manifest_digest(folder):
 
 def validate_bundle(folder, *, expected_sha256=None, target=None):
     """Check the full inventory, platform, interpreter and supplied release hash."""
+    return _validate_bundle(folder, expected_sha256=expected_sha256, target=target)
+
+
+def _validate_bundle(folder, *, expected_sha256=None, target=None, extra_files=()):
+    """Internal recovery check of exact extra facts; public validation stays strict."""
     folder = Path(folder).absolute()
     if folder.is_symlink() or not folder.is_dir():
         raise ValueError("Bundle must be a real directory")
@@ -97,7 +102,7 @@ def validate_bundle(folder, *, expected_sha256=None, target=None):
     # volumes, irrespective of the system that is validating the package.
     member_key = (lambda name: name) if value["target"].startswith("linux-") else str.casefold
     wanted, identities = {}, set()
-    for entry in files:
+    for entry in [*files, *extra_files]:
         if not isinstance(entry, dict) or set(entry) != {"path", "sha256", "size", "mode"}:
             raise ValueError("Invalid bundle inventory entry")
         name = str(_path(entry["path"]))
