@@ -39,6 +39,7 @@
 /bundle.yaml source-context=guidance
 /assets/** source-context=assets
 /plans/** source-context=documentation
+/compat/** source-context=source
 
 # Authored configuration and guides remain discoverable beside their consumers.
 pyproject.toml source-context=configuration
