@@ -255,6 +255,28 @@ def test_scripted_provider_controls_select_latest_delivered_input(tmp_path, monk
     assert len((tmp_path / "calls.jsonl").read_text(encoding="utf-8").splitlines()) == 1
 
 
+@pytest.mark.parametrize("content,kind", [
+    (json.dumps({"file_path": "/private/synthetic", "bytes": 42}), "write_receipt"),
+    ("Error: Current Work requirements or host execution scope are unavailable.", "work_precondition"),
+    ("Error: Tool 'write_file' not found", "missing_tool"),
+    ("OS error writing file: private path", "os_error"),
+    ("Error: private details", "other_error"),
+    ("private details", "other"),
+])
+def test_trial_write_fact_keeps_diagnosis_without_private_result(content, kind):
+    history = [{"role": "tool", "tool_call_id": "other", "content": "private"},
+               {"role": "tool", "tool_call_id": "trial-write", "content": content}]
+    fact = probe.trial_write_fact(history)
+    assert fact == {"count": 1, "kind": kind}
+    value = report()
+    value["hosts"] = [{"status": "FAIL", "stage": "first_worker_turn", "checks": {}, "trialWrite": fact}]
+    probe.validate_public(value)
+    fact["message"] = "private"
+    with pytest.raises(AssertionError):
+        probe.validate_public(value)
+    assert probe.trial_write_fact([]) == {"count": 0, "kind": "absent"}
+
+
 def replay_history(output):
     """Synthetic canonical rows, including the actual tool call/result shape."""
     def user(text, identity):
