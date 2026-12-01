@@ -87,7 +87,8 @@ async def test_loading_work_window_defers_terminal_workers_without_losing_eviden
         assert len(loading['workerSummary']['recentFinished']) == 5
         assert loading['workProjection'] == overlay['workProjection']
         assert loading['executionWindow'] == overlay['executionWindow']
-        assert loading['execution'] == overlay['execution']
+        # A chat with no reported plan carries an empty plan, not an absent one.
+        assert loading['execution'] == {**overlay['execution'], 'plan': None}
         assert loading['status'] == session['status']
         assert loading['activity'] == session['activity'] and loading['runtimeEvents'] == session['runtimeEvents']
         assert len(json.dumps(loading).encode()) < len(json.dumps(legacy).encode()) / 10
