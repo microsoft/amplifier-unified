@@ -12,7 +12,7 @@ has no installer link yet.
 | Computer | Version | Download |
 | --- | --- | --- |
 | Windows 11, Intel or AMD | 0.138.9 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/AmplifierUnifiedSetup-0.138.9-windows-x64.exe) |
-| Mac, Apple silicon | 0.138.8 | **Preview:** [Download disk image](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.8/amplifier-unified-setup-0.138.8-darwin-aarch64.dmg) |
+| Mac, Apple silicon | 0.138.9 | **Preview:** [Download disk image](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-setup-0.138.9-darwin-aarch64.dmg) |
 | Mac, Intel | 0.138.8 | **Preview:** [Download disk image](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.8/amplifier-unified-setup-0.138.8-darwin-x86_64.dmg) |
 | Linux, Intel or AMD (x86-64) | 0.138.9 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-0.138.9-linux-x86_64.run) |
 | Linux, ARM64 | 0.138.9 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-0.138.9-linux-aarch64.run) |
@@ -44,12 +44,10 @@ file locations, and setup limits, see [Windows installation details](INSTALL-WIN
 
 ### Mac
 
-Both downloads are signed and notarized. Fresh setup and an update that preserves
-existing chats have passed on an Apple-silicon Mac. The Intel package has passed
-package checks; testing on a physical Intel Mac is still pending.
-
-Moving an earlier Mac script installation to Setup is still being verified.
-Keep using that installation and **Settings → Updates** in the meantime.
+Both downloads are signed and notarized previews. Fresh setup, updates that
+preserve chats, and recovery of a partially completed script installation have
+passed on an Apple-silicon Mac. The Intel package has passed package checks;
+testing on a physical Intel Mac is still pending.
 
 Open the downloaded disk image, then open the Amplifier Setup app inside and
 follow its instructions. Connect an AI account when Amplifier opens.
@@ -94,9 +92,9 @@ move a WSL installation or its chats into Windows.
 
 ## Keep your existing chats
 
-For an earlier script installation, use the ready installer for the same
-operating system and account. When Setup recognizes your installation, choose
-**Update** or confirm its migration prompt.
+For an earlier script installation, use the matching installer for your operating
+system and account, noting any preview limits above. When Setup recognizes your
+installation, choose **Update** or confirm its migration prompt.
 
 Your original data and workspace folders stay in place. Setup preserves saved
 chats, accounts, connection settings, the app's sign-in and certificate identity,
