@@ -46,10 +46,10 @@ remain ways into the same work, with the same essential actions. Neither density
 nor a change of interface changes what a status means or grants more authority.
 Clients express these promises in the form that fits their device.
 
-People can end a response or pause and return to it without losing its place.
-**Cancel**, **Pause** and **Resume** reflect the agent's actual capabilities,
-consistently across clients. [CX3](../../contracts/client-experience.v1.md#the-promises)
-defines those controls and their feedback.
+People can **Cancel** a response. Safe updates and planned restarts preserve and
+continue supported work without making people manage Pause/Resume controls.
+The agent owns that continuation; the client shows useful progress.
+[CX3](../../contracts/client-experience.v1.md#the-promises) defines the interaction.
 
 Consumer-level usability is the baseline, including for people who are not
 developers. Routine work and personalization use familiar controls, plain language
