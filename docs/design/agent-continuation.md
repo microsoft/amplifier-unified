@@ -95,6 +95,17 @@ and its paused job records; normal interrupted-job recovery does not run over a
 continuation. The root acknowledges pause only after owned children confirm their
 teardown. Root and child native writers remain the existing Foundation owners.
 
+Published Core 2.0.2 stays unchanged. The child adapter captures an acknowledged
+native pause inside the mounted orchestrator, lets the ordinary Core execution
+call return, then consumes that private outcome before publishing completion.
+It does not encode a checkpoint in an error message or reinterpret ordinary
+failures. The saved frame remains with the exact child owner.
+
+Each pause record names only its direct children. Registration anchors the
+ancestor chain before a descendant saves its frame, so Cancel can settle a
+partially checkpointed tree without searching unrelated conversations. The same
+record and native writers own this relationship; there is no separate index.
+
 Resume consumes the saved frame before native dispatch. Losing that acknowledgement
 leaves a claimed, unconfirmed execution, never permission to dispatch it again.
 The same live owner may accept a new pause epoch only after confirmed resume of
@@ -118,6 +129,8 @@ generation are explicitly unsupported for cross-process native pause. They must
 settle naturally with steering available; this limitation never authorizes a
 kill, prompt replay or an invented runtime transfer. Packaged native retention
 requires its own authoritative lifetime binding before this support can expand.
+The optional native-provider transport also remains unsupported; it cannot
+claim this capability from the ordinary streaming path's qualification.
 
 Focused checks exercise real Core/native loops with synthetic model replies and a
 counted tool, original process exit and a new process, same input/generation,
