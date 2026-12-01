@@ -91,9 +91,10 @@ from extracted files.
 
 Have that same download owner immediately run the maintained canonical assembler
 against the already-staged application inputs. Hand the sole publisher the ready
-distribution and verification receipts, avoiding another owner handoff between
-download and assembly. This changes coordination, not verification or publication
-authority.
+distribution and verification receipts at their verified shared location. Publish
+from those files to avoid duplicate downloads and transfer copies. This removes
+another handoff between download and assembly while retaining verification and
+publication authority.
 
 Use the maintained release assembler and publisher. If real Setup needs its
 canonical download URL, stage only its verified runtime inputs first and withhold
@@ -149,6 +150,22 @@ successful result was observed. The originals are
 and [package smoke 46541854753](https://github.com/microsoft/amplifier-unified/actions/runs/46541854753).
 Native packaging, installer journeys and live adoption remain separately
 qualified; application smoke does not establish those results.
+
+Application 0.138.7 took **40m24s** from the original **01:02:16 UTC** preparation
+start through **01:42:40 UTC** package smoke on December 1, 2026. Preparation,
+the publication hold and source/test corrections stayed on that same clock; it
+was not reset at a correction. The five-minute total target was missed. Source
+acceptance to publication took **2m33s**, followed by **35s** to package smoke:
+**3m08s** from acceptance through smoke. Most elapsed time preceded acceptance.
+The final [required Fast check](https://github.com/microsoft/amplifier-unified/actions/runs/46554325455)
+took **128s**. The originals are
+[publication 46555088954](https://github.com/microsoft/amplifier-unified/actions/runs/46555088954)
+and [package smoke 46555436242](https://github.com/microsoft/amplifier-unified/actions/runs/46555436242).
+
+The eight affected native Windows database cases subsequently
+[passed with no skips](https://github.com/microsoft/amplifier-unified/actions/runs/46554325429/job/142325483294).
+That regression coverage ran independently of application publication; actual
+Setup and migration acceptance remained a separate installer requirement.
 
 The first [parallel Fast run](https://github.com/microsoft/amplifier-unified/actions/runs/46541456157)
 took **2m24s (144 seconds)** from workflow creation to required-check completion,
