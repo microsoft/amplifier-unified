@@ -406,6 +406,114 @@ def test_preexisting_unreadable_process_does_not_block_independent_checks(tmp_pa
         unrelated.wait(timeout=2)
 
 
+@pytest.mark.parametrize('detached', [False, True])
+def test_new_protected_process_in_preexisting_session_preserves_owned_cleanup(tmp_path, monkeypatch, detached):
+    trigger, ready, stop = [tmp_path / name for name in ('trigger', 'unrelated.json', 'stop')]
+    own = tmp_path / 'owned.json'
+    source = f'''
+import json,subprocess,sys,time
+from pathlib import Path
+child = None
+try:
+    print('ready', flush=True)
+    while not Path({str(trigger)!r}).exists() and not Path({str(stop)!r}).exists(): time.sleep(.01)
+    if not Path({str(stop)!r}).exists():
+        child = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(60)'])
+        fields = Path(f'/proc/{{child.pid}}/stat').read_text().rsplit(')',1)[1].split()
+        Path({str(ready)!r}).write_text(json.dumps({{'pid':child.pid,'birth':fields[19],'session':fields[3]}}))
+    while not Path({str(stop)!r}).exists(): time.sleep(.01)
+finally:
+    if child is not None:
+        child.terminate()
+        child.wait(timeout=3)
+'''
+    leader = subprocess.Popen([sys.executable, '-c', source], start_new_session=True, stdout=subprocess.PIPE)
+    original_open = Path.open
+    denied = []
+    def protected(self, *args, **kwargs):
+        if self.name == 'environ' and ready.exists() and self.parent.name == str(json.loads(ready.read_text())['pid']):
+            denied.append(True)
+            raise PermissionError('Concurrent unrelated protected process')
+        return original_open(self, *args, **kwargs)
+    try:
+        assert leader.stdout.readline() == b'ready\n'
+        monkeypatch.setattr(Path, 'open', protected)
+        scenario_source = ('import json,subprocess,sys,time;from pathlib import Path;'
+            f'Path({str(trigger)!r}).touch();'
+            f'p=subprocess.Popen([sys.executable,"-c","import time;time.sleep(60)"],start_new_session={detached!r});'
+            'birth=Path(f"/proc/{p.pid}/stat").read_text().rsplit(")",1)[1].split()[19];'
+            f'Path({str(own)!r}).write_text(json.dumps({{"pid":p.pid,"birth":birth}}));'
+            f'\nwhile not Path({str(ready)!r}).exists(): time.sleep(.01)')
+        code, report, _ = execute(tmp_path, [scenario('leaks', scenario_source), scenario('next', 'pass')])
+        assert denied and code == 1 and report['complete']
+        assert report['scenarios'][0]['cleanup']['terminated'] == 1
+        assert report['scenarios'][0]['cleanup']['remaining'] == []
+        assert report['scenarios'][1]['status'] == 'passed'
+        other = json.loads(ready.read_text())
+        fields = Path(f'/proc/{other["pid"]}/stat').read_text().rsplit(')',1)[1].split()
+        assert fields[0] != 'Z' and fields[19] == other['birth'] and fields[3] == str(leader.pid)
+        assert leader.poll() is None
+    finally:
+        stop.touch()
+        try:
+            leader.wait(timeout=5)
+        finally:
+            finish_nested_fixture_identities((own, ready))
+            if leader.poll() is None:
+                leader.kill()  # Exact test-owned Popen, never the excluded identities.
+                leader.wait(timeout=3)
+            leader.stdout.close()
+
+
+@pytest.mark.parametrize('fault', [None, 'unknown-leader', 'reused-target',
+    'changed-target', 'changed-session', 'leader-not-session', 'leader-zombie',
+    'leader-reused', 'leader-reused-after', 'leader-vanished', 'target-vanished', 'leader-unreadable'])
+def test_denied_process_session_exclusion_requires_stable_live_identities(monkeypatch, fault):
+    from types import SimpleNamespace
+    target, leader = Path('/proc/91001'), Path('/proc/90001')
+    previous = {90001: '100'}
+    if fault == 'unknown-leader': previous = {}
+    if fault == 'reused-target': previous[91001] = '199'
+    counts = {target: 0, leader: 0}
+    denial = PermissionError('Original unreadable environment')
+    originals = {name: getattr(Path, name) for name in ('read_text', 'open', 'stat', 'iterdir')}
+    def read(path, *args, **kwargs):
+        if path not in (target / 'stat', leader / 'stat'):
+            return originals['read_text'](path, *args, **kwargs)
+        process = path.parent
+        counts[process] += 1
+        nth = counts[process]
+        if fault == 'leader-vanished' and process == leader or fault == 'target-vanished' and process == target and nth == 3:
+            raise FileNotFoundError('Identity vanished during proof')
+        if fault == 'leader-unreadable' and process == leader:
+            raise PermissionError('Leader unavailable')
+        fields = ['0'] * 20
+        fields[0], fields[3], fields[19] = 'S', '90001', '200' if process == target else '100'
+        if fault == 'changed-target' and process == target and nth == 3: fields[19] = '201'
+        if fault == 'changed-session' and process == target and nth == 3: fields[3] = '91001'
+        if fault == 'leader-not-session' and process == leader: fields[3] = '80001'
+        if fault == 'leader-zombie' and process == leader: fields[0] = 'Z'
+        if fault == 'leader-reused' and process == leader: fields[19] = '101'
+        if fault == 'leader-reused-after' and process == leader and nth == 2: fields[19] = '101'
+        return f'{process.name} (unrelated) ' + ' '.join(fields)
+    def denied(path, *args, **kwargs):
+        if path == target / 'environ':
+            raise denial
+        return originals['open'](path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'iterdir', lambda path: iter([target]) if path == Path('/proc') else originals['iterdir'](path))
+    monkeypatch.setattr(Path, 'stat', lambda path, *args, **kwargs:
+                        SimpleNamespace(st_uid=os.geteuid()) if path == target else originals['stat'](path, *args, **kwargs))
+    monkeypatch.setattr(Path, 'read_text', read)
+    monkeypatch.setattr(Path, 'open', denied)
+    if fault:
+        with pytest.raises(PermissionError) as raised:
+            runner.owned_members(88000, 'a' * 32, {}, previous)
+        assert raised.value is denial
+    else:
+        assert runner.owned_members(88000, 'a' * 32, {}, previous) == {}
+        assert counts == {target: 3, leader: 2}  # Existing scan/denial plus three bounded rechecks.
+
+
 def test_new_unreadable_identity_is_not_exempt_and_stops_coverage(tmp_path, monkeypatch):
     ready = tmp_path / 'owned.pid'
     source = ('import subprocess,sys,json;from pathlib import Path;'

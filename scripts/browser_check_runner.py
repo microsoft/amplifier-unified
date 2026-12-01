@@ -278,6 +278,33 @@ def unknown_cleanup(exc):
     }
 
 
+def preexisting_session(entry, first, current, preexisting):
+    """Prove exclusion through a live leader whose exact process predates launch.
+
+    Every scenario starts a new session; its descendants cannot join this other
+    one. This is not permission to signal the unreadable process or its leader.
+    """
+    previous = preexisting or {}
+    if (int(entry.name) in previous or current[19] != first[19]
+            or current[3] != first[3]):
+        return False
+    session = int(current[3])
+    birth = previous.get(session)
+    if birth is None:
+        return False
+    leader = Path('/proc') / str(session) / 'stat'
+    try:
+        before = leader.read_text().rsplit(')', 1)[1].split()
+        target = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
+        after = leader.read_text().rsplit(')', 1)[1].split()
+        return (all(row[0] != 'Z' and row[19] == birth and row[3] == str(session)
+                    for row in (before, after))
+                and target[0] != 'Z' and target[19] == current[19]
+                and target[3] == current[3])
+    except (OSError, IndexError, ValueError):
+        return False  # A missing/unreadable identity leaves the original denial.
+
+
 def owned_members(group, token, known, preexisting=None, *, failure=None):
     """Return PID/start identities, including cooperatively tagged nested children.
 
@@ -317,7 +344,10 @@ def owned_members(group, token, known, preexisting=None, *, failure=None):
                 except PermissionError:
                     # Preserve the existing post-denial zombie check, not a retry.
                     denied_operation, operation = operation, 'post_denial_stat'
-                    if (entry / 'stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z':
+                    current = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
+                    if current[0] == 'Z':
+                        continue
+                    if preexisting_session(entry, fields, current, preexisting):
                         continue
                     operation = denied_operation
                     raise
