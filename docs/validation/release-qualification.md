@@ -106,6 +106,9 @@ Candidate defects in the affected path still require a fix. State which broader
 checks are deferred; package smoke does not establish their outcome. Update
 `docs/INSTALL.md` and the release description when each platform becomes ready,
 without restarting an already-running source build for prose alone.
+When changing download states or link types, run the existing
+`tests/test_installation_guidance.py` check. Keep **Ready**, **Preview** and
+**Pending** distinct; an available preview is not a completed installer claim.
 
 ### Measure the whole release
 
@@ -178,6 +181,23 @@ at **02:31:41 UTC** was followed by **39s** to
 [package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/46561772536).
 Native packaging, actual installer journeys and live adoption were still pending
 separately; these application timings do not establish a whole-installer speedup.
+
+Application 0.138.9 took **8m57.3s** (537.311 seconds), from **03:57:47.689 UTC**
+preparation through **04:06:45 UTC** package smoke on December 1, 2026. This was
+**2m32.8s slower** than 0.138.8 and missed the five-minute total target. The clock
+includes the original failed documentation assertions, their single test-only
+correction and the corrected required checks. Those assertions assumed every
+available download was marked Ready and did not recognize the published Mac
+previews; no application or installer behavior changed in that correction.
+
+The [corrected Fast checks](https://github.com/microsoft/amplifier-unified/actions/runs/46572699624)
+completed at **04:03:31 UTC**, followed by source acceptance at **04:03:49 UTC**.
+Acceptance through smoke took **2m56s**;
+[publication](https://github.com/microsoft/amplifier-unified/actions/runs/46573025326)
+at **04:06:07 UTC** was followed by **38s** to
+[package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/46573315723).
+Native packaging and actual installation checks remained separate; the failed
+0.138.8 Windows migration was retained as failed, not covered by this smoke pass.
 
 The first [parallel Fast run](https://github.com/microsoft/amplifier-unified/actions/runs/46541456157)
 took **2m24s (144 seconds)** from workflow creation to required-check completion,
