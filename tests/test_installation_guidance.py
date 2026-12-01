@@ -42,10 +42,10 @@ class InstallationGuidanceTests(unittest.TestCase):
                 if download == "Pending":
                     self.assertEqual(version, "—")
                     continue
-                ready += 1
-                self.assertTrue(download.startswith("**Ready:** "))
+                ready += download.startswith("**Ready:** ")
+                self.assertRegex(download, r"^\*\*(?:Ready|Preview):\*\* ")
                 self.assertRegex(version, r"^\d+\.\d+\.\d+$")
-                links = re.findall(r"\[Download installer\]\(([^)]+)\)", download)
+                links = re.findall(r"\[Download (?:installer|disk image)\]\(([^)]+)\)", download)
                 self.assertEqual(len(links), 1)
                 prefix = f"https://github.com/microsoft/amplifier-unified/releases/download/v{version}/"
                 self.assertTrue(links[0].startswith(prefix), links[0])
