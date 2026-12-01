@@ -157,6 +157,19 @@ def _retained_store(row, locations):
             os.environ["AMPLIFIER_HOME"] = previous
 
 
+def _snapshot_existing(home, *, locations, allow_idle_workers=False):
+    # Windows supplies its own private readers to the shared snapshot above.
+    # This additional missing-root admission belongs only to POSIX setup.
+    from .consumer_ownership import inspect, require_unused
+    _, ownership = inspect(locations["ownership"])
+    snapshot = _snapshot(home, locations=locations, allow_idle_workers=allow_idle_workers)
+    if ownership["state"] == "absent":
+        require_unused(home, locations["shared"])
+    if inspect(locations["ownership"])[1] != ownership:
+        raise ValueError("The session ownership folder changed; the existing installation was kept.")
+    return {**snapshot, "ownershipDirectory": ownership}
+
+
 @contextmanager
 def _stopped(value):
     from .reset import repair_lock
@@ -167,31 +180,40 @@ def _stopped(value):
     if installation_health.service_state(home) != "stopped":
         raise ValueError("Stop this host through its normal service owner before continuing setup.")
     with repair_lock(home), ExitStack() as held:
-        current = _snapshot(home, locations=locations)
+        current = _snapshot_existing(home, locations=locations)
         if current != value["adoption"]["snapshot"]:
             raise ValueError("Work, Stop or settings changed; the existing installation was kept.")
         # Detached writers hold the same native leases even after their host exits.
-        for row in current["sessions"]:
-            if row.get("workspace"):
-                store = _retained_store(row, locations)
-                lease = store.acquire(app="amplifier-unified-setup")
-                held.callback(lease.release)
+        if current["ownershipDirectory"]["state"] == "present":
+            for row in current["sessions"]:
+                if row.get("workspace"):
+                    store = _retained_store(row, locations)
+                    lease = store.acquire(app="amplifier-unified-setup")
+                    held.callback(lease.release)
+        # With an absent root the stopped-host snapshot has proved no worker
+        # lease or native store evidence. Leave its first acquisition to a worker.
         yield home
 
 
 async def prepare_existing(archive, destination, *, home, shared, ownership, workspace, bootstrap,
-                           delivery, revision, version, target, run=None):
+                           delivery, revision, version, target, run=None, expected_ownership=None):
     """Qualify a selected payload and back up only state this cutover may change."""
     root = setup._root(destination)
-    locations = {key: _directory(path) for key, path in
-                 (("home", home), ("shared", shared), ("ownership", ownership), ("workspace", workspace))}
+    from .consumer_ownership import inspect as ownership_directory
+    ownership, observed_ownership = ownership_directory(ownership)
+    if expected_ownership is not None and observed_ownership != expected_ownership:
+        raise ValueError("The selected session ownership folder changed; the existing installation was kept.")
+    locations = {"ownership": ownership, **{key: _directory(path) for key, path in
+                 (("home", home), ("shared", shared), ("workspace", workspace))}}
     home = locations["home"]
     if any(root == locations[key] or root.is_relative_to(locations[key])
            for key in ("home", "shared", "ownership")):
         raise ValueError("Keep the packaged application outside the existing data folders.")
     if os.path.lexists(home / setup.BINDING):
         raise ValueError("This host already has an installation owner; use its normal updater.")
-    snapshot = _snapshot(home, locations=locations, allow_idle_workers=True)
+    snapshot = _snapshot_existing(home, locations=locations, allow_idle_workers=True)
+    if snapshot["ownershipDirectory"] != observed_ownership:
+        raise ValueError("The session ownership folder changed; the existing installation was kept.")
     path, original_service = services.registration(home)
     original_pointer = (home / "updates/application-active.json")
     saved_pointer = original_pointer.read_bytes() if original_pointer.exists() else None
@@ -223,7 +245,7 @@ async def prepare_existing(archive, destination, *, home, shared, ownership, wor
         if outcome.get("status") != "ready":
             raise ValueError("The retained conversation runtime could not reopen offline; the old host was kept.")
     receipt.update(retainedWorker=retained, retainedWorkerResult=outcome)
-    if (_snapshot(home, locations=locations, allow_idle_workers=True) != snapshot
+    if (_snapshot_existing(home, locations=locations, allow_idle_workers=True) != snapshot
             or services.registration(home) != (path, original_service)
             or (original_pointer.read_bytes() if original_pointer.exists() else None) != saved_pointer):
         raise ValueError("The existing installation changed during preparation; nothing was replaced.")
@@ -257,7 +279,7 @@ async def prepare_existing(archive, destination, *, home, shared, ownership, wor
             if _hash(raw) != checksum:
                 raise ValueError("Shared settings changed while their backup was saved.")
             write_file(target_path, raw, mode=0o600)
-    if _snapshot(home, locations=locations, allow_idle_workers=True) != snapshot:
+    if _snapshot_existing(home, locations=locations, allow_idle_workers=True) != snapshot:
         raise ValueError("Existing work changed while its backup was saved; nothing was replaced.")
     value["adoption"]["phase"] = "prepared"
     setup._write(root / setup.RECORD, value)
@@ -303,7 +325,7 @@ async def pause_existing(root):
                 current_pointer = home / "updates/application-active.json"
                 if (current_pointer.read_bytes() if current_pointer.exists() else None) != pointer:
                     raise ValueError("The existing application selection changed; it was kept.")
-                if _snapshot(home, locations=locations, allow_idle_workers=allow_idle_workers) != receipt["snapshot"]:
+                if _snapshot_existing(home, locations=locations, allow_idle_workers=allow_idle_workers) != receipt["snapshot"]:
                     raise ValueError("Work, Stop or settings changed; the existing installation was kept.")
 
             unchanged(allow_idle_workers=True, service=original_service)

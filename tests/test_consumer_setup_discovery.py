@@ -101,6 +101,70 @@ def test_script_recovers_registered_roots_and_bootstrap_without_running_it(scrip
     assert not script.destination.exists()
 
 
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_unused_script_ownership_path_stays_absent(script, monkeypatch, platform, nested):
+    script.paths["ownership"].rmdir()
+    if nested:
+        script.paths["ownership"] /= "amplifier/sessions"
+    monkeypatch.setattr(sys, "platform", platform)
+    if platform == "darwin":
+        write(services.launchd_path(), agent(script.command, script.paths["home"],
+              script.paths["workspace"], script.paths["ownership"]))
+    else:
+        write(script.service, unit(script.command, script.paths["ownership"]))
+    before = set(script.destination.parent.rglob("*"))
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "script", found.get("message")
+    assert discovery.resolve(found["selection"], script.destination)["ownership"] == script.paths["ownership"]
+    assert set(script.destination.parent.rglob("*")) == before
+    assert not script.paths["ownership"].exists()
+
+
+@pytest.mark.parametrize("change", ["appeared", "link", "ancestor"])
+def test_missing_ownership_selection_refuses_appearance_or_changed_ancestor(script, change):
+    original = script.paths["ownership"]
+    script.paths["ownership"] = original / "sessions"
+    write(script.service, unit(script.command, script.paths["ownership"]))
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "script", found.get("message")
+    if change == "appeared":
+        script.paths["ownership"].mkdir(mode=0o700)
+    elif change == "link":
+        script.paths["ownership"].symlink_to(original / "missing")
+    else:
+        original.rename(original.with_name("retained-locks"))
+        original.mkdir(mode=0o700)
+    with pytest.raises(ValueError):
+        discovery.resolve(found["selection"], script.destination)
+    assert not script.destination.exists()
+
+
+@pytest.mark.parametrize("kind", ["file", "link", "writable", "foreign"])
+def test_ownership_root_keeps_present_path_refusals(script, monkeypatch, kind):
+    path = script.paths["ownership"]
+    if kind in {"file", "link"}:
+        path.rmdir()
+        if kind == "file":
+            path.write_text("not a directory")
+        else:
+            path.symlink_to(path.with_name("absent"))
+    elif kind == "writable":
+        path.chmod(0o775)
+    else:
+        original = Path.lstat
+        def foreign(candidate, *args, **kwargs):
+            info = original(candidate, *args, **kwargs)
+            if candidate == path:
+                fields = list(info)
+                fields[4] += 1
+                return os.stat_result(fields)
+            return info
+        monkeypatch.setattr(Path, "lstat", foreign)
+    assert discovery.discover(script.destination)["kind"] == "blocked"
+    assert not script.destination.exists()
+
+
 @pytest.mark.parametrize("shared_private", [True, False])
 def test_generated_uv_0775_software_is_identity_data_without_permission_changes(script, monkeypatch, shared_private):
     # Real retained uv layout: launcher/prefix/bin 0775, metadata 0664 and
@@ -374,6 +438,17 @@ def test_completed_consumer_keeps_its_bound_roots(account, installed):
     assert found["root"] == str(installed.root)
     assert discovery.resolve(found["selection"], account / "different default") == {
         **installed.locations, "bootstrap": installed.root / "bootstrap/python"}
+
+
+def test_completed_consumer_can_still_await_first_ownership_acquisition(account, installed):
+    (installed.locations["ownership"] / "owner.json").unlink()
+    installed.locations["ownership"].rmdir()
+    command = [str(installed.root / "bin/amplifier-unified"), "--no-open", "--data-dir", str(installed.home),
+               "--workspace", str(installed.locations["workspace"]), "serve"]
+    write(services.unit_path(), unit(command, installed.locations["ownership"]))
+    found = discovery.discover(account / "another-installation")
+    assert found["kind"] == "consumer", found.get("message")
+    assert not installed.locations["ownership"].exists()
     assert not (account / ".amplifier").exists()
 
 

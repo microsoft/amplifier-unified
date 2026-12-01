@@ -120,8 +120,8 @@ async def prepare(value):
         raise ValueError("Confirm making this Amplifier folder private before continuing. Its files were kept.")
     if value.get("makeSharedPrivate") is True and not privacy:
         raise ValueError("The folder privacy choice no longer matches this installation. Check it again.")
-    locations = (discovery.resolve(value["selection"], root, allow_private_folder=True) if privacy
-                 else discovery.resolve(value["selection"], root) if found["kind"] == "script" else None)
+    locations, selected_ownership = (discovery.resolve(value["selection"], root,
+        allow_private_folder=bool(privacy), with_ownership=True) if found["kind"] == "script" else (None, None))
     if locations and "port" in value:
         raise ValueError("Keep the existing installation's address and port when updating it.")
     # Reserve the software folder with the same identity prepare validates.
@@ -159,7 +159,7 @@ async def prepare(value):
             if locations:
                 result = await adoption.prepare_existing(payload["archive"], root,
                     **{k: locations[k] for k in ("home", "shared", "ownership", "workspace", "bootstrap")},
-                    **options)
+                    expected_ownership=selected_ownership, **options)
             else:
                 result = await installation.prepare(payload["archive"], root,
                     port=payload["port"], **options)

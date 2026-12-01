@@ -89,6 +89,165 @@ def change_stop(legacy):
         db.execute("update state_records set value=? where kind='session'",(json.dumps(row),))
 
 
+def unused_ownership(legacy, monkeypatch, *, failed_chat=True):
+    legacy['ownership'].rmdir()
+    monkeypatch.setenv('AMPLIFIER_HOME', str(legacy['shared']))
+    from amplifier_web.session_files import append_event
+    # The real host capture writer runs before worker admission, including its
+    # own support session. Its metadata says running even with no native store.
+    append_event(legacy['workspace'], 'unified-support-session', 'app:action',
+                 {'timestamp': '2026-11-30T12:00:00Z', 'action': 'session.create'})
+    with sqlite3.connect(legacy['home'] / 'app.sqlite3') as db:
+        if not failed_chat:
+            db.execute("delete from state_records where kind='session'")
+            return None
+        from amplifier_web.session_projection import view_path
+        session = {**legacy['session'], 'status': 'error', 'lastInputId': 'failed-before-worker',
+                   'executionRevision': 0, 'runtimeSessionId': 'never-admitted-native-id',
+                   'messages': [{'id': 'retained-message', 'role': 'user', 'text': 'Keep my failed input',
+                                 'inputId': 'failed-before-worker', 'delivery': {'status': 'rejected'}}]}
+        path = view_path(legacy['home'], session)
+        path.parent.mkdir(parents=True, mode=0o700)
+        path.write_text(json.dumps(session))
+        append_event(legacy['workspace'], session['runtimeSessionId'], 'prompt:submit',
+                     {'timestamp': '2026-11-30T12:00:01Z', 'inputId': 'failed-before-worker'})
+        db.execute("update state_records set value=? where kind='session'",
+                   (json.dumps({'id': session['id'], 'workspace': session['workspace'],
+                                'runtimeSessionId': session['runtimeSessionId'], '$view': True}),))
+        return path
+
+
+@pytest.mark.parametrize('failed_chat', [False, True])
+async def test_unused_ownership_preserves_absence_input_and_rollback(legacy, delivery, monkeypatch, failed_chat):
+    view = unused_ownership(legacy, monkeypatch, failed_chat=failed_chat)
+    before = {path: path.read_bytes() for path in
+              [legacy['home'] / 'app.sqlite3', legacy['home'] / 'config/tls/ca.crt',
+               *[path for path in legacy['shared'].rglob('*') if path.is_file()]]}
+    monkeypatch.setattr(adoption, '_retained_store', lambda *a: pytest.fail('Setup manufactured a native store'))
+    await prepare(legacy, delivery)
+    assert not legacy['ownership'].exists()
+    value = setup._read(legacy['root'] / setup.RECORD)
+    assert value['adoption']['snapshot']['ownershipDirectory']['state'] == 'absent'
+    await adoption.activate_existing(legacy['root'], startup=False)
+    assert not legacy['ownership'].exists()
+    assert setup.paths(legacy['root'], setup.record(legacy['home']))['ownership'] == legacy['ownership']
+    result = adoption.rollback_existing(legacy['root'])
+    assert result['status'] == 'rolled-back' and not result['serviceStarted']
+    assert not legacy['ownership'].exists()
+    assert legacy['service'].read_bytes() == legacy['original']
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
+async def test_first_ordinary_worker_can_create_retained_ownership_after_adoption(legacy, delivery, monkeypatch):
+    unused_ownership(legacy, monkeypatch)
+    await prepare(legacy, delivery)
+    await adoption.activate_existing(legacy['root'], startup=False)
+    assert not legacy['ownership'].exists()
+    from amplifier_foundation.session import SharedSessionStore
+    store = SharedSessionStore(legacy['workspace'], 'new-ordinary-session', root=legacy['ownership'])
+    held = store.acquire(app='amplifier-unified')
+    try:
+        assert legacy['ownership'].is_dir() and store.checkpoint_path.parent.is_dir()
+        assert setup.record(legacy['home'])['phase'] == 'complete'
+    finally:
+        held.release()
+
+
+@pytest.mark.parametrize('name', ['transcript.jsonl', 'transcript.jsonl.backup', 'metadata.json',
+                                 'metadata.json.backup', 'transcript.jsonl.append-pending',
+                                 'transfer-fence.json', 'events.jsonl', 'unknown-native-format'])
+async def test_absent_ownership_refuses_native_or_unknown_history_even_outside_app_rows(
+        legacy, delivery, monkeypatch, name):
+    unused_ownership(legacy, monkeypatch, failed_chat=False)
+    folder = legacy['shared'] / 'projects/another-project/sessions/unknown-chat'
+    folder.mkdir(parents=True, mode=0o700)
+    (folder / name).write_text('retained evidence')
+    with pytest.raises(ValueError, match='native session state'):
+        await prepare(legacy, delivery)
+    assert not legacy['root'].exists() and not legacy['ownership'].exists()
+    assert not legacy['state']['installs']
+
+
+async def test_absent_ownership_refuses_legacy_checkpoint(legacy, delivery, monkeypatch):
+    unused_ownership(legacy, monkeypatch)
+    folder = legacy['home'] / 'sessions/legacy-chat'
+    folder.mkdir(parents=True, mode=0o700)
+    (folder / 'checkpoint.json').write_text('{}')
+    with pytest.raises(ValueError, match='native session state'):
+        await prepare(legacy, delivery)
+    assert not legacy['root'].exists() and not legacy['ownership'].exists()
+
+
+@pytest.mark.parametrize('change', ['unknown', 'directory', 'link'])
+async def test_missing_ownership_capture_allowance_is_only_the_existing_host_files(
+        legacy, delivery, monkeypatch, change):
+    unused_ownership(legacy, monkeypatch)
+    from amplifier_web.session_files import capture_dir
+    capture = capture_dir(legacy['workspace'], 'unified-support-session')
+    if change == 'unknown':
+        (capture / 'unknown-checkpoint.json').write_text('{}')
+    else:
+        (capture / 'metadata.json').unlink()
+        if change == 'directory':
+            (capture / 'metadata.json').mkdir()
+        else:
+            (capture / 'metadata.json').symlink_to(capture / 'absent')
+    with pytest.raises(ValueError):
+        await prepare(legacy, delivery)
+    assert not legacy['root'].exists() and not legacy['ownership'].exists()
+
+
+@pytest.mark.parametrize('operation', ['activate', 'rollback'])
+@pytest.mark.parametrize('change', ['ownership', 'native-history', 'link'])
+async def test_unused_ownership_rechecks_before_activation_and_rollback(
+        legacy, delivery, monkeypatch, operation, change):
+    unused_ownership(legacy, monkeypatch)
+    await prepare(legacy, delivery)
+    if operation == 'rollback':
+        await adoption.activate_existing(legacy['root'], startup=False)
+    if change == 'ownership':
+        legacy['ownership'].mkdir(mode=0o700)
+    elif change == 'link':
+        legacy['ownership'].symlink_to(legacy['ownership'].with_name('absent'))
+    else:
+        folder = legacy['shared'] / 'projects/other/sessions/new-chat'
+        folder.mkdir(parents=True, mode=0o700)
+        (folder / 'transcript.jsonl').write_text('{}\n')
+    service = legacy['service'].read_bytes()
+    with pytest.raises(ValueError):
+        if operation == 'activate':
+            await adoption.activate_existing(legacy['root'], startup=False)
+        else:
+            adoption.rollback_existing(legacy['root'])
+    assert legacy['service'].read_bytes() == service
+    assert legacy['state']['installs'] == (operation == 'rollback')
+
+
+async def test_unused_ownership_appearance_during_snapshot_refuses_before_preparation(legacy, delivery, monkeypatch):
+    from amplifier_web import consumer_ownership
+    unused_ownership(legacy, monkeypatch)
+    original = consumer_ownership.require_unused
+    def appeared(*args):
+        original(*args)
+        legacy['ownership'].mkdir(mode=0o700)
+    monkeypatch.setattr(consumer_ownership, 'require_unused', appeared)
+    with pytest.raises(ValueError, match='ownership folder changed'):
+        await prepare(legacy, delivery)
+    assert not legacy['root'].exists() and not legacy['state']['installs']
+
+
+async def test_missing_ownership_native_evidence_scan_has_a_fixed_entry_budget(legacy, delivery, monkeypatch):
+    from amplifier_web import consumer_ownership
+    unused_ownership(legacy, monkeypatch, failed_chat=False)
+    projects = legacy['shared'] / 'projects'
+    for index in range(5):
+        (projects / str(index)).mkdir(parents=True, mode=0o700)
+    monkeypatch.setattr(consumer_ownership, '_ENTRY_LIMIT', 4)
+    with pytest.raises(ValueError, match='too much saved session state'):
+        await prepare(legacy, delivery)
+    assert not legacy['root'].exists() and not legacy['ownership'].exists()
+
+
 async def test_preparation_preserves_original_database_tls_generation_and_service(legacy,delivery):
     home=legacy['home'];pointer=(home/'updates/application-active.json').read_bytes()
     database=(home/'app.sqlite3').read_bytes();certificate=(home/'config/tls/ca.crt').read_bytes()
