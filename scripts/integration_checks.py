@@ -1,8 +1,9 @@
 """Select owned integration checks and require execution, including collection.
 
 The ordinary host suite may lack optional dependencies. Its designated integration
-owner may not silently skip them. This runner never installs dependencies or retries
-work; lane preparation is separate and its receipts are retained alongside JUnit.
+owner may not silently skip them. Integration preparation is separate and its
+receipts accompany JUnit. Fast PR checks share prepared dependencies on one
+runner and test concurrently; no check retries failed work.
 """
 from __future__ import annotations
 
@@ -13,8 +14,10 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
+import time
 import tomllib
 import xml.etree.ElementTree as ET
 
@@ -110,16 +113,19 @@ def frontend_test_scope(base, head):
     return 'full'
 
 
-def test_frontend(base, head, output=None):
-    scope = frontend_test_scope(base, head)
-    print('Frontend test scope: ' + scope, flush=True)
+def frontend_commands(scope):
     selected = ROOT / '.build/web-client'
-    commands = ([(['node', '--test', 'tests/build-identity.test.mjs',
+    return ([(['node', '--test', 'tests/build-identity.test.mjs',
                    'tests/build-discovery.test.mjs', 'tests/update-release-summary.test.mjs'], selected)]
                 if scope == 'release-smoke' else
                 [(['npm', 'test', '--prefix', '.build/web-client'], ROOT),
                  (['npm', 'test', '--prefix', 'tests/web'], ROOT)])
-    for command, cwd in commands:
+
+
+def test_frontend(base, head, output=None):
+    scope = frontend_test_scope(base, head)
+    print('Frontend test scope: ' + scope, flush=True)
+    for command, cwd in frontend_commands(scope):
         result = subprocess.run(command, cwd=cwd)
         if result.returncode:
             return result.returncode
@@ -127,6 +133,94 @@ def test_frontend(base, head, output=None):
         with output.open('a') as stream:
             stream.write('scope=' + scope + '\n')
     return 0
+
+
+def python_commands(scope):
+    commands = []
+    pytest = ['uv', 'run', '--no-sync', 'pytest', '-q']
+    if scope == 'release-smoke':
+        commands += [[sys.executable, 'scripts/release.py', 'plan'], pytest + [
+            'tests/test_release_notes.py::test_packaged_history_has_current_release_and_retains_initial_changes']]
+    else:
+        commands += [pytest + [
+            'tests/test_release_automation.py', 'tests/test_consumer_release_assets.py',
+            'tests/test_consumer_release_handoff.py', 'tests/test_platform_release.py',
+            'tests/test_release_availability.py', 'tests/test_windows_release_handoff.py',
+            'tests/test_consumer_runtime_delivery.py', 'tests/test_upgrade_probe_compat.py',
+            'tests/test_windows_consumer_release.py', 'tests/test_historical_web_layout.py',
+            'tests/test_release_qualification.py', 'tests/test_frontend_release_proof.py',
+            'tests/test_frontend_build_artifact.py', 'tests/test_goal_peer_junit.py',
+            'tests/test_post_release_checks.py', 'tests/test_integration_checks.py',
+            'tests/test_integration_clients.py', 'tests/test_browser_check_runner.py',
+            'tests/test_chat_reference_qualification.py', 'tests/test_active_client_diagnostics.py',
+            'tests/test_installer_script.py'],
+            pytest + ['tests/test_access_mode.py', 'tests/test_configuration_authority.py'],
+            pytest + ['tests/test_host_agent_definitions.py', 'tests/test_default_capability_policy.py',
+                      'tests/test_reset_retention.py']]
+    return [(command, ROOT) for command in commands]
+
+
+def run_fast_lane(name, scope):
+    commands = python_commands(scope) if name == 'python' else frontend_commands(scope)
+    for command, cwd in commands:
+        print(f'[{name}] ' + ' '.join(command), flush=True)
+        result = subprocess.run(command, cwd=cwd)
+        if result.returncode:
+            return result.returncode
+    return 0
+
+
+def parallel_fast_checks(scope):
+    """Wait for both lanes; cancellation cleans only their owned process groups."""
+    if os.name != 'posix':
+        raise ValueError('Fast checks require the configured POSIX runner')
+    processes = {}
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+    previous = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        for name in ('python', 'frontend'):
+            processes[name] = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), 'fast-lane',
+                 '--lane', name, '--scope', scope], cwd=ROOT, start_new_session=True)
+        return {name: process.wait() for name, process in processes.items()}
+    finally:
+        # Stop interrupted lanes before reaping their leaders. A completed and
+        # reaped process ID is never used to signal a possibly unrelated group.
+        unfinished = [process for process in processes.values() if process.returncode is None]
+        for process in unfinished:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + 5
+        for process in unfinished:
+            # Observe exit without reaping: the leader keeps its PID reserved
+            # while a descendant may still ignore TERM in this exact group.
+            while (os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None
+                   and time.monotonic() < deadline):
+                time.sleep(.01)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+        signal.signal(signal.SIGTERM, previous)
+
+
+def fast_checks(base, head, output=None):
+    # Repeat the cheap exact-tree selection after shared dependency setup. Only
+    # the executed scope becomes proof; the later build must not race readers.
+    scope = frontend_test_scope(base, head)
+    print('Fast test scope: ' + scope, flush=True)
+    results = parallel_fast_checks(scope)
+    outcomes = {name: 'success' if code == 0 else 'failure' for name, code in results.items()}
+    if output:
+        with output.open('a') as stream:
+            for name, value in {'scope': scope, **outcomes}.items():
+                stream.write(f'{name}={value}\n')
+    print(json.dumps({'scope': scope, 'exitCodes': results}), flush=True)
+    return int(any(results.values()))
 
 
 def verify_junit(path, selectors):
@@ -218,6 +312,13 @@ def main():
     scope.add_argument('--base')
     scope.add_argument('--head')
     scope.add_argument('--output', type=Path)
+    fast = commands.add_parser('fast-check', help='Run both required Fast lanes on one runner')
+    fast.add_argument('--base')
+    fast.add_argument('--head')
+    fast.add_argument('--output', type=Path)
+    lane = commands.add_parser('fast-lane', help='Internal child of the combined Fast check')
+    lane.add_argument('--lane', choices=('python', 'frontend'), required=True)
+    lane.add_argument('--scope', choices=('full', 'release-smoke'), required=True)
     frontend = commands.add_parser('frontend-test')
     frontend.add_argument('--base', help='Exact PR base; absent means full frontend tests')
     frontend.add_argument('--head', help='Exact PR head; absent means full frontend tests')
@@ -232,6 +333,10 @@ def main():
     check.add_argument('--lane', choices=manifest()['lanes'], required=True)
     check.add_argument('--junit', type=Path, required=True)
     args = parser.parse_args()
+    if args.command == 'fast-check':
+        return fast_checks(args.base, args.head, args.output)
+    if args.command == 'fast-lane':
+        return run_fast_lane(args.lane, args.scope)
     if args.command == 'fast-scope':
         scope = frontend_test_scope(args.base, args.head)
         if args.output:

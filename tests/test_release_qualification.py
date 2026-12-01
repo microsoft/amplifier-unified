@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tomllib
 from unittest import mock
@@ -235,6 +236,69 @@ def test_workflow_consolidates_checks_without_sharing_publication_credentials():
     verify = next(i for i, step in enumerate(steps) if 'verify-receipts' in step.get('run', ''))
     publish = next(i for i, step in enumerate(steps) if 'publish --tag' in step.get('run', ''))
     assert verify < publish
+    originals = next(step for step in steps if step.get('with', {}).get('pattern') ==
+                     '{release-tools,host-source-resolution,release-distributions}')
+    assert originals['uses'] == 'actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093'
+    assert originals['with'] == {
+        'pattern': '{release-tools,host-source-resolution,release-distributions}',
+        'path': '${{ runner.temp }}', 'merge-multiple': 'false'}
+    assert steps.index(originals) < verify
+    for name in ('release-tools', 'host-source-resolution', 'release-distributions'):
+        assert any(step.get('with', {}).get('name') == name for step in jobs['prepare']['steps'])
+        assert not any(step.get('with', {}).get('name') == name for step in steps)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='The isolated publisher runs on Ubuntu')
+@pytest.mark.parametrize('condition', [
+    'complete', 'missing-distributions', 'missing-host', 'existing-dist', 'existing-host',
+    'symlink-dist', 'symlink-host',
+])
+def test_release_handoff_relocates_originals_and_refuses_missing_or_occupied_inputs(tmp_path, condition):
+    workflow = yaml.load((ROOT / '.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)
+    step = next(step for step in workflow['jobs']['release']['steps']
+                if 'verify-receipts' in step.get('run', ''))
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    runner = tmp_path / 'runner temp'
+    runner.mkdir()
+    tools = runner / 'release-tools'
+    tools.mkdir()
+    # Observe whether the actual workflow reaches verification; its receipt and
+    # byte validation have separate tests below. No candidate code is executed.
+    (tools / 'release_qualification.py').write_text(
+        'from pathlib import Path\nPath("verified").touch()\n')
+    originals = {'distributions': runner / 'release-distributions',
+                 'host': runner / 'host-source-resolution'}
+    for name, directory in originals.items():
+        if condition != 'missing-' + name:
+            directory.mkdir()
+            (directory / 'original').write_bytes(name.encode())
+    destinations = {'dist': workspace / 'dist', 'host': runner / 'host-resolution'}
+    for name, destination in destinations.items():
+        if condition == 'existing-' + name:
+            destination.mkdir()
+            (destination / 'kept').write_text('unchanged')
+        elif condition == 'symlink-' + name:
+            destination.symlink_to(tmp_path / 'absent-target', target_is_directory=True)
+    result = subprocess.run(
+        ['bash', '-e', '-o', 'pipefail', '-c', step['run']], cwd=workspace,
+        env={**os.environ, 'RUNNER_TEMP': str(runner), 'RELEASE_CANDIDATE': 'candidate',
+             'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ.get('PATH', '')},
+        capture_output=True, text=True, timeout=10)
+    assert (result.returncode == 0) == (condition == 'complete'), result.stderr
+    assert (workspace / 'verified').exists() == (condition == 'complete')
+    if condition == 'complete':
+        assert (destinations['dist'] / 'original').read_bytes() == b'distributions'
+        assert (destinations['host'] / 'original').read_bytes() == b'host'
+    elif condition.startswith(('existing-', 'symlink-')):
+        # Refusing an occupied destination must precede either move.
+        for name, directory in originals.items():
+            assert (directory / 'original').read_bytes() == name.encode()
+        destination = destinations[condition.split('-', 1)[1]]
+        if condition.startswith('existing-'):
+            assert (destination / 'kept').read_text() == 'unchanged'
+        else:
+            assert destination.is_symlink() and not destination.exists()
 
 
 def test_broad_checks_are_nightly_or_explicit_and_keep_distinct_package_boundaries():

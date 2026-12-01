@@ -106,5 +106,8 @@ def test_release_and_downloaded_wheel_lanes_run_the_frozen_floor_probe():
     assert smoke['run'].index('uv pip install') < smoke['run'].index('upgrade_probe_checks.py')
 
     owner = yaml.load((workflows / 'work-workflows.yml').read_text(), Loader=yaml.BaseLoader)
-    assert any('pytest' in step.get('run', '') and 'tests/test_upgrade_probe_compat.py' in step['run']
-               for step in owner['jobs']['python']['steps'])
+    assert any('scripts/integration_checks.py fast-check' in step.get('run', '')
+               for step in owner['jobs']['integration']['steps'])
+    from scripts.integration_checks import python_commands
+    assert any('pytest' in command and 'tests/test_upgrade_probe_compat.py' in command
+               for command, _ in python_commands('full'))

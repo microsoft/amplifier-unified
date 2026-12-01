@@ -432,6 +432,52 @@ def complete_host_assets(root, dist, version, revision):
     return paths
 
 
+def newer_published(releases, tag):
+    """A stable public release has a higher version than this tag."""
+    return any(VERSION.fullmatch(item["tagName"].removeprefix("v"))
+               and tuple(map(int, item["tagName"].removeprefix("v").split("."))) > tuple(map(int, tag[1:].split(".")))
+               and not item["isDraft"] and not item.get("isPrerelease") for item in releases)
+
+
+# docs/UPDATES.md, "Update floor". upgrade_probe_checks.py runs that version's probe.
+UPDATE_FLOOR = '0.137.5'
+LATEST_PROMOTIONS = ('pre-floor-updaters-restored', 'pre-floor-updaters-retired')
+
+
+def require_latest_promotion(root, version):
+    """Refuse to move GitHub's "latest" marker without its recorded decision.
+
+    The marker stays on the compatibility bridge: every updater before the
+    update floor finds its update there. An independent release never moves
+    it. Every other publication of the newest version does. The selected
+    source must then record the decision for exactly that version, so a
+    decision for one release does not pass to a later one.
+    """
+    policy = tomllib.loads((root / 'pyproject.toml').read_text()).get('tool', {}).get('amplifier', {}).get('release', {})
+    recorded = policy.get('latest_promotion', {})
+    if not isinstance(recorded, dict):
+        problem = 'latest_promotion in pyproject.toml is not a table of versions and decisions'
+    elif version not in recorded:
+        problem = f'pyproject.toml records no decision for {version}'
+    elif recorded[version] in LATEST_PROMOTIONS:
+        return recorded[version]
+    else:
+        problem = f'the decision that pyproject.toml records for {version} is not one of the two below'
+    restored, retired = LATEST_PROMOTIONS
+    raise ValueError(
+        f'Refusing to publish v{version}: it would move GitHub\'s "latest" marker to this release, and {problem}.\n'
+        f'The marker is kept on the compatibility bridge: every updater before {UPDATE_FLOOR} finds its update '
+        f'through it, and a release after {UPDATE_FLOOR} does not carry what only those updaters need. '
+        'To let this release take the marker, choose one:\n'
+        f'  1. Restore and qualify in this release what updaters before {UPDATE_FLOOR} need. Record "{restored}".\n'
+        f'  2. Retire support for updaters before {UPDATE_FLOOR}. Record "{retired}".\n'
+        'Record the decision in the released source, in a reviewed change, in the [tool.amplifier.release] '
+        'table of pyproject.toml:\n'
+        f'  latest_promotion = {{ "{version}" = "<decision>" }}\n'
+        'An ordinary release (independent_platforms = true) never moves the marker and needs no decision.\n'
+        f'See "Update floor: {UPDATE_FLOOR}" in docs/UPDATES.md. This run has changed nothing on GitHub.')
+
+
 def publish(root, repository, tag, revision, dist):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("Invalid release repository")
@@ -466,13 +512,23 @@ def publish(root, repository, tag, revision, dist):
     resolved = next((row[0] for row in rows if row[1].endswith("^{}")), rows[0][0] if rows else None)
     if resolved is not None and resolved != revision:
         raise ValueError("Remote release tag points elsewhere; refusing to move an immutable tag")
+    listing = ("gh", "release", "list", "--repo", repository, "--limit", "1000", "--json", "tagName,isDraft,isPrerelease")
+    releases = None
+    if not independent:
+        # Only a publication that is not independent can take GitHub's latest
+        # marker. It reads the releases before it creates the tag, so a refusal
+        # leaves nothing behind.
+        releases = json.loads(run(*listing))
+        if not newer_published(releases, tag):
+            require_latest_promotion(root, tag[1:])
     if resolved is None:
         if not run("git", "tag", "--list", tag, cwd=root):
             run("git", "tag", tag, revision, cwd=root)
         elif run("git", "rev-parse", tag + "^{commit}", cwd=root) != revision:
             raise ValueError("Local release tag points elsewhere")
         run("git", "push", "origin", "refs/tags/" + tag, cwd=root)
-    releases = json.loads(run("gh", "release", "list", "--repo", repository, "--limit", "1000", "--json", "tagName,isDraft,isPrerelease"))
+    if releases is None:
+        releases = json.loads(run(*listing))
     release = next((item for item in releases if item["tagName"] == tag), None)
     if release and release.get("isPrerelease"):
         raise ValueError("Existing release is a prerelease; stable publication requires explicit review")
@@ -494,9 +550,7 @@ def publish(root, repository, tag, revision, dist):
     assets = [*sorted(dist.glob("*.whl")), *sorted(dist.glob("*.tar.gz")), dist / "SHA256SUMS", *windows, *native, *application]
     run("gh", "release", "upload", tag, *map(str, assets), "--repo", repository, "--clobber")
     # Do not make an older repair release latest over an already published newer version.
-    newer = any(VERSION.fullmatch(item["tagName"].removeprefix("v"))
-                and tuple(map(int, item["tagName"].removeprefix("v").split("."))) > tuple(map(int, tag[1:].split(".")))
-                and not item["isDraft"] and not item.get("isPrerelease") for item in releases)
+    newer = newer_published(releases, tag)
     run("gh", "release", "edit", tag, "--repo", repository, "--draft=false", "--latest=" + str(not newer and not independent).lower())
     if independent:
         from platform_release import advertise

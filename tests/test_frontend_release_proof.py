@@ -35,8 +35,8 @@ def facts():
           'base': {'sha': base, 'ref': 'main', 'repo': {'full_name': repository}}}
     jobs = [{'name': name, 'run_id': 101, 'run_attempt': 2, 'status': 'completed', 'conclusion': 'success',
              'steps': ([{'name': step, 'status': 'completed', 'conclusion': 'success'} for step in module.STEPS]
-                       if name == 'Frontend release checks' else [])}
-            for name in ('Frontend release checks', 'Python release checks', 'Fast release checks')]
+                       if name == module.FRONTEND_JOB else [])}
+            for name in module.JOBS]
     commit = {'sha': tested, 'tree': {'sha': inputs['tree']}, 'parents': [{'sha': base}, {'sha': head}]}
     return dict(proof=proof, inputs=inputs, run=run, pr=pr, jobs=jobs, commit=commit,
                 qualifiers=qualifiers.copy(), repository=repository)
@@ -46,10 +46,10 @@ def test_success_requires_exact_external_facts(facts):
     module.verify(**facts)
 
 
-@pytest.mark.parametrize('name', ['Frontend release checks', 'Python release checks', 'Fast release checks'])
+@pytest.mark.parametrize('name', module.JOBS)
 @pytest.mark.parametrize('change', ['missing', 'duplicate', 'attempt', 'run', 'running',
                                    'failure', 'cancelled', 'skipped', 'unknown'])
-def test_each_parallel_job_requires_one_exact_successful_attempt(facts, name, change):
+def test_combined_job_requires_one_exact_successful_attempt(facts, name, change):
     job = next(job for job in facts['jobs'] if job['name'] == name)
     if change == 'missing': facts['jobs'].remove(job)
     elif change == 'duplicate': facts['jobs'].append(copy.deepcopy(job))
@@ -61,18 +61,17 @@ def test_each_parallel_job_requires_one_exact_successful_attempt(facts, name, ch
         module.verify(**facts)
 
 
-def test_aggregate_steps_cannot_substitute_for_frontend_execution(facts):
-    frontend, _, aggregate = facts['jobs']
-    aggregate['steps'], frontend['steps'] = frontend['steps'], []
+def test_old_aggregate_cannot_substitute_for_combined_execution(facts):
+    facts['jobs'][0]['steps'] = [{'name': 'Require both verification jobs',
+                                 'status': 'completed', 'conclusion': 'success'}]
     with pytest.raises(ValueError, match='steps did not all succeed'):
         module.verify(**facts)
 
 
-def test_old_single_job_does_not_qualify_the_parallel_workflow(facts):
-    frontend = facts['jobs'][0]
-    frontend['name'] = 'Fast release checks'
-    facts['jobs'] = [frontend]
-    with pytest.raises(ValueError, match='verification job attempt'):
+@pytest.mark.parametrize('step', module.STEPS)
+def test_each_combined_step_must_succeed(facts, step):
+    next(item for item in facts['jobs'][0]['steps'] if item['name'] == step)['conclusion'] = 'skipped'
+    with pytest.raises(ValueError, match='steps did not all succeed'):
         module.verify(**facts)
 
 
@@ -337,7 +336,7 @@ def test_lookup_network_budget_is_shared_between_requests(monkeypatch):
 def test_workflows_keep_full_fallback_and_fresh_package_runtime():
     load = lambda name: yaml.load((ROOT / '.github/workflows' / name).read_text(), Loader=yaml.BaseLoader)
     fast, release = load('work-workflows.yml'), load('release.yml')
-    steps = fast['jobs']['frontend']['steps']
+    steps = fast['jobs']['integration']['steps']
     names = [s.get('name') for s in steps]
     assert [name for name in names if name in module.STEPS] == list(module.STEPS)
     frontend = release['jobs']['prepare']['steps']
@@ -363,7 +362,7 @@ def test_workflows_keep_full_fallback_and_fresh_package_runtime():
 def test_workflow_retains_successful_build_before_committed_asset_failure():
     workflow = yaml.load((ROOT / '.github/workflows/work-workflows.yml').read_text(), Loader=yaml.BaseLoader)
     assert workflow['permissions'] == {'contents': 'read'}
-    job = workflow['jobs']['frontend']
+    job = workflow['jobs']['integration']
     assert job['name'] == module.FRONTEND_JOB
     assert job['runs-on'] == 'ubuntu-latest' and job['timeout-minutes'] == '30'
     steps = job['steps']
@@ -376,6 +375,7 @@ def test_workflow_retains_successful_build_before_committed_asset_failure():
     ]
     build = next(step for step in steps if step.get('id') == 'frontend-build')
     assert build == {'name': 'Build frontend', 'id': 'frontend-build',
+                     'if': "${{ !cancelled() && steps.fast-checks.outputs.frontend == 'success' }}",
                      'run': 'python scripts/web_client_build.py build\n'}
     uploads = [step for step in steps if step.get('uses') == 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02']
     assert len(uploads) == 2
@@ -432,16 +432,16 @@ def test_lookup_preserves_smoke_scope_without_claiming_full_tests(lookup):
 
 def test_fast_scope_selection_and_single_full_nightly_owner():
     load = lambda name: yaml.load((ROOT / '.github/workflows' / name).read_text(), Loader=yaml.BaseLoader)
-    fast = load('work-workflows.yml')['jobs']['frontend']['steps']
+    fast = load('work-workflows.yml')['jobs']['integration']['steps']
     checkout = next(step for step in fast if step.get('uses', '').startswith('actions/checkout@'))
     assert checkout['with']['fetch-depth'] == '2'
-    test = next(step for step in fast if step.get('name') == 'Test frontend')
+    test = next(step for step in fast if step.get('name') == 'Check Python and frontend in parallel')
     assert test['env'] == {'PR_BASE': '${{ github.event.pull_request.base.sha }}',
                            'PR_HEAD': '${{ github.event.pull_request.head.sha }}'}
-    assert 'frontend-test --base "$PR_BASE" --head "$PR_HEAD" --output "$GITHUB_OUTPUT"' in test['run']
+    assert 'fast-check --base "$PR_BASE" --head "$PR_HEAD" --output "$GITHUB_OUTPUT"' in test['run']
     proof = next(step for step in fast if step.get('name') == 'Record frontend proof')
-    assert '--test-scope "${{ steps.frontend-tests.outputs.scope }}"' in proof['run']
-    for name in ('Install frontend dependencies', 'Build frontend', 'Verify committed frontend assets'):
+    assert '--test-scope "${{ steps.fast-checks.outputs.scope }}"' in proof['run']
+    for name in ('Check Python and frontend in parallel', 'Verify committed frontend assets'):
         assert 'if' not in next(step for step in fast if step.get('name') == name)
     browser = load('browser-checks.yml')['jobs']['browser']['steps']
     full, = [step for step in browser if 'npm test --prefix .build/web-client' in step.get('run', '')]

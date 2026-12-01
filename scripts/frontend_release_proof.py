@@ -27,10 +27,10 @@ WORKFLOW = '.github/workflows/work-workflows.yml'
 QUALIFIERS = (WORKFLOW, 'scripts/frontend_release_proof.py', 'scripts/integration_checks.py',
               'scripts/historical_web_layout.py')
 ARTIFACT = 'frontend-proof-'
-STEPS = ('Install frontend dependencies', 'Test frontend', 'Build frontend',
+STEPS = ('Install check dependencies', 'Check Python and frontend in parallel', 'Build frontend',
          'Verify committed frontend assets', 'Record frontend proof', 'Upload frontend proof')
-FRONTEND_JOB = 'Frontend release checks'
-JOBS = (FRONTEND_JOB, 'Python release checks', 'Fast release checks')
+FRONTEND_JOB = 'Fast release checks'
+JOBS = (FRONTEND_JOB,)
 REJECTIONS = {
     'Proof inputs or provenance changed': 'proof_identity',
     'Qualifying workflow/helper differs from trusted release inputs': 'qualifying_source',
@@ -201,8 +201,8 @@ def verify(proof, *, inputs, run, pr, jobs, commit, qualifiers, repository,
     if (commit.get('sha') != proof.get('tested') or commit.get('tree', {}).get('sha') != inputs['tree']
             or parents != [proof.get('base'), pr['head']['sha']]):
         raise ValueError('Tested PR merge tree is not the release tree')
-    # Frontend and Python run in separate checkouts. Only the exact successful
-    # attempt of both jobs and their required aggregate can qualify this proof.
+    # The shared job waits for both lanes and fails if either fails. Its exact
+    # successful attempt and the bound orchestration source qualify the proof.
     verified = {}
     for name in JOBS:
         matching = [job for job in jobs if job.get('name') == name]

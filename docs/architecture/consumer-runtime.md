@@ -208,6 +208,11 @@ release. Older updaters continue to receive it through GitHub's latest-release
 endpoint and can then discover independently delivered versions on a later check.
 The publisher verifies this complete, reader-capable latest release before allowing
 independent publication; a note saying that a bridge was released is insufficient.
+A complete release of the newest version takes GitHub's latest marker from the
+earlier bridge. The publisher refuses that, before it creates the tag, unless the
+release source records the decision for older updaters in
+`tool.amplifier.release.latest_promotion`: see the
+[update floor](../UPDATES.md#update-floor-01375).
 
 After that bridge is public, a later source may enable
 `tool.amplifier.release.independent_platforms = true`. Its `native_targets` declare
