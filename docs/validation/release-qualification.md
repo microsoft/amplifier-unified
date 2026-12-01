@@ -231,6 +231,16 @@ at **06:06:56 UTC** was followed by **33s** to
 These are application-release timings only; Windows native packaging and actual
 repair acceptance remained pending separately.
 
+The [0.138.10 Setup-only correction](https://github.com/microsoft/amplifier-unified/actions/runs/46601297110)
+started at **07:47:40 UTC**, **1m45s** before source acceptance at **07:49:25 UTC**.
+That overlap did not make the run successful: it ended after **10m18s** with an
+inconclusive Defender receipt because definitions changed during the **177.892s**
+scan. All **4,627 native assertions** and the three individual file scans passed.
+The [unchanged-source retry](https://github.com/microsoft/amplifier-unified/actions/runs/46603165267)
+reuses the original application and host package; the first failed run and the
+diagnosis interval remain part of the delivery clock. Neither overlap nor reused
+device evidence is counted as a shorter successful build.
+
 For the [0.138.9 Windows original](https://github.com/microsoft/amplifier-unified/actions/runs/46573465053),
 the same owner acquired the artifacts and completed canonical assembly in
 **43.4s**, from **04:19:44 UTC**. The earlier 0.138.6 path took **6m14s** for
