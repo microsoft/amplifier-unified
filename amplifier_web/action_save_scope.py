@@ -15,6 +15,7 @@ SESSION_ACTIONS = {
     'worker.spawn', 'worker.stop', 'worker.steer', 'worker.message',
     'approval.respond', 'attachment.add', 'attachment.remove',
     'question.create', 'question.answer', 'question.cancel', 'question.supersede', 'question.dismiss',
+    'question.attachment.add', 'question.attachment.remove',
     'message.reply', 'message.replyClear', 'message.reaction', 'message.reveal',
     'configuration.operation.reconcile', 'configuration.operation.resume', 'configuration.operation.cancel',
 }

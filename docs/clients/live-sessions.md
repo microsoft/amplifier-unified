@@ -53,6 +53,12 @@ clients should verify TLS with the host's trusted certificate.
    Conflicting header/query identities are rejected.
 3. Attachment returns `protocolVersion`, `hostInstanceId`, supported transports,
    reconnect behavior (`snapshot`), and initial browser state.
+   `resumedClientId` names the requested predecessor only when this successful
+   attach copied an existing view into a new client identity. It is `null` for a
+   missing predecessor, a fresh view, or an already attached target. A requested
+   resume is not confirmation. The bundled client restores private answer state
+   only after this confirmation and matching host/history scope; the internal
+   upload custodian is never exposed in the attach receipt.
 
 Reusing an existing client ID intentionally reconnects to that same presentation.
 Use a different ID for each concurrently independent client.
@@ -65,6 +71,53 @@ activity counts and acknowledgement semantics. [Browser chat links](chat-links.m
 are independent of observation support.
 
 ## Session operations
+
+### Private question answers
+
+The originating UI client can attach up to eight files to a pending question
+that permits free text. These uploads are separate from its ordinary chat draft.
+`question.attachment.list`, `.add`, `.status` and `.remove` take the exact
+`sessionId`, `questionId` and `contentRevision`. Add also takes `uploadId`,
+`name`, `base64` and optional `source: "clipboard-text"`; use `uploadId` as the
+outer command ID. Remove takes the attachment `id`. List/add/remove return the
+scope and authoritative attachment list; status observes the exact upload receipt.
+`not_found` is not proof that an outstanding upload will never arrive. Reconcile
+an uncertain upload with the same ID and bytes, not a new upload intent.
+
+`question.answer` retains its exact `expectedRevision` and stable command ID.
+For a free-text answer, `text` may contain Markdown or be empty when
+`attachmentIds` is nonempty. An option answer and an agent-attributed answer
+cannot include private uploads. Admission verifies the selected files' original
+metadata and bytes. Before explicit answer, files are available only through the
+originating client or its confirmed resumed lineage, not generic shared state.
+Resuming that lineage keeps one upload custodian so late uploads remain
+reconcilable; it does not clone a stale file list. Separate fresh clients cannot
+borrow it. Accepted answer files become shared message content and survive while
+retained message/fork references need them.
+
+Answer persistence and runtime delivery are distinct. A saved answer, interrupted
+delivery, reload or metadata repair never authorizes a second input. Duplicate
+commands reconcile their original receipt; changed bytes are refused, not
+substituted into a saved answer.
+
+### Reviewed conversation-list cleanup
+
+`history.cleanup` first previews explicit `days` and `purge` choices. Its accepted
+receipt supplies `operationId`; completion is the matching `actionStatus` command
+in phase `ready`, with `cleanupPreview` containing those choices, exact
+`sessions`, `confirmationToken` and `applied: false`. Apply sends the same choices
+and token with `apply: true`. It verifies the reviewed membership, labels,
+history ownership and activity, initiating client/origin/caller, and selected
+conversation. Changed inputs require a fresh review, never an expanded removal.
+
+Only one review is held by the service. A new preview supersedes it; restarting
+the host invalidates it. The token is consumed before effects, including a
+partial failure. An uncertain result is read through the matching
+`managementResults`, not repeated with a fresh command. A successful apply has
+`applied: true` and no reusable token. This cleans conversation-list entries;
+`purge` additionally removes eligible legacy app-session directories. Publishing
+owners, shared CLI transcripts and events remain. Native-history deletion is the
+separate reviewed operation described in [Storage](../STORAGE.md).
 
 | Endpoint | Contract |
 | --- | --- |

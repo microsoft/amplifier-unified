@@ -23,8 +23,12 @@ def reminder_dismissed(record):
 
 
 def definitions(schema, string):
+    from .attachments import MAX_ENCODED_BYTES, MAX_FILES
     identity = {"sessionId": {**string(200), "minLength": 1}, "id": {**string(100), "minLength": 1}}
     revision = {"expectedRevision": {"type": "integer", "minimum": 1}}
+    upload_scope = {"sessionId": identity["sessionId"], "questionId": identity["id"],
+                    "contentRevision": {"type": "integer", "minimum": 1}}
+    upload_id = {**string(100), "minLength": 1}
     content = {
         "prompt": {**string(8000), "minLength": 1},
         "options": {"type": "array", "maxItems": 8, "items": schema({
@@ -42,7 +46,11 @@ def definitions(schema, string):
         "question.create": ("Ask a durable question in this conversation. Use Markdown and artifacts:[{id,version}] from saved Canvas receipts when review material informs the answer; versions are exact, not Latest. required=true blocks only the named dependency. This never grants permission. Keep a stable command ID for retries.", schema({"sessionId": identity["sessionId"], **content}, ["sessionId", "prompt", "required", "dependency"])),
         "question.list": ("Read this conversation's saved questions without selecting it or starting work. Pending is not answered, regardless of elapsed time.", schema({"sessionId": identity["sessionId"], "status": {"enum": ["pending", "answered", "cancelled", "superseded"]}, "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, ["sessionId"])),
         "question.read": ("Read one exact question, its answer provenance and separate runtime delivery state.", schema(identity)),
-        "question.answer": ("Record an explicit answer once for this question revision. Choose optionId or text. Cite the actual user's sourceMessageId. For an answer delivered from another chat, also supply sourceRequestId from that coordination.send; the host verifies the original human input and exact handoff. Do not ask the user to repeat an answer already delivered this way. Answering does not grant tool permissions or reset budgets. Duplicate answers never replay work.", schema({**identity, **revision, "optionId": string(100), "text": string(8000), "sourceMessageId": string(200), "sourceRequestId": string(200)}, ["sessionId", "id", "expectedRevision"])),
+        "question.answer": ("Record an explicit answer once for this question revision. Choose optionId or Markdown text (up to 8000 characters). An originating UI client may include attachmentIds from its private question upload; text may be empty with attachments. Options and agent-attributed answers cannot include private uploads. Cite the actual user's sourceMessageId. For an answer delivered from another chat, also supply sourceRequestId from that coordination.send; the host verifies the original human input and exact handoff. Answering does not grant tool permissions or reset budgets. Duplicate answers never replay work.", schema({**identity, **revision, "optionId": string(100), "text": string(8000), "attachmentIds": {"type": "array", "maxItems": MAX_FILES, "uniqueItems": True, "items": {**string(32), "pattern": "^[a-f0-9]{32}$"}}, "sourceMessageId": string(200), "sourceRequestId": string(200)}, ["sessionId", "id", "expectedRevision"])),
+        "question.attachment.add": ("Upload a private file for one pending free-text answer from its originating UI client. Uses ordinary attachment storage, not the chat draft. uploadId is the stable command ID; keep it after an uncertain reply. No bytes are published before explicit answer.", schema({**upload_scope, "uploadId": upload_id, "name": string(200), "base64": string(MAX_ENCODED_BYTES), "source": {"enum": ["clipboard-text"]}}, [*upload_scope, "uploadId", "name", "base64"])),
+        "question.attachment.remove": ("Remove a private pending answer attachment from this UI client only. Does not delete retained bytes or change the ordinary chat draft.", schema({**upload_scope, "id": {**string(32), "pattern": "^[a-f0-9]{32}$"}}, [*upload_scope, "id"])),
+        "question.attachment.list": ("Read only this UI client's private attachments for the pending question content revision.", schema(upload_scope, list(upload_scope))),
+        "question.attachment.status": ("Inspect the saved receipt for this UI client's exact uploadId without uploading. not_found is not proof that an outstanding upload will never arrive. Reconcile only with the same uploadId and bytes, never a fresh upload intent.", schema({**upload_scope, "uploadId": upload_id}, [*upload_scope, "uploadId"])),
         "question.dismiss": ("Clear only this answered question's delivery reminder at the exact revision and saved inputId. Preserves the answer, provenance and unknown/rejected delivery evidence. Does not check, retry, resend, cancel, grant permission or start dependent work. Pending questions cannot be dismissed. Late acceptance remains independent. Keep a stable command ID.", schema({**identity, **revision, "inputId": {**string(200), "minLength": 1}}, ["sessionId", "id", "expectedRevision", "inputId"])),
         "question.cancel": ("Cancel a pending question at the exact revision. Cancellation is not an answer and does not authorize the dependent work.", schema({**identity, **revision, "reason": string(1000)}, ["sessionId", "id", "expectedRevision"])),
         "question.supersede": ("Replace a pending question atomically. Late answers to the old question are rejected. The replacement has its own ID and revision.", schema({**identity, **revision, **content}, ["sessionId", "id", "expectedRevision", "prompt", "required", "dependency"])),
@@ -92,6 +100,13 @@ class Questions:
                     m.get("role") == "user" and
                     (m.get("delivery") or {}).get("status") == "accepted"}
         for record in records:
+            if record.get('status') == 'answered':
+                try:
+                    self.publish_attachments(record)
+                except (OSError, ValueError):
+                    # Preserve original files/answer and delivery uncertainty.
+                    # This repairs metadata only, never replays model input.
+                    pass
             if (record["sessionId"], (record.get("delivery") or {}).get("inputId")) in accepted:
                 record["delivery"].update(status="accepted", updatedAt=time.time())
                 record["delivery"].pop("message", None)
@@ -298,10 +313,126 @@ class Questions:
             raise AppError('The handoff must retain this exact human response in its admitted input lineage.', 409)
         return source, source_session['id']
 
+    def attachment_scope(self, args, origin):
+        """No agent or generic state read can opt into an unfinished answer."""
+        from .errors import AppError
+        client = self.app.clients.record()
+        if origin != 'ui' or client is None:
+            raise AppError('Question attachments require the originating UI client.', 403)
+        custody = client.get('questionAttachmentClientId', self.app.clients.current.get())
+        client = self.app.clients.records.get(custody)
+        if client is None:
+            raise AppError('This private answer client is unavailable.', 409)
+        record = self.store.get(args['sessionId'], args['questionId'])
+        if (record['status'] != 'pending' or not record['allowFreeText']
+                or record.get('contentRevision', 1) != args['contentRevision']):
+            raise AppError('This question changed or is closed. No attachment was added to another answer.', 409)
+        if self.app._session(args['sessionId']).get('externalAgent'):
+            raise AppError('This agent currently accepts text answers only.', 409)
+        owner = {key: args[key] for key in ('sessionId', 'questionId', 'contentRevision')}
+        owner['clientId'] = custody
+        return client, owner
+
+    def attachment_command(self, action, args, origin):
+        from .attachments import save, MAX_FILES
+        from .errors import AppError
+        client, owner = self.attachment_scope(args, origin)
+        drafts = client.get('questionAttachments', {})
+        binding = drafts.get(args['questionId'], {})
+        if binding and binding.get('owner') != owner:
+            raise AppError('This private answer belongs to another question revision.', 409)
+        rows = binding.get('attachments', [])
+        removed_ids = binding.get('removedIds', [])
+        result = {key: owner[key] for key in ('sessionId', 'questionId', 'contentRevision')}
+        if action == 'question.attachment.status':
+            saved = self.app.db.execute('SELECT receipt FROM commands WHERE id=?', (args['uploadId'],)).fetchone()
+            receipt = json.loads(saved[0]) if saved else {}
+            if receipt.get('questionUpload') != owner:
+                return {**result, 'status': 'not_found'}
+            attachment = (receipt.get('result') or {}).get('attachment')
+            return {**result, 'status': 'attached' if attachment in rows else 'removed',
+                    'attachment': copy.deepcopy(attachment)}
+        if action == 'question.attachment.add':
+            if len(rows) >= MAX_FILES:
+                raise AppError('Attach up to 8 files per answer.')
+            try:
+                row = save(self.app.data_dir, args['name'], args['base64'],
+                           source=args.get('source'), question_owner=owner)
+            except (OSError, ValueError):
+                raise AppError('Choose a valid nonempty file up to 32 MB. The upload was not attached.') from None
+            rows = [*rows, row]
+            result.update(attachment=copy.deepcopy(row), uploadId=args['uploadId'])
+        elif action == 'question.attachment.remove':
+            # Removal ends selection/download access, not cleanup ownership.
+            # Keep only IDs in this existing private binding so confirmed chat
+            # deletion can inventory the bytes without exposing them as a draft.
+            removed_ids = [*removed_ids, *(row['id'] for row in rows
+                                          if row['id'] == args['id'] and row['id'] not in removed_ids)]
+            rows = [row for row in rows if row['id'] != args['id']]
+        if action in {'question.attachment.add', 'question.attachment.remove'}:
+            client.setdefault('questionAttachments', {})[args['questionId']] = {
+                'owner': owner, 'attachments': rows, **({'removedIds': removed_ids} if removed_ids else {})}
+            self.app.clients.dirty.add(owner['clientId'])
+        return {**result, 'attachments': copy.deepcopy(rows)}
+
+    def answer_attachments(self, record, args, origin):
+        from .attachments import question_snapshot
+        from .errors import AppError
+        identities = args.get('attachmentIds', [])
+        if not identities:
+            return []
+        if 'optionId' in args or args.get('sourceMessageId') or args.get('sourceRequestId'):
+            raise AppError('Private attachments belong only to an explicit UI free-text answer.', 409)
+        client, owner = self.attachment_scope({
+            'sessionId': record['sessionId'], 'questionId': record['id'],
+            'contentRevision': record.get('contentRevision', 1)}, origin)
+        binding = client.get('questionAttachments', {}).get(record['id'], {})
+        available = {row['id']: row for row in binding.get('attachments', [])} if binding.get('owner') == owner else {}
+        if any(identity not in available for identity in identities):
+            raise AppError('An attachment is not in this private question answer.', 409)
+        try:
+            rows = [question_snapshot(self.app.data_dir, identity, owner) for identity in identities]
+            if any(row != available[row['id']] for row in rows):
+                raise ValueError('Changed attachment')
+            return rows
+        except (ValueError, OSError):
+            raise AppError('An answer attachment is unavailable or cannot be safely imported. The question is still pending.', 409) from None
+
+    def publish_attachments(self, record):
+        if rows := (record.get('answer') or {}).get('attachments'):
+            from .attachments import publish_question
+            publish_question(self.app.data_dir, rows, {
+                'sessionId': record['sessionId'], 'questionId': record['id'],
+                'contentRevision': record.get('contentRevision', 1),
+                'clientId': record['answer'].get('attachmentClientId', record['answer']['provenance']['clientId'])})
+
+    def attachment_access(self, identity):
+        """A guessed URL must not reveal a pending or abandoned private upload."""
+        from .attachments import question_owner
+        from .errors import AppError
+        owner = question_owner(self.app.data_dir, identity)
+        if owner is None:
+            return
+        try:
+            record = self.store.get(owner['sessionId'], owner['questionId'])
+            if (record.get('contentRevision', 1) == owner['contentRevision']
+                    and any(row['id'] == identity for row in (record.get('answer') or {}).get('attachments', []))):
+                return
+            client, current = self.attachment_scope(owner, 'ui')
+            binding = client.get('questionAttachments', {}).get(owner['questionId'], {})
+            if (current == owner and binding.get('owner') == owner
+                    and any(row['id'] == identity for row in binding.get('attachments', []))):
+                return
+        except (AppError, KeyError, TypeError):
+            pass
+        raise AppError('Attachment not found', 404)
+
     def dispatch(self, action, args, origin, client_id, pending):
         from .errors import AppError
         app = self.app
         session = app._session(args["sessionId"])
+        if action.startswith('question.attachment.'):
+            return self.attachment_command(action, args, origin)
         if action == "question.create":
             if sum(r["status"] == "pending" for r in self.store.all(session["id"])) >= 32:
                 raise AppError("Resolve or cancel an existing question before adding more.", 409)
@@ -345,7 +476,8 @@ class Questions:
                 raise AppError("Choose one option or enter one free-text answer.")
             option = next((r for r in record["options"] if r["id"] == args.get("optionId")), None)
             text = option["label"] if option else args.get("text", "")
-            if (has_option and option is None) or (has_text and (not record["allowFreeText"] or not text.strip())):
+            attachments = self.answer_attachments(record, args, origin)
+            if (has_option and option is None) or (has_text and (not record["allowFreeText"] or not text.strip() and not attachments)):
                 raise AppError("Use an offered option or an allowed nonempty free-text answer.")
             source = None
             source_session_id = session['id']
@@ -363,6 +495,19 @@ class Questions:
                 "questionRevision": record["revision"], "answeredAt": time.time(), "provenance": provenance,
                 "artifacts": copy.deepcopy(record.get("artifacts", []))},
                 delivery={"status": "sending", "inputId": input_id, "updatedAt": time.time()})
+            if attachments:
+                record['answer']['attachments'] = copy.deepcopy(attachments)
+                client, owner = self.attachment_scope({
+                    'sessionId': record['sessionId'], 'questionId': record['id'],
+                    'contentRevision': record.get('contentRevision', 1)}, origin)
+                record['answer']['attachmentClientId'] = owner['clientId']
+                binding = client.get('questionAttachments', {}).get(record['id'], {})
+                submitted = {row['id'] for row in attachments}
+                binding['attachments'] = [row for row in binding.get('attachments', [])
+                                          if row['id'] not in submitted]
+                if not binding['attachments'] and not binding.get('removedIds'):
+                    client.get('questionAttachments', {}).pop(record['id'], None)
+                app.clients.dirty.add(owner['clientId'])
             # IDs/revisions/provenance live in metadata; the conversation keeps
             # a readable user answer, using the same content delivered to runtime.
             prompt = f'Answer to “{record["prompt"]}”:\n{text}\n\nFor: {record["dependency"]}'
@@ -370,7 +515,7 @@ class Questions:
             from .chat_navigation import recent_activity
             previous_activity = recent_activity(session)
             app._message(session, "user", prompt, "question", inputId=input_id, questionId=record["id"],
-                         answerProvenance=provenance, delivery={"status": "sending"})
+                         answerProvenance=provenance, attachments=copy.deepcopy(attachments), delivery={"status": "sending"})
             app._activity(session, "queued", "Your answer is queued for Amplifier.", reset=session["status"] not in {"working", "starting"})
             session["status"] = "working"
             from .execution import ensure_turn
@@ -388,6 +533,11 @@ class Questions:
         status, message = "accepted", None
         cancelled = False
         try:
+            record = self.store.get(session['id'], question_id)
+            try:
+                self.publish_attachments(record)
+            except (OSError, ValueError):
+                raise AppError('The saved answer files could not be published for delivery. The answer was kept; no replacement files were supplied.') from None
             await self.app._send(session, text, input_id, previous_activity, preserve_draft=True)
         except asyncio.CancelledError:
             status, message = "unknown", "Delivery was interrupted. The saved answer has not been sent again."
