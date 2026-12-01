@@ -28,6 +28,11 @@ Open the downloaded `.exe` under your usual Windows account and follow Setup.
 Do not use **Run as administrator**. When Amplifier opens, connect an AI account.
 Later, open **Amplifier Unified** from the Start menu.
 
+If an older Windows installation times out while checking an update's files,
+it needs the new Windows Setup repair. The **0.138.10 repair installer is still
+pending**; the app and its Windows installer become available separately. See
+[Repair an update that times out](INSTALL-WINDOWS.md#repair-an-update-that-times-out).
+
 The Windows preview is unsigned. Microsoft Edge may mark it as an uncommon
 download. If your computer permits it, open Downloads, choose the file's
 **More actions (…) → Keep**, and confirm the download.
