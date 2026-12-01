@@ -320,3 +320,33 @@ async def test_archive_preflight_does_not_treat_changed_candidate_as_old_bootstr
     python = candidate / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
     with pytest.raises(RuntimeError):
         await generations.can_read_candidate(process, bootstrap, python, receipt)
+
+
+@pytest.mark.parametrize('consumer', [False, True])
+async def test_bootstrap_preflight_budget_covers_consumer_inventory_without_changing_reader(tmp_path, consumer):
+    import os
+
+    bootstrap = tmp_path / 'bootstrap'
+    candidate = tmp_path / 'candidate/python'
+    receipt = {'revision': 'a' * 40, 'generation': 'b' * 32, 'componentDigest': 'c' * 64}
+    if consumer:
+        receipt['consumerBundle'] = {'manifestSha256': 'd' * 64}
+    calls = []
+
+    async def process(*args, **kwargs):
+        calls.append((args, kwargs))
+        return 'compatible\n'
+
+    python = candidate / ('python.exe' if os.name == 'nt' else 'bin/python3.13')
+    assert await generations.can_read_candidate(process, bootstrap, python, receipt, home=tmp_path / 'home')
+    assert len(calls) == 1
+    args, options = calls[0]
+    assert Path(args[0]) == bootstrap / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    assert ('-B' in args) is consumer
+    if consumer:
+        # Full managed inventory measured 223.072s, followed by a separately
+        # bounded 30s graph. Do not budget only the graph or presume IO speedup.
+        assert 2 * 223.072 + 30 <= options['timeout'] <= 480
+    else:
+        assert options['timeout'] == 40
+    assert not (tmp_path / 'home/updates/application-active.json').exists()

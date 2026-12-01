@@ -7,6 +7,8 @@ required for staging; a self-authored inventory is not publication evidence.
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -67,6 +69,62 @@ def validate_bundle(folder, *, expected_sha256=None, target=None):
     return _validate_bundle(folder, expected_sha256=expected_sha256, target=target)
 
 
+def _members(folder, wanted):
+    for directory, dirs, names in os.walk(folder, followlinks=False):
+        for name in dirs:
+            if (Path(directory) / name).is_symlink():
+                raise ValueError("Bundle cannot contain directory links")
+        for name in names:
+            path = Path(directory) / name
+            relative = path.relative_to(folder).as_posix()
+            if relative == MANIFEST:
+                continue
+            entry = wanted.get(relative)
+            if entry is None:
+                raise ValueError("Bundle contains an unlisted file")
+            yield relative, path, entry
+
+
+def _verify_member(path, entry):
+    info = _regular(path)
+    if info.st_size != entry["size"] or _digest(path) != entry["sha256"]:
+        raise ValueError("Bundle file differs from its release inventory")
+    if os.name != "nt" and stat.S_IMODE(info.st_mode) != entry["mode"]:
+        raise ValueError("Bundle file mode differs from its release inventory")
+
+
+def _verify_members(folder, wanted):
+    seen, pending = set(), deque()
+
+    def settle_first():
+        relative, future = pending.popleft()
+        future.result()
+        seen.add(relative)
+
+    # Keep only two reads outstanding, not one future per manifest entry. The
+    # executor joins both readers on every exit, including a traversal failure.
+    # This synchronous owner never leaves file work behind for cleanup to race.
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="bundle-verify") as readers:
+        members = iter(_members(folder, wanted))
+        while True:
+            try:
+                relative, path, entry = next(members)
+            except StopIteration:
+                break
+            except BaseException:
+                # A preceding member's failure still wins over a later walk,
+                # link or inventory failure, just as in the serial reader.
+                while pending:
+                    settle_first()
+                raise
+            pending.append((relative, readers.submit(_verify_member, path, entry)))
+            if len(pending) == 2:
+                settle_first()
+        while pending:
+            settle_first()
+    return seen
+
+
 def _validate_bundle(folder, *, expected_sha256=None, target=None, extra_files=()):
     """Internal recovery check of exact extra facts; public validation stays strict."""
     folder = Path(folder).absolute()
@@ -117,25 +175,7 @@ def _validate_bundle(folder, *, expected_sha256=None, target=None, extra_files=(
         wanted[name] = entry
     if python not in wanted or (not value["target"].startswith("windows-") and not wanted[python]["mode"] & 0o100):
         raise ValueError("Bundle has no executable private interpreter")
-    seen = set()
-    for directory, dirs, names in os.walk(folder, followlinks=False):
-        for name in dirs:
-            if (Path(directory) / name).is_symlink():
-                raise ValueError("Bundle cannot contain directory links")
-        for name in names:
-            path = Path(directory) / name
-            relative = path.relative_to(folder).as_posix()
-            if relative == MANIFEST:
-                continue
-            entry = wanted.get(relative)
-            if entry is None:
-                raise ValueError("Bundle contains an unlisted file")
-            info = _regular(path)
-            if info.st_size != entry["size"] or _digest(path) != entry["sha256"]:
-                raise ValueError("Bundle file differs from its release inventory")
-            if os.name != "nt" and stat.S_IMODE(info.st_mode) != entry["mode"]:
-                raise ValueError("Bundle file mode differs from its release inventory")
-            seen.add(relative)
+    seen = _verify_members(folder, wanted)
     if seen != wanted.keys():
         raise ValueError("Bundle is missing release files")
     return value

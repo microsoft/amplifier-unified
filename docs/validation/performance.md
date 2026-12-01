@@ -91,6 +91,25 @@ two readers per call, preserves failure ordering, and settles all started reads
 before synchronous return or raise; this adds no async Stop guarantee or live
 latency claim.
 
+Complete consumer-payload verification similarly has at most two synchronous
+member reads outstanding. It preserves each regular-file, link, size, byte-hash
+and mode check, reports failures in traversal order, and joins both readers before
+returning or raising. No manifest-sized future queue, validation cache or detached
+thread outlives this owner. The full validation after package probes remains: a
+probe that changes the payload must not produce a qualification receipt.
+
+The consumer bootstrap compatibility child also includes this full inventory
+before its existing 30-second graph probe. On a managed Windows installation,
+20,509 files and 477,424,089 payload bytes took 223.072 seconds to validate; the
+graph then took 0.562 seconds. Its former 40-second total limit could not cover
+that work. The consumer child now has a finite 480-second limit: twice that
+observed inventory duration plus the graph budget and startup allowance. The
+legacy graph-only limit stays 40 seconds, and the ordinary process owner retains
+termination and settlement. This budget assumes no parallel speedup and is not a
+bound for every possible payload or machine. An already installed bootstrap must
+receive the correction through its supported maintenance owner; a newer candidate
+alone cannot replace the old verifier.
+
 ## Separate current presentation from historical evidence
 
 Selecting an already admitted chat uses the existing private client commit when
