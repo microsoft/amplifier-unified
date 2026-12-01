@@ -8,6 +8,8 @@ import tempfile
 from aiohttp import web
 import settings_ui_server as fixture
 from amplifier_web.event_log_view import event_path
+from amplifier_web.execution_events import ExecutionEvents
+from amplifier_web.runtime import normalize_event
 
 
 async def main(home):
@@ -39,16 +41,22 @@ async def main(home):
     path = event_path(source, sid)
     path.parent.mkdir(parents=True, exist_ok=True)
     records = []
+    emitted = []
+    observer = ExecutionEvents(sid, emitted.append)
     for index, status in enumerate(['pending', 'completed']):
-        records += [{'event': event, 'timestamp': 10+index*2+offset, 'data': {
-            'session_id': sid, 'tool_name': 'todo', 'tool_call_id': f'plan-{index}', **data}}
-            for offset, (event, data) in enumerate([
+        for offset, (event, data) in enumerate([
                 ('tool:pre', {'tool_input': {'action': 'update', 'todos': [{'content': 'Review the demo', 'status': status}]}}),
                 ('tool:post', {'result': {'success': True, 'output': {'status': 'updated', 'count': 1}}}),
-            ])]
+            ]):
+            data = {'session_id': sid, 'tool_name': 'todo', 'tool_call_id': f'plan-{index}', **data}
+            records.append({'event': event, 'timestamp': 10+index*2+offset, 'data': data})
+            observer.hook(sid, event, data)
     path.write_text(''.join(json.dumps(row)+'\n' for row in records))
-    # Initialize the visible Plan from the canonical receipts, not invented state.
-    # This fixture covers initialized display, not cold saved-plan rehydration.
+    # The visible Plan is the last checklist that a successful todo result
+    # reported through ordinary event ingress. The canonical receipts above
+    # stay the explicit historical read; they never initialize the Plan.
+    for event in emitted:
+        await service.on_runtime_event(*normalize_event(event, sid))
     await service.event_log_view.refresh(sid)
     service.state['view'].update(panel=None, workSurface='chat')
     service._publish()

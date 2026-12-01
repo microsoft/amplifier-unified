@@ -112,6 +112,10 @@ async def test_fresh_cancel_then_future_bundle_keeps_original_authority_and_inpu
     before_settings = override_path(b.owner['runtimeSessionId']).read_bytes() if effect != 'none' else None
     before_receipt = receipt_path(original['attempts'][-1]).read_bytes()
     await stop_worker(b)
+    # Stop interrupts computer work beside the worker stop, and examines queued
+    # input once both have ended. Let Stop end: that drain is its own, not one
+    # of the cancel or of the future bundle below.
+    await asyncio.wait_for(asyncio.gather(*list(b.app.tasks)), 10)
     # A fresh operator can abandon proven effects; it may never renew this
     # revoked/stopped original's authority to resume its effect.
     await mode_for(b, b.owner, 'ask')

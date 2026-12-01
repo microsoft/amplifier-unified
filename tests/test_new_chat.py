@@ -348,8 +348,8 @@ async def test_draft_provider_discovery_targets_requested_workspace_without_crea
     from amplifier_web.session_files import amplifier_home
     shared = amplifier_home()
     shared.mkdir(parents=True, exist_ok=True)
-    (shared / 'settings.yaml').write_text(yaml.safe_dump({'providers': [
-        {'id': 'one', 'module': 'provider-test', 'config': {'model': 'not-discovered'}}]}))
+    (shared / 'settings.yaml').write_text(yaml.safe_dump({'config': {'providers': [
+        {'id': 'one', 'module': 'provider-test', 'config': {'model': 'not-discovered'}}]}}))
     app.management=Management(app)
     path=tmp_path/'future'/'workspace';observed=[]
     original_rows = SetupManager.provider_rows
@@ -363,13 +363,18 @@ async def test_draft_provider_discovery_targets_requested_workspace_without_crea
     monkeypatch.setattr(SetupManager,'probe',catalog)
     await command(app,client,'providers.list',{'workspace':str(path)})
     await command(app,client,'providers.models',{'workspace':str(path),'id':'one'})
+    # The connection row carries a reference; its models are in the one shared service catalog.
+    def published():
+        row=next((row for row in app.state.get('setup',{}).get('providers',[]) if row['id']=='one'),{})
+        return app.state.get('modelCatalogs',{}).get(row.get('sharedCatalogKey'),{})
     for _ in range(100):
-        if app.state.get('setup',{}).get('providerCatalogs',{}).get('one',{}).get('phase')=='ready':break
+        if published().get('phase')=='ready':break
         await asyncio.sleep(.01)
     assert app.state['setup']['providersWorkspace']==str(path)
     assert app.state['setup']['providersRequestedWorkspace']==str(path)
-    assert app.state['setup']['providerCatalogs']['one']['models']==[{'id':'chosen'}]
-    entry = app.state['setup']['providerCatalogs']['one']
+    assert 'providerCatalogs' not in app.state['setup']
+    assert published()['models']==[{'id':'chosen'}]
+    entry = published()
     assert entry['phase'] == 'ready'
     assert entry == app.management.provider_catalog.entry(('providers.models', entry['sharedCatalogKey']))
     assert observed and all(workspace==str(path) for workspace in observed)

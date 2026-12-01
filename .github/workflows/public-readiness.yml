@@ -20,9 +20,10 @@ jobs:
     name: Recovery and first-use checks
     runs-on: ubuntu-latest
     # This is exhaustive background verification, not the publication gate.
-    # Release 0.20.169 reached the final feedback check at 24m55s and exhausted
-    # the former 25-minute job budget without a test assertion failure.
-    timeout-minutes: 45
+    # The two script steps have 40 and 20 minutes, and each second run of
+    # single scripts 15; a script that has not started when its step's time
+    # ends is recorded as not run and fails the job.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -88,151 +89,23 @@ jobs:
           artifact_dir="$RUNNER_TEMP/public-readiness-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$artifact_dir"
           echo "AMPLIFIER_TEST_ARTIFACTS=$artifact_dir" >> "$GITHUB_ENV"
-      - name: Exercise real UI and API recovery paths
-        run: |
-          if test -f tests/web/package.json; then
-            node tests/web/imported-naming-browser.mjs
-            node tests/web/recovery-group-browser.mjs
-            node tests/web/error-details-browser.mjs
-            node tests/web/chat-menu-browser.mjs
-            node tests/web/chat-search-browser.mjs
-            node tests/web/setup-journey-browser.mjs
-            node tests/web/composer-options-browser.mjs
-            node tests/web/chat-demand-browser.mjs
-            node tests/web/message-render-stability-browser.mjs
-            node tests/web/delegate-activity-browser.mjs
-            node tests/web/main-refresh-browser.mjs
-            node tests/web/document-card-browser.mjs
-            node tests/web/chat-plan-browser.mjs
-            node tests/web/questions-browser.mjs
-            node tests/web/public-first-chat-browser.mjs
-            node tests/web/settings-everyday-browser.mjs
-            node tests/web/update-progress-browser.mjs
-            node tests/web/image-connection-browser.mjs
-            node tests/web/foreground-stream-browser.mjs
-            node tests/web/chat-scroll-browser.mjs
-            node tests/web/pwa-browser.mjs
-            node tests/web/companion-browser.mjs
-            node tests/web/observations-browser.mjs
-          else
-            # Historical selected checkout keeps its authored web layout.
-            (
-              cd frontend
-              node tests/imported-naming-browser.mjs
-              node tests/recovery-group-browser.mjs
-              node tests/error-details-browser.mjs
-              node tests/chat-menu-browser.mjs
-              node tests/chat-search-browser.mjs
-              node tests/setup-journey-browser.mjs
-              node tests/composer-options-browser.mjs
-              node tests/chat-demand-browser.mjs
-              node tests/message-render-stability-browser.mjs
-              node tests/delegate-activity-browser.mjs
-              node tests/main-refresh-browser.mjs
-              node tests/document-card-browser.mjs
-              node tests/chat-plan-browser.mjs
-              node tests/questions-browser.mjs
-              node tests/public-first-chat-browser.mjs
-              node tests/settings-everyday-browser.mjs
-              node tests/update-progress-browser.mjs
-              node tests/image-connection-browser.mjs
-              node tests/foreground-stream-browser.mjs
-              node tests/chat-scroll-browser.mjs
-              node tests/pwa-browser.mjs
-              node tests/companion-browser.mjs
-              node tests/observations-browser.mjs
-            )
-          fi
-      - name: Check voice view and reading positions
-        run: |
-          if test -f tests/web/package.json; then
-            node tests/web/voice-follow-latest-browser.mjs
-            node tests/web/dictation-browser.mjs
-            (cd .build/web-client && node tests/chat-scroll-return-browser.mjs)
-          else
-            # Historical selected checkout keeps its authored web layout.
-            (
-              cd frontend
-              node tests/voice-follow-latest-browser.mjs
-              node tests/dictation-browser.mjs
-              node tests/chat-scroll-return-browser.mjs
-            )
-          fi
-      - name: Check activity feedback and appearance preferences
-        run: |
-          if test -f tests/web/package.json; then
-            node tests/web/appearance-save-feedback-browser.mjs
-            node tests/web/appearance-preview-navigation-browser.mjs
-            node tests/web/theme-surfaces-browser.mjs
-            node tests/web/settings-save-feedback-browser.mjs
-            node tests/web/location-feedback-browser.mjs
-            node tests/web/permissions-feedback-browser.mjs
-            node tests/web/diagnostics-feedback-browser.mjs
-          else
-            # Historical selected checkout keeps its authored web layout.
-            (
-              cd frontend
-              node tests/appearance-save-feedback-browser.mjs
-              node tests/appearance-preview-navigation-browser.mjs
-              node tests/theme-surfaces-browser.mjs
-              node tests/settings-save-feedback-browser.mjs
-              node tests/location-feedback-browser.mjs
-              node tests/permissions-feedback-browser.mjs
-              node tests/diagnostics-feedback-browser.mjs
-            )
-          fi
-      - name: Check full-history conversation navigation
-        run: |
-          if test -f tests/web/package.json; then
-            node tests/web/retained-history-browser.mjs
-          else
-            # Historical selected checkout keeps its authored web layout.
-            (
-              cd frontend
-              node tests/retained-history-browser.mjs
-            )
-          fi
-      - name: Check rendered block and saved source copying
-        run: |
-          if test -f tests/web/package.json; then
-            node tests/block-copy-browser.mjs
-          else
-            # Historical selected checkout keeps its authored web layout.
-            (
-              cd frontend
-              node ../tests/block-copy-browser.mjs
-            )
-          fi
-      - name: Check embedded diagram scrolling
-        run: |
-          if test -f tests/web/package.json; then
-            node tests/web/embedded-diagram-layout-browser.mjs
-          else
-            # Historical selected checkout keeps its authored web layout.
-            (
-              cd frontend
-              node tests/embedded-diagram-layout-browser.mjs
-            )
-          fi
-      - name: Check exact inline artifacts and image follow-ups
-        run: |
-          if test -f tests/web/package.json; then
-            node tests/web/inline-artifacts-browser.mjs
-            node tests/web/canvas-usability-browser.mjs
-            node tests/web/pdf-browser.mjs
-            node tests/web/generated-images-browser.mjs
-          else
-            # Historical selected checkout keeps its authored web layout.
-            cd frontend
-            node tests/inline-artifacts-browser.mjs
-            node tests/canvas-usability-browser.mjs
-            node tests/pdf-browser.mjs
-            node tests/generated-images-browser.mjs
-          fi
-      - name: Check retained inline media in installed package
-        # A required backend failure must not conceal independent phase and
-        # physical evidence. It still fails the job and source recording gate.
+      # Every script runs on its own, in its own evidence folder, and gets its own
+      # result: a failing script does not stop the scripts after it. The runner
+      # only records results here. The comparison step below decides the job.
+      - name: Run each recovery and first-use script on its own
         if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}
+        continue-on-error: true
+        run: python scripts/browser_check_runner.py --plan tests/web/readiness-checks.json --output output/readiness-checks --budget-seconds 2400
+      # Diagnose an unexpected failure once without replacing its first result.
+      # Unsafe cleanup blocks the later phases on this same host.
+      - name: Run a script again when its result is not the one on record
+        id: readiness_diagnostic
+        if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}
+        run: python scripts/nightly_second_run.py readiness --plan tests/web/readiness-checks.json --results output/readiness-checks/results.json
+      - name: Check retained inline media in installed package
+        # Ordinary assertion failures retain independent coverage, but unresolved
+        # process cleanup cannot be bypassed by starting a new runner invocation.
+        if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' && steps.readiness_diagnostic.outcome == 'success' }}
         env:
           INLINE_MEDIA_EVIDENCE_DIR: ${{ runner.temp }}/inline-media-proof
           INLINE_MEDIA_MP4: ${{ runner.temp }}/inline-media-proof/synthetic.mp4
@@ -291,60 +164,19 @@ jobs:
             ${{ runner.temp }}/inline-media-proof/*.json
             ${{ runner.temp }}/inline-media-proof/*.png
           if-no-files-found: error
-      - name: Check immediate chat recency and receipt ownership
-        run: |
-          if test -f tests/web/package.json; then
-            AMPLIFIER_HUMAN_POST_ONLY=1 node tests/web/sidebar-activity-browser.mjs
-          else
-            # Historical selected checkout keeps its authored web layout.
-            cd frontend
-            AMPLIFIER_HUMAN_POST_ONLY=1 node tests/sidebar-activity-browser.mjs
-          fi
-      - name: Check pending message edits and recovery
-        run: |
-          if test -f tests/web/package.json; then
-            (cd .build/web-client && node tests/message-outbox-browser.mjs)
-            node tests/web/support-diagnostics-browser.mjs
-            node tests/web/multiple-window-stream-browser.mjs
-          else
-            # Historical selected checkout keeps its authored web layout.
-            (
-              cd frontend
-              node tests/message-outbox-browser.mjs
-              node tests/support-diagnostics-browser.mjs
-              node tests/multiple-window-stream-browser.mjs
-            )
-          fi
-      - name: Check workspace storage, unread state, plans and formatted copy
-        run: |
-          if test -f tests/web/package.json; then
-            node tests/web/attention-inbox-browser.mjs
-            node tests/web/workspace-switching-browser.mjs
-            node tests/web/readiness102-browser.mjs
-            CHROMIUM_SINGLE_PROCESS=0 node tests/web/canonical-work-browser.mjs
-            node tests/web/readiness102-workspace-browser.mjs
-            node tests/web/storage-history-browser.mjs
-            node tests/web/feedback-browser.mjs
-          else
-            # Historical selected checkout keeps its authored web layout.
-            cd frontend
-            node tests/attention-inbox-browser.mjs
-            node tests/workspace-switching-browser.mjs
-            node tests/readiness102-browser.mjs
-            CHROMIUM_SINGLE_PROCESS=0 node tests/canonical-work-browser.mjs
-            node tests/readiness102-workspace-browser.mjs
-            node tests/storage-history-browser.mjs
-            node tests/feedback-browser.mjs
-          fi
-      - name: Check reviewed feedback attachment recovery
-        run: |
-          if test -f tests/web/package.json; then
-            (cd .build/web-client && node tests/feedback-additions-browser.mjs)
-          else
-            # Historical selected checkout keeps its authored web layout.
-            cd frontend
-            node tests/feedback-additions-browser.mjs
-          fi
+      # These scripts run after the step above reinstalled the package.
+      - name: Run each script that follows the package reinstall on its own
+        if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' && steps.readiness_diagnostic.outcome == 'success' }}
+        continue-on-error: true
+        run: python scripts/browser_check_runner.py --plan tests/web/readiness-after-install-checks.json --output output/readiness-after-install-checks --budget-seconds 1200
+      - name: Run a script that follows the reinstall again when its result is not the one on record
+        if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' && steps.readiness_diagnostic.outcome == 'success' }}
+        run: python scripts/nightly_second_run.py readiness --plan tests/web/readiness-after-install-checks.json --results output/readiness-after-install-checks/results.json
+      # Named debts may recover. Unexpected failures, errors and missing results
+      # still fail the job, including a failure followed by a diagnostic pass.
+      - name: Compare every script result with the named known failures
+        if: ${{ !cancelled() }}
+        run: python scripts/nightly_results.py readiness --results output/readiness-checks/results.json output/readiness-after-install-checks/results.json --second output/readiness-checks/second-run/results.json output/readiness-after-install-checks/second-run/results.json --verdict output/readiness-checks/verdict.json
       - name: Gate full-scenario core inline media regression
         if: always()
         env:
@@ -378,6 +210,15 @@ jobs:
             /tmp/unified-storage-category.png
             /tmp/unified-storage-mobile.png
           if-no-files-found: ignore
+      - name: Upload every script's result, log and evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: public-readiness-scripts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            output/readiness-checks/
+            output/readiness-after-install-checks/
+          if-no-files-found: warn
       - name: Upload owned browser evidence
         if: always() && steps.browser_evidence.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

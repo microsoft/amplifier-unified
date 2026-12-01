@@ -40,7 +40,8 @@ try{
  const observe=()=>page.request.get(url+'/fixture/participants').then(response=>response.json());
  const idle=async id=>expect.poll(async()=>{const row=(await observe()).sessions.find(row=>row.id===id);return row?.status==='idle'&&!row.externalAgent.pendingCount}).toBe(true);
  const work=(snapshot,identity)=>snapshot.peers[identity].filter(row=>row.kind==='work');
- const send=async text=>{await composer.fill(text);await page.getByRole('button',{name:'Send message',exact:true}).click()};
+ // While a response is active the primary action is named Send now.
+ const send=async(text,name='Send message')=>{await composer.fill(text);await page.getByRole('button',{name,exact:true}).click()};
  // The maintained shared peer keeps Beta busy while Alpha posts a question.
  // Releasing that test-only hold permits automatic consideration of the peer
  // source, without a second human message or a forced work prompt.
@@ -140,7 +141,7 @@ try{
  await send('wait-for-stop');
  await expect(page.getByRole('article',{name:'Alpha activity'})).toContainText('alpha unfinished draft');
  await expect(page.getByRole('article',{name:'Beta activity'})).toContainText('beta unfinished draft');
- await send('pending while busy');
+ await send('pending while busy','Send now');
  await expect.poll(async()=>(await observe()).sessions.find(row=>row.id===sharedId).externalAgent.pendingCount).toBe(2);
  await page.getByRole('button',{name:'Stop response',exact:true}).click();await idle(sharedId);
  const sharedStopped=await observe(),stoppedRoom=sharedStopped.sessions.find(row=>row.id===sharedId);

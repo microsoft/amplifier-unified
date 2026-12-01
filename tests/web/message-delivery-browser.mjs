@@ -184,11 +184,13 @@ try{
  // Attach immediately so an intermediate assertion cannot leave a rejected waiter.
  firstResponse.catch(()=>{});
  await composer.fill('Captured target first');
- await page.getByRole('button',{name:'Send message',exact:true}).click();
+ // The fixture's ambient status keeps this chat working, so the primary action
+ // is Send now. Both sends go through that same rendered control.
+ await page.getByRole('button',{name:'Send now',exact:true}).click();
  const firstSend=await bounded(held,'First POST did not reach the acquisition barrier');
  causal.firstSend=firstSend;await checkpoint();
  await composer.fill('Captured target queued');
- await page.getByRole('button',{name:'Send message',exact:true}).click();
+ await page.getByRole('button',{name:'Send now',exact:true}).click();
  const queued=await page.evaluate(()=>JSON.parse(sessionStorage.getItem('amplifier.messageOutbox.v1')).find(row=>row.text==='Captured target queued'));
  assert.ok(queued);assert.equal(queued.sessionId,sessionId);
  causal.queued=queued;await checkpoint();

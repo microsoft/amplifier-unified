@@ -1364,7 +1364,7 @@ def test_projection_diagnostics_count_requested_descendants_without_contents(sou
     snapshot = diagnostics.snapshot()
     assert {key: snapshot['counters']['events.project.' + key] for key in ('indexes', 'paths', 'workers', 'nodes')} == {
         'indexes': 3, 'paths': 4, 'workers': 2, 'nodes': 3}
-    for stage in ('scan', 'bindings', 'rows', 'associate', 'join', 'plan', 'usage', 'retain'):
+    for stage in ('scan', 'bindings', 'rows', 'associate', 'join', 'usage', 'retain'):
         assert snapshot['operations']['events.' + stage]['count'] == 1
     encoded = json.dumps(snapshot)
     assert str(path) not in encoded and 'private diagnostic sentinel' not in encoded

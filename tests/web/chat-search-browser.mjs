@@ -103,7 +103,12 @@ try{
  await page.getByRole('button',{name:'Close navigation',exact:true}).click();
  await area.locator('summary').click();await page.screenshot({path:'/tmp/unified-search-mobile.png'});
  await page.setViewportSize({width:1280,height:900});
- if(!await age.isVisible())await page.getByRole('button',{name:'Open navigation',exact:true}).click();
+ // The sidebar stayed pinned while the narrow drawer was closed, so it returns
+ // when the navigation state follows the wider viewport. Wait for that state.
+ // A toggle click decided on an earlier look can land after the change, where
+ // the same control closes and unpins the desktop sidebar.
+ await expect(age).toBeVisible();
+ assert.equal(await page.evaluate(()=>window.amplifier.getState().view.navPinned),true);
  // Workspace Chats uses Home's cards, not the All Chats catalog controls.
  // Its query remains independent, but the sidebar age is shared.
  await grouping.selectOption('status');await age.focus();await age.press('Home');

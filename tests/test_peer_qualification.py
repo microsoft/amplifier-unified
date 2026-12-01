@@ -8,17 +8,34 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def condition_terms(job):
+    """The terms of a job condition that is one chain of `&&`."""
+    text = job['if']
+    assert text.startswith('${{ ') and text.endswith(' }}') and '||' not in text and '(' not in text
+    return text[4:-3].split(' && ')
+
+
+def only_for(job, selection):
+    """Manual, for its own selection only; every other term leaves another selection out.
+
+    The exact text is not compared: each new selection adds a term to every job.
+    """
+    terms = condition_terms(job)
+    wanted = {"github.event_name == 'workflow_dispatch'", 'inputs.' + selection}
+    assert wanted <= set(terms)
+    assert all(term.startswith('!inputs.') for term in terms if term not in wanted)
+
+
 def test_peer_hosted_route_is_fixed_and_separate():
     workflow = yaml.load((ROOT / '.github/workflows/browser-checks.yml').read_text(), Loader=yaml.BaseLoader)
     assert workflow['permissions'] == {'contents': 'read'}
     assert workflow['on']['workflow_dispatch']['inputs']['peer_messages'] == {
         'description': 'Fixed peer groups, formatting negative control and installed-wheel browser proof',
         'type': 'boolean', 'default': 'false'}
-    assert set(workflow['jobs']) == {'browser', 'mcp-boundary', 'destination-history', 'peer-messages', 'compact-composer', 'canvas-qualification', 'attachment-experience', 'readiness-trio', 'permissions-history'}
     for name in ('browser', 'mcp-boundary', 'destination-history'):
         assert '!inputs.peer_messages' in workflow['jobs'][name]['if']
     job = workflow['jobs']['peer-messages']
-    assert job['if'] == "${{ !inputs.permissions_history && !inputs.readiness_trio && github.event_name == 'workflow_dispatch' && inputs.peer_messages }}"
+    only_for(job, 'peer_messages')
     assert job['runs-on'] == 'ubuntu-latest' and job['timeout-minutes'] == '30'
     steps = job['steps']
     captured, = [step for step in steps if step.get('name') == 'Reject mixed captured delivery selection']

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "scenarios": [
+    {"id": "sidebar-activity", "command": ["node", "tests/web/sidebar-activity-browser.mjs"], "env": {"AMPLIFIER_HUMAN_POST_ONLY": "1", "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/readiness-after-install-checks/sidebar-activity"}},
+    {"id": "message-outbox", "command": ["node", "tests/message-outbox-browser.mjs"], "cwd": ".build/web-client", "env": {"AMPLIFIER_TEST_ARTIFACTS": "{root}/output/readiness-after-install-checks/message-outbox"}},
+    {"id": "support-diagnostics", "command": ["node", "tests/web/support-diagnostics-browser.mjs"], "env": {"AMPLIFIER_TEST_ARTIFACTS": "{root}/output/readiness-after-install-checks/support-diagnostics"}},
+    {"id": "multiple-window-stream", "command": ["node", "tests/web/multiple-window-stream-browser.mjs"], "env": {"AMPLIFIER_TEST_ARTIFACTS": "{root}/output/readiness-after-install-checks/multiple-window-stream"}},
+    {"id": "attention-inbox", "command": ["node", "tests/web/attention-inbox-browser.mjs"], "env": {"AMPLIFIER_TEST_ARTIFACTS": "{root}/output/readiness-after-install-checks/attention-inbox"}},
+    {"id": "workspace-switching", "command": ["node", "tests/web/workspace-switching-browser.mjs"], "env": {"AMPLIFIER_TEST_ARTIFACTS": "{root}/output/readiness-after-install-checks/workspace-switching"}},
+    {"id": "readiness102", "command": ["node", "tests/web/readiness102-browser.mjs"], "env": {"AMPLIFIER_TEST_ARTIFACTS": "{root}/output/readiness-after-install-checks/readiness102"}},
+    {"id": "canonical-work", "command": ["node", "tests/web/canonical-work-browser.mjs"], "env": {"CHROMIUM_SINGLE_PROCESS": "0", "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/readiness-after-install-checks/canonical-work"}},
+    {"id": "readiness102-workspace", "command": ["node", "tests/web/readiness102-workspace-browser.mjs"], "env": {"AMPLIFIER_TEST_ARTIFACTS": "{root}/output/readiness-after-install-checks/readiness102-workspace"}},
+    {"id": "storage-history", "command": ["node", "tests/web/storage-history-browser.mjs"], "env": {"AMPLIFIER_TEST_ARTIFACTS": "{root}/output/readiness-after-install-checks/storage-history"}},
+    {"id": "feedback", "command": ["node", "tests/web/feedback-browser.mjs"], "env": {"AMPLIFIER_TEST_ARTIFACTS": "{root}/output/readiness-after-install-checks/feedback"}},
+    {"id": "feedback-additions", "command": ["node", "tests/feedback-additions-browser.mjs"], "cwd": ".build/web-client", "env": {"AMPLIFIER_TEST_ARTIFACTS": "{root}/output/readiness-after-install-checks/feedback-additions"}}
+  ]
+}

@@ -163,6 +163,18 @@ and skips; a smoke pass cannot close a broad failure. Routine release completion
 published and smoke-verified. Live adoption is a separate assigned operation; keep
 the overall task open when adoption is part of the request.
 
+The readiness, browser and full Python lanes give every item its own result and
+compare it with `tests/nightly-known-failures.json`; the
+[Fast Release Guide](docs/validation/release-qualification.md) has the rule. A
+name there is a debt with a reason, not an acceptance. When you repair a named
+test, or the product behind it, remove its name in the same change: a named
+item that passes fails its lane. Add a name only with a reason that the next
+reader can act on, never only to make a lane pass. A browser item whose result
+changes on its second run is listed in the job summary: treat that as a report
+of an unstable check, not as a pass. No pull-request check runs
+these lanes, so a product change can break a test that only the nightly runs;
+the next nightly then names it as a new failure.
+
 ## Bundled client and server evolve together
 
 User direction, October 14, 2026: the web client ships with the server. Change

@@ -91,7 +91,7 @@ async def test_stopped_send_rejected_before_history_or_worker_change(app):
     source = app.state['sessions'][0]
     await start(app); await stop(app, source)
     before = copy.deepcopy(source); draft = copy.deepcopy(app.state['view'])
-    with pytest.raises(AppError, match='Resume assignment') as error:
+    with pytest.raises(AppError, match=r'^This assignment is stopped\.$') as error:
         await app.dispatch('conversation.send', {'sessionId': source['id'], 'text': 'Continue'}, command_id='blocked-send')
     assert error.value.status == 409 and error.value.code == 'assignment_stopped'
     assert source == before and app.state['view'] == draft and not app.runtime.inputs

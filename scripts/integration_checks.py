@@ -156,7 +156,9 @@ def python_commands(scope):
             'tests/test_installer_script.py'],
             pytest + ['tests/test_access_mode.py', 'tests/test_configuration_authority.py'],
             pytest + ['tests/test_host_agent_definitions.py', 'tests/test_default_capability_policy.py',
-                      'tests/test_reset_retention.py']]
+                      'tests/test_reset_retention.py'],
+            # The nightly lanes run on no pull request; the code that decides them does.
+            pytest + ['tests/test_nightly_results.py']]
     return [(command, ROOT) for command in commands]
 
 

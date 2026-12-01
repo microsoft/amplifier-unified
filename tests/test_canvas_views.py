@@ -427,9 +427,11 @@ async def test_mcp_open_rechecks_dirty_primary_after_resource_io(app, monkeypatc
         await finish.wait()
         return {'html': '<p>Tool app</p>', 'tools': []}
 
-    monkeypatch.setattr(app, 'smart_tools', SimpleNamespace(read_app=read_app, close=AsyncMock()))
-    app.state.setdefault('smartTools', {})['servers'] = [{'id': 'test', 'name': 'Test', 'tools': [
+    smart = app.state.setdefault('smartTools', {})
+    smart['servers'] = [{'id': 'test', 'name': 'Test', 'tools': [
         {'name': 'open', '_meta': {'ui': {'resourceUri': 'ui://test'}}}]}]
+    # The stand-in exposes the manager's saved state, as the Computers projection reads it.
+    monkeypatch.setattr(app, 'smart_tools', SimpleNamespace(read_app=read_app, close=AsyncMock(), state=smart))
     with app.clients.bind('one'):
         task = asyncio.create_task(SmartCanvas(app).open({'id': 'test', 'tool': 'open'}))
     await started.wait()

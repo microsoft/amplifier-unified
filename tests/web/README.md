@@ -33,8 +33,20 @@ python scripts/browser_check_runner.py --plan tests/web/browser-checks.json --ou
 
 Host scripts run from the Unified root and client scripts from `.build/web-client`, unless a row explicitly
 selects its working directory. Use the runner's help for modes, time budgets and coverage initialization;
-it retains both registry identities in evidence.
+it retains both registry identities in evidence. `--part K/N` runs one share of the
+plan; the nightly runs the full plan as four such parts in parallel jobs.
 Named host journeys are also available through this directory's package scripts.
+
+[readiness-checks.json](readiness-checks.json) and
+[readiness-after-install-checks.json](readiness-after-install-checks.json) are the
+readiness lane's two plans for the same runner. They are read as they are, with no
+client registry added. Each row gives its script its own evidence folder. A new
+readiness script is a new row in one of them.
+
+The nightly lanes compare each result with
+[../nightly-known-failures.json](../nightly-known-failures.json). When you repair a
+script that is named there, remove its name in the same change. The rule is in the
+[release guide](../../docs/validation/release-qualification.md).
 
 The opt-in `--app004-qualification` appends the fixed chat-reference units and
 deliberate reload check. [The feature validator](chat_reference_qualification.py)

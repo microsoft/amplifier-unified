@@ -625,23 +625,26 @@ async def test_stop_with_queued_peer_preserves_observers_and_failure(app, monkey
                     observed.append((kind, target['status'], copy.deepcopy(payload)))
         ensure_observers(app).attachments.add(Observer())
     entered, release = asyncio.Event(), asyncio.Event()
-    stop_tasks = []
     async def failed_stop(identity):
         assert identity == sid
-        stop_tasks.append(asyncio.current_task())
         entered.set()
         await release.wait()
         if failed:
             raise RuntimeError('Synthetic Stop did not confirm retirement')
     monkeypatch.setattr(app.runtime, 'stop', failed_stop)
+    # Stop interrupts computer work beside the worker stop, so runtime.stop runs
+    # in a child of the host's Stop task. The host's task owns the outcome.
+    earlier = set(app.tasks)
     await app.dispatch('conversation.stop', {'sessionId': sid},
                        command_id='failed-stop', include_state=False)
+    stop_tasks = set(app.tasks) - earlier
     try:
         await asyncio.wait_for(entered.wait(), 3)
         await agent_action(app, source, 'coordination.send', {
             'sessionId': sid, 'mode': 'queue', 'text': 'Cannot resume uncertain Stop.'}, 'held-peer')
         release.set()
-        done, pending = await asyncio.wait({stop_tasks[0]}, timeout=3)
+        assert len(stop_tasks) == 1
+        done, pending = await asyncio.wait(stop_tasks, timeout=3)
         assert not pending
         for task in done:
             task.result()

@@ -835,7 +835,11 @@ async def test_unsupported_model_listing_stays_unsupported_after_cached_browse(a
     app._session()['selection']={'instance':'one','model':'chosen'}
     await browse(app.management, deepcopy(app._session()))
     resolver.assert_not_awaited()
+    # Browsing a chat is passive. The service inventory discovers the list once.
     await browse(app.management, deepcopy(app._session()), refresh=True, instance='one')
+    resolver.assert_not_awaited()
+    manager = SetupManager(app.data_dir, catalog=app.management.provider_catalog)
+    await app.management.warm_providers(manager, app._session()['workspace'])
     await browse(app.management, deepcopy(app._session()))
     assert resolver.await_count == 1
     result=app.state['runtimeControl'][app._session()['id']]['configuration.catalog']

@@ -40,6 +40,12 @@ def configured(monkeypatch, count=14):
     return rows
 
 
+def catalogs(app):
+    """The service's one model inventory, by the connection that refers to each list."""
+    return {row['id']: app.state['modelCatalogs'][row['sharedCatalogKey']]
+            for row in app.state['setup']['providers']}
+
+
 async def test_display_only_rows_are_not_ordinary_discovery_authority(app, monkeypatch):
     configured(monkeypatch, 0)
     monkeypatch.setattr(SetupManager, 'provider_rows', lambda self, workspace: [
@@ -51,7 +57,7 @@ async def test_display_only_rows_are_not_ordinary_discovery_authority(app, monke
     workspace = app.default_workspace
     app.state['setup'] = {'providersWorkspace': workspace, 'providersLocation': {'kind': 'workspace'}}
     await app.management.warm_providers(manager, workspace)
-    assert app.state['setup']['providerCatalogs'] == {}
+    assert app.state['modelCatalogs'] == {}
     assert not manager.catalog.pending and not manager.catalog.entries
 
 
@@ -60,7 +66,9 @@ async def seed(manager, workspace, rows):
         async def result(row=row):
             return {'models': [{'id': 'model-' + row['id']}], 'modelsProviderId': row['id'],
                     'providerMetadata': {'module': row['module'], 'info': {'display_name': 'Fixture'}}}
-        await manager.catalog.get(('providers.models', manager.catalog_key({'id': row['id']}, workspace)), result)
+        # A saved list also names the provider code that produced it.
+        await manager.catalog.get(('providers.models', manager.catalog_key({'id': row['id']}, workspace)), result,
+                                  revision=manager.catalog_revision({'id': row['id']}, workspace))
 
 
 async def test_fourteen_cached_providers_publish_once_and_do_not_probe(app, monkeypatch):
@@ -72,7 +80,7 @@ async def test_fourteen_cached_providers_publish_once_and_do_not_probe(app, monk
     original = app._publish
     publications = []
     def publish(*args, **kwargs):
-        publications.append(len(app.state['setup'].get('providerCatalogs', {})))
+        publications.append(len(app.state.get('modelCatalogs', {})))
         original(*args, **kwargs)
     monkeypatch.setattr(app, '_publish', publish)
     async def unexpected(*args):
@@ -80,7 +88,7 @@ async def test_fourteen_cached_providers_publish_once_and_do_not_probe(app, monk
     monkeypatch.setattr(manager, 'perform', unexpected)
     await app.management.warm_providers(manager, workspace)
     assert publications == [14]
-    assert all(row['phase'] == 'ready' for row in app.state['setup']['providerCatalogs'].values())
+    assert all(row['phase'] == 'ready' for row in catalogs(app).values())
     await app.management.warm_providers(manager, workspace)
     assert publications == [14]
 
@@ -130,10 +138,11 @@ async def test_refresh_failures_keep_saved_models_and_successes_finish_together(
     monkeypatch.setattr(app, '_publish', publish)
     await app.management.warm_providers(manager, workspace)
     assert entered == {str(i): 1 for i in range(14)}
-    catalogs = app.state['setup']['providerCatalogs']
-    assert catalogs['0']['phase'] == 'error'
-    assert catalogs['0']['models'] == [{'id': 'model-0'}]
-    assert catalogs['1']['models'] == [{'id': 'refreshed-1'}]
+    saved = catalogs(app)
+    # A failed refresh keeps the saved list ready and reports the failure beside it.
+    assert saved['0']['phase'] == 'ready' and saved['0']['refreshError']
+    assert saved['0']['models'] == [{'id': 'model-0'}]
+    assert saved['1']['models'] == [{'id': 'refreshed-1'}]
     assert publications == 2
 
 
@@ -217,7 +226,7 @@ async def test_token_rotation_discards_old_catalog_and_finishes_under_new_identi
     monkeypatch.setattr(SetupManager, 'probe', probe)
     await app.management.warm_providers(manager, workspace)
     assert calls == [0, 1]
-    catalog = app.state['setup']['providerCatalogs']['0']
+    catalog = catalogs(app)['0']
     assert catalog['phase'] == 'ready'
     assert catalog['models'] == [{'id': 'renewed'}]
     assert catalog['sharedCatalogKey'] == str((workspace, '0', 1))
