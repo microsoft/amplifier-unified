@@ -20,8 +20,14 @@ amplifier-unified reset --data-dir /path/to/unified-data
 ## What it does
 
 1. Resolves the latest published stable Unified release to an exact Git commit.
-   Public release metadata is read without authentication first; GitHub CLI is
-   optional. No model/provider requests are made.
+   That is the highest stable version tag whose checksum file is public. It is
+   not GitHub's "latest" marker, which stays on an earlier compatibility release
+   while platforms are delivered independently. Reset looks at the newest five
+   tags, because the newest publication can be unfinished. Git reads the tags,
+   and one request without authentication asks GitHub for each release's
+   checksum file; neither the GitHub CLI nor the GitHub REST API is used. A
+   failed read stops reset with its reason: reset does not go on to an older
+   release. No model/provider requests are made.
 2. Stops the generated systemd/launchd service for this data directory. Stop
    manually launched hosts and workers first; reset refuses detected running
    processes. Do not run other installers or start hosts during repair.
@@ -255,9 +261,10 @@ runtime directories. Keep recovery copies private.
 
 Reset reconnects to your existing user service manager when a terminal is missing its login environment. If Linux reports “Failed to connect to bus” or “No medium found” and no user service manager is available, sign in directly as the account that installed Unified and retry. On a machine without a desktop login, an administrator may need to enable background services for that account with `sudo loginctl enable-linger ACCOUNT`, then have that user sign in again. Run reset as the original user, never with `sudo`. Reset leaves the installation unchanged when it cannot safely stop the service.
 
-If release discovery fails, repair tries both the anonymous GitHub release API
-and GitHub's public latest-release link before optional account access. The
-error distinguishes HTTP failures (including reported rate limits), DNS,
+Reset lists stable Git tags using the selected Git access mode, then checks
+public checksum files anonymously. A missing checksum skips that tag; other
+lookup failures stop discovery without falling back to GitHub's latest marker.
+The error distinguishes HTTP failures (including reported rate limits), DNS,
 timeouts and TLS certificate verification. It never disables TLS verification.
 Use the private repair report for more detail.
 

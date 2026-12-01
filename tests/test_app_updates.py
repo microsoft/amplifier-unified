@@ -861,7 +861,7 @@ async def test_public_release_check_requires_full_metadata_without_account(monke
     monkeypatch.setattr(httpx, 'AsyncClient', Client)
     def redirect_only(timeout):
         pytest.fail('A latest redirect cannot replace complete release metadata')
-    monkeypatch.setattr(reset, 'public_release_link', redirect_only)
+    monkeypatch.setattr(reset, 'public_release_link', redirect_only, raising=False)  # reset has no such reader now
     monkeypatch.setattr(app_updates, 'process', AsyncMock(side_effect=AssertionError('No authenticated fallback')))
     with pytest.raises(RuntimeError, match='release channel'):
         await app_updates.github_read(f'repos/{app_updates.REPOSITORY}/releases/latest')
