@@ -617,3 +617,37 @@ async def test_child_waiting_for_cleanup_cannot_stop_using_a_removed_stage(maint
     with pytest.raises((OSError, ValueError)):
         await run(t, stop=True)
     unchanged(t, before)
+
+
+@pytest.mark.parametrize('sequence,allowed', [(7, False), (8, True), (9, True)])
+async def test_composed_runtime_order_is_rechecked_before_normal_stop(maintenance, monkeypatch, sequence, allowed):
+    from tests.test_consumer_online_windows import composed
+    t = maintenance
+    same_release(t)
+    selected = json.loads(t.selection.read_bytes())
+    incoming = composed(t.old[0], sequence, t.old[1])
+    incoming['recipe']['manifest']['sha256'] = incoming['manifestSha256'] = selected['delivery']['manifestSha256']
+    selected['delivery'] = incoming
+    t.selection.write_text(json.dumps(selected))
+    original = json.loads((t.root / payload.RECEIPT).read_bytes())
+    installed = composed(t.old[0], 8, t.old[1])
+    installed['recipe']['manifest']['sha256'] = installed['manifestSha256'] = incoming['manifestSha256']
+    original['delivery'] = installed
+    # Reuse the established native transport fixture; only its package-kind
+    # proof is supplied separately so the actual maintenance admission runs.
+    monkeypatch.setattr(payload, 'read', lambda _: original)
+    monkeypatch.setattr(payload, 'qualification', lambda *_: {})
+    calls = []
+    def command(name, home):
+        calls.append((name, home))
+        t.task.update(instances=0, state=3)
+    monkeypatch.setattr(upgrade.service, 'command', command)
+    before = originals(t)
+    if allowed:
+        result = await run(t, stop=True)
+        assert result['stopped'] and calls == [('stop', t.home)]
+    else:
+        with pytest.raises(refresh.Refused, match='older'):
+            await run(t, stop=True)
+        assert calls == []
+    unchanged(t, before)

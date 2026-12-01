@@ -219,6 +219,21 @@ def _maintenance_journal(root, setup, journal):
         raise refresh.Refused("The saved Setup repair does not belong to this installation. It was kept unchanged.")
 
 
+def _same_or_forward(selected, *, version, revision, delivery):
+    """The same app may acquire a newer runtime, never an older recipe."""
+    from .app_updates import version_tuple
+    from .release_channels import compare
+    same = version_tuple(selected['version']) == version_tuple(version)
+    if same and selected['source'] != revision:
+        return False
+    if selected['delivery'].get('kind') == 'composed':
+        installed_recipe = (delivery or {}).get('recipe')
+        return compare(selected['delivery']['recipe'], version=version,
+                       installed_recipe=installed_recipe) != 'ahead'
+    return (version_tuple(selected['version']) >= version_tuple(version)
+            and (not same or selected['delivery'] == delivery))
+
+
 async def maintain(root, selection, folder, *, stop=False, process=None, retry_completed=None, retry_evidence=None):
     """Update a packaged baseline through the existing refresh transaction.
 
@@ -229,7 +244,6 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
     from .windows_consumer import _one_at_a_time
     from .windows_consumer_paths import home as data_home
     from .consumer_updates import qualify_runtime
-    from .app_updates import version_tuple
     from . import app_worker_qualification, windows_uninstall
     from .updates import active_release
     root = address(root)
@@ -284,20 +298,15 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
         if Path(owner.launcher) != payload.prefix(root):
             raise ValueError("Setup's task starts another installation.")
         old = refresh.launcher_facts(owner.launcher)
-        if version_tuple(selected["version"]) < version_tuple(old["version"]):
-            raise refresh.Refused("This Setup contains an older Amplifier version. The installation was kept.")
-        if version_tuple(selected["version"]) == version_tuple(old["version"]) and (
-                selected["source"] != old["revision"] or selected["source"] != original["revision"]
-                or selected["delivery"] != original["delivery"]):
-            raise refresh.Refused("This version has a different package identity. The installation was kept.")
+        if (old["revision"] != original["revision"] or not _same_or_forward(selected,
+                version=old["version"], revision=old["revision"], delivery=original["delivery"])):
+            raise refresh.Refused("This Setup is older or has a different package identity. The installation was kept.")
         target = generations.active(home)
         pointer = refresh._current(home / "updates/application-active.json")
         if target is not None:
-            same_version = version_tuple(target["version"]) == version_tuple(selected["version"])
             if (target["bootstrap"] != old["identity"]
-                    or version_tuple(target["version"]) > version_tuple(selected["version"])
-                    or (same_version and (target["revision"] != selected["source"]
-                                          or target.get("consumerBundle") != selected["delivery"]))):
+                    or not _same_or_forward(selected, version=target["version"],
+                        revision=target["revision"], delivery=target.get("consumerBundle"))):
                 raise ValueError("The active app differs from this Setup's update selection.")
         if stop:
             # This is the same normal owned Stop as the product command. It

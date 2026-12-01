@@ -53,7 +53,9 @@ def test_inno_source_wraps_same_bootstrap_and_native_download(tmp_path, target, 
     assert asset['url'] in definitions and asset['sha256'] in definitions
     assert f'AllowedArchitecture "{architecture}"' in definitions
     template = (output / 'setup.iss').read_text()
-    assert 'PrivilegesRequired=lowest' in template and 'external download extractarchive' in template
+    assert 'PrivilegesRequired=lowest' in template and 'external download ignoreversion' in template
+    assert 'CreateAppDir=no' in template and 'Uninstallable=no' in template
+    assert template.count('ExtractArchive(') == 2
     assert "if Channel <> ''" in template
     assert 'windows_bootstrap_native' not in template
     assert '{tmp}\\amplifier-setup-result.json' in template

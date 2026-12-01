@@ -38,9 +38,10 @@ def acquire(url, checksum, cache, *, limit):
     if target.is_symlink():
         raise ValueError('The build cache must contain ordinary files')
     if not target.exists():
-        with tempfile.NamedTemporaryFile(dir=cache, prefix='.download-', delete=False) as output:
-            temporary = Path(output.name)
-            try:
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=cache, prefix='.download-', delete=False) as output:
+                temporary = Path(output.name)
                 request = urllib.request.Request(url, headers={'User-Agent': 'Amplifier-release'})
                 with urllib.request.urlopen(request, timeout=120) as source:
                     if urlsplit(source.url).scheme != 'https':
@@ -51,13 +52,13 @@ def acquire(url, checksum, cache, *, limit):
                         if count > limit:
                             raise ValueError('A tool download exceeded its bound')
                         output.write(block)
-                output.flush()
-                if digest(temporary) != checksum:
-                    raise ValueError('A Windows build input differs from its pinned checksum')
-            except BaseException:
+            if digest(temporary) != checksum:
+                raise ValueError('A Windows build input differs from its pinned checksum')
+            temporary.replace(target)
+        finally:
+            # Windows cannot unlink this file until its writer has closed.
+            if temporary is not None:
                 temporary.unlink(missing_ok=True)
-                raise
-        temporary.replace(target)
     if target.stat().st_size > limit or digest(target) != checksum:
         raise ValueError('A Windows build input differs from its pinned checksum')
     return target

@@ -193,3 +193,64 @@ async def test_changed_operation_never_enters_native_effect(tmp_path, monkeypatc
     monkeypatch.setattr(online.payload, 'installation', lambda root: pytest.fail('no effect'))
     with pytest.raises(ValueError, match='operation changed'):
         await online._effect({'root': str(root), 'operation': 'b' * 32, 'delivery': {}, 'phase': 'fresh'})
+
+
+def composed(version='2.0.0', sequence=8, revision='b' * 40):
+    from tests.test_release_channels import recipe
+    from amplifier_web.release_channels import delivery
+    value = {**recipe(version, sequence), 'target': online.TARGET, 'revision': revision}
+    return delivery({'recipe': value})
+
+
+@pytest.mark.parametrize('kind', ['consumer', 'script'])
+@pytest.mark.parametrize('active', [False, True])
+@pytest.mark.asyncio
+async def test_older_channel_refuses_under_setup_lock_before_marker_or_staging(tmp_path, monkeypatch, private, selected, kind, active):
+    root = tmp_path / 'installed'; root.mkdir()
+    home = root / 'kept-home'; home.mkdir()
+    binding = {'prefix': str(root / 'old-tools'), 'digest': 'c' * 64}
+    found = online._result(root, 'installed', 'Existing', kind=kind, home=str(home),
+        selection={'bootstrap': binding}, operation=None, channel='experimental')
+    lock = {'held': False}
+    @contextmanager
+    def locked(path):
+        lock['held'] = True
+        try:
+            yield
+        finally:
+            lock['held'] = False
+    monkeypatch.setattr(consumer, '_one_at_a_time', locked)
+    monkeypatch.setattr(online, 'discover', lambda _: found)
+    incoming = composed(sequence=7)
+    monkeypatch.setattr(online, '_verified', lambda _: (selected[0], incoming, selected[2]))
+    current = {'version': '2.0.0' if kind == 'consumer' or active else '3.0.0',
+               'revision': 'b' * 40, 'consumerBundle': composed(sequence=8)}
+    def current_target(_):
+        assert lock['held']
+        return current if active else None
+    monkeypatch.setattr(generations, 'active', current_target)
+    monkeypatch.setattr(generations, 'verify_candidate', lambda _: None)
+    monkeypatch.setattr(online.payload, 'record', lambda _: current)
+    from amplifier_web import windows_launcher_refresh
+    monkeypatch.setattr(windows_launcher_refresh, 'launcher_facts',
+                        lambda _: {**current, 'identity': binding})
+    monkeypatch.setattr(online, '_initial', lambda *args: pytest.fail('no staging'))
+    monkeypatch.setattr(online, '_child', lambda *args: pytest.fail('no service effect'))
+    with pytest.raises(ValueError, match='newer than the selected channel'):
+        await online.run(request(root, selected))
+    assert not (root / online.uninstall.STARTED).exists()
+    assert {p.name for p in root.iterdir()} == {'kept-home'}
+
+
+def test_same_sequence_cannot_replace_bytes_but_same_recipe_repair_is_allowed(tmp_path, monkeypatch):
+    home = tmp_path / 'home'
+    current = {'version': '2.0.0', 'delivery': composed()}
+    monkeypatch.setattr(generations, 'active', lambda _: None)
+    monkeypatch.setattr(online.payload, 'record', lambda _: current)
+    found = {'kind': 'consumer', 'home': str(home)}
+    online._not_older(found, composed())
+    changed = composed()
+    changed['recipe']['runtime']['sha256'] = '0' * 64
+    with pytest.raises(ValueError, match='sequence changed'):
+        online._not_older(found, changed)
+    online._not_older(found, composed(sequence=9))

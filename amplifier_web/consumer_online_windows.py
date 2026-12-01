@@ -164,6 +164,33 @@ def _verified(value):
     return folder, delivery, manifest
 
 
+def _not_older(found, delivery):
+    """Recheck actual installed code under Setup's existing exclusion."""
+    if found['kind'] == 'fresh':
+        return
+    from . import application_generations as generations, release_channels
+    from .windows_launcher_refresh import launcher_facts
+    home = Path(found['home'])
+    current = generations.active(home)
+    if current is not None:
+        generations.verify_candidate(current)
+    elif found['kind'] == 'consumer':
+        current = payload.record(home)
+    elif found['kind'] == 'script':
+        binding = found['selection']['bootstrap']
+        current = launcher_facts(binding['prefix'])
+        if current['identity'] != binding:
+            raise ValueError('The original application changed while setup was preparing.')
+    else:
+        root = Path(found['root'])
+        current, _ = upgrade._legacy(root, {name: upgrade._read(root, name) for name in upgrade.FILES})
+    installed = current.get('consumerBundle') or current.get('delivery') or {}
+    recipe = delivery['recipe']
+    if release_channels.compare(recipe, version=current['version'],
+            installed_recipe=installed.get('recipe')) == 'ahead':
+        raise ValueError('This installation is newer than the selected channel. Its files were kept.')
+
+
 def _helpers(root, source, manifest):
     """Copy only helper members already covered by the complete payload hash."""
     from .windows_files import directory
@@ -344,6 +371,7 @@ async def run(value):
     with directory(root, owned_root=root, create=True), _one_at_a_time(root):
         if discover(value['destination']) != found:
             raise ValueError('The installation changed while setup was preparing. Check it again.')
+        _not_older(found, delivery)
         started = {'schema': 1, 'kind': 'online-setup', 'id': operation, 'root': str(root),
                    'selection': delivery, 'phase': 'preparing'}
         _write(root, uninstall.STARTED, started)

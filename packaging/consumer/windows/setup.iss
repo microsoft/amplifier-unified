@@ -7,7 +7,8 @@ AppName=Amplifier Setup
 AppVersion={#BootstrapVersion}
 AppPublisher=Amplifier contributors
 AppPublisherURL=https://github.com/microsoft/amplifier-unified
-DefaultDirName={localappdata}\Programs\Amplifier Setup
+CreateAppDir=no
+Uninstallable=no
 PrivilegesRequired=lowest
 ArchitecturesAllowed={#AllowedArchitecture}
 MinVersion=10.0.22000
@@ -18,20 +19,15 @@ WizardStyle=modern
 ArchiveExtraction=full
 OutputDir=output
 OutputBaseFilename=AmplifierSetup-{#BootstrapVersion}-{#Target}
-UninstallDisplayName=Amplifier Setup
-UninstallDisplayIcon={app}\python\python.exe
 SetupLogging=yes
 #ifdef BootstrapSignTool
 SignTool={#BootstrapSignTool}
-SignedUninstaller=yes
 #endif
 
 [Files]
-Source: "bootstrap.pyz"; DestDir: "{app}"; Flags: ignoreversion
-Source: "notices\*"; DestDir: "{app}\notices"; Flags: ignoreversion recursesubdirs createallsubdirs
-; The standard archive extractor handles one compression layer at a time.
-Source: "{#PythonURL}"; DestDir: "{tmp}"; DestName: "python.tar.gz"; ExternalSize: {#PythonSize}; Hash: "{#PythonSHA256}"; Flags: external download extractarchive ignoreversion
-Source: "{tmp}\python.tar"; DestDir: "{app}"; ExternalSize: {#PythonSize}; Flags: external extractarchive ignoreversion recursesubdirs createallsubdirs
+Source: "bootstrap.pyz"; DestDir: "{tmp}"; Flags: ignoreversion
+Source: "notices\*"; DestDir: "{tmp}\notices"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PythonURL}"; DestDir: "{tmp}"; DestName: "python.tar.gz"; ExternalSize: {#PythonSize}; Hash: "{#PythonSHA256}"; Flags: external download ignoreversion
 
 [Code]
 function HasParameter(Name: String): Boolean;
@@ -45,7 +41,7 @@ end;
 function SetupArguments: String;
 var Channel: String;
 begin
-  Result := '-I -B "' + ExpandConstant('{app}\bootstrap.pyz') + '" --yes --repair --result-file "' +
+  Result := '-I -B "' + ExpandConstant('{tmp}\bootstrap.pyz') + '" --yes --repair --result-file "' +
     ExpandConstant('{tmp}\amplifier-setup-result.json') + '"';
   Channel := ExpandConstant('{param:CHANNEL|}');
   if Channel <> '' then Result := Result + ' --channel ' + Channel;
@@ -70,13 +66,36 @@ begin
     'Setup downloads the current compatible release. It keeps an existing installation''s update channel; new installations use Recommended.';
 end;
 
+procedure PreparePython;
+var ArchiveFolder, TarFile: String; Entry: TFindRec;
+begin
+  ArchiveFolder := ExpandConstant('{tmp}\python-archive');
+  if not ForceDirectories(ArchiveFolder) then RaiseException('Setup could not prepare its interpreter folder.');
+  // The gzip header may retain the publisher's original tar filename.
+  ExtractArchive(ExpandConstant('{tmp}\python.tar.gz'), ArchiveFolder, '', True, nil);
+  if not FindFirst(ArchiveFolder + '\*.tar', Entry) then
+    RaiseException('The interpreter download did not contain its archive.');
+  try
+    TarFile := ArchiveFolder + '\' + Entry.Name;
+    if ((Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) or FindNext(Entry) then
+      RaiseException('The interpreter download has an unexpected archive layout.');
+  finally
+    FindClose(Entry);
+  end;
+  ExtractArchive(TarFile, ExpandConstant('{tmp}'), '', True, nil);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var ExitCode, Index: Integer; Output: TExecOutput; Started: Boolean; Message: String;
 begin
   if CurStep <> ssPostInstall then Exit;
+  WizardForm.StatusLabel.Caption := 'Preparing Amplifier setup...';
+  // Inno's ordinary extractor handles each compression layer. The download's
+  // ExternalSize is its compressed size, never a guessed extracted size.
+  PreparePython;
   WizardForm.StatusLabel.Caption := 'Setting up Amplifier...';
-  Started := ExecAndCaptureOutput(ExpandConstant('{app}\python\python.exe'),
-    SetupArguments, ExpandConstant('{app}'), SW_HIDE,
+  Started := ExecAndCaptureOutput(ExpandConstant('{tmp}\python\python.exe'),
+    SetupArguments, ExpandConstant('{tmp}'), SW_HIDE,
     ewWaitUntilTerminated, ExitCode, Output);
   if (not Started) or (ExitCode <> 0) or Output.Error then begin
     // Do not copy product output into the potentially shared installer log.
