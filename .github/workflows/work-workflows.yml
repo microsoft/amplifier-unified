@@ -46,6 +46,11 @@ jobs:
       - name: Check standing access authorization and revocation
         if: steps.verification-scope.outputs.scope != 'release-smoke'
         run: uv run --no-sync pytest -q tests/test_access_mode.py tests/test_configuration_authority.py
+      # No other pull-request check ran these files; two defects in the code
+      # they cover reached releases and only the nightly showed them.
+      - name: Check agent sub-agent selectors and the emergency reset procedure
+        if: steps.verification-scope.outputs.scope != 'release-smoke'
+        run: uv run --no-sync pytest -q tests/test_host_agent_definitions.py tests/test_default_capability_policy.py tests/test_reset_retention.py
       - name: Check prepared release identity and notes
         if: steps.verification-scope.outputs.scope == 'release-smoke'
         run: |
