@@ -60,14 +60,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
           if (-not (Test-Path -LiteralPath $compiler)) { throw 'The hosted runner has no Inno Setup compiler.' }
-          python -I -S -B tests/fixtures/consumer_inno_compile.py --compiler "$compiler" --receipt "$env:RUNNER_TEMP/online-bootstrap.json"
+          python -I -S -B tests/fixtures/consumer_inno_compile.py --compiler "$compiler" --receipt "$env:RUNNER_TEMP/online-bootstrap.json" --output "$env:RUNNER_TEMP/online-bootstrap"
           if ($LASTEXITCODE -ne 0) { throw 'Online Setup source did not compile; inspect the original compiler output.' }
-      - name: Retain the finite compilation result
+      - name: Retain the original x64 installer, shared bootstrap and compilation result
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: online-bootstrap
-          path: ${{ runner.temp }}/online-bootstrap.json
+          path: |
+            ${{ runner.temp }}/online-bootstrap.json
+            ${{ runner.temp }}/online-bootstrap/
           if-no-files-found: warn
           retention-days: 7
   # Consumer setup's one folder, removal and plain stop messages, compiled from

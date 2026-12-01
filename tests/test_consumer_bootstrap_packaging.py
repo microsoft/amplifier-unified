@@ -1,10 +1,12 @@
 """Packaging only: no installer executes against the test machine's account."""
+import importlib.util
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import zipfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -59,6 +61,91 @@ def test_inno_source_wraps_same_bootstrap_and_native_download(tmp_path, target, 
     assert "if Channel <> ''" in template
     assert 'windows_bootstrap_native' not in template
     assert '{tmp}\\amplifier-setup-result.json' in template
+
+
+def inno_fixture():
+    path = Path(__file__).with_name('fixtures') / 'consumer_inno_compile.py'
+    spec = importlib.util.spec_from_file_location('inno_compile_fixture', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize('changed', [None, 'arm', 'source', 'bootstrap-bytes', 'installer-bytes', 'existing'])
+def test_inno_retention_preserves_original_bytes_and_typed_receipts(tmp_path, changed):
+    fixture = inno_fixture()
+    archive = tmp_path / 'amplifier-unified-bootstrap.pyz'
+    bootstrap = shared.build(archive, version='1.2.3', source='a' * 40)
+    executable = tmp_path / 'AmplifierSetup-1.2.3-windows-x86_64.exe'
+    executable.write_bytes(b'MZ original compiled fixture')
+    compiled = {'schemaVersion': 1, 'kind': 'windows-inno-online-bootstrap', 'target': 'windows-x86_64',
+                'version': bootstrap['version'], 'source': bootstrap['source'], 'compiled': True,
+                'signed': False, 'nativeInstallQualified': False, 'file': str(executable),
+                'sha256': shared.digest(executable), 'bootstrapSha256': bootstrap['sha256'],
+                'pythonArchiveSha256': shared.python_asset('windows-x86_64')['sha256']}
+    output = tmp_path / 'retained'
+    if changed == 'arm':
+        compiled['target'] = 'windows-aarch64'
+    elif changed == 'source':
+        compiled['source'] = 'b' * 40
+    elif changed == 'bootstrap-bytes':
+        archive.write_bytes(b'changed')
+    elif changed == 'installer-bytes':
+        executable.write_bytes(b'changed')
+    elif changed == 'existing':
+        output.mkdir(); (output / 'keep').write_text('original')
+    if changed is not None:
+        with pytest.raises(FileExistsError if changed == 'existing' else ValueError):
+            fixture.retain_originals(output, archive, bootstrap, compiled)
+        if changed == 'existing':
+            assert (output / 'keep').read_text() == 'original'
+        else:
+            assert not output.exists()
+        return
+    result = fixture.retain_originals(output, archive, bootstrap, compiled)
+    assert {path.name for path in output.iterdir()} == {
+        archive.name, executable.name, 'bootstrap-receipt.json', 'windows-x86_64-receipt.json'}
+    assert json.loads((output / 'bootstrap-receipt.json').read_bytes()) == bootstrap
+    assert json.loads((output / 'windows-x86_64-receipt.json').read_bytes()) == compiled
+    assert [(row['file'], row['sha256']) for row in result] == [
+        (archive.name, bootstrap['sha256']), (executable.name, compiled['sha256'])]
+    for path in (archive, executable):
+        assert (output / path.name).read_bytes() == path.read_bytes()
+
+
+def test_inno_job_keeps_x64_original_when_later_arm_compilation_fails(tmp_path, monkeypatch):
+    fixture = inno_fixture()
+    monkeypatch.setattr(fixture, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
+    monkeypatch.setenv('RUNNER_ENVIRONMENT', 'github-hosted')
+    monkeypatch.setattr(fixture.subprocess, 'check_output', lambda *args, **kwargs: 'a' * 40)
+    compiler = tmp_path / 'iscc.exe'; compiler.write_bytes(b'MZ compiler fixture')
+    original = {}
+    def compose(**kwargs):
+        if kwargs['target'] == 'windows-aarch64':
+            raise RuntimeError('ARM compilation failed')
+        # The maintained composer still supplies the typed build inputs. Only
+        # native compiler execution is replaced in this portable retention test.
+        result = inno.compose(**{**kwargs, 'compiler': None})
+        executable = Path(kwargs['output']) / f"AmplifierSetup-{result['version']}-windows-x86_64.exe"
+        executable.write_bytes(b'MZ original compiled fixture')
+        result.update(compiled=True, file=str(executable), sha256=shared.digest(executable))
+        original.update(result)
+        return result
+    monkeypatch.setattr(fixture, 'compose', compose)
+    receipt, output = tmp_path / 'result.json', tmp_path / 'retained'
+    with pytest.raises(RuntimeError, match='ARM compilation failed'):
+        fixture.run(compiler, receipt, output)
+    result = json.loads(receipt.read_bytes())
+    assert result['ok'] is False and result['setupExecuted'] is False
+    assert result['nativeInstallQualified'] is False
+    assert result['compiled'][0]['scope'] == 'retained-original'
+    assert json.loads((output / 'windows-x86_64-receipt.json').read_bytes()) == original
+    assert shared.digest(output / Path(original['file']).name) == original['sha256']
+    assert not Path(original['file']).exists()  # Temporary compiler tree cleaned.
+    workflow = (shared.ROOT / '.github/workflows/windows-private-shell.yml').read_text()
+    assert '--output "$env:RUNNER_TEMP/online-bootstrap"' in workflow
+    assert '${{ runner.temp }}/online-bootstrap/' in workflow
 
 
 @pytest.mark.skipif(shutil.which('dpkg-deb') is None, reason='Native Debian package inspection needs dpkg-deb')

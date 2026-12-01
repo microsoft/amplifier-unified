@@ -2,6 +2,8 @@
 
 No Setup, application, service, trust change or package download is executed.
 The two target results prove compilation only, not native installation support.
+Retain the original x64 installer and shared bootstrap for later qualification;
+ARM remains a compilation-only result.
 """
 from __future__ import annotations
 
@@ -9,6 +11,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,12 +23,42 @@ from package_consumer_bootstrap import build, digest
 from package_consumer_inno import compose
 
 
-def run(compiler, receipt):
+def retain_originals(output, archive, bootstrap, compiled):
+    """Copy original x64 bytes and unchanged typed receipts, never rebuild."""
+    archive, output = Path(archive), Path(output)
+    installer = Path(compiled['file'])
+    if (compiled.get('kind') != 'windows-inno-online-bootstrap'
+            or compiled.get('target') != 'windows-x86_64' or compiled.get('compiled') is not True
+            or compiled.get('nativeInstallQualified') is not False
+            or any(compiled.get(key) != bootstrap.get(key) for key in ('source', 'version'))
+            or compiled.get('bootstrapSha256') != bootstrap.get('sha256')
+            or archive.name != 'amplifier-unified-bootstrap.pyz'
+            or installer.name != f"AmplifierSetup-{bootstrap['version']}-windows-x86_64.exe"):
+        raise ValueError('Retain the exact original x64 installer and its shared bootstrap.')
+    for path, expected in ((archive, bootstrap['sha256']), (installer, compiled['sha256'])):
+        if path.is_symlink() or not path.is_file() or digest(path) != expected:
+            raise ValueError('Original online installer bytes changed before retention.')
+    output.mkdir(parents=True, exist_ok=False)
+    retained = []
+    for path, expected in ((archive, bootstrap['sha256']), (installer, compiled['sha256'])):
+        saved = output / path.name
+        shutil.copyfile(path, saved)
+        if digest(saved) != expected:
+            raise ValueError('Retained online installer bytes differ from their original receipt.')
+        retained.append({'file': saved.name, 'sha256': expected, 'size': saved.stat().st_size})
+    for name, value in (('bootstrap-receipt.json', bootstrap), ('windows-x86_64-receipt.json', compiled)):
+        with (output / name).open('x', encoding='utf-8') as stream:
+            json.dump(value, stream, sort_keys=True)
+            stream.write('\n')
+    return retained
+
+
+def run(compiler, receipt, output):
     if (sys.platform != 'win32' or os.environ.get('GITHUB_ACTIONS') != 'true'
             or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'):
         raise ValueError('This source compilation check requires a disposable hosted Windows runner.')
-    compiler, receipt = Path(compiler), Path(receipt)
-    if not compiler.is_file() or compiler.is_symlink() or receipt.exists():
+    compiler, receipt, output = Path(compiler), Path(receipt), Path(output)
+    if not compiler.is_file() or compiler.is_symlink() or receipt.exists() or output.exists():
         raise ValueError('Choose the installed compiler and a new result file.')
     source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     version = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['version']
@@ -35,14 +68,19 @@ def run(compiler, receipt):
     try:
         with tempfile.TemporaryDirectory(prefix='amplifier-inno-') as temporary:
             work = Path(temporary)
-            archive = work / 'bootstrap.pyz'
+            archive = work / 'amplifier-unified-bootstrap.pyz'
             bootstrap = build(archive, version=version, source=source)
             result['bootstrapSha256'] = bootstrap['sha256']
             for target in ('windows-x86_64', 'windows-aarch64'):
                 compiled = compose(archive=archive, archive_sha256=bootstrap['sha256'],
                     target=target, output=work / target, compiler=compiler)
                 result['compiled'].append({'target': target, 'sha256': compiled['sha256'],
-                    'size': Path(compiled['file']).stat().st_size})
+                    'size': Path(compiled['file']).stat().st_size,
+                    'scope': 'retained-original' if target == 'windows-x86_64' else 'compilation-only'})
+                if digest(compiler) != result['compilerSha256']:
+                    raise ValueError('The selected Inno compiler changed during the check.')
+                if target == 'windows-x86_64':
+                    result['retained'] = retain_originals(output, archive, bootstrap, compiled)
             if digest(compiler) != result['compilerSha256']:
                 raise ValueError('The selected Inno compiler changed during the check.')
         result['ok'] = True
@@ -58,5 +96,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--receipt', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    run(args.compiler, args.receipt)
+    run(args.compiler, args.receipt, args.output)
