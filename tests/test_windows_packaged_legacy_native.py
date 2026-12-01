@@ -299,6 +299,138 @@ def test_success_ack_cannot_hide_changed_retained_state(completed, path):
     assert not (completed.output / "result.json").exists()
 
 
+def test_preservation_capture_distinguishes_file_states_without_contents(tmp_path, monkeypatch):
+    names = ("unchanged", "changed", "missing", "not-file", "unreadable")
+    for name in names:
+        (tmp_path / name).write_bytes(b"private original content")
+    expected = {name: fixture.sha(tmp_path / name) for name in names}
+    (tmp_path / "changed").write_bytes(b"private changed content")
+    (tmp_path / "missing").unlink()
+    (tmp_path / "not-file").unlink()
+    (tmp_path / "not-file").mkdir()
+    original_sha = fixture.sha
+    def read(path):
+        if path.name == "unreadable":
+            raise PermissionError(13, "private error detail")
+        return original_sha(path)
+    monkeypatch.setattr(fixture, "sha", read)
+    output = tmp_path / "evidence"
+    fixture.capture_preserved(tmp_path, expected, output, "after-close", completed=False)
+    raw = (output / "script-preserved-after-close.json").read_bytes()
+    assert b"private" not in raw
+    evidence = json.loads(raw)
+    assert evidence["operationCompleted"] is False
+    rows = evidence["files"]
+    assert {name: row["status"] for name, row in rows.items()} == {
+        "unchanged": "unchanged", "changed": "changed", "missing": "missing",
+        "not-file": "not-file", "unreadable": "read-error"}
+    assert all(row["expectedSha256"] == expected[name] for name, row in rows.items())
+    assert rows["unchanged"]["observedSha256"] == expected["unchanged"]
+    assert rows["changed"]["observedSha256"] == original_sha(tmp_path / "changed")
+    assert all(rows[name]["observedSha256"] is None for name in ("missing", "not-file", "unreadable"))
+    assert rows["unreadable"]["errorType"] == "PermissionError" and rows["unreadable"]["errno"] == 13
+
+
+def test_preservation_capture_failure_keeps_the_subject_exception(tmp_path, monkeypatch, capsys):
+    def cannot_save(*args):
+        raise OSError("private diagnostic storage detail")
+    monkeypatch.setattr(fixture, "save", cannot_save)
+    with pytest.raises(ValueError, match="original subject failure"):
+        try:
+            raise ValueError("original subject failure")
+        finally:
+            fixture.capture_preserved(tmp_path, {}, tmp_path / "evidence", "after-rollback", completed=False)
+    assert capsys.readouterr().err == "Retained-state capture failed: OSError\n"
+
+
+@pytest.fixture
+def script_subject(tmp_path, monkeypatch):
+    """Run the installed exercise with native effects replaced at their boundaries."""
+    from amplifier_web import auth, service, windows_consumer, windows_consumer_adoption as adoption
+    from amplifier_web import windows_consumer_payload as payload, windows_service
+    root, program, output = tmp_path / "legacy", tmp_path / "program", tmp_path / "evidence"
+    state_file = root / "shared/state.json"
+    put(state_file, {"private": "original synthetic contents"})
+    put(output / "retained.json", {"preserved": {"shared/state.json": fixture.sha(state_file)}})
+    chat = {"id": "retained-chat", "stop": 1, "queued": "held-input", "identity": "retained-identity"}
+    put(output / "script-session.json", chat)
+    put(program / "consumer-adoption.json", {"retainedWorkerResult": {"status": "ready"}})
+    receipt = {"delivery": {}, "revision": "a" * 40, "version": "0.140.1", "adoption": {}}
+    spec = SimpleNamespace(python=str(program / "host/python/pythonw.exe"), state_home=str(root / "app"),
+                           workspace=str(root / "workspace"), registration_id="original-registration", launch_roots={})
+    state = SimpleNamespace(change=None, fail=None, events=[], output=output,
+                            args=SimpleNamespace(root=root, program=program, output=output))
+    def event(name):
+        state.events.append(name)
+        if state.change == name:
+            state_file.write_bytes(b"private changed synthetic contents")
+        if state.fail == name:
+            raise RuntimeError("original " + name + " failure")
+    class App:
+        runtime = None
+        def __init__(self, *args, **kwargs):
+            event("open")
+        def _session(self, sid):
+            assert sid == chat["id"]
+            event("read")
+            return {"interruptionRevision": 1, "queuedMessages": {"status": "held", "items": [{"id": "held-input"}]},
+                    "messages": [{"text": "Preserve this original conversation"}]}
+        async def close(self):
+            event("close")
+    async def prepare(*args, **kwargs):
+        event("prepare")
+        return {"operation": "owned-operation"}
+    async def activate(operation):
+        event("activate")
+        return {"status": "installed", "canStart": True}
+    async def rollback(operation):
+        event("rollback")
+    monkeypatch.setattr(fixture, "sys", SimpleNamespace(prefix=str(program / "host/python"), stderr=sys.stderr))
+    monkeypatch.setattr(fixture, "load", lambda *args: SimpleNamespace(require_ci=lambda: None))
+    monkeypatch.setattr(fixture, "verify_script_restoration", lambda *args: event("verify-restoration"))
+    monkeypatch.setattr(payload, "read", lambda *args: receipt)
+    monkeypatch.setattr(payload, "record", lambda *args: {"root": str(program), "home": str(root / "app")})
+    monkeypatch.setattr(windows_consumer, "audit", lambda *args: None)
+    monkeypatch.setattr(windows_consumer, "environment", lambda *args: {})
+    monkeypatch.setattr(windows_service, "_read", lambda *args: ({"xml": "owned-task"}, spec))
+    monkeypatch.setattr(adoption, "discover", lambda *args: {"kind": "script", "selection": {"paths": {}}})
+    monkeypatch.setattr(adoption, "prepare", prepare)
+    monkeypatch.setattr(adoption, "activate", activate)
+    monkeypatch.setattr(adoption, "rollback", rollback)
+    monkeypatch.setattr(service, "AppService", App)
+    monkeypatch.setattr(auth, "data_identity", lambda *args: chat["identity"])
+    return state
+
+
+@pytest.mark.parametrize("change,first_changed", [(None, None), ("read", "before-close"),
+                                                 ("close", "after-close"), ("rollback", "after-rollback")])
+def test_script_checkpoints_locate_changes_without_stopping_rollback(script_subject, change, first_changed):
+    state = script_subject
+    state.change = change
+    with pytest.raises(AssertionError, match="retained history") if change else nullcontext():
+        fixture.adopt(state.args)
+    phases = ["after-activation", "before-close", "after-close", "after-rollback"]
+    reports = [json.loads((state.output / ("script-preserved-" + phase + ".json")).read_bytes()) for phase in phases]
+    changed = [report["phase"] for report in reports if report["files"]["shared/state.json"]["status"] == "changed"]
+    assert changed == (phases[phases.index(first_changed):] if first_changed else [])
+    assert reports[2]["operationCompleted"] is reports[3]["operationCompleted"] is True
+    assert state.events == ["prepare", "activate", "open", "read", "close", "rollback", "verify-restoration"]
+    assert (state.output / "script-adoption.json").exists() is (change is None)
+
+
+@pytest.mark.parametrize("failure", ["close", "rollback"])
+def test_failed_close_or_rollback_checkpoint_does_not_claim_completion(script_subject, failure):
+    state = script_subject
+    state.fail = failure
+    with pytest.raises(RuntimeError, match="original " + failure + " failure"):
+        fixture.adopt(state.args)
+    evidence = json.loads((state.output / ("script-preserved-after-" + failure + ".json")).read_bytes())
+    assert evidence["operationCompleted"] is False
+    assert state.events[-1] == failure and "verify-restoration" not in state.events
+    assert (state.output / "script-preserved-after-rollback.json").exists() is (failure == "rollback")
+    assert not (state.output / "script-adoption.json").exists()
+
+
 @pytest.mark.parametrize("change", ["old-source", "started", "no-commit", "preexisting-worker-failure", "wrong-task"])
 def test_nominal_success_is_not_enough_to_claim_acceptance(completed, change):
     if change == "old-source":

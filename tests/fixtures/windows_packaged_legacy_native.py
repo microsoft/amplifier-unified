@@ -17,6 +17,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import uuid
@@ -216,6 +217,37 @@ def preserved_files(root, project):
 def assert_preserved(root, expected):
     if any(not (root / name).is_file() or sha(root / name) != digest for name, digest in expected.items()):
         raise AssertionError("The transition changed retained history, TLS, Stop, configuration or component selection")
+
+
+def capture_preserved(root, expected, output, phase, *, completed=None):
+    """Observe only the expected files; diagnostics must not change the exercise."""
+    try:
+        evidence = {"phase": phase, "scope": "expected retained files; hashes only; no contents", "files": {}}
+        if completed is not None:
+            # A finally checkpoint also runs when close or rollback raised.
+            evidence["operationCompleted"] = completed
+        for name, digest in expected.items():
+            row = {"expectedSha256": digest, "observedSha256": None}
+            try:
+                path = root / name
+                info = path.lstat()
+                reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                if not stat.S_ISREG(info.st_mode) or reparse:
+                    row["status"] = "not-file"
+                else:
+                    row["observedSha256"] = sha(path)
+                    row["status"] = "unchanged" if row["observedSha256"] == digest else "changed"
+            except FileNotFoundError:
+                row["status"] = "missing"
+            except OSError as error:
+                row.update(status="read-error", errorType=type(error).__name__)
+                if isinstance(error.errno, int):
+                    row["errno"] = error.errno
+            evidence["files"][name] = row
+        save(output / ("script-preserved-" + phase + ".json"), evidence)
+    except Exception as error:
+        # Never replace the subject's exception or print private error text.
+        print("Retained-state capture failed: " + type(error).__name__, file=sys.stderr)
 
 
 def classic(args):
@@ -419,6 +451,7 @@ def adopt(args):
         assert spec.python == str(program / "host/python/pythonw.exe")
         assert spec.state_home == original_spec.state_home and spec.workspace == original_spec.workspace
         assert spec.registration_id == original_spec.registration_id and spec.launch_roots == original_spec.launch_roots
+        capture_preserved(root, before["preserved"], output, "after-activation", completed=True)
         assert_preserved(root, before["preserved"])
         os.environ.update(windows_consumer.environment(program, receipt | {
             "paths": discovered["selection"]["paths"], "adoption": payload.read(program)["adoption"]}))
@@ -432,10 +465,21 @@ def adopt(args):
             assert auth.data_identity(root / "app") == chat["identity"]
             assert app.runtime is None
         finally:
-            await app.close()
+            capture_preserved(root, before["preserved"], output, "before-close")
+            closed = False
+            try:
+                await app.close()
+                closed = True
+            finally:
+                capture_preserved(root, before["preserved"], output, "after-close", completed=closed)
         identity = json.loads((program / "consumer-adoption.json").read_bytes())
         assert identity["retainedWorkerResult"] == {"status": "ready"}
-        await adoption.rollback(ready["operation"])
+        rolled_back = False
+        try:
+            await adoption.rollback(ready["operation"])
+            rolled_back = True
+        finally:
+            capture_preserved(root, before["preserved"], output, "after-rollback", completed=rolled_back)
         verify_script_restoration(root, ready["operation"], original_task, original_spec)
         assert_preserved(root, before["preserved"])
         save(output / "script-adoption.json", {"status": "PASS", "source": receipt["revision"],
