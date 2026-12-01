@@ -209,6 +209,94 @@ async def test_actual_child_remount_preserves_original_call_frame_history_and_co
         await close(current)
 
 
+async def test_native_child_adapter_preserves_ordinary_success(fixture):
+    state = fixture
+    current = await start(state)
+    try:
+        task = asyncio.create_task(invoked(current, lambda: current.delegate.execute({
+            "agent": "worker", "instruction": "Complete normally", "context_depth": "none"})))
+        await state.provider.request()
+        await state.provider.reply("Ordinary child completion")
+        result = await asyncio.wait_for(task, 3)
+        identity = result.output["session_id"]
+        assert result.success and result.output["response"] == "Ordinary child completion"
+        assert current.children.rows[identity]["status"] == "completed"
+        assert read(state.home, identity) is None
+        assert len(state.completions) == 1 and state.cleanups == [identity]
+    finally:
+        await close(current)
+
+
+async def test_error_after_captured_pause_remains_error_not_a_pause_receipt(fixture, monkeypatch):
+    from amplifier_web.host.children import _ChildExecution
+    original = _ChildExecution.execute
+
+    async def fail_after_capture(self, *args, **kwargs):
+        result = await original(self, *args, **kwargs)
+        if self.suspended is not None:
+            raise RuntimeError("Ordinary failure after checkpoint")
+        return result
+
+    monkeypatch.setattr(_ChildExecution, "execute", fail_after_capture)
+    state = fixture
+    current = await start(state)
+    try:
+        task = await begin_pause(state, current)
+        result = await asyncio.wait_for(task, 3)
+        identity = next(iter(current.children.rows))
+        assert not result.success
+        assert current.children.rows[identity]["status"] == "error"
+        assert read(state.home, identity)["state"] == "cancelled"
+        assert not state.effect.arguments and not state.completions
+        assert state.cleanups == [identity]
+    finally:
+        await close(current)
+
+
+async def test_unacknowledged_native_exception_never_becomes_a_paused_child(fixture, monkeypatch):
+    from amplifier_module_loop_live.orchestrator import BundleLiveOrchestrator
+    from amplifier_module_loop_streaming.suspension import ExecutionSuspended
+
+    async def unacknowledged(*args, **kwargs):
+        raise ExecutionSuspended({"id": "not-a-saved-frame"})
+
+    monkeypatch.setattr(BundleLiveOrchestrator, "_execute_guarded_goal", unacknowledged)
+    state = fixture
+    current = await start(state)
+    try:
+        result = await invoked(current, lambda: current.delegate.execute({
+            "agent": "worker", "instruction": "Original task", "context_depth": "none"}))
+        identity = next(iter(current.children.rows))
+        assert not result.success and current.children.rows[identity]["status"] == "error"
+        assert read(state.home, identity) is None
+        assert not state.effect.arguments and not state.completions
+        assert state.cleanups == [identity]
+    finally:
+        await close(current)
+
+
+async def test_cancel_during_native_child_execution_stays_cancelled(fixture):
+    state = fixture
+    current = await start(state)
+    task = asyncio.create_task(invoked(current, lambda: current.delegate.execute({
+        "agent": "worker", "instruction": "Original task", "context_depth": "none"})))
+    try:
+        await state.provider.request()
+        identity = next(iter(current.children.rows))
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert current.children.rows[identity]["status"] == "cancelled"
+        assert read(state.home, identity) is None
+        assert not state.effect.arguments and not state.completions
+        assert state.cleanups == [identity]
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await close(current)
+
+
 async def test_parent_cannot_confirm_pause_until_child_teardown_finishes(fixture):
     state = fixture
     current = await start(state)

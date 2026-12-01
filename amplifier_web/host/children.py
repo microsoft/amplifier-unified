@@ -305,6 +305,38 @@ class _ChildPaused(BaseException):
         self.owner = owner
 
 
+class _ChildExecution:
+    """Keep a proved native pause with its child owner across Core's string return.
+
+    Core still owns session.execute and its prompt/start/cancellation lifecycle.
+    Only this invocation's acknowledged checkpoint may cross that boundary as
+    a private return; Children consumes it before publishing any completion.
+    """
+    def __init__(self, orchestrator, owner):
+        self.orchestrator, self.owner = orchestrator, owner
+        self.suspended = None
+
+    def __getattr__(self, name):
+        return getattr(self.orchestrator, name)
+
+    def check(self, frame):
+        record = self.owner.current()
+        if (not self.owner.requested() or not record or record["state"] != "checkpointed"
+                or record["epoch"] != self.owner.runtime.pause_epoch
+                or self.owner.acknowledged != frame or record["frame"] != frame):
+            raise ValueError("Child did not acknowledge this invocation's native pause")
+
+    async def execute(self, *args, **kwargs):
+        from amplifier_module_loop_streaming.suspension import ExecutionSuspended
+        from ..execution_suspension import exact
+        try:
+            return await self.orchestrator.execute(*args, **kwargs)
+        except ExecutionSuspended as suspended:
+            self.check(suspended.continuation)
+            self.suspended = exact(suspended.continuation)
+            return ""  # Private Core return; never a delegate result or model message.
+
+
 class _ChildSuspension:
     def __init__(self, parent_owner, identity, binding, workspace, held, guard, checkpoint, options):
         from ..execution_suspension import exact, read
@@ -1090,7 +1122,15 @@ class Children:
                         owner.cancel()
                         await asyncio.gather(owner, return_exceptions=True)
             elif native_record is None:
+                execution = None
+                if child_suspension is not None:
+                    original = coordinator.get("orchestrator")
+                    execution = _ChildExecution(original, child_suspension)
+                    await coordinator.mount("orchestrator", execution)
                 output = await child.execute(instruction)
+                if execution is not None and execution.suspended is not None:
+                    execution.check(execution.suspended)
+                    raise ExecutionSuspended(execution.suspended)
             terminal = row["status"] if persistent and row["status"] in {"cancelled", "interrupted", "error"} else "completed"
             terminal_state = "cancelled" if terminal == "cancelled" else "completed"
             self.finished(identity, terminal, output)
