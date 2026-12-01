@@ -712,7 +712,10 @@ successful installation. They can diagnose an install failure independently;
 cancelled or unresolved runs stay skipped and unverified in the report.
 
 **Nightly verification** freezes the latest actual published release and verifies
-the latest successful canonical publisher's candidate/attempt against it. A
+the latest successful canonical publisher's candidate/attempt against it. That
+release is the stable published one with the highest version. It is not GitHub's
+"latest" marker, which stays on the compatibility bridge while platforms are
+delivered independently. A
 historical rerun mismatch fails visibly and can be corrected by dispatching the
 matching publisher explicitly; it never silently tests an older release or moving
 main. All broad lanes receive the same verified immutable revision. Manual

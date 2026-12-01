@@ -81,9 +81,22 @@ if ! run "$uv_command" --version; then
 fi
 release_base=https://github.com/microsoft/amplifier-unified/releases
 if [ "$version" = latest ]; then
-  resolved="$(curl --proto '=https' --tlsv1.2 -fsSL -o /dev/null -w '%{url_effective}' "$release_base/latest")"
-  version="${resolved##*/v}"
-  [[ "$resolved" = "$release_base/tag/v$version" && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Could not determine the latest stable release.' >&2; exit 1; }
+  # GitHub's "latest" marker stays on an earlier compatibility release while
+  # platforms are delivered independently. Take the highest stable tag whose
+  # checksums are public: a draft or unfinished publication has none yet.
+  version=
+  release_tags="$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs https://github.com/microsoft/amplifier-unified.git 'v*' 2>>"$install_log" || true)"
+  # sed prints the newest five without closing the pipe early (pipefail).
+  release_candidates="$(printf '%s\n' "$release_tags" \
+    | sed -n 's|^.*[[:space:]]refs/tags/v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' \
+    | sort -t. -k1,1nr -k2,2nr -k3,3nr | sed -n '1,5p')"
+  for release_candidate in $release_candidates; do
+    if curl --proto '=https' --tlsv1.2 -fsSL "$release_base/download/v$release_candidate/SHA256SUMS" -o /dev/null 2>>"$install_log"; then
+      version="$release_candidate"
+      break
+    fi
+  done
+  [ -n "$version" ] || { echo 'Could not determine the latest stable release.' >&2; exit 1; }
 fi
 wheel="amplifier_unified-${version}-py3-none-any.whl"
 echo "Installing Amplifier $version..."
