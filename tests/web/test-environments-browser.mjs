@@ -21,7 +21,8 @@ try{
  const openEnvironments=async(target,initialSetup=false)=>{
   const setup=target.getByRole('dialog',{name:'Settings',exact:true});
   if(initialSetup){await expect(setup).toBeVisible();await setup.getByRole('button',{name:'Close panel',exact:true}).click();await expect(setup).toHaveCount(0)}
-  await target.locator('[data-part="header"] .a-work-crumb:not(.a-work-home-crumb)').click();
+  const workspace=await target.evaluate(()=>{const state=window.amplifier.getState();return state.sessions.find(session=>session.id===state.selectedSessionId).workspace});
+  await target.getByRole('region',{name:'Workspaces',exact:true}).getByRole('button',{name:'Open chats in '+workspace,exact:true}).click();
   await target.getByRole('group',{name:'Workspace view',exact:true}).getByRole('button',{name:'Details',exact:true}).click();
   await target.getByText('Managed resources',{exact:true}).click();
  };
