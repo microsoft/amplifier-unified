@@ -751,6 +751,31 @@ def test_the_browser_lane_runs_the_full_plan_in_four_parts_and_compares_each():
     assert 4500 >= 200 * 18 and int(job['timeout-minutes']) * 60 > 4500
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='The step is a shell script of the Ubuntu job')
+@pytest.mark.parametrize('failures,status,attempts', [(0, 0, 1), (2, 0, 3), (3, 1, 3)])
+def test_the_browser_install_gets_three_attempts(tmp_path, failures, status, attempts):
+    job = steps('browser-checks.yml', 'browser')
+    install = next(row for row in job['steps'] if row.get('name') == 'Install browser dependencies')
+    (tmp_path / 'tests/web').mkdir(parents=True)
+    (tmp_path / 'tests/web/package.json').write_text('{}')
+    programs = tmp_path / 'programs'
+    programs.mkdir()
+    # Stand-ins: npx fails the first times and records each call; sleep does not wait.
+    (programs / 'npx').write_text(
+        '#!/bin/sh\necho "$PWD $*" >> "$CALLS"\ntest "$(wc -l < "$CALLS")" -gt "$FAILURES"\n')
+    (programs / 'sleep').write_text('#!/bin/sh\nexit 0\n')
+    for program in programs.iterdir():
+        program.chmod(0o755)
+    calls = tmp_path / 'calls.txt'
+    run = subprocess.run(['bash', '-e', '-c', install['run']], cwd=tmp_path, capture_output=True, text=True,
+                         env={**os.environ, 'PATH': f"{programs}{os.pathsep}{os.environ['PATH']}",
+                              'CALLS': str(calls), 'FAILURES': str(failures)})
+    assert run.returncode == status, run.stdout + run.stderr
+    lines = calls.read_text().splitlines()
+    assert lines == [f"{tmp_path / 'tests/web'} playwright install --with-deps chromium"] * attempts
+    assert run.stdout.count('failed') == min(failures, 3)
+
+
 def test_the_python_lane_runs_the_full_suite_in_six_parts_and_compares_each():
     job = steps('python-checks.yml', 'python')
     assert job['strategy'] == {'fail-fast': 'false', 'matrix': {

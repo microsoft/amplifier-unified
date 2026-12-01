@@ -221,19 +221,30 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
       - name: Install browser dependencies
+        # The package servers time out now and then. A job that cannot install
+        # its browser starts no scenario, and four jobs meet that four times
+        # as often as one, so the install gets three attempts.
         run: |
-          if test -f tests/web/package.json; then
-            (
-              cd tests/web
-              npx playwright install --with-deps chromium
-            )
-          else
-            # Historical selected checkout keeps its authored web layout.
-            (
-              cd frontend
-              npx playwright install --with-deps chromium
-            )
-          fi
+          install() {
+            if test -f tests/web/package.json; then
+              (
+                cd tests/web
+                npx playwright install --with-deps chromium
+              )
+            else
+              # Historical selected checkout keeps its authored web layout.
+              (
+                cd frontend
+                npx playwright install --with-deps chromium
+              )
+            fi
+          }
+          for attempt in 1 2 3; do
+            if install; then exit 0; fi
+            echo "Browser install attempt $attempt of 3 failed"
+            sleep 20
+          done
+          exit 1
       # Historical revisions keep the feature cases in test_browser_check_runner.py.
       - name: Verify fixed APP004 qualification contracts
         if: ${{ inputs.app004_qualification }}
