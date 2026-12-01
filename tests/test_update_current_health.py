@@ -103,6 +103,73 @@ def test_activation_retention_limit_alone_is_neutral_and_not_reinstallation():
     assert 'selectedFailure' not in result
 
 
+@pytest.mark.parametrize('case', [
+    'withdrawn', 'post-check-idle', 'component-installed',
+    'attempt', 'revision', 'drain-attempt', 'waiting', 'installed',
+    'missing-drain', 'current-target', 'check-failed', 'check-revision',
+    'missing-check-revision', 'not-checked', 'current-error', 'interrupted',
+    'install-failure', 'component-failure', 'other-failure', 'missing-components',
+    'pending-app', 'pending-restart', 'pending-replacement',
+])
+def test_withdrawn_application_attempt_is_history_not_current_install_verification(case):
+    # A normal manual upgrade has no updater restart-ack for its new payload.
+    # The old wait ended through its owner, then an ordinary check found the
+    # running replacement current. Neither fact rewrites the failed attempt.
+    failure = {'id': 'f' * 32, 'attemptId': 'a' * 32, 'revision': 'b' * 40,
+               'kind': 'application', 'phase': 'background-update', 'status': 'failed',
+               'errorType': 'Exception', 'at': 20, 'applicationExtras': []}
+    state = {'phase': 'checked', 'error': None, 'available': 0, 'items': [],
+             'sequence': {'stage': 'complete', 'install': False},
+             'application': {'status': 'current', 'current': '0.140.2',
+                             'revision': 'c' * 40, 'runningRevision': 'c' * 40},
+             'applicationResult': {'phase': 'restart-ack', 'attemptId': 'd' * 32,
+                                   'revision': 'e' * 40, 'version': '0.140.0'},
+             'drain': {'phase': 'released', 'result': 'withdrawn', 'attemptId': 'a' * 32,
+                       'target': {'attemptId': 'a' * 32, 'revision': 'b' * 40}},
+             'diagnostics': {'lastFailure': failure, 'activeFailures': {'old': {'latest': failure}}}}
+    evidence = {'generation': '1' * 32, 'startedAt': 10, 'verifiedAt': 11, 'packages': set()}
+    if case == 'attempt':failure['attemptId'] = '2' * 32
+    elif case == 'revision':failure['revision'] = '2' * 40
+    elif case == 'drain-attempt':state['drain']['attemptId'] = '2' * 32
+    elif case == 'waiting':state['drain']['phase'] = 'waiting'
+    elif case == 'installed':state['drain']['result'] = 'installed'
+    elif case == 'missing-drain':state.pop('drain')
+    elif case == 'current-target':state['application'].update(revision='b' * 40, runningRevision='b' * 40)
+    elif case == 'check-failed':state['application']['status'] = 'check_failed'
+    elif case == 'check-revision':state['application']['revision'] = '2' * 40
+    elif case == 'missing-check-revision':state['application'].pop('revision')
+    elif case == 'not-checked':state['application']['status'] = 'not_checked'
+    elif case == 'post-check-idle':state['phase'] = 'idle'
+    elif case == 'component-installed':state['phase'] = 'installed'
+    elif case == 'current-error':state['error'] = 'A current operation failed.'
+    elif case == 'interrupted':failure['status'] = 'interrupted'
+    elif case == 'install-failure':failure['phase'] = 'candidate-install'
+    elif case == 'component-failure':failure['kind'] = 'ecosystem'
+    elif case == 'other-failure':
+        state['diagnostics']['activeFailures']['component'] = {'latest': {
+            'id': '3' * 32, 'attemptId': '4' * 32, 'kind': 'ecosystem',
+            'phase': 'ecosystem-validation', 'status': 'failed', 'at': 30}}
+    elif case == 'missing-components':evidence = {}
+    elif case == 'pending-app':state['pendingApp'] = {'revision': '5' * 40}
+    elif case == 'pending-restart':state['pendingRestart'] = {'requestStatus': 'rejected'}
+    elif case == 'pending-replacement':state['pendingReplacement'] = {'unconfirmed': True}
+    before = copy.deepcopy(state)
+    value = health.current(state, evidence)
+    settled = case in {'withdrawn', 'post-check-idle', 'component-installed'}
+    assert (value['status'] == 'current') is settled
+    if settled:
+        assert not value['actionRequired'] and 'selectedFailure' not in value
+        assert not any(item['id'] == 'updates:current' for item in snapshot({
+            'updates': {**state, 'currentStatus': value}})['items'])
+    elif case == 'other-failure':
+        assert value['failureKind'] == 'ecosystem' and value['failureAttemptId'] == '4' * 32
+    elif case == 'missing-components':
+        assert value['status'] == 'unverified' and value['actionRequired']
+    elif case not in {'pending-app', 'pending-restart', 'pending-replacement'}:
+        assert value['actionRequired'] and value['failureAttemptId'] == failure['attemptId']
+    assert state == before
+
+
 def mounted_fixture(tmp_path, monkeypatch):
     value, state = captured()
     manager = SimpleNamespace(home=tmp_path, directory=tmp_path/'updates',

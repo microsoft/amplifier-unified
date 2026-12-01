@@ -143,6 +143,13 @@ installed app also retires its matching older ordinary staged candidate, keeping
 the original candidate and diagnostics. Saved requests, checkpoints and claims
 remain unresolved until their native owner settles them.
 
+Once maintenance has released a withdrawn application attempt, its background
+failure no longer claims current attention after an ordinary successful check
+of a different running application. Withdrawal is not installation verification:
+the failed attempt stays in diagnostics, and current operation, replacement and
+component problems keep their existing precedence. Normal host shutdown ends
+the update loop; its typed closed-admission refusal is not a new update failure.
+
 Current adapter qualification covers immutable qualified component generations.
 Mutable first-start environments and sealed package baselines without that
 generation are explicitly unsupported for cross-process native pause. They must

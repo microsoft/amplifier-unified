@@ -821,7 +821,23 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                 and (not package or package in evidence.get('packages', ()))
                 and (not component or component in evidence.get('components', ()))
                 and 0 < row.get('at', 0) < evidence.get('qualifiedAt', 0))
-    remaining = [row for row in failed if not currently_verified(row) and not older_preparation(row)]
+    def withdrawn_application(row):
+        # Withdrawal belongs to the existing maintenance owner. Its old
+        # background failure cannot block a different, currently checked app.
+        # This says nothing about whether the withdrawn installation succeeded.
+        drain = state.get('drain') or {}
+        target = drain.get('target') or {}
+        return (not state.get('error')
+                and app.get('status') == 'current' and app.get('revision')
+                and app['revision'] == app.get('runningRevision')
+                and drain.get('phase') == 'released' and drain.get('result') == 'withdrawn'
+                and row.get('kind') == 'application' and row.get('status') == 'failed'
+                and row.get('phase') == 'background-update' and row.get('attemptId')
+                and row['attemptId'] == drain.get('attemptId') == target.get('attemptId')
+                and row.get('revision') and row['revision'] == target.get('revision')
+                and row['revision'] != app['runningRevision'])
+    remaining = [row for row in failed if not currently_verified(row)
+                 and not older_preparation(row) and not withdrawn_application(row)]
     if state.get('error') or phase in {'error', 'interrupted'} or remaining:
         failure = max(remaining, key=lambda row: row.get('at', 0),
                       default={} if reviewed else diagnostics.get('lastFailure') or {})
