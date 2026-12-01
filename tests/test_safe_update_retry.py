@@ -7,11 +7,24 @@ import pytest
 
 from amplifier_web.service import AppError
 from amplifier_web.safe_update import retry_proof
-from test_owner_update_wait import waiting  # Real service/update-owner fixture.
+from amplifier_web.update_restart import target
+from test_owner_update_wait import waiting  # noqa: F401 -- real service and update owner
+
+
+class Harness:
+    """The `waiting` fixture's service, with the staged application attempt on record."""
+
+    def __init__(self, app):
+        self.app, self.manager = app, app.update_manager
+        self.sid = app._session()['id']
+        self.release = app.state['updates']['pendingApp']
+        # Staging records the attempt. A later failure carries its kind,
+        # revision and attempt, which the retry proof compares with the target.
+        self.manager.diagnostics.begin('application', self.release['revision'], self.release['attemptId'])
 
 
 async def failed(h):
-    await h.app.dispatch('updates.safeResume', h.wait_args['target'], origin='ui',
+    await h.app.dispatch('updates.safeResume', target(h.manager), origin='ui',
         command_id='safe-update', include_state=False)
     h.manager.diagnostics.record('background-update', 'failed', errorType='RuntimeError',
         failureLocation='amplifier_web.service:runtime_lifecycle:1849')
@@ -21,7 +34,7 @@ async def failed(h):
 
 @pytest.mark.parametrize('origin', ['ui', 'agent'])
 async def test_explicit_retry_keeps_same_target_and_stop_without_duplicate_effects(waiting, monkeypatch, origin):
-    h = waiting
+    h = Harness(waiting)
     proof = await failed(h)
     assert proof
     state = h.app.state['updates']
@@ -51,7 +64,7 @@ async def test_explicit_retry_keeps_same_target_and_stop_without_duplicate_effec
 @pytest.mark.parametrize('change', ['unknown', 'replacement', 'restart', 'preparing',
     'revision', 'attempt', 'generation', 'interrupted', 'other-failure'])
 async def test_retry_refuses_unknown_active_or_changed_effects(waiting, change):
-    h = waiting
+    h = Harness(waiting)
     assert await failed(h)
     state = h.app.state['updates']
     failure = h.manager.diagnostics.state['latest']
@@ -73,7 +86,7 @@ async def test_retry_refuses_unknown_active_or_changed_effects(waiting, change):
 
 
 async def test_target_changed_after_admission_never_calls_activation(waiting, monkeypatch):
-    h = waiting
+    h = Harness(waiting)
     proof = await failed(h)
     app = AsyncMock()
     monkeypatch.setattr(h.manager, 'app', app)
