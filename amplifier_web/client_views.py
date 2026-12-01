@@ -86,6 +86,11 @@ class ClientViews:
             previous = self.records.get(resume)
             if previous:
                 record = copy.deepcopy(previous)
+                # Resume keeps one existing private answer-file custodian, not
+                # stale cloned arrays that lose uploads still settling in the
+                # previous document. Fresh clients never receive this binding.
+                record.pop('questionAttachments', None)
+                record['questionAttachmentClientId'] = previous.get('questionAttachmentClientId', resume)
                 if additions := getattr(getattr(self.service, "feedback", None), "additions", None):
                     additions.capture_on_attach(resume, previous, record)
                 if handoffs := getattr(self.service, "handoffs", None):

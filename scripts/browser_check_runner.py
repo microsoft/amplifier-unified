@@ -673,11 +673,17 @@ def load_plan(root, path):
     return plan, provenance
 
 
+OWNER_SCENARIO_LIMIT = 200
+# The inventory now has two independent owners. This is a validation bound,
+# not an execution budget: serial deadlines and cleanup admission are unchanged.
+ASSEMBLED_SCENARIO_LIMIT = 2 * OWNER_SCENARIO_LIMIT
+
+
 def compose_browser_plan(host_plan, client_plan):
     """Compose the host and client scenarios in Unified's declared order."""
-    rows = [*validate_plan(host_plan),
+    rows = [*validate_plan(host_plan, limit=OWNER_SCENARIO_LIMIT),
             *[{**row, 'cwd': str(Path('.build/web-client') / row.get('cwd', '.'))}
-              for row in validate_plan(client_plan)]]
+              for row in validate_plan(client_plan, limit=OWNER_SCENARIO_LIMIT)]]
     order = host_plan['scenarioOrder']
     if len(order) != len(rows) or len(set(order)) != len(order) or set(order) != {row['id'] for row in rows}:
         raise ValueError('Assembly scenario order must include each owned scenario exactly once')
@@ -686,9 +692,9 @@ def compose_browser_plan(host_plan, client_plan):
     return {'schemaVersion': 1, 'scenarios': [by_id[name] for name in order]}
 
 
-def validate_plan(plan):
+def validate_plan(plan, *, limit=ASSEMBLED_SCENARIO_LIMIT):
     rows = plan['scenarios']
-    if plan.get('schemaVersion') != 1 or not 1 <= len(rows) <= 200:
+    if plan.get('schemaVersion') != 1 or not isinstance(rows, list) or not 1 <= len(rows) <= limit:
         raise ValueError('Invalid browser plan')
     seen = set()
     for row in rows:

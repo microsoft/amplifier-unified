@@ -319,6 +319,28 @@ class HistoryDirectory:
         except sqlite3.Error:
             return False
 
+    def cleanup_activity(self, row):
+        """Canonical activity for explicit cleanup, not display ownership.
+
+        Web-owned displays intentionally retain their own timestamps. Look up
+        only this exact scoped native identity in the already attached catalog;
+        no transcript read, discovery scan or presentation rewrite is needed.
+        """
+        if not self._native_path:
+            return 0
+        from .session_identity import native_id, project
+        from .native_catalog import NativeCatalog
+        scope, identity = project(row), native_id(row)
+        saved = self.db.execute('SELECT value FROM history_native.native_rows '
+            'WHERE namespace=? AND project=? AND identity=?',
+            (self._native_namespace, scope, identity)).fetchone()
+        if saved is None:
+            return 0
+        native = NativeCatalog._row(scope, identity, saved[0])
+        if native.get('workspace') != row.get('workspace'):
+            raise ValueError('Cleanup conversation identities are ambiguous. Preview cleanup again.')
+        return max(native.get(key, 0) for key in ('createdAt', 'updatedAt', 'recentActivityAt'))
+
     def native_counts(self, identities):
         if not self._native_path:
             return {}

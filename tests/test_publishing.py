@@ -218,7 +218,10 @@ async def test_history_cleanup_preserves_old_publishing_owner(app):
     owner.update(createdAt=0, updatedAt=0, status='idle')
     for message in owner['messages']:
         message['createdAt'] = 0
-    await Management(app).perform('history.cleanup', {'days': 1, 'apply': True, 'purge': True})
+    manager = Management(app)
+    await manager.perform('history.cleanup', {'days': 1, 'purge': True})
+    await manager.perform('history.cleanup', {'days': 1, 'apply': True, 'purge': True,
+        'confirmationToken': app.state['cleanupPreview']['confirmationToken']})
     assert app._session(sid)['id'] == sid
     assert not any(row['id'] == sid for row in app.state['cleanupPreview']['sessions'])
 

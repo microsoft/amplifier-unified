@@ -29,6 +29,7 @@ class Management:
         self.workspace_setup_managers={}
         self.pending_config_tasks={}
         self.placement_snapshots={}
+        self.cleanup_review=None
         self.draft_default_tasks={}
         self.after_publication=[]
         pending_refresh=[session['id'] for session in service.state.get('sessions',[]) if session.get('configurationPending')]
@@ -1756,11 +1757,39 @@ class Management:
                 await self.download('amplifier-transcript.jsonl',''.join(json.dumps(m)+'\n' for m in rows),'application/x-ndjson')
             else:await self.download('amplifier-session.json',json.dumps({'messages':rows,'metadata':metadata},indent=2))
         elif action=='history.cleanup':
-            cutoff=time.time()-args.get('days',30)*86400
+            days=args.get('days',30)
+            purge=bool(args.get('purge'))
+            applying=bool(args.get('apply'))
+            cutoff=time.time()-days*86400
             async with self.service.publishing.lock, self.service.lock:
                 from .recovery import bulk_sessions
-                eligible=[s for s in bulk_sessions(self.service, include_native=True) if s['id']!=self.service.state['selectedSessionId'] and not self.service.publishing.owns_records(s['id']) and s['status'] in {'idle','stopped','interrupted','error'} and max([s.get('createdAt',0),s.get('updatedAt',0)]+[m.get('createdAt',0) for m in s.get('messages',[])])<cutoff]
-                if args.get('apply'):
+                owner=(self.service.clients.current.get(), (source or {}).get('origin'),
+                       (source or {}).get('callerSessionId'), self.service.state['selectedSessionId'])
+                review=self.cleanup_review
+                if applying:
+                    if (not review or not args.get('confirmationToken')
+                            or args['confirmationToken']!=review['token'] or owner!=review['owner']):
+                        raise ValueError('Preview cleanup again in this client before applying it.')
+                    if (days,purge)!=review['criteria']:
+                        raise ValueError('Cleanup choices changed. Preview cleanup again before applying it.')
+                else:
+                    self.cleanup_review=None
+                rows=bulk_sessions(self.service, include_native=True, for_cleanup=True)
+                eligible=[s for s in rows if s['id']!=self.service.state['selectedSessionId'] and not self.service.publishing.owns_records(s['id']) and s['status'] in {'idle','stopped','interrupted','error'} and max([s.get('createdAt',0),s.get('updatedAt',0)]+[m.get('createdAt',0) for m in s.get('messages',[])])<cutoff]
+                # Bind the exact identities, visible labels, history homes and
+                # activity reviewed, not a recomputed, potentially larger set.
+                facts=sorted((s['id'],json.dumps({key:s.get(key) for key in (
+                    'title','workspace','nativeProject','nativeIdentity','runtimeSessionId',
+                    '_cleanupDirectoryFacts','status','createdAt','updatedAt')},
+                    sort_keys=True),max([m.get('createdAt',0) for m in s.get('messages',[])],default=0))
+                    for s in eligible)
+                if applying:
+                    if facts!=review['facts']:
+                        raise ValueError('Cleanup conversations changed. Preview cleanup again before applying it.')
+                    # Consume before any effects. A failed/unknown operation
+                    # must not lend its review to a second cleanup attempt.
+                    self.cleanup_review=None
+                    self.service.state.pop('cleanupPreview',None)
                     identities={s['id'] for s in eligible}
                     for session in eligible:
                         self.service.history.hide_session(session)
@@ -1768,13 +1797,20 @@ class Management:
                     self.service.state['sessions']=[s for s in self.service.state['sessions'] if s['id'] not in identities]
                     for identity in identities:
                         self.service.state.get('runtimeControl',{}).pop(identity,None)
-                    if args.get('purge'):
+                    if purge:
                         import shutil
                         store=SessionStore(self.service.data_dir/'sessions')
                         for identity in identities:
                             path=store.directory(identity)
                             if path.exists():shutil.rmtree(path)
-                self.service.state['cleanupPreview']={'sessions':[{'id':s['id'],'title':s['title']} for s in eligible],'applied':bool(args.get('apply')),'detail':'Conversation list cleaned. Publishing owners, shared CLI transcripts and event files are retained.'}
+                else:
+                    review={'token':uuid.uuid4().hex,'owner':owner,'criteria':(days,purge),'facts':facts}
+                    self.cleanup_review=review
+                self.service.state['cleanupPreview']={'days':days,'purge':purge,
+                    **({'confirmationToken':review['token']} if not applying else {}),
+                    'sessions':[{'id':s['id'],'title':s['title']} for s in eligible],'applied':applying,
+                    'detail':('Conversation list cleaned.' if applying else 'Review these conversations before cleaning the list.')+
+                        ' Publishing owners, shared CLI transcripts and event files are retained.'}
                 self.service._publish_full(reason='History import or cleanup changes catalog membership')
         elif action=='maintenance.restoreResource':
             from .resource_files import restore
