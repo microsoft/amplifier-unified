@@ -70,7 +70,8 @@ for(const scenario of (process.argv.length>2?process.argv.slice(2):['native','or
    }));
   }
   await composer.fill('DIRECTION_FROM_NORMAL_COMPOSER');
-  await page.getByRole('button',{name:'Send message',exact:true}).click();
+  // The original response is still held, so the primary action is Send now.
+  await page.getByRole('button',{name:'Send now',exact:true}).click();
   const message=page.locator('.a-user').filter({hasText:'DIRECTION_FROM_NORMAL_COMPOSER'});
   await expect(message).toHaveCount(1);
   if(stale){
