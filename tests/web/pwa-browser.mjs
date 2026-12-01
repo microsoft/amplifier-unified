@@ -13,7 +13,9 @@ try{
  browser=await chromium.launch({headless:true,args:process.env.DTU_CHROMIUM_SINGLE_PROCESS?['--single-process','--no-zygote']:[]});
  const context=await browser.newContext({viewport:{width:1100,height:850}}),page=await context.newPage(),errors=[];
  page.on('pageerror',error=>errors.push(error.message));
- await page.goto(base+'/');await page.getByRole('heading',{name:'Welcome back'}).waitFor();
+ // The sign-in page of the selected client (public/login.html).
+ const signIn=page.getByRole('heading',{name:'Sign in to Amplifier',exact:true});
+ await page.goto(base+'/');await signIn.waitFor();
  await page.waitForFunction(()=>!!navigator.serviceWorker.controller);
  assert.equal(await page.locator('.brand img').evaluate(el=>el.complete&&el.naturalWidth===128),true);
  const manifest=await page.evaluate(()=>fetch(document.querySelector('link[rel=manifest]').href).then(r=>r.json()));
@@ -223,11 +225,11 @@ try{
  await context.setOffline(false);await page.waitForSelector('#amp-one',{timeout:15000});
  await expect(composer).toHaveDraft(draft);assert.deepEqual(sends,[],'Recovery must not send or replay a user action');
  // Public offline support cannot reopen an authenticated chat after sign-out.
- await context.setExtraHTTPHeaders({});await page.reload();await page.getByRole('heading',{name:'Welcome back'}).waitFor();
+ await context.setExtraHTTPHeaders({});await page.reload();await signIn.waitFor();
  assert.equal(await page.evaluate(()=>fetch('/api/state').then(r=>r.status)),401);
  // Recovery from the signed-out fallback also returns through authentication.
  await context.setOffline(true);await page.reload();await page.getByRole('heading',{name:'Let’s get connected'}).waitFor();
- await context.setOffline(false);await page.getByRole('heading',{name:'Welcome back'}).waitFor({timeout:15000});
+ await context.setOffline(false);await signIn.waitFor({timeout:15000});
  assert.equal(await page.evaluate(()=>fetch('/api/state').then(r=>r.status)),401);
  assert.deepEqual(sends,[]);
  assert.deepEqual(errors,[]);console.log('PWA browser passed: installability, signed-out metadata, rendered light/dark accents in manifest/head/icon pixels with browser isolation, rounded pixels, old icon URL compatibility, reactive name/header/title/icons, single-click edit+color/reset, raster preview/upload/persistence, responsive Settings, dynamic manifest cache, public-only cache, automatic offline recovery, saved draft, no replay and authentication boundary.');
