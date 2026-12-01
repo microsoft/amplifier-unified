@@ -126,6 +126,9 @@ async def main():
                 workspace = Path(service._session(args['sessionId'])['workspace']) if args.get('sessionId') else alpha
                 service.state['setup'].update(providers=manager.provider_rows(workspace),providersLoadedAt=time.time(),providersWorkspace=str(workspace))
                 service.state['view']['setupJourney']=args.get('journey','done')
+                # A saved connection change refreshes the one service model
+                # inventory, as providers.save does. Opening a picker is passive.
+                await service.management.refresh_service_catalog()
             elif op=='native-history':
                 from amplifier_web.session_files import project_slug
                 native=temp/'native'/'projects'/project_slug(alpha)/'sessions'/'paging-fixture'
