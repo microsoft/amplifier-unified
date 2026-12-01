@@ -8,6 +8,7 @@ import os
 import sqlite3
 import subprocess
 from types import SimpleNamespace
+from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import pytest
@@ -18,6 +19,104 @@ from amplifier_web import windows_service as service, application_generations as
 from amplifier_web import app_worker_qualification, consumer_updates, reset, deployment, tls
 from tests.test_windows_consumer_upgrade import old_installation, unchanged
 from tests.test_windows_packaged_host import payload as make_payload
+
+
+@pytest.fixture
+def retained_session(tmp_path, monkeypatch):
+    from amplifier_foundation.session import SharedSessionStore
+    if os.name == 'nt':
+        from tests.fixtures.manual_app_handoff_native import token_user_default_owner
+        owner = token_user_default_owner()
+    else:
+        owner = nullcontext()
+    with owner:
+        base = tmp_path.resolve() / 'retained-session'
+        base.mkdir(mode=0o700)
+        paths = {name: base / name for name in ('shared', 'ownership', 'workspace')}
+        for path in paths.values():
+            path.mkdir(mode=0o700)
+        monkeypatch.setenv('AMPLIFIER_HOME', str(paths['shared']))
+        original = SharedSessionStore(paths['workspace'], 'original-native-session', root=paths['ownership'])
+        row = {'id': 'unified-session', 'workspace': str(paths['workspace']),
+               'runtimeSessionId': original.session_id, 'nativeIdentity': 'different-display-id'}
+        paths['workspace'].rmdir()
+        monkeypatch.setenv('AMPLIFIER_HOME', str(base / 'setup-shared'))
+        yield SimpleNamespace(paths=paths, row=row, original=original, ambient=os.environ['AMPLIFIER_HOME'])
+
+
+@pytest.mark.parametrize('ambient_present', [True, False])
+def test_retired_workspace_keeps_original_lease_and_native_home(retained_session, monkeypatch, ambient_present):
+    from amplifier_web.consumer_adoption import _retained_store
+    t = retained_session
+    if not ambient_present:
+        monkeypatch.delenv('AMPLIFIER_HOME')
+    store = _retained_store(t.row, t.paths)
+    assert store.identity() == t.original.identity()
+    assert store.checkpoint_path == t.original.checkpoint_path
+    assert store.transfer_fence_path == t.original.transfer_fence_path
+    assert store.transfer_fence_path.is_relative_to(t.paths['shared'])
+    assert os.environ.get('AMPLIFIER_HOME') == (t.ambient if ambient_present else None)
+    held = store.acquire(app='test-retained-migration')
+    try:
+        held.check()
+        assert not t.paths['workspace'].exists()
+        assert not Path(t.ambient).exists()
+    finally:
+        held.release()
+
+
+def test_retired_workspace_still_refuses_the_original_live_lease(retained_session):
+    from amplifier_foundation.session import SessionBusyError
+    from amplifier_web.consumer_adoption import _retained_store
+    t = retained_session
+    original = t.original.acquire(app='test-original-owner')
+    try:
+        with pytest.raises(SessionBusyError):
+            _retained_store(t.row, t.paths).acquire(app='test-retained-migration')
+    finally:
+        original.release()
+    assert os.environ['AMPLIFIER_HOME'] == t.ambient
+    assert not t.paths['workspace'].exists()
+
+
+def test_retired_workspace_still_refuses_original_native_transfer_fence(retained_session):
+    from amplifier_foundation.session import SessionTransferFencedError
+    from amplifier_web.consumer_adoption import _retained_store
+    t = retained_session
+    marker = t.original.transfer_fence_path
+    value = {'version': 1, 'session_id': t.original.session_id, 'transfer_id': 'original-transfer',
+             'destination_host': 'other-host', 'role': 'source', 'phase': 'staged'}
+    raw = json.dumps(value).encode()
+    # This is an owned fixture representing an already-retained marker, not a
+    # request for the Windows runtime to author a cross-host transfer.
+    if os.name == 'nt':
+        from amplifier_web.windows_files import directory
+        with directory(marker.parent, owned_root=t.paths['shared'], create=True) as folder:
+            folder.publish_private(marker.name, raw)
+    else:
+        marker.parent.mkdir(parents=True, mode=0o700)
+        marker.write_bytes(raw)
+        marker.chmod(0o600)
+    with pytest.raises(SessionTransferFencedError):
+        _retained_store(t.row, t.paths).acquire(app='test-retained-migration')
+    assert marker.read_bytes() == raw
+    assert os.environ['AMPLIFIER_HOME'] == t.ambient
+    assert not Path(t.ambient).exists() and not t.paths['workspace'].exists()
+
+
+@pytest.mark.parametrize('invalid', ['relative', 'traversal', 'file'])
+def test_retained_address_refusal_restores_setup_environment(retained_session, invalid):
+    from amplifier_web.consumer_adoption import _retained_store
+    t = retained_session
+    if invalid == 'file':
+        t.paths['workspace'].write_text('not a workspace')
+        workspace = str(t.paths['workspace'])
+    else:
+        workspace = 'relative-workspace' if invalid == 'relative' else str(t.paths['workspace'] / '..' / 'other')
+    with pytest.raises(ValueError):
+        _retained_store({**t.row, 'workspace': workspace}, t.paths)
+    assert os.environ['AMPLIFIER_HOME'] == t.ambient
+    assert not Path(t.ambient).exists()
 
 
 @pytest.fixture

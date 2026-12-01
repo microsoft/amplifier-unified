@@ -345,7 +345,7 @@ def _operation(operation):
 def _exclusive(root, identity, *, current_task):
     from .reset import repair_lock
     from .windows_consumer import _one_at_a_time
-    from amplifier_foundation.session import SharedSessionStore
+    from .consumer_adoption import _retained_store
     paths = locations.validate(root, identity["paths"])
     home = paths["home"]
     def stopped():
@@ -362,8 +362,7 @@ def _exclusive(root, identity, *, current_task):
             raise ValueError("Work, Stop, queued messages or settings changed. Discover the installation again.")
         for row in identity["snapshot"]["sessions"]:
             if row.get("workspace"):
-                store = SharedSessionStore(row["workspace"], row.get("runtimeSessionId")
-                    or row.get("nativeIdentity") or row["id"], root=paths["ownership"])
+                store = _retained_store(row, paths)
                 lease = store.acquire(app="amplifier-unified-setup")
                 held.callback(lease.release)
         yield home

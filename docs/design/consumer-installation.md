@@ -28,6 +28,25 @@ roots, changed launchers and unavailable service managers remain visible refusal
 Neither a plausible folder name nor an executable found on Setup's PATH proves
 ownership. Discovery alone never claims a healthy server or starts one.
 
+The old generated Python entry point and its software prefix are read only as
+installation identity data. Setup never executes that entry point or its Python;
+preparation uses the selected sealed payload, and stopping the old service uses
+its exact generated registration and the service manager. A recognized uv entry
+point or owned software directory may therefore retain `0775` permissions. The
+dedicated entry-point reader still requires a bounded, stable, account-owned
+ordinary file with one link, no special mode bits, and the recognized Python AST
+and same-directory interpreter. The selection binds its bytes, file identity and
+ordinary owned prefix/bin directory identities, so a changed selection is refused.
+The canonical bootstrap package digest also binds the saved application pointer;
+uv's shared metadata-file links remain identity inputs, never executable authority.
+Its metadata inputs use the same bounded, stable, no-follow owned-file reads,
+without changing the canonical digest or allowing shared links for the entry point.
+Adoption uses the same owned software-prefix reader. No software permissions are
+changed. Service records, application pointers, data, workspace and ownership
+folders keep their strict readers; this exception does not apply to them.
+Retirement and rollback compare or restore the saved pointer and registration;
+rollback never starts the old program.
+
 For a recognized Linux script installation, an account-owned `~/.amplifier`
 folder writable by another account is a recoverable permission choice, not an
 ownership failure. Discovery remains read-only and binds the folder's device,
@@ -85,6 +104,14 @@ saved work/configuration and original service identity, acquires the existing
 repair/native writer/pointer locks, and replaces only the software binding and
 service registration. An uncertain manager result is observed, never repeated.
 
+Historical chats retain their original canonical workspace/session addresses even
+when a workspace folder has been removed. After revalidating the private saved
+snapshot, migration acquires Foundation's normal leases through `from_identity`
+with the original ownership and shared-home roots. It never recreates a workspace,
+skips a chat's lease or redirects its transfer fence to Setup's temporary home.
+An invalid/redirected address, live lease or transfer fence still refuses the
+change; rollback uses the same rule and never rewrites history.
+
 For a recognized idle script host, the explicit Update action records its pause
 intent and asks the original service's normal stop owner to shut it down. That
 owner fences host admission and preserves durable work. Setup checks the exact
@@ -110,7 +137,9 @@ These checks are not an atomic idle fence: work or intent that changes during
 shutdown refuses replacement. An early phase in the existing
 `consumer-adoption-operation.json` records the stop before its effect. Setup
 retains that program folder on failure, and reopening it observes the same
-operation before offering recovery. Recovery releases an early pause only after
+operation before offering recovery. A failure with a retained pause/adoption
+operation says Amplifier may be paused and points to recovery; it must not claim
+that nothing changed. Recovery releases an early pause only after
 the unchanged original is confirmed stopped; it never repeats stop or starts
 either host. Installation leaves the host stopped until the person chooses Start.
 

@@ -841,6 +841,10 @@ namespace UnifiedBootstrap {
                     }
                     catch(Exception) { Aftermath="Unfinished files remain in "+root+"."; }
                 }
+                else if(!Installed && File.Exists(Path.Combine(root,"consumer-adoption-operation.json"))) {
+                    Aftermath="Amplifier may now be paused. Setup kept your existing chats and settings in their original folders, "+
+                        "and kept the setup records. Reopen Setup and choose recovery before trying to install again.";
+                }
                 throw;
             }
             // Storage has released its pins. The verified archive is unpacked and

@@ -136,10 +136,30 @@ def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_
             "sharedConfig": shared_config, "schemaSha256": _hash(json.dumps(schema).encode())}
 
 
+def _retained_store(row, locations):
+    """Keep a revalidated historical address and its original ownership roots.
+
+    Call only after the private saved snapshot matches current state. Foundation
+    keeps the native home at construction; Setup's own temporary home is not the
+    retained conversation's transfer-fence owner. Restore it before any await.
+    """
+    from amplifier_foundation.session import SharedSessionStore
+    previous = os.environ.get("AMPLIFIER_HOME")
+    try:
+        os.environ["AMPLIFIER_HOME"] = str(locations["shared"])
+        return SharedSessionStore.from_identity({"version": 1, "workspace": row["workspace"],
+            "sessionId": row.get("runtimeSessionId") or row.get("nativeIdentity") or row["id"]},
+            root=locations["ownership"])
+    finally:
+        if previous is None:
+            os.environ.pop("AMPLIFIER_HOME", None)
+        else:
+            os.environ["AMPLIFIER_HOME"] = previous
+
+
 @contextmanager
 def _stopped(value):
     from .reset import repair_lock
-    from amplifier_foundation.session import SharedSessionStore
     root = Path(value["root"])
     validate_identity(root, value)
     locations = setup.paths(root, value)
@@ -153,8 +173,7 @@ def _stopped(value):
         # Detached writers hold the same native leases even after their host exits.
         for row in current["sessions"]:
             if row.get("workspace"):
-                store = SharedSessionStore(row["workspace"], row.get("runtimeSessionId")
-                    or row.get("nativeIdentity") or row["id"], root=locations["ownership"])
+                store = _retained_store(row, locations)
                 lease = store.acquire(app="amplifier-unified-setup")
                 held.callback(lease.release)
         yield home
@@ -176,7 +195,8 @@ async def prepare_existing(archive, destination, *, home, shared, ownership, wor
     path, original_service = services.registration(home)
     original_pointer = (home / "updates/application-active.json")
     saved_pointer = original_pointer.read_bytes() if original_pointer.exists() else None
-    owner = generations.bootstrap_identity(_directory(bootstrap))
+    from .consumer_setup_discovery import legacy_bootstrap_identity
+    owner = legacy_bootstrap_identity(bootstrap)
     if saved_pointer is not None and generations.active(home)["bootstrap"] != owner:
         raise ValueError("The retained generation belongs to a different launcher.")
     from .deployment import write_file
