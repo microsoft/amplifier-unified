@@ -22,6 +22,9 @@ import windows_consumer_release as native
 from build_consumer_candidate import retain_windows_producer_scripts
 REPORT = handoff.WINDOWS_SETUP_RECEIPT
 TARGET = 'windows-x86_64'
+# The maintained fixture permits 180 seconds to compile and 900 to exercise
+# the original archive. Leave time for its final digest and cleanup receipt.
+NATIVE_CHECK_TIMEOUT = 180 + 900 + 60
 
 
 def producer_identity(source, run_id, attempt):
@@ -48,9 +51,15 @@ def native_checks(archive, archive_sha256, work, output):
     subprocess.run([sys.executable, '-B', '-I', str(ROOT / 'tests/fixtures/windows_setup_native.py'),
                     '--root', str(work / 'native-checks'), '--receipt', str(receipt),
                     '--archive', str(archive), '--archive-sha256', archive_sha256],
-                   check=True, timeout=600)
+                   check=True, timeout=NATIVE_CHECK_TIMEOUT)
     result = handoff.load(receipt)
-    if result.get('schema') != 1 or result.get('ok') is not True:
+    native = result.get('native', {})
+    extracted = native.get('archive', {}).get('original', {})
+    if (result.get('schema') != 1 or result.get('ok') is not True
+            or result.get('originalArchive') != {'sha256': archive_sha256, 'bytes': archive.stat().st_size,
+                                                 'executed': False, 'unchanged': True}
+            or native.get('cleanup') is not True or extracted.get('cleanup') is not True
+            or extracted.get('executed') is not False):
         raise ValueError('Native Setup checks did not qualify the selected archive')
 
 

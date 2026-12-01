@@ -100,7 +100,7 @@ def trial(tmp_path, monkeypatch):
         calls.append(('native-checks', argv))
         assert argv[0:3] == [subject.sys.executable, '-B', '-I']
         assert Path(argv[3]) == ROOT / 'tests/fixtures/windows_setup_native.py'
-        assert check and timeout == 600
+        assert check and timeout == 180 + 900 + 60
         root = Path(argv[argv.index('--root') + 1])
         receipt = Path(argv[argv.index('--receipt') + 1])
         checked_archive = Path(argv[argv.index('--archive') + 1])
@@ -108,8 +108,18 @@ def trial(tmp_path, monkeypatch):
         assert receipt.name == 'native-checks.json' and receipt.parent.name == 'new-setup'
         assert checked_archive.read_bytes() == archive.read_bytes()
         assert argv[argv.index('--archive-sha256') + 1] == candidate['sha256']
+        value = {'schema': 1, 'ok': mode['value'] not in {'native-exit', 'native-proof'},
+                 'originalArchive': {'sha256': candidate['sha256'], 'bytes': checked_archive.stat().st_size,
+                                     'executed': False, 'unchanged': True},
+                 'native': {'cleanup': True, 'archive': {'original': {'cleanup': True, 'executed': False}}}}
+        if mode['value'] == 'native-other-archive': value['originalArchive']['sha256'] = 'e' * 64
+        elif mode['value'] == 'native-no-original': value.pop('originalArchive')
+        elif mode['value'] == 'native-original-changed': value['originalArchive']['unchanged'] = False
+        elif mode['value'] == 'native-cleanup': value['native']['cleanup'] = False
+        elif mode['value'] == 'native-original-cleanup': value['native']['archive']['original']['cleanup'] = False
+        elif mode['value'] == 'native-executed': value['native']['archive']['original']['executed'] = True
         if mode['value'] != 'native-missing':
-            receipt.write_text(json.dumps({'schema': 1, 'ok': mode['value'] not in {'native-exit', 'native-proof'}}))
+            receipt.write_text(json.dumps(value))
         if mode['value'] == 'native-exit':
             raise subprocess.CalledProcessError(1, argv)
         return SimpleNamespace(returncode=0)
@@ -181,7 +191,8 @@ def test_failed_scan_or_changed_payload_never_emits_success_receipt(trial, chang
         assert (trial.arguments['output'] / 'windows-setup' / 'windows-defender-scan.json').exists()
 
 
-@pytest.mark.parametrize('change', ['native-exit', 'native-proof', 'native-missing'])
+@pytest.mark.parametrize('change', ['native-exit', 'native-proof', 'native-missing', 'native-other-archive',
+    'native-no-original', 'native-original-changed', 'native-cleanup', 'native-original-cleanup', 'native-executed'])
 def test_failed_or_missing_native_archive_check_blocks_setup_compilation(trial, change):
     trial.mode['value'] = change
     with pytest.raises((ValueError, subprocess.CalledProcessError)):
@@ -213,6 +224,7 @@ def test_workflow_only_composes_setup_and_exports_its_finite_outputs():
     assert workflow['permissions'] == {'contents': 'read', 'actions': 'read'}
     job = workflow['jobs']['setup']
     assert job['runs-on'] == 'windows-2025'
+    assert job['timeout-minutes'] * 60 >= subject.NATIVE_CHECK_TIMEOUT + 30 + 120 + 180 + 120 + 3 * 600 + 2 * 30
     commands = '\n'.join(step.get('run', '') for step in job['steps'])
     assert 'build_windows_setup_candidate.py' in commands
     assert 'build_consumer_candidate.py' not in commands and 'publish' not in commands

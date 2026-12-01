@@ -43,7 +43,10 @@ permissions:
 jobs:
   setup:
     runs-on: windows-2025
-    timeout-minutes: 15
+    # Outer ceiling covers native compile/extraction (19m), package probes and
+    # compilation (7.5m), three bounded Defender scans (31m), and input/upload IO.
+    # These are failure bounds, not delays or extra acceptance phases.
+    timeout-minutes: 65
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUTF8: '1'
