@@ -720,7 +720,7 @@ GitHub's required **Fast release checks** runs on every PR. Its **Python release
 checks** and **Frontend release checks** jobs run concurrently in separate
 checkouts on the same CI image. The required aggregate runs after both and fails
 unless both succeeded, including when a dependency was skipped or cancelled.
-The Python job keeps the release/handoff and access checks; the frontend job
+The Python job keeps the release/handoff, script-installer and access checks; the frontend job
 keeps both unit suites, a fresh build and committed-asset verification. Only the existing
 release-only comparison can select the small identity/notes and asset/build smoke:
 it must prove all three application versions agree and no dependency, build
