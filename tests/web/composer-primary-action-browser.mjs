@@ -56,11 +56,13 @@ try{
  await primary.click();await matches('Start voice call','call.start','audio-lines');
  await page.evaluate(()=>{window.delayMicrophone=false;window.releaseMicrophone()});
  await primary.click();await matches('End voice call','call.end','x');
- await page.getByRole('button',{name:'Chat',exact:true}).click();
- await page.getByRole('button',{name:'Advanced',exact:true}).click();
- await page.getByRole('button',{name:/^Computer access/}).click();
- await expect(page.getByRole('button',{name:'Choose screen source',exact:true})).toBeVisible();
- await page.getByRole('button',{name:'Close panel',exact:true}).click();
+ // Screen sharing during a call is offered by the computer chooser beside
+ // the message box; the chat's Advanced page no longer has Computer access.
+ await page.locator('.a-composer').getByRole('button',{name:'Computer',exact:true}).click();
+ const chooser=page.getByRole('dialog',{name:'Where should I work?',exact:true});
+ await expect(chooser.getByRole('button',{name:'Share screen — view only',exact:true})).toBeVisible();
+ await chooser.getByRole('button',{name:'Close computer chooser',exact:true}).click();
+ await expect(chooser).toHaveCount(0);
  const sid=await page.evaluate(()=>window.amplifier.getState().selectedSessionId);
  const activity=async(status,workers=[])=>{assert.equal((await page.request.post(url+'/fixture/activity',{data:{sessionId:sid,status,workers}})).status(),200)};
  const ends=calls.filter(row=>row.action==='call.end').length;
