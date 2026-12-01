@@ -229,11 +229,20 @@ completed upload can be reused without overwriting it. The older online Windows
 preview installer must not occupy the complete installer's asset name.
 
 After verifying the published application or platform, the same publisher appends
-its unique availability advertisement to the complete bridge release. Existing
-bridge assets and checksums remain unchanged. Advertisements identify immutable
+its unique availability advertisement to the complete bridge release. The
+bridge's original assets and checksums remain unchanged. Advertisements identify immutable
 version-release records; they do not supply installation authority or replace the
 original package checks. A target uploaded without its advertisement is not yet
 discoverable. Retry inspects and reuses identical bytes without replacing them.
+
+An advertisement is a discovery entry, not a record. A reader selects only the
+highest advertised version for its own target, so the publisher removes
+superseded advertisements after it confirms the new one. It keeps the newest 20
+versions of each target, also for a target whose newest version is old. It never
+removes an original bridge asset or a file of a version release: the delivery
+records there stay the immutable evidence. A removal that fails leaves a
+harmless extra entry; the publisher reports it, and the next publication tries
+again.
 
 Discovery pages only these bridge assets, within a fixed metadata budget, and
 checks the advertised asset inventory as well as each readiness record. It does
@@ -243,6 +252,8 @@ remains pending. A ready different platform
 does not make this installation eligible, and an older candidate cannot downgrade
 the installed version. If discovery cannot establish a result within its bounded
 window, it reports an incomplete check rather than claiming the installation is
-current. Publication checks catalogue capacity before adding an advertisement;
-renew the complete bridge before that budget is exhausted. Source acceptance,
+current. Publication checks catalogue capacity before adding an advertisement.
+Removing superseded advertisements keeps the catalogue far below that budget.
+If it fills anyway, publication stops before any effect; renew the complete
+bridge then. Source acceptance,
 platform publication and actual installed adoption remain separate evidence.

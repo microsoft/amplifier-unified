@@ -532,3 +532,28 @@ async def test_advertisement_requires_the_actual_ready_record_to_be_published(ch
     channel.newer['assets'][:]=[row for row in channel.newer['assets'] if row['name']!=missing]
     with pytest.raises(ValueError):
         await updates.available_release(channel.read,channel.legacy,'windows-x86_64')
+
+
+@pytest.mark.parametrize('target',[None,'windows-x86_64','darwin-aarch64','linux-x86_64'])
+async def test_reader_selects_the_same_release_after_the_publisher_prunes_the_catalogue(channel,target):
+    import sys
+    sys.path.insert(0,str(Path(__file__).parents[1]/'scripts'))
+    import platform_release as publisher
+    for patch in range(1,31):                                       # thirty later application releases
+        version=f'3.0.{patch}';channel.application(version,f'{patch:040x}')
+        if patch in (2,9,10):channel.target(version,'windows-x86_64',independent=True)
+        if patch==4:channel.target(version,'darwin-aarch64',independent=True)
+    before=await updates.available_release(channel.read,channel.legacy,target)
+    gone=set(publisher.superseded_advertisements(channel.legacy['assets']))
+    # 31 application entries: the oldest eleven go. A platform keeps its newest entry, however old.
+    assert gone=={readiness.advertisement_name(version,'application')
+                  for version in ['2.0.0',*[f'3.0.{patch}' for patch in range(1,11)]]}
+    channel.legacy['assets'][:]=[row for row in channel.legacy['assets'] if row['name'] not in gone]
+    for name in gone:del channel.files[f'{updates.artifacts.SOURCE}/releases/download/v1.2.3/{name}']
+    channel.calls.clear()
+    after=await updates.available_release(channel.read,channel.legacy,target)
+    assert after==before
+    # A platform's version can be one whose application entry is gone: 3.0.10 and 3.0.4 here.
+    expected={None:'3.0.30','windows-x86_64':'3.0.10','darwin-aarch64':'3.0.4','linux-x86_64':'1.2.3'}[target]
+    assert after[0]['tag_name']=='v'+expected
+    assert not any(name in call for call in channel.calls for name in gone)

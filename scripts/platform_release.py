@@ -52,8 +52,10 @@ def publish(root, repository, tag, revision, dist, *, owner):
     """Append one verified platform; the ready record is uploaded last.
 
     The ordinary workflow concurrency owner serializes this with base publishing.
-    A retry observes all existing bytes before adding anything. Names are never
-    deleted, overwritten or reused for different bytes, including after failure.
+    A retry observes all existing bytes before adding anything. Names on a
+    version release are never deleted, overwritten or reused for different
+    bytes, including after failure. The one removal is a superseded discovery
+    advertisement on the bridge: see prune_advertisements.
     """
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository) or not re.fullmatch(r'[a-f0-9]{40}', revision):
         raise ValueError('Invalid platform publication identity')
@@ -126,9 +128,10 @@ def publish(root, repository, tag, revision, dist, *, owner):
             if path.name not in existing:
                 raise ValueError('Platform upload outcome is not confirmed; inspect before retry')
             matches(path, existing[path.name])
-    advertise(root, repository, tag, revision, dist, owner=owner, paths=[application, *paths])
+    removed = advertise(root, repository, tag, revision, dist, owner=owner, paths=[application, *paths])
     return {'published': True, 'tag': tag, 'source': revision,
-            'readiness': [p.name for p in markers], 'existingAssetsUnchanged': True}
+            'readiness': [p.name for p in markers], 'existingAssetsUnchanged': True,
+            'supersededAdvertisementsRemoved': removed}
 
 
 BRIDGE = availability.BRIDGE
@@ -283,3 +286,49 @@ def advertise(root, repository, tag, revision, dist, *, owner, paths):
         if path.name not in observed:
             raise ValueError('Availability upload outcome is uncertain; inspect before retry')
         matching_asset(repository, 'v' + bridge['version'], path, observed[path.name], owner=owner)
+    # Only after every new advertisement is confirmed public.
+    return prune_advertisements(repository, bridge, list(observed.values()), owner=owner)
+
+
+# A reader selects only the highest advertised version for its own target
+# (consumer_updates.available_release), from a listing up to four hours old.
+# Twenty versions is far more than that window has ever held.
+RETAINED_ADVERTISEMENTS = 20
+
+
+def superseded_advertisements(assets, keep=RETAINED_ADVERTISEMENTS):
+    """Advertisement names that no reader selects any more, for each target.
+
+    The newest `keep` versions of every target stay, also a target whose newest
+    version is old. A name that is not an advertisement is never returned.
+    """
+    if type(keep) is not int or keep < 1:
+        raise ValueError('At least the newest advertisement of each target stays')
+    targets = {}
+    for asset in assets:
+        match = availability.ADVERTISEMENT.fullmatch(asset['name'])
+        if match:
+            targets.setdefault(match[2], []).append((tuple(map(int, match[1].split('.'))), asset['name']))
+    return sorted(name for rows in targets.values() for _, name in sorted(rows)[:-keep])
+
+
+def prune_advertisements(repository, bridge, assets, *, owner, keep=RETAINED_ADVERTISEMENTS):
+    """Remove superseded advertisements so the bounded catalogue does not fill.
+
+    An advertisement is a discovery entry. The immutable records are the
+    delivery files on each version release, and this never touches them or an
+    original bridge asset. A removal that fails leaves a harmless extra entry:
+    report it and go on, because the release is already public and advertised.
+    The capacity check before publication still stops a catalogue that fills.
+    """
+    removed = []
+    for name in superseded_advertisements(assets, keep):
+        try:
+            owner.run('gh', 'release', 'delete-asset', 'v' + bridge['version'], name,
+                      '--repo', repository, '--yes')
+        except Exception as error:  # Housekeeping must not fail a confirmed publication.
+            print(f'Superseded availability advertisement was not removed: {name} ({type(error).__name__})',
+                  file=sys.stderr)
+        else:
+            removed.append(name)
+    return removed

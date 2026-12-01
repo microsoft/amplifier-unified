@@ -201,8 +201,9 @@ unique availability advertisement to the complete bridge. Updated readers use
 that bounded catalogue to select ready deliveries for their own installation;
 they do not scan the project's historical releases or assume their list order.
 Interrupted publication remains unavailable until its matching assets, readiness
-record and discovery advertisement are complete. Existing bridge assets and
-checksums are preserved.
+record and discovery advertisement are complete. The bridge's original assets
+and checksums are preserved. The publisher removes superseded advertisements,
+which no reader selects, so the catalogue stays within its bound.
 
 This transition is implemented by the existing release and update owners, with no
 additional channel service or installation registry. The

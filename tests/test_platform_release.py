@@ -60,6 +60,12 @@ def channel(tmp_path):
             destination[path.name]=path.read_bytes()
             if fail[0]==path.name:raise RuntimeError('Unknown transport outcome after saved upload')
             return ''
+        if args[:3] == ('gh','release','delete-asset'):
+            # Only a superseded advertisement on the bridge, by its exact name.
+            assert args[3]=='v1.0.0' and args[5:]==('--repo','example/app','--yes')
+            assert platform.availability.ADVERTISEMENT.fullmatch(args[4]) and args[4] in old
+            if fail[0]==args[4]:raise ValueError('Release command failed: gh release')
+            del old[args[4]];return ''
         pytest.fail('Unexpected publisher operation: '+str(args[:3]))
     owner=SimpleNamespace(run=run,version_at=lambda root:version,verify_dist=lambda *a:None,
                           complete_host_assets=lambda *a:paths)
@@ -305,3 +311,75 @@ def test_github_immutable_release_refuses_before_any_upload(channel,locked):
     c.owner.run=run
     with pytest.raises(ValueError,match='locked'):publish(c)
     assert not any(call[:3]==('gh','release','upload') for call in c.calls)
+
+
+def advertised(c,target,versions):
+    names=[platform.availability.advertisement_name(version,target) for version in versions]
+    for name in names:c.old[name]=b'earlier advertisement'
+    return names
+
+
+def test_superseded_advertisements_leave_the_bridge_only_after_the_new_one_is_confirmed(channel):
+    c=channel;c.target('darwin-aarch64')
+    originals=dict(c.old)
+    app=advertised(c,'application',[f'1.0.{n}' for n in range(1,31)])      # 30 earlier and this release
+    mac=advertised(c,'darwin-aarch64',[f'1.{n}.0' for n in range(1,26)])   # 25 earlier and this release
+    win=advertised(c,'windows-x86_64',['1.0.1','1.0.2','1.0.3'])           # a target that is behind keeps all
+    result=publish(c)
+    assert platform.RETAINED_ADVERTISEMENTS==20
+    # Versions are numbers: 1.0.9 is older than 1.0.10, so the oldest eleven and six go.
+    gone=sorted(app[:11]+mac[:6])
+    assert result['supersededAdvertisementsRemoved']==gone and not set(gone)&set(c.old)
+    current=[platform.availability.advertisement_name('2.0.0',target) for target in ('application','darwin-aarch64')]
+    assert set(app[11:]+mac[6:]+win+current)<=set(c.old)
+    # No original bridge asset is removed or changed, and nothing leaves the version release.
+    assert all(c.old[name]==raw for name,raw in originals.items())
+    removals=[call for call in c.calls if call[:3]==('gh','release','delete-asset')]
+    assert [call[4] for call in removals]==gone
+    uploads=[index for index,call in enumerate(c.calls) if call[:3]==('gh','release','upload')]
+    assert c.calls.index(removals[0])>max(uploads)
+    assert not any(call[:3] in {('gh','release','edit'),('gh','release','delete')} for call in c.calls)
+    assert result['existingAssetsUnchanged'] is True
+
+
+def test_a_removal_that_fails_is_reported_and_does_not_fail_the_confirmed_publication(channel,capsys):
+    c=channel;c.target('darwin-aarch64')
+    app=advertised(c,'application',[f'1.0.{n}' for n in range(1,22)])      # with this release, two are superseded
+    c.fail[0]=app[0]
+    result=publish(c)
+    assert result['published'] is True and result['supersededAdvertisementsRemoved']==[app[1]]
+    assert app[0] in c.old and app[1] not in c.old
+    assert 'was not removed: '+app[0] in capsys.readouterr().err
+    # The next publication of the same bytes uploads nothing and tries the removal again.
+    c.fail[0]=None;c.calls.clear()
+    assert publish(c)['supersededAdvertisementsRemoved']==[app[0]]
+    assert not any(call[:3]==('gh','release','upload') for call in c.calls)
+
+
+def test_a_catalogue_within_the_retained_window_is_left_alone(channel):
+    c=channel;c.target('darwin-aarch64')
+    advertised(c,'application',[f'1.0.{n}' for n in range(1,20)])          # 19 earlier and this release: all stay
+    saved=set(c.old)
+    assert publish(c)['supersededAdvertisementsRemoved']==[]
+    assert saved<set(c.old)
+    assert not any(call[:3]==('gh','release','delete-asset') for call in c.calls)
+
+
+@pytest.mark.parametrize('keep',[1,2,20])
+def test_the_newest_advertisement_of_every_target_always_stays(keep):
+    name=platform.availability.advertisement_name
+    # Oldest first for each target, in number order (lexical order would differ).
+    rows={'application':['1.0.9','1.0.10','1.2.0','1.10.0'],'linux-x86_64':['1.0.2'],'windows-x86_64':['1.0.3','1.0.4']}
+    other=['platform-bridge.json','SHA256SUMS','availability-v1.0.0.json','availability-v2-application.json',
+           'amplifier-unified-1.0.0-linux-x86_64.zip','availability-v1.0.0-application.json.txt']
+    assets=[{'name':name(version,target)} for target,versions in rows.items() for version in reversed(versions)]
+    gone=platform.superseded_advertisements(assets+[{'name':value} for value in other],keep)
+    assert gone==sorted(name(version,target) for target,versions in rows.items() for version in versions[:-keep])
+    assert not any(name(versions[-1],target) in gone for target,versions in rows.items())
+    assert not set(gone)&set(other)
+
+
+@pytest.mark.parametrize('keep',[0,-1,None,True,'20',1.0])
+def test_retention_cannot_be_set_to_remove_the_newest_advertisement(keep):
+    with pytest.raises(ValueError,match='newest advertisement'):
+        platform.superseded_advertisements([],keep)
