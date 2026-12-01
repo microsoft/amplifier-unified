@@ -115,15 +115,19 @@ curl --proto '=https' --tlsv1.2 -fsSL \
    -o "$repair_dir/reset.py" &&
 curl --proto '=https' --tlsv1.2 -fsSL \
   https://raw.githubusercontent.com/microsoft/amplifier-unified/main/amplifier_web/reset_retention.py \
-  -o "$repair_dir/reset_retention.py" && python3 "$repair_dir/reset.py"
+  -o "$repair_dir/reset_retention.py" &&
+curl --proto '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/microsoft/amplifier-unified/main/amplifier_web/app_optional_features.py \
+  -o "$repair_dir/app_optional_features.py" && python3 "$repair_dir/reset.py"
 ```
 
 Use Python 3.10+ for this recovery script. uv obtains Python 3.13 for the new app.
-The script and its sibling retention policy use only the standard library, with
-the same options and safeguards as the installed command. Keep both files from
-the same reviewed revision together; no ordinary app dependencies are imported
-into the emergency script. Saved-plan conversion runs only in the freshly
-verified installation's isolated interpreter.
+The script and the two files beside it use only the standard library, with
+the same options and safeguards as the installed command. The script needs both
+of those files: without one of them it stops at once and changes nothing. Keep
+all three files from the same reviewed revision together; no ordinary app
+dependencies are imported into the emergency script. Saved-plan conversion runs
+only in the freshly verified installation's isolated interpreter.
 
 ### Public downloads on a device with restricted GitHub sign-in
 

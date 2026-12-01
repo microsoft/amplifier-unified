@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -311,6 +312,28 @@ def test_retention_and_repair_locks_reject_substitutions(tmp_path, kind):
     assert target.read_text() == "private target"
 
 
+def emergency_commands():
+    """The commands that docs/RESET.md gives a person whose launcher is broken."""
+    guide = (Path(__file__).parents[1] / "docs/RESET.md").read_text(encoding="utf-8")
+    section = guide.split("\n## If the launcher itself is broken\n", 1)[1]
+    return section.split("\n```sh\n", 1)[1].split("\n```\n", 1)[0]
+
+
+# Stand-in for the download in those commands: the same path in this source tree.
+CURL = """#!/bin/sh
+main=https://raw.githubusercontent.com/microsoft/amplifier-unified/main/
+for argument in "$@"; do
+  case "$previous:$argument" in
+    -o:*) target="$argument";;
+    *:"$main"*) source="$SOURCE_TREE/${argument#"$main"}";;
+  esac
+  previous="$argument"
+done
+exec cp "$source" "$target"
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the guide's commands are for a POSIX shell")
 def test_emergency_script_isolated_actual_external_cleanup(tmp_path):
     home, tool = tmp_path / "data", tmp_path / "tools"
     tool.mkdir()
@@ -319,18 +342,33 @@ def test_emergency_script_isolated_actual_external_cleanup(tmp_path):
         previous = members(owner, old)
         latest = completed(owner)
         current = members(owner, latest)
-    # No normal app package in this directory; -I -S also ignores site/PYTHONPATH.
-    emergency = tmp_path / "emergency"
-    emergency.mkdir()
-    for name in ("reset.py", "reset_retention.py"):
-        shutil.copy2(Path(reset.__file__).with_name(name), emergency / name)
-    result = subprocess.run([sys.executable, "-I", "-S", str(emergency / "reset.py"),
-                             "--data-dir", str(home), "--cleanup-only"],
-                            capture_output=True, text=True)
+    # Run the guide's own commands, so that the guide and the script cannot name
+    # different files. Two programs are stand-ins. curl copies each named file
+    # from this source tree and not from the public main branch. python3 is this
+    # interpreter with -I -S, which ignores site-packages and PYTHONPATH: the
+    # download folder holds no normal app package.
+    commands = emergency_commands()
+    assert commands.endswith('python3 "$repair_dir/reset.py"')
+    programs, downloads = tmp_path / "programs", tmp_path / "downloads"
+    programs.mkdir()
+    downloads.mkdir()
+    (programs / "curl").write_text(CURL)
+    (programs / "python3").write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -S "$@"\n')
+    for program in programs.iterdir():
+        program.chmod(0o755)
+    # The guide lets a person append options to its last command.
+    result = subprocess.run(["sh", "-c", commands + ' --data-dir "$1" --cleanup-only', "sh", str(home)],
+                            capture_output=True, text=True,
+                            env={**os.environ, "PATH": f"{programs}{os.pathsep}{os.environ['PATH']}",
+                                 "TMPDIR": str(downloads),
+                                 "SOURCE_TREE": str(Path(reset.__file__).parents[1])})
     assert result.returncode == 0, result.stdout + result.stderr
     assert '"cleanupComplete": true' in result.stdout
     assert not any(path.exists() for path in previous)
     assert all((path / "sentinel").read_text() == latest for path in current)
+    emergency, = (path.parent for path in downloads.glob("*/reset.py"))
+    assert all(path.read_bytes() == Path(reset.__file__).with_name(path.name).read_bytes()
+               for path in emergency.glob("*.py"))
 
 
 @pytest.mark.parametrize("state", [[], {"operations": []}, {"operations": {"a": []}}])
