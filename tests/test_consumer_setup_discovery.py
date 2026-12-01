@@ -223,3 +223,89 @@ def test_native_discovery_wire_examples(account, script, installed, tmp_path):
     assert consumer["root"] == str(installed.root) != str(script.destination)
     (tmp_path / "discovery-wire-examples.json").write_text(json.dumps({
         "discover-fresh": fresh, "discover-script": legacy, "discover-consumer": consumer}, indent=2))
+
+
+def test_owned_group_writable_shared_home_is_discovered_without_permission_effects(script, monkeypatch):
+    shared = script.paths["shared"]
+    shared.chmod(0o775)
+    kept = shared / "settings.yaml"
+    write(kept, "existing connection and settings")
+    before = shared.stat()
+    monkeypatch.setattr(os, "fchmod", lambda *args: pytest.fail("Discovery changed permissions"))
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "script", found
+    assert found["sharedFolderPrivacy"]["path"] == str(shared)
+    assert found["sharedFolderPrivacy"]["mode"] == "0o775"
+    assert set(found["selection"]) == {"schemaVersion", "identity"}
+    with pytest.raises(ValueError, match="Confirm making"):
+        discovery.resolve(found["selection"], script.destination)
+    assert discovery.resolve(found["selection"], script.destination, allow_private_folder=True)["shared"] == shared
+    assert shared.stat().st_ino == before.st_ino and shared.stat().st_mode == before.st_mode
+    assert kept.read_text() == "existing connection and settings"
+    assert not script.destination.exists()
+
+
+@pytest.mark.parametrize("change", ["service", "service-state", "shared-inode", "shared-mode", "service-during-revalidation"])
+def test_permission_recovery_rechecks_the_original_service_and_folder(script, monkeypatch, change):
+    from amplifier_web import consumer_setup_permissions as permissions
+    shared = script.paths["shared"]
+    shared.chmod(0o775)
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "script", found
+
+    def change_service():
+        write(script.service, script.service.read_text().replace("RestartSec=5", "RestartSec=8"))
+
+    if change == "service":
+        change_service()
+    elif change == "service-state":
+        monkeypatch.setattr(discovery, "_manager", lambda _: "absent")
+    elif change == "shared-inode":
+        shared.rename(shared.with_name("previous-shared"))
+        shared.mkdir(mode=0o700)
+        shared.chmod(0o775)
+    elif change == "shared-mode":
+        shared.chmod(0o770)
+    else:
+        original = permissions.make_private
+
+        def raced(path, expected, revalidate):
+            def check():
+                change_service()
+                revalidate()
+            return original(path, expected, check)
+
+        monkeypatch.setattr(permissions, "make_private", raced)
+    monkeypatch.setattr(os, "fchmod", lambda *args: pytest.fail("Changed selection reached permission effect"))
+    with pytest.raises(ValueError, match="changed"):
+        discovery.make_shared_private(found["selection"], script.destination)
+    assert shared.stat().st_mode & 0o777 == (0o770 if change == "shared-mode" else 0o775)
+    assert not script.destination.exists()
+
+
+def test_confirmed_privacy_change_requires_new_strict_discovery_selection(script):
+    shared = script.paths["shared"]
+    shared.chmod(0o775)
+    before = discovery.discover(script.destination)
+    proof = discovery.make_shared_private(before["selection"], script.destination)
+    assert proof["path"] == str(shared)
+    assert proof["before"]["st_ino"] == proof["after"]["st_ino"]
+    assert proof["before"]["st_mode"] & 0o777 == 0o775
+    assert proof["after"]["st_mode"] & 0o777 == 0o700
+    after = discovery.discover(script.destination)
+    assert after["kind"] == "script" and "sharedFolderPrivacy" not in after
+    assert after["selection"] != before["selection"]
+    with pytest.raises(ValueError, match="changed"):
+        discovery.resolve(before["selection"], script.destination)
+    assert discovery.resolve(after["selection"], script.destination)["shared"] == shared
+
+
+def test_macos_does_not_offer_linux_permission_recovery(script, monkeypatch):
+    script.paths["shared"].chmod(0o775)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    write(services.launchd_path(), agent(script.command, script.paths["home"],
+                                       script.paths["workspace"], script.paths["ownership"]))
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "blocked" and found["selection"] is None
+    assert "sharedFolderPrivacy" not in found
+    assert script.paths["shared"].stat().st_mode & 0o777 == 0o775

@@ -320,3 +320,66 @@ def test_retained_http_entry_opens_only_ready_local_address_without_trust_steps(
     assert not (tmp_path / "installed").exists() and not (tmp_path / "existing").exists()
     text = capsys.readouterr().out
     assert "certificate" not in text and "trust" not in text and "Secure address" not in text
+
+
+@pytest.mark.parametrize("answer", ["noninteractive", "no", "yes"])
+@pytest.mark.parametrize("adopt_existing", [False, True])
+def test_shared_privacy_and_migration_have_one_explicit_combined_confirmation(
+        flow, monkeypatch, capsys, answer, adopt_existing):
+    privacy = {"path": str(flow.destination.parent / ".amplifier"), "mode": "0o775"}
+    witness = {"identity": "selected-original-service-and-folder"}
+    flow.responses["discover"].update(kind="script", selection=witness, sharedFolderPrivacy=privacy)
+    flow.args.adopt_existing = adopt_existing
+    monkeypatch.setattr(setup["sys"].stdin, "isatty", lambda: answer != "noninteractive")
+    prompts = []
+
+    def confirm(prompt):
+        prompts.append(prompt)
+        return answer
+
+    monkeypatch.setitem(setup["perform_setup"].__globals__, "input", confirm)
+    result = flow.run()
+    assert len(prompts) == (0 if answer == "noninteractive" else 1)
+    assert [request["action"] for request in flow.requests] == (
+        ["discover", "prepare", "activate"] if answer == "yes" else ["discover"])
+    if answer == "yes":
+        assert flow.requests[1]["makeSharedPrivate"] is True
+        assert flow.requests[1]["selection"] is witness
+        assert "startup" not in flow.requests[1] and "port" not in flow.requests[1]
+    else:
+        assert result["ok"] is False and result["status"] == "waiting"
+        if answer == "noninteractive":
+            assert "--adopt-existing --make-shared-private" in result["message"]
+    text = capsys.readouterr().out
+    assert privacy["path"] in text
+    assert "ownership" in text and "chats" in text and "settings" in text
+    assert not flow.destination.parent.exists()
+
+
+def test_explicit_private_adoption_flags_need_no_second_prompt(flow, monkeypatch):
+    flow.responses["discover"].update(kind="script", selection={"identity": "owned"},
+        sharedFolderPrivacy={"path": str(flow.destination.parent / ".amplifier"), "mode": "0o775"})
+    flow.args.adopt_existing = flow.args.make_shared_private = True
+    monkeypatch.setattr(setup["sys"].stdin, "isatty", lambda: False)
+    monkeypatch.setitem(setup["perform_setup"].__globals__, "input", lambda *a: pytest.fail("Explicit consent prompted again"))
+    assert flow.run() is flow.responses["activate"]
+    assert [item["action"] for item in flow.requests] == ["discover", "prepare", "activate"]
+    assert flow.requests[1]["makeSharedPrivate"] is True
+
+
+def test_permission_flag_without_adoption_refuses_before_loading_or_creating_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup["os"], "getuid", lambda: 1000, raising=False)
+    with pytest.raises(ValueError, match="with --adopt-existing"):
+        setup["main"](["--make-shared-private", "--destination", str(tmp_path / "new")])
+    assert not list(tmp_path.iterdir())
+
+
+def test_reopened_unknown_permission_operation_is_only_observed_even_with_new_consent(flow, monkeypatch):
+    flow.args.adopt_existing = flow.args.make_shared_private = True
+    flow.args.continue_setup = True
+    flow.responses["discover"].update(kind="script", operation=flow.operation, status="unknown",
+        sharedFolderPrivacy={"path": str(flow.destination.parent / ".amplifier"), "status": "unknown"})
+    monkeypatch.setitem(setup["perform_setup"].__globals__, "input", lambda *a: pytest.fail("Unknown operation prompted for a replay"))
+    assert flow.run() is flow.responses["observe"]
+    assert [item["action"] for item in flow.requests] == ["discover", "observe"]
+    assert not flow.destination.parent.exists()

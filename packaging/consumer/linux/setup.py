@@ -164,7 +164,19 @@ def perform_setup(python, base, selected, args, destination):
     if kind == "fresh" and args.adopt_existing:
         return {**discovered, "ok": False, "status": "waiting",
                 "message": "No existing installation was found. Run without --adopt-existing to create one."}
-    if kind == "script" and not args.adopt_existing:
+    privacy = discovered.get("sharedFolderPrivacy")
+    private_confirmed = getattr(args, "make_shared_private", False)
+    if privacy and not private_confirmed:
+        print("Setup found your existing Amplifier installation and will update it, keeping its chats, settings and address.")
+        print("The Amplifier folder " + privacy["path"] + " currently lets other accounts change its contents.")
+        print("Setup can make only this folder private to your account. Its files and ownership will stay unchanged.")
+        if not sys.stdin.isatty():
+            return {**discovered, "ok": False, "status": "waiting",
+                    "message": "Run with --adopt-existing --make-shared-private to confirm this permission change and installation."}
+        private_confirmed = input("Make this Amplifier folder private and continue? [y/N] ").strip().lower() in {"y", "yes"}
+        if not private_confirmed:
+            return {**discovered, "ok": False, "status": "waiting", "message": "Setup was cancelled. Your permissions and files were kept."}
+    if kind == "script" and not args.adopt_existing and not (privacy and private_confirmed):
         print("An existing Amplifier installation was found at " + str(discovered.get("home", destination)) + ".")
         print("Setup will keep its conversations, settings, workspace and address.")
         if not sys.stdin.isatty():
@@ -176,6 +188,8 @@ def perform_setup(python, base, selected, args, destination):
                "destination": str(destination), "delivery": selected["delivery"],
                "revision": selected["revision"], "version": selected["version"],
                "target": selected["target"], "selection": discovered.get("selection")}
+    if privacy and private_confirmed:
+        request["makeSharedPrivate"] = True
     if args.foreground or args.no_start:
         request["startup"] = False
     elif kind == "fresh":
@@ -199,6 +213,7 @@ def main(argv=None):
     parser.add_argument("--no-start", action="store_true", help="Install only; do not start a service or host")
     parser.add_argument("--no-open", action="store_true", help="Do not open the browser")
     parser.add_argument("--adopt-existing", action="store_true", help="Keep and adopt the detected script installation without another prompt")
+    parser.add_argument("--make-shared-private", action="store_true", help="Confirm making the recognized Amplifier shared folder private; contents and ownership stay unchanged")
     parser.add_argument("--continue-setup", action="store_true", help="Continue an earlier setup that is confirmed ready to continue")
     parser.add_argument("--windows-sign-in", action="store_true",
                         help="In WSL, keep this host available after Windows sign-in; not before sign-in")
@@ -209,6 +224,8 @@ def main(argv=None):
         raise ValueError("Run the Linux installer as your regular account, without sudo")
     if args.foreground and args.no_start:
         raise ValueError("Choose either foreground operation or installation without starting")
+    if args.make_shared_private and not args.adopt_existing:
+        raise ValueError("Use --make-shared-private with --adopt-existing to confirm updating this installation")
     if args.windows_sign_in and (args.foreground or args.no_start or not os.environ.get("WSL_DISTRO_NAME")):
         raise ValueError("Windows sign-in startup requires WSL background operation, not foreground or no-start")
     if args.port is not None and not 1 <= args.port <= 65535:

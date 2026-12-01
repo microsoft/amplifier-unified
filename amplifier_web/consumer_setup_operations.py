@@ -96,10 +96,13 @@ async def prepare(value):
     from . import consumer_adoption as adoption, consumer_setup_discovery as discovery
     from .consumer_setup import request as payload_request
     allowed = {"schemaVersion", "action", "archive", "destination", "delivery", "revision",
-               "version", "target", "selection", "startup", "port"}
+               "version", "target", "selection", "startup", "port", "makeSharedPrivate"}
     if set(value) - allowed or "selection" not in value:
         raise ValueError("Choose the installation that Setup found before continuing.")
-    payload = payload_request({k: v for k, v in value.items() if k not in {"action", "selection"}})
+    if "makeSharedPrivate" in value and type(value["makeSharedPrivate"]) is not bool:
+        raise ValueError("The folder privacy choice must be true or false.")
+    payload = payload_request({k: v for k, v in value.items()
+                               if k not in {"action", "selection", "makeSharedPrivate"}})
     root = installation._root(payload["destination"])
     fingerprint = _fingerprint(value)
     if os.path.lexists(root / RECORD):
@@ -112,7 +115,13 @@ async def prepare(value):
         raise ValueError(found.get("message") or "Use this installation's normal updater.")
     if found.get("selection") != value["selection"]:
         raise ValueError("The installation changed. Check it again before continuing.")
-    locations = discovery.resolve(value["selection"], root) if found["kind"] == "script" else None
+    privacy = found.get("sharedFolderPrivacy")
+    if privacy and value.get("makeSharedPrivate") is not True:
+        raise ValueError("Confirm making this Amplifier folder private before continuing. Its files were kept.")
+    if value.get("makeSharedPrivate") is True and not privacy:
+        raise ValueError("The folder privacy choice no longer matches this installation. Check it again.")
+    locations = (discovery.resolve(value["selection"], root, allow_private_folder=True) if privacy
+                 else discovery.resolve(value["selection"], root) if found["kind"] == "script" else None)
     if locations and "port" in value:
         raise ValueError("Keep the existing installation's address and port when updating it.")
     # Reserve the software folder with the same identity prepare validates.
@@ -134,7 +143,18 @@ async def prepare(value):
             if locations else None)
     installation._write(root / installation.RECORD, {**identity, "phase": "preparing"})
     with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
+        securing = False
         try:
+            if privacy:
+                saved.update(phase="securing-shared-folder",
+                             sharedFolderPrivacy={"status": "started", "path": privacy["path"]},
+                             message="Making your Amplifier folder private.")
+                _save(root, saved)
+                securing = True
+                proof = discovery.make_shared_private(value["selection"], root)
+                saved.update(phase="preparing", sharedFolderPrivacy={"status": "completed", **proof})
+                _save(root, saved)
+                securing = False
             options = {k: payload[k] for k in ("delivery", "revision", "version", "target")}
             if locations:
                 result = await adoption.prepare_existing(payload["archive"], root,
@@ -146,7 +166,9 @@ async def prepare(value):
             saved.update({k: result[k] for k in ("home", "launcher", "network")})
             saved.update(phase="prepared", message="Amplifier is ready to finish setup.")
         except Exception as error:
-            saved.update(phase="failed", message=str(error))
+            if securing:
+                saved["sharedFolderPrivacy"]["status"] = "unknown"
+            saved.update(phase="unknown" if securing else "failed", message=str(error))
         _save(root, saved)
     return _result(saved)
 
@@ -209,7 +231,8 @@ async def observe(operation):
     from . import consumer_adoption as adoption
     from .consumer_setup import _observe
     root, saved = _handle(operation)
-    if saved["phase"] in {"preparing", "stopping", "activating", "starting"}:
+    if (saved["phase"] in {"preparing", "stopping", "activating", "starting", "securing-shared-folder"}
+            or saved.get("sharedFolderPrivacy", {}).get("status") in {"started", "unknown"}):
         return _result(saved, status="unknown", message="Setup may still be running or may have been interrupted. Check progress; do not start another installation.")
     if saved["phase"] in {"prepared", "waiting", "failed", "rolled-back"}:
         return _result(saved)

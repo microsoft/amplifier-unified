@@ -10,6 +10,7 @@ from amplifier_web import consumer_installation as installation, consumer_setup_
 from test_consumer_installation import delivery  # noqa: F401
 from test_consumer_adoption import legacy  # noqa: F401
 from test_consumer_updates import fake_runner, SOURCE, TARGET, VERSION
+from test_consumer_setup_discovery import account, script  # noqa: F401 - canonical script fixture
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX dispatcher; Windows has its native owner")
 
@@ -254,3 +255,136 @@ async def test_script_waiting_install_and_explicit_start_preserve_operation_and_
     (tmp_path / "wire-examples.json").write_text(json.dumps({
         "discover-script": found, "prepare": prepared, "waiting": waiting,
         "installed": installed, "observe-installed": observed, "start-ready": ready}, indent=2))
+
+
+@pytest.fixture
+def privacy_request(script, delivery):
+    script.paths["shared"].chmod(0o775)
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "script", found
+    return script, {"schemaVersion": 1, "action": "prepare", "archive": str(delivery[0]),
+                    "destination": str(script.destination), "delivery": delivery[1],
+                    "revision": SOURCE, "version": VERSION, "target": TARGET,
+                    "selection": found["selection"], "makeSharedPrivate": True}
+
+
+@pytest.mark.parametrize("consent", [None, False, 1, "true"])
+async def test_permission_recovery_requires_explicit_typed_consent_before_any_effect(privacy_request, consent):
+    script, request = privacy_request
+    request = dict(request)
+    if consent is None:
+        request.pop("makeSharedPrivate")
+    else:
+        request["makeSharedPrivate"] = consent
+    with pytest.raises(ValueError, match="Confirm making|choice must be"):
+        await operations.prepare(request)
+    assert script.paths["shared"].stat().st_mode & 0o777 == 0o775
+    assert not script.destination.exists()
+
+
+@pytest.mark.parametrize("network", [
+    {"mode": "retained-loopback-http", "origin": "http://127.0.0.1:18462"},
+    {"origin": "https://existing.example:8941", "caFingerprint": "existing-ca"},
+])
+async def test_privacy_intent_precedes_change_and_success_prepares_once_without_network_changes(
+        privacy_request, monkeypatch, network):
+    from amplifier_web import consumer_adoption as adoption
+    script, request = privacy_request
+    root, shared = script.destination, script.paths["shared"]
+    kept = shared / "settings.yaml"
+    kept.write_bytes(b"held inputs and synthetic credentials")
+    kept.chmod(0o600)
+    original_inode = shared.stat().st_ino
+    actual = discovery.make_shared_private
+    effects, prepared = [], []
+
+    def secure(selection, destination):
+        saved = installation._read(root / operations.RECORD)
+        assert saved["phase"] == "securing-shared-folder"
+        assert saved["sharedFolderPrivacy"] == {"status": "started", "path": str(shared)}
+        effects.append(selection)
+        return actual(selection, destination)
+
+    async def prepare(archive, destination, **kwargs):
+        saved = installation._read(root / operations.RECORD)
+        assert saved["phase"] == "preparing" and saved["sharedFolderPrivacy"]["status"] == "completed"
+        assert shared.stat().st_mode & 0o777 == 0o700
+        assert kwargs["shared"] == shared and kwargs["home"] == script.paths["home"]
+        assert destination == root
+        prepared.append(archive)
+        return {"home": str(script.paths["home"]), "launcher": str(root / "bin/amplifier-unified"),
+                "network": network}
+
+    monkeypatch.setattr(discovery, "make_shared_private", secure)
+    monkeypatch.setattr(adoption, "prepare_existing", prepare)
+    monkeypatch.setattr(entry, "_start", lambda *args: pytest.fail("Preparation started a service"))
+    result = await operations.prepare(request)
+    repeated = await operations.prepare(request)
+    assert result["status"] == repeated["status"] == "prepared"
+    assert result["operation"] == repeated["operation"]
+    assert result["network"] == repeated["network"] == network
+    assert len(effects) == len(prepared) == 1
+    assert shared.stat().st_ino == original_inode
+    assert kept.read_bytes() == b"held inputs and synthetic credentials" and kept.stat().st_mode & 0o777 == 0o600
+    assert not (root / "app").exists()
+
+
+@pytest.mark.parametrize("interruption", ["before-effect", "after-effect", "failed-save", "process-death"])
+async def test_uncertain_permission_effect_is_observed_without_retry_or_access_rollback(
+        privacy_request, monkeypatch, interruption):
+    from amplifier_web import consumer_adoption as adoption
+    script, request = privacy_request
+    root, shared = script.destination, script.paths["shared"]
+    actual = discovery.make_shared_private
+    attempts = []
+
+    class ProcessDeath(BaseException):
+        pass
+
+    def secure(selection, destination):
+        attempts.append(selection)
+        saved = installation._read(root / operations.RECORD)
+        assert saved["phase"] == "securing-shared-folder"
+        if interruption != "before-effect":
+            proof = actual(selection, destination)
+            if interruption == "failed-save":
+                return proof
+        if interruption == "process-death":
+            raise ProcessDeath()
+        raise OSError("Permission outcome was not confirmed")
+
+    original_save = operations._save
+    save_failed = []
+
+    def save(destination, value):
+        if (interruption == "failed-save" and value.get("sharedFolderPrivacy", {}).get("status") == "completed"
+                and not save_failed):
+            save_failed.append(True)
+            raise OSError("Completion save failed")
+        return original_save(destination, value)
+
+    monkeypatch.setattr(discovery, "make_shared_private", secure)
+    monkeypatch.setattr(operations, "_save", save)
+    monkeypatch.setattr(adoption, "prepare_existing", lambda *a, **k: pytest.fail("Uncertain privacy effect reached preparation"))
+    if interruption == "process-death":
+        with pytest.raises(ProcessDeath):
+            await operations.prepare(request)
+        saved = installation._read(root / operations.RECORD)
+        handle = {"id": saved["id"], "root": str(root)}
+        assert saved["phase"] == "securing-shared-folder"
+        assert saved["sharedFolderPrivacy"]["status"] == "started"
+    else:
+        result = await operations.prepare(request)
+        assert result["status"] == "unknown" and not result["canActivate"]
+        handle = result["operation"]
+        saved = installation._read(root / operations.RECORD)
+        assert saved["phase"] == "unknown" and saved["sharedFolderPrivacy"]["status"] == "unknown"
+    before = (root / operations.RECORD).read_bytes()
+    for result in (await operations.prepare(request), await operations.discover(root),
+                   await operations.observe(handle), await operations.activate(handle), await operations.start(handle)):
+        assert result["status"] == "unknown" and result["operation"] == handle
+        assert not result["canActivate"] and not result["canStart"]
+    assert len(attempts) == 1
+    assert (root / operations.RECORD).read_bytes() == before
+    assert shared.stat().st_mode & 0o777 == (0o775 if interruption == "before-effect" else 0o700)
+    assert not (root / "app").exists()

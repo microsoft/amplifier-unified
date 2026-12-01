@@ -34,8 +34,10 @@ def _path(value):
 def _directory(value):
     path = _path(value)
     info = path.stat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         raise ValueError("The existing installation folders must belong to this account.")
+    if info.st_mode & 0o022:
+        raise ValueError(f"The folder {path} allows other accounts to make changes. Setup kept its permissions and files.")
     return path
 
 
@@ -240,7 +242,7 @@ def _bootstrap(command):
                     "launcherResolved": str(executable.resolve(strict=True))}
 
 
-def _discover(destination):
+def _discover(destination, *, reserved=False):
     if sys.platform not in {"linux", "darwin"} or os.name == "nt":
         raise ValueError("Use the native installer for this operating system.")
     destination = _path(destination)
@@ -284,9 +286,16 @@ def _discover(destination):
         kind, message = "consumer", "Amplifier is already installed. Keep using this installation."
     else:
         root = destination
-        if root.exists() and any(root.iterdir()):
+        if not reserved and root.exists() and any(root.iterdir()):
             raise ValueError("The new application folder already contains files. The existing installation was kept.")
-        paths["shared"] = _directory(paths["shared"])
+        shared_info = paths["shared"].stat()
+        needs_privacy = (sys.platform == "linux" and stat.S_ISDIR(shared_info.st_mode)
+                         and shared_info.st_uid == os.getuid() and bool(shared_info.st_mode & 0o022))
+        if needs_privacy:
+            from . import consumer_setup_permissions as permissions
+            shared_info = permissions.inspect(paths["shared"])
+        else:
+            paths["shared"] = _directory(paths["shared"])
         bootstrap, owner = _bootstrap(command)
         kind, message = "script", "Your existing Amplifier installation was found. Its chats and settings will be kept."
     pointer = paths["home"] / "updates/application-active.json"
@@ -299,10 +308,18 @@ def _discover(destination):
     identity = {**common, "kind": kind, "root": str(root), "paths": {k: str(v) for k, v in paths.items()},
                 "servicePath": str(path), "serviceSha256": _hash(raw), "bootstrap": owner,
                 "pointerSha256": pointer_digest, "records": records}
+    privacy = {}
+    if kind == "script" and sys.platform == "linux":
+        from . import consumer_setup_permissions as permissions
+        identity["sharedDirectory"] = (shared_info if needs_privacy else permissions.identity(paths["shared"].stat()))
+        identity["serviceState"] = state
+        if needs_privacy:
+            privacy = {"sharedFolderPrivacy": {"path": str(paths["shared"]), "mode": oct(shared_info["st_mode"] & 0o777),
+                "message": "Make this Amplifier folder private and continue. Its files and ownership will stay unchanged."}}
     resolved = {**paths, "bootstrap": bootstrap}
     return {"kind": kind, "status": "installed" if kind == "consumer" else "available", "message": message, "root": str(root),
             "home": str(paths["home"]), "launcher": command[0],
-            "service": {"path": str(path), "state": "stopped" if state == "absent" else state}}, identity, resolved
+            "service": {"path": str(path), "state": "stopped" if state == "absent" else state}, **privacy}, identity, resolved
 
 
 def _selection(identity):
@@ -319,9 +336,31 @@ def discover(destination):
                 "root": str(destination), "message": str(error), "selection": None, "operation": None}
 
 
-def resolve(selection, destination):
+def resolve(selection, destination, *, allow_private_folder=False):
     """Revalidate the opaque selection and recover only canonical existing paths."""
     result, identity, paths = _discover(destination)
     if selection != _selection(identity):
         raise ValueError("The installation changed after it was selected. Check again before continuing.")
+    if result.get("sharedFolderPrivacy") and not allow_private_folder:
+        raise ValueError("Confirm making the Amplifier folder private before continuing.")
     return paths if paths is not None else {"root": Path(result["root"])}
+
+
+def make_shared_private(selection, destination):
+    """Called only within the saved setup operation, never from discovery."""
+    from . import consumer_setup_permissions as permissions
+    found, original, paths = _discover(destination, reserved=True)
+    if selection != _selection(original) or not found.get("sharedFolderPrivacy"):
+        raise ValueError("The selected installation changed before its folder permissions could be updated.")
+
+    def revalidate():
+        current, identity, _ = _discover(destination, reserved=True)
+        if identity != original or current["service"] != found["service"]:
+            raise ValueError("The existing installation changed. Its permissions were kept.")
+
+    changed = permissions.make_private(paths["shared"], original["sharedDirectory"], revalidate)
+    current, identity, _ = _discover(destination, reserved=True)
+    if (identity != {**original, "sharedDirectory": changed} or current.get("sharedFolderPrivacy")
+            or current["service"] != found["service"]):
+        raise ValueError("The existing installation changed during permission recovery. Check saved progress.")
+    return {"path": str(paths["shared"]), "before": original["sharedDirectory"], "after": changed}
