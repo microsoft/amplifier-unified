@@ -47,8 +47,11 @@ def test_a_pull_request_check_runs_this_file():
     import yaml
     workflow = yaml.load((SCRIPT.parents[1]/'.github/workflows/work-workflows.yml').read_text(), Loader=yaml.BaseLoader)
     assert workflow['on']['pull_request'] == ''
-    assert any('pytest' in step.get('run', '') and 'tests/test_installer_script.py' in step['run']
-               for step in workflow['jobs']['python']['steps'])
+    assert any('scripts/integration_checks.py fast-check' in step.get('run', '')
+               for step in workflow['jobs']['integration']['steps'])
+    from scripts.integration_checks import python_commands
+    assert any('pytest' in command and 'tests/test_installer_script.py' in command
+               for command, _ in python_commands('full'))
 
 
 def test_installer_version_message_separates_shell_expansion_from_unicode():
