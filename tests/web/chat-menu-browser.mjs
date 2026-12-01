@@ -89,14 +89,22 @@ try{
  await page.keyboard.press('Escape');await expect(page.getByRole('button',{name:'Chat',exact:true})).toBeFocused();
  await openChat('Chat info');
  const info=page.locator('.a-chat-info');
- await expect(info.locator(':scope > :first-child')).toContainText('Session ID');
+ // Chat info opens with the everyday facts. The session ID and the other
+ // technical identifiers are in the group "Locations & identifiers", which
+ // starts closed; the session ID is the first entry of that group.
+ const locations=info.locator('details').filter({has:page.getByText('Locations & identifiers',{exact:true})});
+ const copySession=info.getByRole('button',{name:'Copy session id',exact:true});
+ await expect(info.locator(':scope > :first-child')).toContainText('Status');
+ await expect(locations).not.toHaveAttribute('open','');await expect(copySession).not.toBeVisible();
+ await info.getByText('Locations & identifiers',{exact:true}).click();
+ const firstIdentifier=locations.locator(':scope > :nth-child(2)');
+ await expect(firstIdentifier).toContainText('Session ID');
  const sid=await page.evaluate(()=>{const s=window.amplifier.getState();const row=s.sessions.find(row=>row.id===s.selectedSessionId);return row.runtimeSessionId||row.nativeIdentity||row.id});
- await expect(info.locator(':scope > :first-child')).toContainText(sid);
+ await expect(firstIdentifier).toContainText(sid);
  await expect(info).not.toContainText('Not reported');await expect(info).not.toContainText('partial');
  await page.context().grantPermissions(['clipboard-read','clipboard-write']);
- await info.getByRole('button',{name:'Copy session id',exact:true}).click();
+ await copySession.click();
  assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),sid);
- await info.getByText('Locations & identifiers',{exact:true}).click();
  await expect(info.getByText('History folder on disk',{exact:true})).toBeVisible();
  await expect(info.getByText('Execution folder',{exact:true})).toBeVisible();
  await info.getByText('Call receipts & provider quota',{exact:true}).first().click();
@@ -168,7 +176,7 @@ try{
   await page.screenshot({path:join(output,`chat-menu-${scheme}-${width}.png`)});await close();
  }
  assert.deepEqual(errors,[]);
- console.log('Chat menu browser checks passed: one menu, session ID first/copy, accurate paths, rename draft/auto, sharing, lazy safe diagnostics/copy/download/settings, four advanced groups, legacy computer navigation, canvas destinations, no unintended mutations, light/dark desktop/mobile.');
+ console.log('Chat menu browser checks passed: one menu, session ID first in the closed identifiers group/copy, accurate paths, rename draft/auto, sharing, lazy safe diagnostics/copy/download/settings, four advanced groups, legacy computer navigation, canvas destinations, no unintended mutations, light/dark desktop/mobile.');
 }finally{
  await page?.unrouteAll({behavior:'ignoreErrors'});await browser?.close();await vite?.close();if(fixture.exitCode===null){fixture.kill('SIGTERM');await once(fixture,'exit').catch(()=>{})}
 }
