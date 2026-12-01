@@ -124,15 +124,21 @@ try{
   const rect=selector=>{const element=selector===':scope'?node:node.querySelector(selector),r=element.getBoundingClientRect();
    return {x:r.x,width:r.width,right:r.right,height:r.height}};
   const style=getComputedStyle(node.closest('#amp-one'));
+  // Activity and waiting rows are rows of the transcript. The transcript and the
+  // composer form each reserve a stable scrollbar gutter, so the shared column is
+  // the composer's bordered surface, centred in the transcript's client area.
+  const pane=node.querySelector('.a-messages'),paneBox=pane.getBoundingClientRect();
   return {row:rect(kind==='live'?'.a-live-activity':'.a-dependency-waiting'),
    icon:rect(kind==='live'?'.a-activity-pulse':'.a-dependency-content>svg'),
    text:rect(kind==='live'?'.a-live-activity>div':'.a-dependency-single'),
-   composer:rect('.a-composer'),conversation:rect(':scope'),
+   composer:rect('.a-composer [data-part=composer-surface]'),conversation:rect(':scope'),
+   transcript:{x:paneBox.x+pane.clientLeft,width:pane.clientWidth},
    // The live status container and dependency prose share the muted role;
    // Thinking's strong title intentionally uses the separate ink role.
    color:getComputedStyle(node.querySelector(kind==='live'?'.a-live-activity':'.a-dependency-content')).color,
    mutedToken:style.getPropertyValue('--a-muted').trim(),accentToken:style.getPropertyValue('--a-accent').trim(),
-   readingWidth:parseFloat(style.getPropertyValue('--a-reading-width')),
+   // This browser's chat width sets the reading cap on the conversation.
+   readingWidth:parseFloat(getComputedStyle(node).getPropertyValue('--a-reading-width')),
    overflow:node.scrollWidth>node.clientWidth+1};
  },kind);
  const near=(a,b,label)=>assert.ok(Math.abs(a-b)<=1,label+': '+a+' vs '+b);
@@ -268,7 +274,7 @@ try{
    near(dependency.composer.width,thinking.composer.width,'Composer width across projections');
    for(const [kind,value] of [['Thinking',thinking],['Waiting',dependency]]){
     near(value.row.x,value.composer.x,kind+'/composer left');near(value.row.width,value.composer.width,kind+'/composer width');
-    near(value.row.x+value.row.width/2,value.conversation.x+value.conversation.width/2,kind+' centered column');
+    near(value.row.x+value.row.width/2,value.transcript.x+value.transcript.width/2,kind+' centered column');
     assert.ok(Number.isFinite(value.readingWidth)&&value.row.width<=value.readingWidth+1);
     assert.equal(value.overflow,false);
    }
@@ -433,7 +439,7 @@ try{
      assert.ok(dependency.conversation.width>dependency.readingWidth+400,'Waiting exercises the same genuinely wide production pane');
      assert.ok(dependency.row.x>dependency.conversation.x+200,'Waiting is visibly inset from the full-pane left edge');
     }
-    near(dependency.row.x+dependency.row.width/2,dependency.conversation.x+dependency.conversation.width/2,'Centered column');
+    near(dependency.row.x+dependency.row.width/2,dependency.transcript.x+dependency.transcript.width/2,'Centered column');
     near(dependency.icon.x,thinking.icon.x,'Clock/pulse left');
     near(dependency.text.x,thinking.text.x,'Waiting/Thinking text left');
     assert.equal(dependency.overflow,false);assert.equal(dependency.color,thinking.color);
