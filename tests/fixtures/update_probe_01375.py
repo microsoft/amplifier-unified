@@ -3,7 +3,9 @@ facts={"ok":False,"stage":"imports","isolated":bool(sys.flags.isolated),"pythonV
 try:
  from pathlib import Path
  extras=sys.argv[1:]
- assert len(extras)==len(set(extras)) and all(extra in {"native-desktop","tui","managed-browser","decisions-openai","decisions-azure","decisions-jev","decisions-local"} for extra in extras)
+ # An older updater may record these retired extras in a validated generation.
+ # Accept their historical names, without claiming either capability here.
+ assert len(extras)==len(set(extras)) and all(extra in {"native-desktop","managed-browser","tui","decisions-openai","decisions-azure","decisions-jev","decisions-local"} for extra in extras)
  import amplifier_web
  from amplifier_web import __version__
  from amplifier_web.server import create_app
@@ -15,8 +17,6 @@ try:
  facts["stage"]="assets"
  facts["frontendPresent"]=(p/"static/index.html").is_file()
  assert facts["frontendPresent"]
- from amplifier_ui_use.browser import observation_for
- assert callable(observation_for)
  facts["stage"]="login"
  if sys.platform=="win32":
   from amplifier_web.browser_entry import current_owner_sid
@@ -25,11 +25,6 @@ try:
   import pam
   facts["loginAvailable"]=callable(pam.authenticate)
  assert facts["loginAvailable"]
- if "native-desktop" in extras:
-  facts["stage"]="capabilities"
-  from amplifier_module_tool_computer_use import foreground
-  assert Path(foreground.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
-  assert callable(foreground.local_observer) and issubclass(foreground.ForegroundUnavailable,RuntimeError)
  if "tui" in extras:
   import os
   from amplifier_tui.connected import main
@@ -38,11 +33,6 @@ try:
   binary=executable(None)
   assert callable(main) and binary.is_relative_to(Path(sys.prefix).resolve())
   assert binary.is_file() and os.access(binary,os.X_OK)
- if "managed-browser" in extras:
-  from playwright.sync_api import sync_playwright
-  with sync_playwright() as driver:
-   binary=Path(driver.chromium.executable_path)
-   assert binary.is_file() and os.access(binary,os.X_OK)
  for extra,module in {"decisions-openai":"amplifier_module_provider_openai.decisions", "decisions-azure":"amplifier_module_provider_azure_openai.decisions", "decisions-jev":"amplifier_module_provider_jev.catalog", "decisions-local":"amplifier_module_provider_local_decisions.catalog"}.items():
   if extra in extras:
    import importlib
@@ -81,7 +71,7 @@ else:
  # app's own sibling packages. Use this installed candidate, outside its root,
  # without host site-packages, environment paths, or user-site metadata.
  with tempfile.TemporaryDirectory() as cwd:
-  result=subprocess.run([sys.executable,"-I","-S","-c",worker_probe,str(p)],
+  result=subprocess.run([sys.executable,"-B","-I","-S","-c",worker_probe,str(p)],
                         cwd=cwd,capture_output=True,text=True,timeout=15,
                         creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
  assert result.returncode==0
