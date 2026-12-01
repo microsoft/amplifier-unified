@@ -33,7 +33,8 @@ python scripts/browser_check_runner.py --plan tests/web/browser-checks.json --ou
 
 Host scripts run from the Unified root and client scripts from `.build/web-client`, unless a row explicitly
 selects its working directory. Use the runner's help for modes, time budgets and coverage initialization;
-it retains both registry identities in evidence.
+it retains both registry identities in evidence. `--part K/N` runs one share of the
+plan; the nightly runs the full plan as four such parts in parallel jobs.
 Named host journeys are also available through this directory's package scripts.
 
 [readiness-checks.json](readiness-checks.json) and

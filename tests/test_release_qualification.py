@@ -1781,7 +1781,8 @@ def test_browser_retains_only_the_successfully_built_public_web_payload():
     assert identity < build
     assert 'python scripts/web_client_build.py build' in steps[build]['run']
     upload = next(step for step in steps if step.get('name') == 'Retain the successful production web build')
-    assert upload['if'] == "${{ steps.frontend-build.outcome == 'success' }}"
+    # Every part of the full plan builds the same source; the first part keeps the one copy.
+    assert upload['if'] == "${{ matrix.part == 1 && steps.frontend-build.outcome == 'success' }}"
     assert upload['uses'] == 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02'
     assert upload['with'] == {
         'name': 'browser-static-${{ steps.build-source.outputs.revision }}-${{ github.run_attempt }}',
@@ -1991,6 +1992,11 @@ def test_app004_opt_in_is_fixed_manual_only_and_keeps_default_browser_budget():
     assert all(command.count(flag) == 1 for command in commands)
     assert all(command.count(attachment_flag) == 1 for command in commands)
     assert all(command.count(captured_flag) == 1 for command in commands)
+    # Only the full plan runs in parts; this opt-in and the other fixed selections run whole.
+    part_flag = ("${{ (!inputs.multi_quote && !inputs.app004_qualification && !inputs.attachment_consumption "
+                 "&& !inputs.captured_message_delivery) && format('--part {0}/4', matrix.part) || '' }}")
+    assert all(command.count(part_flag) == 1 for command in commands)
+    commands = [' '.join(command.replace(part_flag, '').split()) for command in commands]
     # Empty/default selection executes exactly the full plan, with the budget
     # that lets every scenario start.
     assert commands[0].replace(flag, '').replace(attachment_flag, '').replace(captured_flag, '').strip() == (

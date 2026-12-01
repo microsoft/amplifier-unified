@@ -241,13 +241,13 @@ def main(argv=None, root=ROOT):
     parser.add_argument('lane', choices=LANES)
     parser.add_argument('--results', nargs='+', required=True, type=Path,
                         help='readiness, browser: each results.json; python: the output folder')
-    parser.add_argument('--part', metavar='K/N', help='python: the part that this job ran')
+    parser.add_argument('--part', metavar='K/N', help='The part that this job ran, when the lane runs in parts')
     parser.add_argument('--second', nargs='*', default=[], type=Path,
                         help='readiness, browser: each results.json of a second run of single items; a missing file is skipped')
     parser.add_argument('--verdict', type=Path, help='Also write the comparison as JSON to this file')
     args = parser.parse_args(argv)
-    if args.lane == 'python' and len(args.results) != 1 or args.lane != 'python' and args.part:
-        parser.error('python takes one output folder and may take --part; the plan lanes take receipts')
+    if args.lane == 'python' and len(args.results) != 1:
+        parser.error('python takes one output folder; the plan lanes take receipts')
     fails, unstable = named(root, args.lane)
     seconds, incomplete, owned, second, changed = {}, None, lambda name: True, {}, {}
     title = args.lane.capitalize()
@@ -266,6 +266,12 @@ def main(argv=None, root=ROOT):
             outcomes, seconds = plan_outcomes(args.results)
             total = len(outcomes)
             second = plan_outcomes([path for path in args.second if path.is_file()])[0]
+            if args.part:
+                index, count = pytest_parts.parse(args.part)
+                title += f' part {index} of {count}'
+
+                def owned(name):
+                    return pytest_parts.name_part(name, count) == index
     except (OSError, KeyError, ValueError, expat.ExpatError) as exc:
         outcomes, total, incomplete = None, 0, f'the results could not be read ({type(exc).__name__}: {exc})'
     problems = ([('the whole lane', incomplete)] if outcomes is None
