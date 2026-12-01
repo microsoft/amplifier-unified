@@ -1,57 +1,49 @@
-# Amplifier Unified
+# Amplifier
 
-Amplifier Unified is a local workspace for working with AI. Chat or talk with an
-assistant, give it tasks, and follow its work across conversations, tools, and
-shared visual surfaces. It uses your configured Amplifier bundles and model accounts.
+Amplifier is a workspace for working with AI. Chat or talk with an assistant,
+give it tasks, and follow its work. Use the AI accounts you already have.
 
-Explore the [Amplifier Unified website](https://unified.amplifier.ms/) for examples and getting started.
+[Explore Amplifier](https://unified.amplifier.ms/)
 
 ## Install
 
-Choose an installer for [Windows](docs/INSTALL.md#windows),
-[Mac](docs/INSTALL.md#mac), [Linux](docs/INSTALL.md#linux), or
-[WSL](docs/INSTALL.md#wsl). The [download table](docs/INSTALL.md#downloads) lists
-the ready version for each platform. Each platform is released independently.
+Choose your computer: [Windows](docs/INSTALL.md#windows) ·
+[Mac](docs/INSTALL.md#mac) · [Linux](docs/INSTALL.md#linux) · [WSL](docs/INSTALL.md#wsl).
+The [download table](docs/INSTALL.md#downloads) shows available installers and previews.
 
-Already using Amplifier? Use **Settings → Updates** for routine updates. If you
-installed with an earlier script, see [Keep your existing chats](docs/INSTALL.md#keep-your-existing-chats).
-
-For manual package installation or a custom service, use the
-[deployment guide](docs/DEPLOYMENT.md#manual-installation).
+Already installed? Use **Settings → Updates**. Moving from an older installation?
+[Keep your existing chats](docs/INSTALL.md#keep-your-existing-chats).
 
 ## Start a conversation
 
-1. Sign in to Amplifier Unified in the browser and connect a model account if needed.
-2. Choose a workspace and start a chat. You can finish setup with an assistant
-   or use **Settings**.
-3. Describe the outcome you want. Review progress and results in the conversation.
+1. Open Amplifier and sign in.
+2. Connect an AI account if you haven't already.
+3. Start a chat and describe what you want done.
 
-The first message can take a few minutes while Amplifier Unified prepares its runtime.
-To reopen Amplifier, use its installed launcher or the address Setup provides.
-On Windows 11, open **Amplifier Unified** from the Start menu.
+The first message can take a few minutes to prepare. Use **Enter** to send and
+**Shift+Enter** for a new line. Inside a code block, use the Send button.
+You can also attach files or images.
 
-Use **Enter** to send and **Shift+Enter** for a new line. You can format messages
-with Markdown and attach files or images. In a code block, Enter inserts a line;
-use the Send button to submit the message.
+To return later, use the installed launcher or the address Setup provides.
+On Windows, open **Amplifier Unified** from the Start menu.
 
-## Use Amplifier Unified your way
+## More options
 
-- **Settings:** choose models, bundles, and capabilities. [Settings guide](docs/SETTINGS.md).
-- **Updates:** open **Settings → Updates** to check for a release or configure automatic checks. [Update guide](docs/UPDATES.md).
-- **Another device:** configure a trusted HTTPS address for LAN or Tailscale access. [Deployment guide](docs/DEPLOYMENT.md).
-- **An app window:** use your browser's install option, Safari's **Add to Dock**, or **Add to Home Screen**. Amplifier Unified must remain running at the same address.
-- **Recovery:** use the [reset guide](docs/RESET.md) to repair an installation while preserving your data.
+- **Settings:** connect AI accounts and choose models and tools.
+- [Repair Amplifier](docs/RESET.md): get running again while keeping your chats.
+- [Use another device](docs/DEPLOYMENT.md): connect over your network or Tailscale.
+- **Use an app window:** choose your browser's install option, Safari's **Add to Dock**, or **Add to Home Screen**. Keep Amplifier running at its usual address.
 
-## Develop Amplifier Unified
+## Advanced installation and development
 
-See [development setup and contribution guidance](CONTRIBUTING.md) to work from
-source. Published packages include the web client; only frontend development
-requires Node.js and npm. Browser client source is maintained in
+For script or manual installation and custom services, see the
+[deployment guide](docs/DEPLOYMENT.md#manual-installation).
+
+To work on Amplifier, see [Contributing](CONTRIBUTING.md).
+Browser client source lives in
 [amplifier-client-web](https://github.com/microsoft/amplifier-client-web).
-
-For integrations, see [Amplifier Unified as an ACP backend](docs/architecture/unified-acp-backend.md)
-and the [architecture guide](docs/architecture/README.md).
-
+For integrations, see the [architecture guide](docs/architecture/README.md)
+and [ACP backend](docs/architecture/unified-acp-backend.md).
 
 <!-- ecosystem-map:start -->
 ## Where this fits

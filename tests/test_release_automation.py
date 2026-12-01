@@ -988,7 +988,13 @@ def test_new_release_publishes_only_after_draft_assets_are_uploaded(repository,m
     assert [call[1] if call[0]=='git' else call[2] for call in mutations]==['push','create','upload','edit']
     assert '--draft' in mutations[1] and '--verify-tag' in mutations[1]
     assert '--notes-file' in mutations[1] and '--generate-notes' not in mutations[1]
-    assert 'What to do:' in (dist/'RELEASE_NOTES.md').read_text()
+    assert mutations[1][mutations[1].index('--title') + 1] == 'Amplifier 1.2.3'
+    body = (dist/'RELEASE_NOTES.md').read_text()
+    assert body.startswith('**[Download Amplifier](https://github.com/example/app/blob/main/docs/INSTALL.md)**')
+    assert '(https://github.com/example/app/blob/main/docs/RESET.md)' in body
+    assert body.endswith(release.release_notes(repository, '1.2.3'))  # Keep all authored guidance.
+    assert 'What to do:' in body
+    assert '/releases/latest/download/' not in body  # The bridge is not the current installer.
     assert '--draft=false' in mutations[-1] and '--latest=true' in mutations[-1]
     assert not any('--force' in call for call in calls)
 

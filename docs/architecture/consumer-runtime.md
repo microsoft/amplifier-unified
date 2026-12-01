@@ -262,8 +262,9 @@ hours after the first upload of a newer version of its target: the longest
 interval and an equal margin. The publisher measures this with the upload times
 that GitHub lists, and a target with an entry that has no usable time keeps
 everything. A change that allows a longer check interval must lengthen this
-retention too. The publisher also keeps the newest 20 versions of each target,
-also for a target whose newest version is old. It never removes an original
+retention too. The publisher always keeps the newest version of each target,
+even when it is old; older entries stay only for the time protection above.
+It never removes an original
 bridge asset or a file of a version release: the delivery records there stay
 the immutable evidence. A removal that fails leaves a harmless extra entry; the
 publisher reports it, and the next publication tries again.

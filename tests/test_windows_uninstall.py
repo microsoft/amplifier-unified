@@ -3165,7 +3165,8 @@ GUIDE_UNINSTALL = [
 
 def guide_uninstall_item():
     """The item as the Windows guide has it: paragraphs, and in each its first part and its list entries."""
-    section = (REPOSITORY / "docs/INSTALL-WINDOWS.md").read_text(encoding="utf-8")
+    section = (REPOSITORY / "docs/design/native-windows-installation.md").read_text(encoding="utf-8").split(
+        "\n## Windows preview reference\n", 1)[1]
     # The item ends where the next list item or the next text at the left edge begins.
     (item,) = re.findall(r"\n- \*\*Uninstall:\*\* (.*?)(?=\n- \*\*|\n\n\S)", section, re.S)
     return [[" ".join(part.split()) for part in paragraph.split("\n  - ")] for paragraph in item.split("\n\n")]

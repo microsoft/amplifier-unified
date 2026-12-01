@@ -576,10 +576,12 @@ async def test_reader_selects_the_same_release_after_the_publisher_prunes_the_ca
             uploaded(channel,version,'darwin-aarch64',START+patch*5*hour)
     before=await updates.available_release(channel.read,channel.legacy,target)
     gone=prune(channel)
-    # 31 application entries: the oldest eleven go, each replaced 95 hours ago or more.
-    # A platform keeps its newest entry, however old.
+    # The oldest twenty application entries and the three superseded Windows entries
+    # were replaced at least 48 hours ago. Each platform keeps its newest, however old.
     assert gone=={readiness.advertisement_name(version,'application')
-                  for version in ['2.0.0',*[f'3.0.{patch}' for patch in range(1,11)]]}
+                  for version in ['2.0.0',*[f'3.0.{patch}' for patch in range(1,20)]]}|{
+                  readiness.advertisement_name(version,'windows-x86_64')
+                  for version in ['2.0.0','3.0.2','3.0.9']}
     channel.calls.clear()
     after=await updates.available_release(channel.read,channel.legacy,target)
     assert after==before
@@ -610,7 +612,7 @@ async def test_a_saved_listing_finds_its_entry_after_more_releases_in_a_day_than
         clock[0]=START+patch*55*60
         version=f'3.0.{patch}';channel.application(version,f'{patch:040x}')
         uploaded(channel,version,'application',clock[0])
-        assert prune(channel)==set()                                # 26 entries, and the oldest six stay
+        assert prune(channel)==set()                                # All 26 entries stay, regardless of count.
     # One second before the saved listing expires, the reader still takes 2.0.0 from it and downloads the entry.
     clock[0]=START+ttl-1;channel.calls.clear()
     assert await automatic_check()==first

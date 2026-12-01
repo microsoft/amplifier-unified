@@ -384,6 +384,30 @@ consumes the bounded history budget. Formatting changes must preserve all parsed
 values, including notice IDs, wording, aliases and release order.
 
 The same data supplies installed/offline history and GitHub release text.
+The publisher puts **Download Amplifier** and **Help repairing Amplifier** first,
+linking to the maintained [install](../INSTALL.md) and [repair](../RESET.md)
+guides. These links stay useful when a platform's installer arrives after the
+application release. Do not point people at GitHub's `latest` download alias or
+ask them to choose among the raw Assets list.
+
+Keep the release page to useful changes, required action and those entry links.
+Prefer a few short outcome-focused bullets. Put test logs, source hashes,
+producer IDs, timings and qualification narratives in the existing workflow
+artifacts or contributor evidence, not the ordinary release description.
+Keep a user-impacting limitation next to the affected download in the install
+guide; do not hide it in technical evidence. Preserve high-impact notices.
+
+Publish only the installers and files required by the supported installation,
+update and verification paths. Retain diagnostic-only reports in the producing
+workflow's artifacts; do not add public assets merely to record that a check ran.
+Existing archive, manifest, readiness and signing inputs remain required until
+their actual readers and governing contracts change. The existing publisher
+prunes only superseded discovery advertisements after its retention window;
+never delete or rename released installers or immutable verification inputs to
+tidy a page. GitHub's generated source links and Assets list cannot be hidden
+by release Markdown. The install guide is the consumer download entry, not a
+second release catalogue.
+
 Entries may include a calendar `date` (`YYYY-MM-DD`) for daily changelog grouping;
 unknown historical dates stay absent. Preparation stamps a new entry with the
 current UTC cut day unless an explicit date was authored, and preserves it on
