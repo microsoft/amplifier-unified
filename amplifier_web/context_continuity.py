@@ -27,11 +27,9 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()).hexdigest()
 
 
-def _source_digest(messages, *, prefixes=None):
+def _source_digest(messages):
     """Hash the same canonical array without allocating one history-sized value."""
     if type(messages) is not list:
-        if prefixes:
-            raise ContextRecoveryError("recovery_source_changed")
         return digest(messages)
     state = hashlib.sha256(b"[")
     try:
@@ -43,14 +41,7 @@ def _source_digest(messages, *, prefixes=None):
             encoded = json.dumps([row], sort_keys=True, separators=(",", ":"),
                                  ensure_ascii=False, allow_nan=False).encode()
             state.update(memoryview(encoded)[1:-1])
-            if prefixes and index + 1 in prefixes:
-                prefix = state.copy()
-                prefix.update(b"]")
-                if prefix.hexdigest() != prefixes[index + 1]:
-                    raise ContextRecoveryError("recovery_source_changed")
     except UnicodeEncodeError:
-        if prefixes:
-            raise  # Never fall back to a whole-history hash without its prefix checks.
         # Preserve the original whole-input error position.
         return digest(messages)
     state.update(b"]")
@@ -1015,15 +1006,11 @@ class ContextContinuity:
         maximum = getattr(self.coordinator.get("context"), "config", {}).get("summary_max_calls", 16)
         if type(maximum) is not int or maximum < 1:
             raise ContextRecoveryError("transition_budget_unavailable")
-        prefixes = {}
-        for prior_command in superseded:
-            source = self._journal["attempts"][prior_command]["sourceRevision"]
-            end, sha = source["messages"], source["sha256"]
-            if (not 0 < end <= len(messages)
-                    or end in prefixes and prefixes[end] != sha):
-                raise ContextRecoveryError("recovery_source_changed")
-            prefixes[end] = sha
-        source_sha = _source_digest(messages, prefixes=prefixes)
+        # Context already validated the accepted checkpoint against current
+        # originals. A terminal manual recovery contributes no input or partial
+        # result to this independent transition; its old source need not match.
+        # Keep its complete receipt bound below without replaying any of it.
+        source_sha = _source_digest(messages)
         if superseded:
             self._check_transition_file({"sourceCheckpointDigest": source_digest})
         epoch = await _guarded(guard, self._interruption_revision)

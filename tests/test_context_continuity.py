@@ -1916,16 +1916,42 @@ async def test_new_model_supersedes_terminal_manual_recovery_without_reusing_pro
     assert case.adapter._journal['attempts']['earlier-manual'] == old
 
 
-@pytest.mark.parametrize('change', ['source-prefix', 'source-length', 'same-target', 'missing-identity', 'future-kind',
+@pytest.mark.parametrize('kind', ['legacy', 'native'])
+@pytest.mark.parametrize('change', ['edit', 'truncate'])
+async def test_new_model_uses_current_history_without_reusing_changed_manual_source(tmp_path, kind, change):
+    case = await target_transition_fixture(tmp_path)
+    # The accepted checkpoint ends before these later originals. They were
+    # inputs to the failed manual recovery, never part of its accepted output.
+    case.source.extend([{'role': 'user', 'content': 'Earlier instruction to revise.'},
+                        {'role': 'assistant', 'content': 'Earlier unfinished response.'}])
+    await case.coordinator.context.set_messages(copy.deepcopy(case.source))
+    old = await retained_manual_recovery(case, kind=kind)
+    current = copy.deepcopy(case.source)
+    if change == 'edit':
+        current[-2]['content'] = 'Use the corrected instruction.'
+    else:
+        current = current[:-2]
+    await case.coordinator.context.set_messages(current)
+    assert (await case.prepare())['outcome'] == 'transitioned'
+    assert await case.coordinator.context.get_messages() == current
+    saved = json.loads(case.adapter.recovery_path.read_text())
+    assert saved['attempts']['earlier-manual'] == old
+    transition = saved['attempts'][saved['current']]
+    assert transition['sourceRevision'] == {'messages': len(current), 'sha256': digest(current)}
+    assert transition['supersededRecoveries'] == {'earlier-manual': digest(old)}
+    assert transition['state'] == 'committed'
+
+
+@pytest.mark.parametrize('change', ['accepted-prefix', 'same-target', 'missing-identity', 'future-kind',
                                     'installed-receipt', 'stop', 'selection', 'checkpoint', 'busy', 'intent'])
 async def test_manual_supersession_requires_current_source_and_foreground_authority(tmp_path, change):
     case = await target_transition_fixture(tmp_path)
     await retained_manual_recovery(case)
     row = case.adapter._recovery_record()
-    if change == 'source-prefix':
-        row['sourceRevision']['sha256'] = 'c' * 64
-    elif change == 'source-length':
-        row['sourceRevision']['messages'] += 100
+    if change == 'accepted-prefix':
+        changed = copy.deepcopy(case.source)
+        changed[0]['content'] = 'Changed originals covered by the accepted checkpoint.'
+        await case.coordinator.context.set_messages(changed)
     elif change == 'same-target':
         row['identity'] = {'provider': 'fixture', 'model': 'target-model'}
     elif change == 'missing-identity':
@@ -1954,28 +1980,6 @@ async def test_manual_supersession_requires_current_source_and_foreground_author
         await case.prepare()
     assert case.adapter.recovery_path.read_bytes() == saved
     assert not case.raw.compactions and not case.raw.sent
-
-
-def test_manual_recovery_source_prefixes_share_one_canonical_encoding_pass(monkeypatch):
-    from amplifier_web import context_continuity
-    messages = [{'role': 'assistant', 'content': f'Original {index} — ' + 'evidence ' * 128}
-                for index in range(128)]
-    prefixes = {end: digest(messages[:end]) for end in range(1, len(messages) + 1)}
-    expected = digest(messages)
-    encode = context_continuity.json.dumps
-    encoded_rows = []
-    def observe(value, **kwargs):
-        encoded_rows.append(value)
-        return encode(value, **kwargs)
-    monkeypatch.setattr(context_continuity.json, 'dumps', observe)
-    assert context_continuity._source_digest(messages, prefixes=prefixes) == expected
-    assert len(encoded_rows) == len(messages)
-    assert all(len(value) == 1 for value in encoded_rows)
-    prefixes[32] = '0' * 64
-    with pytest.raises(RuntimeError, match='recovery_source_changed'):
-        context_continuity._source_digest(messages, prefixes=prefixes)
-    with pytest.raises(UnicodeEncodeError):
-        context_continuity._source_digest([{'role': 'user', 'content': '\ud800'}], prefixes={1: '0' * 64})
 
 
 @pytest.mark.parametrize('written', [False, True], ids=['before-save', 'lost-save-ack'])

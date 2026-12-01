@@ -164,18 +164,20 @@ async def test_cold_human_edit_uses_saved_choice_without_replaying_manual_recove
         assert checkpoint["summary"] and checkpoint["identity"]["model"] == source["model"]
         await append_recovery_evidence(first.context, [str(i) for i in range(10)])
         originals = copy.deepcopy(await first.context.get_messages())
+        await first.context.add_message({"role": "user", "content": "Interrupted input to edit."})
+        await first.checkpoint()
+        before = copy.deepcopy(await first.context.get_messages())
         legacy = {"commandId": "old-manual", "state": "unknown",
             "code": "recovery_outcome_unknown", "interruptionRevision": 1,
             "targetBytes": 1_500_000,
             "contract": {"version": 1, "sha256": digest(first.controls.recovery_contract())},
             "identity": copy.deepcopy(checkpoint["identity"]),
-            "sourceRevision": {"messages": len(originals), "sha256": digest(originals)},
+            # The person's later edit replaces an input of this abandoned
+            # attempt, while the accepted checkpoint's originals stay intact.
+            "sourceRevision": {"messages": len(before), "sha256": digest(before)},
             "progress": copy.deepcopy(checkpoint), "completedParts": 9}
         first.adapter.recovery_path.write_text(json.dumps({"version": 1,
             "current": "old-manual", "attempts": {"old-manual": legacy}}))
-        await first.context.add_message({"role": "user", "content": "Interrupted input to edit."})
-        await first.checkpoint()
-        before = copy.deepcopy(await first.context.get_messages())
         await coordinator.mount("providers", first.raw, name="openai")
         await first.controls.perform("provider.select", {
             **target, "expectedConnectionKey": "same-test-account"})
