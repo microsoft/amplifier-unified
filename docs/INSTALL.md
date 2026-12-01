@@ -13,7 +13,7 @@ has no installer link yet.
 | --- | --- | --- |
 | Windows 11, Intel or AMD | 0.138.9 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/AmplifierUnifiedSetup-0.138.9-windows-x64.exe) |
 | Mac, Apple silicon | 0.138.9 | **Preview:** [Download disk image](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-setup-0.138.9-darwin-aarch64.dmg) |
-| Mac, Intel | 0.138.8 | **Preview:** [Download disk image](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.8/amplifier-unified-setup-0.138.8-darwin-x86_64.dmg) |
+| Mac, Intel | 0.138.9 | **Preview:** [Download disk image](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-setup-0.138.9-darwin-x86_64.dmg) |
 | Linux, Intel or AMD (x86-64) | 0.138.9 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-0.138.9-linux-x86_64.run) |
 | Linux, ARM64 | 0.138.9 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-0.138.9-linux-aarch64.run) |
 | WSL 2, Intel or AMD (x86-64) | 0.138.9 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-0.138.9-linux-x86_64.run) |
