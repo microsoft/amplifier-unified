@@ -1,0 +1,195 @@
+"""Online entry uses native lifecycle owners; no live Windows state is touched."""
+from contextlib import contextmanager, nullcontext
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from amplifier_web import consumer_online_windows as online
+from amplifier_web import windows_files, windows_consumer as consumer, windows_service as service
+from amplifier_web import application_generations as generations
+from tests.test_windows_packaged_host import payload as make_payload
+
+
+@pytest.fixture
+def private(monkeypatch):
+    @contextmanager
+    def directory(path, *, owned_root, create=False):
+        path = Path(path)
+        assert path.is_relative_to(owned_root)
+        if create:
+            path.mkdir(parents=True, exist_ok=True)
+        if not path.is_dir():
+            raise FileNotFoundError(path)
+        class Owned:
+            def read_private(self, name, *, limit):
+                value = (path / name).read_bytes()
+                assert len(value) <= limit
+                return value
+            def publish_private(self, name, value, *, replace=False):
+                with (path / name).open('wb' if replace else 'xb') as output:
+                    output.write(value)
+            def remove_private(self, name, checksum):
+                target = path / name
+                assert hashlib.sha256(target.read_bytes()).hexdigest() == checksum
+                target.unlink()
+        yield Owned()
+    monkeypatch.setattr(windows_files, 'address', lambda path: Path(path))
+    monkeypatch.setattr(windows_files, 'directory', directory)
+    monkeypatch.setattr(consumer, '_one_at_a_time', lambda root: nullcontext())
+    monkeypatch.setattr(service, '_read', lambda *args: ({'state': 3, 'instances': 0}, None))
+
+
+@pytest.fixture
+def selected(tmp_path):
+    source = tmp_path / 'selected'
+    delivery = make_payload(source, '2.0.0', 'b' * 40)
+    manifest = json.loads((source / 'bundle.json').read_bytes())
+    for name in ('uv/uv.exe', 'uv/LICENSE-MIT', 'git/cmd/git.exe', 'git/bin/bash.exe', 'amplifier-unified.exe'):
+        path = source / 'setup/windows' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = b'MZ synthetic helper ' + name.encode()
+        path.write_bytes(raw); path.chmod(0o644)
+        manifest['files'].append({'path': path.relative_to(source).as_posix(), 'size': len(raw),
+                                 'mode': 0o644, 'sha256': hashlib.sha256(raw).hexdigest()})
+    raw = json.dumps(manifest).encode(); (source / 'bundle.json').write_bytes(raw)
+    delivery['manifestSha256'] = hashlib.sha256(raw).hexdigest()
+    return source, delivery, manifest
+
+
+def request(root, selected):
+    source, delivery, manifest = selected
+    return {'schemaVersion': 1, 'action': 'install', 'destination': str(root), 'payload': str(source),
+            'version': '2.0.0', 'revision': 'b' * 40, 'target': online.TARGET,
+            'channel': 'preview', 'delivery': delivery, 'yes': True, 'repair': True,
+            'noOpen': True, 'startup': False}
+
+
+@pytest.mark.asyncio
+async def test_fresh_stages_verified_bytes_and_uses_the_installed_child(tmp_path, monkeypatch, private, selected):
+    root = tmp_path / 'install'
+    monkeypatch.setattr(online, '_verified', lambda value: selected)
+    calls = []
+    async def child(actual_root, python, value, phase):
+        calls.append((actual_root, python, phase))
+        assert online.payload.read is not None  # The receipt owner remains unchanged.
+        receipt = json.loads((root / online.payload.RECEIPT).read_bytes())
+        assert receipt['delivery'] == selected[1]
+        assert (root / 'uv/uv.exe').read_bytes() == (selected[0] / 'setup/windows/uv/uv.exe').read_bytes()
+        assert online._started(root)['id'] == value['operation']
+        return online._result(root, 'installed', 'Stopped')
+    monkeypatch.setattr(online, '_child', child)
+    before = (selected[0] / 'bundle.json').read_bytes()
+    result = await online.run(request(root, selected))
+    assert result['status'] == 'installed'
+    assert calls == [(root, root / 'host/python/python.exe', 'fresh')]
+    assert not (root / online.uninstall.STARTED).exists()
+    assert (selected[0] / 'bundle.json').read_bytes() == before
+    assert (root / 'host/bundle.json').read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_unknown_child_retains_operation_and_next_entry_does_not_repeat(tmp_path, monkeypatch, private, selected):
+    root = tmp_path / 'install'
+    monkeypatch.setattr(online, '_verified', lambda value: selected)
+    calls = []
+    async def child(*args):
+        calls.append(args)
+        return online._result(root, 'unknown', 'No confirmed outcome')
+    monkeypatch.setattr(online, '_child', child)
+    first = await online.run(request(root, selected))
+    raw = (root / online.uninstall.STARTED).read_bytes()
+    second = await online.run(request(root, selected))
+    assert first['status'] == second['status'] == 'unknown'
+    assert len(calls) == 1 and (root / online.uninstall.STARTED).read_bytes() == raw
+
+
+@pytest.mark.asyncio
+async def test_confirmation_and_adoption_intent_refuse_before_creating_files(tmp_path, monkeypatch, private, selected):
+    root = tmp_path / 'install'
+    value = request(root, selected)
+    monkeypatch.setattr(online, '_verified', lambda value: pytest.fail('no download/staging effect'))
+    result = await online.run({**value, 'yes': False})
+    assert result['status'] == 'confirmation-required' and not root.exists()
+    with pytest.raises(ValueError, match='No existing'):
+        await online.run({**value, 'adoptExisting': True})
+    assert not root.exists()
+
+
+def test_helpers_refuse_unlisted_or_changed_tools_without_replacing_existing(tmp_path, private, selected):
+    source, delivery, manifest = selected
+    root = tmp_path / 'install'; root.mkdir()
+    changed = source / 'setup/windows/uv/uv.exe'
+    changed.write_bytes(b'changed')
+    with pytest.raises(ValueError, match='changed during copying'):
+        online._helpers(root, source, manifest)
+    assert not (root / 'git').exists()
+    with pytest.raises(FileExistsError):
+        online._helpers(root, source, manifest)
+
+
+def test_only_complete_same_program_setup_supplies_channel(tmp_path, monkeypatch, private):
+    root = tmp_path / 'install'; home = root / 'app'; home.mkdir(parents=True)
+    monkeypatch.setattr(online.paths, 'from_home', lambda value: root)
+    monkeypatch.setattr(online.payload, 'record', lambda home: {'version': '2.0.0', 'revision': 'b' * 40})
+    monkeypatch.setattr(generations, 'active', lambda home: None)
+    complete = {'schema': 1, 'packaged': True, 'version': '2.0.0', 'revision': 'b' * 40,
+                'releaseChannel': 'experimental', 'channelSetupOperation': 'a' * 32}
+    (root / online.uninstall.COMPLETE).write_text(json.dumps(complete))
+    assert online.setup_channel(home) == {'channel': 'experimental', 'operation': 'a' * 32,
+                                           'version': '2.0.0', 'revision': 'b' * 40}
+    monkeypatch.setattr(generations, 'active', lambda home: {'version': '3.0.0', 'revision': 'c' * 40})
+    assert online.setup_channel(home) is None
+    assert json.loads((root / online.uninstall.COMPLETE).read_text()) == complete
+
+
+def test_ordinary_script_has_no_native_setup_channel(tmp_path, monkeypatch):
+    monkeypatch.setattr(online.paths, 'from_home', lambda value: pytest.fail('not a packaged installation'))
+    assert online.setup_channel(tmp_path / 'ordinary-data') is None
+
+
+@pytest.mark.asyncio
+async def test_native_finish_uses_authenticated_health_not_launch_return_shape(tmp_path, monkeypatch, private):
+    root = tmp_path / 'install'; (root / 'app').mkdir(parents=True)
+    calls = []
+    monkeypatch.setattr(online.payload, 'record', lambda home: {})
+    monkeypatch.setattr(consumer, 'audit', lambda root: calls.append('audit'))
+    monkeypatch.setattr(consumer, 'integrate', lambda root: calls.append('integrate'))
+    async def launch(root, **kwargs):
+        calls.append(('launch', kwargs))
+        return {'background': True}  # Actual owner does not promise an `ok` field.
+    async def health(root):
+        calls.append('health'); return {'ok': True}
+    monkeypatch.setattr(consumer, 'launch', launch)
+    monkeypatch.setattr(online.payload, 'observe_installed', health)
+    value = {'kind': 'fresh', 'operation': 'a' * 32, 'version': '2.0.0', 'revision': 'b' * 40,
+             'channel': 'preview', 'noOpen': True}
+    result = await online._finish(root, value, fresh=True)
+    assert result['status'] == 'ready'
+    assert calls == ['audit', 'integrate', ('launch', {'open_browser': False}), 'health']
+    complete = json.loads((root / online.uninstall.COMPLETE).read_bytes())
+    assert complete['releaseChannel'] == 'preview' and complete['channelSetupOperation'] == 'a' * 32
+
+
+@pytest.mark.asyncio
+async def test_stopped_installation_never_starts_on_finish(tmp_path, monkeypatch, private):
+    root = tmp_path / 'install'; (root / 'app').mkdir(parents=True)
+    monkeypatch.setattr(online.payload, 'record', lambda home: {})
+    monkeypatch.setattr(consumer, 'audit', lambda root: None)
+    monkeypatch.setattr(consumer, 'integrate', lambda root: None)
+    monkeypatch.setattr(consumer, 'launch', lambda *args, **kwargs: pytest.fail('no implicit start'))
+    value = {'kind': 'fresh', 'operation': 'a' * 32, 'version': '2.0.0', 'revision': 'b' * 40,
+             'channel': 'recommended', 'startup': False}
+    assert (await online._finish(root, value, fresh=True))['status'] == 'installed'
+
+
+@pytest.mark.asyncio
+async def test_changed_operation_never_enters_native_effect(tmp_path, monkeypatch, private):
+    root = tmp_path / 'install'; root.mkdir()
+    value = {'schema': 1, 'kind': 'online-setup', 'id': 'a' * 32, 'root': str(root), 'selection': {}}
+    (root / online.uninstall.STARTED).write_text(json.dumps(value))
+    monkeypatch.setattr(online.payload, 'installation', lambda root: pytest.fail('no effect'))
+    with pytest.raises(ValueError, match='operation changed'):
+        await online._effect({'root': str(root), 'operation': 'b' * 32, 'delivery': {}, 'phase': 'fresh'})
