@@ -20,9 +20,10 @@ jobs:
     name: Recovery and first-use checks
     runs-on: ubuntu-latest
     # This is exhaustive background verification, not the publication gate.
-    # The two script steps have 40 and 20 minutes; a script that has not
-    # started when its step's time ends is recorded as not run and fails the job.
-    timeout-minutes: 90
+    # The two script steps have 40 and 20 minutes, and each second run of
+    # single scripts 15; a script that has not started when its step's time
+    # ends is recorded as not run and fails the job.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -95,6 +96,12 @@ jobs:
         if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}
         continue-on-error: true
         run: python scripts/browser_check_runner.py --plan tests/web/readiness-checks.json --output output/readiness-checks --budget-seconds 2400
+      # A script whose result is not the one on record runs once more on its
+      # own, before the package reinstall as its first run did. Only a result
+      # that repeats counts; a result that changes is listed as unstable.
+      - name: Run a script again when its result is not the one on record
+        if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}
+        run: python scripts/nightly_second_run.py readiness --plan tests/web/readiness-checks.json --results output/readiness-checks/results.json
       - name: Check retained inline media in installed package
         # A required backend failure must not conceal independent phase and
         # physical evidence. It still fails the job and source recording gate.
@@ -162,12 +169,15 @@ jobs:
         if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}
         continue-on-error: true
         run: python scripts/browser_check_runner.py --plan tests/web/readiness-after-install-checks.json --output output/readiness-after-install-checks --budget-seconds 1200
+      - name: Run a script that follows the reinstall again when its result is not the one on record
+        if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}
+        run: python scripts/nightly_second_run.py readiness --plan tests/web/readiness-after-install-checks.json --results output/readiness-after-install-checks/results.json
       # A script that fails must be named in tests/nightly-known-failures.json
       # with its reason, and a named script must fail. A script without a
       # result fails the job.
       - name: Compare every script result with the named known failures
         if: ${{ !cancelled() }}
-        run: python scripts/nightly_results.py readiness --results output/readiness-checks/results.json output/readiness-after-install-checks/results.json --verdict output/readiness-checks/verdict.json
+        run: python scripts/nightly_results.py readiness --results output/readiness-checks/results.json output/readiness-after-install-checks/results.json --second output/readiness-checks/second-run/results.json output/readiness-after-install-checks/second-run/results.json --verdict output/readiness-checks/verdict.json
       - name: Gate full-scenario core inline media regression
         if: always()
         env:

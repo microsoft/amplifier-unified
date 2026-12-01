@@ -139,7 +139,9 @@ compare it with `tests/nightly-known-failures.json`; the
 name there is a debt with a reason, not an acceptance. When you repair a named
 test, or the product behind it, remove its name in the same change: a named
 item that passes fails its lane. Add a name only with a reason that the next
-reader can act on, never only to make a lane pass. No pull-request check runs
+reader can act on, never only to make a lane pass. A browser item whose result
+changes on its second run is listed in the job summary: treat that as a report
+of an unstable check, not as a pass. No pull-request check runs
 these lanes, so a product change can break a test that only the nightly runs;
 the next nightly then names it as a new failure.
 

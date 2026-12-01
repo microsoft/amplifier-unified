@@ -29,6 +29,7 @@ def load(name):
 results = load('nightly_results')
 parts = load('pytest_parts')
 runner = load('browser_check_runner')
+second_run = load('nightly_second_run')
 
 
 def names(root, **lanes):
@@ -94,6 +95,156 @@ def test_a_name_of_another_part_is_not_this_part_s_problem():
         ('here', 'named, but this run has no such item: remove the name')]
 
 
+# A second run of an item whose result is not the one on record.
+
+def test_only_a_result_that_repeats_counts_and_a_changed_one_is_listed():
+    outcomes = {'flaky-failure': 'failed', 'real-failure': 'failed', 'not-run-again': 'failed',
+                'flaky-pass': 'passed', 'repaired': 'passed', 'known': 'failed', 'steady': 'passed'}
+    named_failures = {'flaky-pass': 'r', 'repaired': 'r', 'known': 'r'}
+    assert results.unexpected(outcomes, named_failures, {}) == [
+        'flaky-failure', 'flaky-pass', 'not-run-again', 'real-failure', 'repaired']
+    second = {'flaky-failure': 'passed', 'real-failure': 'failed', 'flaky-pass': 'failed', 'repaired': 'passed',
+              'steady': 'failed'}
+    changed = {}
+    assert results.judge(outcomes, named_failures, {}, second=second, changed=changed) == [
+        ('not-run-again', 'failed'),
+        ('real-failure', 'failed twice'),
+        ('repaired', 'passed twice, but named as a known failure: remove the name')]
+    assert changed == {'flaky-failure': ('failed', 'passed'), 'flaky-pass': ('passed', 'failed')}
+
+
+def test_a_second_result_never_excuses_a_missing_result_or_a_name_without_an_item():
+    second = {'cut-off': 'passed', 'gone': 'failed'}
+    assert results.judge({'cut-off': 'no result (budget_exhausted)'}, {'gone': 'r'}, {}, second=second) == [
+        ('cut-off', 'no result (budget_exhausted)'),
+        ('gone', 'named, but this run has no such item: remove the name')]
+
+
+def test_an_item_that_a_stopped_first_run_left_out_takes_its_result_from_the_second_run():
+    outcomes = {'leaked': 'failed', 'next': results.LEFT_OUT, 'next-known': results.LEFT_OUT,
+                'next-broken': results.LEFT_OUT, 'next-repaired': results.LEFT_OUT, 'never-ran': results.LEFT_OUT,
+                'cut-off': 'no result (budget_exhausted)'}
+    assert results.left_out(outcomes) == ['never-ran', 'next', 'next-broken', 'next-known', 'next-repaired']
+    second = {'leaked': 'passed', 'next': 'passed', 'next-known': 'failed', 'next-broken': 'failed',
+              'next-repaired': 'passed', 'cut-off': 'passed'}
+    changed = {}
+    assert results.judge(outcomes, {'next-known': 'r', 'next-repaired': 'r'}, {}, second=second, changed=changed) == [
+        ('cut-off', 'no result (budget_exhausted)'),
+        ('never-ran', 'no result (unsafe_cleanup)'),
+        ('next-broken', 'failed'),
+        ('next-repaired', 'passed, but named as a known failure: remove the name')]
+    assert changed == {'leaked': ('failed', 'passed'), 'next': ('left out', 'passed'),
+                       'next-known': ('left out', 'failed'), 'next-broken': ('left out', 'failed'),
+                       'next-repaired': ('left out', 'passed')}
+
+
+def test_a_changed_result_passes_the_lane_and_is_reported(tmp_path, monkeypatch, capsys):
+    summary = tmp_path / 'summary.md'
+    monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(summary))
+    names(tmp_path, browser={'fails': {'stale': 'Reason.'}})
+    first = receipt(tmp_path / 'out/results.json', [('good', 'passed', None), ('flaky', 'failed', None),
+                                                   ('stale', 'failed', None)])
+    again = receipt(tmp_path / 'out/second-run/results.json', [('flaky', 'passed', None)])
+    verdict = tmp_path / 'verdict.json'
+    command = ['browser', '--results', str(first), '--verdict', str(verdict)]
+    assert results.main(command, root=tmp_path) == 1
+    assert results.main([*command, '--second', str(again), str(tmp_path / 'missing/results.json')], root=tmp_path) == 0
+    assert json.loads(verdict.read_text())['changedOnSecondRun'] == {'flaky': ['failed', 'passed']}
+    assert '::warning title=Changed result on a second run::flaky: failed, then passed.' in capsys.readouterr().out
+    text = summary.read_text()
+    assert '### Changed result on a second run' in text and '| `flaky` | failed | passed |' in text
+    receipt(again, [('flaky', 'failed', None)])
+    assert results.main([*command, '--second', str(again)], root=tmp_path) == 1
+    assert json.loads(verdict.read_text())['problems'] == [['flaky', 'failed twice']]
+
+
+def second_run_fixture(tmp_path, rows, lane=None):
+    (tmp_path / 'tests/web').mkdir(parents=True, exist_ok=True)
+    (tmp_path / 'tests/web/plan.json').write_text(json.dumps({'schemaVersion': 1, 'scenarios': [
+        {'id': name, 'command': ['node', name + '.mjs']} for name, _, _ in rows]}))
+    names(tmp_path, **(lane or {}))
+    return receipt(tmp_path / 'output/lane/results.json', rows)
+
+
+def test_the_second_run_starts_the_runner_for_the_unexpected_items_only(tmp_path, capsys):
+    first = second_run_fixture(tmp_path, [('good', 'passed', None), ('new', 'failed', None), ('stale', 'failed', None),
+                                         ('repaired', 'passed', None), ('varies', 'failed', None)],
+                               {'browser': {'fails': {'stale': 'r', 'repaired': 'r'}, 'unstable': {'varies': 'r'}}})
+    (first.parent / 'new').mkdir()
+    (first.parent / 'new/screenshot.png').write_text('first')
+    (first.parent / 'good').mkdir()
+    calls = []
+
+    def run(command, cwd):
+        calls.append((command, cwd))
+        return subprocess.CompletedProcess(command, 1)
+
+    arguments = ['browser', '--plan', 'tests/web/plan.json', '--results', str(first)]
+    assert second_run.main(arguments, root=tmp_path, run=run) == 0
+    (command, cwd), = calls
+    assert cwd == tmp_path and command == [
+        sys.executable, str(tmp_path / 'scripts/browser_check_runner.py'), '--plan', 'tests/web/plan.json',
+        '--only', str(first.parent / 'second-run-items.txt'), '--output', str(first.parent / 'second-run'),
+        '--budget-seconds', '900']
+    assert (first.parent / 'second-run-items.txt').read_text() == 'new\nrepaired\n'
+    # The item gets an empty evidence folder; what its first run left is kept, and other items keep theirs.
+    assert not (first.parent / 'new').exists() and (first.parent / 'good').is_dir()
+    assert (first.parent / 'first-run/new/screenshot.png').read_text() == 'first'
+    assert 'Running again: new, repaired' in capsys.readouterr().out
+
+
+def test_nothing_runs_again_without_an_unexpected_result_a_first_run_or_with_too_many(tmp_path, capsys):
+    def run(command, cwd):
+        raise AssertionError('The runner was started')
+
+    first = second_run_fixture(tmp_path, [('good', 'passed', None), ('stale', 'failed', None)],
+                               {'readiness': {'fails': {'stale': 'r'}}})
+    arguments = ['readiness', '--plan', 'tests/web/plan.json', '--results', str(first)]
+    assert second_run.main(arguments, root=tmp_path, run=run) == 0
+    assert 'nothing runs again' in capsys.readouterr().out
+    assert second_run.main(['readiness', '--plan', 'tests/web/plan.json', '--results', str(tmp_path / 'none.json')],
+                           root=tmp_path, run=run) == 0
+    assert second_run.main(['readiness', '--plan', 'tests/web/absent.json', '--results', str(first)],
+                           root=tmp_path, run=run) == 0
+    many = second_run_fixture(tmp_path, [(f'item-{index}', 'failed', None) for index in range(second_run.MOST + 1)])
+    assert second_run.main(['readiness', '--plan', 'tests/web/plan.json', '--results', str(many)],
+                           root=tmp_path, run=run) == 0
+    assert 'is not an unstable check' in capsys.readouterr().out
+    assert not (many.parent / 'second-run-items.txt').exists()
+
+
+def test_the_second_run_includes_the_items_that_a_stopped_first_run_left_out(tmp_path):
+    rows = [(f'broken-{index}', 'failed', None) for index in range(second_run.MOST + 1)]
+    rows += [('leaked', 'failed', None)] + [(f'after-{index}', 'unrun', 'unsafe_cleanup') for index in range(40)]
+    rows += [('late', 'unrun', 'budget_exhausted')]
+    first = second_run_fixture(tmp_path, rows)
+    calls = []
+
+    def run(command, cwd):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    assert second_run.main(['browser', '--plan', 'tests/web/plan.json', '--results', str(first)],
+                           root=tmp_path, run=run) == 0
+    # Too many unexpected results do not run again; the left-out items still do, with time for all of them.
+    listed = (first.parent / 'second-run-items.txt').read_text().split()
+    assert listed == sorted(f'after-{index}' for index in range(40))
+    command, = calls
+    assert command[command.index('--budget-seconds') + 1] == '1200'
+
+
+def test_the_runner_runs_only_the_named_scenarios_of_the_plan(tmp_path):
+    plan = {'schemaVersion': 1, 'scenarios': [{'id': name, 'command': ['node', name + '.mjs']}
+                                              for name in ('one', 'two', 'three')]}
+    listed = tmp_path / 'items.txt'
+    listed.write_text('three\n\none\n')
+    assert [row['id'] for row in runner.only_named(plan, listed)['scenarios']] == ['one', 'three']
+    for content in ('', 'one\nunknown\n', 'one\none\n'):
+        listed.write_text(content)
+        with pytest.raises(ValueError, match='listed once and belong to this plan'):
+            runner.only_named(plan, listed)
+
+
 # The list of names.
 
 def test_a_revision_without_the_list_names_nothing(tmp_path):
@@ -151,7 +302,7 @@ def test_a_plan_lane_passes_only_when_results_match_the_names(tmp_path, monkeypa
     assert results.main(['readiness', '--results', str(path), '--verdict', str(verdict)], root=tmp_path) == 0
     assert json.loads(verdict.read_text()) == {
         'schemaVersion': 1, 'lane': 'readiness', 'part': None, 'results': 3, 'complete': True, 'problems': [],
-        'failedAsNamed': ['stale'], 'unstable': {'varies': 'passed'}}
+        'failedAsNamed': ['stale'], 'unstable': {'varies': 'passed'}, 'changedOnSecondRun': {}}
     assert 'FAILED AS NAMED  stale' in capsys.readouterr().out
     receipt(path, [('good', 'failed', None), ('stale', 'passed', None), ('varies', 'failed', None)])
     assert results.main(['readiness', '--results', str(path), '--verdict', str(verdict)], root=tmp_path) == 1
@@ -373,8 +524,16 @@ def test_the_runner_adds_the_part_to_the_one_fixed_python_command():
     ['--python-suite', '--part', '7/6', '--output', 'out'],
     ['--python-suite', '--part', 'two', '--output', 'out'],
     ['--plan', 'tests/web/browser-checks.json', '--part', '1/6', '--output', 'out'],
+    ['--python-suite', '--only', 'items.txt', '--output', 'out'],
+    ['--plan', 'tests/web/browser-checks.json', '--only', 'items.txt', '--attachment-consumption', '--output', 'out'],
+    ['--only', 'items.txt', '--output', 'out'],
 ])
-def test_the_runner_refuses_a_bad_part_and_a_part_of_a_browser_plan(arguments, monkeypatch):
+def test_the_runner_refuses_a_bad_part_and_a_part_or_named_scenarios_where_they_do_not_apply(arguments, monkeypatch):
+    def reached(*_args, **_kwargs):
+        raise AssertionError('The runner went on to read a plan or to run')
+    # The refusal comes first: nothing is read or started.
+    monkeypatch.setattr(runner, 'load_plan', reached)
+    monkeypatch.setattr(runner, 'python_suite', reached)
     monkeypatch.setattr(sys, 'argv', ['browser_check_runner.py', *arguments])
     with pytest.raises(SystemExit) as stopped:
         runner.main()
@@ -433,19 +592,31 @@ def test_readiness_runs_both_plans_then_compares_and_keeps_every_result():
     for row in runs:
         assert row['continue-on-error'] == 'true'
         assert row['if'] == "${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}"
+    # Each plan's unexpected results run again right after that plan, on the same side of the reinstall.
+    again = [row for row in rows if 'nightly_second_run.py' in row.get('run', '')]
+    assert [row['run'] for row in again] == [
+        'python scripts/nightly_second_run.py readiness --plan tests/web/readiness-checks.json '
+        '--results output/readiness-checks/results.json',
+        'python scripts/nightly_second_run.py readiness --plan tests/web/readiness-after-install-checks.json '
+        '--results output/readiness-after-install-checks/results.json']
+    for row in again:
+        assert row['if'] == "${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}"
+        assert 'continue-on-error' not in row
     compare, = [row for row in rows if 'nightly_results.py' in row.get('run', '')]
     assert compare['if'] == '${{ !cancelled() }}' and 'continue-on-error' not in compare
     assert compare['run'] == (
         'python scripts/nightly_results.py readiness --results output/readiness-checks/results.json '
-        'output/readiness-after-install-checks/results.json --verdict output/readiness-checks/verdict.json')
+        'output/readiness-after-install-checks/results.json --second output/readiness-checks/second-run/results.json '
+        'output/readiness-after-install-checks/second-run/results.json --verdict output/readiness-checks/verdict.json')
     reinstall = next(row for row in rows if 'uv pip install --python .venv/bin/python --no-deps --reinstall .' in row.get('run', ''))
-    assert rows.index(runs[0]) < rows.index(reinstall) < rows.index(runs[1]) < rows.index(compare)
+    order = [rows.index(row) for row in (runs[0], again[0], reinstall, runs[1], again[1], compare)]
+    assert order == sorted(order)
     # No script runs outside the plans, so none can stop the scripts after it.
     assert not [row for row in rows if 'browser.mjs' in row.get('run', '') and 'inline-media' not in row['run']]
     upload = next(row for row in rows if row.get('with', {}).get('name', '').startswith('public-readiness-scripts-'))
     assert upload['if'] == 'always()'
     assert upload['with']['path'].split() == ['output/readiness-checks/', 'output/readiness-after-install-checks/']
-    assert int(job['timeout-minutes']) * 60 > 2400 + 1200
+    assert int(job['timeout-minutes']) * 60 > 2400 + 1200 + 2 * 900
 
 
 def test_the_browser_lane_lets_every_scenario_start_and_compares_the_full_plan_only():
@@ -455,11 +626,16 @@ def test_the_browser_lane_lets_every_scenario_start_and_compares_the_full_plan_o
     run = next(row for row in job['steps'] if row.get('name') == 'Run all extended browser scenarios serially')
     assert run['run'].count('--budget-seconds 4500') == 2 and '1500' not in run['run']
     assert run['continue-on-error'] == '${{ ' + plain + ' }}'
+    again, = [row for row in job['steps'] if 'nightly_second_run.py' in row.get('run', '')]
+    assert again['if'] == '${{ !cancelled() && ' + plain + ' }}' and 'continue-on-error' not in again
+    assert again['run'] == ('uv run --no-sync python scripts/nightly_second_run.py browser '
+                            '--plan tests/web/browser-checks.json --results output/browser-checks/results.json')
     compare, = [row for row in job['steps'] if 'nightly_results.py' in row.get('run', '')]
     assert compare['if'] == '${{ !cancelled() && ' + plain + ' }}'
     assert compare['run'] == ('python scripts/nightly_results.py browser --results output/browser-checks/results.json '
+                              '--second output/browser-checks/second-run/results.json '
                               '--verdict output/browser-checks/verdict.json')
-    assert job['steps'].index(run) < job['steps'].index(compare)
+    assert job['steps'].index(run) < job['steps'].index(again) < job['steps'].index(compare)
     # 200 scenarios is the plan's limit; at the measured 18 seconds each they need 60 minutes.
     assert 4500 >= 200 * 18 and int(job['timeout-minutes']) * 60 > 4500
 

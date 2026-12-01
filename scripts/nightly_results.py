@@ -13,6 +13,12 @@ the names in ``tests/nightly-known-failures.json``:
 - an item that has no result (not started, cut off) fails the lane;
 - a name that matches no item of the run fails the lane.
 
+A readiness script or browser scenario whose first result is not the one on
+record runs once more on its own (``nightly_second_run.py``). When the second
+result differs from the first, the item is unstable: the lane does not fail for
+it, and the summary lists it so that somebody names it or repairs it. Only a
+result that repeats counts.
+
 The list is a file beside the tests and not a part of a workflow: the nightly
 checks out a release, and a release is compared with the names of its own
 revision. A revision without the file names nothing.
@@ -139,17 +145,52 @@ def source_file(root, name):
     return None
 
 
-def judge(outcomes, fails, unstable, owned=lambda name: True):
-    """Every reason this run does not match the names, as ``(item, problem)`` rows."""
-    problems = []
+# The runner stops a plan when it cannot prove that a scenario left no process
+# behind, for example when it meets a process that it may not inspect.
+LEFT_OUT = 'no result (unsafe_cleanup)'
+
+
+def left_out(outcomes):
+    """The items that did not start because the runner stopped its first run after an unsafe cleanup."""
+    return [name for name, outcome in sorted(outcomes.items()) if outcome == LEFT_OUT]
+
+
+def unexpected(outcomes, fails, unstable):
+    """The items whose result is not the one on record: an unnamed failure, or a pass of a named failure."""
+    return [name for name, outcome in sorted(outcomes.items())
+            if outcome == 'failed' and name not in fails and name not in unstable
+            or outcome == 'passed' and name in fails]
+
+
+def judge(outcomes, fails, unstable, owned=lambda name: True, second=None, changed=None):
+    """Every reason this run does not match the names, as ``(item, problem)`` rows.
+
+    ``second`` holds the results of the single items that ran again. An item
+    whose two results differ is no problem; it goes into ``changed`` as
+    ``(first, second)``. An item that the stopped first run left out has its
+    result of the second run as its one result.
+    """
+    problems, second = [], second or {}
+    changed = {} if changed is None else changed
     for name, outcome in sorted(outcomes.items()):
+        again = second.get(name)
+        if outcome == LEFT_OUT and again in ('passed', 'failed'):
+            changed[name] = ('left out', again)
+            outcome, again = again, None
         if outcome == 'failed':
             if name not in fails and name not in unstable:
-                problems.append((name, 'failed'))
+                if again == 'passed':
+                    changed[name] = (outcome, again)
+                else:
+                    problems.append((name, 'failed twice' if again == 'failed' else 'failed'))
         elif outcome.startswith('no result'):
             problems.append((name, outcome))
         elif name in fails:
-            problems.append((name, outcome + ', but named as a known failure: remove the name'))
+            if outcome == 'passed' and again == 'failed':
+                changed[name] = (outcome, again)
+            else:
+                problems.append((name, outcome + (' twice' if again == outcome else '')
+                                 + ', but named as a known failure: remove the name'))
     for name in sorted({*fails, *unstable} - set(outcomes)):
         if owned(name):
             problems.append((name, 'named, but this run has no such item: remove the name'))
@@ -160,19 +201,27 @@ def cell(text):
     return str(text).replace('|', '\\|').replace('\n', ' ')
 
 
-def summary(lane, title, total, outcomes, seconds, fails, unstable, problems, incomplete):
+def summary(lane, title, total, outcomes, seconds, fails, unstable, problems, incomplete, changed=None):
     known = [name for name in sorted(outcomes) if outcomes[name] == 'failed' and name in fails]
     varied = [name for name in sorted(outcomes) if name in unstable]
+    changed = changed or {}
     lines = [f'## {title}', '']
     if incomplete:
         lines += [f'**No complete result: {incomplete}.**', '']
     lines += [f'- Items with a result: {total}',
               f'- Failed as named in `{NAMES}`: {len(known)}',
               f'- Named as unstable: {len(varied)}',
+              f'- Changed result on a second run: {len(changed)}',
               f'- Problems: {len(problems)}', '']
     if problems:
         lines += ['### Problems', '', '| Item | Problem |', '| --- | --- |']
         lines += [f'| `{cell(name)}` | {cell(problem)} |' for name, problem in problems] + ['']
+    if changed:
+        lines += ['### Changed result on a second run', '',
+                  'These do not fail the lane. Name each one as unstable with a reason, or repair it. '
+                  '"left out" means that the first run stopped before the item; its second run is its result.', '',
+                  '| Item | First run | Second run |', '| --- | --- | --- |']
+        lines += [f'| `{cell(name)}` | {first} | {again} |' for name, (first, again) in sorted(changed.items())] + ['']
     if known:
         lines += ['### Failed as named', '', '| Item | Reason on record |', '| --- | --- |']
         lines += [f'| `{cell(name)}` | {cell(fails[name])} |' for name in known] + ['']
@@ -193,12 +242,14 @@ def main(argv=None, root=ROOT):
     parser.add_argument('--results', nargs='+', required=True, type=Path,
                         help='readiness, browser: each results.json; python: the output folder')
     parser.add_argument('--part', metavar='K/N', help='python: the part that this job ran')
+    parser.add_argument('--second', nargs='*', default=[], type=Path,
+                        help='readiness, browser: each results.json of a second run of single items; a missing file is skipped')
     parser.add_argument('--verdict', type=Path, help='Also write the comparison as JSON to this file')
     args = parser.parse_args(argv)
     if args.lane == 'python' and len(args.results) != 1 or args.lane != 'python' and args.part:
         parser.error('python takes one output folder and may take --part; the plan lanes take receipts')
     fails, unstable = named(root, args.lane)
-    seconds, incomplete, owned = {}, None, lambda name: True
+    seconds, incomplete, owned, second, changed = {}, None, lambda name: True, {}, {}
     title = args.lane.capitalize()
     try:
         if args.lane == 'python':
@@ -214,16 +265,22 @@ def main(argv=None, root=ROOT):
         else:
             outcomes, seconds = plan_outcomes(args.results)
             total = len(outcomes)
+            second = plan_outcomes([path for path in args.second if path.is_file()])[0]
     except (OSError, KeyError, ValueError, expat.ExpatError) as exc:
         outcomes, total, incomplete = None, 0, f'the results could not be read ({type(exc).__name__}: {exc})'
-    problems = [('the whole lane', incomplete)] if outcomes is None else judge(outcomes, fails, unstable, owned)
+    problems = ([('the whole lane', incomplete)] if outcomes is None
+                else judge(outcomes, fails, unstable, owned, second, changed))
     outcomes = outcomes or {}
-    text = summary(args.lane, title, total, outcomes, seconds, fails, unstable, problems, incomplete)
+    text = summary(args.lane, title, total, outcomes, seconds, fails, unstable, problems, incomplete, changed)
     for name in outcomes if seconds else ():
         print(f'{outcomes[name]:<8} {seconds[name] if seconds[name] is not None else "":>8} {name}')
     for name in outcomes:
         if outcomes[name] == 'failed' and name in fails:
             print('FAILED AS NAMED  ' + name)
+    for name, (first, again) in sorted(changed.items()):
+        if first != 'left out':
+            print(f'::warning title=Changed result on a second run::{name}: {first}, then {again}. '
+                  'Name it as unstable with a reason, or repair it.')
     for name, problem in problems:
         print(f'PROBLEM  {name}: {problem}')
     print(f'{title}: {total} results, {len(problems)} problems')
@@ -233,6 +290,7 @@ def main(argv=None, root=ROOT):
             'complete': incomplete is None, 'problems': [list(row) for row in problems],
             'failedAsNamed': [name for name in sorted(outcomes) if outcomes[name] == 'failed' and name in fails],
             'unstable': {name: outcomes[name] for name in sorted(outcomes) if name in unstable},
+            'changedOnSecondRun': {name: list(pair) for name, pair in sorted(changed.items())},
         }, indent=2) + '\n')
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as file:

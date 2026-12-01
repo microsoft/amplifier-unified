@@ -947,6 +947,21 @@ PYTHON_COMMAND = ['.venv/bin/python', '-u', '-m', 'pytest', '-v', '--tb=short',
                   '--junitxml=output/python-checks/junit.pending.xml']
 
 
+def only_named(plan, path):
+    """The scenarios of a plan that a file names, one name on a line, in the plan's order.
+
+    A second run of single scenarios uses it. A name that the plan does not
+    hold is refused: the file must come from a run of this same plan.
+    """
+    wanted = [line.strip() for line in Path(path).read_text().splitlines() if line.strip()]
+    rows = validate_plan(plan)
+    unknown = sorted(set(wanted) - {row['id'] for row in rows})
+    if not wanted or unknown or len(set(wanted)) != len(wanted):
+        raise ValueError('The named scenarios must be listed once and belong to this plan'
+                         + (': ' + ', '.join(unknown) if unknown else ''))
+    return {'schemaVersion': 1, 'scenarios': [row for row in rows if row['id'] in set(wanted)]}
+
+
 def python_parts():
     """The part rule that pytest loads; read here only to refuse a bad --part early."""
     path = Path(__file__).resolve().parent / 'pytest_parts.py'
@@ -1309,6 +1324,8 @@ def main():
     parser.add_argument('--initialize', action='store_true', help='Record unrun coverage before dependency setup')
     parser.add_argument('--python-suite', action='store_true', help='Full Python CI with an early job deadline')
     parser.add_argument('--finalize', action='store_true', help='Retain partial Python outcome; never execute')
+    parser.add_argument('--only', type=Path, metavar='FILE',
+                        help='Run only the scenarios of the plan that FILE names, one name on a line')
     parser.add_argument('--part', metavar='K/N', help='Full Python only: run part K of N of the test files')
     parser.add_argument('--app004-qualification', action='store_true',
                         help='Append fixed APP004 units and reload control, without reducing normal coverage')
@@ -1318,7 +1335,7 @@ def main():
                         help='Run only the fixed actual-host captured message delivery journey')
     args = parser.parse_args()
     if args.python_suite:
-        if args.plan or args.app004_qualification or args.attachment_consumption or args.captured_message_delivery or args.initialize and args.finalize:
+        if args.plan or args.only or args.app004_qualification or args.attachment_consumption or args.captured_message_delivery or args.initialize and args.finalize:
             parser.error('Full Python uses its fixed plan, separately from browser modes')
     elif not args.plan or args.finalize or args.part:
         parser.error('Browser modes require --plan; --finalize and --part are Python-only')
@@ -1327,6 +1344,8 @@ def main():
             python_parts().parse(args.part)
         except ValueError as exc:
             parser.error(str(exc))
+    if args.only and (args.app004_qualification or args.attachment_consumption or args.captured_message_delivery):
+        parser.error('Named scenarios are a share of the full plan, not of a fixed selection')
     if args.attachment_consumption and args.app004_qualification:
         parser.error('Attachment consumption and APP004 are separate selections')
     if args.captured_message_delivery and (args.attachment_consumption or args.app004_qualification):
@@ -1353,6 +1372,9 @@ def main():
     if args.captured_message_delivery:
         plan = captured_message_delivery_plan(plan)
         provenance['selection'] = 'captured-message-delivery-only'
+    if args.only:
+        plan = only_named(plan, args.only)
+        provenance['selection'] = 'named-scenarios'
     if args.initialize:
         ensure_evidence_directory(args.output)
         save(args.output, initial_report(plan, provenance))

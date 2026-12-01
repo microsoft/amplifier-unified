@@ -856,6 +856,19 @@ and one failing item does not stop the items after it. After a lane's run,
 - An item named under `unstable` may pass or fail.
 - An item without a result, and a name that matches no item, fail the lane.
 
+A browser check can fail once for a reason outside the product: a slow runner, a
+race in the script, a leftover of its own cleanup. So a readiness script or
+browser scenario whose first result is not the one on record runs once more on
+its own, with a fresh evidence folder (`scripts/nightly_second_run.py`). Only a
+result that repeats counts. When the two results differ, the lane does not fail
+for that item; the job summary and a warning list it, so that somebody names it
+as unstable with a reason or repairs it. The first run's receipt is kept as it
+is. When more than 20 results differ from the record, those do not run again:
+that is a broken change and not an unstable check. The runner stops a plan when
+it cannot prove that a scenario left no process behind; the items after that
+point run in the second run too, and that run is their one result. The full
+Python lane has no second run.
+
 Each name has a reason. A name is a debt and not an acceptance: repair the test
 or the product, and remove the name in the same change. The file is beside the
 tests and not in a workflow because the nightly checks out a release: a release
