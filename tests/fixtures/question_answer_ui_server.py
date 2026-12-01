@@ -105,7 +105,7 @@ def draft_intact(service, session_id, ordinary, canary_clients, expected_digest)
 
 async def install(app):
     try:
-        return await _install(app)
+        return await (install_external(app) if '--external-text' in sys.argv else _install(app))
     except BaseException:
         # Before a runner/client receives the app, this producer owns cleanup.
         # Include cancellation, not only ordinary seeding exceptions.
@@ -215,6 +215,99 @@ async def _install(app):
             return web.json_response({
                 'ordinarySendCount': runtime.ordinary_send_count,
                 'draftUnchanged': bool(drafts_unchanged), 'answers': answers})
+
+    app.router.add_get('/fixture/question-answer-descriptor', describe)
+    app.router.add_get('/fixture/question-answer-proof', proof)
+    return descriptor
+
+
+class ExternalTextCollector:
+    """Replace only the wire participant; host admission/settlement stay real."""
+    supports_retirement = False
+
+    def __init__(self, allowed):
+        self.allowed, self.sent, self.connections = allowed, [], 0
+        self.session_id = 'synthetic-text-participant'
+
+    async def connect(self, binding, save_binding, *, source):
+        self.connections += 1
+        await save_binding({'sessionId': self.session_id})
+
+    def source_metadata(self, input_id, actor, sid):
+        assert input_id in self.allowed, 'Only seeded external question inputs may be sent'
+        return {'inputId': input_id, 'sessionId': sid, 'actor': actor}
+
+    async def prompt(self, text, *, context, metadata):
+        assert metadata['inputId'] in self.allowed
+        assert context is None
+        self.sent.append({'text': text, **metadata})
+        return SimpleNamespace(stop_reason='end_turn')
+
+    async def close(self):
+        pass
+
+
+async def install_external(app):
+    """Host questions in a real external-chat projection, never an ACP process."""
+    from aiohttp import web
+    service, runtime = app['service'], app['runtime']
+    assert isinstance(runtime, Runtime) and not service.state['sessions']
+    # An executable that cannot run an agent, plus an already bound inert wire
+    # participant. No external discovery/connection or native worker is used.
+    service.server_config['externalAgents'] = [{
+        'id': 'synthetic-text', 'label': 'Synthetic text agent',
+        'command': sys.executable, 'args': ['-c', 'raise SystemExit("No ACP fixture allowed")']}]
+    created = await service.dispatch('session.create', {
+        'title': 'Synthetic external questions', 'workspace': service.default_workspace,
+        'externalAgentId': 'synthetic-text'})
+    sid = created['result']['sessionId']
+    await service.dispatch('view.update', {
+        'sessionId': sid, 'patch': {'draft': DRAFT, 'setupJourney': 'done'}})
+    questions = []
+    for prompt, options in [
+        ('External synthetic text answer', []),
+        ('External synthetic choice', [{'id': 'plain', 'label': 'Use this synthetic choice'}]),
+        ('External synthetic optional question', []),
+    ]:
+        questions.append((await service.dispatch('question.create', {
+            'sessionId': sid, 'prompt': prompt, 'dependency': 'Synthetic external browser answer',
+            'required': False, 'allowFreeText': True, 'options': options}))['result'])
+    collector = ExternalTextCollector({'question:' + row['id'] + ':answer' for row in questions[:2]})
+    service.external_conversations.participants[(sid, 'synthetic-text')] = collector
+    service._save()
+    descriptor = {'sessionId': sid, 'questionIds': [row['id'] for row in questions],
+                  'externalText': True}
+
+    def authorized(request):
+        if request.headers.get('Authorization') != 'Bearer ' + TOKEN:
+            raise web.HTTPForbidden()
+
+    async def describe(request):
+        authorized(request)
+        return web.json_response(descriptor)
+
+    async def proof(request):
+        authorized(request)
+        async with service.lock:
+            session = service._session(sid)
+            records = [service.questions.store.get(sid, row['id']) for row in questions]
+            messages = [row for row in session['messages'] if row.get('questionId')]
+            return web.json_response({
+                'externalAgent': session['externalAgent'],
+                'answers': [{'questionId': row['id'], 'status': row['status'],
+                             'answer': row.get('answer'), 'delivery': row.get('delivery')}
+                            for row in records],
+                'messages': messages, 'sent': collector.sent,
+                'activeTurns': len(service.external_conversations.turns),
+                'nativeSends': len(runtime.sent), 'nativeStarts': len(runtime.started),
+                'ordinarySendCount': runtime.ordinary_send_count,
+                'questionFiles': sum(len(row.get('attachments', []))
+                                     for client in service.clients.records.values()
+                                     for row in client.get('questionAttachments', {}).values()),
+                'draftUnchanged': session.get('draft', '') == DRAFT and all(
+                    client.get('drafts', {}).get(sid, DRAFT) == DRAFT
+                    for client in service.clients.records.values()),
+            })
 
     app.router.add_get('/fixture/question-answer-descriptor', describe)
     app.router.add_get('/fixture/question-answer-proof', proof)
