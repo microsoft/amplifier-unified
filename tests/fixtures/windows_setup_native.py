@@ -7,6 +7,8 @@ owned temporary root and removed; none of its programs runs. The real setup
 file on a clean ordinary account is separate clean-room acceptance.
 The focused directory-custody mode uses only marked disposable scratch folders;
 it performs no account, task, registry, precheck, archive or window operation.
+The focused maintenance-entry mode uses scratch receipts and command stand-ins
+with the existing second-run progress window; it changes no real app entries.
 """
 from __future__ import annotations
 
@@ -172,7 +174,7 @@ def _digest(path):
 
 
 def run(base, receipt, *, archive=None, archive_sha256=None, receipt_handoff=False,
-        maintenance_directory_custody=False):
+        maintenance_directory_custody=False, maintenance_entries=False):
     report = {"schema": 1, "ok": False, "stage": "build", "setupFileQualified": False,
               "cleanAccountQualified": False}
     original = None
@@ -183,6 +185,8 @@ def run(base, receipt, *, archive=None, archive_sha256=None, receipt_handoff=Fal
         assert not (receipt_handoff and archive is not None), "The focused receipt check does not unpack an archive."
         assert not (maintenance_directory_custody and (receipt_handoff or archive is not None)), \
             "The focused directory check runs only its synthetic directory cases."
+        assert not (maintenance_entries and (receipt_handoff or maintenance_directory_custody or archive is not None)), \
+            "The focused entry check runs only its synthetic entry cases."
         if archive is not None:
             report["stage"] = "verify original archive"
             path = Path(archive)
@@ -202,6 +206,8 @@ def run(base, receipt, *, archive=None, archive_sha256=None, receipt_handoff=Fal
             command.append("--receipt-handoff")
         if maintenance_directory_custody:
             command.append("--maintenance-directory-custody")
+        if maintenance_entries:
+            command.append("--maintenance-entries")
         if original is not None:
             command.extend(["--archive", str(original)])
         # The bounded metadata cases include 200002 ZIP entries. An optional
@@ -210,8 +216,18 @@ def run(base, receipt, *, archive=None, archive_sha256=None, receipt_handoff=Fal
         actual = json.loads(tested.stdout.strip().splitlines()[-1])
         report["native"] = actual
         assert tested.returncode == 0 and actual["ok"] is True, tested.stderr[-2000:]
-        assert actual["assertions"] >= (25 if maintenance_directory_custody else 40 if receipt_handoff else 4250)
+        assert actual["assertions"] >= (21 if maintenance_entries else 25 if maintenance_directory_custody else 40 if receipt_handoff else 4250)
         assert actual["cleanup"] is True
+        if maintenance_entries:
+            assert actual["maintenanceEntries"] == {
+                "installedEntriesKept": True, "missingEntriesAdded": True,
+                "unlistedReceipts": 6, "launcherFailureRetained": True,
+                "entryFailureRetained": True, "receiptAndLinkUnchanged": True,
+            }
+            assert not {"archive", "precheckStop", "signInTask", "receiptHandoff",
+                        "maintenanceDirectoryCustody", "failureDiagnostics"} & actual.keys()
+            report.update(ok=True, stage="complete", scope="scratch maintenance entry observation and second-run commands only")
+            return 0
         if not receipt_handoff:
             directory = actual["maintenanceDirectoryCustody"]
             assert all(directory[name] is True for name in (
@@ -287,6 +303,8 @@ def main():
                         help="Only receipt replacement and recovery logging; no archive or window checks")
     parser.add_argument("--maintenance-directory-custody", action="store_true",
                         help="Only marked scratch directory replacement; no account, task, registry, precheck, archive or window checks")
+    parser.add_argument("--maintenance-entries", action="store_true",
+                        help="Only scratch entry observation and second-run commands; no real installation, account, task or registry checks")
     args = parser.parse_args()
     if (args.archive is None) != (args.archive_sha256 is None):
         parser.error("--archive and --archive-sha256 must be supplied together")
@@ -294,9 +312,12 @@ def main():
         parser.error("--receipt-handoff cannot be combined with --archive")
     if args.maintenance_directory_custody and (args.receipt_handoff or args.archive is not None):
         parser.error("--maintenance-directory-custody cannot be combined with --receipt-handoff or --archive")
+    if args.maintenance_entries and (args.receipt_handoff or args.maintenance_directory_custody or args.archive is not None):
+        parser.error("--maintenance-entries cannot be combined with other focused modes or --archive")
     return run(args.root, args.receipt, archive=args.archive, archive_sha256=args.archive_sha256,
                receipt_handoff=args.receipt_handoff,
-               maintenance_directory_custody=args.maintenance_directory_custody)
+               maintenance_directory_custody=args.maintenance_directory_custody,
+               maintenance_entries=args.maintenance_entries)
 
 
 if __name__ == "__main__":

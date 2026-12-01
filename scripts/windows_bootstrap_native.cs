@@ -1524,7 +1524,7 @@ if __name__ == '__main__':
             }
             if(Say("Amplifier was updated. Your chats and settings were preserved.\n\nStart Amplifier now?",
                 MessageBoxButtons.YesNo,MessageBoxIcon.Information)!=DialogResult.Yes) return 0;
-            return SecondRun(root,false,true,true);
+            return SecondRun(root,Listed(root),true,true);
         }
         static void UpgradeConsumer(string root) {
             var plan=ConsumerSelection(NativePins.ConsumerPlan);
@@ -1610,6 +1610,16 @@ if __name__ == '__main__':
             }
             return result==0?SecondRun(root,false,true,false):result;
         }
+        internal static bool Listed(string root) {
+            // True only when the entry record says so and the Start-menu entry
+            // exists. False after the person removed Amplifier in the Windows
+            // Apps list; also when that removal could not write its record.
+            try {
+                var receipt=Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(Path.Combine(root,"consumer-shell.json")));
+                return receipt!=null && Text(receipt,"status")=="installed" &&
+                    File.Exists(Path.Combine(Text(receipt,"folder"),"Amplifier Unified.lnk"));
+            } catch(Exception) { return false; }
+        }
         static int OpenInstalled(string root) {
             // A second setup run adds missing Start-menu and Apps-list entries
             // again and starts the app. It never installs again and never removes
@@ -1619,15 +1629,7 @@ if __name__ == '__main__':
                 Say(Unopened(root),MessageBoxButtons.OK,MessageBoxIcon.Warning);
                 return 1;
             }
-            // True only when the entry record says so and the Start-menu entry
-            // exists. False after the person removed Amplifier in the Windows
-            // Apps list; also when that removal could not write its record.
-            bool listed=false;
-            try {
-                var receipt=Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(Path.Combine(root,"consumer-shell.json")));
-                listed=receipt!=null && Text(receipt,"status")=="installed" &&
-                    File.Exists(Path.Combine(Text(receipt,"folder"),"Amplifier Unified.lnk"));
-            } catch(Exception) {}
+            bool listed=Listed(root);
             // The two looks that choose the texts from here on. Setup looks
             // once, before its first message of this run.
             string signs=Signs(root);
