@@ -132,6 +132,7 @@ async def test_current_edit_is_one_generation_in_same_chat_and_blocks_competing_
                 store.save(session['id'], rows, metadata, preserve_system=True)
         async def control(self,sid,operation,args):
             assert operation=='history.edit';entered.set();await release.wait()
+            assert args['inputOrigin'] == 'ui'
             rows = SessionStore.for_app(tmp_path, tmp_path).load(sid)[0]
             controls=Controls(tmp_path,args['source'],rows)
             result=await rewind(controls,args)
@@ -175,6 +176,121 @@ async def test_current_edit_is_one_generation_in_same_chat_and_blocks_competing_
     assert reopened.state['pinnedSessionIds'] == pins
     assert restored['messages'][-1]['text'] == 'Revised question'
     await reopened.close()
+
+
+async def history_worker(tmp_path, monkeypatch):
+    from amplifier_foundation.session.activation import ActivationGate
+    from amplifier_module_loop_live.runtime import Runtime
+    from amplifier_web.runtime_worker import Worker
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(tmp_path))
+    src = source(tmp_path)
+    controls = Controls(tmp_path, src, transcript())
+    controls.selection_revision = 'saved-choice'
+    await controls.checkpoint()
+    worker = Worker()
+    worker.session, worker.controls = controls.session, controls
+    worker.session.coordinator = controls.coordinator
+    worker.runtime = Runtime(session_id=src['id'])
+    worker.shared_handle = SimpleNamespace(owner=None)
+    worker.activation_gate = ActivationGate()
+    worker.activation = worker.activation_gate.activate()
+    worker.execution = asyncio.get_running_loop().create_future()
+    publications = []
+    monkeypatch.setattr('amplifier_web.runtime_worker.publish', publications.append)
+    return src, controls, worker, publications
+
+
+@pytest.mark.parametrize('pause_at', ['admission', 'preparation', 'committed'])
+async def test_stop_during_edit_never_admits_its_new_input(tmp_path, monkeypatch, pause_at):
+    from amplifier_web import history_revision, message_interactions
+    src, controls, worker, publications = await history_worker(tmp_path, monkeypatch)
+    entered, release = asyncio.Event(), asyncio.Event()
+    if pause_at == 'admission':
+        await worker.command_lock.acquire()
+    elif pause_at == 'preparation':
+        original = message_interactions.prepare_input
+        async def prepare(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await original(*args, **kwargs)
+        monkeypatch.setattr(message_interactions, 'prepare_input', prepare)
+    else:
+        original = history_revision.rewind
+        async def commit(*args):
+            result = await original(*args)
+            entered.set()
+            await release.wait()
+            return result
+        monkeypatch.setattr(history_revision, 'rewind', commit)
+    command = asyncio.create_task(worker.command({'op': 'control', 'id': 'edit-command',
+        'operation': 'history.edit', 'arguments': {'source': src, 'messageId': '2',
+            'operationId': 'new-edit', 'text': 'Revised question', 'inputOrigin': 'ui'}}))
+    try:
+        if pause_at == 'admission':
+            await asyncio.sleep(0)  # The command has captured its pre-lock Stop epoch.
+        else:
+            await asyncio.wait_for(entered.wait(), 2)
+        await worker.command({'op': 'stop'})
+        if pause_at == 'admission':
+            worker.command_lock.release()
+        release.set()
+        await asyncio.wait_for(command, 2)
+        assert 'new-edit' not in worker.runtime.accepted
+        assert worker.transition_input() is None
+        assert worker.context_bindings.get('new-edit', {}).get('operation') != 'message.edit'
+        path = receipt_path(tmp_path, src['id'], 'new-edit')
+        assert path.exists() is (pause_at == 'committed')
+        if path.exists():
+            assert json.loads(path.read_text())['phase'] == 'committed'
+            assert controls.store.load(src['id'])[0] == transcript()[:6]
+        else:
+            assert controls.store.load(src['id'])[0] == transcript()
+        reply = next(row for row in publications if row.get('id') == 'edit-command')
+        assert 'stopped' in reply.get('error', reply.get('result', {}).get('reason', '')).lower()
+    finally:
+        release.set()
+        if pause_at == 'admission' and worker.command_lock.locked():
+            worker.command_lock.release()
+        await asyncio.gather(command, return_exceptions=True)
+        worker.execution.cancel()
+
+
+@pytest.mark.parametrize('choice', ['implicit', 'selection-changed', 'connection-changed'])
+async def test_edit_keeps_default_choice_and_fences_changes_after_rewind(tmp_path, monkeypatch, choice):
+    from amplifier_web import history_revision
+    src, controls, worker, publications = await history_worker(tmp_path, monkeypatch)
+    catalog = {'connectionKeys': {'saved': 'saved-account'}}
+    controls.selection = None if choice == 'implicit' else {'instance': 'saved', 'model': 'chosen'}
+    controls.selection_revision = None if choice == 'implicit' else 'saved-choice'
+    controls.selection_binding = None if choice == 'implicit' else 'saved-account'
+    controls.coordinator.get_capability = lambda name: catalog if name == 'web.provider_catalog' else None
+    original = history_revision.rewind
+    async def commit(*args):
+        result = await original(*args)
+        if choice == 'selection-changed':
+            controls.selection = {'instance': 'saved', 'model': 'different'}
+        elif choice == 'connection-changed':
+            catalog['connectionKeys']['saved'] = 'different-account'
+        return result
+    monkeypatch.setattr(history_revision, 'rewind', commit)
+    try:
+        await worker.command({'op': 'control', 'id': 'edit-command', 'operation': 'history.edit',
+            'arguments': {'source': src, 'messageId': '2', 'operationId': 'new-edit',
+                          'text': 'Revised question', 'inputOrigin': 'ui'}})
+        reply = next(row for row in publications if row.get('id') == 'edit-command')
+        assert json.loads(receipt_path(tmp_path, src['id'], 'new-edit').read_text())['phase'] == 'committed'
+        if choice == 'implicit':
+            assert 'error' not in reply, reply
+            assert worker.runtime.accepted['new-edit'].kind == 'user'
+            worker.runtime.generation = {'id': 'generation', 'initial_input_id': 'new-edit',
+                                         'input_ids': ['new-edit']}
+            assert worker.transition_input() is None
+        else:
+            assert 'error' in reply
+            assert 'new-edit' not in worker.runtime.accepted
+        assert worker.context_bindings['new-edit']['operation'] == 'control'
+    finally:
+        worker.execution.cancel()
 
 
 @pytest.mark.parametrize('receipt_phase', ['committed', 'prepared'])

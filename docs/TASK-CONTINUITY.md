@@ -239,8 +239,12 @@ the candidate identity and requires reconciliation; neither a missing response
 nor a new input proves that repeating a prior provider call is safe. Canonical
 instructions, results and operation identities remain available unchanged.
 
-A separate explicit model choice followed by a new ordinary human Send can
-leave an interrupted manual recovery behind without replaying it. The host
+A saved explicit model choice followed by a new ordinary human Send can
+leave an interrupted manual recovery behind without replaying it. Saving and
+resubmitting an edited human message uses the same rule after its canonical
+history revision commits and its new input is delivered. It needs no model
+reselection; the exact input, saved choice and Stop boundary must still match.
+An interrupted edit is never automatically resubmitted. The host
 first validates the accepted checkpoint and the earlier attempt's canonical
 source prefix. Only recognized manual attempts in failed, refused or unknown
 terminal states with no candidate or installation receipt can be superseded. The new transition records
