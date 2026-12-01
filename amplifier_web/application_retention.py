@@ -168,10 +168,17 @@ _WINDOWS_PROCESSES = r"""
 $ErrorActionPreference = 'Stop'
 $wanted = @(__PIDS__)
 $answer = @()
-foreach ($p in @(Get-CimInstance Win32_Process)) {
+try { $rows = @(Get-CimInstance Win32_Process) }
+catch {
+    ConvertTo-Json -InputObject @{error='cim';code=$_.Exception.HResult} -Compress
+    return
+}
+foreach ($p in $rows) {
     if ($wanted -contains $p.ProcessId) {
         if (-not $p.ExecutablePath -or -not $p.CommandLine) {
-            throw 'An owned process could not be inspected'
+            ConvertTo-Json -InputObject @{error='incomplete';pid=$p.ProcessId;name=$p.Name;
+                missingImage=(-not $p.ExecutablePath);missingCommand=(-not $p.CommandLine)} -Compress
+            return
         }
         $answer += $p.ExecutablePath
         $answer += $p.CommandLine
@@ -179,6 +186,29 @@ foreach ($p in @(Get-CimInstance Win32_Process)) {
 }
 ConvertTo-Json -InputObject $answer -Compress
 """
+
+
+def _windows_process_text(output):
+    if len(output) > 4 * 1024 * 1024:
+        raise ValueError('Process inspection exceeds its bound')
+    values = json.loads(output)
+    if isinstance(values, dict):
+        # Failed observation reports only bounded OS identity and missing-field
+        # facts. Never surface command lines, environment or raw CIM messages.
+        if (values.get('error') == 'incomplete' and type(values.get('pid')) is int
+                and 0 < values['pid'] <= 0xffffffff
+                and isinstance(values.get('name'), str)
+                and re.fullmatch(r'[A-Za-z0-9_. -]{1,128}', values['name'])
+                and all(type(values.get(key)) is bool for key in ('missingImage', 'missingCommand'))):
+            raise ValueError('Owned Windows process inspection incomplete: '
+                f"pid={values['pid']} name={values['name']} "
+                f"missingImage={values['missingImage']} missingCommand={values['missingCommand']}")
+        if (values.get('error') == 'cim' and type(values.get('code')) is int
+                and -(2**31) <= values['code'] < 2**31):
+            raise ValueError(f"Windows CIM process inspection failed: code={values['code']}")
+    if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+        raise ValueError('Process inspection is incomplete')
+    return '\n'.join(values)
 
 
 def process_text():
@@ -192,12 +222,7 @@ def process_text():
                base64.b64encode(script.encode('utf-16-le')).decode('ascii')]
     result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=True,
                             creationflags=subprocess.CREATE_NO_WINDOW)
-    if len(result.stdout) > 4 * 1024 * 1024:
-        raise ValueError('Process inspection exceeds its bound')
-    values = json.loads(result.stdout)
-    if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
-        raise ValueError('Process inspection is incomplete')
-    return '\n'.join(values)
+    return _windows_process_text(result.stdout)
 
 
 def process_references(paths):

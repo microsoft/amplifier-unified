@@ -357,6 +357,7 @@ async def test_exact_retry_and_reload_do_not_reexecute_verifier(manager, proof, 
     assert await handoff.reconcile(manager, args, 'exact') == first
     manager.service._save_changes(globals={'updates'})
     restored = UpdateManager(manager.service)
+    restored.running_identity.update(version=proof['binding']['version'], revision=proof['binding']['revision'])
     assert await handoff.reconcile(restored, args, 'exact') == first
     assert getattr(restored, '_manual_handoff_verified', None) is None
     calls = []
@@ -577,6 +578,7 @@ async def test_completed_receipt_revalidates_after_reload_without_recreating_int
     state['sequence'].pop('nextStage', None)
     state['phase'] = 'checked'
     restored = UpdateManager(manager.service)
+    restored.running_identity.update(version=proof['binding']['version'], revision=proof['binding']['revision'])
     restored._storage_last_pass = time.time()
     restored._storage_policy_due = False
     before = copy.deepcopy(state['sequence'])

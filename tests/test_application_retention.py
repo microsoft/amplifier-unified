@@ -13,6 +13,39 @@ from amplifier_web import update_retention as retention
 from tests.test_application_generations import qualified
 
 
+def test_windows_process_observer_keeps_complete_private_observation():
+    values = [r'C:\\Program Files\\App\\python.exe', 'python.exe --owned-work']
+    assert applications._windows_process_text(json.dumps(values)) == '\n'.join(values)
+    assert applications._windows_process_text('[]') == ''
+
+
+@pytest.mark.parametrize('missing', ['missingImage', 'missingCommand'])
+def test_windows_process_observer_keeps_incomplete_visibility_closed_with_safe_reason(missing):
+    value = {'error': 'incomplete', 'pid': 42, 'name': 'owned.exe',
+             'missingImage': False, 'missingCommand': False, missing: True,
+             'commandLine': 'private arguments must not surface'}
+    with pytest.raises(ValueError, match=f'pid=42 name=owned.exe .*{missing}=True') as error:
+        applications._windows_process_text(json.dumps(value))
+    assert 'private arguments' not in str(error.value)
+
+
+@pytest.mark.parametrize('value', [
+    {'error': 'incomplete', 'pid': 42, 'name': 'bad\nprivate arguments', 'missingImage': True, 'missingCommand': True},
+    {'error': 'incomplete', 'pid': True, 'name': 'owned.exe', 'missingImage': True, 'missingCommand': True},
+    {'error': 'incomplete', 'pid': 42, 'name': 'owned.exe', 'missingImage': 'true', 'missingCommand': True},
+    {'error': 'cim', 'code': 'private arguments'},
+    [None],
+])
+def test_windows_process_observer_does_not_surface_unrecognized_private_errors(value):
+    with pytest.raises(ValueError, match='^Process inspection is incomplete$'):
+        applications._windows_process_text(json.dumps(value))
+
+
+def test_windows_process_observer_reports_only_numeric_cim_failure():
+    with pytest.raises(ValueError, match='^Windows CIM process inspection failed: code=-2146233087$'):
+        applications._windows_process_text('{"error":"cim","code":-2146233087,"message":"private"}')
+
+
 def test_binding_raw_compare_replace_never_interprets_corrupt_original(tmp_path):
     home = tmp_path / 'home'
     original = b'not JSON\xff\x00'
