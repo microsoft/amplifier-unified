@@ -22,7 +22,8 @@ async def manager(tmp_path, monkeypatch):
     service.state['settings']['updates'].update(autoCheck=False, autoInstall=True)
     service.state['updates'].update(phase='checked', available=0, lastCheck=time.time(),
                                    sequence={'stage': 'complete', 'install': False})
-    async def application():
+    async def application(*, channel):
+        assert channel == 'recommended'
         return {'id': 'application', 'kind': 'app', 'status': 'current'}
     async def inventory(**kwargs):
         return [{'id': 'fixture', 'kind': 'smart tool', 'updateTier': 'other', 'label': 'Fixture',

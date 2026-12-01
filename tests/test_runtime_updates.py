@@ -393,7 +393,8 @@ async def test_update_manager_installs_runtime_only_and_manifest_updates(remote_
     class Runtime:
         async def close(self):
             closed.append(True)
-    async def app_check():
+    async def app_check(*, channel):
+        assert channel == 'recommended'
         return {'id': 'application', 'status': 'current'}
     monkeypatch.setattr(app_updates, 'check', app_check)
     app = AppService(manager.home, Runtime(), workspace=manager.home.parent)

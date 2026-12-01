@@ -293,7 +293,8 @@ async def test_historical_registry_entries_keep_failures_with_unknown_usage(repo
             remote_calls.append(args)
             raise RuntimeError('Unavailable branch')
         return await original(*args, **kwargs)
-    async def application():
+    async def application(*, channel):
+        assert channel == 'recommended'
         return {'id': 'application', 'label': 'Application', 'status': 'current'}
     monkeypatch.setattr(updates, 'process', process)
     monkeypatch.setattr(app_updates, 'check', application)
@@ -379,7 +380,8 @@ async def test_unresolvable_configuration_does_not_hide_cache_failures(repositor
     async def process(*args, **kwargs):
         if args[1] == 'ls-remote':raise RuntimeError('Unavailable branch')
         return await original(*args, **kwargs)
-    async def application():
+    async def application(*, channel):
+        assert channel == 'recommended'
         return {'id': 'application', 'label': 'Application', 'status': 'current'}
     monkeypatch.setattr(updates, 'process', process)
     monkeypatch.setattr(app_updates, 'check', application)
@@ -431,7 +433,8 @@ async def test_unregistered_transitive_modules_and_skills_are_checked_and_update
         if 'fetch' in args:
             args = tuple(str(repository) if str(arg).startswith('https://example.invalid/') else arg for arg in args)
         return await original(*args, **kwargs)
-    async def application():
+    async def application(*, channel):
+        assert channel == 'recommended'
         return {'id': 'application', 'label': 'Application', 'status': 'current'}
     monkeypatch.setattr(updates, 'process', process)
     monkeypatch.setattr(app_updates, 'check', application)
@@ -506,7 +509,8 @@ async def test_configured_unavailable_branch_remains_an_actionable_failure(repos
     async def process(*args, **kwargs):
         if args[1] == 'ls-remote':return ''
         return await original(*args, **kwargs)
-    async def application():
+    async def application(*, channel):
+        assert channel == 'recommended'
         return {'id': 'application', 'label': 'Application', 'status': 'current'}
     monkeypatch.setattr(updates, 'process', process)
     monkeypatch.setattr(app_updates, 'check', application)

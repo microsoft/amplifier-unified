@@ -37,7 +37,8 @@ async def waiting(tmp_path, monkeypatch):
         return next(part for part in Path(python).parts if part in {'a'*40, 'b'*40})
     def version_of(python):
         return '99.0.0' if revision_of(python) == 'a'*40 else '99.0.1'
-    async def check():
+    async def check(*, channel):
+        assert channel == 'recommended'
         fixture.checks += 1
         return copy.deepcopy(fixture.latest)
     async def process(*args, env=None, **kwargs):
@@ -126,7 +127,8 @@ async def test_manual_check_is_read_only_and_keeps_validated_receipt(waiting):
 async def test_idle_and_install_during_refresh_cannot_activate_old_target(waiting, monkeypatch):
     w = waiting
     entered, finish = asyncio.Event(), asyncio.Event()
-    async def delayed_check():
+    async def delayed_check(*, channel):
+        assert channel == 'recommended'
         entered.set()
         await finish.wait()
         return release('b', '99.0.1')

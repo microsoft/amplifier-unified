@@ -49,7 +49,8 @@ def release_checks(manager, monkeypatch):
     """Each look for a published release, as the application check makes it."""
     calls = []
 
-    async def check():
+    async def check(*, channel):
+        assert channel == 'recommended'
         calls.append(time.time())
         return {'id': 'application', 'kind': 'app', 'status': 'current'}
     monkeypatch.setattr(app_updates, 'check', check)
@@ -344,7 +345,8 @@ async def test_a_start_check_that_fails_is_not_repeated_and_the_next_check_is_on
     new = await host_start(manager)
     looks = []
 
-    async def no_network():
+    async def no_network(*, channel):
+        assert channel == 'recommended'
         looks.append(time.time())
         if failure == 'raises':
             raise OSError('Network is unreachable')
@@ -373,7 +375,8 @@ async def test_a_start_check_finds_a_release_that_came_out_meanwhile(manager, cl
     """The restart of journey 2: a newer release existed, and the last check was 66 minutes old."""
     published = {'status': 'current'}
 
-    async def check():
+    async def check(*, channel):
+        assert channel == 'recommended'
         async def lookup():
             return dict(published)
         return {'id': 'application', 'kind': 'app', **await update_checks.cached(['fixture-release'], lookup)}
