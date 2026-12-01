@@ -1,76 +1,44 @@
-"""An old host can inspect a new wheel without restoring its retired controller."""
+"""The update floor's host can inspect a new wheel with its own unchanged probe."""
 import hashlib
 import importlib.util
-import json
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tomllib
 from types import SimpleNamespace
-import zipfile
 
-from hatchling.builders.wheel import WheelBuilder
 import pytest
 import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FROZEN = ROOT / 'tests/fixtures/update_probe_01363.py'
-FROZEN_SHA256 = 'cf2ee372230aca5b072abb184f9f4523776953e23488942512c155553a11bdb0'
+FROZEN = ROOT / 'tests/fixtures/update_probe_01375.py'
+FROZEN_SHA256 = '58e3cef0844d6aa1684171ecb050f52dc7fa196bb77142b04a773c9b5cbd6768'
+# Names that only updaters before the floor import or request from a candidate.
+RETIRED_IMPORTS = ('amplifier_ui_use', 'amplifier_module_tool_computer_use')
+RETIRED_EXTRAS = ('native-desktop', 'managed-browser')
 
 
-def test_published_01363_probe_is_unchanged():
+def test_published_01375_probe_is_unchanged():
     # This is the published host's input, not the candidate's current PROBE.
     assert hashlib.sha256(FROZEN.read_bytes()).hexdigest() == FROZEN_SHA256
 
 
-def test_wheel_compatibility_import_cannot_observe_or_control(tmp_path):
-    mappings = tomllib.loads((ROOT / 'pyproject.toml').read_text())['tool']['hatch']['build']['targets']['wheel']['force-include']
-    source = 'compat/update-probe/amplifier_ui_use'
-    project = tmp_path / 'project'
-    shutil.copytree(ROOT / source, project / source)
-    # A source import during a check must not ship machine-specific bytecode.
-    cache = project / source / '__pycache__'
-    cache.mkdir(exist_ok=True)
-    (cache / 'browser.cpython-313.pyc').write_bytes(b'not a release input')
-    (project / 'pyproject.toml').write_text(
-        '[project]\nname="upgrade-compatibility-test"\nversion="0.0.0"\n'
-        '[tool.hatch.build.targets.wheel]\nbypass-selection=true\n'
-        '[tool.hatch.build.targets.wheel.force-include]\n'
-        + '\n'.join(f'{json.dumps(key)}={json.dumps(value)}'
-                    for key, value in mappings.items() if key.startswith(source + '/')) + '\n'
-    )
-    [wheel] = WheelBuilder(str(project)).build(directory=str(tmp_path), versions=['standard'])
-    installed = tmp_path / 'installed'
-    with zipfile.ZipFile(tmp_path / wheel) as archive:
-        assert {name for name in archive.namelist() if name.startswith('amplifier_ui_use/')} == {
-            'amplifier_ui_use/__init__.py', 'amplifier_ui_use/browser.py'}
-        archive.extractall(installed)
-    check = r'''
-import json, pathlib, sys
-sys.path.insert(0, sys.argv[1])
-from amplifier_ui_use import browser
-assert pathlib.Path(browser.__file__).is_relative_to(pathlib.Path(sys.argv[1]))
-assert callable(browser.observation_for)
-assert [key for key in vars(browser) if not key.startswith('_')] == ['observation_for']
-class UninspectableTarget:
-    def __getattribute__(self, name):
-        raise AssertionError('The retired API inspected the supplied target')
-for args, kwargs in [((), {}), ((UninspectableTarget(),), {'screenshot': True})]:
-    try:
-        browser.observation_for(*args, **kwargs)
-    except RuntimeError as error:
-        assert 'removed' in str(error) and 'Amplifier Reach' in str(error)
-    else:
-        raise AssertionError('Retired browser operation became usable')
-assert not any(name.startswith(('playwright', 'selenium', 'amplifier_web')) for name in sys.modules)
-print(json.dumps({'callable_for_old_probe': True, 'operation_refused': True}))
-'''
-    result = subprocess.run([sys.executable, '-I', '-S', '-c', check, str(installed)],
-                            cwd=tmp_path, capture_output=True, text=True, timeout=15)
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {'callable_for_old_probe': True, 'operation_refused': True}
+def test_floor_probe_needs_no_retired_import_and_the_wheel_ships_none():
+    # An installation older than 0.137.0 updates to 0.137.5 first: GitHub's
+    # "latest" marker stays there, and every older updater reads that marker.
+    # So no later wheel carries the names that only those updaters import.
+    probe = FROZEN.read_text()
+    assert not any(name in probe for name in RETIRED_IMPORTS)
+    assert 'playwright' not in probe and 'qualify_managed_browser' not in probe
+    project = tomllib.loads((ROOT / 'pyproject.toml').read_text())
+    mappings = project['tool']['hatch']['build']['targets']['wheel']['force-include']
+    assert not any(key.startswith('compat/') for key in mappings)
+    assert not any(value.split('/')[0] in RETIRED_IMPORTS for value in mappings.values())
+    assert not set(RETIRED_EXTRAS) & set(project['project']['optional-dependencies'])
+    assert not (ROOT / 'compat').exists()
+    from amplifier_web import app_features
+    assert not hasattr(app_features, 'qualify_managed_browser')
 
 
 def runner(path=None):
@@ -95,7 +63,7 @@ def test_old_probe_uses_selected_isolated_interpreter_and_preserves_failure(tmp_
         module = runner()
     python = tmp_path / 'candidate with spaces' / 'bin' / 'python'
     calls = []
-    monkeypatch.setattr(sys, 'argv', ['upgrade_probe_checks', '--python', str(python), '--version', '0.137.1'])
+    monkeypatch.setattr(sys, 'argv', ['upgrade_probe_checks', '--python', str(python), '--version', '0.137.6'])
     monkeypatch.setattr(module.subprocess, 'run', lambda argv, **kw: calls.append((argv, kw)) or SimpleNamespace(returncode=exit_code))
     if exit_code:
         with pytest.raises(SystemExit) as error:
@@ -109,18 +77,20 @@ def test_old_probe_uses_selected_isolated_interpreter_and_preserves_failure(tmp_
     assert args[1].get('shell') is not True
 
 
-def test_historical_release_does_not_run_new_upgrade_requirement(monkeypatch):
+@pytest.mark.parametrize('version', ['0.136.3', '0.137.0', '0.137.5'])
+def test_floor_probe_does_not_run_for_the_floor_or_an_earlier_release(monkeypatch, version):
+    # The 0.137.5 updater never installs its own version or an older one.
     module = runner()
-    monkeypatch.setattr(sys, 'argv', ['upgrade_probe_checks', '--python', 'unused', '--version', '0.136.3'])
+    monkeypatch.setattr(sys, 'argv', ['upgrade_probe_checks', '--python', 'unused', '--version', version])
     monkeypatch.setattr(module.subprocess, 'run', lambda *a, **k: pytest.fail('Historical source was probed'))
     module.main()
 
 
-def test_release_and_downloaded_wheel_lanes_run_the_frozen_old_probe():
+def test_release_and_downloaded_wheel_lanes_run_the_frozen_floor_probe():
     workflows = ROOT / '.github/workflows'
     release = yaml.load((workflows / 'release.yml').read_text(), Loader=yaml.BaseLoader)
     steps = release['jobs']['prepare']['steps']
-    copy_index = next(i for i, step in enumerate(steps) if 'cp scripts/upgrade_probe_checks.py tests/fixtures/update_probe_01363.py' in step.get('run', ''))
+    copy_index = next(i for i, step in enumerate(steps) if 'cp scripts/upgrade_probe_checks.py tests/fixtures/update_probe_01375.py' in step.get('run', ''))
     checkout_index = next(i for i, step in enumerate(steps) if 'git checkout --detach' in step.get('run', ''))
     assert copy_index < checkout_index  # Historical source selection cannot replace the frozen test.
     before_publish = next(step for step in steps if 'release-smoke/bin/python" --version "$RELEASE_VERSION"' in step.get('run', ''))

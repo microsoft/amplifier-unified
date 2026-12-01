@@ -234,12 +234,53 @@ repeat an unknown installation.
 ## Current implementation and operational behavior
 
 Published updaters execute their own embedded health probe inside the candidate
-environment. Upgrade qualification must therefore run the unchanged previous
-probe as well as the candidate's current probe. The retained 0.136.3 fixture runs
-against built and downloaded release wheels outside the checkout. Its legacy
-imports are covered by the inert names documented in
-[`compat/update-probe`](../compat/update-probe/README.md); they do not restore
-the retired control tools. Candidate failure still retains the running host.
+environment. Upgrade qualification must therefore run an unchanged published
+probe as well as the candidate's current probe. The retained fixture is the probe
+of 0.137.5, the update floor below. It runs against built and downloaded release
+wheels outside the checkout. Candidate failure still retains the running host.
+
+### Update floor: 0.137.5
+
+An installation older than 0.137.5 updates to 0.137.5 first. Every updater
+before 0.137.5 finds its update through GitHub's "latest" marker, and so does
+`amplifier-unified reset`. The marker stays on v0.137.5 while platforms are
+delivered independently. An updater from 0.137.5 on reads the bridge's catalogue
+and goes to the newest release for its installation. So the oldest updater that
+adopts a new release is the one of 0.137.5.
+
+A release keeps what the 0.137.5 updater needs from a candidate. It does not
+keep what only an older updater needs. Releases after 0.137.5 therefore do not
+carry these three, which only updaters of 0.136.3 and earlier use:
+
+- the import names `amplifier_ui_use` and `amplifier_module_tool_computer_use`,
+  which their probe imports;
+- the `native-desktop` and `managed-browser` extras, which they request. The
+  0.137.5 updater does not carry either extra forward;
+- the blank-browser check that they call in a candidate after installing
+  `managed-browser`.
+
+0.137.5 has all three, and its published files do not change. None of them
+restored a retired control tool: Computers uses Amplifier Reach.
+
+Records are a different matter. A qualification record that an older updater
+wrote can name a retired extra, and such a record can remain on a PC. It stays
+readable: comparison with current features leaves the two names out, and an
+unknown extra or a changed source, artifact or dependency identity still fails
+validation.
+
+The floor has two limits:
+
+- It holds while the marker stays on a release that has the three items above.
+  A new complete bridge moves the marker. If that release lacks them, an
+  installation of 0.136.3 or earlier cannot adopt it: its probe fails and the
+  running host is retained. Such a bridge either takes the items from 0.137.5
+  again, or states that those installations must be installed again.
+- The script installer and a manual installation put the newest release over an
+  older installation directly. They run no published updater's probe, so the
+  floor does not apply to them.
+
+Raising the floor needs the same proof for the new version: every older updater
+reaches it first. It also needs that version's probe as the new frozen fixture.
 
 Available updates are listed immediately at the top of Settings. The application has its own card showing the installed version even before the first check, plus the latest published release after a successful check. The complete source inventory is behind **Show all sources**; failed checks are called out separately. Successfully installed application releases are removed from the pending count on restart. An installation newer than the published release is identified explicitly; application updates follow stable GitHub Releases, not every commit on main.
 

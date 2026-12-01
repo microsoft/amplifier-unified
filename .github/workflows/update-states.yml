@@ -45,7 +45,6 @@ on:
       - tests/test_app_updates.py
       - tests/test_application_generations.py
       - tests/test_update_replacement.py
-      - compat/update-probe/**
       - tests/test_retired_optional_feature_probe.py
       - amplifier_web/update_health.py
       - amplifier_web/update_restart.py
