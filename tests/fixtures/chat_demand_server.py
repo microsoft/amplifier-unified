@@ -130,6 +130,11 @@ async def main(home):
     service._state['modelCatalogs'] = {f'historical-{i}': {'phase':'ready', 'models': [{'id':f'model-{j}', 'description':'retired model metadata '*30} for j in range(20)], 'metadata':metadata} for i in range(120)} | result['catalogs']
     for key, value in result['catalogs'].items():
         service.management.provider_catalog.put(('providers.models',key), {'models':value['models'],'providerMetadata':value['metadata'],'modelsSupported':True})
+    # Every browser observes the one service inventory, including closed chats.
+    # The service retires unreferenced entries when it publishes its catalog, as
+    # at startup. This fixture disables that preload, so run the refresh here:
+    # the retired entries above must not survive it.
+    await service.management.refresh_service_catalog()
     service.state['view'].update(navPinned=True,navChatScope='all',setupJourney='done')
     service._publish_full(reason='Synthetic demand fixture')
     assert native.count() == 24000 and service.directory.root_count() == 5000

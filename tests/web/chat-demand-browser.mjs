@@ -131,8 +131,13 @@ try{
  if(!measureOnly){
   assert.equal(evidence.navigation.actions.filter(a=>a.action==='providers.list'||a.operation==='configuration.catalog').length,0);
   assert.ok(target.workerSummary.bounded);assert.equal(target.workerSummary.total,1000);assert.equal(target.workers.length,0);
+  // A closed chat observes the same service inventory as an open picker: the
+  // complete lists of the two current connections, and no retired entry.
   assert.ok(!JSON.stringify(state.modelCatalogs).includes('historical-'));
-  assert.ok(Object.values(state.modelCatalogs).every(row=>row.modelsDeferred&&!row.models));
+  assert.deepEqual(Object.keys(state.modelCatalogs).sort(),['current-one','current-two']);
+  assert.deepEqual(state.modelCatalogs['current-one'].models.map(row=>row.id),['first','second']);
+  assert.deepEqual(state.modelCatalogs['current-two'].models.map(row=>row.id),['other-account']);
+  assert.ok(Object.values(state.modelCatalogs).every(row=>row.phase==='ready'&&!row.modelsDeferred));
  }
  await expect(composer).toHaveDraft('');
  // Historical recovery notices stay out of the transcript. The retained
