@@ -381,24 +381,46 @@ class _ChildSuspension:
     def requested(self):
         return self.parent_owner.requested()
 
-    async def checkpoint(self, frame):
-        from ..execution_suspension import exact
-        from amplifier_module_loop_streaming.suspension import fingerprint
+    def _pause_record(self):
+        from ..execution_suspension import child_references, retained
         previous = self.current()
         epoch = self.runtime.pause_epoch
         if not epoch or not self.requested():
             raise ValueError("The child checkpoint has no current parent pause")
-        frame = exact(frame)
-        messages = await self.history_checkpoint("paused")
-        self.current()
-        if messages is None or frame.get("history") != fingerprint(messages):
-            raise ValueError("Saved child history does not match its continuation")
-        self.store({"version": 1, "kind": "child", "state": "checkpointed",
+        if previous and previous["epoch"] != epoch and retained(previous) and previous["state"] != "claimed":
+            raise ValueError("The child's earlier pause has not been consumed")
+        # Anchor the entire chain before a descendant publishes its frame.
+        self.parent_owner.register_child({"sessionId": self.identity, "workspace": self.workspace,
+                                          "delegation": self.delegation})
+        if previous and previous["epoch"] == epoch:
+            child_references(previous)
+            return previous
+        self.store({"version": 1, "kind": "child", "state": "requested",
                     "sessionId": self.identity, "epoch": epoch,
                     "revision": (previous or {}).get("revision", 0) + 1,
                     "interruptionRevision": self.stop_revision, "runtime": self.binding,
                     "delegation": self.delegation, "workspace": self.workspace,
-                    "options": self.options, "frame": frame})
+                    "options": self.options, "children": []})
+        return self.record
+
+    def register_child(self, reference):
+        from ..execution_suspension import with_child
+        record = self._pause_record()
+        updated = with_child(record, reference)
+        if updated is not record:
+            self.store(updated)
+
+    async def checkpoint(self, frame):
+        from ..execution_suspension import exact
+        from amplifier_module_loop_streaming.suspension import fingerprint
+        self._pause_record()
+        frame = exact(frame)
+        messages = await self.history_checkpoint("paused")
+        current = self.current()
+        if messages is None or frame.get("history") != fingerprint(messages):
+            raise ValueError("Saved child history does not match its continuation")
+        self.store({**current, "state": "checkpointed", "frame": frame,
+                    "revision": current["revision"] + 1})
         self.acknowledged = exact(frame)
         return True
 

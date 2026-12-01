@@ -86,6 +86,9 @@ def fixture(tmp_path, monkeypatch):
             await session.coordinator.mount("providers", state.provider, name="fixture")
             await session.coordinator.mount("tools", state.effect, name="effect")
             if kwargs.get("parent_id"):
+                if getattr(state, "nested", False):
+                    await session.coordinator.mount("tools", DelegateTool(session.coordinator,
+                        {"features": {}, "settings": {"timeout": None}}), name="delegate")
                 async def system_message(event, data):
                     await session.coordinator.get("context").add_message({
                         "role": "system", "content": "Native system history must survive the checkpoint."})
@@ -155,10 +158,18 @@ async def begin_pause(state, current):
         await asyncio.gather(request, return_exceptions=True)
         raise AssertionError(f"Child ended before requesting a model: {await task}")
     await request
-    current.runtime.pause_epoch = "parent-pause"
+    request_pause(current)
     await state.provider.reply(calls=[ToolCall(id="effect-call", name="effect",
         arguments={"authorization": "legitimate tool argument, not a configuration credential"})])
     return task
+
+
+def request_pause(current):
+    current.runtime.pause_epoch = "parent-pause"
+    if current.owner.record is None:
+        current.owner.store({"version": 1, "state": "requested", "epoch": "parent-pause",
+            "sessionId": current.parent.session_id, "revision": 1, "interruptionRevision": 0,
+            "runtime": current.owner.binding, "children": []})
 
 
 async def paused(state, current):
@@ -406,6 +417,8 @@ async def test_cold_stop_invalidates_descendants_and_retains_busy_child(fixture)
         record = read(state.home, identity)
         nested = {**record, "sessionId": "grandchild", "delegation": {
             **record["delegation"], "parent_session_id": identity, "child_session_id": "grandchild"}}
+        record = {**record, "children": [{key: nested[key] for key in ("sessionId", "workspace", "delegation")}]}
+        save(state.home, identity, record, current.held.check)
         save(state.home, "grandchild", nested, current.held.check)
         held = await SharedSessionStore(state.workspace, "grandchild").acquire_async(app="other-owner")
         try:
@@ -420,6 +433,64 @@ async def test_cold_stop_invalidates_descendants_and_retains_busy_child(fixture)
         assert read(state.home, "grandchild")["state"] == "cancelled"
         assert not state.effect.arguments
     finally:
+        await close(current)
+
+
+@pytest.mark.parametrize("complete_parent", [False, True])
+async def test_nested_checkpoint_anchors_ancestors_before_their_frames(fixture, monkeypatch, complete_parent):
+    from amplifier_web.host.children import _ChildSuspension
+    state = fixture
+    state.nested = True
+    current = await start(state)
+    reached, release = asyncio.Event(), asyncio.Event()
+    checkpoint = _ChildSuspension.checkpoint
+
+    async def hold_parent(self, frame):
+        if self.delegation["parent_session_id"] == current.parent.session_id:
+            reached.set()
+            await release.wait()
+        return await checkpoint(self, frame)
+
+    monkeypatch.setattr(_ChildSuspension, "checkpoint", hold_parent)
+    task = asyncio.create_task(invoked(current, lambda: current.delegate.execute({
+        "agent": "worker", "instruction": "Delegate once", "context_depth": "none"})))
+    try:
+        await state.provider.request()
+        await state.provider.reply(calls=[ToolCall(id="nested-call", name="delegate", arguments={
+            "agent": "worker", "instruction": "One nested effect", "context_depth": "none"})])
+        await state.provider.request()
+        request_pause(current)
+        await state.provider.reply(calls=[ToolCall(id="nested-effect", name="effect", arguments={})])
+        await asyncio.wait_for(reached.wait(), 3)
+        root = read(state.home, current.parent.session_id)
+        child = read(state.home, root["children"][0]["sessionId"])
+        grandchild = read(state.home, child["children"][0]["sessionId"])
+        assert root["state"] == child["state"] == "requested"
+        assert "frame" not in root and "frame" not in child
+        assert grandchild["state"] == "paused"
+        assert grandchild["delegation"]["parent_session_id"] == child["sessionId"]
+        with pytest.raises(SessionBusyError):
+            await cancel_saved_children(state.home, current.parent.session_id, current.held.check)
+        if complete_parent:
+            release.set()
+            with pytest.raises(ToolExecutionSuspended):
+                await asyncio.wait_for(task, 3)
+            checkpointed = read(state.home, child["sessionId"])
+            assert checkpointed["state"] == "paused"
+            assert checkpointed["children"] == child["children"]
+        else:
+            task.cancel()  # Lose the parent execution before it can checkpoint.
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert await cancel_saved_children(state.home, current.parent.session_id, current.held.check)
+        assert read(state.home, child["sessionId"])["state"] == "cancelled"
+        assert read(state.home, grandchild["sessionId"])["state"] == "cancelled"
+        assert not state.effect.arguments and not state.completions
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         await close(current)
 
 

@@ -305,7 +305,7 @@ def test_generation_reference_outlives_process_and_rejects_changed_receipts(tmp_
     binding = saved.runtime_binding(tmp_path, generation, generation)
     record = {'version': 1, 'state': 'requested', 'epoch': 'maintenance',
               'sessionId': 'original-native-session', 'revision': 1,
-              'interruptionRevision': 0, 'runtime': binding}
+              'interruptionRevision': 0, 'runtime': binding, 'children': []}
     saved.save(tmp_path, record['sessionId'], record, lambda: None)
     assert saved.generation_references(tmp_path) == {generation}
     assert saved.verify_runtime(tmp_path, binding) == (generation, generation)
@@ -488,7 +488,7 @@ def _paused_record(identity='native'):
     frame = {'id': 'frame'}
     return {'version': 1, 'state': 'paused', 'epoch': 'epoch', 'sessionId': identity,
             'revision': 3, 'interruptionRevision': 2, 'runtime': BINDING,
-            'resumeAfterHandoff': True, 'frame': frame,
+            'resumeAfterHandoff': True, 'frame': frame, 'children': [],
             'envelope': {'session_id': identity, 'epoch': 'epoch',
                          'generation': {'id': 'generation'}, 'turn': {'continuation': frame}}}
 
@@ -579,10 +579,11 @@ async def test_cold_cancel_settles_descendants_before_releasing_root(tmp_path, r
     manager = RuntimeManager()
     manager.home = tmp_path
     session = {'id': 'native', 'workspace': str(workspace), 'interruptionRevision': 3}
-    saved.save(tmp_path, 'native', {**_paused_record(), 'state': root_state}, lambda: None)
     child = {**_paused_record('child'), 'kind': 'child', 'workspace': str(workspace),
              'delegation': {'parent_session_id': 'native', 'child_session_id': 'child', 'tool_call_id': 'call'}}
     child.pop('envelope')
+    saved.save(tmp_path, 'native', {**_paused_record(), 'state': root_state,
+        'children': [{key: child[key] for key in ('sessionId', 'workspace', 'delegation')}]}, lambda: None)
     saved.save(tmp_path, 'child', child, lambda: None)
     held = SharedSessionStore(workspace, 'child').acquire(app='original-child')
     try:
@@ -595,6 +596,72 @@ async def test_cold_cancel_settles_descendants_before_releasing_root(tmp_path, r
     assert await manager.cancel_suspended(session)
     assert saved.read(tmp_path, 'native')['state'] == saved.read(tmp_path, 'child')['state'] == 'cancelled'
     assert not manager.workers
+
+
+@pytest.mark.parametrize('unrelated', [0, 1000])
+async def test_cancel_reads_only_its_retained_children(tmp_path, monkeypatch, unrelated):
+    from amplifier_foundation.session import SharedSessionStore
+    child = {**_paused_record('child'), 'kind': 'child', 'workspace': str(tmp_path),
+             'delegation': {'parent_session_id': 'native', 'child_session_id': 'child', 'tool_call_id': 'call'}}
+    reference = {key: child[key] for key in ('sessionId', 'workspace', 'delegation')}
+    saved.save(tmp_path, 'native', {**_paused_record(), 'children': [reference]}, lambda: None)
+    saved.save(tmp_path, 'child', child, lambda: None)
+    for number in range(unrelated):
+        path = tmp_path / 'sessions' / f'unrelated-{number}' / 'control-state.json'
+        path.parent.mkdir()
+        path.write_text('{malformed unrelated conversation' + 'x' * 1024)
+    native_read, reads = saved.read, []
+
+    def observed(home, identity):
+        assert identity in {'native', 'child'}, 'Cancel must not read unrelated conversation state'
+        reads.append(identity)
+        return native_read(home, identity)
+
+    monkeypatch.setattr(saved, 'read', observed)
+    held = SharedSessionStore(tmp_path, 'native').acquire(app='cancel-owner')
+    try:
+        assert await saved.cancel_saved_children(tmp_path, 'native', held.check)
+    finally:
+        held.release()
+    assert reads == ['native', 'child', 'child']
+    assert native_read(tmp_path, 'child')['state'] == 'cancelled'
+
+
+@pytest.mark.parametrize('condition', ['missing', 'unreadable', 'changed_epoch'])
+async def test_partial_child_reference_requires_its_writer_and_exact_record(tmp_path, condition):
+    from amplifier_foundation.session import SharedSessionStore, SessionBusyError
+    from amplifier_web.runtime import RuntimeManager
+    child = {**_paused_record('child'), 'kind': 'child', 'workspace': str(tmp_path),
+             'delegation': {'parent_session_id': 'native', 'child_session_id': 'child', 'tool_call_id': 'call'}}
+    root = {**_paused_record(), 'state': 'requested',
+            'children': [{key: child[key] for key in ('sessionId', 'workspace', 'delegation')}]}
+    root.pop('frame'); root.pop('envelope')
+    saved.save(tmp_path, 'native', root, lambda: None)
+    manager = RuntimeManager()
+    manager.home = tmp_path
+    session = {'id': 'native', 'workspace': str(tmp_path), 'interruptionRevision': 3}
+    if condition == 'missing':
+        held = SharedSessionStore(tmp_path, 'child').acquire(app='still-preparing-child')
+        try:
+            with pytest.raises(SessionBusyError):
+                await manager.cancel_suspended(session)
+            assert saved.read(tmp_path, 'native')['state'] == 'requested'
+        finally:
+            held.release()
+        assert await manager.cancel_suspended(session)
+        assert saved.read(tmp_path, 'native')['state'] == 'cancelled'
+        assert saved.read(tmp_path, 'child') is None
+    else:
+        if condition == 'unreadable':
+            target = saved.path(tmp_path, 'child')
+            target.parent.mkdir()
+            target.write_text('{broken child record')
+        else:
+            child.pop('envelope')
+            saved.save(tmp_path, 'child', {**child, 'epoch': 'changed'}, lambda: None)
+        with pytest.raises(ValueError):
+            await manager.cancel_suspended(session)
+        assert saved.read(tmp_path, 'native')['state'] == 'requested'
 
 
 def test_manual_pause_never_authorizes_update_before_real_process_release(tmp_path):
@@ -675,7 +742,7 @@ manager = RuntimeManager()
 manager.home = home
 save(home, 'root', {'version': 1, 'state': 'requested', 'epoch': 'pause',
     'sessionId': 'root', 'revision': 1, 'interruptionRevision': 1,
-    'runtime': {'kind': 'generation'}}, lambda: None)
+    'runtime': {'kind': 'generation'}, 'children': []}, lambda: None)
 asyncio.run(manager.cancel_suspended({'id': 'root', 'workspace': str(home), 'interruptionRevision': 2}))
 assert read(home, 'root')['state'] == 'cancelled'
 '''

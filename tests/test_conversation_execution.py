@@ -43,7 +43,7 @@ class ExecutionRuntime(Runtime):
             'revision': old['revision'] + 1 if old else 1,
             'interruptionRevision': session.get('interruptionRevision', 0),
             'runtime': {'kind': 'fixture', 'source': 'exact-original-runtime'},
-            'frame': frame, 'resumeAfterHandoff': False,
+            'frame': frame, 'resumeAfterHandoff': False, 'children': [],
             'envelope': {'session_id': identity, 'epoch': epoch,
                 'generation': {'id': 'generation'}, 'turn': {'continuation': frame}},
         }, lambda: None)

@@ -106,6 +106,7 @@ def validate(value, identity):
                 or envelope.get("epoch") != value["epoch"]
                 or envelope.get("turn", {}).get("continuation") != value["frame"]):
             raise ValueError("Saved execution envelope does not match its native frame")
+    child_references(value)
     return value
 
 
@@ -192,6 +193,42 @@ def child_workspace(record):
     return path
 
 
+def child_references(record):
+    """Direct native children retained by this pause's existing private owner."""
+    rows = record.get("children")
+    if not isinstance(rows, list):
+        raise ValueError("Saved execution has no child ownership proof")
+    identities = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"sessionId", "workspace", "delegation"}:
+            raise ValueError("Saved child reference is malformed")
+        identity, binding = row["sessionId"], row["delegation"]
+        if (not isinstance(identity, str) or not identity or identity in identities
+                or identity == record["sessionId"] or not isinstance(row["workspace"], str)
+                or not isinstance(binding, dict)
+                or binding.get("child_session_id") != identity
+                or binding.get("parent_session_id") != record["sessionId"]
+                or not isinstance(binding.get("tool_call_id"), str) or not binding["tool_call_id"]
+                or not set(binding) <= {"parent_session_id", "child_session_id", "tool_call_id", "parallel_group_id"}):
+            raise ValueError("Saved child reference lost its original parent or call")
+        identities.add(identity)
+    return rows
+
+
+def with_child(record, reference):
+    rows = child_references(record)
+    previous = next((row for row in rows if row["sessionId"] == reference["sessionId"]), None)
+    if previous is not None:
+        if previous != reference:
+            raise ValueError("The retained child reference changed")
+        return record
+    if record["state"] not in {"requested", "checkpointed"}:
+        raise ValueError("This pause no longer accepts child checkpoints")
+    updated = {**record, "children": [*rows, exact(reference)], "revision": record["revision"] + 1}
+    child_references(updated)
+    return updated
+
+
 async def cancel_saved_children(home, parent_session_id, check_parent):
     """Revoke retained descendants under their existing native session writers.
 
@@ -199,37 +236,47 @@ async def cancel_saved_children(home, parent_session_id, check_parent):
     The caller holds the original parent writer and has already settled its process.
     """
     from amplifier_foundation.session.shared_state import SharedSessionStore
-    records = {}
     check_parent()
-    for target in (Path(home) / "sessions").glob("*/control-state.json"):
-        record = read(home, target.parent.name)
-        if record and record.get("kind") == "child":
-            records[record["sessionId"]] = record
+    parent_record = read(home, parent_session_id)
+    if parent_record is None:
+        raise ValueError("Saved parent child ownership is unavailable")
     seen = {parent_session_id}
-    async def cancel_children(parent):
-        for identity, record in records.items():
-            if record["delegation"]["parent_session_id"] != parent:
-                continue
+    async def cancel_children(parent_record, check_owner):
+        for reference in child_references(parent_record):
+            identity = reference["sessionId"]
             if identity in seen:
                 raise ValueError("Saved child ownership contains a cycle")
             seen.add(identity)
-            check_parent()
-            held = await SharedSessionStore(child_workspace(record), identity).acquire_async(app="amplifier-unified")
+            check_owner()
+            held = await SharedSessionStore(child_workspace(reference), identity).acquire_async(app="amplifier-unified")
             try:
                 def check():
-                    check_parent()
+                    check_owner()
                     held.check()
+                check()
+                record = read(home, identity)
+                if record is None:
+                    # Registration precedes the child's first private write.
+                    # Its absent frame is inert only after the writer is ours.
+                    check()
+                    if read(home, identity) is not None:
+                        raise ValueError("Saved child appeared during cancellation")
+                    continue
+                if (record.get("kind") != "child" or record["delegation"] != reference["delegation"]
+                        or record["workspace"] != reference["workspace"]
+                        or any(record[key] != parent_record[key]
+                               for key in ("runtime", "epoch", "interruptionRevision"))):
+                    raise ValueError("Saved child no longer belongs to this parent's pause")
+                await cancel_children(record, check)
                 check()
                 if read(home, identity) != record:
                     raise ValueError("Saved child ownership changed during cancellation")
-                await cancel_children(identity)
-                check()
                 if retained(record):
                     save(home, identity, {**record, "state": "cancelled", "resumeAfterHandoff": False,
                          "revision": record["revision"] + 1}, check)
             finally:
                 held.release()
-    await cancel_children(parent_session_id)
+    await cancel_children(parent_record, check_parent)
     return True
 
 
@@ -270,6 +317,14 @@ class Suspension:
     def requested(self):
         return bool(getattr(self.runtime, 'pause_epoch', None))
 
+    def register_child(self, reference):
+        record = self.current()
+        if not record or not self.requested() or record["epoch"] != self.runtime.pause_epoch:
+            raise ValueError("Child checkpoint has no current root pause")
+        updated = with_child(record, reference)
+        if updated is not record:
+            self.store(updated)
+
     async def request(self, epoch, *, resume_after_handoff=False):
         if type(resume_after_handoff) is not bool:
             raise ValueError('Resume disposition must be a boolean')
@@ -293,7 +348,7 @@ class Suspension:
         self.store({"version": 1, "state": "requested", "epoch": epoch,
                     "sessionId": self.identity, "revision": (saved or {}).get('revision', 0) + 1,
                     "resumeAfterHandoff": resume_after_handoff,
-                    "interruptionRevision": self.stop_revision, "runtime": self.binding})
+                    "interruptionRevision": self.stop_revision, "runtime": self.binding, "children": []})
         self.resumed_claim = None
         # Save intent before native notification yields to the execution task.
         await self.runtime.request_pause(epoch)

@@ -115,7 +115,7 @@ async def test_idle_view_cannot_delete_retained_execution_before_owner_cancels(a
                'sourceGeneration': 'a' * 32, 'receipts': {}}
     record = {'version': 1, 'state': state, 'epoch': 'pause-1', 'sessionId': sid,
               'revision': 1, 'interruptionRevision': 0, 'runtime': binding,
-              'frame': frame,
+              'frame': frame, 'children': [],
               'envelope': {'session_id': sid, 'epoch': 'pause-1',
                            'turn': {'continuation': frame}}}
     directory = app.data_dir / 'sessions' / sid
