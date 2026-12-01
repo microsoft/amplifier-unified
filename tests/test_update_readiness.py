@@ -104,6 +104,7 @@ async def test_constructor_waits_for_real_listener_readiness(tmp_path,monkeypatc
         assert await manager.confirm_readiness(health(manager))
         state=service.state['updates']
         assert state['phase']=='installed' and state['pendingRestart'] is None
+        assert manager._storage_policy_due is True
         receipt=state['diagnostics']['latest']
         assert receipt['phase']=='restart-ack' and receipt['attemptId']==ATTEMPT
         assert receipt['observedRevision']==REVISION
@@ -111,6 +112,79 @@ async def test_constructor_waits_for_real_listener_readiness(tmp_path,monkeypatc
         assert sum(event['phase']=='restart-ack' for event in manager.diagnostics.state['events'])==1
     finally:
         await service.close()
+
+
+@pytest.mark.parametrize('outcome', ['stable', 'still-staged', 'changed-target'])
+async def test_same_version_settlement_requires_exact_stable_installation(tmp_path, monkeypatch, outcome):
+    from amplifier_web import app_updates
+    target = {**TARGET, 'stableInstallation': {'prefix': str(tmp_path / 'stable'), 'digest': 'e' * 64}}
+    service, manager = make_manager(tmp_path, monkeypatch,
+        state={'phase': 'activating', 'pendingRestart': deepcopy(target)})
+    before = deepcopy(service.state['updates'])
+    async def verify(selected_manager, selected_target):
+        assert selected_manager is manager and selected_target == target
+        if outcome == 'changed-target':
+            service.state['updates']['pendingRestart']['stableInstallation']['digest'] = 'f' * 64
+        return outcome != 'still-staged'
+    monkeypatch.setattr(app_updates, 'verify_uv_settlement', verify)
+    try:
+        assert await manager.confirm_readiness(health(manager)) is (outcome == 'stable')
+        if outcome == 'stable':
+            assert service.state['updates']['pendingRestart'] is None
+            assert service.state['updates']['applicationResult']['phase'] == 'restart-ack'
+        else:
+            assert service.state['updates']['pendingRestart'] is not None
+            assert not service.state['updates'].get('applicationResult')
+            if outcome == 'still-staged':
+                assert service.state['updates'] == before
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize('changed', [None, 'attempt', 'pendingRelease', 'activation', 'service'])
+def test_stopped_setup_rollback_clears_only_its_restart_and_preserves_saved_work(tmp_path, monkeypatch, changed):
+    import sqlite3
+    from amplifier_web import state_records, installation_health
+    target = {**TARGET, 'qualification': {
+        'app': {'name': 'amplifier-unified', 'url': 'https://github.com/microsoft/amplifier-unified',
+                'version': TARGET['version'], 'revision': REVISION},
+        'extras': [], 'dependencyDigest': 'e' * 64}}
+    updates = {'phase': 'activating', 'pendingRestart': {**target, 'requestStatus': 'uncertain'},
+               'diagnostics': {'events': [{'phase': 'original-failure'}]},
+               'applicationResult': {'phase': 'restart-ack', 'attemptId': 'older'}}
+    if changed == 'attempt':
+        updates['pendingRestart']['attemptId'] = 'f' * 32
+    elif changed in {'pendingRelease', 'activation'}:
+        updates[changed] = {'id': 'another-owner'}
+    snapshot = {'revision': 7, 'sessions': [{'id': 'chat', 'interruptionRevision': 3,
+                  'queuedMessages': {'status': 'held'}, 'nextMessage': {'model': 'keep'}}],
+                'runtimeControl': {'chat': {'state': 'stopped'}},
+                'updates': updates, 'settings': {'unchanged': True}}
+    path = tmp_path / 'app.sqlite3'
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE state (id INTEGER PRIMARY KEY, value TEXT)')
+        state_records.initialize(db)
+        state_records.checkpoint(db, snapshot)
+        before = dict(((kind, identity), value) for kind, identity, value in db.execute('SELECT * FROM state_records'))
+    monkeypatch.setattr(installation_health, 'service_state', lambda _: 'running' if changed == 'service' else 'stopped')
+    if changed:
+        with pytest.raises(ValueError):
+            update_readiness.restore_settlement(tmp_path, target)
+    else:
+        update_readiness.restore_settlement(tmp_path, target)
+    with sqlite3.connect(path) as db:
+        after = dict(((kind, identity), value) for kind, identity, value in db.execute('SELECT * FROM state_records'))
+        current = state_records.load(db)
+    if changed:
+        assert before == after
+    else:
+        assert current['updates']['pendingRestart'] is None and current['updates']['phase'] == 'error'
+        assert current['updates']['diagnostics'] == updates['diagnostics']
+        assert current['updates']['applicationResult'] == updates['applicationResult']
+        assert all(after[key] == value for key, value in before.items()
+                   if key not in {('revision', ''), ('global', 'updates')})
+        with pytest.raises(ValueError):
+            update_readiness.restore_settlement(tmp_path, target)
 
 
 @pytest.mark.parametrize('scope', ['app', 'whole'])
@@ -262,6 +336,7 @@ async def test_incorrect_health_never_acknowledges(tmp_path,monkeypatch,changes)
         assert service.state['updates']['pendingRestart']==TARGET
         assert service.state['updates']['phase']=='activating'
         assert not manager.diagnostics.state['events']
+        assert not getattr(manager, '_storage_policy_due', False)
     finally:
         await service.close()
 

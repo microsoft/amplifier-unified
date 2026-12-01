@@ -1007,6 +1007,10 @@ class UpdateManager:
                 self.diagnostics.record(phase,'failed',**exception_facts(error))
             await self.publish(phase='activating' if self.service.state['updates'].get('pendingRestart') else 'error',error=failure_guidance(self.diagnostics.state.get('lastFailure', {})) or 'Update failed during '+phase.replace('-',' ')+'. Review the diagnostic receipt; no conversation work was replayed.')
         finally:
+            state = self.service.state['updates']
+            if (state.get('phase') in {'error', 'interrupted'}
+                    and self.diagnostics.state.get('latest', {}).get('kind') == 'application'):
+                self._storage_policy_due = True
             # Manual actions used to leave ready work behind a 60-second
             # polling sleep. Wake the owner; keep all admission/idle checks in
             # tick(), rather than installing in parallel with another update.
@@ -2145,6 +2149,14 @@ class UpdateManager:
         if (getattr(self, '_storage_policy_due', False) or time.time() - getattr(self, '_storage_last_pass', 0) >= 3600) and (not self.cleanup_task or self.cleanup_task.done()):
             self._storage_policy_due = False
             self._storage_last_pass = time.time()
+            # Reuse maintenance's cadence: persistent references must not cause
+            # a saved-configuration scan on every ordinary update tick.
+            from .consumer_setup_operations import settle_running
+            if await settle_running(self):
+                return  # The existing restart owner now fences maintenance.
+            from .app_updates import settle_uv_running
+            if await settle_uv_running(self):
+                return
             self.cleanup_task = asyncio.create_task(self.retire_storage())
         usage = getattr(self.service.runtime, 'generation_usage', lambda: [])()
         adoption = {'activeWorkers': len(usage), 'pendingWorkers': sum(row['updatePending'] for row in usage)}
@@ -2282,6 +2294,8 @@ class UpdateManager:
                     self.diagnostics.record('background-update','failed',**exception_facts(error))
                 phase=self.diagnostics.state['latest']['phase']
                 await self.publish(phase='activating' if self.service.state['updates'].get('pendingRestart') else 'error',error=failure_guidance(self.diagnostics.state.get('lastFailure', {})) or 'Background update failed during '+phase.replace('-',' ')+'. Review its diagnostic receipt; no work was replayed.')
+                if self.diagnostics.state['latest'].get('kind') == 'application':
+                    self._storage_policy_due = True
             from .windows_launcher_follow import consider
             await consider(self)  # After the except: a failing tick must not starve an open launcher request.
             # A new host has no proof of the installed components until a pass
@@ -2323,6 +2337,11 @@ class UpdateManager:
             await scrub_stage_keys(self)
         except Exception:
             pass  # A later pass tries again. It never defers the maintenance below.
+        try:
+            from .application_retention import reclaim
+            await reclaim(self)
+        except Exception:
+            pass  # Unreadable ownership or live references retain application files.
         try:
             # Tool result retention is its own existing promise, independent of
             # whether unused-code cleanup is enabled in Settings.

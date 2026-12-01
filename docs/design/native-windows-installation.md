@@ -383,20 +383,30 @@ Steps, in order:
 5. Install the launcher at the same path with the generation's exact package
    list and the launcher's own interpreter. The task, the shortcuts and the
    private Python do not change.
-6. Check the new launcher: its probe, its package list against the
-   generation's, and its own reader against the active generation.
-7. Confirm that the app is stopped, then bind the launch record to the new
-   launcher in one private write (`application_generations.rebind`). The write
-   refuses unless the stored identity is exactly the replaced launcher's and
-   the folder is the same.
-8. For a setup-made installation, rewrite setup's receipt and rerun setup's
-   audit with the new launcher.
+6. Check the replacement's probe, exact package list and source identity.
+7. For a setup-made installation, rewrite setup's receipt and rerun setup's
+   audit with the new installation.
+8. Confirm that the app is stopped, then retire the exact active pointer with
+   `application_generations.settle_at_bootstrap`. It refuses unless the saved
+   target and old installation identity still match, the replacement has the
+   checked new identity, and the installation path is unchanged.
 9. Start the app and require the normal readiness result, with one more wait
    while the task still runs. Mark the saved record as done, then remove it. A
    record that says done is never rolled back, even if it could not be removed.
 
 It does not touch `config/server.yaml`, the port, the TLS files, the trusted
-certificate, the task definition, settings, chats or app generations.
+certificate, the task definition, settings or chats.
+
+For packaged and script installations alike, the qualified replacement at the
+stable installation path becomes the current app itself. After its audit, the pointer owner
+retires the exact redundant staged selection instead of rebinding it. Startup
+then uses the stable payload directly. The existing transaction retains the
+original pointer and payload until the replacement is healthy; rollback restores
+both, refusing a later selection. Older rebind journals keep their original
+recovery meaning. The temporary helper still runs from staging, so staging and
+the prior payload are eligible for cleanup only after their users exit. Copying
+the new payload briefly duplicates the same version; no second full baseline is
+kept once replacement and cleanup settle.
 
 **Rollback and recovery.** Any failure after step 2 runs one rollback. It works
 only from the saved record and from what is on disk, so it can run again after
@@ -408,12 +418,11 @@ it was itself ended:
   removed only when that gate finds nothing, so a rollback that was ended after
   one of its steps is never taken for finished.
 - It stops whatever runs from the new launcher.
-- It puts the launch record's launcher binding back first, under the pointer
-  lock (`application_generations.restore_binding`). A record that already
-  names the previous launcher needs nothing, even if an app update changed the
-  rest meanwhile. A record that names another launcher and also changed in
-  another way belongs to a later update and is never overwritten. This also
-  covers a rebind whose write landed and whose own check then failed.
+- For settlement, only the absent pointer or the exact saved pointer is
+  accepted. After restoring the old payload, the pointer owner restores those
+  exact saved bytes. A later selection is never overwritten. Older rebind
+  journals retain `application_generations.restore_binding` recovery, including
+  a write that landed before its own check failed.
 - It puts back setup's receipts, the previous launcher folder at its original
   path, and the start programs (copies of the launcher's own), and removes
   start programs that only the new launcher added. The set-aside new launcher
@@ -440,8 +449,11 @@ previous launcher is, and points to `--recover`.
 `config/services/launcher-refresh.json` records the outcome and the failed
 step, never output or paths from child programs.
 
-**Setup maintenance of a complete packaged installation.** A newer Setup can
-use the same refresh transaction before any app generation is active. After
+**Setup maintenance of a complete packaged installation.** Setup can install a
+newer release or repair the same exact public release through the same refresh
+transaction, before any app generation is active. Equal versions require the
+same source and complete delivery identity; an older Setup never downgrades.
+After
 the person's Update choice, Setup authenticates the selected archive and keeps
 its complete payload in the private `new` folder, with the exact selection in
 `new.json` and authenticated archive in `new.zip`. This fixed staging path is
@@ -488,6 +500,24 @@ available until that operation is settled. Chats, settings, credentials, TLS,
 component selections and adopted data-folder bindings are preserved. A committed
 offline maintenance result is not a claim of healthy startup or live acceptance.
 
+After a completed rollback, a new explicit repair can reuse Setup's intact,
+verified replacement stage, even if the restored original Python cannot run.
+The current receipt, registration and replacement are checked afresh. The
+terminal journal is copied to the existing private per-attempt diagnostics,
+then atomically replaced by the new transaction's journal; it grants no new
+installation authority. An interruption before that replacement keeps the
+terminal result, and one afterward belongs to ordinary recovery. Unknown or
+unfinished operations are never retried this way. A committed repair still
+finishes its normal cleanup instead of running another replacement.
+
+Repair does not require the old program files to work. Its private receipt,
+qualification, package metadata, original manifest and task identity must still
+validate. Known release files may be missing or damaged; links, unlisted files,
+changed manifest or unknown ownership refuse. The existing journal holds a
+compact snapshot of those observed old bytes. A failed replacement restores
+that exact stopped state without calling the damaged app healthy. The new
+payload always passes the full release inventory and runtime qualification.
+
 After a committed replacement, Setup asks separately whether to start Amplifier.
 On Yes it uses the same entry observation as an ordinary second Setup run: the
 shell receipt says `installed` and its recorded launch shortcut exists. With
@@ -510,6 +540,11 @@ remains. Another maintenance attempt cannot overwrite this cleanup authority.
 Stage proof and Stop admission take the same exclusions, so a waiting child
 must recheck its source after cleanup has finished.
 
+Before that journal is removed, its prior-payload snapshot is transferred to
+the existing `launcher-refresh-kept.json` record. The application retention
+owner uses that exact snapshot for damaged rollback copies, and removes them
+only after verified new startup and after all users of the old files exit.
+
 Before any maintenance journal exists, cleanup admits only the original Setup's
 exact private selection and an unchanged installed binding, with no pending
 operation. It can remove an interrupted download without executing its contents.
@@ -521,12 +556,12 @@ Evidence and limits. The `Windows launcher refresh` workflow installs a
 published earlier release (0.93.2) as the launcher and the candidate as the
 active generation with real uv installations, in setup's layout. It runs the
 command's own code through: a refused installation; an app that does not
-become ready (full rollback after the rebind and after setup's audit); a run
-that is ended after the real installation and the rebind, with none of its own
+become ready (full rollback after settlement and setup's audit); a run
+that is ended after the real installation but before settlement, with none of its own
 rollback, followed by the next run's recovery; a successful refresh; and a
-second run. After the refresh the new launcher's own code accepts the active
-generation and setup's records, and a later update's rollback check passes
-with the rebound record. A runner registers no Scheduled Task: stop, start and
+second run. After the refresh the stable installation starts directly with no
+active-generation pointer, accepts setup's records, and a later update's rollback
+check passes. A runner registers no Scheduled Task: stop, start and
 readiness are a recorded stand-in there. The real task on a setup-made
 installation, a restart of the PC afterwards, and the installation that setup
 did not make are clean-room and owner checks, and are not claimed here.
@@ -564,15 +599,11 @@ must hold:
 
 - This host is the verified update owner of a supervised task, and it runs the
   active app generation.
-- The app is newer than the launcher, and the launcher's files differ from the
-  app's. `windows_launcher_files.py` lists the package files that a launcher
-  process can load (`FILES`) and the distributions that they import
-  (`PACKAGES`). The host compares the bytes of each listed file, the installed
-  version of each listed distribution, and `entry_points.txt`. A file that one
-  side lacks, or that cannot be read, is a difference. Nothing is stored in
-  the launcher, so a launcher from before this change is compared the same
-  way. Measured at the release tags: a listed file changed in 5 of the last
-  20 releases. An update that changes no listed file causes no refresh.
+- The active selection is not older than the stable installation. Every
+  qualified active selection settles there, including same-version dependency
+  or feature replacements, for packaged and script installations alike. The
+  replacement verifies the full package graph and installation identity;
+  there is no separate selective launcher-file list.
 - The active app version is confirmed: the update's own record says that the
   new app started (`acknowledged`) for exactly this generation. A new task
   registration has no such record until the next app update. After an update

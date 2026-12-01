@@ -137,9 +137,13 @@ def restore(spec, restart):
     if previous and previous.get("consumerBundle"):
         from .consumer_updates import selected_runtime
         packaged = selected_runtime(previous["folder"], json.loads((previous["folder"] / "validated.json").read_text()))
-    elif previous is None and bootstrap == payload_prefix(Path(spec.data_dir).parent):
+    elif previous is None and bootstrap == payload_prefix(bootstrap.parent.parent):
         from .windows_consumer_payload import runtime
-        packaged = runtime(Path(spec.data_dir).parent)
+        from .windows_consumer_paths import from_home
+        root = from_home(spec.data_dir)
+        if bootstrap != payload_prefix(root):
+            raise ValueError('The previous payload belongs to another installation.')
+        packaged = runtime(root)
     python = packaged.python if packaged else prefix / "Scripts/python.exe"
     result = subprocess.run([str(python), "-B", "-I", "-c", components.GRAPH_PROBE],
                             capture_output=True, text=True, timeout=30, check=False,

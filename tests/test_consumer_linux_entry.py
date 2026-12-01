@@ -215,6 +215,36 @@ def test_existing_stopped_consumer_is_not_started_by_reopening_setup(flow):
     assert [item["action"] for item in flow.requests] == ["discover"]
 
 
+def test_explicit_repair_uses_existing_consumer_selection_and_preserves_start_intent(flow):
+    flow.args.repair = True
+    witness = {"identity": "existing-consumer"}
+    flow.responses["discover"].update(kind="consumer", status="installed", selection=witness,
+                                      service={"state": "stopped"}, canRepair=True)
+    assert flow.run() is flow.responses["activate"]
+    assert [row["action"] for row in flow.requests] == ["discover", "prepare", "activate"]
+    assert flow.requests[1]["selection"] == witness
+    assert "startup" not in flow.requests[1] and "port" not in flow.requests[1]
+
+
+def test_repair_flag_cannot_replace_an_unknown_operation_or_create_fresh_install(flow):
+    flow.args.repair = True
+    result = flow.run()
+    assert result["status"] == "waiting" and [r["action"] for r in flow.requests] == ["discover"]
+    flow.requests.clear()
+    flow.responses["discover"].update(kind="consumer", operation=flow.operation, status="unknown")
+    assert flow.run() is flow.responses["observe"]
+    assert [r["action"] for r in flow.requests] == ["discover", "observe"]
+
+
+def test_explicit_restore_uses_original_operation_without_restarting_or_preparing(flow):
+    flow.args.restore_previous = True
+    flow.responses["discover"].update(kind="consumer", operation=flow.operation, status="unknown")
+    flow.responses["rollback"] = {"ok": True, "status": "rolled-back", "serviceStarted": False}
+    assert flow.run() is flow.responses["rollback"]
+    assert flow.requests[-1] == {"schemaVersion": 1, "action": "rollback", "operation": flow.operation}
+    assert [r["action"] for r in flow.requests] == ["discover", "observe", "rollback"]
+
+
 @pytest.mark.parametrize("phase", ["discover", "prepare", "activate"])
 def test_unknown_outcome_is_retained_without_replaying_or_following_effects(flow, phase):
     flow.responses[phase] = {"schemaVersion": 1, "ok": False, "status": "unknown", "operation": flow.operation}

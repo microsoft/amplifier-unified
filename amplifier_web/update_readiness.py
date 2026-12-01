@@ -206,7 +206,38 @@ def recovery_candidate(manager):
 
 def same_target(first, second):
     return bool(first and second and all(first.get(key) == second.get(key)
-                for key in ('attemptId', 'version', 'revision', 'generation', 'sourceInstanceId', 'legacy', 'featureSelection', 'dependencyDigest', 'qualification', 'updateIntent')))
+                for key in ('attemptId', 'version', 'revision', 'generation', 'sourceInstanceId', 'legacy', 'featureSelection', 'dependencyDigest', 'qualification', 'updateIntent', 'stableInstallation')))
+
+
+def restore_settlement(home, target):
+    """End only this stopped, explicitly restored Setup restart intent.
+
+    The Setup owner holds its operation/install/repair locks and has restored
+    the exact program and selection before calling. This is a rollback receipt,
+    not readiness, a reset of update history, or permission to repeat a restart.
+    """
+    import sqlite3
+    from contextlib import closing
+    from . import consumer_adoption, installation_health, state_records
+
+    home = Path(home)
+    if not valid_target(target) or installation_health.service_state(home) != 'stopped':
+        raise ValueError('Stop Amplifier before restoring this installation.')
+    # Reuse Setup's private database admission; mode=rw cannot create a new DB.
+    private = consumer_adoption._database(home)
+    private.close()
+    with closing(sqlite3.connect((home / 'app.sqlite3').as_uri() + '?mode=rw', uri=True, timeout=5)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        state = state_records.load_working(db)
+        updates = consumer_adoption._record(db, 'global', 'updates')
+        if (not consumer_adoption.settlement_restart_matches(updates, target)
+                or installation_health.service_state(home) != 'stopped'):
+            raise ValueError('Another update owns this installation; its state was kept.')
+        updates.update(pendingRestart=None, phase='error',
+            error='Installation cleanup was rolled back. The previous program selection was restored; Amplifier is stopped.')
+        state['updates'] = updates
+        state['revision'] += 1
+        state_records.save(db, state, {}, (), global_keys=('updates',))
 
 
 async def qualify_successor(manager, target):
@@ -323,6 +354,13 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
                     return False
             except (AttributeError, ValueError, OSError, RuntimeError, metadata.PackageNotFoundError):
                 return False
+        if 'stableInstallation' in target:
+            from .app_updates import verify_uv_settlement
+            if not await verify_uv_settlement(manager, target):
+                return False
+        from .consumer_setup_operations import acknowledge_settlement
+        if not await acknowledge_settlement(manager, health, target):
+            return False
         extras = (target.get('qualification') or {}).get('extras')
         owner = None
         if sys.platform == 'win32' and target.get('generation') and not successor and not target.get('legacy'):
@@ -449,6 +487,9 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
             manager.diagnostics.record(phase, 'succeeded', observedVersion=identity['version'],
                                        observedRevision=identity['revision'])
             manager.service._publish_changes(globals={'updates'})
+        # Reclaim unused app copies through ordinary maintenance only after
+        # this exact successor is authenticated and its result is saved.
+        manager._storage_policy_due = True
         manager.wakeup.set()
         return True
 

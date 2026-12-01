@@ -1,0 +1,627 @@
+"""Application copies are housekeeping; chats and component runtimes are not."""
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from amplifier_web import application_generations as generations
+from amplifier_web import application_retention as applications
+from amplifier_web import update_retention as retention
+from tests.test_application_generations import qualified
+
+
+def test_binding_raw_compare_replace_never_interprets_corrupt_original(tmp_path):
+    home = tmp_path / 'home'
+    original = b'not JSON\xff\x00'
+    assert generations.binding_bytes(home) is None
+    assert generations.replace_binding(home, None, original)
+    assert generations.binding_bytes(home) == original
+    assert not generations.replace_binding(home, original, original)
+    with pytest.raises(generations.BindingChanged):
+        generations.replace_binding(home, b'changed', None)
+    assert generations.binding_bytes(home) == original
+    assert generations.replace_binding(home, original, None)
+    assert generations.binding_bytes(home) is None
+    assert generations.replace_binding(home, None, original)
+    with pytest.raises(ValueError):
+        generations.active(home)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX pinned-file boundary; native ACL owner tested separately')
+@pytest.mark.parametrize('change', ['public', 'link', 'hardlink', 'oversize', 'directory'])
+def test_binding_refuses_unowned_file_shapes(tmp_path, change):
+    home = tmp_path / 'home'
+    generations.replace_binding(home, None, b'original')
+    path = home / 'updates/application-active.json'
+    if change == 'public':
+        path.chmod(0o644)
+    elif change == 'link':
+        path.rename(home / 'original')
+        path.symlink_to(home / 'original')
+    elif change == 'hardlink':
+        os.link(path, home / 'another')
+    elif change == 'oversize':
+        path.write_bytes(b'x' * (generations._BINDING_LIMIT + 1))
+    else:
+        path.unlink()
+        path.mkdir()
+    with pytest.raises((OSError, ValueError)):
+        generations.binding_bytes(home)
+    with pytest.raises((OSError, ValueError)):
+        generations.replace_binding(home, b'original', None)
+    assert path.exists()
+
+
+def test_binding_uses_the_existing_nonblocking_pointer_lock(tmp_path):
+    from filelock import Timeout
+    home = tmp_path / 'home'
+    with generations._pointer_lock(home):
+        with pytest.raises(Timeout):
+            generations.binding_bytes(home)
+        with pytest.raises(Timeout):
+            generations.replace_binding(home, None, b'new')
+
+
+def test_stable_settlement_leaves_exact_original_pointer_available_for_rollback(qualified):
+    home, bootstrap, dist, original, _ = qualified
+    saved = generations.binding_bytes(home)
+    metadata = (dist / 'METADATA').read_bytes()
+    (dist / 'METADATA').write_bytes(b'Name: amplifier-unified\nVersion: 99.0.0\n')
+    replacement = generations.bootstrap_identity(bootstrap)
+    generations.settle_at_bootstrap(home, original, original['bootstrap'], replacement)
+    assert generations.active(home) is None
+    assert (original['folder'] / 'validated.json').exists()
+    (dist / 'METADATA').write_bytes(metadata)
+    generations.restore_after_adoption(home, saved, original['bootstrap'])
+    assert generations.active(home) == original
+
+
+@pytest.mark.parametrize('change', ['later-pointer', 'different-prefix', 'wrong-current-identity'])
+def test_stable_settlement_refuses_other_authority(qualified, change):
+    home, bootstrap, dist, original, _ = qualified
+    (dist / 'METADATA').write_bytes(b'Name: amplifier-unified\nVersion: 99.0.0\n')
+    replacement = generations.bootstrap_identity(bootstrap)
+    if change == 'later-pointer':
+        original = {**original, 'version': 'something else'}
+    elif change == 'different-prefix':
+        replacement['prefix'] = str(bootstrap.parent / 'other')
+    else:
+        replacement = original['bootstrap']
+    before = generations.binding_bytes(home)
+    with pytest.raises(generations.BindingChanged):
+        generations.settle_at_bootstrap(home, original, original['bootstrap'], replacement)
+    assert generations.binding_bytes(home) == before
+
+
+def packaged(manager, letter='a', *, archive=False):
+    folder = generations.directory(manager.home, letter * 40, letter * 32)
+    payload = folder / 'payload'
+    python = payload / 'python/bin/python3.13'
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b'owned fixture interpreter, never run')
+    python.chmod(0o755)
+    value = {'schema_version': 1, 'product': 'amplifier-unified', 'version': '99.0.0',
+             'source': letter * 40, 'target': 'linux-aarch64', 'python': 'python/bin/python3.13',
+             'files': [{'path': 'python/bin/python3.13', 'sha256': hashlib.sha256(python.read_bytes()).hexdigest(),
+                        'size': python.stat().st_size, 'mode': 0o755}]}
+    (payload / 'bundle.json').write_text(json.dumps(value))
+    sha = hashlib.sha256((payload / 'bundle.json').read_bytes()).hexdigest()
+    receipt = {'revision': letter * 40, 'generation': letter * 32, 'version': '99.0.0',
+               'componentDigest': 'f' * 64, 'consumerBundle': {
+                   'url': 'https://github.com/microsoft/amplifier-unified/releases/download/v99.0.0/amplifier-unified-99.0.0-linux-aarch64.zip',
+                   'target': 'linux-aarch64', 'manifestSha256': sha, 'sha256': hashlib.sha256(b'archive').hexdigest()}}
+    (folder / 'validated.json').write_text(json.dumps(receipt))
+    (folder / 'probe.json').write_text('{"status":"ready"}')
+    if archive:
+        (folder / 'host.zip').write_bytes(b'archive')
+    return folder
+
+
+@pytest.fixture
+def app_manager(tmp_path, monkeypatch):
+    import shutil
+    from amplifier_web.storage_cleanup_measure import measure
+    home = tmp_path / 'app'
+    (home / 'updates').mkdir(parents=True)
+    lifecycle, lock = asyncio.Lock(), asyncio.Lock()
+    state = {'updates': {}, 'sessions': []}
+    manager = SimpleNamespace(home=home, directory=home / 'updates', lock=lock,
+        service=SimpleNamespace(state=state, runtime_lifecycle=lambda: lifecycle),
+        awaiting_restart=lambda: False, closed=False)
+    current = {'active': None, 'runtime': str(tmp_path / 'installed'), 'bootstrap': str(tmp_path / 'installed/python')}
+    async def observed(_):
+        return current
+    monkeypatch.setattr(applications, '_current', observed)
+    monkeypatch.setattr(applications, 'process_text', lambda: '')
+    monkeypatch.setattr('amplifier_web.session_files.amplifier_home', lambda: tmp_path / 'shared')
+    calls = []
+    async def probe(action, value, **_):
+        calls.append(action)
+        assert not lock.locked(), 'Full inventory and subprocess work must stay outside admission'
+        if action == 'application-references':
+            return applications.references(**value)
+        if action == 'application-processes':
+            return applications.process_references(value['paths'])
+        if action == 'application-payload':
+            return applications.inspect_payload(value)
+        if action == 'measure':
+            measured = measure(value['paths'])
+            if value.get('fileSha256'):
+                measured['sha256'] = hashlib.sha256(Path(value['paths'][0]).read_bytes()).hexdigest()
+            return measured
+        if action == 'remove':
+            shutil.rmtree(value['path'])
+            return None
+        raise AssertionError(action)
+    monkeypatch.setattr(retention, '_probe', probe)
+    return manager, current, calls
+
+
+async def test_settled_app_removes_obsolete_complete_copies_and_archives_keeps_small_proofs(app_manager):
+    manager, current, calls = app_manager
+    old = packaged(manager, 'a', archive=True)
+    serving = packaged(manager, 'b', archive=True)
+    current.update(runtime=str(serving / 'payload'), bootstrap=str(serving / 'payload/python'))
+    original = (old / 'validated.json').read_bytes()
+    result = await applications.reclaim(manager)
+    assert result == {'removed': 3, 'retained': 0}
+    assert not (old / 'payload').exists()
+    assert not (old / 'host.zip').exists()
+    assert not (serving / 'host.zip').exists()
+    assert (serving / 'payload/python/bin/python3.13').exists()
+    assert (old / 'validated.json').read_bytes() == original
+    assert (old / 'probe.json').exists()
+    assert (old / 'bundle.manifest.json').exists()
+    assert not list((manager.directory / 'retired').iterdir())
+    assert calls.count('application-references') == 1
+
+
+@pytest.mark.parametrize('pending', ['pendingApp', 'pendingRelease', 'pendingRollback'])
+async def test_pending_replacement_preserves_all_old_and_new_payloads(app_manager, pending):
+    manager, _, calls = app_manager
+    old, new = packaged(manager, 'a'), packaged(manager, 'b')
+    manager.service.state['updates'][pending] = {'id': 'pending'}
+    assert (await applications.reclaim(manager))['deferred'] is True
+    assert (old / 'payload').exists() and (new / 'payload').exists()
+    assert calls == []
+
+
+@pytest.mark.parametrize('where', ['configuration.json', 'effective-configuration.json', 'process'])
+async def test_saved_sources_or_live_old_process_keep_the_referenced_copy(app_manager, monkeypatch, where):
+    manager, _, _ = app_manager
+    folder = packaged(manager)
+    if where == 'process':
+        monkeypatch.setattr(applications, 'process_text', lambda: str(folder / 'payload/python/bin/python3.13'))
+    else:
+        session = manager.home / 'sessions/owned'
+        session.mkdir(parents=True)
+        (session / where).write_text(json.dumps({'bundle': {'modules': [str(folder / 'payload/module')]}}))
+    result = await applications.reclaim(manager)
+    assert result == {'removed': 0, 'retained': 1}
+    assert (folder / 'payload').exists()
+
+
+async def test_late_process_or_new_saved_configuration_prevents_detach(app_manager, monkeypatch):
+    manager, _, _ = app_manager
+    folder = packaged(manager)
+    original = retention._probe
+    async def changed(action, value, **kwargs):
+        result = await original(action, value, **kwargs)
+        if action == 'application-payload':
+            session = manager.home / 'sessions/new'
+            session.mkdir(parents=True)
+            (session / 'configuration.json').write_text(json.dumps({'new': str(folder / 'payload')}))
+        return result
+    monkeypatch.setattr(retention, '_probe', changed)
+    assert (await applications.reclaim(manager)) == {'removed': 0, 'retained': 1}
+    assert (folder / 'payload').exists()
+
+
+@pytest.mark.parametrize('change', ['extra-file', 'changed-file', 'changed-receipt', 'symlink'])
+async def test_unknown_or_modified_files_never_become_disposable(app_manager, monkeypatch, change):
+    manager, _, _ = app_manager
+    folder = packaged(manager)
+    if change == 'extra-file':
+        (folder / 'payload/user-document').write_text('keep')
+    elif change == 'changed-file':
+        (folder / 'payload/python/bin/python3.13').write_bytes(b'local edit')
+    elif change == 'symlink':
+        (folder / 'payload/python/bin/python3.13').unlink()
+        (folder / 'payload/python/bin/python3.13').symlink_to(folder / 'validated.json')
+    else:
+        original = retention._probe
+        async def changed(action, value, **kwargs):
+            result = await original(action, value, **kwargs)
+            if action == 'application-payload':
+                (folder / 'validated.json').write_text('{"changed":true}')
+            return result
+        monkeypatch.setattr(retention, '_probe', changed)
+    assert (await applications.reclaim(manager)) == {'removed': 0, 'retained': 1}
+    assert (folder / 'payload').exists()
+
+
+async def test_interrupted_detached_removal_resumes_even_without_component_cleanup(app_manager, monkeypatch):
+    manager, _, _ = app_manager
+    folder = packaged(manager)
+    original = retention._probe
+    async def interrupted(action, value, **kwargs):
+        if action == 'remove':
+            raise TimeoutError('owned remover interrupted')
+        return await original(action, value, **kwargs)
+    monkeypatch.setattr(retention, '_probe', interrupted)
+    assert (await applications.reclaim(manager)) == {'removed': 0, 'retained': 1}
+    assert not (folder / 'payload').exists()
+    entry, = (manager.directory / 'retired').iterdir()
+    assert json.loads((entry / 'retirement.json').read_text())['kind'] == 'application'
+    assert (entry / 'payload/release/python/bin/python3.13').exists()
+    monkeypatch.setattr(retention, '_probe', original)
+    await applications.reclaim(manager)
+    assert not entry.exists()
+    assert (folder / 'validated.json').exists()
+
+
+async def test_changed_detached_copy_is_kept_with_incomplete_receipt(app_manager, monkeypatch):
+    manager, _, _ = app_manager
+    folder = packaged(manager)
+    original = retention._probe
+    async def changed(action, value, **kwargs):
+        if action == 'measure':
+            (Path(value['paths'][0]) / 'new-user-file').write_text('keep')
+        return await original(action, value, **kwargs)
+    monkeypatch.setattr(retention, '_probe', changed)
+    assert (await applications.reclaim(manager)) == {'removed': 0, 'retained': 1}
+    entry, = (manager.directory / 'retired').iterdir()
+    assert (entry / 'payload/release/new-user-file').read_text() == 'keep'
+    assert json.loads((entry / 'retirement.json').read_text())['phase'] == 'retiring'
+    assert (folder / 'validated.json').exists()
+
+
+async def test_many_copies_scan_each_saved_configuration_once_per_batch(app_manager, monkeypatch):
+    manager, _, calls = app_manager
+    for letter in 'abcd':
+        packaged(manager, letter)
+    for i in range(200):
+        folder = manager.home / 'sessions' / str(i)
+        folder.mkdir(parents=True)
+        (folder / 'configuration.json').write_text('{"provider":"unchanged"}')
+    original, reads = Path.read_text, []
+    def read(path, *args, **kwargs):
+        if path.name == 'configuration.json':
+            reads.append(str(path))
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'read_text', read)
+    assert (await applications.reclaim(manager))['removed'] == 4
+    assert len(reads) == len(set(reads)) == 200
+    assert calls.count('application-references') == 1
+    assert calls.count('application-processes') == 4
+
+
+async def test_failed_cold_qualification_can_reclaim_only_selected_original_bytes(app_manager, tmp_path):
+    from tests.test_consumer_updates import payload, fake_runner, TARGET, SOURCE, VERSION
+    from amplifier_web import consumer_updates
+    manager, _, _ = app_manager
+    archive, delivery, rows = payload(tmp_path / 'source')
+    run, _ = fake_runner(rows, bad_probe=True)
+    with pytest.raises(ValueError, match='probe'):
+        await consumer_updates.stage_candidate(manager.home, archive, delivery=delivery,
+            revision=SOURCE, version=VERSION, target=TARGET, generation='d' * 32, run=run)
+    folder = generations.directory(manager.home, SOURCE, 'd' * 32)
+    assert not (folder / 'validated.json').exists()
+    original = (folder / 'selection.json').read_bytes()
+    assert (folder / 'payload').exists()
+    assert (await applications.reclaim(manager))['removed'] == 1
+    assert not (folder / 'payload').exists()
+    assert (folder / 'selection.json').read_bytes() == original
+    assert not (folder / 'validated.json').exists()
+
+
+async def test_verified_external_download_is_disposable_but_unknown_archive_is_not(app_manager):
+    manager, _, _ = app_manager
+    folder = packaged(manager, 'a')
+    value = json.loads((folder / 'validated.json').read_text())
+    known = manager.directory / 'consumer-downloads' / ('a' * 32)
+    known.mkdir(parents=True)
+    (known / 'host.zip').write_bytes(b'archive')
+    # Pre-metadata releases can still prove an exact archive through validated.json.
+    unknown = manager.directory / 'consumer-downloads' / ('b' * 32)
+    unknown.mkdir()
+    (unknown / 'host.zip').write_bytes(b'unknown user bytes')
+    orphan = manager.directory / 'consumer-downloads' / ('c' * 32)
+    orphan.mkdir()
+    (orphan / 'host.zip').write_bytes(b'archive')
+    receipt = {'schema': 1, 'version': value['version'], 'delivery': value['consumerBundle']}
+    (orphan / 'download.json').write_text(json.dumps(receipt))
+    assert (await applications.reclaim(manager))['removed'] == 3
+    assert not (known / 'host.zip').exists()
+    assert not (orphan / 'host.zip').exists()
+    assert (orphan / 'download.json').exists()
+    assert (unknown / 'host.zip').read_bytes() == b'unknown user bytes'
+
+
+def uv_environment(path):
+    import base64
+    path.mkdir(parents=True)
+    (path / 'pyvenv.cfg').write_text('uv = fixture\n')
+    site = path / 'lib/python3.13/site-packages'
+    dist = site / 'amplifier_unified-99.0.0.dist-info'
+    dist.mkdir(parents=True)
+    metadata = dist / 'METADATA'
+    metadata.write_text('Name: amplifier-unified\nVersion: 99.0.0\n')
+    digest = base64.urlsafe_b64encode(hashlib.sha256(metadata.read_bytes()).digest()).decode().rstrip('=')
+    (dist / 'RECORD').write_text(f'amplifier_unified-99.0.0.dist-info/METADATA,sha256={digest},{metadata.stat().st_size}\n'
+                                'amplifier_unified-99.0.0.dist-info/RECORD,,\n')
+    return generations.bootstrap_identity(path)
+
+
+async def test_classic_uv_generation_uses_existing_installed_file_ownership(app_manager):
+    from amplifier_web.app_component_graph import digest, normalized
+    manager, _, _ = app_manager
+    folder = generations.directory(manager.home, 'e' * 40, 'f' * 32)
+    prefix = folder / 'tools/amplifier-unified'
+    identity = uv_environment(prefix)
+    graph = normalized([{'name': 'amplifier-unified', 'version': '99.0.0', 'direct': None}])
+    value = {'revision': 'e' * 40, 'generation': 'f' * 32, 'version': '99.0.0',
+             'installation': identity, 'componentGraph': graph, 'componentDigest': digest(graph)}
+    (folder / 'validated.json').write_text(json.dumps(value))
+    assert (await applications.reclaim(manager))['removed'] == 1
+    assert not prefix.exists()
+    assert json.loads((folder / 'validated.json').read_text()) == value
+
+
+def test_windows_kept_classic_copy_requires_exact_receipt_path_and_identity(app_manager, monkeypatch, tmp_path):
+    from amplifier_web import windows_launcher_refresh as refresh
+    manager, current, _ = app_manager
+    store = tmp_path / 'installation'
+    old = store / 'old'
+    identity = uv_environment(old)
+    path = store / ('launcher-99.0.0-' + identity['digest'][:8])
+    old.rename(path)
+    service = SimpleNamespace(launcher=store / 'tools/amplifier-unified')
+    current['bootstrap'] = str(service.launcher)
+    monkeypatch.setattr(refresh, 'TaskService', lambda home: service)
+    monkeypatch.setattr(refresh, '_WINDOWS', False)
+    receipts = manager.home / 'config/services'
+    receipts.mkdir(parents=True)
+    refresh.write_json(manager.home, refresh.KEPT, {'schema': 1, 'paths': [str(path)]})
+    item, = applications._windows_backups(manager.home, current)
+    assert applications.inspect_payload(item)['files'] > 0
+    (path / 'user-file').write_text('keep')
+    with pytest.raises(ValueError, match='Untracked'):
+        applications.inspect_payload(item)
+    refresh.write_json(manager.home, refresh.KEPT, {'schema': 1, 'paths': [str(tmp_path / 'foreign')]})
+    with pytest.raises(ValueError, match='belong'):
+        list(applications._windows_backups(manager.home, current))
+
+
+def test_done_refresh_journal_recovers_missing_cleanup_list_but_unfinished_retains(app_manager, monkeypatch, tmp_path):
+    from amplifier_web import windows_launcher_refresh as refresh
+    manager, current, _ = app_manager
+    store = tmp_path / 'installation'
+    old = store / 'old'
+    identity = uv_environment(old)
+    path = store / ('launcher-99.0.0-' + identity['digest'][:8])
+    old.rename(path)
+    current['bootstrap'] = str(store / 'tools/amplifier-unified')
+    monkeypatch.setattr(refresh, 'TaskService', lambda home: SimpleNamespace(launcher=Path(current['bootstrap'])))
+    monkeypatch.setattr(refresh, '_WINDOWS', False)
+    (manager.home / 'config/services').mkdir(parents=True)
+    refresh.write_json(manager.home, refresh.JOURNAL, {'schema': 1, 'done': True, 'previous': str(path)})
+    item, = applications._windows_backups(manager.home, current)
+    assert item['path'] == str(path)
+    refresh.write_json(manager.home, refresh.JOURNAL, {'schema': 1, 'done': False, 'previous': str(path)})
+    with pytest.raises(ValueError, match='not settled'):
+        list(applications._windows_backups(manager.home, current))
+
+
+def test_damaged_windows_backup_uses_exact_saved_snapshot_and_removes_only_its_kept_proof(app_manager, monkeypatch, tmp_path):
+    from amplifier_web import windows_launcher_refresh as refresh, windows_consumer_payload as native
+    manager, current, _ = app_manager
+    store = tmp_path / 'installation'
+    path = store / 'launcher-99.0.0-12345678'
+    python = path / 'python/python.exe'
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b'original')
+    value = {'schema_version': 1, 'product': 'amplifier-unified', 'version': '99.0.0',
+             'source': 'c' * 40, 'target': 'windows-x86_64', 'python': 'python/python.exe',
+             'files': [{'path': 'python/python.exe', 'size': 8, 'mode': 0o644,
+                        'sha256': hashlib.sha256(b'original').hexdigest()}]}
+    (path / 'bundle.json').write_text(json.dumps(value))
+    digest = hashlib.sha256((path / 'bundle.json').read_bytes()).hexdigest()
+    python.write_bytes(b'known damaged bytes')
+    proof = {'manifestSha256': digest, 'snapshot': native.repair_snapshot(path, expected_sha256=digest)}
+    current['bootstrap'] = str(store / 'host/python')
+    monkeypatch.setattr(refresh, 'TaskService', lambda home: SimpleNamespace(launcher=Path(current['bootstrap'])))
+    monkeypatch.setattr(refresh, '_WINDOWS', False)
+    (manager.home / 'config/services').mkdir(parents=True)
+    refresh.write_json(manager.home, refresh.KEPT, {'schema': 1, 'paths': [str(path)], 'proofs': {str(path): proof}})
+    item, = applications._windows_backups(manager.home, current)
+    assert applications.inspect_payload(item)['files'] == 2
+    python.write_bytes(b'another change')
+    with pytest.raises(ValueError, match='changed'):
+        applications.inspect_payload(item)
+    applications._settled_backup(manager.home, item)
+    assert refresh.read_json(manager.home, refresh.KEPT) == {'schema': 1, 'paths': [], 'proofs': {}}
+
+
+@pytest.mark.parametrize('phase,name', [('ready', 'previous'), ('rolled-back', 'payload')])
+async def test_posix_repair_reclaims_only_obsolete_owned_payload_keeps_undo_receipts(app_manager, monkeypatch, tmp_path, phase, name):
+    from amplifier_web import consumer_installation as installation
+    manager, current, _ = app_manager
+    generation = packaged(manager, 'c')
+    value = json.loads((generation / 'validated.json').read_text())
+    root = tmp_path / 'installation'
+    operation = 'e' * 32
+    folder = root / ('repair-' + operation)
+    folder.mkdir(parents=True)
+    previous = folder / name
+    (generation / 'payload').rename(previous)
+    selected = {'root': str(root), 'revision': value['revision'], 'version': value['version'], 'delivery': value['consumerBundle']}
+    info = previous.stat()
+    saved = {'id': operation, 'root': str(root), 'phase': phase, 'repair': {'original': selected,
+             'replacement': selected, 'previousPayload': [info.st_dev, info.st_ino], 'newPayload': [info.st_dev, info.st_ino]}}
+    installation._write(root / 'consumer-setup-operation.json', saved)
+    monkeypatch.setattr(installation, 'record', lambda home: {'root': str(root)})
+    items = list(applications._repair_backups(manager.home, current))
+    assert len(items) == 1
+    monkeypatch.setattr(applications, 'candidates', lambda *args: items)
+    assert (await applications.reclaim(manager))['removed'] == 1
+    assert not previous.exists()
+    assert installation._read(root / 'consumer-setup-operation.json') == saved
+    assert (generation / 'validated.json').exists()
+
+
+def test_posix_unknown_repair_keeps_every_payload(app_manager, monkeypatch, tmp_path):
+    from amplifier_web import consumer_installation as installation
+    manager, current, _ = app_manager
+    root = tmp_path / 'installation'
+    root.mkdir()
+    installation._write(root / 'consumer-setup-operation.json', {'phase': 'unknown'})
+    monkeypatch.setattr(installation, 'record', lambda home: {'root': str(root)})
+    with pytest.raises(ValueError, match='not settled'):
+        list(applications._repair_backups(manager.home, current))
+
+
+def test_old_repair_receipts_use_rotating_batches_instead_of_disabling_cleanup(app_manager, monkeypatch, tmp_path):
+    from amplifier_web import consumer_installation as installation
+    manager, current, _ = app_manager
+    root = tmp_path / 'installation'
+    root.mkdir()
+    installation._write(root / 'consumer-setup-operation.json', {'phase': 'ready'})
+    for number in range(140):
+        folder = root / ('repair-' + format(number, '032x'))
+        folder.mkdir()
+        installation._write(folder / 'previous-operation.json', {'phase': 'ready'})
+    monkeypatch.setattr(installation, 'record', lambda home: {'root': str(root)})
+    original, read = installation._read, []
+    def observe(path):
+        if path.name == 'previous-operation.json':
+            read.append(path.parent.name)
+        return original(path)
+    monkeypatch.setattr(installation, '_read', observe)
+    for _ in range(2):
+        assert list(applications._repair_backups(manager.home, current, manager=manager)) == []
+    assert len(read) == 2 * retention.MAX_CANDIDATES
+    assert len(set(read)) == len(read)
+
+
+async def test_declared_symlink_source_in_shared_settings_protects_physical_app(app_manager, tmp_path):
+    manager, _, _ = app_manager
+    folder = packaged(manager)
+    shared = tmp_path / 'shared'
+    shared.mkdir()
+    link = tmp_path / 'source-link'
+    link.symlink_to(folder / 'payload', target_is_directory=True)
+    (shared / 'settings.yaml').write_text('tools:\n  - module: owned-tool\n    source: ' + str(link) + '\n')
+    assert (await applications.reclaim(manager)) == {'removed': 0, 'retained': 1}
+    assert (folder / 'payload').exists()
+
+
+async def test_application_housekeeping_runs_when_optional_storage_policy_is_disabled(app_manager, monkeypatch):
+    from amplifier_web import updates, storage_cleanup, update_storage
+    manager, _, _ = app_manager
+    called = []
+    async def no_sleep(_):
+        pass
+    async def keys(_):
+        raise OSError('unrelated key cleanup deferred')
+    async def application(_):
+        called.append('application')
+    async def optional(*args, **kwargs):
+        called.append('disabled-component-policy')
+        return {'enabled': False}
+    async def publish(**kwargs):
+        called.append('published')
+    monkeypatch.setattr(updates.asyncio, 'sleep', no_sleep)
+    monkeypatch.setattr(update_storage, 'scrub_stage_keys', keys)
+    monkeypatch.setattr(applications, 'reclaim', application)
+    monkeypatch.setattr(storage_cleanup, 'run', optional)
+    manager.publish = publish
+    await updates.UpdateManager.retire_storage(manager)
+    assert called == ['application', 'disabled-component-policy', 'published']
+
+
+async def test_archive_changed_during_detach_is_kept_even_if_size_and_mtime_are_restored(app_manager, monkeypatch):
+    manager, current, _ = app_manager
+    folder = packaged(manager, archive=True)
+    current['runtime'] = str(folder / 'payload')  # Only its download is eligible.
+    original = retention._probe
+    async def changed(action, value, **kwargs):
+        if action == 'measure' and value.get('fileSha256'):
+            path = Path(value['paths'][0])
+            info = path.stat()
+            path.write_bytes(b'changed')  # same size as "archive"
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        return await original(action, value, **kwargs)
+    monkeypatch.setattr(retention, '_probe', changed)
+    assert (await applications.reclaim(manager)) == {'removed': 0, 'retained': 1}
+    entry, = (manager.directory / 'retired').iterdir()
+    assert (entry / 'payload/release').read_bytes() == b'changed'
+    assert json.loads((entry / 'retirement.json').read_text())['phase'] == 'retiring'
+
+
+def test_same_version_qualified_replacement_can_settle_unchanged_app_metadata_identity(qualified):
+    home, _, _, original, _ = qualified
+    saved = generations.binding_bytes(home)
+    generations.settle_at_bootstrap(home, original, original['bootstrap'], original['bootstrap'])
+    assert generations.active(home) is None
+    generations.restore_after_adoption(home, saved, original['bootstrap'])
+    assert generations.active(home) == original
+
+
+def test_failed_replacement_copy_needs_exact_explicit_unused_proof(app_manager, monkeypatch, tmp_path):
+    from amplifier_web import windows_launcher_refresh as refresh
+    manager, current, _ = app_manager
+    store = tmp_path / 'installation'
+    path = store / 'launcher-not-used-10'
+    identity = uv_environment(path)
+    current['bootstrap'] = str(store / 'tools/amplifier-unified')
+    monkeypatch.setattr(refresh, 'TaskService', lambda home: SimpleNamespace(launcher=Path(current['bootstrap'])))
+    monkeypatch.setattr(refresh, '_WINDOWS', False)
+    (manager.home / 'config/services').mkdir(parents=True)
+    refresh.write_json(manager.home, refresh.KEPT, {'schema': 1, 'paths': [str(path)]})
+    with pytest.raises(ValueError, match='belong'):
+        list(applications._windows_backups(manager.home, current))
+    proof = {'kind': 'unused-launcher', 'installation': identity}
+    refresh.write_json(manager.home, refresh.KEPT, {'schema': 1, 'paths': [str(path)], 'proofs': {str(path): proof}})
+    item, = applications._windows_backups(manager.home, current)
+    assert applications.inspect_payload(item)['files'] == 3
+    proof['installation']['digest'] = '0' * 64
+    refresh.write_json(manager.home, refresh.KEPT, {'schema': 1, 'paths': [str(path)], 'proofs': {str(path): proof}})
+    with pytest.raises(ValueError, match='identity changed'):
+        list(applications._windows_backups(manager.home, current))
+
+
+def test_partial_unused_copy_remains_owned_without_blocking_other_retention(app_manager, monkeypatch, tmp_path):
+    from amplifier_web import windows_launcher_refresh as refresh
+    manager, current, _ = app_manager
+    store = tmp_path / 'installation'
+    path = store / 'launcher-not-used'
+    path.mkdir(parents=True)
+    (path / 'partial').write_text('incomplete copy')
+    current['bootstrap'] = str(store / 'tools/amplifier-unified')
+    monkeypatch.setattr(refresh, 'TaskService', lambda home: SimpleNamespace(launcher=Path(current['bootstrap'])))
+    monkeypatch.setattr(refresh, '_WINDOWS', False)
+    (manager.home / 'config/services').mkdir(parents=True)
+    value = {'schema': 1, 'paths': [str(path)], 'proofs': {
+        str(path): {'kind': 'unused-launcher', 'unverified': True}}}
+    refresh.write_json(manager.home, refresh.KEPT, value)
+    assert list(applications._windows_backups(manager.home, current)) == []
+    assert path.exists() and refresh.read_json(manager.home, refresh.KEPT) == value
+
+
+def test_uv_tool_receipt_is_known_metadata_but_never_authorizes_external_deletion(tmp_path):
+    from amplifier_web.runtime_environment_retention import inspect_environment
+    path = tmp_path / 'uv-environment'
+    uv_environment(path)
+    external = tmp_path / 'user-work'
+    external.write_text('retained')
+    receipt = path / 'uv-receipt.toml'
+    receipt.write_text('[tool]\nentrypoints = [{name="app", install-path=' + json.dumps(str(external)) + '}]\n')
+    inspect_environment(path)
+    assert external.read_text() == 'retained'
+    receipt.write_text('[personal]\nnotes="do not delete"\n')
+    with pytest.raises(ValueError, match='receipt'):
+        inspect_environment(path)

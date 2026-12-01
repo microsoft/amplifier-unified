@@ -223,8 +223,9 @@ async def stage_candidate(home, archive, *, delivery, revision, version, target,
                           generation=None, run=None):
     """Expand and qualify offline; leave activation to the existing update owner.
 
-    Failed candidates remain at their new owned path for diagnostics, without a
-    validated receipt or an active pointer. No existing generation is changed.
+    A bounded selection receipt owns the new files before qualification. Failed
+    candidates never gain a validated receipt or active pointer; maintenance may
+    remove their unused original payload while retaining the selection/evidence.
     """
     from .app_updates import PROBE
     from .deployment import write_private
@@ -238,6 +239,9 @@ async def stage_candidate(home, archive, *, delivery, revision, version, target,
     if folder.parent.resolve() != folder.parent:
         raise ValueError("Consumer generation parent cannot contain links")
     folder.mkdir(mode=0o700)
+    options = {"owned_root": home} if os.name == "nt" else {}
+    write_private(folder / "selection.json", json.dumps({"schema": 1, "revision": revision,
+        "generation": generation, "version": version, "consumerBundle": delivery}), **options)
     stage_archive(archive, folder / "payload", expected_archive_sha256=delivery["sha256"],
                   expected_sha256=delivery["manifestSha256"], target=target)
     validated = {"revision": revision, "generation": generation, "version": version,
@@ -246,7 +250,6 @@ async def stage_candidate(home, archive, *, delivery, revision, version, target,
     qualification = await qualify_runtime(runtime, run=run)
     validated.update(qualification)
     graph = qualification["componentGraph"]
-    options = {"owned_root": home} if os.name == "nt" else {}
     write_private(folder / "components.txt", components.requirements(graph), **options)
     write_private(folder / "validated.json", json.dumps(validated), **options)
     return {**validated, "folder": folder, "prefix": folder / "payload/python"}
@@ -447,6 +450,9 @@ async def download(folder, delivery, *, version, target):
     temporary = folder / "host.zip.part"
     if final.exists() or temporary.exists():
         raise ValueError("Consumer artifact name is already owned by an attempt")
+    from .deployment import write_private
+    write_private(folder / "download.json", json.dumps({"schema": 1, "version": version, "delivery": delivery}),
+                  **({"owned_root": folder} if os.name == "nt" else {}))
     owned = False
     try:
         async with asyncio.timeout(900), httpx.AsyncClient(timeout=httpx.Timeout(900, connect=15, read=30)) as client:

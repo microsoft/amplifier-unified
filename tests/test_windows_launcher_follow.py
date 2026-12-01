@@ -74,7 +74,7 @@ def rig(tmp_path, monkeypatch):
     target['folder'].mkdir()
     (target['folder'] / 'validated.json').write_text('{"version": "2.0.0"}')
     records, calls, helper_lock = {}, [], [False]
-    config = SimpleNamespace(owner=spec, target=target, old_version='1.0.0', differs=True,
+    config = SimpleNamespace(owner=spec, target=target, old_version='1.0.0',
         recovery={'status': 'acknowledged', 'restart': {'target': target}}, layout=None,
         task_running=False, remove=True, stop=None, plan='refresh', task_error=False, shell_error=False)
 
@@ -170,7 +170,6 @@ def rig(tmp_path, monkeypatch):
             stop_requested=lambda spec, row, name='stop': config.stop == name, RECOVERY_STOP='recovery-stop'),
         'windows_app_recovery': SimpleNamespace(read=recovery),
         'application_generations': SimpleNamespace(active=lambda home: config.target),
-        'windows_launcher_files': SimpleNamespace(differs=lambda *a: {'differs': config.differs}),
         'windows_consumer_shell': SimpleNamespace(settle_version=lambda *a, **kw: shell('settle', *a, **kw),
             set_version=lambda *a, **kw: shell('version', *a, **kw)),
     }
@@ -237,7 +236,7 @@ async def test_begin_fences_before_plan_and_saves_attempt_before_external_effect
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('condition', ['owner', 'target', 'equal-version', 'older-app', 'files',
+@pytest.mark.parametrize('condition', ['owner', 'target', 'older-app',
     'no-confirmation', 'prepared', 'restoring', 'restored', 'wrong-revision', 'wrong-generation',
     'autoCheck', 'autoInstall', 'counted', 'journal', 'manual-journal', 'retryAfter', 'wrong-requested'])
 async def test_each_offer_condition_blocks_begin(rig, condition):
@@ -246,10 +245,8 @@ async def test_each_offer_condition_blocks_begin(rig, condition):
         c.owner = None
     elif condition == 'target':
         c.target = None
-    elif condition in {'equal-version', 'older-app'}:
-        c.old_version = '2.0.0' if condition == 'equal-version' else '3.0.0'
-    elif condition == 'files':
-        c.differs = False
+    elif condition == 'older-app':
+        c.old_version = '3.0.0'
     elif condition == 'no-confirmation':
         c.recovery = None
     elif condition in {'prepared', 'restoring', 'restored'}:
@@ -271,6 +268,20 @@ async def test_each_offer_condition_blocks_begin(rig, condition):
     await two_passes(rig)
     assert 'request' not in rig.records
     assert not any(row[0] == 'plan' for row in rig.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('same_version', [False, True])
+async def test_complete_payload_settles_with_the_installed_version(rig, monkeypatch, same_version):
+    if same_version:
+        rig.config.old_version = '2.0.0'
+    (rig.target['folder'] / 'validated.json').write_text(json.dumps({
+        'version': '2.0.0', 'consumerBundle': {'manifestSha256': 'a' * 64}}))
+    monkeypatch.setattr(sys.modules['amplifier_web.application_generations'], 'executable',
+                        lambda target: target['folder'] / 'payload/python/python.exe', raising=False)
+    await two_passes(rig)
+    assert rig.records['request']['status'] == 'open'
+    assert saved(rig)['attempt']['generation'] == rig.target['generation']
 
 
 @pytest.mark.asyncio
@@ -666,7 +677,7 @@ def test_restart_hold_retains_only_same_unreleased_launcher_messages(rig):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('condition', ['confirmed-layout', 'unconfirmed', 'not-layout', 'failure', 'equal-files'])
+@pytest.mark.parametrize('condition', ['confirmed-layout', 'unconfirmed', 'not-layout', 'failure'])
 async def test_apps_list_pass_only_for_confirmed_setup_once_and_failure_is_nonfatal(rig, condition):
     rig.config.layout = rig.m.home
     if condition == 'unconfirmed':
@@ -676,8 +687,7 @@ async def test_apps_list_pass_only_for_confirmed_setup_once_and_failure_is_nonfa
     elif condition == 'failure':
         rig.config.shell_error = True
     elif condition == 'equal-files':
-        rig.config.differs = False
-    rig.m.busy = True
+        rig.m.busy = True
     await two_passes(rig)
     ops = [row[0] for row in rig.calls if row[0] in {'settle', 'version'}]
     assert ops == ([] if condition in {'unconfirmed', 'not-layout'} else
@@ -1010,7 +1020,6 @@ def test_projection_does_no_io_and_retracts_a_previous_offer(rig):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('result,phase', [('refreshed', 'done'), ('rolled-back', 'failed'), ('refused', 'failed-unchanged')])
 async def test_counted_result_does_not_depend_on_remaining_file_difference(rig, result, phase):
-    rig.config.differs = False
     rig.m.state['launcherRefresh'] = {'attempt': {'generation': rig.target['generation'], 'result': result}}
     await follow.consider(rig.m)
     assert saved(rig)['phase'] == phase

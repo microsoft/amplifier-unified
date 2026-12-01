@@ -103,6 +103,23 @@ cleanup or recovery before a distinct normal desktop trial. When evidence confin
 the defect to the operator's launch route, keep the ancestry guards and reuse
 unaffected package qualification; do not repeat unrelated builds or checks.
 
+### Application replacement and external repair
+
+A fix that the outgoing updater cannot reach needs a new full installer. Do not
+close that delivery with only an application release or repair one user's state
+and assume other users can update. Qualify the external same-account installation
+path, preserving chats, settings, certificates, held input and Stop. Include a
+same-release repair, a failed replacement followed by explicit recovery, and the
+next ordinary update when those paths changed. Run affected native jobs in parallel
+and reuse their exact unchanged package inputs.
+
+After confirmed startup and old-process exit, verify one complete application at
+the stable installed location and cleanup of its unreferenced staging/rollback
+copies. Small original diagnostics remain. Referenced agent environments and
+unverifiable or unexpected files are protected; report such retention separately.
+Update the download table only after the corresponding installer is published and
+qualified, keeping the repair guide's availability note accurate.
+
 Reuse a prior passing scenario only when its relevant implementation, fixture and
 dependencies are unchanged; retain the exact comparison and original result.
 A passing scenario inside a failed run remains reusable at that scope, but never

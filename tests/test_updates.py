@@ -11,6 +11,36 @@ class Runtime:
     def __init__(self): self.closed=0
     async def close(self): self.closed+=1
 
+
+async def test_application_settlement_uses_maintenance_cadence_not_every_tick(app, monkeypatch):
+    from amplifier_web import app_updates, consumer_setup_operations
+    manager = app.update_manager
+    manager._update_health_initial = False
+    app.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
+    calls = []
+    async def settle(owner):
+        assert owner is manager
+        calls.append('settle')
+        return False
+    async def cleanup():
+        calls.append('cleanup')
+    async def settle_uv(owner):
+        assert owner is manager
+        calls.append('settle-uv')
+        return False
+    monkeypatch.setattr(consumer_setup_operations, 'settle_running', settle)
+    monkeypatch.setattr(app_updates, 'settle_uv_running', settle_uv)
+    monkeypatch.setattr(manager, 'retire_storage', cleanup)
+    await manager.tick()
+    await asyncio.sleep(0)
+    for _ in range(4):
+        await manager.tick()
+    assert calls == ['settle', 'settle-uv', 'cleanup']
+    manager._storage_policy_due = True  # Exact restart acknowledgement wakes maintenance.
+    await manager.tick()
+    await asyncio.sleep(0)
+    assert calls == ['settle', 'settle-uv', 'cleanup', 'settle', 'settle-uv', 'cleanup']
+
 def git(path,*args):
     return subprocess.check_output(['git',*args],cwd=path,text=True,stderr=subprocess.DEVNULL).strip()
 

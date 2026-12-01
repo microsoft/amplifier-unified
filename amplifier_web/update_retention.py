@@ -122,11 +122,11 @@ async def verify_generation(project, folder, *, timeout):
     await _probe('generation', {'project': str(project), 'folder': str(folder)}, timeout=timeout)
 
 
-def maintenance_blocked(manager):
+def maintenance_blocked(manager, *, owned_lock=False):
     state = manager.service.state['updates']
     return (getattr(manager, 'closed', False) or getattr(manager.service, 'closed', False)
             or manager.awaiting_restart()
-            or bool(getattr(manager, 'lock', None) and manager.lock.locked())
+            or bool(not owned_lock and getattr(manager, 'lock', None) and manager.lock.locked())
             or bool(getattr(manager, 'check_task', None) and not manager.check_task.done())
             or any(state.get(key) for key in ('pendingRelease', 'pendingRollback', 'pendingApp', 'pendingSmartTools'))
             or state.get('phase') in {'checking', 'staging', 'validating', 'activating', 'app-staged'})
@@ -501,10 +501,15 @@ def _retirement_paths(manager, folder, project):
     return [str(folder)] + ([str(project)] if remove_project else [])
 
 
-def retire(manager, folder, project, *, remove_project, measurement=None):
+def retire(manager, folder, project, *, remove_project, measurement=None, generation=None, kind=None):
     """Only metadata renames hold admission; partial retirement is preserved."""
     from .deployment import write_private
 
+    identity = folder.name if generation is None else generation
+    if not isinstance(identity, str) or not re.fullmatch('[a-f0-9]{32}', identity):
+        raise ValueError('Invalid retirement generation')
+    if kind not in {None, 'application'} or kind == 'application' and not measurement:
+        raise ValueError('Application retirement requires its measured identity')
     root = Path(manager.directory) / 'retired'
     if root.is_symlink():
         raise ValueError('Unknown retirement storage')
@@ -513,14 +518,22 @@ def retire(manager, folder, project, *, remove_project, measurement=None):
     entry.mkdir(mode=0o700)
     payload = entry / 'payload'
     payload.mkdir()
-    record = {'schema': 1, 'phase': 'retiring', 'generation': folder.name,
+    record = {'schema': 1, 'phase': 'retiring', 'generation': identity,
               'project': project.name if remove_project else None}
+    if kind:
+        record.update(kind=kind, stamp=measurement['stamp'])
+        if measurement.get('archiveSha256'):
+            record['archiveSha256'] = measurement['archiveSha256']
     write_private(entry / 'retirement.json', json.dumps(record))
     # These renames stay on the app-owned filesystem. If either fails, retain
     # the incomplete receipt and both locations; do not guess a rollback.
     folder.rename(payload / 'release')
     if remove_project:
         project.rename(payload / 'runtime')
+    if kind == 'application':
+        # The full post-rename inventory belongs outside runtime admission.
+        # The same stamped receipt resumes safely after cancellation/restart.
+        return entry
     if measurement is not None:
         from .storage_cleanup_measure import measure
         paths = [str(payload / 'release')] + ([str(payload / 'runtime')] if remove_project else [])
@@ -571,7 +584,9 @@ async def remove_retired(manager, entry, *, timeout, resolved=None):
     record = json.loads((entry / 'retirement.json').read_text())
     from .runtime_environment_retention import KIND, PROJECT
     orphan = record.get('kind') == KIND
-    if (record.get('schema') != 1 or record.get('phase') not in ({'retiring', 'retired'} if orphan else {'retired'})
+    application = record.get('kind') == 'application'
+    if (application and record.get('project') is not None
+            or record.get('schema') != 1 or record.get('phase') not in ({'retiring', 'retired'} if orphan or application else {'retired'})
             or (orphan and (not PROJECT.fullmatch(record.get('project', '')) or record.get('generation') is not None))
             or (not orphan and (not re.fullmatch('[a-f0-9]{32}', record.get('generation', ''))
                 or (record.get('project') is not None and not re.fullmatch(
@@ -582,8 +597,22 @@ async def remove_retired(manager, entry, *, timeout, resolved=None):
         raise ValueError('Unknown retirement storage')
     disposition = record.get('disposition', 'removed')
     if payload.exists():
-        if any(row.name not in ({'runtime'} if orphan else {'release', 'runtime'}) or row.is_symlink() for row in payload.iterdir()):
+        if any(row.name not in ({'runtime'} if orphan else {'release'} if application else {'release', 'runtime'}) or row.is_symlink() for row in payload.iterdir()):
             raise ValueError('Unknown retirement storage')
+        if application and record['phase'] == 'retiring':
+            if not re.fullmatch('[a-f0-9]{64}', record.get('stamp', '')):
+                raise ValueError('Unknown application retirement identity retained')
+            paths = [str(payload / 'release')] if (payload / 'release').exists() else []
+            if paths:
+                archive = record.get('archiveSha256')
+                if archive is not None and not re.fullmatch('[a-f0-9]{64}', archive):
+                    raise ValueError('Unknown application archive identity retained')
+                actual = await _probe('measure', {'paths': paths, **({'fileSha256': True} if archive else {})}, timeout=timeout)
+                if actual['stamp'] != record['stamp'] or archive and actual.get('sha256') != archive:
+                    raise ValueError('Detached application changed; files kept')
+            from .deployment import write_private
+            record.update(phase='retired', disposition='removed' if paths else 'not-detached')
+            write_private(entry / 'retirement.json', json.dumps(record))
         if orphan and record['phase'] == 'retiring':
             if not re.fullmatch('[a-f0-9]{64}', record.get('stamp', '')):
                 raise ValueError('Unknown retirement identity retained')
@@ -855,6 +884,15 @@ if __name__ == '__main__':
     elif sys.argv[1] == 'runtime-references':
         from .runtime_environment_retention import reference_snapshot
         print(json.dumps(reference_snapshot(values['home'], values['workspaces'])))
+    elif sys.argv[1] == 'application-references':
+        from .application_retention import references
+        print(json.dumps(references(**values)))
+    elif sys.argv[1] == 'application-processes':
+        from .application_retention import process_references
+        print(json.dumps(process_references(values['paths'])))
+    elif sys.argv[1] == 'application-payload':
+        from .application_retention import inspect_payload
+        print(json.dumps(inspect_payload(values)))
     elif sys.argv[1] in {'runtime-payload', 'runtime-identity'}:
         from .runtime_environment_retention import inspect_payload, payload_identity
         operation = inspect_payload if sys.argv[1] == 'runtime-payload' else payload_identity
@@ -882,7 +920,13 @@ if __name__ == '__main__':
         print('null')
     elif sys.argv[1] == 'measure':
         from .storage_cleanup_measure import measure
-        print(json.dumps(measure(values['paths'])))
+        measured = measure(values['paths'])
+        if values.get('fileSha256'):
+            from .consumer_bundles import _digest
+            if len(values['paths']) != 1:
+                raise ValueError('Archive measurement needs one file')
+            measured['sha256'] = _digest(Path(values['paths'][0]))
+        print(json.dumps(measured))
     elif sys.argv[1] == 'remove':
         shutil.rmtree(values['path'])
         print('null')

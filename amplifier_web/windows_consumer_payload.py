@@ -82,6 +82,12 @@ def runtime(root, value=None):
     return selected
 
 
+def repair_snapshot(folder, *, expected_sha256):
+    """The common observed-byte proof for a privately bound Windows payload."""
+    from .consumer_bundles import repair_snapshot as snapshot
+    return snapshot(folder, expected_sha256=expected_sha256, target="windows-x86_64")
+
+
 def installation(root, value=None):
     from .windows_files import address
     from .app_release_artifacts import source_revision

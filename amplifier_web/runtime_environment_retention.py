@@ -61,7 +61,7 @@ def references_unchanged(snapshot):
     return all(stat_witness(path) == stamp for path, stamp in snapshot['witnesses'])
 
 
-def reference_snapshot(home, workspaces):
+def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, include_effective=False):
     """Inspect canonical source settings once, outside runtime admission.
 
     File witnesses detect replacement or newly created settings; only discovery
@@ -99,6 +99,8 @@ def reference_snapshot(home, workspaces):
     settings(home / 'config')
     for session in directories(home / 'sessions'):
         file(session / 'configuration.json')
+        if include_effective:
+            file(session / 'effective-configuration.json')
     updates = home / 'updates'
     file(updates / 'active.json')
     releases = directories(updates / 'releases') + [updates / 'baseline-runtime']
@@ -119,7 +121,8 @@ def reference_snapshot(home, workspaces):
             file(Path(workspace) / '.amplifier' / name)
     snapshot = {'witnesses': list(witnesses.items())}
     pattern = re.compile(re.escape(str(home / 'runtime')) + '/(' + PROJECT.pattern + r')(?=/|[\s\"\']|$)')
-    referenced = {match[1] for match in pattern.finditer(retention.process_references(home))}
+    processes = retention.process_references(home) if process_text is None else process_text
+    referenced = {match[1] for match in pattern.finditer(processes)}
     size = 0
     for path in paths:
         if not path.exists():
@@ -129,7 +132,10 @@ def reference_snapshot(home, workspaces):
         # source receipts. Bodies stay in this bounded maintenance subprocess.
         if size > 128 * 1024 * 1024:
             raise ValueError('Runtime reference inspection reached its limit')
-        referenced.update(match[1] for match in pattern.finditer(path.read_text()))
+        text = path.read_text()
+        referenced.update(match[1] for match in pattern.finditer(text))
+        if on_text:
+            on_text(path, text)
     if not references_unchanged(snapshot):
         raise ValueError('Runtime references changed during inspection')
     return {**snapshot, 'referenced': sorted(referenced)}
@@ -149,12 +155,21 @@ def inspect_payload(project):
     if tomllib.loads(manifest.read_text()).get('project', {}).get('name') != 'amplifier-web-runtime':
         raise ValueError('Unknown runtime project')
     tomllib.loads(lock.read_text())
+    inspect_environment(venv)
+    return payload_identity(project)
+
+
+def inspect_environment(venv, *, windows_interpreters=False):
+    """The same installed-file owner for generated worker and app environments."""
+    venv = Path(venv)
+    if venv.is_symlink() or venv.resolve() != venv.absolute():
+        raise ValueError('Installed environment is redirected')
     config = venv / 'pyvenv.cfg'
     if config.is_symlink() or not any(line.startswith('uv = ') for line in config.read_text().splitlines()):
         raise ValueError('Not a generated uv environment')
     # A copied checkout or locally changed installed module is useful source,
     # even when placed in a normally disposable environment.
-    if any(p.name not in {'bin', 'lib', 'lib64', 'include', 'share', 'Lib', 'Scripts', 'pyvenv.cfg', 'CACHEDIR.TAG', '.gitignore', '.lock'} for p in venv.iterdir()):
+    if any(p.name not in {'bin', 'lib', 'lib64', 'include', 'share', 'Lib', 'Scripts', 'pyvenv.cfg', 'CACHEDIR.TAG', '.gitignore', '.lock', 'uv-receipt.toml'} for p in venv.iterdir()):
         raise ValueError('Untracked environment content is retained')
     roots = list(venv.glob('lib/python*/site-packages')) + list(venv.glob('Lib/site-packages'))
     if not roots:
@@ -179,11 +194,21 @@ def inspect_payload(project):
                     if algorithm != 'sha256' or base64.urlsafe_b64encode(hashlib.sha256(path.read_bytes()).digest()).decode().rstrip('=') != encoded:
                         raise ValueError('Installed source was changed')
     scaffold = {venv / name for name in ('pyvenv.cfg', 'CACHEDIR.TAG', '.gitignore', '.lock')}
+    receipt = venv / 'uv-receipt.toml'
+    if receipt.exists():
+        if receipt.is_symlink() or not receipt.is_file() or receipt.stat().st_size > 1024 * 1024:
+            raise ValueError('Invalid tool installation receipt')
+        value = tomllib.loads(receipt.read_text())
+        if not isinstance(value.get('tool'), dict) or not isinstance(value['tool'].get('entrypoints'), list):
+            raise ValueError('Invalid tool installation receipt')
+        scaffold.add(receipt)  # Metadata only; never follow its external entrypoint paths.
     for directory in ('bin', 'Scripts'):
         scaffold.update(venv / directory / name for name in (
             'activate', 'activate.bat', 'activate.csh', 'activate.fish', 'activate.nu',
             'activate.ps1', 'activate.xsh', 'activate_this.py', 'deactivate.bat', 'pydoc.bat'))
     scaffold.update(root / name for root in roots for name in ('_virtualenv.py', '_virtualenv.pth'))
+    if windows_interpreters:
+        scaffold.update(venv / 'Scripts' / name for name in ('python.exe', 'pythonw.exe'))
     for path in venv.rglob('*'):
         if path.name == '.git':
             raise ValueError('A source checkout is retained')
@@ -194,7 +219,7 @@ def inspect_payload(project):
             raise ValueError('Unknown environment link is retained')
         if path.is_file() and path.suffix != '.pyc' and path not in known and path not in scaffold:
             raise ValueError('Untracked installed source is retained')
-    return payload_identity(project)
+
 
 
 def payload_identity(project):

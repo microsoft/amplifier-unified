@@ -1192,6 +1192,10 @@ def cleanup(root_text, journal_sha, selection_sha):
                     or journal.get('prefix') != str(prefix) or journal.get('registration') != owner.registration
                     or journal.get('result') not in ('refreshed', 'rolled-back', 'unchanged')):
                 raise ValueError('No settled Setup operation owns these files')
+            if journal.get('result') == 'refreshed' and journal.get('setupBaseline') is not None:
+                from amplifier_web.windows_consumer_upgrade import _maintenance_journal
+                _maintenance_journal(root, expected, journal)
+                refresh._retain_for_cleanup(home, Path(journal['previous']), proof=journal['setupBaseline'])
             journal_remove = pins.enter_context(services.removal_private(refresh.JOURNAL, journal_sha))
         root_pin = pins.enter_context(files.directory(root, owned_root=root, create=False))
         with removal.folder(root) as folder:
@@ -1219,11 +1223,12 @@ if __name__ == '__main__':
 ";
         internal sealed class PackagedMaintenance {
             internal readonly string Payload;
-            internal readonly bool CleanupOnly;
+            internal readonly bool CleanupOnly, Retry;
             internal readonly string OperationSha, SelectionSha;
-            internal bool Recovery { get {return Payload!=null && !CleanupOnly;} }
-            internal PackagedMaintenance(string payload, bool cleanupOnly=false, string journalSha=null, string selectionSha=null) {
-                Payload=payload;CleanupOnly=cleanupOnly;OperationSha=journalSha;SelectionSha=selectionSha;
+            internal bool Recovery { get {return Payload!=null && !CleanupOnly && !Retry;} }
+            internal PackagedMaintenance(string payload, bool cleanupOnly=false, string journalSha=null, string selectionSha=null,
+                    bool retry=false) {
+                Payload=payload;CleanupOnly=cleanupOnly;OperationSha=journalSha;SelectionSha=selectionSha;Retry=retry;
             }
         }
         internal static Dictionary<string,object> PrivateObject(InstallStorage owned, string path) {
@@ -1250,13 +1255,13 @@ if __name__ == '__main__':
                 Regex.IsMatch(Text(installed,"revision"),@"\A[a-f0-9]{40}\z") &&
                 Version.TryParse(Text(installed,"version"),out previous),"The installed version is invalid.");
             Need(Version.TryParse(Text(selected,"version"),out next),"The selected version is invalid.");
-            // An older setup only opens the newer installation. The same public
-            // version must have exactly the same immutable identity.
+            // An older setup only opens the newer installation. Reinstalling
+            // the same release is an explicit repair with the exact identity.
             int comparison=previous.CompareTo(next);
             if(comparison==0) Need(Text(installed,"revision")==Text(selected,"source") &&
                 SameTextFields(Object(installed,"delivery"),Object(selected,"delivery"),
                     new[]{"url","sha256","manifestSha256","target"}),"The same installed version has a different package identity.");
-            return comparison<0;
+            return comparison<=0;
         }
         internal static string MaintenancePayload(string root, string payload) {
             Need(payload==Path.Combine(root,"new"),"The saved maintenance package belongs to another folder.");
@@ -1324,7 +1329,10 @@ if __name__ == '__main__':
                             else Need(!Directory.Exists(selection) && !Directory.Exists(payload) && !File.Exists(payload) &&
                                 !Directory.Exists(payload+".zip") && !File.Exists(payload+".zip"),
                                 "The completed update files have no selected owner.");
-                            return new PackagedMaintenance(payload,true,Hash(journal),digest);
+                            bool retry=(Text(pending,"result")=="rolled-back" || Text(pending,"result")=="unchanged") &&
+                                Directory.Exists(payload) && File.Exists(payload+".zip") && File.Exists(selection) &&
+                                File.ReadAllBytes(selection).SequenceEqual(Convert.FromBase64String(NativePins.ConsumerPlan));
+                            return new PackagedMaintenance(payload,!retry,Hash(journal),digest,retry);
                         }
                         if(!pending.TryGetValue("done",out done) || !(done is bool) || !(bool)done) {
                             Need(pending["schema"] is int && (int)pending["schema"]==1 &&
@@ -1358,7 +1366,7 @@ if __name__ == '__main__':
             }
         }
         static bool SameMaintenance(PackagedMaintenance left, PackagedMaintenance right) {
-            return left!=null && right!=null && left.Payload==right.Payload && left.CleanupOnly==right.CleanupOnly &&
+            return left!=null && right!=null && left.Payload==right.Payload && left.CleanupOnly==right.CleanupOnly && left.Retry==right.Retry &&
                 left.OperationSha==right.OperationSha && left.SelectionSha==right.SelectionSha;
         }
         static void CleanupMaintenance(string root, PackagedMaintenance offered) {
@@ -1424,7 +1432,7 @@ if __name__ == '__main__':
                     staged.HoldFile(manifest,false);CheckHash(manifest,Text(delivery,"manifestSha256"));
                     staged.Validate();
                 }
-                if(offered.Recovery) {
+                if(offered.Recovery || offered.Retry) {
                     Storage.HoldFile(archive,false);CheckHash(archive,Text(delivery,"sha256"));
                     Need(new FileInfo(archive).Length==Convert.ToInt64(plan["bytes"]),"Complete host size differs.");
                     Stage="Checking the saved Amplifier package";
@@ -1433,6 +1441,8 @@ if __name__ == '__main__':
                 string python=Path.Combine(payload,"python","python.exe");
                 var arguments=new[]{"-B","-I","-m","amplifier_web.windows_consumer_upgrade",
                     "--root",root,"--selection",selection,"--payload",payload};
+                if(offered.Retry) arguments=arguments.Concat(new[]{"--retry-completed",offered.OperationSha,
+                    "--retry-evidence",Path.Combine(root,"upgrade-"+attempt+"-previous.json")}).ToArray();
                 if(!offered.Recovery) {
                     Stage="Stopping Amplifier and keeping your work";
                     childStarted=true;
@@ -1501,6 +1511,7 @@ if __name__ == '__main__':
                         }
                         var result=MaintainPackaged(root,offered);
                         var cleanup=PackagedMaintenanceOffer(root);
+                        if(cleanup!=null && cleanup.Retry && !Flag(result,"committed",true)) return result;
                         Need(cleanup!=null && cleanup.CleanupOnly && cleanup.OperationSha!="absent",
                             "The completed update did not leave its cleanup record.");
                         CleanupMaintenance(root,cleanup);

@@ -5,7 +5,7 @@ generation of the candidate are installed with uv in one private folder below
 the runner's temporary folder, in setup's layout. The product command's own
 code then refreshes the launcher. No Scheduled Task exists on a runner, so the
 task's stop, start and readiness are a recorded stand-in; every file
-operation, uv installation, package check, launch-record rebind, rollback and
+operation, uv installation, package check, stable-installation settlement, rollback and
 recovery after an ended run is real. The clean room proves the task part on a
 setup-made installation.
 """
@@ -186,7 +186,8 @@ python, target = windows_service._launch_python(SimpleNamespace(
     python=str(Path(sys.prefix) / "Scripts/pythonw.exe"), data_dir=str(root / "app")))
 _, receipt = windows_consumer.installation(root)
 proof = windows_consumer.delivery_proof(root / "app")
-print(json.dumps({"launcher": __version__, "starts": Path(python).name, "generation": target["generation"],
+print(json.dumps({"launcher": __version__, "starts": Path(python).name,
+                  "generation": target["generation"] if target else None,
                   "receipt": receipt["version"], "proof": proof is not None}))
 '''
 
@@ -245,7 +246,18 @@ def run():
                 need(not list(root.glob("launcher-" + old["version"] + "-*")), label + ": previous launcher is not set aside")
                 need(not (root / "consumer-qualified.json").exists(), label + ": no new setup proof")
                 need(not (root / Path(new["wheel"]).name).exists(), label + ": no copied release file")
-                need(not list(root.glob("launcher-not-used*")), label + ": no unused launcher folder")
+                with refresher.try_lock(home) as held:
+                    need(held, label + ": cleanup observation owns the refresh lock")
+                    kept = refresher.read_json(home, refresher.KEPT) or {"schema": 1, "paths": []}
+                    for unused in root.glob("launcher-not-used*"):
+                        proof = kept.get("proofs", {}).get(str(unused)) or {}
+                        need(str(unused) in kept["paths"] and proof.get("kind") == "unused-launcher",
+                             label + ": unused copy belongs to retention")
+                        if proof.get("unverified") is not True:
+                            from amplifier_web.runtime_environment_retention import inspect_environment
+                            inspect_environment(unused, windows_interpreters=True)
+                            need(proof["installation"] == generations.bootstrap_identity(unused),
+                                 label + ": retained unused copy has its exact installed identity")
                 need(refresher.unfinished(home) is None, label + ": nothing is left to recover")
                 version = subprocess.run([str(launcher / "Scripts/python.exe"), "-I", "-c",
                                           "import amplifier_web; print(amplifier_web.__version__)"],
@@ -285,7 +297,7 @@ def run():
             untouched("not ready")
 
             # The command itself is ended after the real installation and the
-            # rebind: nothing of its own rollback runs. The next run recovers.
+            # before settlement: none of its own rollback runs. The next run recovers.
             class Ended(BaseException):
                 pass
 
@@ -308,9 +320,9 @@ def run():
             journal = refresher.unfinished(home)
             need(journal is not None and Path(journal["previous"]).is_dir() and not service.up,
                  "an ended run leaves its saved record and the previous launcher")
-            need(generations.active(home)["bootstrap"] != earlier["identity"]
+            need(generations.active(home)["bootstrap"] == earlier["identity"]
                  and refresher.launcher_facts(launcher)["revision"] == new["revision"],
-                 "the ended run had installed and bound the new launcher")
+                 "the ended run installed the replacement before settling the pointer")
             need(journal.get("registration") == service.registration and journal.get("request") is None,
                  "the saved record names the task's registration")
             # Amplifier was installed again: the task has another registration.
@@ -347,7 +359,7 @@ def run():
             need((fresh["version"], fresh["revision"]) == (new["version"], new["revision"]),
                  "launcher has the app's version")
             need(fresh["identity"]["prefix"] == earlier["identity"]["prefix"], "launcher is at the same path")
-            need(generations.active(home)["bootstrap"] == fresh["identity"], "launch record names the new launcher")
+            need(generations.active(home) is None, "the stable installation has no redundant active pointer")
             previous = Path(result["previousLauncher"])
             need(generations.bootstrap_identity(previous)["digest"] == earlier["identity"]["digest"],
                  "previous launcher is kept")
@@ -357,13 +369,13 @@ def run():
                 print(after.stderr[-3000:], flush=True)
             need(after.returncode == 0, "new launcher accepts the app and setup's records")
             facts = json.loads(after.stdout.strip().splitlines()[-1])
-            need(facts == {"launcher": new["version"], "starts": "pythonw.exe", "generation": prepared["generation"],
-                           "receipt": new["version"], "proof": True}, "new launcher starts the active app version")
+            need(facts == {"launcher": new["version"], "starts": "pythonw.exe", "generation": None,
+                           "receipt": new["version"], "proof": True}, "the stable installation starts the current app")
             service = Service(root, [])
             result = refresh(service)
             need(result["ok"] and result["action"] == "none" and service.events == [], "a second run does nothing")
             # A later update that fails must still roll back: its saved launch
-            # record now names the new launcher.
+            # selection can still be restored to direct stable startup.
             current = generations.active(home)
             promoted = generations.promote(home, validated, launcher)
             generations.restore(home, promoted, current, launcher, expected_bootstrap=fresh["identity"])

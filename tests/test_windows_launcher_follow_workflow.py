@@ -104,7 +104,7 @@ def test_the_workflow_starts_for_the_code_that_the_case_runs():
             "tests/fixtures/windows_launcher_refresh_native.py", "tests/fixtures/windows_start_again_native.py",
             "tests/fixtures/manual_app_handoff_native.py", "amplifier_web/windows_launcher_follow.py",
             "amplifier_web/windows_launcher_refresh.py", "amplifier_web/windows_launcher_task.py",
-            "amplifier_web/windows_launcher_files.py", "amplifier_web/windows_consumer_shell.py",
+            "amplifier_web/windows_consumer_shell.py",
             "amplifier_web/windows_service.py", "amplifier_web/update_drain.py",
             # The update owner's loop: when the request starts, and what the page says after it.
             "amplifier_web/updates.py"} <= paths
@@ -127,7 +127,7 @@ def test_versions_keep_their_order(fixture):
 MODULES = {
     "components": "app_component_graph", "generations": "application_generations",
     "recovery": "windows_app_recovery", "consumer": "windows_consumer", "shell": "windows_consumer_shell",
-    "windows_installation": "windows_installation", "listed_files": "windows_launcher_files",
+    "windows_installation": "windows_installation",
     "refresher": "windows_launcher_refresh", "task": "windows_launcher_task",
     "windows_service": "windows_service", "runtime": "windows_task_runtime",
     "windows_uninstall": "windows_uninstall",
@@ -459,11 +459,10 @@ def test_a_pull_request_runs_every_launcher_case_file():
     assert [name for name in run if not (ROOT / name).is_file() or not starts(name)] == []
     # A launcher test file that does not exist yet starts the workflow too, and this case then fails for it.
     assert starts("tests/test_windows_launcher_a_name_that_no_file_has.py")
-    # The list case fails when a change makes the launcher load another file,
-    # so every file of the app and the lock start the workflow. Then what this
-    # file reads beside the app.
+    # These tests exercise host imports and installed dependencies, so every
+    # app file and the lock start the workflow, alongside the fixture inputs.
     for needed in ("amplifier_web/windows_consumer.py", "amplifier_web/host/config.py", "uv.lock", "pyproject.toml",
-                   "scripts/windows_launcher_files.py", "scripts/release.py",
+                   "scripts/release.py",
                    WORKFLOW.relative_to(ROOT).as_posix(), FIXTURE.relative_to(ROOT).as_posix(),
                    *(f".github/workflows/{name}" for name in set(ELSEWHERE.values())),
                    "tests/fixtures/windows_launcher_refresh_native.py", "tests/fixtures/windows_start_again_native.py",

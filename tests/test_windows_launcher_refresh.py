@@ -92,9 +92,11 @@ class Service:
 
 
 @pytest.fixture
-def installed(tmp_path, monkeypatch):
+def installed(tmp_path, monkeypatch, request):
     """A setup-made installation whose app has updated itself past its launcher."""
     monkeypatch.setattr(refresher, "_WINDOWS", False)
+    if getattr(request, "param", None) == "same-version":
+        monkeypatch.setattr(sys.modules[__name__], "OLD", NEW)
     root, home = tmp_path / "Amplifier", tmp_path / "Amplifier/app"
     base = tmp_path / "Amplifier/python/cpython"
     for folder in (home, base, root / "uv", root / "tool-bin"):
@@ -216,12 +218,11 @@ def test_refresh_replaces_the_launcher_at_its_path_and_keeps_everything_else(ins
     result = run(installed, service)
     assert result["ok"] and result["changed"] and result["running"] and result["state"] == "refreshed"
     assert service.events == ["stop", "start"]
-    assert installed.calls == ["install", "probe", "graph", "reader", "audit"]
+    assert installed.calls == ["install", "probe", "graph", "audit"]
     facts = refresher.launcher_facts(installed.launcher)
     assert (facts["version"], facts["revision"]) == NEW and facts["identity"] != installed.old
     assert facts["identity"]["prefix"] == installed.old["prefix"]  # the same folder: task and shortcuts hold
-    target = generations.active(installed.home)
-    assert target["bootstrap"] == facts["identity"] and target["generation"] == "c" * 32
+    assert generations.active(installed.home) is None
     # The previous launcher is kept, unchanged, beside the installation.
     previous = Path(result["previousLauncher"])
     assert previous.parent == installed.root and previous.name.startswith("launcher-" + OLD[0] + "-")
@@ -236,15 +237,25 @@ def test_refresh_replaces_the_launcher_at_its_path_and_keeps_everything_else(ins
     assert refresher.unfinished(installed.home) is None
     # A second run finds nothing to do and does not stop the app.
     again = run(installed, service)
-    assert again["ok"] and again["action"] == "none" and "already has the app's version" in again["message"]
+    assert again["ok"] and again["action"] == "none" and "runs from the launcher itself" in again["message"]
     assert service.events == ["stop", "start"]
+
+
+@pytest.mark.parametrize('installed', ['same-version'], indirect=True)
+def test_same_version_uv_selection_settles_at_stable_installation(installed):
+    service = Service(installed.root)
+    assert refresher.plan(service, installed.home)['action'] == 'refresh'
+    result = run(installed, service)
+    assert result['ok'] and result['ready']
+    assert generations.active(installed.home) is None
+    assert generations.bootstrap_identity(installed.launcher) == installed.old
+    assert json.loads((installed.root / 'consumer-install.json').read_text())['graph'] == installed.validated['componentGraph']
 
 
 @pytest.mark.parametrize("failure, step, calls", [
     ({"install": True}, "installing the launcher", ["install"]),
     ({"version": "0.1.0"}, "checking the new launcher", ["install", "probe"]),
     ({"zeta": "2.0"}, "checking the new launcher", ["install", "probe", "graph"]),
-    ({"reader": True}, "checking the new launcher", ["install", "probe", "graph", "reader"]),
 ])
 def test_a_failed_refresh_puts_the_previous_launcher_back_and_restarts_the_app(installed, failure, step, calls):
     pointer, service = installed.pointer.read_bytes(), Service(installed.root)
@@ -271,7 +282,7 @@ def test_an_app_that_is_not_ready_after_the_refresh_is_rolled_back_completely(in
     assert result["step"] == "starting Amplifier"
     # Stop, start with the new launcher, stop again, start with the previous launcher.
     assert service.events == ["stop", "start", "stop", "start"]
-    assert installed.calls == ["install", "probe", "graph", "reader", "audit"]
+    assert installed.calls == ["install", "probe", "graph", "audit"]
     unchanged(installed, pointer)
 
 
@@ -321,7 +332,7 @@ class Ended(BaseException):
     """The process was ended: nothing after this point runs."""
 
 
-@pytest.mark.parametrize("point", ["during the installation", "after the rebind", "during the rollback",
+@pytest.mark.parametrize("point", ["during the installation", "after the new install", "during the rollback",
                                    "after the rollback moved the launcher back"])
 def test_a_run_that_was_ended_is_put_back_by_the_next_run(installed, monkeypatch, point):
     pointer, service = installed.pointer.read_bytes(), Service(installed.root)
@@ -340,7 +351,7 @@ def test_a_run_that_was_ended_is_put_back_by_the_next_run(installed, monkeypatch
     if point == "during the installation":
         installed.fail["install"] = True
         monkeypatch.setattr(refresher, "_undo", ended)
-    elif point == "after the rebind":
+    elif point == "after the new install":
         installed.fail["audit"] = Ended()
         monkeypatch.setattr(refresher, "_undo", ended)
     else:
@@ -368,8 +379,9 @@ def test_a_run_that_was_ended_is_put_back_by_the_next_run(installed, monkeypatch
         added.unlink()  # nothing names it any more; the start program itself is the open item
     else:
         assert Path(journal["previous"]).is_dir() or point == "during the rollback"
-    if point == "after the rebind":
-        assert generations.active(installed.home)["bootstrap"] != installed.old
+    if point == "after the new install":
+        assert generations.active(installed.home)["bootstrap"] == installed.old
+        assert generations.bootstrap_identity(installed.launcher) != installed.old
     check = run(installed, service, check=True)
     assert check["action"] == "recover" and "Nothing was changed now." in check["message"] and not service.up
     result = run(installed, service)  # a plain run settles the earlier one first
@@ -383,16 +395,16 @@ def test_a_run_that_was_ended_is_put_back_by_the_next_run(installed, monkeypatch
     assert run(installed, service)["changed"]
 
 
-def test_a_rebind_whose_write_landed_and_whose_check_failed_is_still_put_back(installed, monkeypatch):
-    pointer, service, rebind = installed.pointer.read_bytes(), Service(installed.root), generations.rebind
+def test_a_settlement_whose_unlink_landed_is_still_put_back(installed, monkeypatch):
+    pointer, service, settle = installed.pointer.read_bytes(), Service(installed.root), generations.settle_at_bootstrap
 
     def landed(*args):
-        rebind(*args)
+        settle(*args)
         raise ValueError("the check after the write failed")
-    monkeypatch.setattr(generations, "rebind", landed)
+    monkeypatch.setattr(generations, "settle_at_bootstrap", landed)
     result = run(installed, service)
     assert not result["ok"] and result["state"] == "rolled-back" and result["running"]
-    assert result["step"] == "binding the app to the new launcher"
+    assert result["step"] == "selecting the complete installed app"
     unchanged(installed, pointer)
 
 
@@ -479,12 +491,12 @@ def test_a_launch_record_that_cannot_be_written_is_not_blamed_on_something_else(
     service = Service(installed.root)
     installed.fail["audit"] = RuntimeError("audit failed")
 
-    def denied(home, saved):
+    def denied(home, saved, bootstrap):
         raise PermissionError("the file is in use")
-    monkeypatch.setattr(generations, "restore_binding", denied)
+    monkeypatch.setattr(generations, "restore_after_adoption", denied)
     result = run(installed, service)
     assert result["state"] == "rollback-incomplete" and result["changed"] is True
-    assert "the app's launch record could not be put back" in result["message"]
+    assert "the previous launcher could not be put back" in result["message"]
     assert "changed by something else" not in result["message"]
     assert refresher.unfinished(installed.home) is not None
 
@@ -568,18 +580,12 @@ def test_refusals_change_nothing_and_say_why(installed, monkeypatch):
     assert "setup helper (uv)" in refused(installed, service)
 
 
-def test_a_pointer_of_another_launcher_is_never_rebound(installed):
+def test_a_pointer_of_another_launcher_is_never_selected(installed):
     other = installed.root / "other/tools/amplifier-unified"
     install(other, "0.90.0", "e" * 40, installed.root / "x.whl", installed.root / "python/cpython")
     service = Service(installed.root)
     service.launcher = other
     assert "belongs to another launcher" in refused(installed, service)
-    with pytest.raises(ValueError, match="does not belong to the replaced launcher"):
-        generations.rebind(installed.home, generations.bootstrap_identity(other), installed.launcher)
-    with pytest.raises(ValueError, match="does not belong to the replaced launcher"):
-        generations.rebind(installed.home, installed.old, other)  # a different folder
-    with pytest.raises(ValueError, match="does not belong to the replaced launcher"):
-        generations.rebind(installed.home, installed.old, installed.launcher)  # nothing was replaced
 
 
 @pytest.mark.parametrize("held", ["the release file copy", "setup's receipt", "the receipt during a rollback"])
@@ -1054,7 +1060,7 @@ def test_incomplete_automatic_rollback_waits_and_starts_nothing(installed, monke
     def denied(*args):
         raise PermissionError("Cannot restore.")
 
-    monkeypatch.setattr(generations, "restore_binding", denied)
+    monkeypatch.setattr(generations, "restore_after_adoption", denied)
     before = service.events[:]
     result = auto(installed, service, request)
     assert result["state"] == "waiting" and result["attempts"] == 1
@@ -1065,7 +1071,7 @@ def test_automatic_first_rollback_incomplete_stays_waiting(installed, monkeypatc
     service = Service(installed.root)
     request = request_for(installed, service)
     installed.fail["install"] = True
-    monkeypatch.setattr(generations, "restore_binding", lambda *args: (_ for _ in ()).throw(OSError()))
+    monkeypatch.setattr(generations, "restore_after_adoption", lambda *args: (_ for _ in ()).throw(OSError()))
     assert auto(installed, service, request)["state"] == "waiting"
     assert service.events == ["stop"] and not service.up
 
@@ -1336,56 +1342,31 @@ def test_started_ignores_other_requests_manual_and_done_records(installed):
     assert refresher.run_identity({**service.current, "phase": "listening"}) == service.current
 
 
-def test_kept_cleanup_deletes_only_a_recorded_previous_automatic_folder(installed):
+def test_successful_refresh_records_obsolete_copy_without_deleting_it(installed):
     service = Service(installed.root)
     request = request_for(installed, service)
     first = auto(installed, service, request)
     first_path = Path(first["previous"])
-    second_path = installed.root / "launcher-0.94.0-1234abcd-2"
-    second_path.mkdir()
-    manual = installed.root / "launcher-0.86.0-1234abcd"
-    manual.mkdir()
-    foreign = installed.root.parent / "launcher-0.80.0-1234abcd"
-    foreign.mkdir()
-    wrong = installed.root / "not-a-launcher"
-    wrong.mkdir()
-    link = installed.root / "launcher-0.81.0-1234abcd"
-    link.symlink_to(manual, target_is_directory=True)
-    refresher.write_json(installed.home, refresher.KEPT, {
-        "schema": 1, "paths": [str(first_path), str(foreign), str(wrong), str(link)]})
-    refresher._keep_previous(installed.home, installed.launcher, str(second_path))
-    assert not first_path.exists() and second_path.is_dir()
-    assert manual.is_dir() and foreign.is_dir() and wrong.is_dir() and link.is_symlink()
-    assert str(first_path) not in saved(installed, refresher.KEPT)["paths"]
-    assert str(second_path) in saved(installed, refresher.KEPT)["paths"]
+    assert first_path.is_dir()
+    assert saved(installed, refresher.KEPT)["paths"] == [str(first_path)]
+    refresher._retain_for_cleanup(installed.home, first_path)
+    assert first_path.is_dir() and saved(installed, refresher.KEPT)["paths"] == [str(first_path)]
 
 
-@pytest.mark.parametrize("reason", ["journal", "stale", "denied"])
-def test_kept_cleanup_leaves_a_protected_or_undeletable_folder(installed, monkeypatch, reason):
-    old, new = [installed.root / name for name in ("launcher-0.87.0-1234abcd", "launcher-0.94.0-abcdef12")]
-    old.mkdir()
-    new.mkdir()
-    refresher.write_json(installed.home, refresher.KEPT, {"schema": 1, "paths": [str(old)]})
-    if reason in {"journal", "stale"}:
-        name = refresher.JOURNAL if reason == "journal" else "launcher-refresh-journal-stale-1.json"
-        refresher.write_json(installed.home, name, {"previous": str(old)})
-    else:
-        monkeypatch.setattr(refresher.shutil, "rmtree", lambda path: (_ for _ in ()).throw(PermissionError()))
-    refresher._keep_previous(installed.home, installed.launcher, str(new))
-    assert old.is_dir() and saved(installed, refresher.KEPT)["paths"] == [str(old), str(new)]
+def test_manual_refresh_also_records_its_obsolete_copy(installed):
+    result = run(installed, Service(installed.root))
+    assert result["ok"] and saved(installed, refresher.KEPT)["paths"] == [result["previousLauncher"]]
 
 
-def test_cleanup_runs_after_the_refresh_lock_is_released(installed, monkeypatch):
-    service = Service(installed.root)
-    request, checked = request_for(installed, service), []
-
-    def cleanup(home, launcher, previous):
-        with refresher.try_lock(home) as held:
-            checked.append(held)
-
-    monkeypatch.setattr(refresher, "_keep_previous", cleanup)
-    assert auto(installed, service, request)["result"] == "refreshed"
-    assert checked == [True]
+def test_cleanup_record_failure_keeps_completed_journal_without_failing_update(installed, monkeypatch):
+    def unavailable(*args):
+        raise OSError("cleanup record unavailable")
+    monkeypatch.setattr(refresher, "_retain_for_cleanup", unavailable)
+    result = run(installed, Service(installed.root))
+    assert result["ok"] and result["ready"]
+    journal = saved(installed, refresher.JOURNAL)
+    assert journal["done"] is True and journal["previous"] == result["previousLauncher"]
+    assert refresher.unfinished(installed.home) is None
 
 
 @pytest.mark.parametrize("condition, code, retired", [
@@ -1595,17 +1576,6 @@ def test_manual_journal_does_not_overwrite_this_requests_existing_record(install
     assert auto(installed, service, request) == record and saved(installed) == record
 
 
-def test_kept_cleanup_matches_journal_paths_by_folder_identity(installed):
-    old, new = [installed.root / name for name in ("launcher-0.87.0-1234abcd", "launcher-0.94.0-abcdef12")]
-    old.mkdir()
-    new.mkdir()
-    refresher.write_json(installed.home, refresher.KEPT, {"schema": 1, "paths": [str(old)]})
-    alias = installed.root / "tools/.." / old.name
-    refresher.write_json(installed.home, refresher.JOURNAL, {"previous": str(alias)})
-    refresher._keep_previous(installed.home, installed.launcher, str(new))
-    assert old.is_dir()
-
-
 def test_native_fixture_stand_in_has_every_name_that_the_manual_command_reads(tmp_path):
     # The native fixture's `Service` stands in for `TaskService`. A name that
     # the manual command reads and the stand-in lacks fails only on the Windows
@@ -1652,3 +1622,75 @@ def test_task_environment_keeps_the_current_folder_out_of_program_lookup(monkeyp
     automatic, manual = main.split("if args.data_dir is None:")
     assert automatic.index("_task_environment(service, home)") < automatic.index("asyncio.run(automatic(")
     assert manual.index("_task_environment(service, args.data_dir)") < manual.index("asyncio.run(refresh(")
+
+
+def test_complete_failed_uv_copy_transfers_to_retention_before_disposal(installed, monkeypatch):
+    from amplifier_web import runtime_environment_retention
+    monkeypatch.setattr(runtime_environment_retention, 'inspect_environment', lambda *args, **kwargs: None)
+    async def forbidden(_):
+        pytest.fail('A complete installation belongs to retention, not immediate deletion')
+    monkeypatch.setattr(refresher, '_discard', forbidden)
+    installed.fail['audit'] = RuntimeError('failed audit')
+    result = run(installed, Service(installed.root))
+    assert result['rolledBack'] and result['ready']
+    kept = refresher.read_json(installed.home, refresher.KEPT)
+    unused = Path(kept['paths'][0])
+    assert unused.is_dir() and unused.name == 'launcher-not-used'
+    assert kept['proofs'][str(unused)] == {
+        'kind': 'unused-launcher', 'installation': generations.bootstrap_identity(unused)}
+    assert refresher.unfinished(installed.home) is None
+
+
+def test_partial_failed_copy_keeps_ownership_when_immediate_removal_is_refused(installed, monkeypatch):
+    installed.fail['install'] = True
+    async def leave(folder):
+        return folder
+    monkeypatch.setattr(refresher, '_discard', leave)
+    result = run(installed, Service(installed.root))
+    assert result['rolledBack'] and result['ready']
+    kept = refresher.read_json(installed.home, refresher.KEPT)
+    unused = Path(kept['paths'][0])
+    assert (unused / 'half').is_dir()
+    assert kept['proofs'][str(unused)] == {'kind': 'unused-launcher', 'unverified': True}
+    assert refresher.unfinished(installed.home) is None
+
+
+def test_failed_copy_ownership_write_failure_preserves_rollback_journal(installed, monkeypatch):
+    installed.fail['install'] = True
+    async def leave(folder):
+        return folder
+    monkeypatch.setattr(refresher, '_discard', leave)
+    def unavailable(*args, **kwargs):
+        raise OSError('record not writable')
+    monkeypatch.setattr(refresher, '_retain_for_cleanup', unavailable)
+    result = run(installed, Service(installed.root))
+    assert result['state'] == 'rollback-incomplete'
+    journal = refresher.unfinished(installed.home)
+    assert Path(journal['unused']).is_dir()
+
+
+@pytest.mark.parametrize('installed', ['same-version'], indirect=True)
+@pytest.mark.parametrize('point', ['retiring-journal', 'recording-success'])
+def test_same_version_automatic_success_survives_result_interruption(installed, monkeypatch, point):
+    service = Service(installed.root)
+    request = request_for(installed, service)
+    if point == 'retiring-journal':
+        original = refresher._retire
+        def ended(home):
+            original(home)
+            raise Ended()
+        monkeypatch.setattr(refresher, '_retire', ended)
+    else:
+        original = refresher._automatic_record
+        def ended(home, request, **changes):
+            if changes.get('result') == 'refreshed':
+                raise Ended()
+            return original(home, request, **changes)
+        monkeypatch.setattr(refresher, '_automatic_record', ended)
+    with pytest.raises(Ended):
+        auto(installed, service, request)
+    monkeypatch.setattr(refresher, '_retire' if point == 'retiring-journal' else '_automatic_record', original)
+    assert generations.active(installed.home) is None
+    assert generations.bootstrap_identity(installed.launcher) == installed.old
+    assert auto(installed, service, request)['result'] == 'refreshed'
+    assert service.events == ['stop', 'start']

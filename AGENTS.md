@@ -241,13 +241,13 @@ shows a message box (a waiting box blocks the timed trigger that repairs an
 ended helper). Every app generation's `Scripts` folder holds a `uv.exe` of a
 package, and that folder is the helper's working folder: keep
 `NoDefaultCurrentDirectoryInExePath` in the refresh command's environment, or
-Windows runs that program before setup's. The refresh starts only when a file of
-`windows_launcher_files.FILES` or a distribution of `PACKAGES` differs, so a
-launcher-side fix reaches an installed PC only through that list. A change
-that makes the launcher load another file fails
-`tests/test_windows_launcher_files.py`: run
-`scripts/windows_launcher_files.py --write` and decide each new `DYNAMIC`
-entry. The Apps-list version is the confirmed app version; the host writes it
+Windows runs that program before setup's. Every qualified active app selection
+settles at the stable installation through this refresh, including same-version
+dependency or feature replacements, for packaged and script installations alike.
+The existing transaction retains the previous payload and exact active pointer
+until verified startup; application retention removes unreferenced copies only
+after their processes exit. Do not add a second launcher-file selection or
+cleanup owner. The Apps-list version is the confirmed app version; the host writes it
 (`windows_consumer_shell.set_version`), not the refresh. A host that an update
 started confirms its own start after it listens: the hand-over record still
 says `prepared` when the update loop first runs. Never keep that reading as a

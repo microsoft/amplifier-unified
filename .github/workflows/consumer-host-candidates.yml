@@ -25,6 +25,10 @@ on:
         description: Run scheduled-host installation and classic migration checks after packaging
         type: boolean
         default: true
+      windows_repair_acceptance:
+        description: Also exercise same-release repair with a missing installed interpreter
+        type: boolean
+        default: false
       windows_baseline_run_id:
         description: Optional earlier Windows x64 candidate run for actual installed update/rollback qualification
         type: string
@@ -58,6 +62,9 @@ on:
       windows_installed_acceptance:
         type: boolean
         default: true
+      windows_repair_acceptance:
+        type: boolean
+        default: false
       windows_baseline_run_id:
         type: string
         default: ''
@@ -398,14 +405,18 @@ jobs:
         if: matrix.target == 'windows-x86_64'
         env:
           INSTALLED_ACCEPTANCE: ${{ inputs.windows_installed_acceptance }}
+          REPAIR_ACCEPTANCE: ${{ inputs.windows_repair_acceptance }}
         run: |
           python -B - <<'PY'
           import json, os
           from pathlib import Path
           selected = os.environ['INSTALLED_ACCEPTANCE'] == 'true'
+          repair = os.environ['REPAIR_ACCEPTANCE'] == 'true'
+          assert not repair or selected, 'Repair qualification requires installed acceptance'
           path = Path(os.environ['RUNNER_TEMP']) / 'native-consumer/windows-acceptance-scope.json'
           with path.open('x') as stream:
               json.dump({'schemaVersion': 1, 'installedAcceptance': 'requested' if selected else 'not-requested',
+                         'sameReleaseRepair': 'requested' if repair else 'not-requested',
                          'firstChatScope': 'scheduled-host' if selected else 'sealed-payload',
                          'publicAcceptance': False}, stream, indent=2)
           PY
@@ -426,6 +437,7 @@ jobs:
           BASELINE_RUN_ID: ${{ inputs.windows_baseline_run_id }}
           BASELINE_SCAN_RUN: ${{ inputs.windows_baseline_scan_run_id }}
           BASELINE_SCAN_SHA256: ${{ inputs.windows_baseline_scan_receipt_sha256 }}
+          REPAIR_ACCEPTANCE: ${{ inputs.windows_repair_acceptance }}
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP 'native-consumer'
@@ -449,6 +461,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'The selected unchanged baseline did not qualify under its later exact scan.' }
             $baseline += @('--baseline-producer', (Join-Path $root 'baseline-verification/later-scan-verified-producer'), '--baseline-current-verifier')
           }
+          if ($env:REPAIR_ACCEPTANCE -eq 'true') { $baseline += @('--repair-current') }
           & $controller -B -I tests/fixtures/windows_packaged_host_native.py --archive $candidate.archive --archive-sha256 $candidate.sha256 --manifest-sha256 $candidate.manifestSha256 --producer (Join-Path $root 'windows-setup') --output (Join-Path $root 'native-install-evidence') @baseline
           if ($LASTEXITCODE -ne 0) { throw 'Native packaged host acceptance failed; inspect exact cleanup and result receipts.' }
       - name: Qualify existing classic Setup and retained worker without package-network access

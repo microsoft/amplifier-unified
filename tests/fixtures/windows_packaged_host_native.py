@@ -81,6 +81,65 @@ def installed_health(root, *, candidate_source):
     return health_evidence(result, source=source)
 
 
+def maintenance_cleanup_source():
+    """Use the exact cleanup program that the selected native Setup ships."""
+    source = (ROOT / 'scripts/windows_bootstrap_native.cs').read_text(encoding='utf-8')
+    matches = re.findall(r'internal const string MaintenanceCleanupCode=@"((?:[^"]|"")*)";', source)
+    assert len(matches) == 1, 'The selected Setup must own one maintenance cleanup program'
+    code = matches[0].replace('""', '"')
+    compile(code, '<native-setup-cleanup>', 'exec')
+    return code
+
+
+def repair_current(root, args, group, output, helpers):
+    """Repair this exact installed release from its original private payload."""
+    from amplifier_web import windows_consumer_payload as native
+    from amplifier_web.consumer_bundles import stage_archive
+    from amplifier_web.deployment import write_private
+    plan = json.loads((args.producer / 'windows-consumer-plan.json').read_bytes())
+    receipt = native.read(root)
+    assert (plan['version'], plan['source'], plan['delivery']) == (
+        receipt['version'], receipt['revision'], receipt['delivery'])
+    assert plan['delivery']['sha256'] == args.archive_sha256
+    assert plan['delivery']['manifestSha256'] == args.manifest_sha256
+    assert all(not (root / name).exists() for name in ('new', 'new.json', 'new.zip'))
+    code = maintenance_cleanup_source()
+    with helpers.token_user_default_owner():
+        write_private(root / 'new.json', json.dumps(plan), owned_root=root)
+        shutil.copyfile(args.archive, root / 'new.zip')
+        stage_archive(root / 'new.zip', root / 'new',
+                      expected_archive_sha256=args.archive_sha256,
+                      expected_sha256=args.manifest_sha256, target='windows-x86_64')
+    executables = sorted((root / 'new').rglob('*.exe'))
+    assert executables and int(firewall('add', group, executables)) >= len(executables)
+    subject = ROOT / 'tests/fixtures/windows_packaged_update_native.py'
+    result = json.loads(call([root / 'new/python/python.exe', '-B', '-I', subject,
+        '--root', root, '--evidence', output, '--phase', 'repair',
+        '--firewall-group', group], cwd=root, timeout=900))
+    assert result['ok'] and result['missingOldPython'] and result['priorFailurePreserved']
+    # The staged interpreter has exited. Setup runs cleanup from the restored
+    # stable interpreter, then offers a separate ordinary start to the person.
+    stable_python = root / 'host/python/python.exe'
+    with helpers.token_user_default_owner():
+        cleaned = json.loads(call([stable_python, '-B', '-I', '-c', code, root,
+            result['journalSha256'], result['selectionSha256']], cwd=root, timeout=180))
+    assert cleaned == {'ok': True, 'cleaned': True, 'started': False}
+    assert all(not (root / name).exists() for name in ('new', 'new.json', 'new.zip'))
+    result.update(stagedCleanup=cleaned, stagedFilesRemoved=True,
+                  cleanupProgramSha256=hashlib.sha256(code.encode()).hexdigest())
+    save(output / 'repair-result.json', result)
+    with helpers.token_user_default_owner():
+        result['normalStart'] = json.loads(call([stable_python, '-B', '-I',
+            ROOT / 'tests/fixtures/windows_consumer_entry_trace.py', '--root', root,
+            '--output', output / 'repair-start-trace.json'], cwd=root / 'workspace', timeout=600))
+    assert result['normalStart']['background'] is True
+    result['installedHealth'] = installed_health(root, candidate_source=plan['source'])
+    native.runtime(root)
+    result.update(explicitStartReady=True, payloadUnchanged=True)
+    save(output / 'repair-result.json', result)
+    return result
+
+
 def child(root, output, cleanup=False, firewall_group=None):
     assert sys.platform == 'win32' and Path(sys.prefix) == root / 'host/python'
     helper = load('packaged_helpers', ROOT / 'tests/fixtures/manual_app_handoff_native.py')
@@ -331,6 +390,9 @@ def run(args):
                 '--firewall-group', group, *(['--automatic-refresh'] if args.automatic_refresh else [])],
                 cwd=root, timeout=1200 if args.automatic_refresh else 900))
             assert report['update']['ok'] is True
+        if args.repair_current:
+            report['stage'] = 'same-release repair with missing old Python'
+            report['repair'] = repair_current(root, args, group, output, helpers)
         report.update(status='PASS', stage='complete')
     finally:
         cleanup = {'taskRemoved': not installed, 'rulesRemoved': False, 'folderRemoved': False}
@@ -376,6 +438,8 @@ def main():
     parser.add_argument('--baseline-producer-source', type=Path)
     parser.add_argument('--baseline-current-verifier', action='store_true')
     parser.add_argument('--automatic-refresh', action='store_true')
+    parser.add_argument('--repair-current', action='store_true',
+                        help='Qualify same-release repair, failed audit, explicit retry and Setup cleanup')
     parser.add_argument('--child', type=Path)
     parser.add_argument('--windows-firewall-group')
     parser.add_argument('--cleanup-child', type=Path)

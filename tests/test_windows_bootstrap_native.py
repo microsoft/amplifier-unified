@@ -424,12 +424,21 @@ def maintenance_cleanup(monkeypatch, tmp_path):
 
     owner = SimpleNamespace(launcher=prefix, registration='same-task',
                             handoff_in_flight=lambda: state['handoff'])
+    def saved_journal(actual_root, setup, saved):
+        assert actual_root == root and setup == saved['setup']
+        state['calls'].append(('validate-backup', saved['previous']))
+    def retain_backup(actual_home, previous, *, proof):
+        assert actual_home == home
+        if state.get('backup_refused'):
+            raise ValueError('Backup ownership could not be retained')
+        state['calls'].append(('retain-backup', str(previous), proof))
     modules = {
         'windows_files': SimpleNamespace(address=lambda value: Path(value), directory=directory),
         'windows_removal': SimpleNamespace(folder=folder, same_name=str.casefold),
         'windows_launcher_refresh': SimpleNamespace(_lock=lambda value: lock('refresh'),
             TaskService=lambda value: owner, REQUEST='request', JOURNAL='journal',
-            read_json=lambda *args: state['request']),
+            read_json=lambda *args: state['request'], _retain_for_cleanup=retain_backup),
+        'windows_consumer_upgrade': SimpleNamespace(_maintenance_journal=saved_journal),
         'windows_uninstall': SimpleNamespace(unfinished=lambda value: state['uninstall']),
         'windows_consumer_payload': SimpleNamespace(prefix=lambda value: prefix,
             read=lambda value: {}, qualification=lambda *args: None, __file__=str(prefix / 'payload.py')),
@@ -457,6 +466,27 @@ def test_maintenance_cleanup_deletes_only_stage_then_selection_then_exact_journa
     assert effects == [('remove-stage', ('new', 'new.zip')), ('remove-private', 'new.json'),
                        ('remove-private', 'journal')]
     assert state['calls'][:2] == [('lock', 'consumer'), ('lock', 'refresh')]
+
+
+@pytest.mark.parametrize('refused', [False, True])
+def test_repair_backup_proof_survives_stage_cleanup_or_leaves_its_journal(maintenance_cleanup, refused):
+    state, invoke, journal = maintenance_cleanup
+    journal['previous'] = str(Path(journal['root']) / 'launcher-1.0.0-12345678')
+    journal['setupBaseline'] = {'manifestSha256': 'a' * 64,
+                              'snapshot': {'sha256': 'b' * 64, 'files': 42, 'bytes': 1024}}
+    state['journal'] = json.dumps(journal).encode()
+    state['backup_refused'] = refused
+    if refused:
+        with pytest.raises(ValueError, match='Backup ownership'):
+            invoke()
+        assert state['journal'] is not None and state['names'] == {'new', 'new.zip', 'new.json'}
+        assert not any(row[0].startswith('remove') for row in state['calls'])
+    else:
+        assert invoke()['cleaned']
+        transfer = ('retain-backup', journal['previous'], journal['setupBaseline'])
+        removal = ('remove-private', 'journal')
+        assert state['calls'].index(transfer) < state['calls'].index(removal)
+        assert state['journal'] is None
 
 
 def test_maintenance_cleanup_partial_removal_keeps_authority_and_can_resume(maintenance_cleanup):
@@ -527,7 +557,7 @@ def test_maintenance_failure_keeps_bounded_private_stdout_without_accepting_exit
 def test_resumed_maintenance_verifies_retained_archive_without_installed_python():
     source = (SCRIPTS / 'windows_bootstrap_native.cs').read_text()
     body = source[source.index('static Dictionary<string,object> MaintainPackaged'):source.index('static int PackagedMaintenanceWindow')]
-    recovery = body[body.index('if(offered.Recovery)'):body.index('var arguments=')]
+    recovery = body[body.index('if(offered.Recovery || offered.Retry)'):body.index('var arguments=')]
     assert recovery.index('CheckHash(archive,') < recovery.index('CheckExtracted(archive,payload,')
     assert 'Child(' not in recovery and 'ConsumerPython(' not in recovery
     native = (ROOT / 'tests/windows/native_setup.Tests.cs').read_text()
@@ -536,3 +566,18 @@ def test_resumed_maintenance_verifies_retained_archive_without_installed_python(
                       'unlisted retained source refuses before execution',
                       'retained source remains pinned after verification'):
         assert assertion in native
+
+
+def test_completed_failed_repair_reuses_only_verified_stage_on_a_new_explicit_choice():
+    source = (SCRIPTS / 'windows_bootstrap_native.cs').read_text()
+    offer = source[source.index('static PackagedMaintenance PackagedMaintenanceOffer'):source.index('static bool SameMaintenance')]
+    assert 'Text(pending,"result")=="rolled-back" || Text(pending,"result")=="unchanged"' in offer
+    assert 'File.ReadAllBytes(selection).SequenceEqual(Convert.FromBase64String(NativePins.ConsumerPlan))' in offer
+    assert 'new PackagedMaintenance(payload,!retry,Hash(journal),digest,retry)' in offer
+    body = source[source.index('static Dictionary<string,object> MaintainPackaged'):source.index('static int PackagedMaintenanceWindow')]
+    assert body.index('CheckExtracted(archive,payload,') < body.index('"--retry-completed",offered.OperationSha')
+    assert '"--retry-evidence",Path.Combine(root,"upgrade-"+attempt+"-previous.json")' in body
+    assert 'ConsumerPython(' not in body
+    window = source[source.index('static int PackagedMaintenanceWindow'):source.index('static void UpgradeConsumer')]
+    assert window.index('Say(question,MessageBoxButtons.YesNo') < window.index('MaintainPackaged(root,offered)')
+    assert 'cleanup.Retry && !Flag(result,"committed",true)' in window

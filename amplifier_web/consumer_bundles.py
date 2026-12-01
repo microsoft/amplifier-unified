@@ -64,6 +64,40 @@ def manifest_digest(folder):
     return _digest(Path(folder) / MANIFEST)
 
 
+def repair_snapshot(folder, *, expected_sha256, target):
+    """Observe known damaged release files without treating them as runnable.
+
+    The installation owner must first check its private qualification. Its
+    exact official manifest stays required. Known files may be missing or
+    changed; links, hardlinks and unlisted files remain refused.
+    """
+    folder = Path(folder)
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError("The previous payload is not an owned directory.")
+    manifest = folder / MANIFEST
+    if _regular(manifest).st_size > MAX_MANIFEST_BYTES:
+        raise ValueError("The previous payload manifest exceeds its bound.")
+    raw = manifest.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise ValueError("The previous payload manifest changed.")
+    value = json.loads(raw, object_pairs_hook=_object)
+    if (not isinstance(value, dict) or target not in TARGETS or value.get("target") != target
+            or not isinstance(value.get("files"), list) or not 0 < len(value["files"]) <= MAX_FILES):
+        raise ValueError("The previous payload inventory is invalid.")
+    wanted = {str(_path(row["path"])): row for row in value["files"]}
+    observed, total = [], 0
+    for name, path, _ in _members(folder, wanted):
+        info = _regular(path)
+        total += info.st_size
+        if total > 8 * 1024 ** 3:
+            raise ValueError("The previous payload exceeds its repair bound.")
+        observed.append((name, info.st_size, stat.S_IMODE(info.st_mode), _digest(path)))
+    if manifest_digest(folder) != expected_sha256:
+        raise ValueError("The previous payload manifest changed during inspection.")
+    raw = json.dumps(sorted(observed), sort_keys=True, separators=(",", ":")).encode()
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "files": len(observed), "bytes": total}
+
+
 def validate_bundle(folder, *, expected_sha256=None, target=None):
     """Check the full inventory, platform, interpreter and supplied release hash."""
     return _validate_bundle(folder, expected_sha256=expected_sha256, target=target)

@@ -1,6 +1,7 @@
 """One private rollback transaction; these controls are not native acceptance."""
 import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -91,6 +92,51 @@ def test_wrong_attempt_does_not_retire_parent_recovery(transaction):
     assert t.state["writes"] == ["prepared"]
     assert recovery.acknowledge(t.spec, t.restart["target"])
     assert t.state["writes"] == ["prepared", "acknowledged"]
+
+
+@pytest.mark.parametrize('changed_owner', [False, True])
+def test_packaged_rollback_uses_software_binding_with_separate_data_home(
+        transaction, tmp_path, monkeypatch, changed_owner):
+    from amplifier_web import windows_consumer_payload as payload, windows_consumer_paths, consumer_updates
+    t = transaction
+    root = tmp_path / 'software'
+    bootstrap = payload.prefix(root)
+    # A migrated installation retains its old data home, independent of the
+    # software folder. The actual defect incorrectly used data_dir.parent.
+    assert root != Path(t.spec.data_dir).parent
+    t.spec.python = str(bootstrap / 'pythonw.exe')
+    owner = {**t.old['bootstrap'], 'prefix': str(bootstrap)}
+    t.old.update(bootstrap=owner, installation=owner)
+    t.state['active']['bootstrap'] = owner
+    monkeypatch.setattr(generations, 'bootstrap_identity', lambda path: dict(owner))
+    monkeypatch.setattr(payload, 'bootstrap', lambda python, home: bootstrap)
+    monkeypatch.setattr(windows_consumer_paths, 'from_home',
+                        lambda home: tmp_path / 'another-software' if changed_owner else root)
+    selected = []
+    runtime = SimpleNamespace(python=bootstrap / 'python.exe')
+    def current_payload(folder):
+        selected.append(folder)
+        assert folder == root
+        return runtime
+    monkeypatch.setattr(payload, 'runtime', current_payload)
+    monkeypatch.setattr(consumer_updates, 'component_graph', lambda raw, packaged: t.old['graph'])
+    # The fixture's generic old-install restore checks its original prefix;
+    # retain the exact promoted-pointer comparison with this packaged prefix.
+    def restore(home, promoted, previous, installed, **kwargs):
+        assert previous is None and installed == bootstrap
+        assert kwargs['expected_bootstrap'] == owner
+        t.state['restores'].append(promoted)
+        t.state['active'] = None
+    monkeypatch.setattr(generations, 'restore', restore)
+    recovery.prepare(t.spec, t.restart, t.old)
+    if changed_owner:
+        with pytest.raises(ValueError, match='another installation'):
+            recovery.restore(t.spec, t.restart)
+        assert not selected and not t.state['restores']
+    else:
+        recovery.restore(t.spec, t.restart)
+        assert selected == [root]
+        assert t.state['writes'] == ['prepared', 'restoring', 'restored']
 
 
 @pytest.mark.parametrize("mode", ["accepted", "failed", "owner-stop", "timeout", "changed-run", "changed-binding", "unknown-stop"])

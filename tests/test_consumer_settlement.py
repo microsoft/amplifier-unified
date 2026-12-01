@@ -1,0 +1,358 @@
+"""Ordinary POSIX settlement reuses repair bytes and the managed restart owner.
+
+The payload and database are real owned fixture files. Native service commands,
+package execution and authenticated listener observation are separate acceptance.
+"""
+import asyncio
+from contextlib import asynccontextmanager
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+from types import SimpleNamespace
+import zipfile
+
+import pytest
+
+from amplifier_web import consumer_installation as installation, consumer_setup_operations as operations
+from amplifier_web import consumer_adoption as adoption, consumer_updates, application_generations as generations
+from amplifier_web import app_updates, deployment_service as services, update_retention, state_records
+from amplifier_web.auth import data_identity
+from test_consumer_repair import current, delivery  # noqa: F401
+from test_consumer_updates import payload, fake_runner, TARGET
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX managed application settlement")
+
+
+@pytest.fixture
+async def running(current, tmp_path, monkeypatch):
+    root, home, service_state, before, _ = current
+    build = tmp_path / "new"
+    build.mkdir()
+    archive, selected, rows = payload(build, version="99.0.1", source="f" * 40)
+    folder = build / "input"
+    metadata = folder / "python/lib/python3.13/site-packages/amplifier_unified-99.0.1.dist-info/METADATA"
+    metadata.parent.mkdir()
+    metadata.write_text("Name: amplifier-unified\nVersion: 99.0.1\n")
+    metadata.chmod(0o644)
+    manifest = json.loads((folder / "bundle.json").read_bytes())
+    manifest["files"].append({"path": metadata.relative_to(folder).as_posix(), "mode": 0o644,
+        "size": metadata.stat().st_size, "sha256": hashlib.sha256(metadata.read_bytes()).hexdigest()})
+    (folder / "bundle.json").write_text(json.dumps(manifest))
+    with zipfile.ZipFile(archive, "w") as output:
+        for path in sorted(folder.rglob("*")):
+            if path.is_file():
+                output.write(path, path.relative_to(folder).as_posix())
+    from amplifier_web.consumer_bundles import manifest_digest
+    selected.update(sha256=hashlib.sha256(archive.read_bytes()).hexdigest(), manifestSha256=manifest_digest(folder))
+    runner, _ = fake_runner(rows)
+    candidate = await consumer_updates.stage_candidate(home, archive, delivery=selected,
+        version="99.0.1", revision="f" * 40, target=TARGET, run=runner)
+    (home / "updates/application-active.json").unlink()
+    generations.promote(home, candidate, root / "bootstrap/python")
+    service_state["value"] = "running"
+    monkeypatch.setattr(services, "current_process_is_unit_managed", lambda _: True)
+    process = SimpleNamespace(prefix=str(candidate["prefix"]), platform="linux")
+    monkeypatch.setattr(installation, "sys", process)
+    monkeypatch.setattr(operations, "sys", process)
+    monkeypatch.setattr(installation, "__file__", str(candidate["prefix"] / "lib/python3.13/site-packages/amplifier_web/consumer_installation.py"))
+    def run(args, **kwargs):
+        assert args[1:4] == ["-B", "-I", "-c"] and args[4] == consumer_updates.components.GRAPH_PROBE
+        return SimpleNamespace(returncode=0, stdout=json.dumps(rows))
+    monkeypatch.setattr(consumer_updates.subprocess, "run", run)
+    with sqlite3.connect(home / "app.sqlite3") as db:
+        session = json.loads(db.execute("select value from state_records where kind='session'").fetchone()[0])
+        db.execute("create table state(id integer primary key,value text)")
+        state = {"revision": 1, "sessions": [session], "runtimeControl": {}, "settings": {"updates": {"autoInstall": True}},
+                 "updates": {"phase": "installed", "applicationResult": {"phase": "restart-ack", "version": "99.0.1", "revision": "f" * 40}}}
+        state_records.checkpoint(db, state)
+    class Service:
+        closed = False
+        lock = asyncio.Lock()
+        lifecycle = asyncio.Lock()
+        @asynccontextmanager
+        async def runtime_lifecycle(self):
+            async with self.lifecycle:
+                yield
+        def _publish_changes(self, *, globals):
+            with sqlite3.connect(home / "app.sqlite3") as db:
+                self.state["revision"] += 1
+                state_records.save(db, self.state, {}, (), globals)
+    service = Service()
+    service.state = state
+    manager = SimpleNamespace(home=home, service=service, lock=asyncio.Lock(), closed=False,
+        running_identity={"version": "99.0.1", "revision": "f" * 40, "instanceId": "original-B"},
+        blockers=lambda: [], _derive_state=lambda: None,
+        diagnostics=SimpleNamespace(begin=lambda *a, **k: None))
+    manager.awaiting_restart = lambda: bool(state["updates"].get("pendingRestart"))
+    async def publish(**values):
+        async with service.lock:
+            state["updates"].update(values)
+            service._publish_changes(globals={"updates"})
+    manager.publish = publish
+    observations = {"probes": [], "restarts": 0}
+    async def probe(kind, values, *, timeout):
+        observations["probes"].append(kind)
+        return {"witnesses": [], "protected": []} if kind == "application-references" else []
+    monkeypatch.setattr(update_retention, "_probe", probe)
+    async def restart(selected_manager):
+        assert selected_manager is manager and service.lifecycle.locked() and manager.lock.locked()
+        assert installation.record(home)["version"] == "99.0.1"
+        assert generations.binding_bytes(home) is None
+        observations["restarts"] += 1
+        await publish(pendingRestart={**state["updates"]["pendingRestart"], "requestStatus": "accepted"})
+    monkeypatch.setattr(app_updates, "request_managed_restart", restart)
+    return SimpleNamespace(root=root, home=home, manager=manager, state=service_state,
+        observations=observations, process=process, candidate=candidate, before=before,
+        retained_session=copy.deepcopy(session), retained_settings=copy.deepcopy(state["settings"]))
+
+
+def saved(case):
+    return installation._read(case.root / operations.RECORD)
+
+
+def assert_retained(case):
+    with sqlite3.connect(case.home / "app.sqlite3") as db:
+        assert adoption._record(db, "session", case.retained_session["id"]) == case.retained_session
+        assert adoption._record(db, "global", "settings") == case.retained_settings
+    for path, raw in case.before.items():
+        if path.name != "app.sqlite3":
+            assert path.read_bytes() == raw
+
+
+async def test_running_B_settles_into_stable_B_once_then_authenticated_successor_finishes(running, monkeypatch):
+    case = running
+    swap = installation._replace_payload
+    def replace(*args):
+        marker = case.manager.service.state["updates"]["pendingRestart"]
+        assert marker["attemptId"] == saved(case)["id"]
+        with sqlite3.connect(case.home / "app.sqlite3") as db:
+            assert adoption._record(db, "global", "updates")["pendingRestart"] == marker
+        assert case.manager.service.lifecycle.locked() and case.manager.lock.locked()
+        swap(*args)
+    monkeypatch.setattr(installation, "_replace_payload", replace)
+    assert await operations.settle_running(case.manager)
+    receipt = saved(case)
+    assert receipt["phase"] == "activating"
+    assert installation.record(case.home)["version"] == "99.0.1"
+    assert generations.binding_bytes(case.home) is None
+    assert (installation.repair_folder(case.root, receipt["id"]) / "previous").is_dir()
+    assert case.candidate["prefix"].is_dir()  # still-running B is never removed here
+    assert case.observations == {"probes": ["application-references", "application-processes"], "restarts": 1}
+    assert not await operations.settle_running(case.manager)
+    target = copy.deepcopy(case.manager.service.state["updates"]["pendingRestart"])
+    health = {"ok": True, "app": "amplifier-unified", "dataIdentity": data_identity(case.home), **case.manager.running_identity}
+    assert not await operations.acknowledge_settlement(case.manager, health, target)
+    case.process.prefix = str(case.root / "bootstrap/python")
+    monkeypatch.setattr(installation, "__file__", str(Path(case.process.prefix) / "lib/python3.13/site-packages/amplifier_web/consumer_installation.py"))
+    case.manager.running_identity["instanceId"] = "stable-B-successor"
+    health.update(case.manager.running_identity)
+    assert await operations.acknowledge_settlement(case.manager, health, target)
+    assert saved(case)["phase"] == "ready" and saved(case)["service"]["health"]["ok"]
+    assert_retained(case)
+
+
+@pytest.mark.parametrize("reference", ["settings", "process"])
+async def test_referenced_stable_A_is_not_replaced(running, monkeypatch, reference):
+    case = running
+    original = (case.root / installation.RECORD).read_bytes()
+    pointer = generations.binding_bytes(case.home)
+    async def probe(kind, values, *, timeout):
+        protected = [str(case.root / "bootstrap")]
+        if kind == "application-references":
+            return {"witnesses": [], "protected": protected if reference == "settings" else []}
+        return protected
+    monkeypatch.setattr(update_retention, "_probe", probe)
+    assert not await operations.settle_running(case.manager)
+    assert (case.root / installation.RECORD).read_bytes() == original
+    assert generations.binding_bytes(case.home) == pointer
+    assert not case.observations["restarts"]
+    assert_retained(case)
+
+
+@pytest.mark.parametrize("change", ["pointer", "Stop", "registration", "instance", "work"])
+async def test_final_revalidation_keeps_changes_during_preparation(running, monkeypatch, change):
+    case = running
+    original = (case.root / installation.RECORD).read_bytes()
+    prepare = installation.prepare_settlement
+    def altered(*args):
+        result = prepare(*args)
+        if change == "pointer":
+            (case.home / "updates/application-active.json").write_text("changed")
+        elif change == "Stop":
+            with sqlite3.connect(case.home / "app.sqlite3") as db:
+                row = {**case.retained_session, "interruptionRevision": 3}
+                db.execute("update state_records set value=? where kind='session'", (json.dumps(row),))
+        elif change == "registration":
+            Path(result[0]["servicePath"]).write_text("other registration")
+        elif change == "instance":
+            case.manager.running_identity["instanceId"] = "changed"
+        else:
+            case.manager.blockers = lambda: ["working"]
+        return result
+    monkeypatch.setattr(installation, "prepare_settlement", altered)
+    assert not await operations.settle_running(case.manager)
+    assert saved(case)["phase"] in {"failed", "waiting"}
+    assert (case.root / installation.RECORD).read_bytes() == original
+    assert not case.observations["restarts"]
+    assert not case.manager.service.state["updates"].get("pendingRestart")
+
+
+@pytest.mark.parametrize("boundary", ["old-moved", "new-moved", "record", "pointer", "restart"])
+async def test_unknown_swap_or_restart_retains_fence_and_never_replays(running, monkeypatch, boundary):
+    case = running
+    rename, write, replace = Path.rename, installation._write, generations.replace_binding
+    if boundary in {"old-moved", "new-moved"}:
+        def move(path, target):
+            result = rename(path, target)
+            if (boundary == "old-moved" and path == case.root / "bootstrap"
+                    or boundary == "new-moved" and Path(target) == case.root / "bootstrap"):
+                raise OSError("unknown rename")
+            return result
+        monkeypatch.setattr(Path, "rename", move)
+    elif boundary == "record":
+        def save(path, value):
+            write(path, value)
+            if path == case.root / installation.RECORD:
+                raise OSError("unknown record")
+        monkeypatch.setattr(installation, "_write", save)
+    elif boundary == "pointer":
+        def retire(*args):
+            replace(*args)
+            raise OSError("unknown pointer")
+        monkeypatch.setattr(generations, "replace_binding", retire)
+    else:
+        async def restart(_):
+            raise TimeoutError("unknown managed request")
+        monkeypatch.setattr(app_updates, "request_managed_restart", restart)
+    assert await operations.settle_running(case.manager)
+    assert saved(case)["phase"] == "unknown"
+    assert case.manager.service.state["updates"]["pendingRestart"]
+    assert not await operations.settle_running(case.manager)
+    assert_retained(case)
+
+
+async def test_external_replacement_still_refuses_running_host(running):
+    case = running
+    operation = "c" * 32
+    installation.repair_folder(case.root, operation).mkdir(mode=0o700)
+    repair, _, _ = installation.prepare_settlement(case.home, operation, case.manager.running_identity)
+    with pytest.raises(ValueError, match="Stop Amplifier normally"):
+        installation.replace_prepared(case.root, operation, repair)
+
+
+async def test_changed_payload_cannot_settle_using_only_old_receipt(running):
+    (running.candidate["prefix"] / "bin/python3.13").write_text("corrupt")
+    assert not await operations.settle_running(running.manager)
+    assert saved(running)["phase"] == "failed"
+    assert installation.record(running.home)["version"] == "99.0.0"
+    assert not running.observations["restarts"]
+
+
+async def test_known_work_deferral_reuses_same_prepared_copy_and_later_settles(running, monkeypatch):
+    from amplifier_web import consumer_bundles
+    case = running
+    prepare = installation.prepare_settlement
+    def interrupted(*args):
+        result = prepare(*args)
+        case.manager.blockers = lambda: ["work began"]
+        return result
+    with monkeypatch.context() as patch:
+        patch.setattr(installation, "prepare_settlement", interrupted)
+        assert not await operations.settle_running(case.manager)
+    receipt = saved(case)
+    assert receipt["phase"] == "waiting" and not case.manager.awaiting_restart()
+    stage = installation.repair_folder(case.root, receipt["id"]) / "payload"
+    inode = stage.stat().st_ino
+    case.manager.blockers = lambda: []
+    monkeypatch.setattr(consumer_bundles, "stage_bundle", lambda *a, **k: pytest.fail("The prepared payload must be reused"))
+    assert await operations.settle_running(case.manager)
+    assert saved(case)["id"] == receipt["id"]
+    assert (case.root / "bootstrap").stat().st_ino == inode
+    assert case.observations["restarts"] == 1
+    assert_retained(case)
+
+
+@pytest.mark.parametrize("boundary", ["old-moved", "new-moved", "record", "pointer"])
+async def test_stopped_explicit_recovery_restores_exact_software_and_only_its_restart_marker(running, monkeypatch, boundary):
+    case = running
+    original = (case.root / installation.RECORD).read_bytes()
+    pointer = generations.binding_bytes(case.home)
+    rename, write, replace = Path.rename, installation._write, generations.replace_binding
+    with monkeypatch.context() as patch:
+        if boundary in {"old-moved", "new-moved"}:
+            def move(path, destination):
+                result = rename(path, destination)
+                if (boundary == "old-moved" and path == case.root / "bootstrap"
+                        or boundary == "new-moved" and Path(destination) == case.root / "bootstrap"):
+                    raise OSError("unknown rename")
+                return result
+            patch.setattr(Path, "rename", move)
+        elif boundary == "record":
+            def record(path, value):
+                write(path, value)
+                if path == case.root / installation.RECORD:
+                    raise OSError("unknown record")
+            patch.setattr(installation, "_write", record)
+        else:
+            def retire(*args):
+                replace(*args)
+                raise OSError("unknown pointer")
+            patch.setattr(generations, "replace_binding", retire)
+        assert await operations.settle_running(case.manager)
+    operation = {"id": saved(case)["id"], "root": str(case.root)}
+    case.state["value"] = "stopped"
+    outcome = operations.rollback(operation)
+    assert outcome["status"] == "rolled-back" and not outcome["serviceStarted"] and not outcome["historyRestored"]
+    assert (case.root / installation.RECORD).read_bytes() == original
+    assert generations.binding_bytes(case.home) == pointer
+    with sqlite3.connect(case.home / "app.sqlite3") as db:
+        state = adoption._record(db, "global", "updates")
+    assert state["phase"] == "error" and state["pendingRestart"] is None
+    assert state["applicationResult"]["phase"] == "restart-ack"  # original B success remains history
+    case.manager.service.state["updates"] = state
+    case.state["value"] = "running"
+    assert not await operations.settle_running(case.manager)
+    assert_retained(case)
+
+
+async def test_cancelled_copy_settles_worker_before_returning_and_never_retries(running, monkeypatch):
+    import threading
+    case = running
+    entered, release, ended = threading.Event(), threading.Event(), threading.Event()
+    def copy(*args):
+        entered.set()
+        assert release.wait(10)
+        ended.set()
+        raise ValueError("cancelled owned preparation")
+    monkeypatch.setattr(installation, "prepare_settlement", copy)
+    task = asyncio.create_task(operations.settle_running(case.manager))
+    await asyncio.to_thread(entered.wait, 5)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert ended.is_set() and saved(case)["phase"] == "failed"
+    assert not await operations.settle_running(case.manager)
+
+
+async def test_heavy_snapshot_and_graph_stay_outside_runtime_admission(running, monkeypatch):
+    case = running
+    snapshot, verify = adoption._snapshot_existing, consumer_updates.verify_candidate
+    calls = {"snapshot": 0, "graph": 0}
+    def inspect(*args, **kwargs):
+        assert not case.manager.service.lifecycle.locked() and not case.manager.lock.locked()
+        calls["snapshot"] += 1
+        return snapshot(*args, **kwargs)
+    def graph(*args, **kwargs):
+        assert not case.manager.service.lifecycle.locked() and not case.manager.lock.locked()
+        calls["graph"] += 1
+        return verify(*args, **kwargs)
+    monkeypatch.setattr(adoption, "_snapshot_existing", inspect)
+    monkeypatch.setattr(consumer_updates, "verify_candidate", graph)
+    assert await operations.settle_running(case.manager)
+    assert calls == {"snapshot": 1, "graph": 1}
