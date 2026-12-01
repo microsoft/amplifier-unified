@@ -67,8 +67,8 @@ try{
  await page.locator('#chat-effort').focus();await page.locator('#chat-effort').press('End');
  await expect.poll(async()=>(await inspect()).session.pendingModelSelection).toEqual({instance:'one',model:'second',effort:'high'});
  // A held metadata resolver cannot hold rename, settings saves, or artifacts.
- await showComposerOption(page,'model');
- await page.getByRole('button',{name:'Refresh this connection',exact:true}).click();
+ // The picker has no refresh control. Its own read of the choices saved above
+ // is the request that the resolver holds.
  await expect.poll(async()=>(await inspect()).resolverCalls).toBeGreaterThan(0);
  const act=(name,args)=>page.evaluate(([action,args])=>window.amplifier.dispatch(action,args),[name,args]);
  await act('session.rename',{id:meta.id,title:'Manual retained name'});

@@ -106,6 +106,22 @@ service.
 
 ### Interrupt only the affected lifetime
 
+**December 1 clarification — accepted direction, not yet delivered pause parity:**
+prepare the exact update before requesting interruption. Keep the existing
+independent component generations: a running agent can retain its leased runtime
+while new work uses the promoted generation. When replacing a shared process
+really requires interruption, the updater is a thin caller of the affected
+agent instances' Pause/Resume capability. Each instance owns its checkpoint,
+children and continuation; the updater must not invent a new prompt or inspect
+private task/goal records to decide whether it may resume. Confirm the intended
+replacement is healthy, then release those instances to resume. Discovery of
+newer dependencies is another update, not a moving prerequisite for continuation.
+
+Do not add a rolling-upgrade coordinator, second checkpoint store or universal
+agent scheduler for this. Unsupported agents keep an explicit wait/cancel choice.
+Current coordinated update behavior below remains implementation evidence until
+the [native continuation replacement](design/agent-continuation.md) is qualified.
+
 - Fetching, resolving and preparing updates must not require all sessions or the
   main service to be idle. Wait only where replacing an affected process or
   resource actually requires it.
@@ -1330,8 +1346,9 @@ The public `task.waitForUpdate` action keeps its exact task/target/command admis
 contract and read-only `task.receipt`. New calls translate to the same agent-owned
 Pause. Its historical goal-yield receipts remain evidence, not authority to
 manufacture another input or to reinterpret an old checkpoint as a native pause.
-Only a confirmed original-hook withdrawal closes an old wait. Unknown effects
-remain with their original owner.
+An old wait ends when its original hook confirms withdrawal or the existing
+native ownership boundary proves that writer absent. Neither case recreates a
+turn. Unknown effects remain with their original owner.
 
 An explicitly requested Install may retry a proven pre-effect lifecycle refusal
 against the same prepared target. It does not clear Cancel/Stop, repeat uncertain

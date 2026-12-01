@@ -11,6 +11,22 @@ specific choice, affected owners and an interoperability check to the Unified
 product owner and the people who own the affected Constellation interfaces.
 Record the decision here with a link to its owner. [Vision and contract guidance](../vision-and-contracts.md)
 
+## Agent-owned pause and forward recovery
+
+**Accepted direction, December 1, 2026.** Unified needs an agent to pause at an
+execution boundary, survive a restart and resume its own work; Cancel ends the
+turn without automatic continuation. The same agent should provide that value
+in other experiences without exporting its private goal/task schema. ACP v1
+turn cancellation and session restoration alone do not promise this capability.
+
+The proposed shared clarification stays with existing Agent Instance and
+work-continuity contracts ([Constellation PR94](https://github.com/microsoft/amplifier-constellation/pull/94));
+no compulsory protocol, store or scheduler is added. Forward recovery uses
+current valid state and treats historical failures as constraints only when the
+new action actually depends on their unfinished work, reused result or uncertain
+effect. [Unified implementation/deletion plan](agent-continuation.md) records
+pending native integration separately from this accepted direction.
+
 ## Seeing where a model or provider changed in a conversation
 
 **Open question.** In a long thread, someone reading an older answer wants to

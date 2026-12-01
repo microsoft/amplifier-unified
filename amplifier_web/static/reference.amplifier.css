@@ -183,6 +183,44 @@
   padding: 6px 8px;
 }
 
+/* Live call controls use the same geometry in every appearance. */
+#amp-one .a-call-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+  flex-shrink: 0;
+  padding: 8px 12px;
+  background: var(--a-tint);
+  color: var(--a-accent);
+}
+
+#amp-one .a-call-strip > span {
+  flex: 1 1 14rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+#amp-one .a-call-strip > button {
+  flex: 0 1 auto;
+  min-height: 44px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+#amp-one .a-call-strip > .a-icon {
+  width: 44px;
+  height: 44px;
+}
+
+#amp-one .a-call-strip > small {
+  flex: 1 0 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 #amp-one :is(.a-runtime, .a-ownership) {
   background: var(--a-tint);
   border-color: var(--a-line);
@@ -1193,12 +1231,17 @@ body,
 #amp-one .a-markdown table {
   border-collapse: collapse;
   max-width: 100%;
+  /* Unlike anywhere, normal wrapping preserves word-sized min-content widths.
+     Truly unbreakable content belongs in the local scroll viewport. */
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 #amp-one .a-markdown :where(th, td) {
   padding: 0.55em 0.75em;
   border-block-end: 1px solid var(--a-line);
   text-align: start;
+  vertical-align: top;
 }
 
 #amp-one .a-markdown th {
@@ -1207,6 +1250,10 @@ body,
 }
 
 #amp-one :where(a, button, input, select, textarea, summary, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="textbox"], [tabindex]:not([tabindex="-1"])):focus-visible {
+  outline: 2px solid var(--a-accent);
+  outline-offset: 2px;
+}
+#amp-one .a-message-body[tabindex="-1"]:focus-visible {
   outline: 2px solid var(--a-accent);
   outline-offset: 2px;
 }

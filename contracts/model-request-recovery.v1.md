@@ -378,10 +378,15 @@ a user or the host originally supplied it. This separate choice authorizes the
 observed change in either case. A budget-only acknowledgment permits only the
 ordinary identical-contract continuation.
 
-An altered earlier canonical prefix still refuses, even when the failed
-preparation bought nothing. Request/tool changes do not authorize rewriting the
-source bound to a retained attempt; preserve the originals and establish a
-compatible validated source rather than retrying that attempt.
+Reusing paid progress or a candidate still requires its exact canonical prefix.
+A known failed/refused preparation with no reserved calls, progress, candidate
+or installation effect may instead prepare the current source after a genuinely
+new human input, including edit-and-resubmit. Validate the accepted checkpoint
+against current canonical history first, retain the former source and admission
+in the existing preparation provenance, and keep the same cumulative allowance.
+An obsolete source that contributes no work must not block that new preparation.
+This does not authorize changing originals, replaying uncertain calls or renewing
+spending after a failure that had effects.
 
 Eligible confirmed-progress continuation and exact candidate readback on a
 genuinely new authorized foreground input bind the current interruption epoch
@@ -444,8 +449,9 @@ generic recovery may coexist with an eligible new transition. A new ordinary
 human Send, including a committed human edit-and-resubmit, with an explicitly
 chosen different model may also supersede a recognized manual recovery in a
 failed, refused or unknown terminal state when
-its accepted source checkpoint and the earlier attempt's canonical source prefix
-still validate, and it has no candidate or installation receipt. The new transition durably
+its accepted source checkpoint validates against current canonical history,
+and it has no candidate or installation receipt. The unused earlier attempt's
+prefix need not match: none of its work supplies the new preparation. The new transition durably
 binds that decision to the exact retained attempt, source, selected connection,
 input and current Stop/configuration boundaries before preparing the target.
 The earlier attempt, partial progress and unknown paid outcomes remain unchanged

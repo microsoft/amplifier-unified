@@ -10,7 +10,7 @@ from test_update_readiness import ATTEMPT, REVISION, TARGET, health, listener, m
 def successor_manager(tmp_path, monkeypatch):
     old_app={'name':'amplifier-unified','version':'0.0.1','url':app_updates.SOURCE,'revision':'e'*40}
     target={**TARGET,'version':old_app['version'],'revision':old_app['revision'],
-        'qualification':{'app':old_app,'extras':['native-desktop'],'dependencyDigest':'f'*64}}
+        'qualification':{'app':old_app,'extras':['tui'],'dependencyDigest':'f'*64}}
     failure={'kind':'application','phase':'restart-readiness','status':'failed',
         'attemptId':ATTEMPT,'revision':old_app['revision'],'errorType':'TimeoutError'}
     service,manager=make_manager(tmp_path,monkeypatch,state={'phase':'activating',
@@ -18,7 +18,7 @@ def successor_manager(tmp_path, monkeypatch):
         'sequence':{'stage':'application','install':True}})
     app={**old_app,'version':__version__,'revision':REVISION}
     monkeypatch.setattr('amplifier_web.app_features.running_application',lambda _:deepcopy(app))
-    monkeypatch.setattr(app_updates,'installed_extras',lambda:['native-desktop'])
+    monkeypatch.setattr(app_updates,'installed_extras',lambda:['tui'])
     monkeypatch.setattr(app_updates.components,'installed_graph',lambda:[deepcopy(app)])
     calls=[]
     async def github_read(path, **kwargs):
@@ -29,7 +29,7 @@ def successor_manager(tmp_path, monkeypatch):
     async def process(*args,**kwargs):
         calls.append(args)
         if args[0]=='git':return REVISION+'\trefs/tags/v'+__version__
-        assert args[1:4]==('-I','-c',app_updates.PROBE) and args[4:]==('native-desktop',)
+        assert args[1:4]==('-I','-c',app_updates.PROBE) and args[4:]==('tui',)
         return 'AMPLIFIER_UPDATE_PROBE='+json.dumps({'ok':True,'isolated':True,'stage':'complete','version':__version__})
     monkeypatch.setattr(app_updates,'process',process)
     return service,manager,target,failure,calls,process

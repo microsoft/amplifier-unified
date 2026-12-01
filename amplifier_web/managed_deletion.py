@@ -290,6 +290,10 @@ def _scrub_local(record, ids, artifacts):
         value = result.get(key)
         if isinstance(value, dict):
             result[key] = {k:v for k,v in value.items() if k not in ids}
+    if 'questionAttachments' in result:
+        result['questionAttachments'] = {
+            key: value for key, value in result['questionAttachments'].items()
+            if (value.get('owner') or {}).get('sessionId') not in ids}
     if result.get('selectedSessionId') in ids:
         result['selectedSessionId'] = None
         result['selectedWorkspaceId'] = None
@@ -340,7 +344,8 @@ def _app_rows(app, ids):
 
 
 def _resources(app, removed_values, retained):
-    from .resource_files import references, retained_references
+    """Return deletion-owned resources and the complete retained closure."""
+    from .resource_files import references
     from .state_storage import resource
     def expand(pending):
         seen = set()
@@ -354,8 +359,6 @@ def _resources(app, removed_values, retained):
             pending.extend(references(resource(app.db, identity)))
         return seen
     candidates = expand(list(references(removed_values)))
-    if not candidates:
-        return []
     # Owned DB rows are omitted explicitly; other durable stores keep references.
     retained_values = [retained]
     tables = _tables(app.db)
@@ -363,7 +366,7 @@ def _resources(app, removed_values, retained):
         if table in tables:
             retained_values.extend(json.loads(value) for value, in app.db.execute('SELECT value FROM '+table) if value not in app._delete_removed_values)
     kept = expand(list(references(retained_values)))
-    return sorted(candidates - kept)
+    return sorted(candidates - kept), kept
 
 def _cold_roots(app, ids):
     """Exact payload manifests remain deletion-owned after snapshot hydration.
@@ -406,6 +409,11 @@ def plan(app, sid, history=None):
     scrub_state(retained, provisional)
     retained_clients = [_scrub_local(value, ids, set(artifact_ids)) for value in app.clients.records.values()]
     values = [sessions, artifacts, [item[2] for item in owned_rows], [value for value in app.clients.records.values() if value.get('selectedSessionId') in ids]]
+    # Private question drafts are keyed by question, not current selection.
+    # Include only this deletion's bindings even when their browser is elsewhere.
+    values.extend(binding for client in app.clients.records.values()
+                  for binding in client.get('questionAttachments', {}).values()
+                  if (binding.get('owner') or {}).get('sessionId') in ids)
     cold_removed, cold_retained = _cold_roots(app, ids)
     values.extend(cold_removed)
     retained_clients.extend(cold_retained)
@@ -416,7 +424,7 @@ def plan(app, sid, history=None):
     removed_encoded.update(value for value, in app.db.execute('SELECT value FROM client_views'))
     app._delete_removed_values = removed_encoded
     try:
-        resources = _resources(app, values, [retained, retained_clients])
+        resources, kept_resources = _resources(app, values, [retained, retained_clients])
     finally:
         del app._delete_removed_values
     paths.extend(app.data_dir/'artifacts'/(identity+'.json') for identity in resources)
@@ -440,11 +448,13 @@ def plan(app, sid, history=None):
                 if path.exists():
                     content = path.read_text(errors='replace')
                     shared.update(identity for identity in candidates if identity in content)
-        for identity, value in app.db.execute('SELECT id,value FROM state_resources'):
-            if identity not in resources:
-                from .resource_files import resolve
-                content = _json(resolve(app.db, identity, json.loads(value)))
-                shared.update(candidate for candidate in candidates if candidate in content)
+        # An indexed old snapshot is not a retaining owner. Only resources
+        # reachable from the post-scrub live/durable roots can protect files.
+        # This is read-only reachability, not garbage collection during preview.
+        from .state_storage import resource
+        for identity in kept_resources:
+            content = _json(resource(app.db, identity))
+            shared.update(candidate for candidate in candidates if candidate in content)
     attachments = sorted(candidates-shared)
     for identity in attachments:
         from .attachments import metadata as attachment_metadata
@@ -800,6 +810,13 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                     return {'accepted': True, 'result': {'id':sid, 'deleted':True, 'cleanupPending':saved[1]=='confirmed'}, **({'state':app.browser_state()} if include_state else {})}
                 if value['expiresAt'] < time.time():
                     raise ValueError('The deletion preview expired. Review this chat again.')
+                # A saved answer may have committed immediately before a crash
+                # or failed metadata publication. Settle its ordinary file
+                # lifetime before retiring the canonical question; no input is
+                # resent. Changed file inventory needs the usual fresh preview.
+                for identity in value['ids']:
+                    for question in app.questions.store.all(identity):
+                        app.questions.publish_attachments(question)
         current = await reviewed_plan(app, sid, history)
         async with app.lock:
             # State may have changed while file enumeration yielded. The next

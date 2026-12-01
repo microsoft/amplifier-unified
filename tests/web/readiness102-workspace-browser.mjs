@@ -177,9 +177,10 @@ try{
  await expect(plan.locator('li')).toHaveCount(1);
  await expect(plan.locator('li > span')).toHaveText('Review the demo');
  await expect(plan.locator('li > small')).toHaveText('Done');
- await expect(plan.getByText('Steps reported by the agent.',{exact:true})).toBeVisible();
+ await expect(plan.getByText('Last checklist reported by the agent.',{exact:true})).toBeVisible();
  const displayedPlan=await page.evaluate(()=>window.amplifier.getState().sessions.find(row=>row.id===window.amplifier.getState().selectedSessionId)?.execution?.plan);
- assert.equal(displayedPlan.id,recorded.plan.id);assert.deepEqual(displayedPlan.items,recorded.plan.items);
+ // The displayed Plan is the saved report: its items only, with no node or turn identity.
+ assert.deepEqual(displayedPlan,{items:recorded.plan.items});
  assert.equal(await page.evaluate(()=>window.amplifier.getState().selectedSessionId),info.sessionId);
  if(!canvasWasOpen)await page.getByRole('button',{name:'Hide canvas',exact:true}).click();
  await expect.poll(()=>page.evaluate(()=>!!window.amplifier.getState().canvas.open)).toBe(canvasWasOpen);
@@ -267,7 +268,7 @@ try{
  assert.ok(await page.locator('#amp-one').evaluate(el=>el.scrollWidth<=el.clientWidth));
  assert.deepEqual(errors,[]);
  await writeFile(output+'/observations.json',JSON.stringify({passed:true,clientSource:component.source,build:component.build,
-  recordedPlan:recorded,displayedPlan,planSemantics:'Initialized canonical-plan DISPLAY coverage only; successful agent-reported todo trajectory, not cold saved-plan rehydration or durable-task/deliverable completion',
+  recordedPlan:recorded,displayedPlan,planSemantics:'Last-reported checklist DISPLAY coverage only; successful agent-reported todo trajectory through live event ingress, not reconstruction from recorded history or durable-task/deliverable completion',
   canvasVisibilityRestored:true,initialCanvasOpen:canvasWasOpen,retainedSessionId:info.sessionId,oldBackupRemoved:true,newBackupKept:true,
   workspaceFilesDeleted:true,chatRetained:true,errors},null,2)+'\n');
  console.log('Readiness102 workspace browser passed: two-device unread acknowledgement, recorded plan expansion, archive/search/reload/restore, storage drilldown and exact-path cleanup with retained chat, dark/reduced-motion narrow layout.');

@@ -25,8 +25,12 @@ for line in sys.stdin:
         continue
     if op=='stop': break
     if op=='send':
-        idle=False;result={'accepted':True}
-        print(json.dumps({'type':'input.delivered','input_id':data['input_id']}),flush=True)
+        if data.get('configuration_if_idle') and idle:
+            # Like the real worker: an idle owner declines, so that the host prepares first.
+            result={'accepted':False,'effect':'none','configurationRequired':True}
+        else:
+            idle=False;result={'accepted':True}
+            print(json.dumps({'type':'input.delivered','input_id':data['input_id']}),flush=True)
     if op=='control':
         if data['operation']=='held':continue
         result={'ok':True}
@@ -720,21 +724,27 @@ async def test_external_configuration_next_send_reuses_or_retires_before_single_
     writes = []
     original = manager._write
     async def write(owner, data):
-        writes.append(data['op'])
+        # The host asks the owner first. Only a write without that flag submits input.
+        writes.append('ask' if data.get('configuration_if_idle') else data['op'])
         await original(owner, data)
     manager._write = write
     if changed:
         local.write_text('bundle: changed-external-input\n')
     assert (await manager.send(session, 'one new input', 'one', manager.emit))['accepted']
+    assert writes[0] == 'ask' and writes.count('ask') == 1
     assert writes.count('send') == 1
     assert writes.count('retire') == int(changed)
+    if changed:
+        assert writes.index('retire') < writes.index('send')
+    assert sum(kind == 'runtime.status' and data.get('event') == 'input.delivered' and data.get('inputId') == 'one'
+               for kind, data in manager.events) == 1
     assert (manager.workers['configured'] is row) == (not changed)
     assert row['configurationStamp'] == baseline
     assert all('configurationInputs' not in payload and 'configurationStamp' not in payload
                for _, payload in manager.events)
 
 
-@pytest.mark.parametrize('resource', ['active', 'protected', 'mcp', 'worker-refusal'])
+@pytest.mark.parametrize('resource', ['active', 'protected', 'mcp'])
 async def test_changed_configuration_never_cancels_held_work_or_admits_input(manager, tmp_path, resource):
     from amplifier_web.shared_state import mounted_configuration_stamp
     manager.home = tmp_path / 'app'
@@ -746,23 +756,51 @@ async def test_changed_configuration_never_cancels_held_work_or_admits_input(man
     row['configurationInputs'] = [str(local)]
     row['configurationStamp'] = mounted_configuration_stamp(
         tmp_path, 'held', manager.home, extra_paths=[local])
-    if resource == 'worker-refusal':
-        await manager._request('held', 'send', text='existing', input_id='existing')
-        row['idle'] = True  # Stale host hint; native final check still refuses.
-    if resource == 'active': row['idle'] = False
+    if resource == 'active': row['idle'] = False  # The host still records work; the owner itself is idle.
     if resource == 'protected': manager.retention.protected = lambda sid: True
     if resource == 'mcp': manager._ephemeral_mcp['held'] = ('attached', {})
     local.write_text('external change')
     writes = []
     original = manager._write
     async def write(owner, data):
-        writes.append(data['op'])
+        # The host asks the owner first. Only a write without that flag submits input.
+        writes.append('ask' if data.get('configuration_if_idle') else data['op'])
         await original(owner, data)
     manager._write = write
     with pytest.raises(RuntimeError, match='previous settings. Retry your message'):
         await manager.send(session, 'not admitted', 'new', manager.emit)
     assert manager.workers['held'] is row and row['process'].returncode is None
-    assert 'send' not in writes and 'stop' not in writes
+    # The idle owner declined without effects. No input, Stop or retirement followed.
+    assert writes == ['ask']
+    assert not any(data.get('inputId') == 'new' for _, data in manager.events)
+
+
+async def test_changed_configuration_follow_up_reaches_working_owner_without_retirement(manager, tmp_path):
+    from amplifier_web.shared_state import mounted_configuration_stamp
+    manager.home = tmp_path / 'app'
+    session = {'id': 'held', 'workspace': str(tmp_path)}
+    local = tmp_path / 'bundle.yaml'
+    local.write_text('before')
+    await manager.start(session, manager.emit)
+    row = manager.workers['held']
+    row['configurationInputs'] = [str(local)]
+    row['configurationStamp'] = mounted_configuration_stamp(
+        tmp_path, 'held', manager.home, extra_paths=[local])
+    await manager._request('held', 'send', text='existing', input_id='existing')
+    row['idle'] = True  # Stale host hint; the owner itself is still working.
+    local.write_text('external change')
+    writes = []
+    original = manager._write
+    async def write(owner, data):
+        writes.append('ask' if data.get('configuration_if_idle') else data['op'])
+        await original(owner, data)
+    manager._write = write
+    # The follow-up joins the running work under its mounted settings.
+    assert (await manager.send(session, 'follow-up', 'new', manager.emit))['accepted']
+    assert manager.workers['held'] is row and row['process'].returncode is None
+    assert writes == ['ask']
+    assert sum(kind == 'runtime.status' and data.get('event') == 'input.delivered' and data.get('inputId') == 'new'
+               for kind, data in manager.events) == 1
 
 
 async def test_followup_answer_uses_running_worker_after_settings_change(manager, tmp_path):

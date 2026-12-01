@@ -673,11 +673,17 @@ def load_plan(root, path):
     return plan, provenance
 
 
+OWNER_SCENARIO_LIMIT = 200
+# The inventory now has two independent owners. This is a validation bound,
+# not an execution budget: serial deadlines and cleanup admission are unchanged.
+ASSEMBLED_SCENARIO_LIMIT = 2 * OWNER_SCENARIO_LIMIT
+
+
 def compose_browser_plan(host_plan, client_plan):
     """Compose the host and client scenarios in Unified's declared order."""
-    rows = [*validate_plan(host_plan),
+    rows = [*validate_plan(host_plan, limit=OWNER_SCENARIO_LIMIT),
             *[{**row, 'cwd': str(Path('.build/web-client') / row.get('cwd', '.'))}
-              for row in validate_plan(client_plan)]]
+              for row in validate_plan(client_plan, limit=OWNER_SCENARIO_LIMIT)]]
     order = host_plan['scenarioOrder']
     if len(order) != len(rows) or len(set(order)) != len(order) or set(order) != {row['id'] for row in rows}:
         raise ValueError('Assembly scenario order must include each owned scenario exactly once')
@@ -686,9 +692,9 @@ def compose_browser_plan(host_plan, client_plan):
     return {'schemaVersion': 1, 'scenarios': [by_id[name] for name in order]}
 
 
-def validate_plan(plan):
+def validate_plan(plan, *, limit=ASSEMBLED_SCENARIO_LIMIT):
     rows = plan['scenarios']
-    if plan.get('schemaVersion') != 1 or not 1 <= len(rows) <= 200:
+    if plan.get('schemaVersion') != 1 or not isinstance(rows, list) or not 1 <= len(rows) <= limit:
         raise ValueError('Invalid browser plan')
     seen = set()
     for row in rows:
@@ -947,9 +953,36 @@ PYTHON_COMMAND = ['.venv/bin/python', '-u', '-m', 'pytest', '-v', '--tb=short',
                   '--junitxml=output/python-checks/junit.pending.xml']
 
 
-def python_plan():
-    # No selectors, maxfail, retries or collection omissions.
-    return {'schemaVersion': 1, 'scenarios': [{'id': 'pytest', 'command': PYTHON_COMMAND}]}
+def only_named(plan, path):
+    """The scenarios of a plan that a file names, one name on a line, in the plan's order.
+
+    A second run of single scenarios uses it. A name that the plan does not
+    hold is refused: the file must come from a run of this same plan.
+    """
+    wanted = [line.strip() for line in Path(path).read_text().splitlines() if line.strip()]
+    rows = validate_plan(plan)
+    unknown = sorted(set(wanted) - {row['id'] for row in rows})
+    if not wanted or unknown or len(set(wanted)) != len(wanted):
+        raise ValueError('The named scenarios must be listed once and belong to this plan'
+                         + (': ' + ', '.join(unknown) if unknown else ''))
+    return {'schemaVersion': 1, 'scenarios': [row for row in rows if row['id'] in set(wanted)]}
+
+
+def python_parts():
+    """The part rule that pytest loads; read here only to refuse a bad --part early."""
+    path = Path(__file__).resolve().parent / 'pytest_parts.py'
+    spec = importlib.util.spec_from_file_location('pytest_parts', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def python_plan(part=None):
+    # No selectors, maxfail, retries or collection omissions. A part is one
+    # job's share of the test files (scripts/pytest_parts.py); all the parts
+    # of a run together collect exactly what the plain command collects.
+    command = PYTHON_COMMAND + (['-p', 'scripts.pytest_parts', '--part', part] if part else [])
+    return {'schemaVersion': 1, 'scenarios': [{'id': 'pytest', 'command': command}]}
 
 
 class JunitCounter:
@@ -964,15 +997,27 @@ class JunitCounter:
         self.stack = []
         self.total = dict.fromkeys(self.counter_names.values(), 0)
         self.suites = 0
+        self.declared_tests = 0  # The sum of the suites' own `tests`, subtests included.
 
-    def declared(self, attributes, counts, *, required):
+    def declared(self, attributes, counts, *, required, tests=None):
         for key, count in self.counter_names.items():
             value = attributes.get(key)
             if value is None and not required:
                 continue
             if value is None or not re.fullmatch(r'[0-9]{1,10}', value):
                 raise ValueError('missing_or_invalid_counter')
-            if int(value) != counts[count]:
+            # Pytest counts every subtest in a suite's `tests` and writes one
+            # testcase for the test that holds them, so that number can be
+            # larger than the entries, never smaller. Each failed, errored or
+            # skipped subtest still has its own outcome element. A root's
+            # `tests` is the sum of what its suites declare.
+            if key != 'tests':
+                wrong = int(value) != counts[count]
+            elif tests is None:
+                wrong = int(value) < counts[count]
+            else:
+                wrong = int(value) != tests
+            if wrong:
                 raise ValueError('counter_mismatch')
 
     def start(self, tag, attributes):
@@ -1010,12 +1055,13 @@ class JunitCounter:
         _, attributes = self.stack.pop()
         if tag == 'testsuite':
             self.declared(attributes, self.counts, required=True)
+            self.declared_tests += int(attributes['tests'])
             for key in self.total:
                 self.total[key] += self.counts[key]
         elif tag == 'testsuites':
             if not self.suites:
                 raise ValueError('unsupported_junit_root')
-            self.declared(attributes, self.total, required=False)
+            self.declared(attributes, self.total, required=False, tests=self.declared_tests)
 
 
 def junit_counts(root):
@@ -1185,12 +1231,12 @@ def read_python_report(output):
     return json.loads(data)
 
 
-def python_suite(root, output, provenance, deadline, *, initialize=False, finalize=False):
+def python_suite(root, output, provenance, deadline, *, initialize=False, finalize=False, part=None):
     """One full pytest invocation inside the existing scenario/process owner."""
     if not math.isfinite(deadline) or deadline <= 0:
         raise ValueError('A finite early-job monotonic deadline is required')
     ensure_evidence_directory(output)
-    initial = initial_report(python_plan(), provenance)
+    initial = initial_report(python_plan(part), provenance)
     initial.update(deadlineMonotonic=deadline, budgetSeconds=PYTHON_BUDGET_SECONDS,
                    scenarioListComplete=False, pytestSessionComplete=False,
                    pytestSessionStatus='not_started',
@@ -1217,7 +1263,7 @@ def python_suite(root, output, provenance, deadline, *, initialize=False, finali
     if saved['source'] != provenance or saved['deadlineMonotonic'] != deadline:
         raise ValueError('Python evidence source or original deadline changed')
     row, = saved['scenarios']
-    if row['command'] != PYTHON_COMMAND:
+    if row['command'] != python_plan(part)['scenarios'][0]['command']:
         raise ValueError('Python selection changed')
     if finalize:
         if row['status'] == 'unrun':
@@ -1234,7 +1280,7 @@ def python_suite(root, output, provenance, deadline, *, initialize=False, finali
         row['reason'] = 'budget_exhausted_before_pytest'
         return finish_python_report(output, saved)
     # Carry the early receipt's fields through every atomic running checkpoint.
-    run_scenarios(root, python_plan(), output, provenance=provenance, cwd=root,
+    run_scenarios(root, python_plan(part), output, provenance=provenance, cwd=root,
                   deadline=deadline, case_timeout=PYTHON_BUDGET_SECONDS,
                   log_limit=PYTHON_LOG_BYTES, interrupt_grace=30,
                   junit_output=output / 'junit.pending.xml',
@@ -1284,6 +1330,9 @@ def main():
     parser.add_argument('--initialize', action='store_true', help='Record unrun coverage before dependency setup')
     parser.add_argument('--python-suite', action='store_true', help='Full Python CI with an early job deadline')
     parser.add_argument('--finalize', action='store_true', help='Retain partial Python outcome; never execute')
+    parser.add_argument('--only', type=Path, metavar='FILE',
+                        help='Run only the scenarios of the plan that FILE names, one name on a line')
+    parser.add_argument('--part', metavar='K/N', help='Full Python only: run part K of N of the test files')
     parser.add_argument('--app004-qualification', action='store_true',
                         help='Append fixed APP004 units and reload control, without reducing normal coverage')
     parser.add_argument('--attachment-consumption', action='store_true',
@@ -1292,17 +1341,24 @@ def main():
                         help='Run only the fixed actual-host captured message delivery journey')
     args = parser.parse_args()
     if args.python_suite:
-        if args.plan or args.app004_qualification or args.attachment_consumption or args.captured_message_delivery or args.initialize and args.finalize:
+        if args.plan or args.only or args.app004_qualification or args.attachment_consumption or args.captured_message_delivery or args.initialize and args.finalize:
             parser.error('Full Python uses its fixed plan, separately from browser modes')
-    elif not args.plan or args.finalize:
-        parser.error('Browser modes require --plan; --finalize is Python-only')
+    elif not args.plan or args.finalize or args.part:
+        parser.error('Browser modes require --plan; --finalize and --part are Python-only')
+    if args.part:
+        try:
+            python_parts().parse(args.part)
+        except ValueError as exc:
+            parser.error(str(exc))
+    if args.only and (args.app004_qualification or args.attachment_consumption or args.captured_message_delivery):
+        parser.error('Named scenarios are a share of the full plan, not of a fixed selection')
     if args.attachment_consumption and args.app004_qualification:
         parser.error('Attachment consumption and APP004 are separate selections')
     if args.captured_message_delivery and (args.attachment_consumption or args.app004_qualification):
         parser.error('Captured message delivery is a separate fixed selection')
     root = Path(__file__).resolve().parents[1]
     plan, plan_provenance = (load_plan(root, args.plan) if not args.python_suite else
-                             (None, {'planSha256': hashlib.sha256(json.dumps(python_plan(), sort_keys=True).encode()).hexdigest()}))
+                             (None, {'planSha256': hashlib.sha256(json.dumps(python_plan(args.part), sort_keys=True).encode()).hexdigest()}))
     git = lambda *parts: subprocess.check_output(['git', *parts], cwd=root).strip()
     provenance = {'revision': git('rev-parse', 'HEAD').decode(),
                   'tree': git('rev-parse', 'HEAD^{tree}').decode(),
@@ -1315,13 +1371,16 @@ def main():
     if args.python_suite:
         return python_suite(root, args.output.absolute(), provenance,
                             float(os.environ['PYTHON_CHECK_DEADLINE']),
-                            initialize=args.initialize, finalize=args.finalize)
+                            initialize=args.initialize, finalize=args.finalize, part=args.part)
     if args.attachment_consumption:
         plan = attachment_consumption_plan(plan)
         provenance['selection'] = 'attachment-consumption-only'
     if args.captured_message_delivery:
         plan = captured_message_delivery_plan(plan)
         provenance['selection'] = 'captured-message-delivery-only'
+    if args.only:
+        plan = only_named(plan, args.only)
+        provenance['selection'] = 'named-scenarios'
     if args.initialize:
         ensure_evidence_directory(args.output)
         save(args.output, initial_report(plan, provenance))

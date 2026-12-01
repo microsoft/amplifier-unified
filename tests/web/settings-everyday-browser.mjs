@@ -9,7 +9,12 @@ import {fileURLToPath} from 'node:url';
 import {chromium,expect} from '@playwright/test';
 import assert from 'node:assert/strict';
 const evidence=process.env.AMPLIFIER_TEST_OUTPUT||join(tmpdir(),'amplifier-settings-everyday');await mkdir(evidence,{recursive:true});
-const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||fileURLToPath(new URL('../../.venv/bin/python',import.meta.url)),[fileURLToPath(new URL('../../tests/fixtures/settings_collections_server.py',import.meta.url))]);
+// This journey types a private key for a new Anthropic connection. A host that
+// already has the product's default Anthropic key variable is offered that key
+// first, with no key field. The fixture host is synthetic: it must not inherit
+// that variable from the environment of the person or runner that starts it.
+const {ANTHROPIC_API_KEY:_hostAnthropicKey,...fixtureEnvironment}=process.env;
+const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||fileURLToPath(new URL('../../.venv/bin/python',import.meta.url)),[fileURLToPath(new URL('../../tests/fixtures/settings_collections_server.py',import.meta.url))],{env:fixtureEnvironment});
 let browser,page,stderr='';fixture.stderr.on('data',data=>stderr+=data);
 try{
  const base=await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error(stderr||'Fixture timeout')),60000);fixture.stdout.on('data',data=>{const match=String(data).match(/http:\/\/127\.0\.0\.1:\d+/);if(match){clearTimeout(timer);resolve(match[0])}});fixture.on('exit',code=>reject(Error('Fixture exited '+code+stderr)))});

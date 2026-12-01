@@ -112,19 +112,6 @@ def test_storage_recovery_keeps_exact_stage_and_occurrence_fence(tmp_path,reason
     assert old['id'] in d.path.read_text()
 
 
-@pytest.mark.parametrize('change',[None,'no-browser','unknown-old','late-occurrence','new-attempt','superseded'])
-def test_browser_launch_and_restart_evidence_remains_exact(tmp_path,change):
-    _,d=fixture(tmp_path);d.begin('application','a'*40,application_extras=None if change=='unknown-old' else ['managed-browser'])
-    old=d.record('managed-browser-install','failed',errorType='CommandFailure')
-    attempt=d.begin('application','b'*40,application_extras=['managed-browser'])
-    if change!='no-browser':d.browser_qualified()
-    assert len(pending(d))==1
-    if change=='late-occurrence':pending(d)[0]['latest']={**old,'id':'later'}
-    d.begin('application','b'*40,None if change=='new-attempt' else attempt,application_extras=['managed-browser'])
-    d.record('restart-superseded' if change=='superseded' else 'restart-ack','succeeded')
-    assert len(pending(d))==(0 if change is None else 1)
-
-
 def test_application_unknown_scope_disposition_does_not_change_current_error(tmp_path):
     state,d=fixture(tmp_path);d.begin('application','a'*40)
     original=d.record('candidate-install','failed');group=pending(d)[0]

@@ -153,7 +153,7 @@ def stage_reset_configurations(home, targets, destination):
     write_private(destination / 'prepared.json', json.dumps(entries), owned_root=home)
 
 
-def bulk_sessions(service, *, include_native=False):
+def bulk_sessions(service, *, include_native=False, for_cleanup=False):
     """Explicit backup/reset/cleanup scope, independent of the resident set.
 
     Normal navigation must use the directory's bounded queries instead. These
@@ -166,12 +166,46 @@ def bulk_sessions(service, *, include_native=False):
     durable = load(service.db) or {'sessions': []}
     context = {'sessions': durable.get('sessions', [])}
     hydrate(service.data_dir, context, service.db)
+    def checked(source):
+        if for_cleanup:
+            identities = [row['id'] for row in source]
+            if len(set(identities)) != len(identities):
+                raise ValueError('Cleanup conversation identities are ambiguous. Preview cleanup again.')
+        return source
+
+    def same_owner(before, after):
+        from .session_files import project_slug
+        def native(row):
+            return (row.get('nativeProject') or project_slug(row['workspace']),
+                    row.get('nativeIdentity') or row.get('runtimeSessionId') or row['id'])
+        if before and native(before) != native(after):
+            raise ValueError('Cleanup conversation identities are ambiguous. Preview cleanup again.')
+
+    checked(context['sessions'])
     rows = {row['id']: row for row in context['sessions']}
     if include_native:
-        for row in service.directory.select(limit=-1):
-            rows.setdefault(row['id'], row)
+        for row in checked(service.directory.select(limit=-1)):
+            if for_cleanup:
+                same_owner(rows.get(row['id']), row)
+                # Keep hydrated display messages, but use the directory's current
+                # canonical metadata for dormant owners, not their saved stamp.
+                rows[row['id']] = {**rows.get(row['id'], {}), **row,
+                    '_cleanupDirectoryFacts': {key: row.get(key) for key in (
+                        'title', 'workspace', 'nativeProject', 'nativeIdentity',
+                        'runtimeSessionId', 'status', 'createdAt', 'updatedAt')}}
+            else:
+                rows.setdefault(row['id'], row)
     # Active owners may have changes that have not been published yet.
-    rows.update((row['id'], row) for row in service.state['sessions'])
+    for row in checked(service.state['sessions']):
+        if for_cleanup:
+            current = rows.get(row['id'], {})
+            same_owner(current, row)
+            row = {**row, 'updatedAt': max(row.get('updatedAt', 0), current.get('updatedAt', 0)),
+                   '_cleanupDirectoryFacts': current.get('_cleanupDirectoryFacts')}
+        rows[row['id']] = row
+    if for_cleanup:
+        rows = {identity: {**row, 'updatedAt': max(row.get('updatedAt', 0),
+                service.directory.cleanup_activity(row))} for identity, row in rows.items()}
     return list(rows.values())
 
 

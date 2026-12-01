@@ -35,6 +35,10 @@ try{
  await matches('Start voice call','call.start','audio-lines');await expect(primary).toBeEnabled();await expect(page.locator('.a-call-button')).toHaveCount(0);
  // Exercise the real default/catalog UI instead of avoiding discovery to get
  // clean shutdown. The synthetic metadata matches the fixture's seeded connection.
+ // The picker only observes the service's shared model catalog. The service
+ // fills it at startup; this fixture starts without that step, so ask for the
+ // connection's model list once, with the same action that Settings uses.
+ assert.equal((await action('providers.models',{id:'fixture'})).accepted,true);
  await page.getByRole('button',{name:'Model and reasoning settings',exact:true}).click();
  const options=page.getByRole('dialog',{name:'Model for this chat',exact:true});
  await expect(options.locator('#chat-provider')).toHaveValue('fixture');
@@ -52,11 +56,13 @@ try{
  await primary.click();await matches('Start voice call','call.start','audio-lines');
  await page.evaluate(()=>{window.delayMicrophone=false;window.releaseMicrophone()});
  await primary.click();await matches('End voice call','call.end','x');
- await page.getByRole('button',{name:'Chat',exact:true}).click();
- await page.getByRole('button',{name:'Advanced',exact:true}).click();
- await page.getByRole('button',{name:/^Computer access/}).click();
- await expect(page.getByRole('button',{name:'Choose screen source',exact:true})).toBeVisible();
- await page.getByRole('button',{name:'Close panel',exact:true}).click();
+ // Screen sharing during a call is offered by the computer chooser beside
+ // the message box; the chat's Advanced page no longer has Computer access.
+ await page.locator('.a-composer').getByRole('button',{name:'Computer',exact:true}).click();
+ const chooser=page.getByRole('dialog',{name:'Where should I work?',exact:true});
+ await expect(chooser.getByRole('button',{name:'Share screen — view only',exact:true})).toBeVisible();
+ await chooser.getByRole('button',{name:'Close computer chooser',exact:true}).click();
+ await expect(chooser).toHaveCount(0);
  const sid=await page.evaluate(()=>window.amplifier.getState().selectedSessionId);
  const activity=async(status,workers=[])=>{assert.equal((await page.request.post(url+'/fixture/activity',{data:{sessionId:sid,status,workers}})).status(),200)};
  const ends=calls.filter(row=>row.action==='call.end').length;
@@ -67,7 +73,7 @@ try{
  await page.getByLabel('Attach files',{exact:true}).setInputFiles({name:'note.txt',mimeType:'text/plain',buffer:Buffer.from('Attachment-only message')});await page.getByRole('button',{name:'Remove note.txt'}).waitFor();await matches('Send message','conversation.send','arrow-up');await expect(primary).toBeEnabled();
  await page.getByRole('button',{name:'Remove note.txt'}).click();await matches('End voice call','call.end','x');
  await activity('working');await matches('End voice call','call.end','x');await primary.click();await matches('Stop response','conversation.stop','x');assert.deepEqual((await inspect()).stopped,[],'Ending voice does not cancel background work');
- await composer.fill('A correction');await matches('Send message','conversation.send','arrow-up');
+ await composer.fill('A correction');await matches('Send now','conversation.send','arrow-up');
  const draftStop=page.getByRole('button',{name:'Stop response',exact:true});await expect(draftStop).toBeVisible();await expect(draftStop).toBeEnabled();
  await draftStop.click();await expect(composer).toHaveDraft('A correction');await expect.poll(async()=>(await inspect()).stopped).toEqual([sid]);
  await activity('working');await clearComposer(composer);await matches('Stop response','conversation.stop','x');

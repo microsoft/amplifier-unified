@@ -260,7 +260,9 @@ for line in sys.stdin:
                 await asyncio.sleep(.005)
         row = runtime.workers[service._session()['id']]
         if shutdown:
-            row['stop_reason'], row['closing'] = 'shutdown', True
+            # The service owns the shutdown fence. It also marks this worker as closing for shutdown.
+            service.begin_shutdown()
+            assert (row['stop_reason'], row['closing']) == ('shutdown', True)
         row['reader'].cancel()
         await asyncio.gather(row['reader'], return_exceptions=True)
         with pytest.raises(RuntimeError) as caught:

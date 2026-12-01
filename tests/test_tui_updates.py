@@ -31,8 +31,7 @@ def archive_staging(tmp_path, monkeypatch):
     monkeypatch.setattr(app_updates, 'git_environment', lambda: {})
 
 
-@pytest.mark.parametrize('extras', [[], ['tui'], ['native-desktop'], ['native-desktop', 'tui'],
-    ['decisions-jev'], ['decisions-openai', 'tui']])
+@pytest.mark.parametrize('extras', [[], ['tui'], ['decisions-jev'], ['decisions-openai', 'tui']])
 async def test_update_stages_and_replaces_the_same_optional_install(tmp_path, monkeypatch, extras):
     service, manager, _ = await prepared_activation(tmp_path, monkeypatch)
     archive_staging(tmp_path, monkeypatch)
@@ -71,9 +70,9 @@ async def test_update_stages_and_replaces_the_same_optional_install(tmp_path, mo
 
 
 @pytest.mark.parametrize('previous,current', [([], ['tui']), (['tui'], []),
-    ([], ['native-desktop']), (['native-desktop'], []),
-    (['tui'], ['native-desktop', 'tui']), (['native-desktop', 'tui'], ['tui']),
-    (['native-desktop'], ['native-desktop', 'tui']), (['native-desktop', 'tui'], ['native-desktop'])])
+    ([], ['decisions-jev']), (['native-desktop'], []),
+    (['tui'], ['decisions-jev', 'tui']), (['native-desktop', 'tui'], ['tui']),
+    (['decisions-jev'], ['decisions-jev', 'tui']), (['decisions-jev', 'tui'], ['decisions-jev'])])
 async def test_changed_extras_can_restage_through_normal_app_command(tmp_path, monkeypatch, previous, current):
     service, manager, _ = await prepared_activation(tmp_path, monkeypatch)
     archive_staging(tmp_path, monkeypatch)
@@ -133,15 +132,14 @@ async def test_changed_extras_can_restage_through_normal_app_command(tmp_path, m
     close.assert_awaited_once()
 
 
-@pytest.mark.parametrize('extras', [[], ['tui'], ['native-desktop'], ['native-desktop', 'tui'],
-    ['decisions-jev'], ['decisions-local'], ['decisions-openai'], ['managed-browser']])
+@pytest.mark.parametrize('extras', [[], ['tui'],
+    ['decisions-jev'], ['decisions-local'], ['decisions-openai']])
 def test_detect_optional_features_without_loading_them(monkeypatch, extras):
     distributions = {
-        'native-desktop': ['amplifier-module-tool-computer-use'], 'tui': ['amplifier-app-tui'],
+        'tui': ['amplifier-app-tui'],
         'decisions-jev': ['amplifier-lib-decisions', 'amplifier-module-provider-jev'],
         'decisions-local': ['amplifier-lib-decisions', 'amplifier-module-provider-local-decisions'],
         'decisions-openai': ['amplifier-lib-decisions', 'amplifier-module-provider-openai'],
-        'managed-browser': ['playwright'],
     }
     requested = []
     def distribution(name):
@@ -179,7 +177,7 @@ async def test_invalid_extra_receipt_rejected_before_any_activation_effect(tmp_p
         await service.close()
 
 
-@pytest.mark.parametrize('receipt', [{}, {'extras': []}, {'extras': ['tui', 'native-desktop']}])
+@pytest.mark.parametrize('receipt', [{}, {'extras': []}, {'extras': ['tui', 'decisions-jev']}])
 async def test_old_empty_receipts_and_equivalent_extra_order_activate(tmp_path, monkeypatch, receipt):
     service, manager, _ = await prepared_activation(tmp_path, monkeypatch)
     marker = manager.directory / 'applications' / ('a' * 40) / 'validated.json'
@@ -207,7 +205,7 @@ async def test_old_empty_receipts_and_equivalent_extra_order_activate(tmp_path, 
 
 @pytest.mark.parametrize('extras,broken', [
     ([], None), (['tui'], None), (['native-desktop'], None), (['native-desktop', 'tui'], None),
-    (['native-desktop', 'tui'], 'native-desktop'), (['native-desktop', 'tui'], 'tui'),
+    (['native-desktop', 'tui'], 'tui'),
     (['unknown'], None), (['tui', 'tui'], None),
 ])
 def test_real_isolated_probe_validates_selected_features_without_observing_desktop(tmp_path, extras, broken):
@@ -235,10 +233,9 @@ def test_real_isolated_probe_validates_selected_features_without_observing_deskt
     desktop = tmp_path / 'amplifier_module_tool_computer_use'
     desktop.mkdir()
     (desktop / '__init__.py').touch()
-    if broken != 'native-desktop':
-        (desktop / 'foreground.py').write_text(
-            'def local_observer(): raise AssertionError("must not observe desktop")\n'
-            'class ForegroundUnavailable(RuntimeError): pass\n')
+    (desktop / 'foreground.py').write_text(
+        'def local_observer(): raise AssertionError("must not observe desktop")\n'
+        'class ForegroundUnavailable(RuntimeError): pass\n')
     tui = tmp_path / 'amplifier_tui'
     tui.mkdir()
     (tui / '__init__.py').touch()
@@ -258,7 +255,7 @@ def test_real_isolated_probe_validates_selected_features_without_observing_deskt
     assert result.returncode == (0 if expected else 1)
     assert report['ok'] is expected and report['isolated'] is True
     if broken:
-        assert report['stage'] == ('capabilities' if broken == 'native-desktop' else 'terminal')
+        assert report['stage'] == 'terminal'
     if expected:
         assert report['stage'] == 'complete' and report['version'] == '99.0.0'
         assert report['workerImportsAvailable'] is True

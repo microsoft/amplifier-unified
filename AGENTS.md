@@ -20,6 +20,10 @@ sacrificing accessibility, authority, meaningful feedback or recovery. Measure t
 whole journey, including entry, repeated setup and keyboard/focus behavior, rather
 than optimizing one control in isolation.
 
+Follow CX6 for recovery feedback: show the current outcome and keep past
+diagnostics out of ordinary chat, banners and badges after success. Fix this in
+the existing operation/status owner rather than adding a dismissal workflow.
+
 ## Web client: public source selection
 
 Author browser source, client tests and client build tools in
@@ -46,6 +50,32 @@ source/artifact provenance and served routes after rebuilding; a source-only
 login check does not prove packaged browser entry.
 
 ## Assess scope and design before taking on issues or PRs
+
+### Challenge mechanisms by their outcome
+
+User direction, December 1, 2026: simplify deliberately and when encountering
+unnecessary complexity in the work at hand. For each mechanism, name its outcome
+and ask whether an existing owner can achieve it more directly. Simplify within
+necessary mechanisms too; remove superseded code, tests and guidance together.
+Judge fewer independent decisions and failure paths, not just line count. Keep
+unrelated rewrites out of the delivery path.
+
+Apply [continuity's current-dependency rule](https://github.com/microsoft/amplifier-constellation/blob/main/contracts/work-continuity.md#commitments)
+to recovery: identify why the new action depends on an earlier failure before
+letting that failure block it. Qualify forward progress and the remaining real
+dependency; do not discard evidence to make an old attempt look successful.
+
+Keep agent strategy and continuation behind the Agent Instance boundary.
+Automate frequent operations without making shortcuts the only usable route.
+Follow the
+[continuation design](docs/design/agent-continuation.md) and the existing
+[five-role mapping](docs/architecture/VISION.md#constellation-boundaries).
+
+Use **Cancel / Pause / Resume** for turn control with the meanings in CX3/AP4.
+Do not rename an unsupported cancellation into Pause, or blindly replace saved
+`stop` fields, public methods, service-stop commands or historical evidence.
+Change bundled code and UI together; retain explicit legacy mappings at public
+or persisted boundaries until their owning migration is qualified.
 
 User direction, October 13, 2026: an issue or PR is a proposal, not an automatic
 commitment. Before implementing, sponsoring an upstream change, or calling it a
@@ -132,6 +162,18 @@ nightly/manual owner, not a per-release campaign or model monitor. Preserve fail
 and skips; a smoke pass cannot close a broad failure. Routine release completion is
 published and smoke-verified. Live adoption is a separate assigned operation; keep
 the overall task open when adoption is part of the request.
+
+The readiness, browser and full Python lanes give every item its own result and
+compare it with `tests/nightly-known-failures.json`; the
+[Fast Release Guide](docs/validation/release-qualification.md) has the rule. A
+name there is a debt with a reason, not an acceptance. When you repair a named
+test, or the product behind it, remove its name in the same change: a named
+item that passes fails its lane. Add a name only with a reason that the next
+reader can act on, never only to make a lane pass. A browser item whose result
+changes on its second run is listed in the job summary: treat that as a report
+of an unstable check, not as a pass. No pull-request check runs
+these lanes, so a product change can break a test that only the nightly runs;
+the next nightly then names it as a new failure.
 
 ## Bundled client and server evolve together
 

@@ -322,9 +322,13 @@ def test_broad_checks_are_nightly_or_explicit_and_keep_distinct_package_boundari
     commands = '\n'.join(step.get('run', '') for step in steps)
     # Unit subsets duplicate the full Python lane / qualified frontend graph.
     assert 'pytest' not in commands and 'npm test' not in commands
-    for check in ('recovery-group-browser.mjs', 'chat-menu-browser.mjs', 'public-first-chat-browser.mjs',
-                  'inline-media-browser.mjs', 'uv pip install'):
+    for check in ('inline-media-browser.mjs', 'uv pip install'):
         assert check in commands
+    # The other scripts run from a plan, so that each has its own result.
+    assert '--plan tests/web/readiness-checks.json ' in commands
+    readiness_plan = (ROOT / 'tests/web/readiness-checks.json').read_text()
+    for check in ('recovery-group-browser.mjs', 'chat-menu-browser.mjs', 'public-first-chat-browser.mjs'):
+        assert check in readiness_plan
     installed_media = next(step for step in steps if step.get('name') == 'Check retained inline media in installed package')
     assert installed_media['env']['INLINE_MEDIA_MODE'] == 'installed'
     release = yaml.load((workflows / 'release.yml').read_text(), Loader=yaml.BaseLoader)
@@ -856,7 +860,9 @@ def test_full_python_suite_is_post_release_or_manual_but_fast_proofs_remain():
                     if step.get('name') == 'Run the complete Python suite')
     # Keep the entire suite and immediate node identities: a timeout must not
     # conceal which test failed or was still running behind quiet progress dots.
-    assert complete['run'] == 'python -u scripts/browser_check_runner.py --python-suite --output output/python-checks'
+    # Six jobs share the test files; --part adds no selector of cases or files to the command line.
+    assert complete['run'] == ('python -u scripts/browser_check_runner.py --python-suite '
+                               '--part ${{ matrix.part }}/6 --output output/python-checks')
     runner = (ROOT / 'scripts/browser_check_runner.py').read_text()
     assert "PYTHON_COMMAND = ['.venv/bin/python', '-u', '-m', 'pytest', '-v', '--tb=short'," in runner
     assert "'--junitxml=output/python-checks/junit.pending.xml']" in runner
@@ -1941,7 +1947,7 @@ def test_app004_opt_in_is_fixed_manual_only_and_keeps_default_browser_budget():
         'inputs': {'revision': {'type': 'string', 'required': 'true'}}}
     job = workflow['jobs']['browser']
     assert job['if'] == '${{ !inputs.suggestion_readiness && !inputs.permissions_history && !inputs.readiness_trio && !inputs.canvas_qualification && !inputs.peer_messages && !inputs.mcp_boundary && !inputs.compact_composer && !inputs.destination_history && !inputs.settings_close_diagnostic && !inputs.attachment_experience }}'
-    assert job['timeout-minutes'] == '45'
+    assert job['timeout-minutes'] == '100'
     mcp = workflow['jobs']['mcp-boundary']
     assert mcp['if'] == "${{ !inputs.suggestion_readiness && !inputs.permissions_history && !inputs.readiness_trio && github.event_name == 'workflow_dispatch' && !inputs.canvas_qualification && !inputs.peer_messages && inputs.mcp_boundary && !inputs.compact_composer && !inputs.destination_history && !inputs.settings_close_diagnostic }}"
     history = workflow['jobs']['destination-history']
@@ -1985,13 +1991,14 @@ def test_app004_opt_in_is_fixed_manual_only_and_keeps_default_browser_budget():
     assert all(command.count(flag) == 1 for command in commands)
     assert all(command.count(attachment_flag) == 1 for command in commands)
     assert all(command.count(captured_flag) == 1 for command in commands)
-    # Empty/default selection executes exactly the preexisting plan and budget.
+    # Empty/default selection executes exactly the full plan, with the budget
+    # that lets every scenario start.
     assert commands[0].replace(flag, '').replace(attachment_flag, '').replace(captured_flag, '').strip() == (
         'python scripts/browser_check_runner.py --plan tests/web/browser-checks.json '
         '--output output/browser-checks --initialize')
     assert commands[1].replace(flag, '').replace(attachment_flag, '').replace(captured_flag, '').strip() == (
         'uv run --no-sync python scripts/browser_check_runner.py '
-        '--plan tests/web/browser-checks.json --output output/browser-checks --budget-seconds 1500')
+        '--plan tests/web/browser-checks.json --output output/browser-checks --budget-seconds 4500')
     prepare = next(i for i, step in enumerate(steps)
                    if step.get('name') == 'Prepare selected client source for host checks')
     initialize = next(i for i, step in enumerate(steps) if '--initialize' in step.get('run', ''))
@@ -2031,6 +2038,14 @@ def test_app004_opt_in_is_fixed_manual_only_and_keeps_default_browser_budget():
     }
     # Opt-in can neither mask a failed step nor bypass the existing always upload.
     continued = [step for step in steps if 'continue-on-error' in step]
+    # Only the full plan leaves its verdict to the comparison step that follows.
+    # A fixed selection, this opt-in included, keeps the runner's own verdict.
+    full_plan = ('!inputs.multi_quote && !inputs.app004_qualification && !inputs.attachment_consumption '
+                 '&& !inputs.captured_message_delivery')
+    assert next_step['continue-on-error'] == '${{ ' + full_plan + ' }}'
+    compare = next(s for s in steps if 'nightly_results.py' in s.get('run', ''))
+    assert compare['if'] == '${{ !cancelled() && ' + full_plan + ' }}' and 'continue-on-error' not in compare
+    continued.remove(next_step)
     assert {step['id'] for step in continued} == {'attachment-contracts', 'attachment-client-contracts', 'captured-host', 'captured-client'}
     assert all(step['if'] == ('${{ inputs.captured_message_delivery }}' if step['id'].startswith('captured-')
                              else '${{ inputs.attachment_consumption }}') for step in continued)
@@ -2241,7 +2256,7 @@ def test_permissions_history_selection_comes_from_actual_source(permissions_chec
     assert set(node) == set(module.NODE_TESTS)
     assert {name: len(names) for name, names in node.items()} == {
         'tests/approval-card.test.mjs': 27, 'tests/settings-action-queue.test.mjs': 9,
-        'tests/pending-view.test.mjs': 9, 'tests/conversation-navigation.test.mjs': 18,
+        'tests/pending-view.test.mjs': 9, 'tests/conversation-navigation.test.mjs': 19,
         'tests/fixture-lifecycle.test.mjs': 5}
     approval = node['tests/approval-card.test.mjs']
     assert {name.removeprefix('passive Stop lookup stays fenced on ') for name in approval
@@ -2261,6 +2276,7 @@ def test_permissions_history_selection_comes_from_actual_source(permissions_chec
     assert {
         'composer focus is one-use and requires exact explicit selection commit',
         'newer selection, rejection, user interaction and unsafe surfaces revoke pending focus',
+        'draft focus requires a positive receipt for the same unsent draft and authentication',
     } <= set(node['tests/conversation-navigation.test.mjs'])
     assert 'unexpected fixture exit is never reported as successful cleanup' in node['tests/fixture-lifecycle.test.mjs']
 

@@ -347,5 +347,7 @@ async def test_explicit_origin_is_visible_but_never_connection_verification(sour
     with pytest.raises(TimeoutError):await cache.get(key,failed,refresh=True)
     stale=ProviderCatalog(cache.path).entry(key)
     assert stale['models']==models and stale['provenance']==source
-    assert stale['loadedAt']==before['loadedAt'] and stale['stale'] and stale['phase']=='error'
+    # A failed refresh keeps the saved list ready and reports the failure beside it.
+    assert stale['loadedAt']==before['loadedAt'] and stale['stale'] and stale['phase']=='ready'
+    assert stale['refreshError']
     await cache.close()

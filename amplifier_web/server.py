@@ -534,6 +534,7 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     async def attachment(request):
         from .attachment_download import download
         try:
+            service.questions.attachment_access(request.match_info["identity"])
             response, row = await asyncio.to_thread(download, service.data_dir, request.match_info["identity"])
         except (ValueError, OSError):
             raise AppError("Attachment not found", 404) from None

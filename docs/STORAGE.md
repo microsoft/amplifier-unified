@@ -338,6 +338,14 @@ Tool work directories. Backups are
 private but unencrypted. Shared session files survive app conversation cleanup. Removing a chat or resetting
 app conversations hides the currently listed chats from automatic discovery; it
 does not delete their CLI history. Newly created CLI chats can still appear.
+Age-based conversation-list cleanup requires a preview of the exact entries and
+unchanged age/purge choices. Apply binds that review to its initiating client,
+caller and selected conversation, and refuses changed identities, labels or
+activity. A new preview or host restart requires fresh review. Its single-use
+token is consumed before effects; a failed or uncertain apply is not replayable
+under that review. Optional purge removes eligible legacy app-session directories,
+not shared CLI transcripts or event files. This list cleanup is distinct from
+the permanent shared-history deletion described above.
 Resetting app settings leaves shared Amplifier configuration and workspace settings untouched.
 Backups include the shared global settings, credentials, routing and saved bundles, plus
 workspace settings for conversations used in Unified. See [shared configuration](SHARED-CONFIGURATION.md).

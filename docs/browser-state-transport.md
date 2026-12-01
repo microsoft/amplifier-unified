@@ -472,8 +472,9 @@ their prior saved order.
 ### Demand-scoped model and worker data
 
 Catalogs are rebuildable caches, not historical evidence. The public catalog
-collection retains exact keys needed by connected selections/session streams,
-running chats, the current setup inventory and the incoming catalog result.
+collection retains exact keys needed by configured connection rosters,
+genuinely mounted active chats, the current setup inventory and the incoming
+catalog result. Merely viewing a chat does not retain an obsolete connection.
 Pruning occurs only when catalogs are published, not on ordinary progress ticks.
 Dormant references may miss: closed controls retain the chat's own selection;
 opening the picker resolves current configuration rather than reviving an old
@@ -485,10 +486,11 @@ Oversized results reach their requesting caller but are not cached. These bounds
 cover derived data, not Python heap overhead or in-flight caller-owned results;
 eviction never changes accepted model selections or native history.
 
-Browser model options are requested by an open picker/settings surface, not by
-an optimistic navigation placeholder. Closed controls receive only the selected
-connection's display metadata. Exact connection keys and configuration revisions
-remain separate from model-list content equality.
+All clients receive the same shared model inventories, including closed or
+stopped chats. Picker visibility does not gate configuration availability;
+conversation rows reference the shared inventory rather than duplicating it.
+Exact connection keys and configuration revisions remain separate from
+model-list content equality.
 Explicit refresh bypasses the private cache's 60-second failure backoff.
 Fresh options replace the browser fallback even at the same configuration
 revision, including a successful empty list; saved/default selections remain

@@ -126,6 +126,9 @@ async def main():
                 workspace = Path(service._session(args['sessionId'])['workspace']) if args.get('sessionId') else alpha
                 service.state['setup'].update(providers=manager.provider_rows(workspace),providersLoadedAt=time.time(),providersWorkspace=str(workspace))
                 service.state['view']['setupJourney']=args.get('journey','done')
+                # A saved connection change refreshes the one service model
+                # inventory, as providers.save does. Opening a picker is passive.
+                await service.management.refresh_service_catalog()
             elif op=='native-history':
                 from amplifier_web.session_files import project_slug
                 native=temp/'native'/'projects'/project_slug(alpha)/'sessions'/'paging-fixture'
@@ -606,10 +609,16 @@ async def main():
                 items=args.get('items',[{'content':'Find decisions','activeForm':'Finding decisions','status':'completed'},
                     {'content':'Draft the team update','activeForm':'Drafting the team update','status':'in_progress'},
                     {'content':'Prepare a document to share','activeForm':'Preparing a document','status':'pending'}])
-                log_hook(aid,'tool:pre',{'tool_call_id':call,'tool_name':'todo','tool_input':{'action':'update','todos':items}})
-                log_hook(aid,'tool:post',{'tool_call_id':call,'tool_name':'todo','result':{'success':True,'output':{'status':'updated','count':len(items)}}})
+                # Plan is the last checklist a successful live todo result reported
+                # through ordinary event ingress. The event log is not a Plan
+                # source, and the report belongs to no turn or runtime status.
+                from amplifier_web.runtime import normalize_event
+                emitted=[];events=LoggedEvents(aid,emitted.append)
+                events.hook(aid,'tool:pre',{'tool_call_id':call,'tool_name':'todo','tool_input':{'action':'update','todos':items}})
+                events.hook(aid,'tool:post',{'tool_call_id':call,'tool_name':'todo','result':{'success':True,'output':{'status':'updated','count':len(items)}}})
+                for event in emitted:
+                    await service.on_runtime_event(*normalize_event(event,aid))
                 await service.event_log_view.refresh(aid)
-                row['execution']['currentTurnId']=row['execution']['plan']['turnId']
                 row['status']=args.get('status','working')
             elif op=='delegate-observer':
                 # Real host metadata observer and stamped canonical fixture

@@ -86,7 +86,14 @@ const workReady=()=>page.waitForFunction(()=>{
    assert.ok(metrics.actions.every(row=>separate(metrics.title,row)&&(row.label==='Home'||separate(metrics.home,row))));
    assert.ok(metrics.actions.every((row,i)=>metrics.actions.slice(i+1).every(other=>separate(row,other))));
    assert.notEqual(metrics.home.display,'none');assert.ok(metrics.home.width>=44&&metrics.home.height>=44);
-   assert.deepEqual(metrics.actions.map(row=>row.label),['Amplifier Home',width<=640?'Open navigation':'Close navigation','Home','Back in navigation history','Forward in navigation history','Recent places','Browser & computer','Chat','Open canvas']);
+   assert.deepEqual(metrics.actions.map(row=>row.label),['Amplifier Home',width<=640?'Open navigation':'Close navigation','Home','Back in navigation history','Forward in navigation history','Recent places','Chat','Open canvas']);
+   // The header no longer offers computer control. The chat's computer chooser
+   // sits beside the message box and keeps the same phone target rule.
+   const computer=page.locator('.a-composer').getByRole('button',{name:'Computer',exact:true});
+   await expect(computer).toBeInViewport();
+   const target=await computer.boundingBox();
+   assert.ok(target.width>=44&&target.height>=44&&target.x>=0&&target.x+target.width<=width,
+    `Computer chooser must be contained and at least 44x44: ${JSON.stringify(target)}`);
    for(const row of metrics.actions)assert.ok(contained(row)&&row.width>=44&&row.height>=44&&row.x>=0&&row.x+row.width<=width,
     `Visible header target ${row.label} must be contained and at least 44x44: ${JSON.stringify(row)}`);
   }

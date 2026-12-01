@@ -128,7 +128,8 @@ async def test_components_activate_with_runner_pending_and_keep_owned_attempt(ap
     await manager.tick()
     assert git(foundation_home(app.data_dir) / 'cache/repository', 'rev-parse', 'HEAD') == repo[2]
     assert app.state['updates']['pendingSmartTools'] == pending
-    assert app.state['updates']['sequence']['nextStage'] == 'other'
+    # Included sources are checked again in the new generation before the others.
+    assert app.state['updates']['sequence']['nextStage'] == 'included'
 
 
 @pytest.mark.parametrize('selection', ['current', 'missing', 'mismatch'])

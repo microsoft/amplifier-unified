@@ -164,22 +164,43 @@ async def test_cold_human_edit_uses_saved_choice_without_replaying_manual_recove
         assert checkpoint["summary"] and checkpoint["identity"]["model"] == source["model"]
         await append_recovery_evidence(first.context, [str(i) for i in range(10)])
         originals = copy.deepcopy(await first.context.get_messages())
+        await first.context.add_message({"role": "user", "content": "Interrupted input to edit."})
+        await first.checkpoint()
+        before = copy.deepcopy(await first.context.get_messages())
         legacy = {"commandId": "old-manual", "state": "unknown",
             "code": "recovery_outcome_unknown", "interruptionRevision": 1,
             "targetBytes": 1_500_000,
             "contract": {"version": 1, "sha256": digest(first.controls.recovery_contract())},
             "identity": copy.deepcopy(checkpoint["identity"]),
-            "sourceRevision": {"messages": len(originals), "sha256": digest(originals)},
+            # The person's later edit replaces an input of this abandoned
+            # attempt, while the accepted checkpoint's originals stay intact.
+            "sourceRevision": {"messages": len(before), "sha256": digest(before)},
             "progress": copy.deepcopy(checkpoint), "completedParts": 9}
         first.adapter.recovery_path.write_text(json.dumps({"version": 1,
             "current": "old-manual", "attempts": {"old-manual": legacy}}))
-        await first.context.add_message({"role": "user", "content": "Interrupted input to edit."})
-        await first.checkpoint()
-        before = copy.deepcopy(await first.context.get_messages())
+        first.adapter._journal = None
         await coordinator.mount("providers", first.raw, name="openai")
         await first.controls.perform("provider.select", {
             **target, "expectedConnectionKey": "same-test-account"})
         saved_revision = first.controls.selection_revision
+        # Retain the actual zero-call refusal that the later human edit must
+        # rebind. This earlier admission is synthetic; the cold worker below
+        # owns the real edit, new input, provider request and durable result.
+        first.runtime.generation = {"id": "earlier-generation", "initial_input_id": "earlier-input",
+                                    "input_ids": ["earlier-input"]}
+        first.runtime.accepted = {"earlier-input": Input("user", "Interrupted input to edit.",
+                                                       id="earlier-input", activation=first.activation)}
+        coordinator.register_capability("web.context_transition.input", lambda: {
+            "inputId": "earlier-input", "selectionRevision": saved_revision})
+        async def refuse_preparation(**kwargs):
+            raise RuntimeError("known preparation refusal before paid work")
+        coordinator.register_capability("context.recovery.recover", refuse_preparation)
+        with pytest.raises(RuntimeError, match="known preparation refusal"):
+            await first.adapter.run_pending(provider=first.raw, count_view=None)
+        refused = copy.deepcopy(first.adapter._recovery_record())
+        assert refused["state"] == "refused" and refused["calls"] == []
+        assert refused["sourceRevision"] == {"messages": len(before), "sha256": digest(before)}
+        first.runtime.generation = None
 
     # A new worker restores the already saved GPT 6.1 choice. There is no new
     # selection action, copied foreground capability, or old input replay.
@@ -265,6 +286,9 @@ async def test_cold_human_edit_uses_saved_choice_without_replaying_manual_recove
             current = retained["attempts"][retained["current"]]
             assert current["kind"] == "model-transition" and current["state"] == "committed"
             assert current["foreground"]["inputId"] == "fresh-edit"
+            assert current["commandId"] == refused["commandId"]
+            assert current["maxCalls"] == refused["maxCalls"]
+            assert current["preparations"][-1]["sourceRevision"] == refused["sourceRevision"]
             assert (await case.context.get_messages())[:len(originals)] == originals
             edit_receipt = json.loads(receipt_path(home, sid, "fresh-edit").read_text())
             assert edit_receipt["phase"] == "committed"

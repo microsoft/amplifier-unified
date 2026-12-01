@@ -92,7 +92,8 @@ try{
  page.on('request',request=>{
   if(new URL(request.url()).pathname!=='/api/actions'||request.method()!=='POST')return;
   const raw=request.postDataJSON(),body=raw.action==='shell.command'?(raw.args.command||raw.args):raw;
-  actions.push({action:body.action,...(body.action==='session.select'?{id:body.args.id}:{})});
+  actions.push({action:body.action,...(body.action==='session.select'?{id:body.args.id}:{}),
+   ...(body.action==='computers.list'?{sessionId:body.args.sessionId}:{})});
  });
  inspect=async()=>{
   const response=await page.request.get(ready.url+'/fixture/wait',{timeout:5000});assert.equal(response.status(),200);
@@ -105,7 +106,19 @@ try{
  await expect(composer).toBeEditable();await composer.fill('Keep this draft while inspecting waits');
  const waiting=page.getByRole('region',{name:'Chat dependencies'});
  const mode=async value=>{result.phase=value;const response=await page.request.post(ready.url+'/fixture/wait',{data:{mode:value}});assert.equal(response.status(),200)};
- const select=id=>page.evaluate(id=>window.amplifier.dispatch('session.select',{id}),id);
+ // Selecting a chat makes its computer chooser read that chat's computers.
+ // That passive read follows every selection; nothing else may be dispatched.
+ const selection=id=>[{action:'session.select',id},{action:'computers.list',sessionId:id}];
+ const selected=async(before,id,message)=>{
+  await expect.poll(()=>actions.slice(before).length).toBeGreaterThanOrEqual(2);
+  assert.deepEqual(actions.slice(before),selection(id),message);
+ };
+ // Wait for that read here too, so a later passive check starts after it.
+ const select=async id=>{
+  const before=actions.length;
+  await page.evaluate(id=>window.amplifier.dispatch('session.select',{id}),id);
+  await selected(before,id,'A direct selection only selects its chat');
+ };
  const state=()=>page.evaluate(()=>window.amplifier.getState());
  const geometry=async(kind)=>page.locator('.a-conversation').evaluate((node,kind)=>{
   const rect=selector=>{const element=selector===':scope'?node:node.querySelector(selector),r=element.getBoundingClientRect();
@@ -468,7 +481,7 @@ try{
  const deferredLink=waiting.getByRole('button',{name:ready.longTitle,exact:true});
  await deferredLink.focus();await deferredLink.press('Enter');
  await expect.poll(async()=>(await state()).selectedSessionId).toBe(ready.ids[1]);
- assert.deepEqual(actions.slice(deferredBefore),[{action:'session.select',id:ready.ids[1]}],'Deferred keyboard link only selects its target');
+ await selected(deferredBefore,ready.ids[1],'Deferred keyboard link only selects its target');
  assert.equal((await inspect()).receiptSha256,deferredReceipt);
  await select(ready.ids[0]);await expect(composer).toHaveDraft('Keep this draft while inspecting waits');
  await mode('one');await expect(waiting).toContainText('Waiting on Unified: Readiness');
@@ -500,7 +513,7 @@ try{
  const beforeSelect=actions.length,selectionReceipt=(await inspect()).receiptSha256;
  await waiting.getByRole('button',{name:'Unified: Readiness',exact:true}).click();
  await expect.poll(async()=>(await state()).selectedSessionId).toBe(ready.ids[1]);
- assert.deepEqual(actions.slice(beforeSelect),[{action:'session.select',id:ready.ids[1]}],'Target click only selects its exact chat');
+ await selected(beforeSelect,ready.ids[1],'Target click only selects its exact chat');
  assert.equal((await inspect()).receiptSha256,selectionReceipt);
  await expect(waiting).toHaveCount(0);await select(ready.ids[0]);await expect(composer).toHaveDraft('Keep this draft while inspecting waits');
  for(const [value,kind,label] of [

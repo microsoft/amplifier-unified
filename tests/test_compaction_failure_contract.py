@@ -41,8 +41,9 @@ def test_real_compaction_error_reaches_app_without_private_payload(code):
 @pytest.mark.parametrize('code,summary,guidance', [
     ('summary_work_paused',
      'Conversation preparation reached its local call allowance.',
-     'Completed summary progress is saved. Further preparation requires separate admission; '
-     'it was not automatically retried. Original history and the checkpoint are preserved.'),
+     'This attempt reached its limit of model calls. The original history and saved summary are kept. '
+     'Some new summary work may need to be done again. Copy the chat diagnostics from '
+     'Details & reporting and report this problem before trying again.'),
     ('summary_progress_incompatible',
      'Saved summary progress cannot be used with the current source or policy.',
      'No replacement summary work was started. Original history and the checkpoint are preserved. '

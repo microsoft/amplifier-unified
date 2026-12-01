@@ -11,7 +11,7 @@ import {StandardUxEvidence} from './standard-ux-evidence.mjs';
 const root=fileURLToPath(new URL('../../',import.meta.url)),out=process.env.AMPLIFIER_TEST_OUTPUT;
 if(!out)throw Error('Owned AMPLIFIER_TEST_OUTPUT required');
 await mkdir(out,{recursive:true});
-const evidence=new StandardUxEvidence(out,{source:'integration-e27593c67 plus this test fixture',state:'disposable synthetic managed files/history',runtime:'synthetic status admission only; no worker execution',timings:'shared-load functional observations'});
+const evidence=new StandardUxEvidence(out,{source:'current paired host/client inputs',state:'disposable synthetic managed files/history',runtime:'synthetic status admission only; no worker execution',timings:'shared-load functional observations'});
 const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||root+'.venv/bin/python',['-u',root+'tests/fixtures/managed_cleanup_ui_server.py']);
 let browser,page,stderr='';fixture.stderr.on('data',b=>stderr+=b);
 try{
@@ -60,7 +60,13 @@ try{
   await status('active','idle');await click('Review now idle managed chat',review.getByRole('button',{name:'Review again',exact:true}));await expect(remove).toBeEnabled();await status('active','working');
   await click('Reject newly active owner at confirmation',remove);await expect(review.getByRole('alert')).toContainText('active work');await expect(remove).toHaveCount(0);assert.deepEqual((await info()).records.active,initial.records.active);await click('Keep protected managed chat',review.getByRole('button',{name:'Keep chat',exact:true}));
  });
- const openPrivacy=async()=>{const settings=page.getByRole('button',{name:/^Settings(?: \d+ unread items)?$/});if(!await settings.isVisible())await click('Open navigation for Settings',page.getByRole('button',{name:'Open navigation',exact:true}));await click('Open Settings',settings);await click('Open Privacy and files',page.locator('[data-settings-section="privacy"]'))};
+ const openPrivacy=async()=>{
+  const options=page.getByRole('button',{name:'App options',exact:true});
+  if(!await options.isVisible())await click('Open navigation for Settings',page.getByRole('button',{name:'Open navigation',exact:true}));
+  await click('Open App options',options);
+  await click('Open Settings',page.getByRole('group',{name:'App options',exact:true}).getByRole('button',{name:/^Settings(?: \d+ unread items)?$/}));
+  await click('Open Privacy and files',page.locator('[data-settings-section="privacy"]'));
+ };
  await probe('active-workspace-preserved-before-and-after-preview',['workspace.cleanup'],async()=>{
   await openPrivacy();await click('Open Storage',page.locator('.a-settings-page-content:not([hidden]) [data-settings-destination="storage"]'));
   const storage=page.getByRole('region',{name:'Storage usage'});await click('Review workspace files',storage.getByRole('button',{name:/^Workspace files /}));await storage.getByRole('searchbox',{name:'Filter storage'}).fill('Protected cleanup workspace');await click('Open exact protected workspace',storage.getByRole('button',{name:'Protected cleanup workspace',exact:true}));
@@ -72,7 +78,7 @@ try{
  await probe('aged-cleanup-keeps-active-selected-and-native-history',['privacy.cleanup'],async()=>{
   await openPrivacy();await click('Open Saved work',page.locator('.a-settings-page-content:not([hidden]) [data-settings-destination="history"]'));
   const history=page.locator('.a-settings-page-content:not([hidden])');await click('Preview old conversation cleanup',history.getByRole('button',{name:'Preview cleanup',exact:true}));
-  await expect(history).toContainText('inactive conversations eligible. Your selected conversation is kept.');const preview=(await info()).cleanupPreview;assert.ok(preview.sessions.some(r=>r.id===initial.records.old.id));assert.ok(preview.sessions.every(r=>![initial.records.selected.id,initial.records.active.id,initial.workspace.owner].includes(r.id)));
+  await expect(history).toContainText('Only this reviewed selection can be cleaned up.');const preview=(await info()).cleanupPreview;assert.ok(preview.sessions.some(r=>r.id===initial.records.old.id));assert.ok(preview.sessions.every(r=>![initial.records.selected.id,initial.records.active.id,initial.workspace.owner].includes(r.id)));assert.equal(preview.applied,false);assert.match(preview.confirmationToken,/^[a-f0-9]{32}$/);
   const before=await info();await click('Explicitly clean eligible old list entries',history.getByRole('button',{name:'Clean up these conversations',exact:true}));await expect.poll(async()=>(await info()).cleanupPreview?.applied).toBe(true);
   const after=await info();for(const key of ['selected','active'])assert.deepEqual(after.records[key],before.records[key]);assert.equal(after.records.old.historySha,before.records.old.historySha);assert.equal(after.records.old.fileSha,before.records.old.fileSha);assert.equal(after.records.old.present,false);assert.equal(after.workspace.fileSha,before.workspace.fileSha);
   assert.deepEqual(actions.filter(c=>['conversation.send','session.warm'].includes(c.action)),[]);assert.deepEqual(errors,[]);

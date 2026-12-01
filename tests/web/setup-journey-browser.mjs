@@ -94,7 +94,8 @@ try{
  await showComposerOption(page,'model');
  await expect(menu.getByRole('combobox',{name:'Conversation model',exact:true})).toBeVisible();
  await showComposerOption(page,'bundle');
- await expect(menu.getByRole('button',{name:'Refresh this connection',exact:true})).toBeVisible();
+ // Model refresh belongs to Settings; the chat picker reads the service catalog.
+ await expect(menu.getByRole('button',{name:'Refresh this connection',exact:true})).toHaveCount(0);
  await expect(menu.getByRole('combobox',{name:'Registered root bundles',exact:true})).toBeVisible();
  // Disclosure is idempotent; model/connection remain in this same panel.
  await showComposerOption(page,'bundle');
