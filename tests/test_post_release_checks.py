@@ -3,7 +3,9 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import zipfile
 
@@ -628,28 +630,63 @@ def test_fast_required_check_runs_on_every_pr_without_exhaustive_suites():
     assert workflow['on']['pull_request'] == ''
     job = workflow['jobs']['integration']
     assert job['name'] == 'Fast release checks'
-    commands = '\n'.join(step.get('run', '') for step in job['steps'])
+    assert job['needs'] == ['python', 'frontend']
+    assert job['if'] == '${{ always() }}'
+    assert 'continue-on-error' not in job
+    python, frontend = (workflow['jobs'][name] for name in ('python', 'frontend'))
+    assert python['name'] == 'Python release checks'
+    assert frontend['name'] == 'Frontend release checks'
+    for owner in (python, frontend):
+        assert 'if' not in owner and 'needs' not in owner and 'continue-on-error' not in owner
+        assert all('continue-on-error' not in step for step in owner['steps'])
+    python_commands = '\n'.join(step.get('run', '') for step in python['steps'])
+    frontend_commands = '\n'.join(step.get('run', '') for step in frontend['steps'])
     for name in ('test_post_release_checks.py', 'test_browser_check_runner.py',
                  'test_active_client_diagnostics.py'):
-        assert name in commands
-    assert 'scripts/integration_checks.py frontend-test' in commands
-    assets = next(step for step in job['steps'] if step.get('name') == 'Verify committed frontend assets')
+        assert name in python_commands
+    assert 'scripts/integration_checks.py frontend-test' in frontend_commands
+    assets = next(step for step in frontend['steps'] if step.get('name') == 'Verify committed frontend assets')
     assert 'git diff --exit-code' in assets['run'] and 'if' not in assets
+    commands = python_commands + '\n' + frontend_commands
     assert 'playwright' not in commands and 'node tests/' not in commands
+
+
+@pytest.mark.parametrize('python_result', ['success', 'failure', 'cancelled', 'skipped', ''])
+@pytest.mark.parametrize('frontend_result', ['success', 'failure', 'cancelled', 'skipped', ''])
+def test_fast_aggregate_succeeds_only_when_both_jobs_succeed(python_result, frontend_result):
+    workflow = yaml.load((ROOT / '.github/workflows/work-workflows.yml').read_text(), Loader=yaml.BaseLoader)
+    step, = workflow['jobs']['integration']['steps']
+    assert step['name'] == 'Require both verification jobs'
+    assert step['shell'] == 'bash'
+    assert step['env'] == {'PYTHON_RESULT': '${{ needs.python.result }}',
+                           'FRONTEND_RESULT': '${{ needs.frontend.result }}'}
+    assert 'if' not in step and 'continue-on-error' not in step
+    # Use the explicit Bash runner's error handling, including failure of the
+    # first dependency while the second one succeeds.
+    result = subprocess.run(
+        ['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', step['run']],
+        env={**os.environ, 'PYTHON_RESULT': python_result, 'FRONTEND_RESULT': frontend_result},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert (result.returncode == 0) == (python_result == frontend_result == 'success')
+
+
+def release_listing(repository):
+    return ('release', 'list', '--repo', repository, '--limit', '100',
+            '--json', 'tagName,isDraft,isPrerelease,publishedAt')
 
 
 def test_nightly_freezes_latest_published_release_and_verifies_its_publisher(publication, monkeypatch):
     repository = checks.REPOSITORY
     monkeypatch.setenv('GITHUB_EVENT_NAME', 'schedule')
-    publication['responses'][('release', 'view', '--repo', repository,
-                              '--json', 'tagName,isDraft,isPrerelease,publishedAt')] = publication['release']
+    publication['responses'][release_listing(repository)] = [publication['release']]
     publication['responses'][('api', f'repos/{repository}/actions/workflows/release.yml/runs'
                               '?branch=main&status=success&per_page=100&page=1')] = {'workflow_runs': [publication['run']]}
     checks.main()
     assert publication['output'].read_text().endswith('revision=' + 'a' * 40 + '\n')
     assert len(publication['downloads']) == 1
     # Frozen release, exact attempt, retained candidate and actual tag; never main HEAD.
-    assert publication['calls'][0][0:2] == ('release', 'view')
+    assert publication['calls'][0] == release_listing(repository)
     assert ('api', publication['prefix'] + '/attempts/2') in publication['calls']
     assert publication['calls'][-1][-1].endswith('/git/ref/tags/v0.41.0')
 
@@ -657,9 +694,8 @@ def test_nightly_freezes_latest_published_release_and_verifies_its_publisher(pub
 def test_nightly_refuses_a_successful_historical_publisher_for_newer_latest_release(publication, monkeypatch):
     repository = checks.REPOSITORY
     monkeypatch.setenv('GITHUB_EVENT_NAME', 'schedule')
-    publication['responses'][('release', 'view', '--repo', repository,
-                              '--json', 'tagName,isDraft,isPrerelease,publishedAt')] = {
-                                  **publication['release'], 'tagName': 'v0.42.0'}
+    publication['responses'][release_listing(repository)] = [
+        publication['release'], {**publication['release'], 'tagName': 'v0.42.0'}]
     publication['responses'][('api', f'repos/{repository}/actions/workflows/release.yml/runs'
                               '?branch=main&status=success&per_page=100&page=1')] = {'workflow_runs': [publication['run']]}
     with pytest.raises(ValueError, match='does not match the latest published release'):
@@ -668,11 +704,46 @@ def test_nightly_refuses_a_successful_historical_publisher_for_newer_latest_rele
     assert not any('git/ref/tags/' in str(call) for call in publication['calls'])
 
 
+def test_nightly_selects_the_newest_version_not_the_marker_left_on_the_bridge(publication, monkeypatch):
+    # Independent platform delivery publishes every application with
+    # latest=false; GitHub's own "latest" marker stays on the earlier bridge.
+    repository = checks.REPOSITORY
+    monkeypatch.setenv('GITHUB_EVENT_NAME', 'schedule')
+    stable = publication['release']
+    publication['responses'][release_listing(repository)] = [
+        {**stable, 'tagName': 'v0.50.0', 'isDraft': True},        # not published
+        {**stable, 'tagName': 'v0.49.0', 'isPrerelease': True},   # not stable
+        {**stable, 'tagName': 'v0.9.9'},                           # later repair of an older line
+        stable,                                                    # newest stable: 0.41.0 > 0.9.9
+        {**stable, 'tagName': 'v0.40.0'},                          # the bridge that GitHub calls latest
+        {**stable, 'tagName': 'nightly'}, {'tagName': 'v0.60.0'}, 'v0.61.0',
+    ]
+    publication['responses'][('api', f'repos/{repository}/actions/workflows/release.yml/runs'
+                              '?branch=main&status=success&per_page=100&page=1')] = {'workflow_runs': [publication['run']]}
+    checks.main()
+    assert publication['output'].read_text().endswith('revision=' + 'a' * 40 + '\n')
+    # The marker is never read: every release lookup names a listing or an exact tag.
+    assert [call for call in publication['calls'] if call[0] == 'release'] == [
+        release_listing(repository),
+        ('release', 'view', 'v0.41.0', '--repo', repository, '--json', 'tagName,isDraft,isPrerelease,publishedAt')]
+
+
+@pytest.mark.parametrize('rows', [[], None, [{'tagName': 'v0.41.0', 'isDraft': True, 'isPrerelease': False}],
+                                  [{'tagName': 'v0.41.0', 'isDraft': False, 'isPrerelease': True}]])
+def test_nightly_needs_a_stable_published_release(publication, monkeypatch, rows):
+    repository = checks.REPOSITORY
+    monkeypatch.setenv('GITHUB_EVENT_NAME', 'schedule')
+    publication['responses'][release_listing(repository)] = rows
+    with pytest.raises(ValueError, match='No stable published release'):
+        checks.main()
+    assert publication['calls'] == [release_listing(repository)]
+    assert not publication['output'].exists()
+
+
 def test_nightly_pages_past_verified_prepare_only_runs_to_first_actual_publisher(publication, monkeypatch):
     repository = checks.REPOSITORY
     monkeypatch.setenv('GITHUB_EVENT_NAME', 'schedule')
-    publication['responses'][('release', 'view', '--repo', repository,
-                              '--json', 'tagName,isDraft,isPrerelease,publishedAt')] = publication['release']
+    publication['responses'][release_listing(repository)] = [publication['release']]
     skipped = []
     for index in range(100):
         run = {**publication['run'], 'id': publication['run']['id'] + 100 - index}
@@ -700,8 +771,7 @@ def test_nightly_pages_past_verified_prepare_only_runs_to_first_actual_publisher
 def test_nightly_does_not_skip_unverified_publication_evidence(publication, monkeypatch, release_job):
     repository = checks.REPOSITORY
     monkeypatch.setenv('GITHUB_EVENT_NAME', 'schedule')
-    publication['responses'][('release', 'view', '--repo', repository,
-                              '--json', 'tagName,isDraft,isPrerelease,publishedAt')] = publication['release']
+    publication['responses'][release_listing(repository)] = [publication['release']]
     older = {**publication['run'], 'id': publication['run']['id'] - 1}
     endpoint = f'repos/{repository}/actions/workflows/release.yml/runs?branch=main&status=success&per_page=100&page=1'
     publication['responses'][('api', endpoint)] = {'workflow_runs': [publication['run'], older]}

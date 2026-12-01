@@ -1,8 +1,9 @@
 # Native Windows installation
 
-Status: implementation design and qualification record. The README offers the
-consumer setup file for Windows 11 as an unsigned preview. This document is
-**not a native Windows support claim**.
+Status: implementation design and qualification record. The
+[installation guide](../INSTALL.md#downloads) records current installer readiness;
+[Windows installation details](../INSTALL-WINDOWS.md) describe the unsigned preview.
+This document is **not a native Windows support claim**.
 
 ## Consumer lifecycle completion
 
@@ -696,19 +697,17 @@ closed consumer plan in the native WinExe. The publisher verifies the retained
 EXE, plan, source/compiler-input hashes and checksums against the same wheel.
 It publishes `AmplifierUnifiedSetup-<version>-windows-x64.exe`, its plan/build
 receipt and `WINDOWS_SHA256SUMS` through the existing single release owner.
-It also publishes the identical bytes as `AmplifierUnifiedSetup-windows-x64.exe`,
-so that one link always gives the current setup file:
-`https://github.com/microsoft/amplifier-unified/releases/latest/download/AmplifierUnifiedSetup-windows-x64.exe`.
-That file is a copy, not another build: it embeds exactly its own release's
-plan, the publisher refuses a copy whose bytes differ, and the checksum file
-lists both names. A release that is not marked latest (a repair of an older
-line) does not move the link. The link depends on one rule: only the
-application publisher marks a release as latest. Component releases in this
-repository (`scripts/scheduling_release.py`) publish with `make_latest=false`;
-a component release marked latest would break the link, because it carries no
-setup file. The link gives the current file at download
-time; a file that a person saved earlier still installs its own release, and
-the installed app then updates itself.
+It also publishes the identical bytes as `AmplifierUnifiedSetup-windows-x64.exe`
+within that version's release. The global alias
+`https://github.com/microsoft/amplifier-unified/releases/latest/download/AmplifierUnifiedSetup-windows-x64.exe`
+remains on the complete bridge release for older updaters. Independent Windows
+releases do not move it. Ordinary downloads use the exact versioned Setup link in
+[installer downloads](../INSTALL.md#downloads), after that target is qualified and public.
+Both names are copies of the same build: the publisher verifies equal bytes and
+lists both in the checksum file. Only the application publisher owns the global
+latest selection; independent application/platform and component releases preserve
+that selection. A saved Setup file still installs its own release. The installed
+app's ordinary updater selects later qualified delivery for its target.
 
 Weighed and not done: a version-independent setup file that reads the latest
 release plan at run time. Its bytes would stay the same across releases, which
@@ -1598,8 +1597,14 @@ guard, a folder whose app data folders hold anything is never "unfinished".
 
 Removal has one path. It pins the folder and the folders above it, classifies
 the folder again at that moment, copies the small private log files to a new
-private folder that the storage owner creates exclusively in the person's
-temporary folder, and removes the contents while the pins hold. It uses
+private sibling folder that the storage owner creates exclusively under the
+already-validated parent, and removes the contents while the pins hold. A failure
+records only a bounded stage, exception type, HRESULT and fixed reason code;
+raw exception text, network values and child output are not copied into that
+summary. The failure handler opens a new checked storage context after the
+installation context has closed. If the summary cannot be saved or existing
+diagnostics cannot be retained, the unfinished folder remains and setup says so.
+It uses
 extended-length paths, clears read-only attributes, removes a link without
 entering its target, and deletes the marker last, so a removal that stops
 part-way leaves a folder that the next run still recognizes. A failed run
@@ -1607,6 +1612,22 @@ removes the folder that it created unless the completion record exists; it
 deletes nothing that it did not create. Opening an installation pins the
 folder, the folders above it and the program file while Windows starts it.
 One setup runs per Windows account at a time.
+
+Complete host extraction counts every file and every unique directory, including
+parents omitted from the ZIP, before creating its destination. The ordinary
+bootstrap keeps its 4,096-pin budget. Only the complete host path reserves its
+exact additional file and directory counts once: at most 200,001 files (the
+bundle's 200,000 inventory members and its manifest) and 200,001 directories.
+The combined ceiling is therefore 404,098 pins, including 4,096 slots for the
+other setup work. The entry and expanded-byte bounds also apply before writes.
+All owner, ACL, path, file-identity and sharing checks remain. Extracted program
+and archive pins stay held until the storage context closes. The sole mutable
+adoption receipt uses the scoped child handoff described in
+[consumer installation](consumer-installation.md): its old file pin cannot also
+forbid the canonical child's atomic replacement and rollback. No retained handle
+gains DELETE sharing, and the replacement is privately revalidated before further
+effects. The extraction budget fixes complete packages with more than 4,096
+files; extraction success is not installation or model-use acceptance.
 
 Setup reads the sign-in task and changes no task. Only "not found" counts as
 absence.
@@ -5327,9 +5348,10 @@ not an implicit promise or a silent scope reduction.
 
 This document records the design, source audit and bounded qualification results.
 The manual installation guide (`docs/DEPLOYMENT.md`) selects 3.13 in its
-commands. The README offers the consumer setup file
-for Windows 11 as an unsigned preview and states its limits: one stable
-download link, the browser's hold on the unsigned file, three stops that setup
+commands. The [installation guide](../INSTALL.md#downloads) offers versioned
+downloads separately for each ready platform; pending platforms have no link.
+[Windows installation details](../INSTALL-WINDOWS.md) state the unsigned preview
+limits: the browser's hold on the unsigned file, three stops that setup
 or the first start explains by itself (a sign-in that runs every program as
 administrator, a folder path over the limit, security settings that stop the
 certificate step), Windows 11 on an Intel
@@ -5337,7 +5359,7 @@ or AMD processor, one Windows account, the installation folder, and an
 uninstall that asks whether to keep or to delete that folder (the two
 questions, the three buttons of the first one, and the earlier question,
 which always keeps the folder). `tests/test_installation_guidance.py` keeps
-that section and the product's own names in agreement. Qualified native Windows
+those details and the product's own names in agreement. Qualified native Windows
 support is not claimed. Earlier results below
 are historical evidence for their exact candidates, not current release acceptance.
 

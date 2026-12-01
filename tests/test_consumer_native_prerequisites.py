@@ -1,0 +1,135 @@
+import importlib.util
+import json
+from pathlib import Path
+import struct
+import subprocess
+
+import pytest
+
+spec = importlib.util.spec_from_file_location("consumer_native_prerequisites", Path(__file__).parents[1] / "scripts/prepare_consumer_native_prerequisites.py")
+native = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(native)
+
+
+def archive(path, machine=0xAA64, *, import_record=False):
+    body = (struct.pack("<HHHH", 0, 0xFFFF, 0, machine) if import_record
+            else struct.pack("<H", machine)) + bytes(24)
+    header = ("crypto.obj/".ljust(16) + "0".ljust(12) + "0".ljust(6) + "0".ljust(6)
+              + "100644".ljust(8) + str(len(body)).ljust(10) + "`\n").encode()
+    path.write_bytes(b"!<arch>\n" + header + body)
+    return path
+
+
+def test_static_archive_requires_native_arm64_code(tmp_path):
+    path = archive(tmp_path / "crypto.lib")
+    assert native.coff_archive(path) == {"machine": "ARM64", "objects": 1, "linkage": "static"}
+    archive(path, 0x8664)
+    with pytest.raises(ValueError, match="non-ARM64"):
+        native.coff_archive(path)
+    archive(path, import_record=True)
+    with pytest.raises(ValueError, match="dynamic imports"):
+        native.coff_archive(path)
+    path.write_bytes(b"!<arch>\n")
+    with pytest.raises(ValueError, match="no compiled"):
+        native.coff_archive(path)
+
+
+def receipt(root):
+    rows = []
+    for name in ("libcrypto.lib", "libssl.lib"):
+        path = archive(root / name)
+        rows.append({"path": name, "sha256": native.digest(path), **native.coff_archive(path)})
+    notice = root / "notice.txt"
+    notice.write_text("Synthetic OpenSSL license witness\n")
+    value = {"schema_version": 1, "target": native.TARGET, "repository": native.REPOSITORY,
+             "revision": native.REVISION, "triplet": native.TRIPLET, "libraries": rows,
+             "notice": {"path": notice.name, "sha256": native.digest(notice)},
+             "toolSha256": "a" * 64, "environment": {"OPENSSL_DIR": str(root)}}
+    path = root / "receipt.json"
+    path.write_text(json.dumps(value))
+    return path
+
+
+def test_payload_keeps_bound_notice_and_input_identity_without_build_environment(tmp_path):
+    path = receipt(tmp_path)
+    payload = tmp_path / "payload"; payload.mkdir()
+    value = native.capture(path, payload, native.TARGET)
+    assert (payload / "licenses/OpenSSL.txt").read_bytes() == (tmp_path / "notice.txt").read_bytes()
+    assert value["revision"] == native.REVISION
+    assert "environment" not in value
+    with pytest.raises(ValueError, match="selection"):
+        native.capture(path, payload, "windows-x86_64")
+
+
+@pytest.mark.parametrize("changed", ["libcrypto.lib", "notice.txt"])
+def test_modified_native_library_or_notice_cannot_enter_payload(tmp_path, changed):
+    path = receipt(tmp_path)
+    (tmp_path / changed).write_bytes(b"replacement")
+    payload = tmp_path / "payload"; payload.mkdir()
+    with pytest.raises(ValueError, match="bytes changed"):
+        native.capture(path, payload, native.TARGET)
+    assert not list(payload.iterdir())
+
+
+def developer_fixture(tmp_path, monkeypatch, *, target="arm64", compiler=True):
+    program_files = tmp_path / "Program Files (x86)"
+    locator = program_files / "Microsoft Visual Studio/Installer/vswhere.exe"
+    locator.parent.mkdir(parents=True); locator.write_bytes(b"locator")
+    installation = tmp_path / "Visual Studio/18/Enterprise"
+    script = installation / "Common7/Tools/VsDevCmd.bat"
+    script.parent.mkdir(parents=True); script.write_bytes(b"installed developer setup")
+    tools = installation / "VC/Tools/MSVC/14.52"
+    cl = tools / "bin/Hostarm64/arm64/cl.exe"
+    if compiler:
+        cl.parent.mkdir(parents=True); cl.write_bytes(b"selected compiler")
+    ninja = installation / "Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe"
+    ninja.parent.mkdir(parents=True); ninja.write_bytes(b"selected ninja")
+    calls = []
+
+    def check_output(command, **kwargs):
+        calls.append(command)
+        if command[0] == str(locator):
+            return json.dumps([{"installationPath": str(installation), "installationVersion": "18.0.1"}])
+        assert command == [str(ninja), "--version"]
+        assert kwargs["env"]["CMAKE_GENERATOR"] == "Ninja"
+        return "1.13.1\n"
+
+    def run(command, **kwargs):
+        calls.append(command)
+        command_file = Path(command[-1])
+        assert command_file.name == 'select-developer-tools.cmd'
+        assert 'call "%CONSUMER_VSDEV%" -no_logo -arch=arm64 -host_arch=arm64' in command_file.read_text()
+        assert str(script) not in command_file.read_text()
+        assert kwargs["env"]["CONSUMER_VSDEV"] == str(script)
+        return subprocess.CompletedProcess(command, 0, stdout=(
+            f"Path={tools}\nVCToolsInstallDir={tools}\nVCToolsVersion=14.52\n"
+            f"VSCMD_ARG_TGT_ARCH={target}\nVSCMD_ARG_HOST_ARCH=arm64\n"
+            "INCLUDE=selected sdk\nLIB=selected libs\nVisualStudioVersion=18.0\n"
+            "UNRELATED_SECRET=must not be copied\n"), stderr="")
+
+    monkeypatch.setattr(native.subprocess, "check_output", check_output)
+    monkeypatch.setattr(native.subprocess, "run", run)
+    monkeypatch.setattr(native.shutil, "which", lambda *args, **kwargs: None)
+    return {"ProgramFiles(x86)": str(program_files)}, calls
+
+
+def test_native_developer_environment_uses_installed_tools_and_ninja_without_copying_secrets(tmp_path, monkeypatch):
+    base, calls = developer_fixture(tmp_path, monkeypatch)
+    environment, receipt = native.developer_environment(tmp_path, base)
+    assert environment["CMAKE_GENERATOR"] == "Ninja"
+    assert environment["VISUALSTUDIOVERSION"] == "18.0"
+    assert "UNRELATED_SECRET" not in environment
+    assert receipt["visualStudioVersion"] == "18.0.1"
+    assert receipt["ninjaVersion"] == "1.13.1"
+    assert len(receipt["compilerSha256"]) == 64
+    assert "environment" not in receipt
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("kwargs,match", [({"target": "x64"}, "not native ARM64"),
+                                         ({"compiler": False}, "compiler is missing")])
+def test_wrong_architecture_or_missing_compiler_fails_before_materialization(tmp_path, monkeypatch, kwargs, match):
+    base, calls = developer_fixture(tmp_path, monkeypatch, **kwargs)
+    with pytest.raises(ValueError, match=match):
+        native.developer_environment(tmp_path, base)
+    assert len(calls) == 2

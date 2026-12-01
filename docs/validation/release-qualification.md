@@ -56,6 +56,201 @@ than authoring a new wrapper for every version. Keep evidence with its owner;
 do not add acknowledgment loops, repeated status polling or waits for unrelated work.
 After a timeout, inspect the saved operation or actual effect before retrying.
 
+### Publish platforms in parallel
+
+The application and each native platform have separate delivery records. Follow
+[independent platform publication](../architecture/consumer-runtime.md#publish-platforms-independently)
+and [installer acceptance](../design/consumer-installation.md#acceptance-and-independent-publication).
+One slow installer must not hold an independently qualified platform.
+
+| Lane | Before declaring it delivered | Work that can proceed separately |
+| --- | --- | --- |
+| Application | Affected checks, required PR checks, immutable publication and installed-package smoke | Native builds, signing, installer journeys and live adoption |
+| Native package | Exact application/producer binding, complete locked dependencies, sealed payload, offline worker exit and cleanup; platform signing/scan requirements | Other platforms and unchanged historical scenarios |
+| Installer | The affected real installation or migration journey, including preserved chats/settings and a real response when that path changed | Broader hardware, managed-device and provider coverage, with gaps stated |
+| Running installation | Assigned operator verifies the normal update and preserved work | Publication of other qualified targets |
+
+Dispatch `consumer-host-candidates.yml` once per selected target, reusing the same
+successful original application run and attempt. Native jobs run concurrently;
+serialize only the brief dispatch/readback needed to identify each original.
+Keep the application revision and producer revision explicit when they differ.
+For Windows, `windows_installed_acceptance=false` retains packaging, scan and
+contained offline-worker checks while omitting the long hosted install/upgrade
+matrix. Its default is `true`. Selecting `false` is not an installation pass:
+assign the affected real Setup journey separately before advertising that installer
+as ready. Preserve skipped and failed cases in the result.
+
+Reuse a prior passing scenario only when its relevant implementation, fixture and
+dependencies are unchanged; retain the exact comparison and original result.
+A passing scenario inside a failed run remains reusable at that scope, but never
+relabel the whole run. Inspect a cheap probe against the composed package before
+signing or paid GUI checks when a missing command or input caused the defect.
+Download each original artifact once and share its verified location. Keep it
+until the publisher releases its dependency; never recreate an original transport
+from extracted files.
+
+Have that same download owner immediately run the maintained canonical assembler
+against the already-staged application inputs. Hand the sole publisher the ready
+distribution and verification receipts at their verified shared location. Publish
+from those files to avoid duplicate downloads and transfer copies. This removes
+another handoff between download and assembly while retaining verification and
+publication authority.
+
+Use the maintained release assembler and publisher. If real Setup needs its
+canonical download URL, stage only its verified runtime inputs first and withhold
+installer readiness until that journey passes. Do not replace public bytes or
+advance the complete-release pointer for an incomplete platform set.
+
+Unrelated findings belong to an assigned follow-up, not another release gate.
+Candidate defects in the affected path still require a fix. State which broader
+checks are deferred; package smoke does not establish their outcome. Update
+`docs/INSTALL.md` and the release description when each platform becomes ready,
+without restarting an already-running source build for prose alone.
+When changing download states or link types, run the existing
+`tests/test_installation_guidance.py` check. Keep **Ready**, **Preview** and
+**Pending** distinct; an available preview is not a completed installer claim.
+
+### Measure the whole release
+
+Keep one clock from the first version/notes preparation through published-package
+smoke, including dependency setup, orchestration, queues, failed attempts and
+corrections. Record native packaging, signing, installer acceptance and live
+adoption separately, with their actual overlap. Do not restart the clock after a
+failure or present publishing already-built assets as native build time.
+
+On November 30, 2026, application 0.138.3 took **8m21s** from preparation through
+smoke; its automatic publication workflow through smoke took **3m23s**. The local
+build took **10.981s** using prepared dependencies. This missed the five-minute
+total target. The originals are [publication 46527739885](https://github.com/microsoft/amplifier-unified/actions/runs/46527739885)
+and [package smoke 46528218234](https://github.com/microsoft/amplifier-unified/actions/runs/46528218234).
+Record later measurements alongside their originals instead of replacing this
+baseline with an estimate.
+
+Application 0.138.4 took **11m38.4s** (698.382587 seconds) from preparation through
+smoke, including a stale Windows progress-message assertion, its correction and
+the repeated required checks. Its automatic publication workflow through smoke
+took **3m21s**. This was slower than 0.138.3 and also missed the five-minute total
+target. The originals are [publication 46531499385](https://github.com/microsoft/amplifier-unified/actions/runs/46531499385)
+and [package smoke 46531935282](https://github.com/microsoft/amplifier-unified/actions/runs/46531935282).
+
+Application 0.138.5 took **9m33.9s** (573.914176 seconds) from preparation through
+smoke. Local preparation took **66.23s**, the required Fast check **3m40s**, and
+automatic publication through smoke **3m9s**; the total also includes handoffs
+and queues. This saved **2m4.5s** versus 0.138.4, but was **1m12.8s slower** than
+0.138.3 and still missed the five-minute target. The originals are
+[publication 46536957304](https://github.com/microsoft/amplifier-unified/actions/runs/46536957304)
+and [package smoke 46537357575](https://github.com/microsoft/amplifier-unified/actions/runs/46537357575).
+Windows qualification and Mac fresh-setup checks proceeded independently;
+neither was reported as passed by the application smoke.
+
+Application 0.138.6 took **8m46.7s** (526.693465 seconds) from preparation through
+smoke; automatic publication through smoke took **2m51s**. This saved **47.2s**
+versus 0.138.5, but was **25.6s slower** than 0.138.3 and still missed the
+five-minute goal. It still used serial Fast checks (**3m6s**). Another **1m39s**
+elapsed between Fast completion and merge, including **33.1s** before the
+successful result was observed. The originals are
+[publication 46541515032](https://github.com/microsoft/amplifier-unified/actions/runs/46541515032)
+and [package smoke 46541854753](https://github.com/microsoft/amplifier-unified/actions/runs/46541854753).
+Native packaging, installer journeys and live adoption remain separately
+qualified; application smoke does not establish those results.
+
+Application 0.138.7 took **40m24s** from the original **01:02:16 UTC** preparation
+start through **01:42:40 UTC** package smoke on December 1, 2026. Preparation,
+the publication hold and source/test corrections stayed on that same clock; it
+was not reset at a correction. The five-minute total target was missed. Source
+acceptance to publication took **2m33s**, followed by **35s** to package smoke:
+**3m08s** from acceptance through smoke. Most elapsed time preceded acceptance.
+The final [required Fast check](https://github.com/microsoft/amplifier-unified/actions/runs/46554325455)
+took **128s**. The originals are
+[publication 46555088954](https://github.com/microsoft/amplifier-unified/actions/runs/46555088954)
+and [package smoke 46555436242](https://github.com/microsoft/amplifier-unified/actions/runs/46555436242).
+
+The eight affected native Windows database cases subsequently
+[passed with no skips](https://github.com/microsoft/amplifier-unified/actions/runs/46554325429/job/142325483294).
+That regression coverage ran independently of application publication; actual
+Setup and migration acceptance remained a separate installer requirement.
+
+Application 0.138.8 took **6m24.5s** (384.496477 seconds), from **02:25:55.504 UTC**
+preparation through **02:32:20 UTC** package smoke on December 1, 2026. This saved
+**2m22.2s (27%)** versus 0.138.6, but still missed the five-minute total target.
+The [required Fast checks](https://github.com/microsoft/amplifier-unified/actions/runs/46561135720)
+took **136s** from workflow creation through completion, including queues
+(**135s** from first job creation). Source acceptance at **02:29:31 UTC** through
+smoke took **2m49s**; [publication](https://github.com/microsoft/amplifier-unified/actions/runs/46561468972)
+at **02:31:41 UTC** was followed by **39s** to
+[package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/46561772536).
+Native packaging, actual installer journeys and live adoption were still pending
+separately; these application timings do not establish a whole-installer speedup.
+
+Application 0.138.9 took **8m57.3s** (537.311 seconds), from **03:57:47.689 UTC**
+preparation through **04:06:45 UTC** package smoke on December 1, 2026. This was
+**2m32.8s slower** than 0.138.8 and missed the five-minute total target. The clock
+includes the original failed documentation assertions, their single test-only
+correction and the corrected required checks. Those assertions assumed every
+available download was marked Ready and did not recognize the published Mac
+previews; no application or installer behavior changed in that correction.
+
+The [corrected Fast checks](https://github.com/microsoft/amplifier-unified/actions/runs/46572699624)
+completed at **04:03:31 UTC**, followed by source acceptance at **04:03:49 UTC**.
+Acceptance through smoke took **2m56s**;
+[publication](https://github.com/microsoft/amplifier-unified/actions/runs/46573025326)
+at **04:06:07 UTC** was followed by **38s** to
+[package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/46573315723).
+Native packaging and actual installation checks remained separate; the failed
+0.138.8 Windows migration was retained as failed, not covered by this smoke pass.
+
+For the [0.138.9 Windows original](https://github.com/microsoft/amplifier-unified/actions/runs/46573465053),
+the same owner acquired the artifacts and completed canonical assembly in
+**43.4s**, from **04:19:44 UTC**. The earlier 0.138.6 path took **6m14s** for
+acquisition and handoff plus **14s** for assembly. Reusing the prepared application
+inputs and removing that extra handoff saved about **5m45s** at this stage; this
+is not a native-build timing. Actual Arcade Setup ran separately: it launched at
+**04:22:47 UTC**, completed installation at **04:28:20 UTC**, and its retained-chat
+response was confirmed at **04:31:26 UTC**. All 95 original chats and protected
+settings were preserved. The response transport timed out, so the original saved
+completion was inspected without resubmitting the input. Managed-device update
+and Mac migration acceptance remained separate.
+
+On a real Apple-silicon Mac, the [0.138.9 Setup](https://github.com/microsoft/amplifier-client-macos/actions/runs/46575463693)
+recovered a partially completed script installation: **37.9s** from Update to
+ready, then **17.5s** for one new real-model reply in the retained chat. Fresh
+preflight through cleanup took **6m36s**, including **2m19s** between the pre-model
+preservation check and model start for credential coordination. These actual-host
+timings are separate from application publication, smoke, native packaging and
+signing. Next, arrange temporary credential delivery as soon as the verified
+installation preflight is ready, keeping its private lifetime and cleanup bounded.
+That improvement has not yet been measured.
+
+The first [parallel Fast run](https://github.com/microsoft/amplifier-unified/actions/runs/46541456157)
+took **2m24s (144 seconds)** from workflow creation to required-check completion,
+including queues, versus **3m45s (225 seconds)** for the
+[serial 0.138.5 run](https://github.com/microsoft/amplifier-unified/actions/runs/46536271653).
+This saved **1m21s (36%)** with every existing check retained. The earlier
+220-second serial figure excluded its initial queue. This is one measured
+required-CI result, not a whole-release timing or a guarantee for later runs.
+
+The 0.138.6 Windows native run took **11m22s**; acquiring, verifying and staging
+its public runtime inputs added **6m14s**, although canonical assembly itself took
+only **13.68s**. Both actual Setup attempts subsequently failed during unpacking,
+so these are package-path measurements, not completed installer delivery. Keep
+that failure and the remaining installation work explicit while reducing handoff
+delays.
+
+The corrected [Setup-only producer](https://github.com/microsoft/amplifier-unified/actions/runs/46548770990)
+took **10m45s** from creation to terminal success. One owner acquired and
+canonically assembled its output in **16.76s**, including **1.95s** for the new
+artifact download, reusing the unchanged original 0.138.6 runtime. Total time
+from producer creation to the distribution being ready was **12m07.98s**.
+These measurements cover a Setup correction and handoff; the runtime was not
+rebuilt, so they do not establish a comparable native-build speedup.
+
+The producer remains the main bottleneck. Its native checks took **288.909s**,
+including **209.867s** to extract the original runtime alone. Another **82.98s**
+elapsed after producer completion, including acquisition and assembly, leaving
+observation and orchestration overhead to reduce. Actual installation acceptance
+was still pending at this handoff; the extraction checks did not run Setup's UI
+or qualify an installation.
+
 ## Version choice and release notes
 
 The release owner chooses the version from the combined changes since the last
@@ -521,7 +716,12 @@ It does not qualify live accounts, provider transport, real host desktop input,
 browser consent or all desktop platforms. Do not substitute this suite for those
 boundaries when a change affects them.
 
-GitHub's required **Fast release checks** runs on every PR. Only the existing
+GitHub's required **Fast release checks** runs on every PR. Its **Python release
+checks** and **Frontend release checks** jobs run concurrently in separate
+checkouts on the same CI image. The required aggregate runs after both and fails
+unless both succeeded, including when a dependency was skipped or cancelled.
+The Python job keeps the release/handoff and access checks; the frontend job
+keeps both unit suites, a fresh build and committed-asset verification. Only the existing
 release-only comparison can select the small identity/notes and asset/build smoke:
 it must prove all three application versions agree and no dependency, build
 metadata or executable source changed. It then avoids repeating unchanged
@@ -554,7 +754,10 @@ successful installation. They can diagnose an install failure independently;
 cancelled or unresolved runs stay skipped and unverified in the report.
 
 **Nightly verification** freezes the latest actual published release and verifies
-the latest successful canonical publisher's candidate/attempt against it. A
+the latest successful canonical publisher's candidate/attempt against it. That
+release is the stable published one with the highest version. It is not GitHub's
+"latest" marker, which stays on the compatibility bridge while platforms are
+delivered independently. A
 historical rerun mismatch fails visibly and can be corrected by dispatching the
 matching publisher explicitly; it never silently tests an older release or moving
 main. All broad lanes receive the same verified immutable revision. Manual
@@ -705,7 +908,10 @@ artifact archive digest are independently checked; the qualifying workflow and
 proof helper and release-only classifier must match the release checkout. A green
 check name or a JSON claim
 of success alone is insufficient. The proof is emitted only after tests, build
-and committed-assets verification, then retained seven days. It records `full` or
+and committed-assets verification in the frontend job, then retained seven days.
+Reuse also requires the Python job and required aggregate to have succeeded in
+that exact attempt; an uploaded frontend proof cannot qualify a failed or still
+running workflow. It records `full` or
 `release-smoke` explicitly; publisher reuse preserves that scope and never claims
 full units ran for a version-only preparation.
 

@@ -1,10 +1,12 @@
 """Exact original producer selection for an existing installation's runtime update."""
 import copy
 import importlib.util
+import io
 import json
 from pathlib import Path
 import shutil
 import stat
+import tarfile
 import zipfile
 
 import pytest
@@ -170,7 +172,7 @@ def test_runtime_update_policy_does_not_declare_an_unimplemented_native_target(t
 
 
 @pytest.mark.parametrize('change', ['source', 'version', 'kind', 'duplicate', 'run', 'attempt',
-                                    'application-source', 'invalid-host-source', 'missing-signing', 'fresh-setup'])
+                                    'application-source', 'invalid-host-source', 'missing-signing', 'missing-setup-composer'])
 def test_runtime_selection_refuses_ambiguous_or_unbound_original_producers(tmp_path, change):
     root = policy(tmp_path / 'source', ['darwin-aarch64'])
     value = selected()
@@ -338,8 +340,37 @@ def test_original_host_graph_constrains_windows_without_installing_linux_package
     assert 'runtime-project --runtime "$RUNNER_TEMP/surface-runtime" "${original_host[@]}"' in runtime['run']
 
 
+def linux_setup_original(folder, archive, manifest, *, embedded_host=None, embedded_selection=None):
+    from package_consumer_linux import header
+    target, version, source = (manifest[key] for key in ('target', 'version', 'source'))
+    names = handoff.linux_setup_names(version, target)
+    delivery = {'target': target,
+        'url': f'https://github.com/microsoft/amplifier-unified/releases/download/v{version}/{archive.name}',
+        'sha256': handoff.sha(archive),
+        'manifestSha256': handoff.sha(archive.with_suffix('.manifest.json'))}
+    selected = {'schemaVersion': 1, 'version': version, 'revision': source, 'target': target, 'delivery': delivery}
+    folder.mkdir()
+    payload = folder / 'fixture.tar.gz'
+    with tarfile.open(payload, 'w:gz') as tar:
+        for name, raw in [('host.zip', archive.read_bytes() if embedded_host is None else embedded_host),
+                          ('delivery.json', json.dumps(selected if embedded_selection is None else embedded_selection).encode())]:
+            info = tarfile.TarInfo(name); info.size = len(raw)
+            tar.addfile(info, io.BytesIO(raw))
+    installer = folder / names['installer']
+    installer.write_bytes(header(target, handoff.sha(payload)) + payload.read_bytes())
+    payload.unlink()
+    receipt = {**selected, 'kind': 'linux-user-installer', 'installer': installer.name,
+        'sha256': handoff.sha(installer), 'hostArchiveUnchanged': True,
+        'bootstrap': manifest['build_inputs']['python'],
+        'pythonSupportRevision': manifest['build_inputs']['python_support_revision'],
+        'published': False, 'nativeInstallQualified': False}
+    receipt_path = folder / 'linux-installer.json'
+    receipt_path.write_text(json.dumps(receipt))
+    return {'installer': installer, 'receipt': receipt_path}, delivery
+
+
 @pytest.mark.parametrize('target', ['linux-x86_64', 'linux-aarch64'])
-def test_linux_original_archive_and_frozen_graph_reach_platform_handoff(tmp_path, target):
+def test_linux_original_archive_and_frozen_graph_reach_platform_handoff(tmp_path, target, monkeypatch):
     from test_consumer_release_assets import candidate
     dist, app, github = application(tmp_path)
     root = policy(tmp_path / 'source', [target])
@@ -348,14 +379,18 @@ def test_linux_original_archive_and_frozen_graph_reach_platform_handoff(tmp_path
     inputs_root = tmp_path / 'linux-original'; inputs_root.mkdir()
     _, original, _, _ = candidate(inputs_root, dist=dist, source=SOURCE)
     manifest = json.loads((inputs_root/'payload/bundle.json').read_bytes());manifest['target']=target
+    manifest['build_inputs'].update(python={'version':'fixture-only'}, python_support_revision='c'*40)
     (inputs_root/'payload/bundle.json').write_text(json.dumps(manifest))
     producer = tmp_path/'producer';(producer/'archive').mkdir(parents=True)
     archive = producer/'archive'/f'amplifier-unified-{VERSION}-{target}.zip'
     with zipfile.ZipFile(archive,'w') as z:
         for path in (inputs_root/'payload').rglob('*'):
             if path.is_file():z.write(path,path.relative_to(inputs_root/'payload').as_posix())
+    from test_consumer_native_qualification import input_fixture, application_qualification
+    _, native = input_fixture(producer, manifest)
     (producer/'candidate.json').write_text(json.dumps({'source':SOURCE,'version':VERSION,'target':target,
-        'sha256':handoff.sha(archive),'manifestSha256':handoff.sha(inputs_root/'payload/bundle.json')}))
+        'sha256':handoff.sha(archive),'manifestSha256':native['manifestSha256'], 'qualification':native}))
+    setup_paths, _ = linux_setup_original(producer/'linux-setup', archive, manifest)
     frozen=tmp_path/'frozen';frozen.mkdir()
     (frozen/'frozen-sources.json').write_text('{}');(frozen/'runtime-seed.lock').write_text('original lock')
     inputs={'schema_version':1,'source':SOURCE,
@@ -369,11 +404,52 @@ def test_linux_original_archive_and_frozen_graph_reach_platform_handoff(tmp_path
     value=selected();value['hosts']=[{'target':target,'host':{'runId':'101','source':'b'*40}}]
     assert handoff.selection(json.dumps(value),root=root,version=VERSION,source=SOURCE)==value
     work=tmp_path/'handoff';work.mkdir()
+    qualification = application_qualification(root, tmp_path/'app-work/host-resolution', SOURCE, VERSION, monkeypatch)
     result=handoff.assemble(value,root=root,dist=dist,work=work,github=github,application_proof=app,
-                            evidence=tmp_path/'app-work/host-resolution')
+                            evidence=tmp_path/'app-work/host-resolution', qualification=qualification)
     assert (dist/archive.name).read_bytes()==archive.read_bytes()
-    assert result['nativeDelivery']['assets']==[]
+    names = handoff.linux_setup_names(VERSION, target)
+    assert result['nativeDelivery']['assets'] == [
+        {'name': name, 'sha256': handoff.sha(setup_paths[key]), 'target': target, 'kind': 'linux-setup-'+key}
+        for key, name in names.items()]
+    assert all((dist/name).read_bytes() == setup_paths[key].read_bytes() for key, name in names.items())
+    assert json.loads((dist/names['receipt']).read_bytes())['nativeInstallQualified'] is False
+    assert set(handoff.verify_delivery(dist,result,root=root)) == {dist/name for name in names.values()}
     assert result['nativeDelivery']['producers'][0]['host']['source']=='b'*40
     assert not any(item[0]==handoff.MAC for item in github.reads)
     proof=copy.deepcopy(result);proof['nativeDelivery']['producers'][0]['inputs']['frozenSourcesSha256']='e'*64
     with pytest.raises(ValueError,match='frozen inputs changed'):handoff.verify_delivery(dist,proof,root=root)
+    (dist / handoff.NATIVE_QUALIFICATION_DIR / target / 'uv.lock').write_text('changed')
+    with pytest.raises(ValueError, match='inputs changed after assembly'):
+        handoff.verify_delivery(dist, result, root=root)
+
+
+@pytest.mark.parametrize('change', ['source', 'target', 'archive-hash', 'bootstrap', 'python-source',
+                                  'installer', 'header', 'embedded-host', 'embedded-selection', 'missing', 'symlink'])
+def test_linux_setup_refuses_changed_original_identity_and_embedded_payload(tmp_path, change, monkeypatch):
+    archive = tmp_path/'amplifier-unified-1.2.3-linux-aarch64.zip'; archive.write_bytes(b'original host archive')
+    manifest = {'source': SOURCE, 'version': VERSION, 'target': 'linux-aarch64',
+                'build_inputs': {'python': {'version':'fixture-only'}, 'python_support_revision':'c'*40}}
+    archive.with_suffix('.manifest.json').write_text(json.dumps(manifest))
+    paths, host = linux_setup_original(tmp_path/'setup', archive, manifest,
+        embedded_host=b'other archive' if change=='embedded-host' else None,
+        embedded_selection={} if change=='embedded-selection' else None)
+    value = json.loads(paths['receipt'].read_bytes())
+    if change == 'source': value['revision'] = 'd'*40
+    elif change == 'target': value['target'] = 'linux-x86_64'
+    elif change == 'archive-hash': value['delivery']['sha256'] = 'd'*64
+    elif change == 'bootstrap': value['bootstrap'] = {'version':'other'}
+    elif change == 'python-source': value['pythonSupportRevision'] = 'd'*40
+    elif change == 'installer': paths['installer'].write_bytes(b'replaced')
+    elif change == 'header':
+        paths['installer'].write_bytes(paths['installer'].read_bytes().replace(b'#!/bin/sh', b'#!/bin/xx', 1))
+        value['sha256'] = handoff.sha(paths['installer'])
+    elif change == 'missing': paths['installer'].unlink()
+    elif change == 'symlink':
+        saved=tmp_path/'original.run'; paths['installer'].rename(saved)
+        try: paths['installer'].symlink_to(saved)
+        except OSError: pytest.skip('This runner cannot create symlinks')
+    paths['receipt'].write_text(json.dumps(value))
+    monkeypatch.setattr(handoff.subprocess, 'run', lambda *args, **kwargs: pytest.fail('Installer verification must not execute anything'))
+    with pytest.raises(ValueError):
+        handoff.verify_linux_setup(paths,host=host,manifest=manifest,source=SOURCE,version=VERSION,target='linux-aarch64')

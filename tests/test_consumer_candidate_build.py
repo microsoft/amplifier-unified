@@ -1,0 +1,301 @@
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import tomllib
+import os
+import subprocess
+import sys
+import zipfile
+import hashlib
+
+import pytest
+
+SPEC = importlib.util.spec_from_file_location('consumer_candidate', Path(__file__).parents[1] / 'scripts/build_consumer_candidate.py')
+candidate = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(candidate)
+
+
+@pytest.mark.parametrize('change', ['none', 'crlf', 'modified'])
+def test_retained_windows_compiler_inputs_bind_exact_git_source(tmp_path, monkeypatch, change):
+    root = tmp_path / 'producer'
+    (root / 'scripts').mkdir(parents=True)
+    for name in candidate.WINDOWS_PRODUCER_SCRIPTS:
+        (root / 'scripts' / name).write_bytes((name + '\noriginal\n').encode())
+    subprocess.run(['git', 'init', '-q', str(root)], check=True)
+    subprocess.run(['git', '-C', str(root), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(root), '-c', 'user.name=Test', '-c',
+                    'user.email=test@example.invalid', 'commit', '-qm', 'Compiler inputs'], check=True)
+    source = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
+    selected = root / 'scripts' / candidate.WINDOWS_PRODUCER_SCRIPTS[0]
+    original = selected.read_bytes()
+    if change == 'crlf':
+        selected.write_bytes(original.replace(b'\n', b'\r\n'))
+    elif change == 'modified':
+        selected.write_bytes(original + b'changed')
+    monkeypatch.setattr(candidate, 'ROOT', root)
+    output = tmp_path / 'output'
+    output.mkdir()
+    if change == 'modified':
+        with pytest.raises(ValueError, match='selected producer'):
+            candidate.retain_windows_producer_scripts(output)
+        assert not (output / 'producer-scripts').exists()
+        return
+    receipt = candidate.retain_windows_producer_scripts(output)
+    assert receipt['source'] == source
+    for row in receipt['files']:
+        raw = subprocess.check_output(['git', '-C', str(root), 'show', source + ':' + row['path']])
+        assert (output / 'producer-scripts' / row['file']).read_bytes() == raw
+        assert row['sha256'] == hashlib.sha256(raw).hexdigest()
+        assert row['bytes'] == len(raw)
+    with pytest.raises(FileExistsError):
+        candidate.retain_windows_producer_scripts(output)
+
+
+def host_receipt(tmp_path):
+    from amplifier_web.app_component_graph import digest, requirements
+    graph = [{'name': 'example-host', 'version': '1.0', 'url': 'https://github.com/microsoft/example', 'revision': 'a' * 40}]
+    (tmp_path / 'resolution.json').write_text(json.dumps({'ok': True, 'resolved': graph, 'graphSha256': digest(graph)}))
+    (tmp_path / 'qualified-overrides.txt').write_text(requirements(graph))
+    return graph
+
+
+def test_host_receipt_does_not_accept_changed_overrides_or_resolution(tmp_path):
+    graph = host_receipt(tmp_path)
+    assert candidate.qualified_host_inputs(tmp_path) == graph
+    (tmp_path / 'qualified-overrides.txt').write_text('example-host>=1\n')
+    with pytest.raises(ValueError, match='qualified dependency'):
+        candidate.qualified_host_inputs(tmp_path)
+    host_receipt(tmp_path)
+    report = json.loads((tmp_path / 'resolution.json').read_text())
+    report['resolved'][0]['revision'] = 'b' * 40
+    (tmp_path / 'resolution.json').write_text(json.dumps(report))
+    with pytest.raises(ValueError, match='qualified dependency'):
+        candidate.qualified_host_inputs(tmp_path)
+
+
+def test_collector_preserves_qualified_host_and_pins_worker_only_source(tmp_path):
+    graph = host_receipt(tmp_path)
+    lock = tmp_path / 'uv.lock'
+    lock.write_text('''[[package]]
+name = "example-host"
+version = "1.0"
+source = { git = "https://github.com/microsoft/example?rev=main#''' + 'b' * 40 + '''" }
+[[package]]
+name = "example-worker"
+version = "2.0"
+source = { git = "https://github.com/microsoft/worker?rev=main&subdirectory=module#''' + 'c' * 40 + '''" }
+''')
+    result = candidate.collector_overrides(lock, graph)
+    assert 'example@' + 'a' * 40 in result
+    assert 'example@' + 'b' * 40 not in result
+    assert 'worker@' + 'c' * 40 + '#subdirectory=module' in result
+
+
+def test_native_candidate_refuses_unfrozen_source_resolution(tmp_path):
+    with pytest.raises(ValueError, match='frozen source'):
+        candidate.candidate(distributions=tmp_path, host_resolution=tmp_path, source='a' * 40, output=tmp_path / 'new')
+
+
+def test_native_candidate_passes_original_wheel_cache_to_hash_verifying_owner(tmp_path, monkeypatch):
+    selected_cache = tmp_path / 'original-delivery'
+    monkeypatch.setattr(candidate, 'prepare_collection', lambda **kw: (None, tmp_path, None, 'uv'))
+    monkeypatch.setattr(candidate, 'prepare_project', lambda **kw: None)
+    observed = {}
+    def materialize(**kw):
+        observed.update(kw)
+        raise RuntimeError('stop before payload build')
+    monkeypatch.setattr(candidate, 'materialize', materialize)
+    with pytest.raises(RuntimeError, match='stop before payload'):
+        candidate.candidate(distributions=tmp_path, host_resolution=tmp_path, source='a' * 40,
+                            output=tmp_path, frozen_sources=tmp_path / 'frozen',
+                            runtime_lock=tmp_path / 'lock', wheel_cache=selected_cache)
+    assert observed['wheel_cache'] == selected_cache
+    assert observed['resolve'] is True
+
+
+def test_collector_uses_canonical_worker_sources_missing_from_host_lock(tmp_path):
+    graph = host_receipt(tmp_path)
+    wheel = SimpleNamespace(path=tmp_path / 'app.whl')
+    value = tomllib.loads(candidate.collector_project(wheel, graph))
+    sources = value['tool']['uv']['sources']
+    assert sources['amplifier-module-provider-github-copilot']['git'] == 'https://github.com/microsoft/amplifier-module-provider-github-copilot'
+    assert sources['example-host']['rev'] == 'a' * 40
+    assert 'amplifier-unified @ ' + wheel.path.as_uri() in value['project']['dependencies']
+
+
+@pytest.mark.parametrize('target,expected', [('darwin-aarch64', 1), ('all', 6), ('unknown-target', 0)])
+def test_workflow_selects_only_requested_native_targets(tmp_path, target, expected):
+    import yaml
+    workflow = yaml.safe_load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text())
+    command = workflow['jobs']['select-targets']['steps'][0]['run']
+    script = command.split("python3 - <<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+    output = tmp_path / 'outputs'
+    result = subprocess.run([sys.executable, '-c', script], capture_output=True,
+                            env=dict(os.environ, SELECTED_TARGET=target, GITHUB_OUTPUT=str(output)))
+    if not expected:
+        assert result.returncode != 0 and not output.exists()
+    else:
+        assert result.returncode == 0
+        rows = json.loads(output.read_text().split('=', 1)[1])['include']
+        assert len(rows) == expected
+        assert target == 'all' or rows[0]['target'] == target
+
+
+def application_fixture(tmp_path):
+    checkout = tmp_path/'application'; checkout.mkdir()
+    declaration = checkout/'amplifier_web/runtime_deps/pyproject.toml'
+    declaration.parent.mkdir(parents=True)
+    raw = b'[project]\nname="selected-worker"\nversion="1"\nrequires-python=">=3.13"\ndependencies=["selected-library==2"]\n[tool.uv]\nsources={}\n'
+    declaration.write_bytes(raw)
+    subprocess.run(['git', 'init', '-q', str(checkout)], check=True)
+    subprocess.run(['git', '-C', str(checkout), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(checkout), '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'Selected application'], check=True)
+    source = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
+    wheel = tmp_path/'selected.whl'
+    with zipfile.ZipFile(wheel, 'w') as z:
+        z.writestr('amplifier_web/runtime_deps/pyproject.toml', raw)
+    return checkout, source, SimpleNamespace(path=wheel, sha256=candidate.digest(wheel)), raw
+
+
+@pytest.mark.parametrize('change', ['none', 'source', 'dirty', 'wheel'])
+def test_application_declaration_binds_real_checkout_and_original_wheel(tmp_path, change):
+    checkout, source, wheel, raw = application_fixture(tmp_path)
+    if change == 'source': source = 'a'*40
+    if change == 'dirty': (checkout/'amplifier_web/runtime_deps/pyproject.toml').write_bytes(raw+b'# changed\n')
+    if change == 'wheel':
+        with zipfile.ZipFile(wheel.path, 'w') as z:
+            z.writestr('amplifier_web/runtime_deps/pyproject.toml', raw+b'# substituted\n')
+    if change == 'none':
+        assert candidate.application_manifest(wheel, source, checkout) == raw.decode()
+    else:
+        with pytest.raises(ValueError): candidate.application_manifest(wheel, source, checkout)
+
+
+def test_separate_application_never_inherits_producer_runtime_or_source_overrides(tmp_path, monkeypatch):
+    checkout, source, wheel, raw = application_fixture(tmp_path)
+    host = tmp_path/'host';host.mkdir();host_receipt(host)
+    output = tmp_path/'output';commands=[]
+    monkeypatch.setattr(candidate, 'application_wheel', lambda *a: wheel)
+    monkeypatch.setattr(candidate.shutil, 'which', lambda *a: sys.executable)
+    def run(command, **kwargs):
+        commands.append([str(x) for x in command])
+        if 'lock' in command: (output/'collector-project/uv.lock').write_text('version=1\n')
+    monkeypatch.setattr(candidate, 'run', run)
+    candidate.prepare_collection(distributions=tmp_path, host_resolution=host, source=source,
+                                 output=output, application_checkout=checkout)
+    manifest = tomllib.loads((output/'collector-project/pyproject.toml').read_text())
+    assert manifest['project']['dependencies'] == ['selected-library==2', 'amplifier-unified @ '+wheel.path.as_uri()]
+    assert '--source-overrides' not in commands[-1]
+    receipt = json.loads((output/'producer-inputs.json').read_text())
+    assert receipt['applicationSource'] == source
+    assert receipt['producerSource'] != source
+    assert receipt['workerDeclarationSha256'] == hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize('changed', [None, 'source', 'applicationSource', 'producerSource', 'appWheelSha256',
+                                   'hostGraphSha256', 'workerDeclarationSha256', 'runtimeLockSha256', 'collectedFrozenSourcesSha256'])
+def test_frozen_inputs_bind_distinct_app_producer_and_original_bytes(tmp_path, changed):
+    lock=tmp_path/'runtime-seed.lock';lock.write_bytes(b'original locked inputs')
+    frozen=tmp_path/'frozen-sources.json';frozen.write_bytes(b'[]')
+    wheel=SimpleNamespace(sha256='c'*64);source='a'*40;producer='b'*40;manifest='original worker'
+    receipt={'source':source,'applicationSource':source,'producerSource':producer,'appWheelSha256':wheel.sha256,
+             'hostGraphSha256':'d'*64,'workerDeclarationSha256':hashlib.sha256(manifest.encode()).hexdigest(),
+             'runtimeLockSha256':candidate.digest(lock),'collectedFrozenSourcesSha256':candidate.digest(frozen)}
+    if changed:receipt[changed]='substituted'
+    (tmp_path/'producer-inputs.json').write_text(json.dumps(receipt))
+    def verify():candidate.verify_frozen_inputs(frozen,lock,wheel=wheel,source=source,worker_manifest=manifest,producer=producer,host_graph_sha256='d'*64)
+    if changed:
+        with pytest.raises(ValueError,match='Frozen producer inputs'):verify()
+    else:verify()
+
+
+def test_native_workflow_keeps_app_and_producer_checkouts_separate():
+    import yaml
+    workflow=yaml.safe_load((Path(__file__).parents[1]/'.github/workflows/consumer-host-candidates.yml').read_text())
+    for name in ('freeze','native'):
+        steps=workflow['jobs'][name]['steps']
+        checkouts=[s['with'] for s in steps if s.get('uses','').startswith('actions/checkout')]
+        assert checkouts[0]['ref']=='${{ github.sha }}'
+        assert checkouts[1]['ref']=='${{ inputs.source }}'
+        assert checkouts[1]['path']=='application-source'
+        build=next(s['run'] for s in steps if 'scripts/build_consumer_candidate.py' in s.get('run',''))
+        assert 'if [[ -n "$APPLICATION_RUN" ]]; then test -f ' in build
+        assert '--application-checkout "$GITHUB_WORKSPACE/application-source"' in build
+
+
+@pytest.mark.parametrize('installed', [True, False])
+@pytest.mark.parametrize('target', ['windows-x86_64', 'windows-aarch64', 'linux-x86_64'])
+def test_windows_package_only_selection_preserves_package_gates_and_worker_coverage(installed, target):
+    import yaml
+    workflow = yaml.load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text(),
+                         Loader=yaml.BaseLoader)
+    for trigger in ('workflow_dispatch', 'workflow_call'):
+        selection = workflow['on'][trigger]['inputs']['windows_installed_acceptance']
+        assert selection['type'] == 'boolean' and selection['default'] == 'true'
+    steps = workflow['jobs']['native']['steps']
+
+    def enabled(step):
+        condition = step.get('if', 'true')
+        expression = (condition.replace('matrix.target', 'target')
+                      .replace('inputs.windows_installed_acceptance', 'installed')
+                      .replace('inputs.windows_wheel_cache_run_id', 'cache')
+                      .replace('inputs.windows_baseline_scan_run_id', 'baseline_scan')
+                      .replace('inputs.windows_baseline_run_id', 'baseline')
+                      .replace('&&', ' and ').replace('!inputs.', 'not inputs.'))
+        expression = expression.replace('!installed', 'not installed').replace('true', 'True')
+        return bool(eval(expression, {'__builtins__': {}}, dict(target=target, installed=installed,
+                    cache='123', baseline='456', baseline_scan='789')))
+
+    named = {step.get('name'): step for step in steps}
+    for name in ('Materialize native wheels and seal the complete payload',):
+        assert enabled(named[name])  # Full graph/compiler/scan stay in the ordinary builder.
+    for name in ('Refresh hosted Defender definitions before building the scanned artifacts',
+                 'Reuse original qualified Windows wheel bytes as a hash-checked cache'):
+        assert enabled(named[name]) == (target == 'windows-x86_64')
+    for name in ('Exercise native Windows installation and owned scheduled host',
+                 'Qualify existing classic Setup and retained worker without package-network access',
+                 'Validate explicit later baseline scan selection',
+                 'Acquire the exact earlier Windows candidate for a fresh baseline trial',
+                 'Read the retained baseline compiler source'):
+        assert enabled(named[name]) == (target == 'windows-x86_64' and installed)
+    worker = named['Check the sealed Windows Work worker without installing a service']
+    assert enabled(worker) == (target == 'windows-x86_64' and not installed)
+    assert 'consumer_windows_first_chat.py' in worker['run'] and '$LASTEXITCODE -ne 0' in worker['run']
+    artifact = named['Retain exact candidate assets and finite producer evidence']
+    assert artifact['if'] == 'always()'
+    assert 'first-chat-control' in artifact['with']['path']
+    assert 'windows-acceptance-scope.json' in artifact['with']['path']
+
+
+@pytest.mark.parametrize('prepare,freeze,selected,cancelled,expected', [
+    ('success', 'success', 'success', False, True),
+    ('skipped', 'success', 'success', False, True),
+    ('skipped', 'failure', 'success', False, False),
+    ('skipped', 'skipped', 'success', False, False),
+    ('skipped', 'success', 'failure', False, False),
+    ('skipped', 'success', 'skipped', False, False),
+    ('success', 'success', 'success', True, False),
+    ('skipped', 'success', 'success', True, False),
+])
+def test_native_job_runs_after_reused_application_without_ignoring_failure_or_cancel(
+        prepare, freeze, selected, cancelled, expected):
+    import yaml
+    workflow = yaml.safe_load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text())
+    native = workflow['jobs']['native']
+    assert set(native['needs']) == {'freeze', 'select-targets'}
+    # Evaluate this small workflow guard with GitHub's implicit ancestor-success
+    # rule. A skipped prepare must not suppress a successfully frozen native job.
+    condition = native.get('if', 'success()').removeprefix('${{').removesuffix('}}').strip()
+    status_check = any(name + '()' in condition for name in ('success', 'failure', 'cancelled', 'always'))
+    expression = (condition.replace('needs.freeze.result', 'freeze')
+                  .replace('needs.select-targets.result', 'selected')
+                  .replace('cancelled()', 'cancelled').replace('always()', 'True')
+                  .replace('success()', 'ancestors_succeeded').replace('failure()', 'ancestors_failed')
+                  .replace('&&', ' and ').replace('||', ' or ').replace('!', 'not '))
+    ancestors_succeeded = prepare == freeze == selected == 'success' and not cancelled
+    values = dict(freeze=freeze, selected=selected, cancelled=cancelled,
+                  ancestors_succeeded=ancestors_succeeded,
+                  ancestors_failed='failure' in (prepare, freeze, selected))
+    allowed = (status_check or ancestors_succeeded) and eval(expression.strip(), {'__builtins__': {}}, values)
+    assert bool(allowed) is expected

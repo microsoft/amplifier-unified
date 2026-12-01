@@ -101,6 +101,18 @@ alongside its existing progress/preferences/no-install-effects checks. Readiness
 tests cover actual result creation and service reload after diagnostic retention
 has advanced beyond the app batch.
 
+`tests/test_update_activation_journal.py` covers an ordinary app completion aging
+the selected component's batch out of eight summaries, while the original
+activation event still authenticates that selection. It also covers an older
+installation recovering the exact event from its existing bounded journal and
+retaining that event inside the unchanged fifty-event overview through further
+app updates and journal rotation. No completion batch or start time is invented,
+and no original journal is rewritten. Wrong identities, missing or contradictory
+outcomes, changed pointers/graphs/configuration, and pending operations remain
+unqualified. Bounded-read/cache and publication tests keep journal I/O at the
+installed-proof boundary. Both journals genuinely losing the original event
+still yields unknown activation, not a successful update or automatic retry.
+
 `tests/test_update_dependency_recovery.py` covers component source failures whose
 package is a transitive dependency of an updated bundle. It checks activation
 and reload against the existing active pointer, qualified worker generation,
@@ -109,6 +121,30 @@ More than five components retain full recovery scope while the UI keeps its
 bounded preview. Unrelated generations, data-only reuse, missing qualification,
 legacy truncated scope and newer failure occurrences cannot establish recovery.
 Original failure evidence remains in the existing journal after settlement.
+
+Explicit review of a settled historical component preparation is a separate
+outcome from recovery. The existing `updates.failureDisposition` action accepts
+only the exact current occurrence and a user-originated confirmation. The health
+owner offers it from the selected failure and revalidates the retained failed
+preparation, settled copy, unselected candidate, current generation proof and
+absence of pending/unknown operations. It never starts qualification, changes
+retry admission or treats a restored setting or newer app as compatibility proof.
+The current notice clears, while the original `lastFailure`, event history and
+preparation remain intact. The diagnostic receipt says recovery is unverified.
+Only that exact `lastFailure` is excluded from the historical health fallback;
+active groups and later occurrences remain independent. Its receipt stays within
+the existing 20-entry disposition bound while `lastFailure` references it, so
+unrelated review activity cannot resurrect the same notice. No second incident
+store is introduced.
+
+The projection reads only the existing bounded summaries (at most 32 active
+groups and 20 dispositions), and reuses the update owner's installed proof; it
+does not scan the journal, source inventory, chats or installed graph on each
+publication. Focused tests cover unchanged original receipts, public action
+origin and publication, exact-occurrence races, retention/reload, refusal after
+pending/unknown or proof changes, and new failures. Client tests use the same
+owner-issued target and reviewed-event identity rather than matching incidents
+in the browser.
 
 Application storage failures can also recover when a newer release with the
 same known optional features completes staging and verified restart. Capture the

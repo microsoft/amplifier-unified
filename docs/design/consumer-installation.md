@@ -1,0 +1,263 @@
+# Installing Amplifier and retaining an existing installation
+
+Setup installs a complete, selected application payload. The runtime, host,
+included conversation modules and required dependencies arrive together; a
+consumer must not need a package registry connection to assemble them. Provider
+traffic remains necessary for an actual model response. Custom dependencies keep
+their own preparation policy and are not silently replaced by the included Work
+configuration.
+
+Fresh installation and migration are separate acceptance cases. A current
+installation successfully updating itself does not establish either case. Native
+Windows, macOS, Linux and WSL need their own evidence. WSL uses the matching Linux
+payload inside the selected distribution; it never adopts a Windows-native task
+or moves history between operating systems.
+
+## Find the existing owner before changing anything
+
+`consumer_setup_discovery` reads only the current account's canonical generated
+LaunchAgent or systemd service. It validates its command, environment, writable
+roots, launcher/bootstrap and current application selection. Discovery returns an
+opaque witness, not editable source-folder instructions. Preparation repeats that
+discovery and rejects a changed witness. Windows uses its native Task Scheduler,
+private-file and process-identity owners in `windows_consumer_adoption`.
+
+The outcomes are fresh, script, consumer or blocked. A completed consumer
+installation uses its existing updater. Ambiguous/custom registrations, foreign
+roots, changed launchers and unavailable service managers remain visible refusals.
+Neither a plausible folder name nor an executable found on Setup's PATH proves
+ownership. Discovery alone never claims a healthy server or starts one.
+
+The old generated Python entry point and its software prefix are read only as
+installation identity data. Setup never executes that entry point or its Python;
+preparation uses the selected sealed payload, and stopping the old service uses
+its exact generated registration and the service manager. A recognized uv entry
+point or owned software directory may therefore retain `0775` permissions. The
+dedicated entry-point reader still requires a bounded, stable, account-owned
+ordinary file with one link, no special mode bits, and the recognized Python AST
+and same-directory interpreter. The selection binds its bytes, file identity and
+ordinary owned prefix/bin directory identities, so a changed selection is refused.
+The canonical bootstrap package digest also binds the saved application pointer;
+uv's shared metadata-file links remain identity inputs, never executable authority.
+Its metadata inputs use the same bounded, stable, no-follow owned-file reads,
+without changing the canonical digest or allowing shared links for the entry point.
+Adoption uses the same owned software-prefix reader. No software permissions are
+changed. Service records, application pointers, data, workspace and ownership
+folders keep their strict readers; this exception does not apply to them.
+Retirement and rollback compare or restore the saved pointer and registration;
+rollback never starts the old program.
+
+For a recognized Linux script installation, an account-owned `~/.amplifier`
+folder writable by another account is a recoverable permission choice, not an
+ownership failure. Discovery remains read-only and binds the folder's device,
+inode, owner, group and mode to its opaque selection. Setup offers **Make this
+Amplifier folder private and continue**, naming the folder and preserving its
+contents and ownership. Noninteractive use requires both `--adopt-existing` and
+`--make-shared-private`; the public prepare request carries `makeSharedPrivate:
+true`. Ordinary adoption consent alone never authorizes a permission change.
+
+The existing setup journal records that intent before one descriptor-bound
+`0700` mode change. A no-follow traversal validates the unchanged account-owned
+folder and its enclosing directories, then repeats the canonical service,
+launcher and app selection immediately before and after the change. This narrow
+recovery supports ordinary local Linux filesystems only and refuses additional
+ACLs, foreign/ambiguous ownership, special permission bits and writable enclosing
+paths (apart from root-owned sticky traversal). It never walks contents, changes
+ownership, edits an ACL, stops a service or rewrites files. macOS and Windows keep
+their existing rules. Unconfirmed effects remain unknown in the same operation;
+observation never repeats the change or restores broader permissions. Normal
+strict preparation and adoption follow only a confirmed permission change.
+
+For a recognized script installation, software goes into a separate private
+folder. The existing app, shared configuration, session-ownership and workspace
+roots remain in place. Saved chats, native identities, credentials, TLS/sign-in
+identity, origins, ports, component choices, held input and Stop revisions keep
+their original owners. No database restore is used to roll back software.
+
+A script service can be installed before its first worker creates the registered
+session-ownership folder. POSIX Setup retains that absence instead of creating a
+placeholder. Discovery binds the exact generated service path, missing suffix and
+nearest ordinary account-owned, non-writable-by-others ancestor identity. Present
+ownership folders keep their existing strict checks. Preparation additionally
+requires no native or unknown session-store material in the canonical shared
+projects or legacy app sessions. A failed first input's `unified` display record
+and the host capture writer's `context-intelligence/{.unified-append.lock,events.jsonl,metadata.json}`
+remain intact. The host can write those capture files before worker admission,
+also for its own `unified-*` support session; capture metadata's initial `running`
+status is not a worker or ownership receipt. Unknown capture entries still refuse.
+The exceptional check reads names and
+file metadata only, with a limit of 4096 entries; excess or uncertain evidence
+refuses preparation. It never constructs a session store or reads transcript bodies.
+
+The saved adoption snapshot binds this absence. Pause, activation and rollback
+recheck it under the existing stopped-host/repair-lock and worker-lease rules.
+An appearing folder, changed ancestor or native history refuses the old operation.
+Only this proven unused case omits native lease acquisition, which would itself
+create the folder; present roots still acquire every historical chat's normal
+Foundation lease. A later ordinary worker creates the retained ownership path.
+Its new state is preserved, never removed to satisfy an earlier rollback snapshot.
+
+An existing POSIX script installation with local-only HTTP keeps that connection:
+TLS is disabled, no public origins are published, and the configured loopback
+binds must yield an admitted numeric local address through the normal health
+owner. Setup returns `network: {mode: "retained-loopback-http", origin: "http://..."}`
+without CA metadata and opens it without a certificate guide. It does not create
+TLS files, change settings or install trust. This is not a fallback for broken
+HTTPS or remote HTTP. Fresh installations still prepare HTTPS; existing HTTPS and
+native Windows retain their certificate checks.
+
+## Prepare, activate and recover
+
+The shared native/Linux entry is `python -B -I -m
+amplifier_web.consumer_setup --request FILE`. It accepts bounded JSON with
+`schemaVersion: 1` and an explicit action:
+
+* `discover` takes `destination` and returns an opaque `selection`.
+* `prepare` takes that exact selection plus `archive`, `destination`, `delivery`,
+  `revision`, `version`, `target` and optional `startup`/`port`. An existing
+  installation retains its port. Missing destination parents are created privately
+  only after discovery is revalidated.
+* `activate`, `observe`, `start` and `rollback` take the saved
+  `operation: {id, root}`. Returned results retain that correlation.
+
+`consumer-setup-operation.json` records intent before effects. Preparation stages
+and qualifies exact payload bytes, retained conversation runtime compatibility,
+and bounded private rollback evidence. It starts no host. Activation rechecks
+saved work/configuration and original service identity, acquires the existing
+repair/native writer/pointer locks, and replaces only the software binding and
+service registration. An uncertain manager result is observed, never repeated.
+
+Historical chats retain their original canonical workspace/session addresses even
+when a workspace folder has been removed. After revalidating the private saved
+snapshot, migration acquires Foundation's normal leases through `from_identity`
+with the original ownership and shared-home roots. It never recreates a workspace,
+skips a chat's lease or redirects its transfer fence to Setup's temporary home.
+An invalid/redirected address, live lease or transfer fence still refuses the
+change; rollback uses the same rule and never rewrites history.
+
+For a recognized idle script host, the explicit Update action records its pause
+intent and asks the original service's normal stop owner to shut it down. That
+owner fences host admission and preserves durable work. Setup checks the exact
+registration and saved state before the call, then confirms stopped state and
+absence of live worker leases before replacement. Discovery never stops a host.
+New or active work, configuration, Stop or queue changes refuse the old
+preparation. A known pre-effect refusal reports `waiting` and `canActivate: true`;
+Continue rechecks the original operation. An uncertain stop or a process lost
+during preparation/activation/start is unknown, with no automatic replay after
+reopening Setup.
+
+Native Windows Setup performs this pause only after the person accepts Install
+for a recognized script installation. It uses the original Task Scheduler XML
+and private runner identity with the existing normal stop owner, then repeats
+discovery and acquires the stopped host's normal repair and ownership locks.
+Its initial database snapshot runs while that host is still writing: dedicated
+metadata handles retain the privately checked SQLite, WAL and shared-memory
+files without denying those writes, while refusing file or ancestor replacement.
+A read-only SQLite transaction owns the consistent view of saved work. The
+generic private-file byte reader keeps its stricter sharing rule; the installer
+does not copy the history database or stop the host to make discovery succeed.
+These checks are not an atomic idle fence: work or intent that changes during
+shutdown refuses replacement. An early phase in the existing
+`consumer-adoption-operation.json` records the stop before its effect. Setup
+retains that program folder on failure, and reopening it observes the same
+operation before offering recovery. A failure with a retained pause/adoption
+operation says Amplifier may be paused and points to recovery; it must not claim
+that nothing changed. Recovery releases an early pause only after
+the unchanged original is confirmed stopped; it never repeats stop or starts
+either host. Installation leaves the host stopped until the person chooses Start.
+
+The native Setup parent delegates replacement of only `consumer-install.json`
+to that canonical adoption child. It validates and releases that exact private
+file's immutable handle for the child's compare-and-replace and rollback, then
+opens and validates the current named private file before continuing. Directory,
+executable and archive pins stay held; no retained handle gains DELETE sharing.
+A missing, linked or untrusted replacement leaves the parent unusable for further
+effects. If the child fails and revalidation also fails, both errors are retained.
+The recovery window separately validates and pins its existing private log for
+append, uses distinct private child diagnostics, and allows the already-validated
+root's ordinary entry writes only for the explicitly chosen rollback. Its
+directory pin still refuses replacement or deletion of the root itself.
+
+An omitted startup choice during migration preserves the discovery observation:
+an already stopped host stays stopped. A successful no-start migration is
+`installed`, not `ready`. Setup can offer **Start Amplifier** as a separate explicit
+action through the verified installed launcher's ordinary service owner. Passive
+discovery and progress checks never start it. Existing service registration and
+environment are preserved on Start rather than rebuilt from Setup's PATH.
+
+Ready requires the installed owner's authenticated health and matching identity;
+service registration or an HTTP response alone is insufficient. Browser trust and
+an actual model response are separate checks. Rollback preserves later work and
+restores only exact unchanged old bindings while stopped. It never restores an old
+database or starts either version implicitly.
+
+Before native browser-trust consent, `local-browser-trust` takes the verified
+installed `root` and `home`, exact `origin`, and uppercase colon-separated
+SHA-256 DER fingerprints (`caFingerprint` and `leafFingerprint`). This read-only setup
+action observes through the verified installed launcher and checks the same
+ready, authenticated service, saved consumer identity, certificate/key validity,
+and critical CA name constraints restricted to localhost, its own stable name,
+and the two loopback addresses. It repeats the material and binding reads around
+that observation. A successful response binds the same root, home, origin and
+fingerprints, plus the saved installation UUID, stable name, port and
+`trust: "not_requested"`. Recognized failures also carry `action:
+"local-browser-trust"`, `ok: false` and `trust: "not_requested"`, with a nonzero
+command exit; an unknown action or absent module cannot pass packaging admission.
+The native client still owns consent, trust-store changes,
+browser verification and recovery. This action never accepts a remote connection
+offer, starts a host, regenerates TLS or changes trust.
+
+## Acceptance and independent publication
+
+Each platform records the exact application/producer revisions and original
+payload hashes. Required journeys are a fresh install and a real prior public
+script install followed by Setup, with a retained synthetic chat, held input,
+Stop/configuration/TLS checks, a successful explicit model turn and the normal
+update path. A fixture-shaped old folder is not evidence of script migration.
+Actual installer UI and real-provider checks remain distinct from synthetic
+native fixtures. Preserve failed attempts and cleanup outcomes.
+
+A Windows Setup compiler correction can use `consumer-windows-setup.yml` with
+the exact successful original host run, attempt, producer source and transport
+digest. It verifies that original package, then uses `build-packaged` to compile
+only the command and Setup around the unchanged archive. The new Setup has its
+own compiler-source receipt and fresh Defender scan; the original host, frozen
+dependencies, graph and worker evidence remain unchanged. Select that separate
+run as `hosts[].setup` alongside the original `hosts[].host` in the maintained
+release handoff. Their sources may differ; the application revision and runtime
+ZIP/manifest must not. This does not create another application version or
+qualify actual installation. Publish Setup and readiness only after the affected
+real installation journey passes. Already staged runtime assets must match;
+the publisher never replaces them.
+
+The manual `consumer-windows-acceptance.yml` sealed-worker-only route diagnoses
+an original package-only worker failure without rebuilding its payload. This is
+a narrow adaptation of that retained-artifact workflow at `dc714c470`; unrelated
+older installation and scan-refresh modes are not imported. The caller pins the
+run, attempt, source and transport digest. Admission requires the original seal
+to have passed, exactly the isolated worker step to have failed, installed cases
+to have stayed skipped, and owned processes/firewall rules to have settled.
+Canonical graph, archive, compiler-source and Defender verification still run.
+The new result names the unchanged bytes and leaves the original failure intact;
+it is neither public installer acceptance nor a successful original producer.
+
+Only this synthetic child opts into bounded output diagnostics. Records contain
+stream lengths/digests, known source traceback frames, builtin exception classes
+and numeric error codes. Raw output, paths outside known source, exception prose,
+locals and environment values are not retained. Other private fixture commands
+keep their existing output policy. Process containment and firewall cleanup are
+unchanged even when the child fails before writing its first-chat result.
+
+For an explicitly authorized accelerated release, the publisher records any
+narrower delivery scope, reused unchanged evidence and the owner of deferred
+journeys. For example, a repair may ship after actual install-over acceptance
+while a separate fresh-device check continues. Availability must name that limit;
+it never turns an unrun fresh install, managed-device test or older-version
+migration into a pass. Follow the [parallel release steps](../validation/release-qualification.md#publish-platforms-in-parallel).
+
+Publish each qualified platform independently under the ordinary
+[delivery policy](../architecture/consumer-runtime.md#publish-platforms-independently).
+The public package, platform payload, installer UI, installed update and model
+proofs have separate receipts. Complete sealed graph qualification covers included
+Work modules; missing rows are not accepted as tests. Do not relabel published
+assets or make another platform's readiness an incidental publication gate.

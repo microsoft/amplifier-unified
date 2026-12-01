@@ -28,6 +28,18 @@ also keep the ordinary runtime owner. Provider model settings alone do not requi
 another dependency environment. Optional features come from the selected payload's
 declaration and use the current public feature names.
 
+Before the first independent component generation, update inventory recognizes
+the verified serving payload as the included profiles' existing environment.
+It uses the same profile/configuration eligibility as chat admission and the
+installation-bound, cached payload reader; a manifest's presence or the legacy
+setup health record alone is insufficient. Captured source commits remain
+ordinary branch-check inputs, so a newer commit is still an update. Unknown
+extensions, missing declared packages/sources and selected component generations
+keep their existing preparation rules. Inventory neither rewrites prior failure
+evidence nor authorizes preparation, and source admission still verifies bytes
+when a chat loads them. Cold payload verification runs outside the host event
+loop; repeated inventory reads reuse the existing bounded verification cache.
+
 [`consumer_updates`](../../amplifier_web/consumer_updates.py) qualifies a candidate's
 installed package, worker imports and exact component graph. Staging publishes no
 active pointer. [`application_generations`](../../amplifier_web/application_generations.py)
@@ -65,8 +77,10 @@ and credentials are never replaced. A missing/unready retained worker refuses th
 handoff; it does not clear a component generation to select the default Work graph.
 Original program files and task/receipt bytes remain for failure recovery. Recovery
 requires the exact original Setup selection and a stopped matching task, and does
-not automatically retry the upgrade or start a chat. Arbitrary uv installations
-are outside this Setup handoff contract.
+not automatically retry the upgrade or start a chat. Recognized script-installed
+services use the separate [same-system adoption path](../design/consumer-installation.md),
+which retains their external data roots and validates the original service owner.
+Arbitrary unbound uv folders are not installation discovery inputs.
 
 Release acceptance must include an actual native legacy Setup installation with a
 retained component generation/custom source choice, offline startup after handoff,
@@ -100,6 +114,31 @@ run selections have the same three identity fields. The update handoff consumes
 only successful allowlisted original artifacts; it does not build or sign anything.
 The Mac `signedHost` is from `signed-host-candidate.yml`, not a fresh setup producer.
 
+Windows producers default to `windows_installed_acceptance: true`. Selecting
+`false` separates packaging from the later scheduled-host and classic-installation
+checks. The producer still requires the complete graph/import probe, exact compiler
+and Setup bytes, clean Defender scan, and an actual Work worker under the existing
+per-payload firewall rules. That worker uses synthetic loopback inference; its owned
+processes must settle and its firewall rules must be removed before success. The
+artifact records installed acceptance as not requested. It does not claim installed,
+GUI or live-provider acceptance, and the handoff still refuses a failed original run.
+Later installation checks reuse the unchanged artifact; they do not rebuild it.
+
+To deliver a Mac installer as well, add an optional `setup` to that host row:
+`{"runId":"…","source":"<Mac commit>","attempt":1,"composerSource":"<Unified commit>"}`.
+It selects a successful original `host-setup-candidate.yml` run, or its
+`full-candidate.yml` wrapper, and the `amplifier-unified-host-setup-<target>` artifact.
+The same publisher includes its unchanged versioned Setup ZIP and DMG with the
+original candidate and notary records. It checks the native/composer identities
+and the exact signed runtime inside the ZIP. Recovery-only packages cannot serve
+as Setup. Omitting `setup` preserves runtime-only delivery for existing installs.
+
+Apple submission hashes precede stapling; they are retained as submission proof,
+while the successful producer's candidate record binds the final ZIP/DMG bytes.
+The producer's `nativeInstallerInteractionTested` scope stays explicit in the
+delivery record. A signed package is not evidence of a fresh or existing-home GUI
+installation; the installation owner supplies that acceptance separately.
+
 Preparation reuses the exact original wheel, source archive and host-resolution
 files; it installs and verifies those recorded host dependencies without refreshing
 them. These same recorded selections constrain shared dependencies in the runtime
@@ -110,6 +149,24 @@ adds the signed original payload and its finite input/signing evidence. The norm
 publisher revalidates that handoff and appends native hashes after recreating the
 package checksum base, before any tag or publication mutation. The existing Windows
 consumer path and previous-updater package checks remain in the same workflow.
+
+The maintained native builder also qualifies the complete installed graph. It
+compares the private interpreter's package/import probe and observed identities
+with the final resolver lock, materializer wheel receipts and sealed wheel
+inventory, including every Work-only module. This is independent of the smaller
+ordinary host and runtime test environments. Shared Git commits must still agree;
+absent rows and editable runtime rows without Git identity are recorded as such,
+not counted as tests of those commits. The publisher retains and rechecks the
+original lock, materialization record, wheel receipts and manifest. Native install,
+offline first chat and real-provider acceptance remain separate results. Earlier
+omission exceptions retain their original scope; they are not upgraded to passes.
+
+For Mac, the signed producer supplies its own final `candidate.json` and locked
+materialized inputs. The handoff qualifies that signed payload and retains its
+probe, manifest and inputs. Its complete package versions and source pins must
+match the unsigned candidate; rebuilt Git/source wheels need not have identical
+bytes across the two producers. Within each producer the wheel hashes remain
+exact, and publication rechecks the final signed manifest against its own probe.
 
 A published update is not proof that an existing Mac has adopted it. Installed
 acceptance still uses the retained bootstrap and ordinary safe update owner, then
@@ -155,7 +212,11 @@ independent publication; a note saying that a bridge was released is insufficien
 After that bridge is public, a later source may enable
 `tool.amplifier.release.independent_platforms = true`. Its `native_targets` declare
 the supported delivery targets; they no longer require every platform to be ready
-at the same time. Publish the original application wheel and source archive once,
+at the same time. Later releases may add targets beyond the bridge's original
+set. The bridge keeps its own nonempty supported target set, immutable source and
+original assets; new targets use their independently qualified delivery records
+and advertisements without rewriting that bridge or requiring a new complete one.
+Publish the original application wheel and source archive once,
 with their immutable checksums and `application-delivery.json`. Independent
 releases remain `latest=false`, preserving the complete bridge for old updaters.
 Ordinary package installations use the qualified application delivery. Complete
@@ -180,19 +241,38 @@ completed upload can be reused without overwriting it. The older online Windows
 preview installer must not occupy the complete installer's asset name.
 
 After verifying the published application or platform, the same publisher appends
-its unique availability advertisement to the complete bridge release. Existing
-bridge assets and checksums remain unchanged. Advertisements identify immutable
+its unique availability advertisement to the complete bridge release. The
+bridge's original assets and checksums remain unchanged. Advertisements identify immutable
 version-release records; they do not supply installation authority or replace the
 original package checks. A target uploaded without its advertisement is not yet
 discoverable. Retry inspects and reuses identical bytes without replacing them.
 
+An advertisement is a discovery entry, not a record. A reader selects only the
+highest advertised version for its own target, so the publisher removes
+superseded advertisements after it confirms the new one. An automatic check can
+reuse a saved listing for its whole check interval, 24 hours at most, and then
+downloads the entry that the listing names. A missing entry would fail every
+automatic check until that listing expires. So a replaced entry stays for 48
+hours after the first upload of a newer version of its target: the longest
+interval and an equal margin. The publisher measures this with the upload times
+that GitHub lists, and a target with an entry that has no usable time keeps
+everything. A change that allows a longer check interval must lengthen this
+retention too. The publisher also keeps the newest 20 versions of each target,
+also for a target whose newest version is old. It never removes an original
+bridge asset or a file of a version release: the delivery records there stay
+the immutable evidence. A removal that fails leaves a harmless extra entry; the
+publisher reports it, and the next publication tries again.
+
 Discovery pages only these bridge assets, within a fixed metadata budget, and
 checks the advertised asset inventory as well as each readiness record. It does
-not depend on the ordering of GitHub's historical release list. A missing target
+not restrict later targets to the bridge's original coverage or depend on the
+ordering of GitHub's historical release list. A missing target
 remains pending. A ready different platform
 does not make this installation eligible, and an older candidate cannot downgrade
 the installed version. If discovery cannot establish a result within its bounded
 window, it reports an incomplete check rather than claiming the installation is
-current. Publication checks catalogue capacity before adding an advertisement;
-renew the complete bridge before that budget is exhausted. Source acceptance,
+current. Publication checks catalogue capacity before adding an advertisement.
+Removing superseded advertisements keeps the catalogue far below that budget.
+If it fills anyway, publication stops before any effect; renew the complete
+bridge then. Source acceptance,
 platform publication and actual installed adoption remain separate evidence.

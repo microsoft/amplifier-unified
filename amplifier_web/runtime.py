@@ -610,12 +610,9 @@ class RuntimeManager:
         selected = cached[1]
         if session is not None:
             from .host.config import read_config
-            from .host.bundle_paths import canonical_bundle_reference, local_bundle_path
             config = read_config(session['workspace'], home=home,
                                  session_id=session.get('runtimeSessionId') or session['id'])
-            reference = canonical_bundle_reference(config, session.get('bundle') or config.active_bundle)
-            if (reference not in selected.profiles or local_bundle_path(config, reference) is not None
-                    or session.get('bundleReplacement') is not None):
+            if session.get('bundleReplacement') is not None:
                 return None
             runtime_id = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
             from .session_files import validate_id
@@ -631,28 +628,15 @@ class RuntimeManager:
             # A normal AI connection can carry its authored provider source.
             # Use the bundled interpreter when each such source is explicitly
             # captured in this release; unknown sources keep extension setup.
-            from .runtime_profiles import module_source_references
-            if config.settings.get('bundle', {}).get('added'):
+            from .consumer_runtime import configuration_references
+            references = configuration_references(selected, config,
+                [session.get('bundle') or config.active_bundle], edited=edited)
+            if references is None:
                 return None
-            references = list(module_source_references(config.settings.get('config', {})))
-            references.extend(module_source_references(edited))
-            for rows in config.settings.get('sources', {}).values():
-                if not isinstance(rows, dict):
-                    return None
-                references.extend(rows.values())
-            if references:
-                from .consumer_runtime import source_identity
-                included = {row['uri'] for row in selected.sources}
-                for reference in references:
-                    try:
-                        identity, _ = source_identity(reference)
-                    except ValueError:
-                        return None
-                    if identity not in included:
-                        return None
-                    # Corruption of an included source is an error, not a reason
-                    # to resolve a fresh copy or quietly contact a package index.
-                    selected.admit(reference, base_path=config.workspace)
+            for reference in references:
+                # Corruption of an included source is an error, not a reason
+                # to resolve a fresh copy or quietly contact a package index.
+                selected.admit(reference, base_path=config.workspace)
         return selected
 
     def _command(self, release=_CURRENT_GENERATION, *, home=None, packaged=_CURRENT_GENERATION):

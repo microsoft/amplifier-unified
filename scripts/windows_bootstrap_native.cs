@@ -163,11 +163,16 @@ namespace UnifiedBootstrap {
             }
             throw new IOException("Artifact redirect limit.");
         }
-        static void Extract(string archive, string destination, int entryLimit=4096, long expandedLimit=536870912) {
-            Storage.CreateDirectory(destination);
-            long expanded=0; var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        static void Extract(string archive, string destination, int entryLimit=4096, long expandedLimit=536870912,
+                            bool completeHost=false) {
+            long expanded=0; int files=0;
+            var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var directories=new HashSet<string>(StringComparer.OrdinalIgnoreCase) { destination };
             using(var zip=ZipFile.OpenRead(archive)) {
                 Need(zip.Entries.Count<=entryLimit,"Archive entry limit.");
+                // Inspect the complete archive before creating its destination.
+                // An archive usually omits directory entries, so count all unique
+                // parents too; each is a native pin that stays until setup ends.
                 foreach(var entry in zip.Entries) {
                     var name=entry.FullName.Replace('/','\\');
                     Need(!String.IsNullOrEmpty(name) && !Path.IsPathRooted(name) && !name.Contains(":") &&
@@ -177,8 +182,26 @@ namespace UnifiedBootstrap {
                     Need(type==0 || type==0x8000 || type==0x4000,"Archive special-file refusal.");
                     var target=Path.GetFullPath(Path.Combine(destination,name));
                     Need(target.StartsWith(destination+"\\",StringComparison.OrdinalIgnoreCase),"Archive escaped its root.");
+                    bool directory=name.EndsWith("\\",StringComparison.Ordinal);
+                    string parent=directory?target.TrimEnd('\\'):Path.GetDirectoryName(target);
+                    while(!String.Equals(parent,destination,StringComparison.OrdinalIgnoreCase)) {
+                        Need(parent.StartsWith(destination+"\\",StringComparison.OrdinalIgnoreCase),"Archive escaped its root.");
+                        directories.Add(parent);
+                        Need(directories.Count<=InstallStorage.MaxArchiveDirectories,"Archive directory limit.");
+                        parent=Path.GetDirectoryName(parent);
+                    }
+                    if(!directory) {
+                        files=checked(files+1);
+                        Need(files<=InstallStorage.MaxArchiveFiles,"Archive file limit.");
+                        expanded=checked(expanded+entry.Length); Need(expanded<=expandedLimit,"Expanded archive limit.");
+                    }
+                }
+                if(completeHost) Storage.ReserveArchive(files,directories.Count);
+                Storage.CreateDirectory(destination);
+                foreach(var entry in zip.Entries) {
+                    var name=entry.FullName.Replace('/','\\');
+                    var target=Path.GetFullPath(Path.Combine(destination,name));
                     if(name.EndsWith("\\",StringComparison.Ordinal)) { Storage.EnsureDirectory(target.TrimEnd('\\')); continue; }
-                    expanded=checked(expanded+entry.Length); Need(expanded<=expandedLimit,"Expanded archive limit.");
                     Storage.EnsureDirectory(Path.GetDirectoryName(target));
                     using(var input=entry.Open()) using(var output=Storage.CreateFile(target)) {
                         CopyBounded(input,output,entry.Length); Need(output.Length==entry.Length,"Truncated archive entry."); output.Flush(true);
@@ -349,6 +372,11 @@ namespace UnifiedBootstrap {
             // is setup's own earlier attempt, or an empty folder: the app never ran
             // from it, so it holds no chats or settings. "damaged" has setup's first
             // marker and app data, but no completion record: it is never removed.
+            if(File.Exists(Path.Combine(root,"consumer-adoption-operation.json"))) {
+                // A partial cutover can own the existing task. Its program and
+                // rollback evidence are never unfinished-install cleanup.
+                return File.Exists(Path.Combine(root,Complete))?"installed":"adoption-pending";
+            }
             if(File.Exists(Path.Combine(root,Complete))) return "installed";
             bool used=new[]{"app","shared","ownership","capture","import","workspace",SourceStore,EarlierSourceStore}.Any(name=>{
                 string folder=Path.Combine(root,name);
@@ -365,6 +393,9 @@ namespace UnifiedBootstrap {
             using(Existing(root)) {
                 Need(Marked(root)=="unfinished","The folder is not an unfinished setup attempt.");
                 string saved=SaveDiagnostics(root); if(saved!=null) Diagnostics=saved;
+                if(saved==null && (File.Exists(Path.Combine(root,"install.log")) ||
+                        Directory.GetFiles(root,"child-*").Length!=0))
+                    throw new IOException("Setup diagnostics could not be preserved.");
                 RemoveContents("\\\\?\\"+Path.GetFullPath(root),Started);
             }
             Directory.Delete(root,false);  // Empty now. A link here would go as a link.
@@ -439,6 +470,16 @@ namespace UnifiedBootstrap {
                     "Use a Windows account whose profile folder is on a local disk and has an ordinary name.");
             }
             state=RootState(root);
+            string existingProgram=null;
+            string existingTask=state=="installed"?"absent":SignInTask(out existingProgram);
+            if(state=="foreign" && existingTask=="present") {
+                // Program bytes get a separate bounded root. The Python owner
+                // later authenticates the entire old task and preserves its roots.
+                root=Path.Combine(parent,"AmplifierApp");
+                Need(root.Length<=MaxRootLength,"The packaged program folder is too long.");
+                state=RootState(root);
+            }
+            if(state=="adoption-pending") return root;
             if(state!="installed" && new DriveInfo(Path.GetPathRoot(root)).AvailableFreeSpace<4L*1024*1024*1024) throw new SetupStop(
                 "The disk "+Path.GetPathRoot(root)+" has less than 4 GB of free space. Amplifier needs that space for its files.",
                 "Make at least 4 GB of disk space free. Then run setup again.");
@@ -450,7 +491,8 @@ namespace UnifiedBootstrap {
                 "The folder "+root+" holds an Amplifier installation, but its setup record is incomplete. Setup does not remove it, because it can hold your chats and settings.",
                 "Move or rename that folder. Then run setup again.");
             string program=null;
-            string task=state=="installed"?"absent":SignInTask(out program);
+            string task=state=="installed"?"absent":existingTask;
+            program=existingProgram;
             if(task=="unavailable") throw new SetupStop(
                 "Setup cannot read Windows Task Scheduler. Amplifier uses it to start when you sign in.",
                 "Restart Windows. Then run setup again.");
@@ -463,17 +505,11 @@ namespace UnifiedBootstrap {
                     ", press the Delete key and confirm. Then run setup again.");
             }
             if(task=="present") {
-                string earlier=Directory.GetDirectories(parent,"amplifier-install-*")
-                    .FirstOrDefault(path=>File.Exists(Path.Combine(path,"consumer-install.json")));
-                if(earlier!=null) throw new SetupStop(
-                    "An earlier Amplifier installation is on this PC, in the folder "+earlier+". Windows can start only one Amplifier for your account.",
-                    "Remove the earlier installation first: open Windows Settings, then Apps, then Installed apps. Find Amplifier Unified and select Uninstall. "+
-                    "Then run this setup file again. The new installation uses a short folder path, which Windows needs for chats. "+
-                    "The earlier folder stays on this PC; the new installation does not read its chats.");
-                throw new SetupStop(
-                    "Another Amplifier installation already starts when you sign in to this Windows account. Windows can start only one Amplifier for your account."+
-                    (program==null?"":" It starts from this program: "+program),
-                    "Remove that installation first. Then run this setup file again.");
+                var plan=ConsumerSelection(NativePins.ConsumerPlan);
+                if(Text(plan,"kind")!="windows-consumer-packaged") throw new SetupStop(
+                    "This setup cannot preserve the existing installation.",
+                    "Download the current Amplifier setup file and run it again.");
+                state=state=="unfinished"?"adopt-unfinished":"adopt";
             }
             return root;
         }
@@ -507,25 +543,74 @@ namespace UnifiedBootstrap {
                     "Check that this PC is connected to the internet. Then run setup again. If your organization filters downloads, github.com and pypi.org must be reachable."}
                 : new[]{"Setup could not finish this step: "+stage+".","Run setup again."};
         }
+        internal static Dictionary<string,object> FailureSummary(Exception error, string stage) {
+            // Only source-owned reason codes, a bounded stage and the exception's
+            // type/number. Raw messages, inner errors, paths and network/child
+            // output can contain credentials and never enter this record.
+            string reason="unclassified";
+            switch(error.Message) {
+                case "Bootstrap pin budget exceeded.": reason="pin-capacity"; break;
+                case "Bootstrap archive pin reservation refused.": reason="archive-pin-reservation"; break;
+                case "Archive entry limit.": reason="archive-entry-limit"; break;
+                case "Archive file limit.": reason="archive-file-limit"; break;
+                case "Archive directory limit.": reason="archive-directory-limit"; break;
+                case "Expanded archive limit.": reason="archive-expanded-limit"; break;
+                case "Unsafe/duplicate archive entry.": reason="archive-member"; break;
+                case "Archive special-file refusal.": reason="archive-file-type"; break;
+                case "Archive escaped its root.": reason="archive-path"; break;
+                case "Truncated archive entry.": reason="archive-truncated"; break;
+                case "Artifact SHA-256 mismatch.": reason="artifact-digest"; break;
+                case "Complete host size differs.": reason="artifact-size"; break;
+            }
+            string type=error.GetType().FullName;
+            if(type==null || type.Length>160 || !Regex.IsMatch(type,"\\A[A-Za-z0-9._+]+\\z")) type="Exception";
+            if(stage==null || stage.Length>120 || !Regex.IsMatch(stage,"\\A[A-Za-z0-9 ()-]+\\z")) stage="unknown";
+            return new Dictionary<string,object>{{"schema",1},{"stage",stage},{"type",type},
+                {"hresult",error.HResult},{"reason",reason}};
+        }
+        internal static bool RecordFailure(string root, Exception error) {
+            // InstallConsumer's outer catch runs after its using block disposed
+            // Storage. Reopen with the same private owner; never use that disposed
+            // instance or let a logging failure replace the original exception.
+            try {
+                using(var owned=Existing(root)) {
+                    string log=Path.Combine(root,"install.log");
+                    if(!File.Exists(log)) using(var empty=owned.CreateFile(log)) empty.Flush(true);
+                    owned.HoldFile(log,true);
+                    byte[] bytes=Utf8.GetBytes(Json.Serialize(FailureSummary(error,FailedStage??Stage))+"\r\n");
+                    if(new FileInfo(log).Length+bytes.Length>1048576) return false;
+                    using(var output=owned.OpenAppend(log)) { output.Write(bytes,0,bytes.Length); output.Flush(true); }
+                    Diagnostics=log;
+                    return true;
+                }
+            } catch(Exception) { return false; }
+        }
         internal static string SaveDiagnostics(string root) {
             // The unfinished folder is removed. Keep its small private records for
             // support in a new private folder of the same kind, created exclusively
-            // in the person's own temporary folder. Their text is never shown.
+            // beside it under the already-validated parent. A managed account's
+            // unrelated Temp permissions must not discard the original failure.
             try {
-                var files=Directory.GetFiles(root,"install.log").Concat(Directory.GetFiles(root,"child-*")).Take(32).ToArray();
+                var files=Directory.GetFiles(root,"install.log").Concat(Directory.GetFiles(root,"child-*")).Take(33).ToArray();
                 if(files.Length==0) return null;
-                string parent=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Temp");
+                Need(files.Length<=32,"Setup diagnostic file limit.");
+                string parent=Path.GetDirectoryName(root);
                 string name="AmplifierSetupLog-"+DateTime.Now.ToString("yyyyMMdd-HHmmss",CultureInfo.InvariantCulture)+
                     "-"+Guid.NewGuid().ToString("N").Substring(0,6);
-                using(var storage=new InstallStorage(parent,name)) {
+                using(var source=Existing(root)) {
                     foreach(string file in files) {
-                        if(new FileInfo(file).Length>1048576) continue;
-                        using(var input=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite))
-                        using(var output=storage.CreateFile(Path.Combine(storage.Root,Path.GetFileName(file)))) {
-                            CopyBounded(input,output,1048576); output.Flush(true);
-                        }
+                        source.HoldFile(file,false);
+                        Need(new FileInfo(file).Length<=1048576,"Setup diagnostic size limit.");
                     }
-                    return storage.Root;
+                    using(var storage=new InstallStorage(parent,name)) {
+                        foreach(string file in files) {
+                            using(var input=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read))
+                            using(var output=storage.CreateFile(Path.Combine(storage.Root,Path.GetFileName(file)))) {
+                                CopyBounded(input,output,1048576); output.Flush(true);
+                            }
+                        }
+                        return storage.Root;
+                    }
                 }
             } catch(Exception) { return null; }
         }
@@ -630,8 +715,9 @@ namespace UnifiedBootstrap {
             string name=packaged?"host.zip":"amplifier_unified-"+version+"-py3-none-any.whl";
             string python=null,shortcut=null;
             bool created=false;
+            bool adopting=state=="adopt" || state=="adopt-unfinished";
             try {
-            if(state=="unfinished") {
+            if(state=="unfinished" || state=="adopt-unfinished") {
                 Stage="Removing an unfinished earlier setup";
                 try { RemoveUnfinished(root); Aftermath="Setup removed the files of an earlier unfinished attempt."; }
                 catch(Exception) {
@@ -642,7 +728,7 @@ namespace UnifiedBootstrap {
                 }
             }
             Stage="Preparing the Amplifier folder";
-            using(Storage=new InstallStorage(Path.GetDirectoryName(root),RootName)) {
+            using(Storage=new InstallStorage(Path.GetDirectoryName(root),Path.GetFileName(root))) {
                 created=true;
                 Need(String.Equals(Storage.Root,root,StringComparison.OrdinalIgnoreCase),"Installation folder differs.");
                 // The first file marks this folder as setup's own unfinished work.
@@ -676,7 +762,7 @@ namespace UnifiedBootstrap {
                     CheckHash(archive,Text(artifact,"sha256"));
                     Need((plan["bytes"] is int || plan["bytes"] is long) &&
                         new FileInfo(archive).Length==Convert.ToInt64(plan["bytes"]),"Complete host size differs.");
-                    Extract(archive,Path.Combine(root,"host"),200001,8589934592L);
+                    Extract(archive,Path.Combine(root,"host"),200001,8589934592L,true);
                     CheckHash(Path.Combine(root,"host","bundle.json"),Text(artifact,"manifestSha256"));
                     basePython=Path.Combine(root,"host","python","python.exe");
                     Storage.EnsureDirectory(Path.Combine(root,"bin"));
@@ -721,6 +807,10 @@ namespace UnifiedBootstrap {
                 Stage="Checking the installation";
                 Child(python,new[]{"-I","-B","-m","amplifier_web.windows_consumer","--root",root,"--audit"},env);
                 if(!packaged) Child(uv,new[]{"pip","check","--python",python},env);
+                if(adopting) {
+                    Stage="Pausing Amplifier and keeping your chats and settings";
+                    AdoptExisting(python,root,env);
+                }
                 // The checked installation is usable from here. After its first
                 // start it holds the person's chats and settings: a later setup
                 // run opens this folder and never removes it.
@@ -734,15 +824,23 @@ namespace UnifiedBootstrap {
                 ConsumerShortcut(python,root,"Remove Amplifier sign-in host"," --uninstall");
                 Storage.Validate();
             }
-            } catch(Exception) {
+            } catch(Exception error) {
                 // Storage has released its pins. One fixed folder means that an
                 // unfinished attempt must not block the next one: remove what this
                 // run created, unless it already is a usable installation.
                 FailedStage=Stage;
-                if(created && !Installed) {
+                bool recorded=!created || RecordFailure(root,error);
+                if(created && !Installed && !File.Exists(Path.Combine(root,"consumer-adoption-operation.json"))) {
                     Stage="Removing the unfinished files";
-                    try { RemoveUnfinished(root); Aftermath="Setup removed the files of this unfinished attempt."; }
+                    try {
+                        Need(recorded,"Setup failure details could not be saved.");
+                        RemoveUnfinished(root); Aftermath="Setup removed the files of this unfinished attempt.";
+                    }
                     catch(Exception) { Aftermath="Unfinished files remain in "+root+"."; }
+                }
+                else if(!Installed && File.Exists(Path.Combine(root,"consumer-adoption-operation.json"))) {
+                    Aftermath="Amplifier may now be paused. Setup kept your existing chats and settings in their original folders, "+
+                        "and kept the setup records. Reopen Setup and choose recovery before trying to install again.";
                 }
                 throw;
             }
@@ -752,8 +850,10 @@ namespace UnifiedBootstrap {
             // A finished installation must not keep the mark of unfinished work:
             // if its completion record were ever lost, setup must not remove it.
             try {File.Delete(Path.Combine(root,Started));} catch(IOException) {} catch(UnauthorizedAccessException) {}
-            Stage="Starting Amplifier";
-            Process.Start(AppStart(root));
+            if(!adopting) {
+                Stage="Starting Amplifier";
+                Process.Start(AppStart(root));
+            }
             return shortcut;
         }
         static DialogResult Say(string text, MessageBoxButtons buttons, MessageBoxIcon icon) {
@@ -1018,7 +1118,7 @@ namespace UnifiedBootstrap {
                     Storage.HoldFile(archive,false);
                     CheckHash(archive,Text(delivery,"sha256"));
                     Need(new FileInfo(archive).Length==Convert.ToInt64(plan["bytes"]),"Complete host size differs.");
-                    Extract(archive,host,200001,8589934592L);
+                    Extract(archive,host,200001,8589934592L,true);
                 } else Storage.EnsureDirectory(host);
                 string manifest=Path.Combine(host,"bundle.json");
                 Storage.HoldFile(manifest,false);
@@ -1067,7 +1167,7 @@ namespace UnifiedBootstrap {
                 form.Shown+=async(sender,e)=>{
                     timer.Start();
                     try {await Task.Run(()=>UpgradeConsumer(root));result=0;}
-                    catch(Exception error) {ShowStop(error);}
+                    catch(Exception error) {FailedStage=Stage;RecordFailure(root,error);ShowStop(error);}
                     finally {settled=true;timer.Stop();form.Close();}
                 };
                 Application.Run(form);timer.Dispose();
@@ -1183,6 +1283,7 @@ namespace UnifiedBootstrap {
                 string root,state;
                 try { root=Precheck(out state); }
                 catch(Exception error) { ShowStop(error); return 1; }
+                if(state=="adoption-pending") return AdoptionRecoveryWindow(root);
                 if(state=="installed") {
                     try {return OffersPackagedUpgrade(root)?UpgradeWindow(root):OpenInstalled(root);}
                     catch(Exception error) {ShowStop(error);return 1;}
@@ -1190,8 +1291,74 @@ namespace UnifiedBootstrap {
                 return InstallWindow(root,state);
             }
         }
+        internal static Dictionary<string,object> AdoptExisting(string python, string root,
+                Dictionary<string,string> environment) {
+            // The canonical child compares and atomically replaces this receipt
+            // under its adoption locks. Its parent must not pin the old file
+            // against that replacement or the child's exact rollback.
+            var replacement=Storage.ReplaceableFile(Path.Combine(root,"consumer-install.json"));
+            Exception childFailure=null;
+            try {
+                var adopted=Json.Deserialize<Dictionary<string,object>>(Child(python,new[]{"-I","-B","-m",
+                    "amplifier_web.windows_consumer_adoption","--root",root,"--adopt"},environment));
+                Need(adopted!=null && adopted.ContainsKey("committed") && adopted["committed"] is bool &&
+                    (bool)adopted["committed"],"The existing installation was not adopted.");
+                return adopted;
+            } catch(Exception error) { childFailure=error; throw; }
+            finally {
+                try { replacement.Dispose(); }
+                catch(Exception pinFailure) {
+                    if(childFailure!=null) throw new AggregateException(
+                        "Adoption failed and its private receipt could not be revalidated.",childFailure,pinFailure);
+                    throw;
+                }
+            }
+        }
+        internal static void PrepareAdoptionRecovery(string root) {
+            LogPath=Path.Combine(root,"install.log");
+            // This context did not create the original log. Validate and pin the
+            // existing private object explicitly before Child appends its result.
+            Storage.HoldFile(LogPath,true);
+            ChildPrefix="recovery-"+Guid.NewGuid().ToString("N")+"-";
+            ChildSequence=0;
+        }
+        static int AdoptionRecoveryWindow(string root) {
+            try {
+                string recovered;
+                using(Storage=Existing(root)) {
+                    PrepareAdoptionRecovery(root);
+                    var env=EnvironmentFor(Path.Combine(root,"uv","uv.exe"),Path.Combine(root,"git","cmd","git.exe"));
+                    Stage="Checking the earlier setup";
+                    var progress=Json.Deserialize<Dictionary<string,object>>(
+                        Child(Path.Combine(root,"host","python","python.exe"),new[]{"-B","-I","-m",
+                            "amplifier_web.windows_consumer_adoption","--root",root,"--observe"},env));
+                    var operation=(Dictionary<string,object>)progress["operation"];
+                    Storage.Validate();
+                    if(Say(Convert.ToString(progress["message"])+"\n\n"+
+                        "Select Yes to recover the earlier installation. It will stay stopped. Select No to leave everything as it is.",
+                        MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes) return 0;
+                    Stage="Restoring the earlier installation";
+                    // The exact rollback owner must publish private records in
+                    // this validated root. Keep its no-DELETE directory pin.
+                    Storage.EnableToolWrites(root);
+                    var result=Json.Deserialize<Dictionary<string,object>>(
+                        Child(Path.Combine(root,"host","python","python.exe"),new[]{"-B","-I","-m",
+                            "amplifier_web.windows_consumer_adoption","--root",root,"--rollback",
+                            "--operation-id",Convert.ToString(operation["id"])},env));
+                    recovered=Convert.ToString(result["message"]);
+                    Storage.Validate();
+                }
+                Say(recovered,MessageBoxButtons.OK,MessageBoxIcon.Information);
+                return 0;
+            } catch(Exception error) {ShowStop(error);return 1;}
+        }
         static int InstallWindow(string root, string state) {
-            if(MessageBox.Show("Install Amplifier Unified for your Windows account? Setup downloads private prerequisites. "+
+            bool adopting=state=="adopt" || state=="adopt-unfinished";
+            if(MessageBox.Show(adopting?
+                "Update your existing Amplifier installation and keep its chats, settings and accounts?\n\n"+
+                "Finish any running work first. Setup pauses Amplifier through its existing background service, keeps your data in its original folders, "+
+                "installs the complete program separately, and leaves it stopped until you choose Start. WSL installations stay in WSL.":
+                "Install Amplifier Unified for your Windows account? Setup downloads private prerequisites. "+
                 "You do not need WSL, Python, Git or a terminal. This is an unsigned preview; Windows/browser trust "+
                 "is separate and no security policy will be bypassed.","Amplifier Unified Setup",
                 MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK) return 2;
@@ -1208,7 +1375,12 @@ namespace UnifiedBootstrap {
                     timer.Start();work=Task.Run(()=>InstallConsumer(NativePins.ConsumerPlan,root,state));
                     try {
                         await work;result=0;
-                        Say("Amplifier is installed.\n\nAmplifier now starts in the background and then opens in your browser. "+
+                        if(adopting) {
+                            if(Say("Amplifier is installed, with your chats and settings in their original folders. It remains stopped.\n\n"+
+                                "Start Amplifier now? You can also open it later from the Start menu.",
+                                MessageBoxButtons.YesNo,MessageBoxIcon.Information)==DialogResult.Yes)
+                                Process.Start(AppStart(root));
+                        } else Say("Amplifier is installed.\n\nAmplifier now starts in the background and then opens in your browser. "+
                             "The first start can take a few minutes. Follow the messages that appear.\n\n"+
                             "Later, open Amplifier from the Start menu: Amplifier Unified.",
                             MessageBoxButtons.OK,MessageBoxIcon.Information);

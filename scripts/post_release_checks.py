@@ -238,6 +238,26 @@ def load_candidate(repository, run):
     return candidate
 
 
+RELEASE_FIELDS = 'tagName,isDraft,isPrerelease,publishedAt'
+
+
+def newest_published_release(repository):
+    """Return the stable published release with the highest version.
+
+    GitHub's "latest" marker does not name it: independent platform delivery
+    publishes each application with latest=false, and the marker stays on the
+    earlier compatibility bridge. An older repair release published later is
+    not the newest either, so compare versions, not publication order.
+    """
+    rows = gh('release', 'list', '--repo', repository, '--limit', '100', '--json', RELEASE_FIELDS)
+    stable = [row for row in rows or []
+              if isinstance(row, dict) and row.get('isDraft') is False and row.get('isPrerelease') is False
+              and isinstance(row.get('tagName'), str) and re.fullmatch(r'v\d+\.\d+\.\d+', row['tagName'])]
+    if not stable:
+        raise ValueError('No stable published release is available for nightly verification')
+    return max(stable, key=lambda row: tuple(map(int, row['tagName'][1:].split('.'))))
+
+
 def resolve_candidate(candidate, release, tag_revision):
     version = stable_version(candidate.get('version'))
     revision = candidate.get('revision', '')
@@ -401,8 +421,7 @@ def main():
     if args.command == 'resolve':
         # Freeze the actual latest published release before selecting its publisher.
         # A historical publisher rerun must not silently qualify an older release.
-        latest = (gh('release', 'view', '--repo', repository,
-                     '--json', 'tagName,isDraft,isPrerelease,publishedAt')
+        latest = (newest_published_release(repository)
                   if os.environ['GITHUB_EVENT_NAME'] == 'schedule' else None)
         run = resolve_publication(repository, os.environ['GITHUB_EVENT_NAME'], os.environ['GITHUB_REF'],
                                   json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text()))
@@ -420,8 +439,7 @@ def main():
         if latest is not None and latest.get('tagName') != tag:
             raise ValueError('Latest successful publisher does not match the latest published release; '
                              'dispatch the matching publication run explicitly')
-        release = gh('release', 'view', tag, '--repo', repository,
-                     '--json', 'tagName,isDraft,isPrerelease,publishedAt')
+        release = gh('release', 'view', tag, '--repo', repository, '--json', RELEASE_FIELDS)
         result = resolve_candidate(candidate, release, published_revision(repository, tag))
         with args.output.open('a') as stream:
             stream.write('publication_status=published\n')

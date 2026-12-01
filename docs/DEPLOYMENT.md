@@ -4,10 +4,13 @@ This guide covers manual installation and making Unified available on a LAN or T
 
 ## Manual installation
 
-The [README installer](../README.md#install) is the recommended path and selects
-the current stable release. Use the following instructions when you want to
-manage prerequisites and package installation yourself. These versioned examples
-pin `v0.20.101`; choose another published release tag deliberately when needed.
+The [installer downloads](INSTALL.md#downloads) list the ready release for each
+platform. Use the following instructions when you want to manage prerequisites
+and package installation yourself. In the commands below, replace `vX.Y.Z`
+with a published release tag. The
+[releases page](https://github.com/microsoft/amplifier-unified/releases) lists
+them newest first. Choose by version number: GitHub's "Latest" label can mark
+an earlier release.
 
 Install [uv](https://docs.astral.sh/uv/) and Git, then select Python **3.13**
 explicitly, as the installer does. A newer system Python may lack prebuilt
@@ -17,7 +20,7 @@ system Python. Run installation and launch as your normal user.
 ### Linux
 
 ```sh
-uv tool install --python 3.13 git+https://github.com/microsoft/amplifier-unified@v0.20.101
+uv tool install --python 3.13 git+https://github.com/microsoft/amplifier-unified@vX.Y.Z
 amplifier-unified
 ```
 
@@ -35,7 +38,7 @@ Restart WSL with `wsl --shutdown` from Windows PowerShell, reopen the distributi
 then run:
 
 ```sh
-uv tool install --python 3.13 git+https://github.com/microsoft/amplifier-unified@v0.20.101
+uv tool install --python 3.13 git+https://github.com/microsoft/amplifier-unified@vX.Y.Z
 amplifier-unified
 ```
 
@@ -45,7 +48,7 @@ your Windows browser and sign in with the account running the app in WSL.
 ### macOS
 
 ```sh
-uv tool install --python 3.13 git+https://github.com/microsoft/amplifier-unified@v0.20.101
+uv tool install --python 3.13 git+https://github.com/microsoft/amplifier-unified@vX.Y.Z
 amplifier-unified
 ```
 

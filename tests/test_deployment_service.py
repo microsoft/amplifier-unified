@@ -103,6 +103,43 @@ def test_repeat_systemd_install_starts_without_rewrite_backup_or_restart(tmp_pat
     assert calls == [('daemon-reload',), ('enable', deployment_service.UNIT_NAME), ('start', deployment_service.UNIT_NAME)]
 
 
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_replacement_can_preserve_a_stopped_service(tmp_path, monkeypatch, platform):
+    import hashlib
+    monkeypatch.setattr(sys, "platform", platform)
+    calls = []
+    monkeypatch.setattr(deployment_service, "_systemctl", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(deployment_service, "_launchd_loaded", lambda uid: False)
+    monkeypatch.setattr(deployment_service, "_launchd_bootout", lambda uid: pytest.fail("Do not stop on no-start"))
+    monkeypatch.setattr(deployment_service, "_launchd_bootstrap", lambda uid: pytest.fail("Do not start on no-start"))
+    monkeypatch.setattr(deployment_service.shutil, "which", lambda _: "/old/bin/amplifier-unified")
+    first = deployment_service.install(tmp_path / "data", tmp_path, start=False)
+    path = Path(first["path"])
+    previous = path.read_bytes()
+    monkeypatch.setattr(deployment_service.shutil, "which", lambda _: "/new/bin/amplifier-unified")
+    result = deployment_service.install(tmp_path / "data", tmp_path, replace=True, start=False,
+        expected_registration_sha256=hashlib.sha256(previous).hexdigest())
+    assert result["status"] == "replaced" and path.read_bytes() != previous
+    assert Path(result["backup"]).read_bytes() == previous
+    assert not any(call[0] in {"start", "restart", "stop"} for call in calls)
+
+
+def test_no_start_mac_replacement_refuses_loaded_service_before_writing(tmp_path, monkeypatch):
+    import hashlib
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(deployment_service, "_launchd_loaded", lambda uid: False)
+    monkeypatch.setattr(deployment_service.shutil, "which", lambda _: "/old/bin/amplifier-unified")
+    first = deployment_service.install(tmp_path / "data", tmp_path, start=False)
+    path = Path(first["path"])
+    previous = path.read_bytes()
+    monkeypatch.setattr(deployment_service, "_launchd_loaded", lambda uid: True)
+    monkeypatch.setattr(deployment_service.shutil, "which", lambda _: "/new/bin/amplifier-unified")
+    with pytest.raises(RuntimeError, match="must be stopped"):
+        deployment_service.install(tmp_path / "data", tmp_path, replace=True, start=False,
+            expected_registration_sha256=hashlib.sha256(previous).hexdigest())
+    assert path.read_bytes() == previous
+
+
 def test_legacy_shutdown_upgrade_preserves_installed_launch_and_private_backup(tmp_path, monkeypatch):
     path = deployment_service.unit_path()
     original = (deployment_service.MARKER + '\n[Unit]\nDescription=Owned app\n\n[Service]\n'

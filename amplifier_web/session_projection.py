@@ -16,7 +16,7 @@ def view_path(home, session):
     return store.directory(session.get('runtimeSessionId') or session['id']) / 'unified' / 'view.json'
 
 
-def hydrate(home, state, db):
+def hydrate(home, state, db, *, file_reader=None):
     from .cold_display import ColdRecord, MARKER
     canvas = state.get('canvas', {})
     reference = canvas.pop('$body', None)
@@ -42,7 +42,7 @@ def hydrate(home, state, db):
             from .cold_display import load
             value = load(db, session['$viewPayload'])
         else:
-            value = json.loads(path.read_text(encoding='utf-8'))
+            value = json.loads(file_reader(path) if file_reader else path.read_text(encoding='utf-8'))
         if value.get('id') != session['id'] or not (isinstance(value.get('messages'), list)
                 or isinstance(value.get(MARKER, {}).get('messages'), dict)):
             raise ValueError('A saved conversation view is invalid; its files were preserved.')

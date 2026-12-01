@@ -9,7 +9,8 @@ from amplifier_web import consumer_updates as updates, release_availability as r
 
 
 @pytest.fixture
-def channel(monkeypatch):
+def channel(monkeypatch,request):
+    original_targets=getattr(request,'param',('darwin-aarch64','windows-x86_64','linux-x86_64'))
     legacy={'id':7,'tag_name':'v1.2.3','draft':False,'prerelease':False,'assets':[]}
     newer={'tag_name':'v2.0.0','draft':False,'prerelease':False,'assets':[]}
     releases={'1.2.3':legacy,'2.0.0':newer}
@@ -59,12 +60,12 @@ def channel(monkeypatch):
     for name in ('amplifier_unified-1.2.3-py3-none-any.whl','amplifier_unified-1.2.3.tar.gz'):
         digest=save('1.2.3',name,('original bridge '+name).encode())
         sums.append(f'{digest}  {name}')
-    for name in ('darwin-aarch64','windows-x86_64','linux-x86_64'):
+    for name in original_targets:
         row=target('1.2.3',name,independent=False)
         sums.extend([f'{row["sha256"]}  {row["archive"]}',f'{row["manifestSha256"]}  {row["manifest"]}'])
     save('1.2.3','SHA256SUMS',('\n'.join(sums)+'\n').encode())
     save('1.2.3',readiness.BRIDGE,{'schemaVersion':1,'kind':'independent-platform-bridge',
-         'version':'1.2.3','source':'a'*40,'targets':['windows-x86_64','darwin-aarch64','linux-x86_64']})
+         'version':'1.2.3','source':'a'*40,'targets':list(original_targets)})
     application('2.0.0','b'*40)
     target('2.0.0','windows-x86_64',independent=True)
     async def read(path,**kwargs):
@@ -104,6 +105,41 @@ async def test_late_mac_becomes_ready_without_replacing_earlier_assets(channel):
     assert row==channel.newer and source=='b'*40 and delivery['target']=='darwin-aarch64'
     assert all(channel.files[name]==raw for name,raw in before.items())
     assert len([call for call in channel.calls if call.endswith('releases/7/assets?per_page=100')])==2
+
+
+@pytest.mark.parametrize('channel',[('darwin-aarch64','windows-x86_64')],indirect=True)
+@pytest.mark.parametrize('target',['linux-aarch64','linux-x86_64','darwin-x86_64'])
+async def test_new_platform_is_discovered_without_expanding_original_bridge(channel,target):
+    before=dict(channel.files)
+    assert (await updates.available_release(channel.read,channel.legacy,target))==(channel.legacy,None,None)
+    original=channel.target('2.0.0',target,independent=True)
+    row,source,delivery=await updates.available_release(channel.read,channel.legacy,target)
+    assert row==channel.newer and source=='b'*40
+    assert delivery=={'target':target,'url':updates.artifacts.SOURCE+'/releases/download/v2.0.0/'+original['archive'],
+                      'sha256':original['sha256'],'manifestSha256':original['manifestSha256']}
+    assert all(channel.files[name]==raw for name,raw in before.items())
+    assert (await updates.available_release(channel.read,channel.legacy,'windows-x86_64'))[0]==channel.newer
+    assert (await updates.available_release(channel.read,channel.legacy,'darwin-aarch64'))==(channel.legacy,None,None)
+
+
+@pytest.mark.parametrize('channel',[('darwin-aarch64','windows-x86_64')],indirect=True)
+@pytest.mark.parametrize('invalid',['bridge','advertisement-source','archive','manifest','wheel','target'])
+async def test_new_platform_still_requires_valid_bridge_and_published_proof(channel,invalid):
+    target='linux-aarch64'
+    original=channel.target('2.0.0',target,independent=True)
+    if invalid in ('bridge','advertisement-source'):
+        name=readiness.BRIDGE if invalid=='bridge' else readiness.advertisement_name('2.0.0',target)
+        value=json.loads(channel.files[updates.artifacts.SOURCE+'/releases/download/v1.2.3/'+name])
+        if invalid=='bridge':value['targets']=[]
+        else:value['source']='c'*40
+        channel.save('1.2.3',name,value)
+    elif invalid=='target':
+        target='freebsd-x86_64'
+    else:
+        missing='amplifier_unified-2.0.0-py3-none-any.whl' if invalid=='wheel' else original[invalid]
+        channel.newer['assets'][:]=[row for row in channel.newer['assets'] if row['name']!=missing]
+    with pytest.raises(ValueError):
+        await updates.available_release(channel.read,channel.legacy,target)
 
 
 @pytest.mark.parametrize('target',['darwin-aarch64','windows-x86_64','linux-x86_64'])
@@ -496,3 +532,97 @@ async def test_advertisement_requires_the_actual_ready_record_to_be_published(ch
     channel.newer['assets'][:]=[row for row in channel.newer['assets'] if row['name']!=missing]
     with pytest.raises(ValueError):
         await updates.available_release(channel.read,channel.legacy,'windows-x86_64')
+
+
+START=1_800_000_000                                                 # a reader's and GitHub's clock, in seconds
+BRIDGE_FILES=f'{updates.artifacts.SOURCE}/releases/download/v1.2.3/'
+
+
+def publisher_script():
+    import sys
+    sys.path.insert(0,str(Path(__file__).parents[1]/'scripts'))
+    import platform_release
+    return platform_release
+
+
+def uploaded(channel,version,target,moment):
+    """Give a bridge advertisement the upload time that GitHub lists for it."""
+    from datetime import datetime,timezone
+    name=readiness.advertisement_name(version,target)
+    row=next(row for row in channel.legacy['assets'] if row['name']==name)
+    row['updated_at']=datetime.fromtimestamp(moment,timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def prune(channel):
+    """What the publisher does after it confirms a new advertisement."""
+    gone=set(publisher_script().superseded_advertisements(channel.legacy['assets']))
+    channel.legacy['assets'][:]=[row for row in channel.legacy['assets'] if row['name'] not in gone]
+    for name in gone:del channel.files[BRIDGE_FILES+name]
+    return gone
+
+
+@pytest.mark.parametrize('target',[None,'windows-x86_64','darwin-aarch64','linux-x86_64'])
+async def test_reader_selects_the_same_release_after_the_publisher_prunes_the_catalogue(channel,target):
+    hour=3600
+    uploaded(channel,'2.0.0','application',START);uploaded(channel,'2.0.0','windows-x86_64',START)
+    for patch in range(1,31):                                       # thirty later application releases, one each 5 hours
+        version=f'3.0.{patch}';channel.application(version,f'{patch:040x}')
+        uploaded(channel,version,'application',START+patch*5*hour)
+        if patch in (2,9,10):
+            channel.target(version,'windows-x86_64',independent=True)
+            uploaded(channel,version,'windows-x86_64',START+patch*5*hour)
+        if patch==4:
+            channel.target(version,'darwin-aarch64',independent=True)
+            uploaded(channel,version,'darwin-aarch64',START+patch*5*hour)
+    before=await updates.available_release(channel.read,channel.legacy,target)
+    gone=prune(channel)
+    # 31 application entries: the oldest eleven go, each replaced 95 hours ago or more.
+    # A platform keeps its newest entry, however old.
+    assert gone=={readiness.advertisement_name(version,'application')
+                  for version in ['2.0.0',*[f'3.0.{patch}' for patch in range(1,11)]]}
+    channel.calls.clear()
+    after=await updates.available_release(channel.read,channel.legacy,target)
+    assert after==before
+    # A platform's version can be one whose application entry is gone: 3.0.10 and 3.0.4 here.
+    expected={None:'3.0.30','windows-x86_64':'3.0.10','darwin-aarch64':'3.0.4','linux-x86_64':'1.2.3'}[target]
+    assert after[0]['tag_name']=='v'+expected
+    assert not any(name in call for call in channel.calls for name in gone)
+
+
+async def test_a_saved_listing_finds_its_entry_after_more_releases_in_a_day_than_the_retained_count(channel,tmp_path):
+    from amplifier_web.update_checks import CheckCache,checking
+    from amplifier_web.updates import CHECK_INTERVAL_HOURS
+    publisher=publisher_script()
+    # The publisher keeps a replaced entry for the longest interval that a reader can reuse a listing.
+    assert publisher.LISTING_REUSE_HOURS==max(CHECK_INTERVAL_HOURS) and publisher.REPLACEMENT_MARGIN_HOURS>0
+    ttl=max(CHECK_INTERVAL_HOURS)*3600
+    clock=[START];cache=CheckCache(tmp_path,clock=lambda:clock[0])
+    async def automatic_check():
+        async with checking(cache,fresh=False,ttl=ttl):
+            return await updates.available_release(channel.read,channel.legacy)
+    entry=readiness.advertisement_name('2.0.0','application')
+    uploaded(channel,'2.0.0','application',START-100*3600);uploaded(channel,'2.0.0','windows-x86_64',START-100*3600)
+    # A reader saves the listing while 2.0.0 is the newest release.
+    first=await automatic_check()
+    assert first[0]['tag_name']=='v2.0.0'
+    # Then 25 releases follow within 23 hours, and the publisher prunes after each one.
+    for patch in range(1,26):
+        clock[0]=START+patch*55*60
+        version=f'3.0.{patch}';channel.application(version,f'{patch:040x}')
+        uploaded(channel,version,'application',clock[0])
+        assert prune(channel)==set()                                # 26 entries, and the oldest six stay
+    # One second before the saved listing expires, the reader still takes 2.0.0 from it and downloads the entry.
+    clock[0]=START+ttl-1;channel.calls.clear()
+    assert await automatic_check()==first
+    assert BRIDGE_FILES+entry in channel.calls and not any('/assets?' in call for call in channel.calls)
+    # At the interval the reader lists again and finds the newest release.
+    clock[0]=START+ttl
+    assert (await automatic_check())[0]['tag_name']=='v3.0.25'
+    # The entry goes with the first publication 48 hours after 3.0.1 replaced it, and no earlier.
+    for patch,moment,gone in ((26,START+55*60+48*3600-1,set()),(27,START+55*60+48*3600,{entry})):
+        clock[0]=moment
+        version=f'3.0.{patch}';channel.application(version,f'{patch:040x}')
+        uploaded(channel,version,'application',moment)
+        assert prune(channel)==gone
+    clock[0]+=ttl
+    assert (await automatic_check())[0]['tag_name']=='v3.0.27'

@@ -23,6 +23,9 @@ def private_shell(home=None):
     if sys.platform != 'win32' or not home:
         return None
     root = Path(home).parent
+    from .windows_consumer_paths import BINDING, from_home
+    if os.path.lexists(Path(home) / BINDING):
+        root = from_home(home)
     folder = root / 'git' / 'bin'
     if (root / 'consumer-install.json').is_file() and (folder / 'bash.exe').is_file():
         return str(folder)
@@ -64,6 +67,9 @@ def require_uv(home=None):
     home = home or os.environ.get('AMPLIFIER_WEB_HOME')
     if sys.platform == 'win32' and home:
         root = Path(home).parent
+        from .windows_consumer_paths import BINDING, from_home
+        if os.path.lexists(Path(home) / BINDING):
+            root = from_home(home)
         helper = root / 'uv' / 'uv.exe'
         if (root / 'consumer-install.json').is_file() and helper.is_file():
             return str(helper)

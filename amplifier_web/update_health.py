@@ -217,6 +217,12 @@ def active_evidence(manager, *, explain_configuration=False, allow_additions=Fal
         # Compare with the record that was read and validated above: a record
         # that disappears after that read must not skip the comparison.
         verify_recorded(project, stage, expected=graph, allow_additions=allow_additions)
+        terminal = None
+        if activation is None:
+            # App updates can age the selected activation out of eight summaries.
+            # Its original terminal event proves completion, not batch start/scope.
+            terminal = manager.diagnostics.retained_activation(generation,
+                selected_at=pointer['at'], qualified_at=marker['createdAt'])
         # An observation that raced a new pointer/configuration is not evidence
         # for whichever installation won that race.
         if active_release(manager.home) != pointer:
@@ -231,12 +237,17 @@ def active_evidence(manager, *, explain_configuration=False, allow_additions=Fal
             source = (row.get('cacheSource') or {}).get('url') or (row.get('directUrl') or {}).get('url')
             if isinstance(source, str):
                 components.add(urlsplit(source).path.rstrip('/').rsplit('/', 1)[-1].removesuffix('.git'))
-        if activation is None:
+        if activation is None and terminal is None:
             # The durable pointer precedes runtime promotion. It proves which
             # graph is selected, not that promotion completed. Losing bounded
             # history therefore yields a neutral limitation, never healthy proof.
             return {'generation': generation, 'activationUnknown': True,
                     'qualifiedAt': marker['createdAt'], 'configuration': profiles['configuration'],
+                    'packages': {row['name'] for row in graph}, 'components': components, **limitation}
+        if activation is None:
+            return {'generation': generation, 'verifiedAt': terminal['at'],
+                    'configuration': profiles['configuration'], 'attemptId': terminal['attemptId'],
+                    'activationReceipt': terminal, 'activationSelection': pointer,
                     'packages': {row['name'] for row in graph}, 'components': components, **limitation}
         return {'generation': generation, 'verifiedAt': activation['completedAt'],
                 'startedAt': activation['startedAt'],
@@ -561,13 +572,66 @@ def reconcile_preparation(manager):
 
 def failure_events(state):
     """Bounded old-state import; no scope matching, mutation, or recovery claims."""
+    from .update_diagnostics import acknowledged_failure
     diagnostics = state.get('diagnostics', {})
     rows = [g.get('latest', {}) for g in diagnostics.get('activeFailures', {}).values()]
-    rows += [diagnostics.get('lastFailure') or {}]
+    last = diagnostics.get('lastFailure') or {}
+    if not acknowledged_failure(diagnostics, last):
+        rows.append(last)
     overflow = diagnostics.get('failureOverflow') or {}
     if overflow.get('latest'):
         rows.append(overflow['latest'])
     return rows
+
+
+def component_failure_disposition(state, evidence, failure):
+    """Offer review only for the exact settled, unselected preparation failure.
+
+    This reads bounded owner metadata and an already checked installed proof.
+    It neither requalifies the failed candidate nor changes retry admission.
+    """
+    from .update_diagnostics import disposition_occurrence
+    diagnostics = state.get('diagnostics') or {}
+    preparation = diagnostics.get('componentPreparation') or {}
+    terminal = preparation.get('terminal') or {}
+    proof = preparation.get('preparation') or {}
+    candidate = proof.get('candidate')
+    if (state.get('phase') not in {'idle', 'checked', 'installed'} or state.get('error')
+            or diagnostics.get('storageUnavailable') or pending_preparation(diagnostics)
+            or state.get('pendingReplacement') is not None
+            or any(state.get(key) for key in ('pendingApp', 'pendingRelease', 'pendingRollback',
+                'pendingRestart', 'pendingSmartTools', 'applicationCheckPending'))
+            or state.get('activation') in {'starting', 'waiting', 'installing'}
+            or (state.get('drain') or {}).get('phase') not in {None, 'released'}
+            or (state.get('sequence') or {}).get('install')
+            or not isinstance(evidence.get('generation'), str)
+            or not re.fullmatch('[a-f0-9]{32}', evidence['generation'])
+            or evidence.get('generation') != state.get('release')
+            or evidence.get('activationUnknown') or evidence.get('configurationChanged')
+            or failure.get('kind') != 'ecosystem' or failure.get('status') != 'failed'
+            or not isinstance(failure.get('id'), str) or not re.fullmatch('[a-f0-9]{32}', failure['id'])
+            or failure.get('phase') in {'ecosystem-activation', 'ecosystem-rollback'}
+            or preparation.get('kind') != 'ecosystem' or preparation.get('failure') != failure
+            or (preparation.get('retry') or {}).get('mode') != 'changed-inputs'
+            or not isinstance(candidate, str) or not re.fullmatch('[a-f0-9]{32}', candidate)
+            or candidate == evidence.get('generation') or failure.get('revision') != candidate
+            or preparation.get('revision') != candidate or proof.get('copySettled') is not True
+            or proof.get('boundary') != 'preparing'
+            or terminal.get('kind') != 'ecosystem' or terminal.get('phase') != 'ecosystem-stage'
+            or terminal.get('status') != 'failed' or terminal.get('revision') != candidate
+            or not isinstance(failure.get('attemptId'), str)
+            or not re.fullmatch('[a-f0-9]{32}', failure['attemptId'])
+            or terminal.get('attemptId') != failure.get('attemptId')
+            or preparation.get('attemptId') != failure.get('attemptId')):
+        return None
+    for key, group in diagnostics.get('activeFailures', {}).items():
+        if (re.fullmatch('ecosystem:[a-f0-9]{64}', key) and group.get('kind') == 'ecosystem'
+                and group.get('latest') == failure and type(group.get('occurrences')) is int
+                and group['occurrences'] > 0):
+            identity = 'updates:failure:' + key
+            return {'id': identity, 'dispositionOccurrence': disposition_occurrence(identity, group),
+                    'occurrences': group['occurrences']}
+    return None
 
 
 def current(state, evidence=None, *, manual_verified=None, explicit_retry=False, connection=None):
@@ -585,6 +649,8 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
     batch = diagnostics.get('batch') or {}
     retry = batch.get('retry') or {}
     phase = state.get('phase')
+    from .update_diagnostics import acknowledged_failure
+    reviewed = acknowledged_failure(diagnostics, diagnostics.get('lastFailure') or {})
     def result(status, title, detail, *, action=None, component=None, failure=None):
         retry_check = state.get('retryCheck') or {}
         if (status in {'action-required', 'protected'} and failure
@@ -608,6 +674,8 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
         value = {'status': status, 'title': title, 'detail': detail,
                 'actionRequired': status in {'action-required', 'protected', 'unverified'},
                 'action': action, 'component': component}
+        if reviewed:
+            value['reviewedFailureId'] = reviewed['latestFailure']['id']
         limitation = {key: True for key in ('activationUnknown', 'configurationChanged')
                       if evidence.get(key) is True}
         if limitation:
@@ -622,6 +690,9 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                                    ('phase', 'failurePhase'), ('at', 'failureAt')):
                 if source in selected:
                     value[target] = selected[source]
+            disposition = component_failure_disposition(state, evidence, failure)
+            if disposition:
+                value['failureDisposition'] = disposition
         return value
     if state.get('activation') == 'installing' and _replacing(state):
         return result('working', 'Updating Amplifier',
@@ -752,7 +823,8 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                 and 0 < row.get('at', 0) < evidence.get('qualifiedAt', 0))
     remaining = [row for row in failed if not currently_verified(row) and not older_preparation(row)]
     if state.get('error') or phase in {'error', 'interrupted'} or remaining:
-        failure = max(remaining, key=lambda row: row.get('at', 0), default=diagnostics.get('lastFailure') or {})
+        failure = max(remaining, key=lambda row: row.get('at', 0),
+                      default={} if reviewed else diagnostics.get('lastFailure') or {})
         reason = failure.get('reason') or failure.get('probe', {}).get('reason')
         component = failure.get('package') or failure.get('probe', {}).get('package') or failure.get('component')
         if (application_success and evidence and not state.get('error') and phase not in {'error', 'interrupted'}
@@ -853,10 +925,13 @@ def projection(manager, *, state=None, evidence=None):
         # only that limitation must still leave an otherwise quiet projection;
         # a newer failure or uncertain operation keeps its ordinary priority.
         prior = {**evidence, 'configurationChanged': False} if evidence.get('configurationChanged') else evidence
-        if current(state, prior)['status'] in {'current', 'unchecked'}:
+        previous = current(state, prior)
+        if previous['status'] in {'current', 'unchecked'}:
             return {'status': 'unchecked', 'title': 'Checking current configuration',
                 'detail': 'Update health will refresh against the changed settings. Existing components remain active.',
-                'actionRequired': False, 'action': None, 'component': None}
+                'actionRequired': False, 'action': None, 'component': None,
+                **({'reviewedFailureId': previous['reviewedFailureId']}
+                   if previous.get('reviewedFailureId') else {})}
         evidence = {}
     return current(state, evidence,
         manual_verified=getattr(manager, '_manual_handoff_verified', None),
@@ -896,7 +971,8 @@ def publish(manager):
     if (getattr(manager, '_update_proof_unread', False) and not state.get('error')
             and state.get('phase') not in {'error', 'interrupted'}
             and value.get('failureKind') == 'ecosystem'):
-        value = dict(PROOF_UNREAD)
+        value = {**PROOF_UNREAD, **({'reviewedFailureId': value['reviewedFailureId']}
+                                   if value.get('reviewedFailureId') else {})}
     state['currentStatus'] = value
 
 
@@ -922,6 +998,9 @@ async def refresh(manager):
     retry_available = await asyncio.to_thread(retry_action)
     waiting = await asyncio.to_thread(read_connection, manager)
     if revision == manager.service.state.get('configurationRevision'):
+        if evidence.get('activationReceipt'):
+            if not manager.diagnostics.retain_selected_activation(evidence):
+                evidence = {}  # The selection changed during the other awaited reads.
         manager._active_update_evidence = evidence
         manager._update_health_configuration_revision = revision
         manager._retained_retry_available = retry_available

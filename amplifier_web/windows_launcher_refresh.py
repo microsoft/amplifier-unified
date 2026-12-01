@@ -177,7 +177,7 @@ def plan(service, home):
     from .app_updates import validated_extras, version_tuple
     home, prefix = Path(home), Path(service.launcher)
     from .windows_consumer_payload import prefix as payload_prefix, record as payload_record
-    packaged = prefix == payload_prefix(home.parent)
+    packaged = prefix == payload_prefix(prefix.parent.parent)
     if packaged:
         payload_record(home)
     if (not packaged and prefix.name != "amplifier-unified") or not _python(prefix, windowless=True).is_file():
@@ -213,7 +213,7 @@ def plan(service, home):
             raise Refused("The selected launcher update is for another platform.")
         return {"action": "refresh", "packaged": True, "old": old, "target": target,
                 "validated": validated, "graph": validated["componentGraph"], "extras": validated.get("extras", []),
-                "source": runtime.folder, "entries": [], "store": home.parent, "wheel": None,
+                "source": runtime.folder, "entries": [], "store": prefix.parent.parent, "wheel": None,
                 "new": {"version": version, "revision": revision}}
     if not artifact:
         raise Refused("The active app version was not installed from an official release file.")
@@ -248,8 +248,12 @@ def plan(service, home):
 
 def _consumer(home, prefix):
     """Setup's own receipts, when setup made this installation."""
-    root = Path(home).parent
-    if (Path(home).name == "app" and (root / "consumer-install.json").is_file()
+    from .windows_consumer_paths import from_home
+    try:
+        root = from_home(home)
+    except ValueError:
+        return None
+    if ((root / "consumer-install.json").is_file()
             and (_same(prefix, root / "tools/amplifier-unified") or _same(prefix, root / "host/python"))):
         return root
     return None

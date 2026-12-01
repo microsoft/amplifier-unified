@@ -4,14 +4,56 @@ from __future__ import annotations
 import json
 import hashlib
 import errno
+import math
 import os
 import re
 import sqlite3
+import stat
 import time
 import uuid
 
 PROBE_PREFIX = 'AMPLIFIER_UPDATE_PROBE='
 MAX_ACTIVE_FAILURES = 32
+# _retain rotates after one million bytes; one final bounded event may cross it.
+ACTIVATION_JOURNAL_LINE_BYTES = 65_536
+ACTIVATION_JOURNAL_BYTES = 1_000_000 + ACTIVATION_JOURNAL_LINE_BYTES
+
+
+def _activation_terminal(records, generation, selected_at):
+    """Select one original successful terminal event, never a batch substitute."""
+    def timestamp(value):
+        return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+    records = [event for event in records if isinstance(event, dict) and event.get('revision') == generation]
+    candidates = [event for event in records
+        if event.get('kind') == 'ecosystem' and event.get('phase') == 'ecosystem-activation'
+        and event.get('status') == 'succeeded' and timestamp(event.get('at'))
+        and selected_at <= event['at']
+        and all(isinstance(event.get(field), str) and re.fullmatch('[a-f0-9]{32}', event[field])
+                for field in ('id', 'attemptId'))]
+    if len(candidates) != 1:
+        return None
+    completion = candidates[0]
+    for event in records:
+        if event is completion:
+            continue
+        relevant = (event.get('phase') in {'ecosystem-activation', 'ecosystem-rollback'}
+            or event.get('attemptId') == completion['attemptId']
+            and event.get('status') in {'failed', 'interrupted'})
+        if relevant and (not timestamp(event.get('at')) or event['at'] >= completion['at']):
+            return None
+    return completion
+
+
+def _bounded_events(events, generation):
+    """Keep the selected activation's original event within the existing fifty."""
+    selected = next((event for event in reversed(events)
+        if event.get('revision') == generation and event.get('kind') == 'ecosystem'
+        and event.get('phase') == 'ecosystem-activation' and event.get('status') == 'succeeded'), None)
+    recent = events[-50:]
+    if selected is not None and selected not in recent:
+        recent = [selected, *recent[-49:]]
+    return recent
 ERROR_TYPES = {'Exception','CommandFailure','CommandTimeout','AssertionError','ImportError','ModuleNotFoundError','FileNotFoundError','PermissionError',
                'OSError','RuntimeError','ValueError','TimeoutError','CancelledError','ModuleActivationError',
                'BundleNotFoundError','BundleLoadError','BundleValidationError','BundleDependencyError','HostComponentConflict','AmbiguousBundleReferenceError',
@@ -45,12 +87,29 @@ def disposition_occurrence(identity, group):
     """Separate from read identity: every occurrence invalidates a close request."""
     eligible = identity == 'updates:failure-overflow' or (
         group.get('kind') == 'application' and
-        sanitized_application_extras(group.get('latest', {}).get('applicationExtras')) is None)
+        sanitized_application_extras(group.get('latest', {}).get('applicationExtras')) is None) or (
+        group.get('kind') == 'ecosystem' and group.get('latest', {}).get('status') == 'failed')
     if not eligible:
         return None
     observed = [identity, group.get('id'), group.get('firstAt'), group.get('first'),
                 group.get('latest'), group.get('occurrences')]
     return hashlib.sha256(json.dumps(observed, sort_keys=True).encode()).hexdigest()
+
+
+def acknowledged_failure(diagnostics, failure):
+    """Find an exact component acknowledgement, never a recovery or cause match."""
+    if (failure.get('kind') != 'ecosystem' or failure.get('status') != 'failed'
+            or not isinstance(failure.get('id'), str) or not re.fullmatch('[a-f0-9]{32}', failure['id'])):
+        return None
+    from .update_report import event
+    original = event(failure)
+    return next((row for row in reversed(diagnostics.get('failureDispositions', [])[-20:])
+        if row.get('phase') == 'failure-disposition'
+        and row.get('status') == 'acknowledged-uncertainty' and row.get('recoveryVerified') is False
+        and isinstance(row.get('target'), str)
+        and re.fullmatch('updates:failure:ecosystem:[a-f0-9]{64}', row['target'])
+        and isinstance(row.get('occurrence'), str) and re.fullmatch('[a-f0-9]{64}', row['occurrence'])
+        and row.get('latestFailure') == original), None)
 
 
 def exception_type(error):
@@ -264,6 +323,113 @@ class UpdateDiagnostics:
         # current-health authority. UpdateManager projects verified current
         # desired/active state without rewriting earlier attempt outcomes.
 
+    def retained_activation(self, generation, *, selected_at, qualified_at):
+        """Read an original completion, not reconstruct a lost batch or start.
+
+        Only the installed-proof reader calls this, when its short completion
+        summary no longer names the selection. The two existing journals are
+        bounded, and unchanged file identities reuse the result (including
+        absence). No receipt is restored, extended or written by this read.
+        """
+        def timestamp(value):
+            return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+        if (not isinstance(generation, str) or not re.fullmatch('[a-f0-9]{32}', generation)
+                or not timestamp(qualified_at) or not timestamp(selected_at)
+                or qualified_at > selected_at):
+            return None
+        retained = _activation_terminal(self.state.get('events', []), generation, selected_at)
+        if retained is not None:
+            return dict(retained)
+        paths = (self.path.with_suffix('.previous.jsonl'), self.path)
+
+        def signature():
+            result = []
+            for path in paths:
+                try:
+                    value = path.lstat()
+                except FileNotFoundError:
+                    result.append(None)
+                    continue
+                if not stat.S_ISREG(value.st_mode):
+                    raise ValueError('Update journal is not a regular file')
+                result.append((value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns))
+            return tuple(result)
+
+        try:
+            files = signature()
+            selected_events = [event for event in self.state.get('events', [])
+                               if isinstance(event, dict) and event.get('revision') == generation]
+            key = (generation, selected_at, qualified_at, files,
+                   json.dumps(selected_events, sort_keys=True, separators=(',', ':')))
+            cached = getattr(self, '_retained_activation_cache', None)
+            if cached is not None and cached[0] == key:
+                return dict(cached[1]) if cached[1] else None
+            records = []
+            for path, expected in zip(paths, files):
+                if expected is None:
+                    continue
+                if expected[2] > ACTIVATION_JOURNAL_BYTES:
+                    raise ValueError('Update journal exceeds its read bound')
+                flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+                fd = os.open(path, flags)
+                with os.fdopen(fd, 'rb') as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (not stat.S_ISREG(opened.st_mode)
+                            or (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != expected):
+                        raise ValueError('Update journal changed during open')
+                    raw = stream.read(ACTIVATION_JOURNAL_BYTES + 1)
+                    closed = os.fstat(stream.fileno())
+                    if (len(raw) > ACTIVATION_JOURNAL_BYTES
+                            or (closed.st_dev, closed.st_ino, closed.st_size, closed.st_mtime_ns) != expected
+                            or raw and not raw.endswith(b'\n')):
+                        raise ValueError('Update journal changed or is incomplete')
+                for line in raw.splitlines():
+                    if not line or len(line) > ACTIVATION_JOURNAL_LINE_BYTES:
+                        raise ValueError('Update journal event exceeds its read bound')
+                    event = json.loads(line)
+                    if not isinstance(event, dict):
+                        raise ValueError('Invalid update journal event')
+                    if event.get('revision') == generation:
+                        records.append(event)
+            if signature() != files:
+                return None
+            # A publication may have saved an outcome even when journal storage
+            # failed. Include those original events, deduplicating only equality.
+            records.extend(event for event in selected_events if event not in records)
+            completion = _activation_terminal(records, generation, selected_at)
+            self._retained_activation_cache = (key, completion)
+            return dict(completion) if completion else None
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+            # Cache a refusal only while the same files still name this read.
+            try:
+                if 'key' in locals() and signature() == files:
+                    self._retained_activation_cache = (key, None)
+            except (OSError, ValueError):
+                pass
+            return None
+
+    def retain_selected_activation(self, evidence):
+        """Rehydrate only the bounded event projection after installed proof."""
+        from .updates import active_release
+        event = evidence.get('activationReceipt')
+        generation = evidence.get('generation')
+        if (not isinstance(event, dict) or generation != self.manager.service.state['updates'].get('release')
+                or event.get('revision') != generation or event.get('at') != evidence.get('verifiedAt')
+                or event.get('attemptId') != evidence.get('attemptId')):
+            return False
+        try:
+            if active_release(self.manager.home) != evidence.get('activationSelection'):
+                return False
+        except (OSError, ValueError, TypeError):
+            return False
+        events = self.state.get('events', [])
+        if event not in events:
+            # The original journal stays untouched. A restored display projection
+            # retains this exact event just as an ordinary record() would.
+            self.state['events'] = _bounded_events([event, *events], generation)
+        return True
+
     def _track_failure(self, event):
         phase = event.get('phase', '')
         kind = event.get('kind') or ('application' if phase.startswith(('app-', 'restart-')) else
@@ -342,6 +508,19 @@ class UpdateDiagnostics:
         token = disposition_occurrence(identity, group) if group else None
         if token is None or token != expected_occurrence:
             raise ValueError('Update failure changed or is not eligible; review the current occurrence before closing.')
+        if not overflow and group.get('kind') == 'ecosystem':
+            from .update_health import projection
+            manager = self.manager
+            busy = getattr(manager, 'lock', None)
+            check = getattr(manager, 'check_task', None)
+            if (busy is not None and busy.locked() or check is not None and not check.done()
+                    or getattr(manager, '_manual_handoff_commit_unknown', False)
+                    or getattr(manager, '_update_proof_unread', False) or getattr(manager, 'closed', False)
+                    or getattr(manager, 'awaiting_restart', lambda: False)()):
+                raise ValueError('An update outcome is pending. Wait for it before marking this issue as reviewed.')
+            target = projection(manager).get('failureDisposition') or {}
+            if target.get('id') != identity or target.get('dispositionOccurrence') != token:
+                raise ValueError('The component issue is not a settled historical failure. Review its current details.')
         from .update_report import event as public_event
         receipt = {'id': uuid.uuid4().hex, 'at': time.time(), 'phase': 'failure-disposition',
                    'status': 'acknowledged-uncertainty', 'recoveryVerified': False,
@@ -356,7 +535,15 @@ class UpdateDiagnostics:
             del self.state['failureOverflow']
         else:
             del active[key]
-        self.state['failureDispositions'] = (self.state.get('failureDispositions', []) + [receipt])[-20:]
+        previous = self.state.get('failureDispositions', [])
+        # lastFailure is original evidence, not an active-incident pointer to
+        # erase. Keep its exact acknowledgement within the existing bound, so
+        # unrelated dispositions cannot make that same event actionable again.
+        anchor = acknowledged_failure(self.state, self.state.get('lastFailure') or {})
+        recent = (previous + [receipt])[-20:]
+        if anchor and anchor not in recent:
+            recent = [anchor, *recent[-19:]]
+        self.state['failureDispositions'] = recent
         self._retain(receipt)
         return receipt
 
@@ -488,7 +675,8 @@ class UpdateDiagnostics:
         if isinstance(facts.get('probe'),dict):
             probe=probe_record(PROBE_PREFIX+json.dumps(facts['probe']))
             if probe:event['probe']=probe
-        self.state['events']=(self.state['events']+[event])[-50:]
+        self.state['events'] = _bounded_events(self.state['events'] + [event],
+                                             self.manager.service.state['updates'].get('release'))
         self.state['latest']=event
         if event['kind'] == 'application' and phase == 'stage' and status == 'succeeded':
             batch = self.state.get('batch', {})

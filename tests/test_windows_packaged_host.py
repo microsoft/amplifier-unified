@@ -1,6 +1,7 @@
 """Complete-payload transaction regressions; Windows transport has separate CI."""
 from contextlib import contextmanager
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -12,6 +13,65 @@ from amplifier_web import application_generations as generations, consumer_updat
 from amplifier_web import windows_consumer_payload as native
 from amplifier_web import windows_launcher_refresh as refresh, windows_service as service
 from amplifier_web.consumer_runtime import load_runtime
+
+
+@pytest.fixture
+def native_fixture():
+    path = Path(__file__).parent / 'fixtures/windows_packaged_host_native.py'
+    spec = importlib.util.spec_from_file_location('packaged_host_phase_fixture', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def private_health():
+    return {'ok': True, 'responding': True, 'probeAttempted': True, 'processVerified': True,
+            'service': 'running', 'pid': 1234, 'created': '134405400886157243',
+            'url': 'https://127.0.0.1:38148', 'publicUrlsVerified': False}
+
+
+@pytest.mark.parametrize('source', ['a' * 40, 'b' * 40])
+def test_baseline_and_candidate_health_use_the_installed_command(
+        native_fixture, private_health, monkeypatch, tmp_path, source):
+    monkeypatch.setattr(native, 'read', lambda root: {'revision': source})
+    calls = []
+    def status(argv, **options):
+        calls.append((argv, options))
+        return json.dumps(private_health)
+    monkeypatch.setattr(native_fixture, 'call', status)
+    proof = native_fixture.installed_health(tmp_path, candidate_source=source)
+    assert calls == [([tmp_path / 'bin/amplifier-unified.exe', 'service', 'status', '--wait', '60', '--json'],
+                      {'cwd': tmp_path})]
+    assert proof['status'] == 'passed' and proof['source'] == source and proof['pid'] == 1234
+    assert proof['probeAttempted'] is True and proof['processVerified'] is True
+    assert proof['publicUrlsVerified'] is False and proof['trustImported'] is False and proof['browserAcceptance'] is False
+
+
+@pytest.mark.parametrize(('key', 'value'), [
+    ('ok', False), ('responding', False), ('probeAttempted', False), ('processVerified', False),
+    ('processVerified', 'true'), ('service', 'stopped'), ('url', 'http://127.0.0.1:38148'),
+    ('pid', 0), ('pid', True), ('created', None),
+])
+def test_health_proof_requires_the_full_private_process_and_https_result(native_fixture, private_health, key, value):
+    with pytest.raises(AssertionError):
+        native_fixture.health_evidence(private_health | {key: value}, source='b' * 40)
+
+
+def test_candidate_health_refuses_a_still_installed_baseline(native_fixture, monkeypatch, tmp_path):
+    monkeypatch.setattr(native, 'read', lambda root: {'revision': 'a' * 40})
+    monkeypatch.setattr(native_fixture, 'call', lambda *args, **kwargs: pytest.fail('Wrong source must not probe'))
+    with pytest.raises(AssertionError):
+        native_fixture.installed_health(tmp_path, candidate_source='b' * 40)
+
+
+def test_installed_health_does_not_hide_a_failed_command(native_fixture, monkeypatch, tmp_path):
+    monkeypatch.setattr(native, 'read', lambda root: {'revision': 'b' * 40})
+    def failed(*args, **kwargs):
+        raise RuntimeError('installed command failed')
+    monkeypatch.setattr(native_fixture, 'call', failed)
+    with pytest.raises(RuntimeError, match='installed command failed'):
+        native_fixture.installed_health(tmp_path, candidate_source='b' * 40)
 
 
 def payload(folder, version, revision):
@@ -254,9 +314,12 @@ async def test_native_companion_observes_actual_generation_without_restarting(in
     monkeypatch.setattr(native, 'installation', lambda root: (t.root, native.read(root)))
     monkeypatch.setattr(service, '_read', lambda home: ({'exists': True}, SimpleNamespace(
         python=str(t.root / 'host/python/pythonw.exe'))))
-    monkeypatch.setattr(deployment, 'load_server_config', lambda home: {
-        'port': 23456, 'public_origins': ['https://localhost:23456']})
+    config = deployment.validate_server({
+        'port': 23456, 'public_origins': ['https://localhost:23456'],
+        'tls': {'method': 'ca', 'cert': 'config/tls/leaf.crt', 'key': 'config/tls/leaf.key'}})
+    monkeypatch.setattr(deployment, 'load_server_config', lambda home, *, create: config)
     monkeypatch.setattr(tls, 'ca_fingerprint', lambda home: 'f' * 64)
+    monkeypatch.setattr(tls, 'tls_ready', lambda home, config: True)
     seen = []
     async def status(home, wait):
         seen.append((home, wait))
@@ -265,7 +328,8 @@ async def test_native_companion_observes_actual_generation_without_restarting(in
     observed = await native.observe_installed(t.root)
     assert observed['ok'] and observed['service']['ready']
     assert (observed['version'], observed['revision']) == t.new
-    assert observed['network'] == {'origin': 'https://localhost:23456', 'caFingerprint': 'f' * 64}
+    assert observed['network'] == {'origin': 'https://localhost:23456', 'caFingerprint': 'f' * 64,
+                                   'caCertificate': str(t.home / 'config/tls/ca.crt')}
     assert observed['browserTrustVerified'] is False
     assert seen == [(t.home, 10)] and t.service.events == []
 

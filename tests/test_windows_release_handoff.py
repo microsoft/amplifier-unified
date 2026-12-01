@@ -14,6 +14,7 @@ import yaml
 from test_consumer_release_handoff import handoff, application, policy, VERSION, SOURCE
 from test_windows_packaged_release import built, release as windows, SCRIPTS, consumer_plan, sources
 from test_windows_consumer_scan import clean_scan
+from test_consumer_native_qualification import input_fixture, application_qualification
 
 
 @pytest.fixture
@@ -49,6 +50,11 @@ def retained(tmp_path, built, monkeypatch):
     save(); (setup/'windows-defender-scan.json').rename(setup/'original-scan.json'); clean_scan(setup, archive)
     producer = tmp_path / 'producer'; (producer / 'archive').mkdir(parents=True)
     shutil.copyfile(archive, producer / 'archive' / archive.name)
+    # The real producer retains its sidecar, locked inputs and independent
+    # packaged-runtime probe alongside the Windows-specific Setup evidence.
+    _, native = input_fixture(producer, manifest)
+    assert native['manifestSha256'] == plan['delivery']['manifestSha256']
+    assert native['runtime'] == report['qualification']
     shutil.copytree(setup, producer / 'windows-setup')
     scripts = producer / 'producer-scripts'; scripts.mkdir()
     for name in handoff.WINDOWS_SOURCES: shutil.copyfile(SCRIPTS / name, scripts / name)
@@ -57,7 +63,8 @@ def retained(tmp_path, built, monkeypatch):
          'gitBlob':hashlib.sha1(b'blob '+str((scripts/name).stat().st_size).encode()+b'\0'+(scripts/name).read_bytes()).hexdigest()}
         for name in handoff.WINDOWS_SOURCES]}))
     candidate = {'target': 'windows-x86_64', 'source': SOURCE, 'version': VERSION,
-                 'sha256': handoff.sha(archive), 'manifestSha256': plan['delivery']['manifestSha256']}
+                 'sha256': handoff.sha(archive), 'manifestSha256': plan['delivery']['manifestSha256'],
+                 'qualification': native}
     (producer / 'candidate.json').write_text(json.dumps(candidate))
     frozen = tmp_path / 'frozen'; frozen.mkdir()
     (frozen / 'frozen-sources.json').write_text('{}\n'); (frozen / 'runtime-seed.lock').write_text('original lock\n')
@@ -77,12 +84,14 @@ def retained(tmp_path, built, monkeypatch):
                     'sha':hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest(),
                     'content':base64.b64encode(data).decode()}
     github.source_files=SourceGithub().source_files
-    qualification={'evidence':evidence,'candidate':'exact release candidate','receipts':tmp_path/'qualified'}
+    qualification=application_qualification(root,evidence,SOURCE,VERSION,monkeypatch)
     qualified=[]
+    qualify_windows=handoff.qualify_windows
     def qualify(path, **kwargs):
         assert json.loads(path.read_bytes())['qualification']['probe']['stage']=='complete'
         assert kwargs['qualification']==qualification
         qualified.append(path)
+        return qualify_windows(path, **kwargs)
     monkeypatch.setattr(handoff,'qualify_windows',qualify)
     return root, dist, app, github, selected, evidence, qualification, qualified
 
@@ -108,6 +117,9 @@ def test_original_windows_setup_is_verified_and_private_inputs_are_not_public(re
     assert not any('signed-host' in request[3] for request in github.reads)
     # Producer and application sources deliberately differ; compiler uses original producer.
     assert receipt['nativeDelivery']['producers'][0]['compilerSources']['source']=='b'*40
+    graph_proof=receipt['nativeDelivery']['producers'][0]['graphQualification']
+    assert graph_proof['record']==json.loads((github.originals['consumer-host-windows-x86_64']/'candidate.json').read_bytes())['qualification']
+    assert set(graph_proof['files'])=={'manifest.json','materialization.json','wheel-receipts.json','uv.lock'}
     import release as publisher
     monkeypatch.setattr(publisher,'run',lambda *a,**k:pytest.fail('must not invoke legacy online verifier'))
     assert publisher.consumer_assets(Path(__file__).parents[1],dist,VERSION,SOURCE)==[]
@@ -142,3 +154,115 @@ def test_complete_windows_selection_skips_preview_build_download_and_verificatio
     assembly=next(s for s in jobs['release']['steps'] if 'consumer_release_handoff.py assets' in s.get('run',''))
     assert '--candidate "$RELEASE_CANDIDATE" --receipts' in assembly['run']
     assert "needs.prepare.result == 'success'" in jobs['release']['if']
+
+
+@pytest.fixture
+def corrected_setup(retained, tmp_path):
+    """A separate synthetic compiler run, never a native acceptance claim."""
+    _, _, _, github, selected, *_ = retained
+    original = github.originals['consumer-host-windows-x86_64']
+    corrected = tmp_path / 'corrected-setup'
+    setup = corrected / 'windows-setup'
+    scripts = corrected / 'producer-scripts'
+    shutil.copytree(original / 'windows-setup', setup)
+    shutil.copytree(original / 'producer-scripts', scripts)
+    compiler_input = scripts / 'windows_bootstrap_native.cs'
+    compiler_input.write_bytes(compiler_input.read_bytes() + b'\n// separate corrected compiler source\n')
+    report = json.loads((setup / windows.REPORT).read_bytes())
+    executable = setup / windows.names(VERSION)
+    executable.write_bytes(b'MZ corrected synthetic Setup')
+    (setup / windows.STABLE).write_bytes(executable.read_bytes())
+    report['exe'] = {'name': executable.name, 'bytes': executable.stat().st_size, 'sha256': handoff.sha(executable)}
+    plan = json.loads((setup / windows.PLAN).read_bytes())
+    report['buildInputs'] = {name: {'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
+        for name, raw in sources(scripts, consumer=plan, command=(setup / 'amplifier-unified.exe').read_bytes()).items()}
+    (setup / windows.REPORT).write_text(json.dumps(report))
+    (setup / windows.SUMS).write_text(''.join(f'{handoff.sha(setup/name)}  {name}\n'
+        for name in handoff.windows_names(VERSION)[:-1]))
+    (setup / 'windows-defender-scan.json').unlink()
+    archive = next((original / 'archive').glob('*.zip'))
+    clean_scan(setup, archive)
+    record = json.loads((original / 'producer-scripts.json').read_bytes())
+    record['source'] = 'c' * 40
+    for row in record['files']:
+        raw = (scripts / row['file']).read_bytes()
+        row.update(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest(),
+                   gitBlob=hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest())
+    (corrected / 'producer-scripts.json').write_text(json.dumps(record))
+    selected['hosts'][0]['setup'] = {'runId': '103', 'source': 'c' * 40, 'attempt': 1}
+    original_host = {'repository': handoff.UNIFIED, **selected['hosts'][0]['host'],
+        'workflow': '.github/workflows/consumer-host-candidates.yml', 'artifact': 'consumer-host-windows-x86_64',
+        'artifactId': 123, 'transportSha256': 'f' * 64}
+    receipt = {'schemaVersion': 1, 'kind': 'windows-setup-candidate', 'target': 'windows-x86_64',
+        'source': SOURCE, 'version': VERSION,
+        'producer': {'repository': handoff.UNIFIED, **selected['hosts'][0]['setup']},
+        'originalHost': original_host, 'archiveUnchanged': True,
+        'archive': {'name': archive.name, 'sha256': handoff.sha(archive), 'manifestSha256': report['manifestSha256']},
+        'setupFiles': {name: handoff.sha(setup / name) for name in handoff.windows_setup_files(VERSION)}}
+    (corrected / handoff.WINDOWS_SETUP_RECEIPT).write_text(json.dumps(receipt))
+    github.originals[handoff.WINDOWS_SETUP_ARTIFACT] = corrected
+
+    class SourceGithub(handoff.Github):
+        def json(self, endpoint):
+            assert endpoint.endswith('?ref=' + 'c' * 40)
+            name = endpoint.split('/scripts/')[1].split('?')[0]
+            raw = (scripts / name).read_bytes()
+            return {'path': 'scripts/' + name, 'encoding': 'base64', 'size': len(raw),
+                    'sha': hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest(),
+                    'content': base64.b64encode(raw).decode()}
+    github.source_files = SourceGithub().source_files
+    return retained, corrected, receipt
+
+
+def test_separate_setup_preserves_original_payload_frozen_graph_and_producer(corrected_setup, tmp_path):
+    retained, corrected, setup_receipt = corrected_setup
+    root, dist, _, github, selected, *_ = retained
+    original = github.originals['consumer-host-windows-x86_64']
+    frozen = github.originals['consumer-frozen-sources']
+    before = {path: path.read_bytes() for folder in (original, frozen)
+              for path in folder.rglob('*') if path.is_file()}
+    assert handoff.selection(json.dumps(selected), root=root, source=SOURCE, version=VERSION) == selected
+    receipt = assemble(retained, tmp_path)
+    proof = receipt['nativeDelivery']['producers'][0]
+    assert proof['host'] == setup_receipt['originalHost']
+    assert proof['frozen']['runId'] == proof['host']['runId'] == '101'
+    assert proof['setup']['runId'] == '103'
+    assert proof['compilerSources']['source'] == 'c' * 40
+    assert proof['inputs'] == json.loads((original / 'producer-inputs.json').read_bytes())
+    assert proof['collectionInputs'] == json.loads((frozen / 'producer-inputs.json').read_bytes())
+    assert proof['graphQualification']['record'] == json.loads((original / 'candidate.json').read_bytes())['qualification']
+    archive = next((original / 'archive').glob('*.zip'))
+    assert (dist / archive.name).read_bytes() == archive.read_bytes()
+    assert (dist / archive.with_suffix('.manifest.json').name).read_bytes() == archive.with_suffix('.manifest.json').read_bytes()
+    assert (dist / windows.names(VERSION)).read_bytes() == (corrected / 'windows-setup' / windows.names(VERSION)).read_bytes()
+    assert (dist / windows.names(VERSION)).read_bytes() != (original / 'windows-setup' / windows.names(VERSION)).read_bytes()
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+    assert [p.name for p in handoff.verify_delivery(dist, receipt, root=root)] == [
+        *handoff.windows_names(VERSION), handoff.WINDOWS_SETUP_RECEIPT]
+    assert len([r for r in github.reads if r[3] == handoff.WINDOWS_SETUP_ARTIFACT]) == 1
+
+
+@pytest.mark.parametrize('change', ['original-run', 'original-attempt', 'original-source', 'original-artifact',
+    'original-transport', 'payload', 'manifest', 'producer', 'old-scan', 'compiler'])
+def test_separate_setup_refuses_other_originals_payloads_compilers_or_scans(corrected_setup, tmp_path, change):
+    retained, corrected, receipt = corrected_setup
+    setup = corrected / 'windows-setup'
+    if change == 'original-run': receipt['originalHost']['runId'] = '102'
+    elif change == 'original-attempt': receipt['originalHost']['attempt'] = 2
+    elif change == 'original-source': receipt['originalHost']['source'] = 'd' * 40
+    elif change == 'original-artifact': receipt['originalHost']['artifactId'] = 124
+    elif change == 'original-transport': receipt['originalHost']['transportSha256'] = 'd' * 64
+    elif change == 'payload': receipt['archive']['sha256'] = 'd' * 64
+    elif change == 'manifest': receipt['archive']['manifestSha256'] = 'd' * 64
+    elif change == 'producer': receipt['producer']['source'] = 'b' * 40
+    elif change == 'old-scan':
+        original = retained[3].originals['consumer-host-windows-x86_64']
+        shutil.copyfile(original / 'windows-setup/windows-defender-scan.json', setup / 'windows-defender-scan.json')
+        receipt['setupFiles']['windows-defender-scan.json'] = handoff.sha(setup / 'windows-defender-scan.json')
+    else:
+        path = corrected / 'producer-scripts/windows_bootstrap_native.cs'
+        path.write_bytes(path.read_bytes() + b'// changed after compilation\n')
+    (corrected / handoff.WINDOWS_SETUP_RECEIPT).write_text(json.dumps(receipt))
+    with pytest.raises(ValueError):
+        assemble(retained, tmp_path)
+    assert not (retained[1] / 'complete-hosts.json').exists()

@@ -156,8 +156,9 @@ Anonymous mode is for public sources. Private sources still require authorized
 access and will fail in this mode. Personal Git proxy/CA configuration is also
 bypassed; configure necessary transport settings through the process environment.
 This is a download compatibility option, not a sandbox for arbitrary Git sources.
-For a fresh installation, `scripts/install.sh --anonymous` applies this policy
-to dependency downloads and the new background service as well.
+For the older online script installation, `scripts/install.sh --anonymous` applies
+this policy to dependency downloads and the new background service as well. See
+[installer downloads](INSTALL.md#downloads) for full installers.
 
 To reinstall a specific trusted release wheel or Git revision instead of looking
 up the latest release:

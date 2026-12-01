@@ -1,0 +1,223 @@
+"""Bind one original Linux baseline and reuse the sealed lifecycle in owned WSL."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import zipfile
+
+REPOSITORY = "microsoft/amplifier-unified"
+TARGET = "linux-x86_64"
+
+
+def sha(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def version(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\d+\.\d+\.\d+", value):
+        raise ValueError("Select an exact stable payload version")
+    return tuple(map(int, value.split(".")))
+
+
+def selected(selection):
+    if (set(selection) != {"run", "source", "artifact", "sha256"}
+            or not all(re.fullmatch(r"[0-9]+", str(selection.get(key, ""))) for key in ("run", "artifact"))
+            or not re.fullmatch(r"[a-f0-9]{40}", selection.get("source", ""))
+            or not re.fullmatch(r"[a-f0-9]{64}", selection.get("sha256", ""))):
+        raise ValueError("Select the baseline's original run, source, artifact and digest together")
+
+
+def provenance(selection, run, artifact):
+    selected(selection)
+    if (run.get("id") != int(selection["run"]) or run.get("run_attempt") != 1
+            or run.get("head_sha") != selection["source"] or run.get("status") != "completed"
+            or run.get("conclusion") != "success" or run.get("repository", {}).get("full_name") != REPOSITORY
+            or run.get("path") != ".github/workflows/consumer-host-candidates.yml"
+            or artifact.get("id") != int(selection["artifact"]) or artifact.get("expired") is not False
+            or artifact.get("name") != "consumer-host-" + TARGET
+            or artifact.get("digest") != "sha256:" + selection["sha256"]
+            or artifact.get("workflow_run", {}).get("id") != int(selection["run"])
+            or artifact.get("workflow_run", {}).get("head_sha") != selection["source"]):
+        raise ValueError("The baseline is not the selected successful original native artifact")
+
+
+def payload(folder, *, source=None):
+    folder = Path(folder)
+    value = json.loads((folder / "candidate.json").read_bytes())
+    version(value.get("version"))
+    if (value.get("target") != TARGET or not re.fullmatch(r"[a-f0-9]{40}", value.get("revision", ""))
+            or (source is not None and value["revision"] != source)
+            or not all(re.fullmatch(r"[a-f0-9]{64}", value.get(key, "")) for key in ("sha256", "manifestSha256"))):
+        raise ValueError("The baseline source, target or payload digests differ")
+    stem = "amplifier-unified-" + value["version"] + "-" + TARGET
+    archive = folder / "archive" / (stem + ".zip")
+    manifest = folder / "archive" / (stem + ".manifest.json")
+    if sha(archive) != value["sha256"] or sha(manifest) != value["manifestSha256"]:
+        raise ValueError("The selected payload bytes changed")
+    raw = manifest.read_bytes()
+    model = json.loads(raw)
+    with zipfile.ZipFile(archive) as zipped:
+        if zipped.namelist().count("bundle.json") != 1 or zipped.read("bundle.json") != raw:
+            raise ValueError("The archive differs from its selected manifest")
+    if any(model.get(key) != expected for key, expected in
+           (("target", TARGET), ("source", value["revision"]), ("version", value["version"]))):
+        raise ValueError("The payload manifest identity differs")
+    return {**value, "archive": str(archive.resolve()), "manifest": str(manifest.resolve())}
+
+
+def baseline(folder, candidate=None):
+    folder = Path(folder)
+    proof = json.loads((folder / "original-baseline.json").read_bytes())
+    provenance(proof["selection"], proof["run"], proof["artifact"])
+    result = payload(folder, source=proof["selection"]["source"])
+    if candidate is not None and (version(result["version"]) >= version(candidate["version"])
+                                  or result["revision"] == candidate["revision"]):
+        raise ValueError("Use an older, distinct exact baseline payload")
+    return result
+
+
+def acquire(output, selection):
+    # gh owns authentication. No credential enters an argument or saved proof.
+    selected(selection)
+    def api(suffix):
+        return json.loads(subprocess.check_output(["gh", "api", f"repos/{REPOSITORY}/actions/{suffix}"]))
+    run = api("runs/" + selection["run"])
+    artifact = api("artifacts/" + selection["artifact"])
+    provenance(selection, run, artifact)
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=False)
+    zipped = output / "original-artifact.zip"
+    with zipped.open("xb") as stream:
+        subprocess.run(["gh", "api", f"repos/{REPOSITORY}/actions/artifacts/{selection['artifact']}/zip"],
+                       stdout=stream, check=True)
+    if sha(zipped) != selection["sha256"]:
+        raise ValueError("The downloaded original GitHub artifact digest differs")
+    with zipfile.ZipFile(zipped) as source:
+        def copy(name, limit):
+            if source.namelist().count(name) != 1 or source.getinfo(name).file_size > limit:
+                raise ValueError("The selected original artifact member is absent, duplicated or too large")
+            destination = output / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with source.open(name) as reader, destination.open("xb") as writer:
+                shutil.copyfileobj(reader, writer)
+        copy("candidate.json", 1024 * 1024)
+        candidate = json.loads((output / "candidate.json").read_bytes())
+        version(candidate.get("version"))
+        stem = "archive/amplifier-unified-" + candidate["version"] + "-" + TARGET
+        copy(stem + ".zip", 2 * 1024 ** 3)
+        copy(stem + ".manifest.json", 16 * 1024 ** 2)
+    (output / "original-baseline.json").write_text(json.dumps(
+        {"selection": selection, "run": run, "artifact": artifact}, indent=2) + "\n")
+    baseline(output)
+    zipped.unlink()  # Verified inner originals and finite remote receipt remain.
+
+
+def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux, decoded, output):
+    older = baseline(baseline_artifact, receipt)
+    newer = payload(artifact, source=receipt["revision"])
+    if any(newer[key] != receipt["delivery"][key] for key in ("sha256", "manifestSha256")):
+        raise ValueError("The installer and selected update payload differ")
+    if (resource.get("home") != home or resource.get("kind") != "owned-consumer-installation-trial"
+            or not isinstance(resource.get("uid"), int) or resource["uid"] < 20000
+            or not re.fullmatch(r"[a-f0-9]{32}", resource.get("taskId", ""))):
+        raise ValueError("Use the original owned WSL account and task identity")
+    fixtures = Path(__file__).parent
+    destination = home + "/sealed-update"
+    copies = {"baseline.zip": Path(older["archive"]), "candidate.zip": Path(newer["archive"]),
+              "consumer_installed_lifecycle.py": fixtures / "consumer_installed_lifecycle.py",
+              "consumer_wsl_service_update.py": fixtures / "consumer_wsl_service_update.py",
+              "consumer_script_migration.py": fixtures / "consumer_script_migration.py",
+              "consumer_api_model.py": fixtures / "consumer_api_model.py",
+              "consumer_linux_network.py": fixtures / "consumer_linux_network.py",
+              "consumer_bundles.py": fixtures.parents[1] / "amplifier_web/consumer_bundles.py"}
+    linux(["install", "-d", "-m", "700", "-o", user, "-g", user, destination], "update-owned-directory")
+    for name, path in copies.items():
+        mapped = decoded(linux(["wslpath", "-a", str(path.resolve())], "update-source-" + name).stdout)
+        linux(["install", "-m", "400", "-o", user, "-g", user, mapped, destination + "/" + name],
+              "update-copy-" + name, timeout=120)
+    # The installed old updater and both exact payloads run offline. Only the
+    # source of the selected download and readiness failure are fixture inputs.
+    code = ("import sys; sys.path.insert(0,sys.argv[1]); import consumer_bundles as b; "
+            "b.stage_archive(sys.argv[1]+'/baseline.zip',sys.argv[1]+'/seed',"
+            "expected_archive_sha256=sys.argv[2],expected_sha256=sys.argv[3],target='linux-x86_64')")
+    linux(["runuser", "--user", user, "--", "python3", "-B", "-c", code, destination,
+           older["sha256"], older["manifestSha256"]], "update-stage-old-interpreter", timeout=240)
+    original_namespace = decoded(linux(["readlink", "/proc/self/ns/net"], "update-original-network-namespace").stdout)
+    if not re.fullmatch(r"net:\[[0-9]+\]", original_namespace):
+        raise ValueError("The owning fixture could not observe its original network namespace")
+    args = ["runuser", "--user", user, "--", destination + "/seed/python/bin/python3.13", "-B", "-I",
+            destination + "/consumer_installed_lifecycle.py", "--archive", destination + "/candidate.zip",
+            "--archive-sha256", newer["sha256"], "--manifest-sha256", newer["manifestSha256"],
+            "--source", newer["revision"], "--version", newer["version"], "--target", TARGET,
+            "--baseline-archive", destination + "/baseline.zip", "--baseline-sha256", older["sha256"],
+            "--baseline-manifest-sha256", older["manifestSha256"], "--baseline-source", older["revision"],
+            "--baseline-version", older["version"], "--output", destination + "/result",
+            "--linux-host-network-namespace", original_namespace, "--stage-service-update"]
+    try:
+        linux(["unshare", "--net", "sh", "-c", 'ip link set lo up; exec "$@"', "consumer-wsl-update", *args],
+              "sealed-update-lifecycle", timeout=600)
+    finally:
+        # A later success-stage failure must not erase the earlier rollback.
+        saved = linux(["cat", destination + "/result/lifecycle-result.json"],
+                      "sealed-rollback-observation", check=False)
+        if saved.returncode == 0:
+            (Path(output) / "sealed-rollback-observation.json").write_text(
+                json.dumps(json.loads(decoded(saved.stdout)), indent=2) + "\n")
+    result = json.loads(decoded(linux(["cat", destination + "/result/result.json"], "sealed-update-result").stdout))
+    if (result.get("source") != newer["revision"] or result.get("archiveSha256") != newer["sha256"]
+            or result.get("baselineVersion") != older["version"] or result.get("candidateVersion") != newer["version"]
+            or result.get("finalActiveGeneration") is not None
+            or result.get("ordinaryUpdaterRollback") != "verified original payload restored; work gate reopened"):
+        raise RuntimeError("The original sealed update and rollback did not complete")
+    result["baselineProvenance"] = json.loads((Path(baseline_artifact) / "original-baseline.json").read_bytes())
+    (Path(output) / "sealed-update-result.json").write_text(json.dumps(result, indent=2) + "\n")
+    staged = json.loads(decoded(linux(["cat", destination + "/result/service-update-stage.json"],
+                                     "service-update-stage").stdout))
+    if (staged.get("source") != newer["revision"] or staged.get("version") != newer["version"]
+            or staged.get("baselineSource") != older["revision"]
+            or staged.get("baselineVersion") != older["version"]
+            or staged.get("root") != destination + "/result/installed"
+            or any(staged.get("delivery", {}).get(key) != newer[key] for key in ("sha256", "manifestSha256"))
+            or not staged.get("python", "").startswith(staged["root"] + "/app/updates/")):
+        raise ValueError("The successful service update differs from the selected originals")
+    (Path(output) / "service-update-stage.json").write_text(json.dumps(staged, indent=2) + "\n")
+    service_result = destination + "/result/service-update/result.json"
+    observed = None
+    try:
+        linux(["runuser", "--user", user, "--", "env",
+            "AMPLIFIER_CONSUMER_SCRIPT_TRIAL=" + resource["taskId"],
+            "XDG_RUNTIME_DIR=/run/user/" + str(resource["uid"]),
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + str(resource["uid"]) + "/bus",
+            "AMPLIFIER_WEB_HOME=" + staged["root"] + "/app",
+            "AMPLIFIER_HOME=" + staged["root"] + "/shared",
+            "AMPLIFIER_SESSION_STATE_HOME=" + staged["root"] + "/ownership",
+            staged["python"], "-B", "-I", destination + "/consumer_wsl_service_update.py",
+            "--resource", home + "/migration-resource.json", "--stage", destination + "/result/service-update-stage.json",
+            "--output", destination + "/result/service-update"], "sealed-service-update", timeout=600)
+    finally:
+        saved = linux(["cat", service_result], "sealed-service-update-result", check=False)
+        if saved.returncode == 0:
+            observed = json.loads(decoded(saved.stdout))
+            (Path(output) / "sealed-service-update-result.json").write_text(json.dumps(observed, indent=2) + "\n")
+    if (not isinstance(observed, dict) or observed.get("ok") is not True or observed.get("source") != newer["revision"]
+            or observed.get("before") != observed.get("after")
+            or observed.get("cleanup") != {"ownedServiceStopped": True, "unitAbsent": True}):
+        raise RuntimeError("The original service update did not finish and preserve its saved state")
+    result["successfulServiceUpdate"] = observed
+    return result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    acquire(args.output, {key: os.environ[environment] for key, environment in
+            (("run", "BASELINE_RUN_ID"), ("source", "BASELINE_SOURCE"),
+             ("artifact", "BASELINE_ARTIFACT_ID"), ("sha256", "BASELINE_ARTIFACT_SHA256"))})

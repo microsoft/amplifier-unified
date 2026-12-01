@@ -2723,7 +2723,7 @@ def test_design_entry_on_the_journal_names_what_the_cases_above_show():
 
 
 def shown_by_the_product(deleter, monkeypatch, *, as_shown=False):
-    """Every question and message that the README item speaks about, as the public uninstall shows it.
+    """Every question and message that the Windows guide item speaks about, as the public uninstall shows it.
 
     One installation, in the order of a person's journey: the questions with answers that change nothing,
     a delete that stops three times, a second uninstall, and the delete whose last step cannot start.
@@ -3058,15 +3058,15 @@ def test_two_button_question_and_last_message_of_a_keeping_uninstall_are_exactly
         assert len(state["notices"]) == 1 and len(state["questions"]) == 1
 
 
-# The README item "Uninstall", complete: every paragraph, every list entry, every sentence, in its order.
-# This table is what a person reviews: a change of the README item is a change of this table, and each row
+# The Windows guide item "Uninstall", complete: every paragraph, every list entry, every sentence, in its order.
+# This table is what a person reviews: a change of the Windows guide item is a change of this table, and each row
 # puts the sentence beside the product's words. The case cannot tell whether a sentence follows from its
-# words; it tells that the README is this table and that the product shows these words in these cases.
+# words; it tells that the Windows guide is this table and that the product shows these words in these cases.
 # Beside each sentence: the texts that the product shows (the case, and the words in it) on which the
 # sentence rests. A sentence that rests on no text of the product says why. A sentence that is not in this
-# table cannot be in the README, and a sentence of the product counts only in the case that shows it.
+# table cannot be in the Windows guide, and a sentence of the product counts only in the case that shows it.
 WINDOWS, ABOUT = "Windows' own screens", "about the sentences of this item"
-README_UNINSTALL = [
+GUIDE_UNINSTALL = [
     [  # The first paragraph and the three buttons of the first question.
         [("open **Settings > Apps > Installed apps**, find **Amplifier Unified (unsigned preview)**, select "
           "**More options (…)**, then **Uninstall**, then **Uninstall** again.", WINDOWS),
@@ -3163,24 +3163,23 @@ README_UNINSTALL = [
 ]
 
 
-def readme_uninstall_item():
-    """The item as the README has it: paragraphs, and in each its first part and its list entries."""
-    readme = (REPOSITORY / "README.md").read_text(encoding="utf-8")
-    section = readme.split("\n### Windows 11 (preview)\n", 1)[1].split("\n## ", 1)[0]
+def guide_uninstall_item():
+    """The item as the Windows guide has it: paragraphs, and in each its first part and its list entries."""
+    section = (REPOSITORY / "docs/INSTALL-WINDOWS.md").read_text(encoding="utf-8")
     # The item ends where the next list item or the next text at the left edge begins.
     (item,) = re.findall(r"\n- \*\*Uninstall:\*\* (.*?)(?=\n- \*\*|\n\n\S)", section, re.S)
     return [[" ".join(part.split()) for part in paragraph.split("\n  - ")] for paragraph in item.split("\n\n")]
 
 
-def test_readme_uninstall_item_is_sentence_for_sentence_what_the_product_shows(deleter, monkeypatch):
+def test_guide_uninstall_item_is_sentence_for_sentence_what_the_product_shows(deleter, monkeypatch):
     shown = shown_by_the_product(deleter, monkeypatch)
-    # 1. The README item is exactly the sentences of the table. A second list entry for a button, a sentence
+    # 1. The Windows guide item is exactly the sentences of the table. A second list entry for a button, a sentence
     #    that someone adds, a sentence that is gone or changed: each one fails here.
-    assert readme_uninstall_item() == [[" ".join(sentence for sentence, _ in part) for part in paragraph]
-                                       for paragraph in README_UNINSTALL]
+    assert guide_uninstall_item() == [[" ".join(sentence for sentence, _ in part) for part in paragraph]
+                                       for paragraph in GUIDE_UNINSTALL]
     # 2. Each sentence rests on words that the product shows in the named case, not on words anywhere.
     used = set()
-    for paragraph in README_UNINSTALL:
+    for paragraph in GUIDE_UNINSTALL:
         for part in paragraph:
             for sentence, rests_on in part:
                 if isinstance(rests_on, str):
@@ -3192,28 +3191,29 @@ def test_readme_uninstall_item_is_sentence_for_sentence_what_the_product_shows(d
                     used.add(case)
     assert used == set(shown)
     #    Only these sentences rest on no text of the product.
-    assert [sentence for paragraph in README_UNINSTALL for part in paragraph for sentence, rests_on in part
+    assert [sentence for paragraph in GUIDE_UNINSTALL for part in paragraph for sentence, rests_on in part
             if isinstance(rests_on, str)] == [
         "open **Settings > Apps > Installed apps**, find **Amplifier Unified (unsigned preview)**, select "
         "**More options (…)**, then **Uninstall**, then **Uninstall** again.",
         "These are the results of an uninstall that finishes.",
         "An uninstall can stop before its end."]
     # 3. The three buttons of the first question, each once and in the order of the question.
-    assert [part.split("**")[1] for part in readme_uninstall_item()[0][1:]] == ["No", "Yes", "Cancel"]
+    assert [part.split("**")[1] for part in guide_uninstall_item()[0][1:]] == ["No", "Yes", "Cancel"]
     #    The earlier question has the buttons Yes and No: `owner_notice(confirm=True)` adds MB_YESNO (0x4).
     assert "0x51040 | (0x4 if confirm else 0)" in (REPOSITORY / "amplifier_web" / "windows_installation.py").read_text(
         encoding="utf-8")
-    # 4. What the README says about a stop is true in the cases that it names.
+    # 4. What the Windows guide says about a stop is true in the cases that it names.
     #    "deleted nothing in the folder" is said only of the stop at the journal of a first uninstall.
     assert "This uninstall deleted nothing in the folder." in shown["stop at the journal"]
     for case in ("stop at the data", "stop after the data", "next uninstall stops at the journal"):
         assert "deleted nothing" not in shown[case]
-    #    The README does not say whether Amplifier opens after a stop: the product does not always know it.
-    stops = " ".join(sentence for sentence, _ in README_UNINSTALL[3][0])
+    #    The Windows guide does not say whether Amplifier opens after a stop: the product does not always know it.
+    stops = " ".join(sentence for sentence, _ in GUIDE_UNINSTALL[3][0])
     assert "does not open" not in stops and "Start menu" not in stops
     #    The earlier README said of every uninstall: "It leaves the folder with your chats ...". Nowhere now.
-    assert "It leaves the folder with your chats" not in " ".join(
-        (REPOSITORY / "README.md").read_text(encoding="utf-8").split())
+    for path in ("README.md", "docs/INSTALL.md", "docs/INSTALL-WINDOWS.md"):
+        assert "It leaves the folder with your chats" not in " ".join(
+            (REPOSITORY / path).read_text(encoding="utf-8").split())
 
 
 def test_the_lock_is_this_persons_own_and_has_one_name_for_every_sign_in_session(monkeypatch, tmp_path):
@@ -3294,6 +3294,8 @@ def _setup_source():
 
 def test_setup_creates_no_top_level_name_that_uninstall_does_not_know():
     """Reads setup's source. A new top-level name there must be added to `windows_uninstall` first."""
+    from amplifier_web import windows_consumer_adoption as adoption, windows_consumer_paths as locations
+
     text = _setup_source()
     names, forms = set(), set()
     for argument in re.findall(r"Path\.Combine\((?:root|Storage\.Root),([^,)]*)", text):
@@ -3355,6 +3357,9 @@ def test_setup_creates_no_top_level_name_that_uninstall_does_not_know():
     assert 'string name=ChildPrefix+sequence.ToString(CultureInfo.InvariantCulture);' in text
     assert 'ChildPrefix="upgrade-"+attempt+"-child-";' in text
     names.update(["amplifier_unified-10.20.30-py3-none-any.whl", "child-1.stderr.txt", "child-12.failure.json"])
+    # The Python adoption owner publishes these beside the files made by C#.
+    # Its identity is not a C# path literal, but both records belong to setup.
+    names.update((locations.IDENTITY, adoption.OPERATION))
     names = sorted({name.replace("\\\\", "\\").split("\\")[0] for name in names})
     assert len(names) > 30 and {"app", "uv.zip", "git.tar.bz2", "Launch Unified.lnk", plan.STARTED} <= set(names)
     groups = plan.sort(names, True, packaged=True)  # A complete host made by this setup source.
@@ -3498,7 +3503,7 @@ def native_installation(tmp_path, request):
     """
     import _winapi
     import winreg
-    from amplifier_web import windows_files
+    from amplifier_web import windows_consumer as consumer, windows_consumer_paths as locations, windows_files
     from amplifier_web.deployment import write_private
     store = getattr(request, "param", "source-store")
     assert store in STORES
@@ -3525,12 +3530,18 @@ def native_installation(tmp_path, request):
                 "components.txt": "c", "install.log": "l", "uv.zip": "z", "private-git.json": "{}",
                 "private-git.py": "#", "amplifier_unified-1.0.0-py3-none-any.whl": "w", "Launch Unified.lnk": "l",
                 "launcher-1.0.0-0a1b2c3d/Scripts/pythonw.exe": "MZ", "git/cmd/git.exe": "MZ", "uv/uv.exe": "MZ",
-                "consumer-install.json": "{}", "consumer-qualified.json": "{}",
                 "python/cpython-3.13.17-windows-x86_64-none/python.exe": "MZ, never started",
                 "python/cpython-3.13.17-windows-x86_64-none/Lib/os.py": "#"}
         for name, text in tree.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_text(text)
+        # These are private setup receipts. Ordinary writes on an elevated
+        # runner create Administrator-owned files which the real path reader
+        # correctly refuses, unlike the records that setup publishes.
+        for name in (consumer.RECEIPT, consumer.QUALIFICATION):
+            write_private(root / name, "{}", owned_root=root)
+            assert locations.raw(root, name) == b"{}"
+        assert locations.paths(root) == locations.defaults(root)
         (root / "python/probe").mkdir()
         source = next(path for path in (Path(sys.base_prefix) / "vcruntime140.dll",
                                         Path(os.environ["SystemRoot"]) / "System32/version.dll") if path.exists())

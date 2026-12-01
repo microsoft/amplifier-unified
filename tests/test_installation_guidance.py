@@ -31,18 +31,38 @@ class InstallationGuidanceTests(unittest.TestCase):
                 self.assertIn("--python", command)
                 self.assertEqual(command[command.index("--python") + 1], python)
 
-    def test_windows_preview_offers_one_download_and_states_its_limits(self):
+    def test_platform_downloads_are_versioned_and_pending_rows_have_no_link(self):
+        guide = (ROOT / "docs/INSTALL.md").read_text(encoding="utf-8")
+        table = guide.split("| Computer | Version | Download |\n", 1)[1].split("\n\n", 1)[0]
+        rows = [line.strip("| ").split(" | ") for line in table.splitlines()[1:]]
+        self.assertEqual(len(rows), 6)
+        ready = 0
+        for platform, version, download in rows:
+            with self.subTest(platform=platform):
+                if download == "Pending":
+                    self.assertEqual(version, "—")
+                    continue
+                ready += download.startswith("**Ready:** ")
+                self.assertRegex(download, r"^\*\*(?:Ready|Preview):\*\* ")
+                self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+                links = re.findall(r"\[Download (?:installer|disk image)\]\(([^)]+)\)", download)
+                self.assertEqual(len(links), 1)
+                prefix = f"https://github.com/microsoft/amplifier-unified/releases/download/v{version}/"
+                self.assertTrue(links[0].startswith(prefix), links[0])
+                self.assertIn(version, links[0].removeprefix(prefix))
+        self.assertGreater(ready, 0)
+
+    def test_windows_details_are_linked_and_state_the_preview_limits(self):
         def source(path):
             return (ROOT / path).read_text(encoding="utf-8")
 
         readme = source("README.md")
-        self.assertIn("(#windows-11-preview)", readme)
-        section = readme.split("\n### Windows 11 (preview)\n", 1)[1].split("\n## ", 1)[0]
-        # One link, and it is the name that every release publishes.
-        stable = re.search(r'^STABLE = "([^"]+)"$', source("scripts/windows_consumer_release.py"), re.M).group(1)
-        link = f"https://github.com/microsoft/amplifier-unified/releases/latest/download/{stable}"
-        self.assertEqual(re.findall(r"https://[^)\s]+\.exe", readme), [link])
-        self.assertIn(f"[{stable}]({link})", section)
+        self.assertIn("(docs/INSTALL.md#windows)", readme)
+        guide = source("docs/INSTALL.md")
+        self.assertIn("(INSTALL-WINDOWS.md)", guide)
+        section = source("docs/INSTALL-WINDOWS.md")
+        self.assertIn("(INSTALL.md#downloads)", section)
+        self.assertNotIn("/releases/latest/download/", readme + guide + section)
         # The names in the steps are the ones that the product shows.
         certificate = re.search(r'^ROOT_NAME = "([^"]+)"$', source("amplifier_web/windows_tls.py"), re.M).group(1)
         shell = source("amplifier_web/windows_consumer_shell.py")
@@ -127,10 +147,10 @@ class InstallationGuidanceTests(unittest.TestCase):
         self.assertLessEqual(number(first), number(tested))
         self.assertLessEqual(number(tested), number(current))
         # The item "Uninstall" has its own case, which compares every sentence with what the product shows:
-        # tests/test_windows_uninstall.py, test_readme_uninstall_item_is_sentence_for_sentence_what_the_product_shows.
+        # tests/test_windows_uninstall.py, test_guide_uninstall_item_is_sentence_for_sentence_what_the_product_shows.
         self.assertNotIn("Native Windows is not yet supported", readme)
         # The design stays a record of what is tested, not a support claim.
-        self.assertIn("(docs/design/native-windows-installation.md)", section)
+        self.assertIn("(design/native-windows-installation.md)", section)
         design = source("docs/design/native-windows-installation.md")
         self.assertIn("**not a native Windows support claim**", design)
         self.assertIn("Qualified native Windows support is not claimed.", " ".join(design.split()))
@@ -142,11 +162,11 @@ class InstallationGuidanceTests(unittest.TestCase):
         def plain(text):
             return " ".join(text.split())
 
-        section = source("README.md").split("\n### Windows 11 (preview)\n", 1)[1].split("\n## ", 1)[0]
+        section = source("docs/INSTALL-WINDOWS.md")
         blocks = [block.strip("\n") for block in re.split(r"\n[ \t]*\n", section) if block.strip()]
         texts = [plain(block) for block in blocks]
         # The steps use Microsoft Edge's names, and the section says so before the first step.
-        steps = next(index for index, text in enumerate(texts) if text.startswith("1. Download the setup file:"))
+        steps = next(index for index, text in enumerate(texts) if text.startswith("1. Download the setup file from the Windows row"))
         self.assertIn("The steps below describe Microsoft Edge.", " ".join(texts[:steps]))
         numbered = " ".join(texts[steps:])
         self.assertIn(" 2. Microsoft Edge holds the download ", numbered)
@@ -208,7 +228,7 @@ class InstallationGuidanceTests(unittest.TestCase):
         self.assertIn('"certificate for your account:\\n" + saved)', first_start)
         self.assertIn('"setting up its private connection to your browser.\\n\\n" + support + "\\n\\n"', first_start)
         self.assertIn("owner_notice(blocked)", first_start)
-        # The design's list of what the README states names the three stops too.
+        # The design's list of what the linked Windows details state names the three stops too.
         self.assertIn("three stops that setup or the first start explains by itself",
                       plain(source("docs/design/native-windows-installation.md")))
 

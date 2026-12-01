@@ -1,4 +1,4 @@
-"""Consumer setup's one folder and plain stops; native behavior is CI evidence."""
+"""Consumer setup's bounded software folders and plain stops; native behavior is CI evidence."""
 from __future__ import annotations
 
 import importlib.util
@@ -70,8 +70,11 @@ def test_setup_checks_the_pc_and_folder_before_it_asks_anything():
     precheck = between("internal static string Precheck(", "internal static string[] Explain(")
     steps = [precheck.index(text) for text in (
         'Stage="Checking this PC"', "Platform();", "root.Length>MaxRootLength", "InstallStorage.Check(parent)",
-        "state=RootState(root)", 'if(state=="foreign")', 'if(state=="damaged")',
-        'state=="installed"?"absent":SignInTask(out program)', 'if(task=="unavailable")', 'if(task=="leftover")',
+        "state=RootState(root)", 'state=="installed"?"absent":SignInTask(out existingProgram)',
+        'if(state=="foreign" && existingTask=="present")', 'root=Path.Combine(parent,"AmplifierApp")',
+        'Need(root.Length<=MaxRootLength', 'if(state=="adoption-pending") return root;',
+        'if(state=="foreign")', 'if(state=="damaged")',
+        'string task=state=="installed"?"absent":existingTask;', 'if(task=="unavailable")', 'if(task=="leftover")',
         'if(task=="present")')]
     assert steps == sorted(steps)
     platform = between("internal static void Platform() {", "internal static string RootState(")
@@ -84,16 +87,34 @@ def test_setup_checks_the_pc_and_folder_before_it_asks_anything():
     assert 'if(!GetTokenInformation(identity.Token,18,out type,4,out length)) return "administrator";' in elevation
 
 
-def test_one_fixed_folder_is_created_marked_and_never_adopted():
+def test_selected_software_folder_is_created_exclusively_and_marked():
     consumer = between("static string InstallConsumer(", "static DialogResult Say(")
     order = [consumer.index(text) for text in (
-        "new InstallStorage(Path.GetDirectoryName(root),RootName)", "created=true;",
+        "new InstallStorage(Path.GetDirectoryName(root),Path.GetFileName(root))", "created=true;",
+        'Need(String.Equals(Storage.Root,root,StringComparison.OrdinalIgnoreCase)',
         "PrivateText(Path.Combine(root,Started)", 'LogPath=Path.Combine(root,"install.log")',
         '"--audit"', "PrivateText(Path.Combine(root,Complete)", "Installed=true;", '"--integrate"',
         # A finished installation does not keep the mark of unfinished work.
         "File.Delete(Path.Combine(root,Started))", "Process.Start(AppStart(root))")]
     assert order == sorted(order)
     assert "Guid.NewGuid" not in consumer and "amplifier-install-" not in consumer
+    precheck = between("internal static string Precheck(", "internal static string[] Explain(")
+    assert precheck.count('root=Path.Combine(parent,') == 2
+    assert 'root=Path.Combine(parent,RootName);' in precheck
+    assert 'root=Path.Combine(parent,"AmplifierApp");' in precheck
+    # Only the sealed-payload setup can offer adoption; a classic installer
+    # refuses before it creates or repairs a software folder.
+    retained = between('if(task=="present") {', "return root;", precheck)
+    assert retained.index('Text(plan,"kind")!="windows-consumer-packaged"') < retained.index(
+        'state=state=="unfinished"?"adopt-unfinished":"adopt";')
+    # Successful runtime audit and the native owner's committed response both
+    # precede completion. A failed/unknown adoption cannot become a fresh setup.
+    adoption_order = [consumer.index(text) for text in (
+        '"--audit"', "if(adopting) {", "AdoptExisting(python,root,env)",
+        "PrivateText(Path.Combine(root,Complete)", "Installed=true;")]
+    assert adoption_order == sorted(adoption_order)
+    assert ('if(!adopting) {\n                Stage="Starting Amplifier";\n'
+            '                Process.Start(AppStart(root));\n            }') in consumer
     storage = (SCRIPTS / "install.ps1").read_text(encoding="utf-8")
     fixed = between("public InstallStorage(string parent, string name, bool existing) {", "public void Validate()", storage)
     assert fixed.index("Unsafe bootstrap root name") < fixed.index("Traverse(parent)") < fixed.index("CreateExact(Root)")
@@ -151,11 +172,13 @@ def test_unfinished_attempts_are_removed_and_installations_never_are():
     assert "FileAttributes.ReparsePoint)!=0) Directory.Delete(entry,false)" in contents  # never enters a link
     assert contents.index("RemoveContents(entry,null)") < contents.index("File.Delete(marker)")  # marker last
     consumer = between("static string InstallConsumer(", "static DialogResult Say(")
-    cleanup = between("} catch(Exception) {\n                // Storage has released its pins.", "throw;", consumer)
-    assert "if(created && !Installed) {" in cleanup and "RemoveUnfinished(root)" in cleanup
+    cleanup = between("} catch(Exception error) {\n                // Storage has released its pins.", "throw;", consumer)
+    assert ('if(created && !Installed && !File.Exists(Path.Combine(root,"consumer-adoption-operation.json"))) {'
+            in cleanup and "RemoveUnfinished(root)" in cleanup)
     # A folder that this run did not create is never deleted on failure.
-    assert "Directory.Delete" not in cleanup and "!created" not in cleanup
-    assert consumer.index('if(state=="unfinished") {') < consumer.index("new InstallStorage(")
+    assert "Directory.Delete" not in cleanup
+    assert cleanup.index("RecordFailure(root,error)") < cleanup.index("Need(recorded,") < cleanup.index("RemoveUnfinished(root)")
+    assert consumer.index('if(state=="unfinished" || state=="adopt-unfinished") {') < consumer.index("new InstallStorage(")
     opened = between("static int OpenInstalled(", "static int ConsumerWindow()")
     assert "RemoveUnfinished" not in opened and "RemoveContents" not in opened
     # The installation is checked again, and held, while Windows starts it.
@@ -167,6 +190,9 @@ def test_unfinished_attempts_are_removed_and_installations_never_are():
     # A new private folder, created exclusively; never a predictable or adopted one.
     assert "new InstallStorage(parent,name)" in saved and "storage.CreateFile(" in saved
     assert "Directory.CreateDirectory" not in saved and "File.Copy" not in saved
+    assert "string parent=Path.GetDirectoryName(root);" in saved
+    assert saved.index("source.HoldFile(file,false)") < saved.index("new FileStream(file,")
+    assert removal.index("Setup diagnostics could not be preserved.") < removal.index("RemoveContents(")
 
 
 EMPTIED = ("Setup cannot install Amplifier yet. Setup found an installation record in this folder:\n{root}\n\n"
@@ -369,7 +395,11 @@ def test_setup_without_a_launcher_program_says_what_its_own_look_finds():
     # The marker identifier still occurs only at declaration, classification and write.
     # Error messages saying "Complete host" are not marker accesses.
     code = re.sub(r'"(?:[^"\\]|\\.)*"', '""', SOURCE)
-    assert len(re.findall(r"\bComplete\b", code)) == 3
+    # An interrupted adoption is recovery evidence, not an unfinished folder
+    # that setup can delete. Its completed form uses the same completion marker.
+    assert ('return File.Exists(Path.Combine(root,Complete))?"installed":"adoption-pending";' in marked)
+    assert marked.index('"consumer-adoption-operation.json"') < marked.index('return "installed"')
+    assert len(re.findall(r"\bComplete\b", code)) == 4
     assert "PrivateText(Path.Combine(root,Complete),Json.Serialize(" in SOURCE
     assert "uninstall" not in EMPTIED.lower()  # A file that reads as a journal is no proof of an uninstall.
     assert "cannot start" not in EMPTIED  # Setup looked for one program file only.
@@ -776,7 +806,8 @@ def test_a_second_setup_run_says_that_chats_and_settings_are_kept_only_where_its
     # What setup found: it read the entry record and looked for the entry. A second setup run does not
     # read the start-at-sign-in task, so the text does not say that Amplifier does not start at sign-in.
     assert "setup did not find it in the Start menu" in ADD and "sign in" not in ADD
-    assert 'string task=state=="installed"?"absent":SignInTask(out program);' in SOURCE
+    assert 'string existingTask=state=="installed"?"absent":SignInTask(out existingProgram);' in SOURCE
+    assert 'string task=state=="installed"?"absent":existingTask;' in SOURCE
     # What setup does: it tries to start the launcher. The message comes before the start, Windows can
     # refuse the start, and the launcher can refuse to open Amplifier.
     assert "Setup tries to start Amplifier now." in UNADDED
@@ -911,7 +942,13 @@ def test_a_second_setup_run_starts_no_launcher_on_a_folder_with_an_uninstall_rec
             "                            app=await Task.Run(()=>StartApp(root));\n"
             "                            started=true;\n"
             "                        }\n") in second
-    assert second.count("StartApp(") == 1 and SOURCE.count("StartApp(") == 2 and SOURCE.count("AppStart(root)") == 3
+    assert second.count("StartApp(") == 1 and SOURCE.count("StartApp(") == 2 and SOURCE.count("AppStart(root)") == 4
+    # The added start belongs only to a successful migration's explicit Yes.
+    install = between("static int InstallWindow(", "static void Install(")
+    start = between("if(adopting) {", "} else Say(", install)
+    assert install.index("await work;result=0;") < install.index("if(adopting) {")
+    assert start.index("Start Amplifier now?") < start.index(
+        "MessageBoxButtons.YesNo,MessageBoxIcon.Information)==DialogResult.Yes)") < start.index("Process.Start(AppStart(root));")
     assert "else result=listed?0:1;" in second
     # The texts, complete.
     conditions, texts = returns(between("internal static string Removing(", "internal static string Unstarted("))
@@ -1143,6 +1180,10 @@ def test_stop_text_is_plain_and_never_the_old_generic_sentence():
         assert retired not in between("static void ShowStop(", "static void Install(")
     shown = between("static void ShowStop(", "static ProcessStartInfo AppStart(")
     assert "What happened:" in shown and "What to do:" in shown
+    failed = between("bool recorded=!created || RecordFailure(root,error);", "// Storage has released its pins. The verified archive")
+    pending = failed[failed.index('else if(!Installed && File.Exists(Path.Combine(root,"consumer-adoption-operation.json")))'):]
+    assert 'Amplifier may now be paused.' in pending and 'choose recovery before trying to install again' in pending
+    assert 'Setup changed nothing' not in pending and 'RemoveUnfinished' not in pending
     explain = between("internal static string[] Explain(", "static string SaveDiagnostics(")
     # Private exception text, child output and network values are never shown.
     assert "error.Message+" not in explain and "ToString()" not in explain
@@ -1151,7 +1192,8 @@ def test_stop_text_is_plain_and_never_the_old_generic_sentence():
         "Removing an unfinished earlier setup", "Preparing the Amplifier folder", "Downloading setup tools",
         "Unpacking Amplifier", "Installing Python", "Installing Git and shell tools (this takes a few minutes)", "Downloading Amplifier",
         "Installing Amplifier (this takes a few minutes)", "Checking the installation",
-        "Adding Amplifier to the Start menu", "Removing the unfinished files", "Starting Amplifier"]
+        "Pausing Amplifier and keeping your chats and settings", "Adding Amplifier to the Start menu",
+        "Removing the unfinished files", "Starting Amplifier"]
 
 
 def test_downloads_retry_in_the_same_private_file_and_refusals_do_not():
@@ -1159,3 +1201,74 @@ def test_downloads_retry_in_the_same_private_file_and_refusals_do_not():
     assert "attempt==3 || !(error is WebException || error is IOException)" in copy
     assert copy.index("output.SetLength(0)") < copy.index("System.Threading.Thread.Sleep")
     assert copy.count("Storage.CreateFile(temporary)") == 1  # never a second, adopted file
+
+
+def test_adoption_delegates_only_the_receipt_and_keeps_both_failure_causes():
+    adoption = between("internal static Dictionary<string,object> AdoptExisting(",
+                       "internal static void PrepareAdoptionRecovery(")
+    order = [adoption.index(text) for text in (
+        'Storage.ReplaceableFile(Path.Combine(root,"consumer-install.json"))',
+        'Child(python,new[]{"-I","-B","-m",', '"--adopt"',
+        '(bool)adopted["committed"]', "return adopted;", "replacement.Dispose();")]
+    assert order == sorted(order)
+    assert 'catch(Exception error) { childFailure=error; throw; }' in adoption
+    assert 'throw new AggregateException(' in adoption and 'childFailure,pinFailure' in adoption
+    assert "Storage.Dispose" not in adoption and "EnableToolWrites" not in adoption
+    # No other program/archive/directory pin is released by this call site.
+    assert SOURCE.count("Storage.ReplaceableFile(") == 1
+
+
+def test_receipt_scope_requires_private_immutable_pin_and_revalidates_replacement():
+    storage = (SCRIPTS / "install.ps1").read_text(encoding="utf-8")
+    lease = between("public IDisposable ReplaceableFile(", "void RestoreReplacement(", storage)
+    assert "AssertOwnedPath(path)" in lease
+    assert "replacements.Contains(path)" in lease and "!pins.TryGetValue(path,out pin)" in lease
+    assert "pin.directory || !pin.privateAcl || pin.mutable" in lease
+    assert lease.index("Verify(pin)") < lease.index("pins.Remove(path)") < lease.index("pin.handle.Dispose()")
+    assert "order.Remove(pin)" in lease
+    assert not any(name in lease for name in ("pins.Clear", "order.Clear", "EnableToolWrites", "CreateFileW"))
+    restore = between("void RestoreReplacement(", "public void TrustExecutable(", storage)
+    assert "AssertOwnedPath(path); Hold(path,false,true,false);" in restore
+    assert "replacementUnconfirmed=true; throw;" in restore
+    validate = between("public void Validate(", "public void ReserveArchive(", storage)
+    assert "replacementUnconfirmed || replacements.Count!=0" in validate
+    owned = between("public void AssertOwnedPath(", "public void CreateDirectory(", storage)
+    assert "replacementUnconfirmed" in owned
+
+
+def test_recovery_pins_existing_log_and_waits_for_consent_before_namespace_writes():
+    prepare = between("internal static void PrepareAdoptionRecovery(", "static int AdoptionRecoveryWindow(")
+    assert 'LogPath=Path.Combine(root,"install.log")' in prepare
+    assert "Storage.HoldFile(LogPath,true)" in prepare
+    assert 'ChildPrefix="recovery-"+Guid.NewGuid().ToString("N")+"-"' in prepare
+    assert "ChildSequence=0" in prepare
+    assert "PrivateText" not in prepare and "EnableToolWrites" not in prepare
+    recovery = between("static int AdoptionRecoveryWindow(", "static int InstallWindow(")
+    order = [recovery.index(text) for text in (
+        "using(Storage=Existing(root))", "PrepareAdoptionRecovery(root)", '"--observe"',
+        "!=DialogResult.Yes) return 0", "Storage.EnableToolWrites(root)", '"--rollback"')]
+    assert order == sorted(order)
+    assert "RemoveUnfinished" not in recovery
+
+
+def test_native_receipt_fixture_uses_canonical_writer_and_actual_shell_lifecycle():
+    native = (ROOT / "tests/windows/native_setup.Tests.cs").read_text(encoding="utf-8")
+    fixture = (ROOT / "tests/fixtures/windows_setup_native.py").read_text(encoding="utf-8")
+    assert 'owned.publish_private("consumer-install.json", content, replace=True)' in fixture
+    assert 'owned.read_private("receipt-fixture.json", limit=256) != RECEIPT_MARKER' in fixture
+    assert 'amplifier-setup-test-[0-9a-f]{8}' in fixture
+    assert 'root.parent.parent != local' in fixture
+    child = fixture.split("def receipt_child(", 1)[1].split("def build(", 1)[0]
+    assert "windows_consumer_adoption" not in child and "subprocess.run" not in child
+    assert 'InvokeInstaller("AdoptExisting",standIn,root,environment)' in native
+    assert 'InvokeInstaller("Existing",recovery)' in native
+    assert 'InvokeInstaller("PrepareAdoptionRecovery",recovery)' in native
+    recovery = native.split('string recovery=Make(work,"ReceiptRecovery");', 1)[1].split("return new Dictionary", 1)[0]
+    assert 'InvokeInstaller("Child",standIn,args,environment)' in recovery
+    assert 'InvokeInstaller("Child",python,' not in recovery  # shared hosted toolcache is not setup's private Python
+    assert '"--rollback","--operation-id","synthetic-receipt-recovery"' in recovery
+    assert 'Convert.ToInt32(attempt["winError"])==32' in native
+    assert "aggregate.Flatten().InnerExceptions.Count==2" in native
+    assert 'new[]{"Missing","Acl","Hardlink"}' in native
+    assert 'if(!receiptOnly) {' in native and '"--receipt-handoff"' in fixture
+    assert '"scope"' not in child  # a child does not claim consumer install acceptance

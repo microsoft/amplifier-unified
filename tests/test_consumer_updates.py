@@ -17,19 +17,21 @@ SOURCE = "a" * 40
 TARGET = "linux-aarch64"
 
 
-def payload(tmp_path, *, version=VERSION, source=SOURCE):
+def payload(tmp_path, *, version=VERSION, source=SOURCE, source_bindings=None):
     folder = tmp_path / "input"
     python = folder / "python/bin/python3.13"
     python.parent.mkdir(parents=True)
     python.write_text("fixture interpreter, never invoked")
     python.chmod(0o755)
     (folder / "python/lib/python3.13/site-packages").mkdir(parents=True)
-    root = "runtime/sources/" + "c" * 24
-    (folder / root).mkdir(parents=True)
-    (folder / root / "bundle.md").write_text("fixture bundle")
-    (folder / "runtime/sources.json").write_text(json.dumps({"schema_version": 1, "sources": [{
-        "uri": "git+https://github.com/example/work@main", "revision": "b" * 40,
-        "root": root, "packages": []}]}))
+    source_bindings = source_bindings or [("git+https://github.com/example/work@main", "b" * 40)]
+    sources = []
+    for uri, revision in source_bindings:
+        root = "runtime/sources/" + hashlib.sha256(uri.encode()).hexdigest()[:24]
+        (folder / root).mkdir(parents=True)
+        (folder / root / "bundle.md").write_text("fixture bundle")
+        sources.append({"uri": uri, "revision": revision, "root": root, "packages": []})
+    (folder / "runtime/sources.json").write_text(json.dumps({"schema_version": 1, "sources": sources}))
     wheels = [{"name": "amplifier-unified", "version": version, "sha256": "c" * 64}]
     files = []
     for path in sorted(folder.rglob("*")):
@@ -41,6 +43,7 @@ def payload(tmp_path, *, version=VERSION, source=SOURCE):
     # Empty directories are not archive entries; materialize site-packages.
     site = folder / "python/lib/python3.13/site-packages/fixture.txt"
     site.write_text("fixture distribution")
+    site.chmod(0o644)
     files.append({"path": site.relative_to(folder).as_posix(), "size": site.stat().st_size,
                   "sha256": hashlib.sha256(site.read_bytes()).hexdigest(), "mode": 0o644})
     manifest = {"schema_version": 1, "product": "amplifier-unified", "version": version,
@@ -81,8 +84,9 @@ def fake_runner(rows, *, bad_probe=False, mutate=False):
     return run, calls
 
 
-async def stage(tmp_path, *, version=VERSION, source=SOURCE, generation="d" * 32, bad_probe=False, mutate=False):
-    archive, delivery, rows = payload(tmp_path, version=version, source=source)
+async def stage(tmp_path, *, version=VERSION, source=SOURCE, generation="d" * 32, bad_probe=False, mutate=False,
+                source_bindings=None):
+    archive, delivery, rows = payload(tmp_path, version=version, source=source, source_bindings=source_bindings)
     run, calls = fake_runner(rows, bad_probe=bad_probe, mutate=mutate)
     home = tmp_path / "home"
     candidate = await updates.stage_candidate(home, archive, delivery=delivery, revision=source,

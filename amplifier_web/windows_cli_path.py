@@ -40,7 +40,8 @@ home = Path(sys.argv[1])
 prefix = Path(sys.prefix)
 if (prefix.parent / 'bundle.json').is_file():
     from amplifier_web.windows_consumer_payload import main
-    main(['--root', str(home.parent), '--', *sys.argv[2:]])
+    from amplifier_web.windows_consumer_paths import from_home
+    main(['--root', str(from_home(home)), '--', *sys.argv[2:]])
     raise SystemExit(0)
 target = generations.active(home)
 if (target and target.get('bootstrap') == generations.bootstrap_identity(prefix)

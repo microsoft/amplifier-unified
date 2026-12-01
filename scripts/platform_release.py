@@ -1,4 +1,5 @@
 """Independent delivery within the canonical publisher, without replacing assets."""
+from datetime import datetime, timedelta
 import json
 import re
 from pathlib import Path
@@ -52,8 +53,10 @@ def publish(root, repository, tag, revision, dist, *, owner):
     """Append one verified platform; the ready record is uploaded last.
 
     The ordinary workflow concurrency owner serializes this with base publishing.
-    A retry observes all existing bytes before adding anything. Names are never
-    deleted, overwritten or reused for different bytes, including after failure.
+    A retry observes all existing bytes before adding anything. Names on a
+    version release are never deleted, overwritten or reused for different
+    bytes, including after failure. The one removal is a superseded discovery
+    advertisement on the bridge: see prune_advertisements.
     """
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository) or not re.fullmatch(r'[a-f0-9]{40}', revision):
         raise ValueError('Invalid platform publication identity')
@@ -126,9 +129,10 @@ def publish(root, repository, tag, revision, dist, *, owner):
             if path.name not in existing:
                 raise ValueError('Platform upload outcome is not confirmed; inspect before retry')
             matches(path, existing[path.name])
-    advertise(root, repository, tag, revision, dist, owner=owner, paths=[application, *paths])
+    removed = advertise(root, repository, tag, revision, dist, owner=owner, paths=[application, *paths])
     return {'published': True, 'tag': tag, 'source': revision,
-            'readiness': [p.name for p in markers], 'existingAssetsUnchanged': True}
+            'readiness': [p.name for p in markers], 'existingAssetsUnchanged': True,
+            'supersededAdvertisementsRemoved': removed}
 
 
 BRIDGE = availability.BRIDGE
@@ -151,7 +155,6 @@ def bridge_asset(root, dist, version, revision):
 
 def require_bridge(root, repository, version, *, owner):
     """Check the complete legacy latest before any independent publication effect."""
-    from consumer_release_handoff import delivery_policy
     latest = json.loads(owner.run('gh', 'api', f'repos/{repository}/releases/latest'))
     if latest.get('immutable') is True:
         raise ValueError('GitHub has locked the compatibility bridge; availability cannot be appended')
@@ -172,10 +175,10 @@ def require_bridge(root, repository, version, *, owner):
     targets = record.get('targets')
     if (record.get('schemaVersion') != 1 or record.get('kind') != 'independent-platform-bridge'
             or record.get('version') != tag[1:] or not isinstance(record.get('source'), str)
-            or not re.fullmatch('[a-f0-9]{40}', record['source']) or not isinstance(targets, list)
-            or any(t not in availability.TARGETS for t in targets) or len(targets) != len(set(targets))
-            or not delivery_policy(root)[0].issubset(set(targets))):
-        raise ValueError('Compatibility bridge does not cover the declared platforms')
+            or not re.fullmatch('[a-f0-9]{40}', record['source']) or not isinstance(targets, list) or not targets
+            or any(not isinstance(t, str) or t not in availability.TARGETS for t in targets)
+            or len(targets) != len(set(targets))):
+        raise ValueError('Compatibility bridge has an invalid original platform selection')
     remote = owner.run('git', 'ls-remote', 'origin', 'refs/tags/' + tag, 'refs/tags/' + tag + '^{}', cwd=root)
     rows = [r.split() for r in remote.splitlines()]
     resolved = next((r[0] for r in rows if len(r) == 2 and r[1].endswith('^{}')),
@@ -184,6 +187,8 @@ def require_bridge(root, repository, version, *, owner):
         raise ValueError('Compatibility bridge differs from its immutable tag')
     required = ['SHA256SUMS', f'amplifier_unified-{tag[1:]}-py3-none-any.whl',
                 f'amplifier_unified-{tag[1:]}.tar.gz']
+    # The bridge stays complete for its own original platforms. New targets
+    # arrive through separately qualified delivery records and advertisements.
     required += [f'amplifier-unified-{tag[1:]}-{target}.{suffix}'
                  for target in targets for suffix in ('zip', 'manifest.json')]
     if any(names.count(name) != 1 for name in required):
@@ -282,3 +287,90 @@ def advertise(root, repository, tag, revision, dist, *, owner, paths):
         if path.name not in observed:
             raise ValueError('Availability upload outcome is uncertain; inspect before retry')
         matching_asset(repository, 'v' + bridge['version'], path, observed[path.name], owner=owner)
+    # Only after every new advertisement is confirmed public.
+    return prune_advertisements(repository, bridge, list(observed.values()), owner=owner)
+
+
+# A reader selects only the highest advertised version for its own target
+# (consumer_updates.available_release). An automatic check can take that entry
+# from a listing that it saved a whole check interval ago, 24 hours at most
+# (updates.CHECK_INTERVAL_HOURS), and then downloads the entry by its name. A
+# missing entry fails every automatic check until the saved listing expires.
+# So a replaced entry stays for that interval, and for the same time again as
+# a margin: a reader whose clock was set back keeps a saved listing for longer.
+# More than twenty releases in one day have happened, so a count alone is not
+# enough.
+RETAINED_ADVERTISEMENTS = 20
+LISTING_REUSE_HOURS = 24
+REPLACEMENT_MARGIN_HOURS = 24
+
+
+def upload_time(asset):
+    """GitHub's time of the complete upload, or None when the listing has none."""
+    try:
+        return datetime.strptime(asset['updated_at'], '%Y-%m-%dT%H:%M:%SZ')
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def superseded_advertisements(assets, keep=RETAINED_ADVERTISEMENTS):
+    """Advertisement names that no reader can still select, for each target.
+
+    The newest `keep` versions of every target stay, also a target whose newest
+    version is old. An older entry stays while a saved listing can still name
+    it as the newest: for LISTING_REUSE_HOURS plus REPLACEMENT_MARGIN_HOURS
+    after the first upload of any newer version of its target. Uploads can
+    arrive out of version order, so that is the earliest newer upload, not the
+    next version's. All times are GitHub's: the upload times in this listing,
+    measured against its newest advertisement, which the publisher has just
+    confirmed. A target with an entry that has no usable time keeps everything.
+    A name that is not an advertisement is never returned.
+    """
+    if type(keep) is not int or keep < 1:
+        raise ValueError('At least the newest advertisement of each target stays')
+    targets = {}
+    for asset in assets:
+        match = availability.ADVERTISEMENT.fullmatch(asset['name'])
+        if match:
+            targets.setdefault(match[2], []).append(
+                (tuple(map(int, match[1].split('.'))), asset['name'], upload_time(asset)))
+    times = [time for rows in targets.values() for _, _, time in rows if time is not None]
+    if not times:
+        return []
+    limit = max(times) - timedelta(hours=LISTING_REUSE_HOURS + REPLACEMENT_MARGIN_HOURS)
+    result = []
+    for rows in targets.values():
+        if any(time is None for _, _, time in rows):
+            continue
+        rows.sort()
+        replaced = None  # The earliest upload of a newer version of this target.
+        for index in range(len(rows) - 1, -1, -1):
+            _, name, time = rows[index]
+            if index < len(rows) - keep and replaced <= limit:
+                result.append(name)
+            replaced = time if replaced is None else min(replaced, time)
+    return sorted(result)
+
+
+def prune_advertisements(repository, bridge, assets, *, owner, keep=RETAINED_ADVERTISEMENTS):
+    """Remove superseded advertisements so the bounded catalogue does not fill.
+
+    Only entries that no saved listing can still name as the newest go: see
+    superseded_advertisements. An advertisement is a discovery entry. The
+    immutable records are the delivery files on each version release, and this
+    never touches them or an original bridge asset. A removal that fails leaves
+    a harmless extra entry: report it and go on, because the release is already
+    public and advertised. The capacity check before publication still stops a
+    catalogue that fills.
+    """
+    removed = []
+    for name in superseded_advertisements(assets, keep):
+        try:
+            owner.run('gh', 'release', 'delete-asset', 'v' + bridge['version'], name,
+                      '--repo', repository, '--yes')
+        except Exception as error:  # Housekeeping must not fail a confirmed publication.
+            print(f'Superseded availability advertisement was not removed: {name} ({type(error).__name__})',
+                  file=sys.stderr)
+        else:
+            removed.append(name)
+    return removed
