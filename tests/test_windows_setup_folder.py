@@ -1272,3 +1272,48 @@ def test_native_receipt_fixture_uses_canonical_writer_and_actual_shell_lifecycle
     assert 'new[]{"Missing","Acl","Hardlink"}' in native
     assert 'if(!receiptOnly) {' in native and '"--receipt-handoff"' in fixture
     assert '"scope"' not in child  # a child does not claim consumer install acceptance
+
+
+def _native_setup_fixture():
+    spec = importlib.util.spec_from_file_location(
+        "setup_directory_fixture", ROOT / "tests/fixtures/windows_setup_native.py")
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    return fixture
+
+
+def test_directory_probe_refuses_other_folders_and_actions_before_native_access(tmp_path, monkeypatch):
+    import pytest
+
+    fixture = _native_setup_fixture()
+    monkeypatch.setattr(fixture.sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    valid = tmp_path / "Temp/amplifier-setup-test-1234abcd/MaintenanceDirectory"
+
+    def native_access(*args, **kwargs):
+        pytest.fail("An invalid directory probe reached the native file owner")
+
+    monkeypatch.setattr(fixture.importlib.util, "spec_from_file_location", native_access)
+    for folder, action in (
+        (tmp_path / "Amplifier", "roundtrip"),
+        (tmp_path / "Temp/amplifier-setup-test-invalid/MaintenanceDirectory", "roundtrip"),
+        (valid.with_name("Amplifier"), "roundtrip"),
+        (valid / "..", "roundtrip"),
+        (valid, "update"),
+    ):
+        with pytest.raises(ValueError, match="owned synthetic fixture"):
+            fixture.directory_child(folder, action)
+
+
+def test_directory_probe_mode_cannot_add_other_native_scopes(tmp_path, monkeypatch):
+    import pytest
+
+    fixture = _native_setup_fixture()
+    base = ["windows_setup_native.py", "--root", str(tmp_path / "work"),
+            "--receipt", str(tmp_path / "receipt.json"), "--maintenance-directory-custody"]
+    for extra in (["--receipt-handoff"], ["--archive", "host.zip", "--archive-sha256", "a" * 64]):
+        monkeypatch.setattr(fixture.sys, "argv", [*base, *extra])
+        with pytest.raises(SystemExit) as refused:
+            fixture.main()
+        assert refused.value.code == 2
+    assert not (tmp_path / "work").exists() and not (tmp_path / "receipt.json").exists()

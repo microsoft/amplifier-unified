@@ -282,9 +282,13 @@ def test_packaged_maintenance_stages_outside_replaced_host_and_never_overwrites_
         'Extract(archive,payload,200001,8589934592L,true)',
         'CheckHash(manifest,Text(delivery,"manifestSha256"))',
         'arguments.Concat(new[]{"--stop-for-maintenance"})',
+        'Storage.EnableToolWrites(root)',
         'Child(python,arguments,environment)',
     )]
     assert order == sorted(order)
+    assert body.count('Storage.EnableToolWrites(') == 1
+    assert body.index('"Amplifier did not confirm that it stopped."') < body.index('Storage.EnableToolWrites(root)')
+    assert body.index('Child(python,arguments,environment)') < body.index('Storage.Validate();') < body.index('return result;')
     assert '"--root",root,"--selection",selection,"--payload",payload' in body
     assert body.count('if(!offered.Recovery) {') == 1
     assert 'if(!offered.Recovery && !Directory.Exists(payload))' in body

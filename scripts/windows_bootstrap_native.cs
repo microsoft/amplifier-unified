@@ -1444,6 +1444,11 @@ if __name__ == '__main__':
                 }
                 Stage=offered.Recovery?"Recovering the previous Amplifier update":"Updating Amplifier and keeping your chats";
                 childStarted=true;
+                // This authenticated child replaces host and the private receipts
+                // directly inside root. Keep its identity/ACL and no-DELETE pin,
+                // sharing WRITE only here until this Storage context ends. The
+                // staged program, archive, selection and other pins stay strict.
+                Storage.EnableToolWrites(root);
                 var result=Json.Deserialize<Dictionary<string,object>>(Child(python,arguments,environment));
                 Need(Flag(result,"ok",true) && result.ContainsKey("committed") && result["committed"] is bool &&
                     Flag(result,"started",false) && Flag(result,"stopPreserved",true),
