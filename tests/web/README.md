@@ -59,6 +59,15 @@ rather than starting a shared application. Renderer checks use the selected
 client's dependency tree, not a second production dependency owner. Shared generic
 helpers keep one implementation with injected test-framework facades.
 
+A scenario ends cleanly also when a step fails. Wait for a fixture process to
+end before the scenario ends: sending the signal is not enough, because a failed
+step ends Node at once and the runner then has to stop the fixture. Give a page
+call that can stay unanswered its own time limit, shorter than the runner's, so
+that the scenario writes its failure evidence itself. The nightly comparison
+counts a process that the runner stopped, and a scenario that the runner ended at
+its time limit, as failures even for a named known failure
+([rules](../../docs/validation/release-qualification.md)).
+
 Current source inspection belongs in the canonical client repository or its exact
 selected `.build/web-client` preparation. The latter is disposable input, not an
 authoring location. Keep saved historical results bound
