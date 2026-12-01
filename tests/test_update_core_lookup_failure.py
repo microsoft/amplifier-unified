@@ -1,8 +1,10 @@
-"""What the Updates page says after the registry lookup for app-managed Core.
+"""What Updates says when an independently checked Core source fails.
 
 The real update manager, application check and current-status projection run.
-Only external answers are injected: release metadata, the release tag lookup,
-the host's installed-component list and the registry request for Core.
+Only external answers are injected: the selected channel recipe, its installed
+identity, the independently managed inventory and the registry request for Core.
+Default components captured by a channel runtime are covered by the channel
+inventory tests; these retained/custom source rows still use their own checker.
 """
 from contextlib import asynccontextmanager
 import json
@@ -13,16 +15,16 @@ from unittest.mock import AsyncMock
 import aiohttp
 import pytest
 
-from amplifier_web import __version__, app_component_graph, app_updates
+from amplifier_web import __version__, app_updates, consumer_updates, release_channels
 from amplifier_web import runtime_registry_updates as registry
 from amplifier_web import update_health
 from amplifier_web.service import AppService
 from amplifier_web.update_checks import LOOKUP_REASONS, RegistryLookupFailure, lookup_guidance
 from amplifier_web.updates import UpdateManager
 from test_runtime_registry_updates import core, worker  # noqa: F401
+from test_release_channels import artifact, recipe
 from test_service import Runtime
 
-REVISION = 'c' * 40
 SECRET = 'SECRET registry endpoint'
 
 
@@ -45,7 +47,7 @@ def page_status(state):
 
 @pytest.fixture
 async def current_install(worker, monkeypatch):  # noqa: F811 -- pytest fixture reuse
-    """An install on the newest release whose worker uses the app-managed Core wheel."""
+    """A current app with a separately managed Core wheel in its worker."""
     async with checked_install(worker.home, core(worker), monkeypatch) as install:
         yield install
 
@@ -65,17 +67,21 @@ async def checked_install(home, row, monkeypatch):
     row['appSelection'] = app_selection(manager.home)['witness']
     monkeypatch.setattr(manager, 'inventory_sources',
                         AsyncMock(side_effect=lambda **kwargs: [dict(row)]))
-    monkeypatch.setattr(app_updates, 'github_read',
-                        AsyncMock(return_value=json.dumps({'tag_name': 'v' + __version__})))
+    selected_recipe = recipe(version=__version__)
+    selected = {'channel': 'recommended', 'recipe': selected_recipe,
+                'artifact': artifact('recipe.json', json.dumps(selected_recipe).encode())}
 
-    async def release_tag(*args, **kwargs):
-        assert args[:3] == ('git', 'ls-remote', app_updates.SOURCE), 'Only the release tag uses Git here'
-        return REVISION + '\trefs/tags/v' + __version__ + '\n'
+    def resolve(channel):
+        assert channel == 'recommended'
+        return selected
 
-    monkeypatch.setattr(app_updates, 'process', release_tag)
-    # A consumer host installs Core from its registry wheel: no Git source.
-    monkeypatch.setattr(app_component_graph, 'installed_graph',
-                        lambda: [{'name': registry.CORE, 'version': '2.0.2'}])
+    monkeypatch.setattr(release_channels, 'resolve', resolve)
+    monkeypatch.setattr(consumer_updates, 'current_delivery',
+                        lambda: release_channels.delivery(selected))
+    monkeypatch.setattr(app_updates, 'github_read', AsyncMock(
+        side_effect=AssertionError('The app channel does not use the GitHub API')))
+    monkeypatch.setattr(app_updates, 'process', AsyncMock(
+        side_effect=AssertionError('The app channel does not use Git')))
     index = AsyncMock(return_value='2.0.2')
     monkeypatch.setattr(manager.check_cache, 'index', index)
     try:
@@ -120,13 +126,12 @@ async def test_a_failed_core_lookup_is_reported_in_plain_words_and_never_offered
     await c.manager.check()
 
     application = c.state['application']
-    assert application['status'] == 'check_failed'
-    assert (application['checkStage'], application['checkReason']) == ('components', reason)
-    assert application['detail'] == (lookup_guidance(reason, application=True)
-                                     + ' No update was installed by this check.')
-    assert application['releaseNotesWarning'] == (
-        'One component of the installed app could not be checked. '
-        'The newest app release is installed; its saved release notes are shown.')
+    # The verified application recipe remains current independently of this
+    # source's lookup. The failed source still blocks component installation.
+    assert application['status'] == 'current'
+    assert application['componentUpdates'] == []
+    assert not application.get('releaseNotesWarning')
+    assert 'checkStage' not in application and 'checkReason' not in application
 
     checked = c.manager.inventory[0]
     assert checked['package'] == registry.CORE and checked['status'] == 'check_failed'
@@ -198,15 +203,11 @@ class ForeignError(ValueError):
 
 async def test_a_foreign_error_with_a_reason_attribute_gets_no_lookup_guidance(current_install, monkeypatch):
     c = current_install
-    monkeypatch.setattr(registry, 'check', AsyncMock(side_effect=ForeignError(SECRET)))             # The row.
-    monkeypatch.setattr(app_component_graph, 'updates', AsyncMock(side_effect=ForeignError(SECRET)))  # The app release.
+    monkeypatch.setattr(registry, 'check', AsyncMock(side_effect=ForeignError(SECRET)))
     await c.manager.check()
     application = c.state['application']
-    assert application['status'] == 'check_failed'
-    assert (application['checkStage'], application['checkReason']) == ('components', 'invalid_response')
-    assert application['detail'] == ('The published application release was verified, but its component check failed. '
-                                     'Review source details, then check for updates again. '
-                                     'No update was installed by this check.')
+    assert application['status'] == 'current'
+    assert 'checkStage' not in application and 'checkReason' not in application
     checked = c.manager.inventory[0]
     assert checked['status'] == 'check_failed' and 'checkReason' not in checked and 'detail' not in checked
     assert page_status(c.state)['detail'] == (

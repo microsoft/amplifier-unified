@@ -21,8 +21,13 @@ class _AfterPlatformGate(Exception):
 class NativeActivationAdmissionTests(unittest.IsolatedAsyncioTestCase):
     def owner(self, platform):
         source = Path(__file__).resolve().parents[1] / "amplifier_web/app_updates.py"
-        node = next(n for n in ast.parse(source.read_text()).body
-                    if isinstance(n, ast.AsyncFunctionDef) and n.name == "_activate")
+        # Include the real admission helpers as well as the activation body.
+        # These historical receipts have no channel/composition selection; the
+        # helpers must preserve their existing path without reading a new one.
+        names = {"_activate", "_require_channel", "_require_composed_bootstrap"}
+        nodes = [n for n in ast.parse(source.read_text()).body
+                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
+        self.assertEqual({n.name for n in nodes}, names)
         readiness = source.with_name("update_readiness.py")
         intent = next(n for n in ast.parse(readiness.read_text()).body
                       if isinstance(n, ast.FunctionDef) and n.name == "valid_update_intent")
@@ -36,12 +41,15 @@ class NativeActivationAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 return SimpleNamespace(RestartRejected=_RestartRejected)
             if name == "windows_service":
                 return SimpleNamespace(update_owner=lambda home: None)
+            if name == "release_channel_settings":
+                return SimpleNamespace(selected=Mock(side_effect=AssertionError(
+                    "A historical receipt must not select a new release channel")))
             raise AssertionError("Activation escaped its platform admission: " + name)
         namespace = {
             "__builtins__": {**vars(builtins), "__import__": imports},
             "sys": SimpleNamespace(platform=platform), "re": re, "copy": copy, "asyncio": asyncio,
         }
-        exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), namespace)
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), namespace)
         return namespace["_activate"]
 
     def manager(self, **extra):
