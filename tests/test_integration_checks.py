@@ -1,8 +1,12 @@
 """Missing prerequisites must not turn designated integration jobs green."""
 import importlib.util
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
+import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -257,26 +261,171 @@ def test_fast_scope_reuses_exact_release_predicate_without_running_checks(releas
     assert output.read_text() == 'scope=' + ('release-smoke' if kind == 'version' else 'full') + '\n'
 
 
-def test_fast_only_skips_unchanged_harness_checks_after_version_proof():
+def test_fast_uses_one_required_runner_and_only_cancels_superseded_prs():
     import yaml
     workflow = yaml.load((ROOT/'.github/workflows/work-workflows.yml').read_text(), Loader=yaml.BaseLoader)
-    steps = workflow['jobs']['python']['steps']
+    job, = workflow['jobs'].values()
+    assert job['name'] == 'Fast release checks'
+    assert 'needs' not in job and 'if' not in job
+    assert workflow['concurrency'] == {
+        'group': 'work-workflows-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}',
+        'cancel-in-progress': "${{ github.event_name == 'pull_request' }}"}
+    steps = job['steps']
     scope = next(step for step in steps if step.get('id') == 'verification-scope')
-    assert scope['env'] == {'PR_BASE':'${{ github.event.pull_request.base.sha }}',
-                            'PR_HEAD':'${{ github.event.pull_request.head.sha }}'}
-    assert 'fast-scope --base "$PR_BASE" --head "$PR_HEAD" --output "$GITHUB_OUTPUT"' in scope['run']
-    for name in ('Check release identity and post-release reporting contracts',
-                 'Check standing access authorization and revocation'):
-        step = next(step for step in steps if step.get('name') == name)
-        assert steps.index(scope) < steps.index(step)
-        assert step['if'] == "steps.verification-scope.outputs.scope != 'release-smoke'"
-    smoke = next(step for step in steps if step.get('name') == 'Check prepared release identity and notes')
-    assert smoke['if'] == "steps.verification-scope.outputs.scope == 'release-smoke'"
-    assert 'python scripts/release.py plan' in smoke['run']
-    assert 'tests/test_release_notes.py::test_packaged_history_has_current_release_and_retains_initial_changes' in smoke['run']
-    frontend = workflow['jobs']['frontend']['steps']
-    for name in ('Test frontend', 'Build frontend', 'Verify committed frontend assets'):
-        assert 'if' not in next(step for step in frontend if step.get('name') == name)
+    dependencies = next(step for step in steps if step.get('name') == 'Install check dependencies')
+    parallel = next(step for step in steps if step.get('id') == 'fast-checks')
+    assert steps.index(scope) < steps.index(dependencies) < steps.index(parallel)
+    assert dependencies['run'].splitlines() == [
+        'uv sync --locked --group dev --group artifacts',
+        'npm ci --prefix .build/web-client', 'npm ci --prefix tests/web']
+    assert parallel['env'] == {'PR_BASE': '${{ github.event.pull_request.base.sha }}',
+                               'PR_HEAD': '${{ github.event.pull_request.head.sha }}'}
+    assert 'fast-check --base "$PR_BASE" --head "$PR_HEAD" --output "$GITHUB_OUTPUT"' in parallel['run']
+    assert 'if' not in parallel and 'continue-on-error' not in parallel
+    build = next(step for step in steps if step.get('id') == 'frontend-build')
+    assert steps.index(parallel) < steps.index(build)
+    assert build['if'] == "${{ !cancelled() && steps.fast-checks.outputs.frontend == 'success' }}"
+    assert all('if' not in step for step in steps if step.get('name') in (
+        'Verify committed frontend assets', 'Record frontend proof', 'Upload frontend proof'))
+
+
+def test_fast_scope_preserves_the_full_python_checks_and_release_smoke():
+    full = checks.python_commands('full')
+    files = [arg for command, _ in full for arg in command if arg.startswith('tests/')]
+    assert files == [
+        'tests/test_release_automation.py', 'tests/test_consumer_release_assets.py',
+        'tests/test_consumer_release_handoff.py', 'tests/test_platform_release.py',
+        'tests/test_release_availability.py', 'tests/test_windows_release_handoff.py',
+        'tests/test_consumer_runtime_delivery.py', 'tests/test_upgrade_probe_compat.py',
+        'tests/test_windows_consumer_release.py', 'tests/test_historical_web_layout.py',
+        'tests/test_release_qualification.py', 'tests/test_frontend_release_proof.py',
+        'tests/test_frontend_build_artifact.py', 'tests/test_goal_peer_junit.py',
+        'tests/test_post_release_checks.py', 'tests/test_integration_checks.py',
+        'tests/test_integration_clients.py', 'tests/test_browser_check_runner.py',
+        'tests/test_chat_reference_qualification.py', 'tests/test_active_client_diagnostics.py',
+        'tests/test_installer_script.py', 'tests/test_access_mode.py',
+        'tests/test_configuration_authority.py', 'tests/test_host_agent_definitions.py',
+        'tests/test_default_capability_policy.py', 'tests/test_reset_retention.py']
+    smoke = checks.python_commands('release-smoke')
+    assert smoke[0][0] == [checks.sys.executable, 'scripts/release.py', 'plan']
+    assert smoke[1][0] == ['uv', 'run', '--no-sync', 'pytest', '-q',
+        'tests/test_release_notes.py::test_packaged_history_has_current_release_and_retains_initial_changes']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Fast checks run on Ubuntu with owned process groups')
+@pytest.mark.parametrize('python_code,frontend_code', [(0, 0), (7, 0), (0, 9), (7, 9)])
+def test_fast_runs_lanes_concurrently_and_waits_for_both(monkeypatch, tmp_path, python_code, frontend_code):
+    child = tmp_path / 'lane.py'
+    child.write_text('''import pathlib, sys, time
+name = sys.argv[sys.argv.index('--lane') + 1]
+other = 'frontend' if name == 'python' else 'python'
+pathlib.Path(name + '.started').touch()
+deadline = time.monotonic() + 5
+while not pathlib.Path(other + '.started').exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit(97)
+    time.sleep(.01)
+if name == 'frontend':
+    time.sleep(.05)
+pathlib.Path(name + '.finished').touch()
+raise SystemExit(''' + repr({'python': python_code, 'frontend': frontend_code}) + '''[name])
+''')
+    monkeypatch.setattr(checks, '__file__', str(child))
+    monkeypatch.setattr(checks, 'ROOT', tmp_path)
+    monkeypatch.setattr(checks, 'frontend_test_scope', lambda base, head: 'full')
+    output = tmp_path / 'out'
+    assert checks.fast_checks('', '', output) == int(bool(python_code or frontend_code))
+    assert (tmp_path / 'python.finished').is_file() and (tmp_path / 'frontend.finished').is_file()
+    assert output.read_text() == ('scope=full\npython=' + ('failure' if python_code else 'success') +
+                                  '\nfrontend=' + ('failure' if frontend_code else 'success') + '\n')
+
+
+def test_failed_lane_command_stops_its_remaining_checks(monkeypatch, tmp_path):
+    monkeypatch.setattr(checks, 'python_commands', lambda scope: [
+        ([sys.executable, '-c', 'raise SystemExit(7)'], tmp_path),
+        ([sys.executable, '-c', "from pathlib import Path; Path('not-run').touch()"], tmp_path)])
+    assert checks.run_fast_lane('python', 'full') == 7
+    assert not (tmp_path / 'not-run').exists()
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Ubuntu cancellation uses process groups; /proc observes exit')
+@pytest.mark.parametrize('ignores_term', [False, True])
+def test_fast_cancellation_stops_both_owned_lanes_and_their_children(tmp_path, ignores_term):
+    grandchild = tmp_path / 'grandchild.py'
+    grandchild.write_text('''import pathlib, signal, sys, time
+name = sys.argv[1]
+if sys.argv[2] == 'True':
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pathlib.Path(name + '.child-ready').touch()
+deadline = time.monotonic() + 60
+while time.monotonic() < deadline and not pathlib.Path(name + '.test-finished').exists():
+    time.sleep(.01)
+''')
+    child = tmp_path / 'lane.py'
+    child.write_text('''import json, os, pathlib, subprocess, sys, time
+name = sys.argv[sys.argv.index('--lane') + 1]
+ready = name + '.child-ready'
+child = subprocess.Popen([sys.executable, 'grandchild.py', name, ''' + repr(str(ignores_term)) + '''])
+deadline = time.monotonic() + 5
+while not pathlib.Path(ready).exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit(97)
+    time.sleep(.01)
+pathlib.Path(name + '.json').write_text(json.dumps([os.getpid(), child.pid]))
+deadline = time.monotonic() + 60
+while time.monotonic() < deadline and not pathlib.Path(name + '.test-finished').exists():
+    time.sleep(.01)
+''')
+    driver = tmp_path / 'driver.py'
+    driver.write_text('''import importlib.util, json, os, signal
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('checks', ''' + repr(str(ROOT / 'scripts/integration_checks.py')) + ''')
+checks = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(checks)
+checks.__file__ = ''' + repr(str(child)) + '''
+checks.ROOT = Path(''' + repr(str(tmp_path)) + ''')
+# A hard stop must still have its exact, unreaped direct child as leader.
+killpg = os.killpg
+def checked_killpg(pid, sig):
+    if sig == signal.SIGKILL:
+        observed = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        assert observed is not None and observed.si_pid == pid
+        (checks.ROOT / (str(pid) + '.unreaped')).touch()
+    killpg(pid, sig)
+checks.os.killpg = checked_killpg
+checks.parallel_fast_checks('full')
+''')
+    process = subprocess.Popen([sys.executable, str(driver)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ids = []
+    try:
+        deadline = time.monotonic() + 10
+        while not all((tmp_path / (name + '.json')).exists() for name in ('python', 'frontend')):
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(.01)
+        ids = [pid for name in ('python', 'frontend')
+               for pid in json.loads((tmp_path / (name + '.json')).read_text())]
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=10) != 0
+        assert all((tmp_path / (str(pid) + '.unreaped')).exists() for pid in ids[::2])
+        # Reparented children may briefly be zombies; none may remain running.
+        deadline = time.monotonic() + 2
+        for pid in ids:
+            state = Path(f'/proc/{pid}/stat')
+            while state.exists() and state.read_text().rsplit(')', 1)[1].split()[0] != 'Z':
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+    finally:
+        # Failed regressions still release their own synthetic sleepers without
+        # guessing whether a previously observed process ID has been reused.
+        for name in ('python', 'frontend'):
+            (tmp_path / (name + '.test-finished')).touch()
+        if process.poll() is None:
+            process.send_signal(signal.SIGTERM)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
 
 @pytest.mark.parametrize('probe', ['warm_worker_probe.py', 'history_edit_probe.py', 'attachments_runtime_probe.py',

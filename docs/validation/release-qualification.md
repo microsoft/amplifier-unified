@@ -56,6 +56,11 @@ than authoring a new wrapper for every version. Keep evidence with its owner;
 do not add acknowledgment loops, repeated status polling or waits for unrelated work.
 After a timeout, inspect the saved operation or actual effect before retrying.
 
+For owned Azure or local build capacity, use the [warm build machine plan](build-runners.md).
+Keep public-PR isolation and the separate read-only build / write-enabled publisher
+boundary when selecting runners. A warm machine changes where a job executes;
+it does not replace qualification or immutable-artifact checks.
+
 ### Publish platforms in parallel
 
 The application and each native platform have separate delivery records. Follow
@@ -143,6 +148,21 @@ total target. The originals are [publication 46527739885](https://github.com/mic
 and [package smoke 46528218234](https://github.com/microsoft/amplifier-unified/actions/runs/46528218234).
 Record later measurements alongside their originals instead of replacing this
 baseline with an estimate.
+
+For application 0.138.12, opening PR #2641 through terminal package smoke took
+**19m21s**, excluding local preparation. The critical path contained **13m08s of
+runner queues**, **4m58s of running jobs** (including setup), and **1m15s of merge
+and workflow handoffs**. Python and frontend checks ran concurrently; their
+durations are not added together. The separate required-summary job waited
+**6m01s** for a runner and then ran for **3s**. Publication preparation and the
+isolated publisher waited another **2m40s** between them. The distribution build
+step took **16s**, and the published-package installation/check step took **8s**.
+These are observed job timestamps, not proof of an organization concurrency limit.
+The originals are [required checks 46627164611](https://github.com/microsoft/amplifier-unified/actions/runs/46627164611),
+[publication 46629349381](https://github.com/microsoft/amplifier-unified/actions/runs/46629349381)
+and [package smoke 46630268326](https://github.com/microsoft/amplifier-unified/actions/runs/46630268326).
+Keep this queue-heavy baseline when measuring changes to runner allocation;
+do not claim its entire queue delay is a guaranteed saving on another run.
 
 Application 0.138.4 took **11m38.4s** (698.382587 seconds) from preparation through
 smoke, including a stale Windows progress-message assertion, its correction and
@@ -763,12 +783,17 @@ It does not qualify live accounts, provider transport, real host desktop input,
 browser consent or all desktop platforms. Do not substitute this suite for those
 boundaries when a change affects them.
 
-GitHub's required **Fast release checks** runs on every PR. Its **Python release
-checks** and **Frontend release checks** jobs run concurrently in separate
-checkouts on the same CI image. The required aggregate runs after both and fails
-unless both succeeded, including when a dependency was skipped or cancelled.
-The Python job keeps the release/handoff, script-installer and access checks; the frontend job
-keeps both unit suites, a fresh build and committed-asset verification. Only the existing
+GitHub's required **Fast release checks** runs on every PR in one runner allocation.
+It shares checkout and tool/dependency preparation, then runs Python and frontend
+tests concurrently through `integration_checks.py fast-check`. Either lane failing
+fails the required check. Both lanes must settle before the asset build rewrites
+the shared static output. Successful frontend output may be retained for diagnosis
+when Python fails, but cannot qualify publication. There is no separately queued
+summary job. Only superseded runs of the same PR are cancelled; manual runs remain
+independent.
+The Python lane keeps the release/handoff, script-installer, agent/reset and access
+checks; the frontend lane keeps both unit suites, a fresh build and committed-asset
+verification. Only the existing
 release-only comparison can select the small identity/notes and asset/build smoke:
 it must prove all three application versions agree and no dependency, build
 metadata or executable source changed. It then avoids repeating unchanged
@@ -780,6 +805,9 @@ once, using its already-required frontend dependencies.
 Path-scoped contract workflows remain available for affected components. The
 publication graph uses one read-only qualification runner for preparation, package,
 frontend and native-runtime checks, then an isolated write-enabled publisher.
+The publisher downloads the three original input artifacts together into separate
+directories and verifies them before publication; it never shares the build job's
+machine or write credentials. Artifact names and original-byte checks are unchanged.
 Matching candidate/dependency receipts, fresh installed-wheel probing,
 immutable tags, checksums and the short real-runtime regression suite still gate
 publication. Exhaustive readiness belongs to nightly/manual verification, not PRs
@@ -954,11 +982,11 @@ run, attempt, PR association, tested merge commit/tree, job/step success and
 artifact archive digest are independently checked; the qualifying workflow and
 proof helper and release-only classifier must match the release checkout. A green
 check name or a JSON claim
-of success alone is insufficient. The proof is emitted only after tests, build
-and committed-assets verification in the frontend job, then retained seven days.
-Reuse also requires the Python job and required aggregate to have succeeded in
-that exact attempt; an uploaded frontend proof cannot qualify a failed or still
-running workflow. It records `full` or
+of success alone is insufficient. The proof is emitted only after both test lanes,
+build and committed-assets verification in the shared Fast job, then retained
+seven days. Reuse requires that exact job and its dependency/check/build steps to
+have succeeded in the selected attempt; an uploaded frontend proof cannot qualify
+a failed or still running workflow. It records `full` or
 `release-smoke` explicitly; publisher reuse preserves that scope and never claims
 full units ran for a version-only preparation.
 
