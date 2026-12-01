@@ -590,7 +590,10 @@ def test_model_reads_are_bounded_and_hash_covers_bytes_skipped_by_projection(nat
         stream.seek(prepared.size - 5)
         return stream.read(5)
     assert resources.project_detached(source, tail)[0] == prepared.text.encode()[-5:]
-    assert requests[0] == 5 and set(requests[1:]) == {64 * 1024}
+    # The hash reads the admitted size and one more byte, which shows growth.
+    whole, rest = divmod(prepared.size, 64 * 1024)
+    assert whole and rest
+    assert requests == [5, *[64 * 1024] * whole, rest + 1, 1]
     # The projected tail is identical, but corruption in its skipped prefix
     # must still prevent the projection from escaping.
     blob.write_bytes(prepared.text.encode().replace(b"text", b"fail"))
