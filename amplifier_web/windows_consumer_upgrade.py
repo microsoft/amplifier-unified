@@ -2,7 +2,8 @@
 
 Setup stages authenticated bytes beside the existing installation. This command
 uses the existing installation exclusion and launcher-refresh journal; it never
-resolves packages, stops work, or replaces any history, TLS or component state.
+resolves packages or replaces any history, TLS or component state. The separate
+explicit --stop-for-maintenance step uses the product's normal owned Stop.
 The old Python and application generations remain available for rollback.
 """
 from __future__ import annotations
@@ -14,6 +15,8 @@ from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
+import re
+import sys
 
 from . import application_generations as generations
 from . import windows_consumer_payload as payload
@@ -111,8 +114,8 @@ def _legacy(root, files):
     return receipt, binding
 
 
-def _stopped(root, expected=None):
-    observed, spec = service._read(root / "app")
+def _stopped(root, expected=None, *, home=None):
+    observed, spec = service._read(home or root / "app")
     if spec is None or (expected is not None and observed["xml"] != expected):
         raise ValueError("The existing Amplifier start entry changed.")
     if observed.get("instances") != 0 or observed.get("state") != 3:
@@ -124,6 +127,203 @@ def _stopped(root, expected=None):
             if matches(run, actual) and not actual["exited"]():
                 raise refresh.Refused("Amplifier is still finishing its stop. Wait for it to stop, then run setup again.")
     return observed, spec
+
+
+def _maintenance_source(root, selection, folder):
+    """Only Setup's fixed, private staging location may supply this program.
+
+    The native Setup verified the complete archive before starting this Python.
+    Recheck its exact selection, complete inventory and executing package here.
+    The source stays in place until this process and any recovery have finished.
+    """
+    from .windows_files import address, directory
+    from .consumer_runtime import load_runtime
+    from .consumer_updates import validate_delivery
+    folder, selection = address(folder), address(selection)
+    if folder != root / "new" or selection != root / "new.json":
+        raise ValueError("The Setup payload is outside its private staging folder.")
+    raw = _read(root, selection.relative_to(root))
+    selected = json.loads(raw)
+    if (not isinstance(selected, dict) or type(selected.get("schema")) is not int
+            or selected["schema"] != 2 or selected.get("kind") != payload.KIND
+            or not isinstance(selected.get("source"), str)
+            or not re.fullmatch("[a-f0-9]{40}", selected["source"])):
+        raise ValueError("Setup did not select a complete host package.")
+    delivery = validate_delivery(selected["delivery"], version=selected["version"], target="windows-x86_64")
+    if delivery != selected["delivery"]:
+        raise ValueError("The staged delivery differs from Setup's selection.")
+    with directory(folder, owned_root=root, create=False):
+        runtime = load_runtime(folder, expected_sha256=delivery["manifestSha256"])
+    if (runtime.manifest["version"] != selected["version"] or runtime.manifest["source"] != selected["source"]
+            or runtime.manifest["target"] != "windows-x86_64"):
+        raise ValueError("The staged package differs from Setup's selection.")
+    _maintenance_interpreter(runtime)
+    setup = {"root": str(root), "selection": str(selection), "payload": str(folder),
+             "selectionSha256": hashlib.sha256(raw).hexdigest()}
+    return selected, runtime, setup
+
+
+def _maintenance_interpreter(runtime):
+    prefix = runtime.folder / "python"
+    if (Path(sys.prefix) != prefix or not Path(__file__).resolve().is_relative_to(prefix.resolve())
+            or refresh.launcher_facts(prefix)["revision"] != runtime.manifest["source"]):
+        raise ValueError("Use the verified Setup package to maintain this installation.")
+
+
+class _StoppedService:
+    """A stopped Setup transaction never stops a new run or starts any host."""
+
+    def __init__(self, root, home, original, xml):
+        self.root, self.home, self.original, self.xml = root, home, original, xml
+
+    def __getattr__(self, name):
+        return getattr(self.original, name)
+
+    def running(self):
+        _stopped(self.root, self.xml, home=self.home)
+        return False
+
+    def stop(self):
+        raise refresh.Refused("Amplifier started during Setup. Stop it normally before recovering this repair.")
+
+    def start(self):
+        raise refresh.Refused("Setup maintenance keeps Amplifier stopped.")
+
+    async def ready(self, wait):
+        return False
+
+
+def _maintenance_journal(root, setup, journal):
+    """A Setup journal can restore only this installation's retained names."""
+    try:
+        old = journal["old"]
+        kept = Path(journal["previous"])
+        unused = Path(journal["unused"])
+        version = journal["from"]["version"]
+        valid = (journal.get("setup") == setup and journal.get("packaged") is True
+                 and journal.get("root") == str(root)
+                 and Path(journal["prefix"]) == payload.prefix(root)
+                 and old["prefix"] == str(payload.prefix(root))
+                 and re.fullmatch("[a-f0-9]{64}", old["digest"])
+                 and re.fullmatch(r"\d+\.\d+\.\d+", version)
+                 and kept.parent == root and re.fullmatch(
+                     "launcher-" + re.escape(version) + "-" + old["digest"][:8]
+                     + r"(-(\d{2,}|[2-9]))?", kept.name)
+                 and unused.parent == root and re.fullmatch(r"launcher-not-used(-(\d{2,}|[2-9]))?", unused.name)
+                 and isinstance(journal.get("setupTask"), str)
+                 and set(journal.get("consumer", {})) == set(refresh.RECEIPTS))
+        refresh._saved_pointer(journal)
+    except (KeyError, TypeError, ValueError):
+        valid = False
+    if not valid:
+        raise refresh.Refused("The saved Setup repair does not belong to this installation. It was kept unchanged.")
+
+
+async def maintain(root, selection, folder, *, stop=False, process=None):
+    """Update a packaged baseline through the existing refresh transaction.
+
+    Stop is a separate explicitly requested native Setup step. A repair requires
+    its exact task to be stopped, and leaves it stopped on success or recovery.
+    """
+    from .windows_files import address
+    from .windows_consumer import _one_at_a_time
+    from .windows_consumer_paths import home as data_home
+    from .consumer_updates import qualify_runtime
+    from .app_updates import version_tuple
+    from . import app_worker_qualification, windows_uninstall
+    from .updates import active_release
+    root = address(root)
+    home = data_home(root)
+    saved = refresh.read_json(home, refresh.JOURNAL)
+    if saved and saved.get("setup") and saved.get("done") is True:
+        raise refresh.Refused("Run Setup again to finish removing its verified temporary files.")
+    owner = refresh.TaskService(home)
+    refresh._outside(owner)
+    with _one_at_a_time(root), refresh._lock(home):
+        if windows_uninstall.unfinished(root):
+            raise refresh.Refused("Removal of this installation has started. Setup kept the folder unchanged.")
+        refresh._refuse_stale(home, owner.registration)
+        saved = refresh.read_json(home, refresh.JOURNAL)
+        if saved and saved.get("setup") and saved.get("done") is True:
+            raise refresh.Refused("Run Setup again to finish removing its verified temporary files.")
+        # Cleanup takes these same exclusions. Recheck source custody after
+        # admission so a child waiting for the lock cannot use a removed stage.
+        selected, runtime, setup = _maintenance_source(root, selection, folder)
+        journal = refresh.unfinished(home)
+        if journal is not None:
+            if stop or journal.get("setup") != setup:
+                raise refresh.Refused("Run the same Setup file again to recover its unfinished repair.")
+            _maintenance_journal(root, setup, journal)
+            guarded = _StoppedService(root, home, owner, journal["setupTask"])
+            guarded.running()
+            result = await refresh._undo(guarded, home, journal, 0, earlier=True)
+            return {**result, "ok": result["settled"] and result["state"] != "rollback-incomplete",
+                    "committed": False, "recovered": True, "started": False,
+                    "stopPreserved": True, "dataPreserved": result["settled"]}
+        request = refresh.read_json(home, refresh.REQUEST)
+        if (request and request.get("status") == "open") or owner.handoff_in_flight():
+            raise refresh.Refused("An app update is still finishing. Let it finish before running Setup.")
+        original = payload.read(root)
+        payload.qualification(root, original)
+        original_files = {name: _read(root, name) for name in refresh.RECEIPTS}
+        if Path(owner.launcher) != payload.prefix(root):
+            raise ValueError("Setup's task starts another installation.")
+        old = refresh.launcher_facts(owner.launcher)
+        if version_tuple(selected["version"]) <= version_tuple(old["version"]):
+            raise refresh.Refused("This Setup does not contain a newer Amplifier version. The installation was kept.")
+        target = generations.active(home)
+        pointer = refresh._current(home / "updates/application-active.json")
+        if target is not None:
+            same_version = version_tuple(target["version"]) == version_tuple(selected["version"])
+            if (target["bootstrap"] != old["identity"]
+                    or version_tuple(target["version"]) > version_tuple(selected["version"])
+                    or (same_version and (target["revision"] != selected["source"]
+                                          or target.get("consumerBundle") != selected["delivery"]))):
+                raise ValueError("The active app differs from this Setup's update selection.")
+        if stop:
+            # This is the same normal owned Stop as the product command. It
+            # waits for the exact process; it never uses Task.Stop or a kill.
+            await asyncio.to_thread(service.command, "stop", home)
+            _stopped(root, home=home)
+            return {"ok": True, "stopped": True, "started": False, "running": False,
+                    "ready": False, "stopPreserved": True}
+        observed, _ = _stopped(root, home=home)
+        guarded = _StoppedService(root, home, owner, observed["xml"])
+        if target is not None:
+            generations.verify_candidate(target)
+        # Keep a verified untouched baseline for rollback, even with no pointer.
+        payload.runtime(root, original)
+        checked = await qualify_runtime(runtime, **({"run": process} if process is not None else {}))
+        worker = app_worker_qualification.prepared(home)
+        worker_result = None
+        if worker is not None:
+            if worker["readiness"] != "prepared":
+                raise ValueError("The existing conversation environment is not ready. The installation was kept.")
+            worker_result = await app_worker_qualification.qualify(home, runtime.python, root / "temp", worker)
+            if worker_result.get("status") != "ready":
+                raise ValueError("The existing conversation environment could not reopen offline. The installation was kept.")
+        elif active_release(home).get("current"):
+            raise ValueError("The selected conversation environment has no retained qualification.")
+        validated = {**checked, "version": selected["version"], "revision": selected["source"],
+                     "consumerBundle": selected["delivery"]}
+
+        def plan():
+            guarded.running()
+            current_selection = _read(root, Path(selection).relative_to(root))
+            if (current_selection is None or hashlib.sha256(current_selection).hexdigest() != setup["selectionSha256"]
+                    or payload.read(root) != original or refresh.launcher_facts(owner.launcher) != old
+                    or any(_read(root, name) != raw for name, raw in original_files.items())
+                    or refresh._current(home / "updates/application-active.json") != pointer
+                    or generations.active(home) != target or app_worker_qualification.prepared(home) != worker):
+                raise ValueError("The installation changed while Setup checked the update.")
+            return {"action": "refresh", "packaged": True, "setup": True, "old": old, "target": target, "pointer": pointer,
+                    "validated": validated, "graph": checked["componentGraph"], "extras": checked["extras"],
+                    "source": runtime.folder, "entries": [], "store": root, "wheel": None,
+                    "new": {"version": selected["version"], "revision": selected["source"]}}
+
+        result = await refresh._run(guarded, home, 0, process, setup=setup, setup_task=observed["xml"], select=plan)
+        return {"committed": False, "started": False, "stopPreserved": True,
+                **result, "retainedWorker": worker, "retainedWorkerResult": worker_result}
 
 
 def _journal(root):
@@ -282,8 +482,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--selection", type=Path, required=True)
+    parser.add_argument("--payload", type=Path, help="Setup's verified staged payload for packaged maintenance")
+    parser.add_argument("--stop-for-maintenance", action="store_true", help="The separately consented normal Stop step")
     args = parser.parse_args()
-    result = asyncio.run(upgrade(args.root, args.selection))
+    if args.stop_for_maintenance and args.payload is None:
+        parser.error("--stop-for-maintenance requires --payload")
+    result = asyncio.run(maintain(args.root, args.selection, args.payload, stop=args.stop_for_maintenance)
+                         if args.payload is not None else upgrade(args.root, args.selection))
     print(json.dumps(result, sort_keys=True))
     if not result["ok"]:
         raise SystemExit(2)

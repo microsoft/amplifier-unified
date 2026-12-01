@@ -327,7 +327,9 @@ def unfinished(home):
     if value is None or value.get("done") is True:
         return None  # That refresh finished; only its record could not be removed.
     if (not isinstance(value, dict) or value.get("schema") != 1
-            or not all(isinstance(value.get(key), str) for key in ("prefix", "previous", "unused", "pointer"))
+            or not all(isinstance(value.get(key), str) for key in ("prefix", "previous", "unused"))
+            or not (isinstance(value.get("pointer"), str)
+                    or (value.get("pointer") is None and isinstance(value.get("setup"), dict)))
             or not isinstance(value.get("old"), dict) or not isinstance(value.get("entries"), dict)):
         raise Refused(f"The record of an earlier, unfinished launcher refresh cannot be read: {path}")
     return value
@@ -424,7 +426,12 @@ async def refresh(service, home, *, check=False, recover=False, wait=180, proces
         return _report(plan(service, home))
     with _lock(home):
         _refuse_stale(home, service.registration)
+        saved = read_json(home, JOURNAL)
+        if saved and saved.get("setup") and saved.get("done") is True:
+            raise Refused("Run Setup again to finish removing its verified temporary files.")
         journal = unfinished(home)  # Read under the lock: another run may have settled it.
+        if journal is not None and journal.get("setup"):
+            raise Refused("Run the same Setup file again to finish its stopped installation repair.")
         if journal is not None:
             result = await _undo(service, home, journal, wait, earlier=True)
             _record(home, {"result": "recovered:" + result["state"], "from": journal.get("from"),
@@ -469,13 +476,13 @@ def _report(selected):
                        "and start Amplifier again. Nothing was changed now."}
 
 
-async def _run(service, home, wait, process, *, request=None):
+async def _run(service, home, wait, process, *, request=None, setup=None, setup_task=None, select=None):
     from . import app_component_graph as components, application_generations as generations
     from .app_updates import PROBE, install_requirement
     from .update_diagnostics import probe_record
     if process is None:
         from .updates import process
-    selected = plan(service, home)
+    selected = select() if select is not None else plan(service, home)
     if request is not None:
         _matches_request(selected, request)
     report = _report(selected)
@@ -493,7 +500,8 @@ async def _run(service, home, wait, process, *, request=None):
                "prefix": str(prefix), "previous": str(previous), "old": old["identity"],
                "from": facts["launcher"], "to": facts["app"],
                "wasRunning": await asyncio.to_thread(service.running),
-               "pointer": base64.b64encode(pointer.read_bytes()).decode("ascii"),
+               "pointer": (base64.b64encode(pointer.read_bytes()).decode("ascii")
+                           if pointer.exists() else None),
                "root": str(root) if root is not None else None,
                "consumer": {name: None if raw is None else base64.b64encode(raw).decode("ascii")
                             for name, raw in receipts.items()},
@@ -502,6 +510,9 @@ async def _run(service, home, wait, process, *, request=None):
                "wheel": None if wheel is None or wheel.exists() else str(wheel)}
     if selected.get("packaged"):
         journal["packaged"] = True
+    if setup is not None:
+        journal["setup"] = setup
+        journal["setupTask"] = setup_task
     # Everything that a rollback needs is saved before the first effect. If this
     # process is ended, the next run puts the previous state back from it.
     _write(home, _services(home) / JOURNAL, json.dumps(journal))
@@ -519,9 +530,9 @@ async def _run(service, home, wait, process, *, request=None):
         await stopped()
         # Decide again with the app stopped: an update could have finished meanwhile.
         state["step"] = "checking again after the stop"
-        again = plan(service, home)
+        again = select() if select is not None else plan(service, home)
         if (again["action"] != "refresh" or again["new"] != selected["new"] or again["old"] != old
-                or pointer.read_bytes() != base64.b64decode(journal["pointer"])):
+                or _current(pointer) != _saved_pointer(journal)):
             raise Refused("The installation changed while Amplifier stopped.")
         state["step"] = "copying the release file"
         if selected.get("packaged"):
@@ -534,14 +545,18 @@ async def _run(service, home, wait, process, *, request=None):
             await _settled(_copy, selected["source"]["path"], wheel)
         if not selected.get("packaged"):
             await _refresh_wheel(service, home, selected, previous, root, receipts, process, stopped, state, wheel)
-        state["step"] = "starting Amplifier"
-        await asyncio.to_thread(service.start)
-        # A first start of new files can be slow: one more wait while the task still runs.
-        if not (await service.ready(wait) or (await asyncio.to_thread(service.running)
-                                              and await service.ready(wait))):
-            raise RuntimeError("The app did not become ready with the new launcher.")
+        if setup is None:
+            state["step"] = "starting Amplifier"
+            await asyncio.to_thread(service.start)
+            # A first start of new files can be slow: one more wait while the task still runs.
+            if not (await service.ready(wait) or (await asyncio.to_thread(service.running)
+                                                  and await service.ready(wait))):
+                raise RuntimeError("The app did not become ready with the new launcher.")
+        else:
+            await stopped()
         state["step"] = "recording the result"
-        _write(home, _services(home) / JOURNAL, json.dumps({**journal, "done": True}))
+        _write(home, _services(home) / JOURNAL, json.dumps({**journal, "done": True,
+               **({"result": "refreshed"} if setup is not None else {})}))
     except BaseException as error:
         result = await _undo(service, home, journal, wait)
         if request is None:
@@ -554,10 +569,17 @@ async def _run(service, home, wait, process, *, request=None):
                 "message": (str(error) + " " if isinstance(error, Refused) else
                             f"The launcher refresh did not finish. It stopped at this step: {state['step']}. ")
                            + result["message"]}
-    _retire(home)
+    if setup is None:
+        _retire(home)
     fresh = {"version": selected["new"]["version"], "revision": selected["new"]["revision"]}
     if request is None:
         _record(home, {"result": "refreshed", "from": facts["launcher"], "to": fresh, "previous": str(previous)})
+    if setup is not None:
+        return {"ok": True, "changed": True, "committed": True, "action": "refresh", **fresh,
+                "previousLauncher": str(previous), "state": "refreshed", "dataPreserved": True,
+                "started": False, "running": False, "ready": False, "stopPreserved": True,
+                "message": "Amplifier was updated and remains stopped. Your chats and settings were kept. "
+                           "Open Amplifier from the Start menu when you are ready."}
     return {"ok": True, "changed": True, "action": "refresh", "launcher": fresh, "app": fresh,
             "previousLauncher": str(previous), "state": "refreshed", "running": True, "ready": True,
             "message": "The launcher was updated and Amplifier is ready."}
@@ -572,8 +594,14 @@ async def _refresh_payload(service, home, selected, previous, root, receipts, pr
     prefix, validated = Path(service.launcher), selected["validated"]
     delivery = validated["consumerBundle"]
     await stopped()
+    if selected.get("setup"):
+        # Setup replaces the baseline, not an active generation. The existing
+        # pointer owner retains the old selection for exact rollback.
+        generations.retire_for_adoption(home, selected["pointer"],
+                                       selected["old"]["identity"])
     state["step"] = "keeping the previous launcher"
     await _move(prefix.parent, previous)
+    await stopped()
     state["step"] = "copying the complete host"
     await _settled(lambda: stage_bundle(selected["source"], prefix.parent,
         expected_sha256=delivery["manifestSha256"], target=delivery["target"]))
@@ -585,12 +613,20 @@ async def _refresh_payload(service, home, selected, previous, root, receipts, pr
     fresh = launcher_facts(prefix)
     if fresh["revision"] != selected["new"]["revision"] or fresh["identity"] == selected["old"]["identity"]:
         raise ValueError("The complete launcher identity is not the expected one.")
+    await stopped()
     state["step"] = "updating setup's records"
     receipt = json.loads(receipts["consumer-install.json"])
     receipt.update(version=selected["new"]["version"], revision=selected["new"]["revision"], delivery=delivery)
     await _settled(_write, root, root / "consumer-install.json", json.dumps(receipt))
     await process(runtime.python, "-B", "-I", "-m", "amplifier_web.windows_consumer", "--root", str(root),
                   "--audit", env={**os.environ, **runtime.environment()}, timeout=300)
+    if selected.get("setup"):
+        from .windows_consumer_payload import qualification
+        qualification(root)
+        await stopped()
+        if _current(home / "updates/application-active.json") is not None:
+            raise generations.BindingChanged("The application selection changed during Setup.")
+        return
     if not await generations.can_read_candidate(process, prefix, generations.executable(selected["target"]),
                                                 validated, home=home):
         raise ValueError("The complete launcher cannot read the active app version.")
@@ -654,6 +690,10 @@ def _current(path):
     return path.read_bytes() if path.is_file() else None
 
 
+def _saved_pointer(journal):
+    return None if journal["pointer"] is None else base64.b64decode(journal["pointer"], validate=True)
+
+
 def _digest(path):
     return _sha(path) if Path(path).is_file() else None
 
@@ -702,6 +742,9 @@ def _pending(home, journal, *, unused=True):
             from .windows_consumer_payload import runtime, qualification
             runtime(root)
             qualification(root)
+        if journal.get("setup"):
+            return (generations.bootstrap_identity(prefix) != journal["old"]
+                    or _current(home / "updates/application-active.json") != _saved_pointer(journal))
         target = generations.active(home)
         return (generations.bootstrap_identity(prefix) != journal["old"] or target is None
                 or target["bootstrap"] != journal["old"]
@@ -722,7 +765,7 @@ async def _undo(service, home, journal, wait, *, earlier=False):
     prefix, previous, unused = Path(journal["prefix"]), Path(journal["previous"]), Path(journal["unused"])
     root = Path(journal["root"]) if journal.get("root") else None
     storage = prefix.parent if journal.get("packaged") is True else prefix
-    saved = base64.b64decode(journal["pointer"])
+    saved = _saved_pointer(journal)
     receipts = {name: None if text is None else base64.b64decode(text)
                 for name, text in (journal.get("consumer") or {}).items()}
     was_running, problems, leftover, conflict = bool(journal.get("wasRunning")), [], None, False
@@ -740,7 +783,11 @@ async def _undo(service, home, journal, wait, *, earlier=False):
             try:
                 # First, and only over this refresh's own change: a record that
                 # changed in another way belongs to a later update.
-                generations.restore_binding(home, saved)
+                if journal.get("setup"):
+                    if _current(home / "updates/application-active.json") not in (None, saved):
+                        raise generations.BindingChanged("The application selection changed after Setup.")
+                else:
+                    generations.restore_binding(home, saved)
             except generations.BindingChanged:
                 conflict = True
                 problems.append("the app's launch record was changed by something else")
@@ -757,6 +804,8 @@ async def _undo(service, home, journal, wait, *, earlier=False):
                     if storage.exists():
                         await _move(storage, unused)
                     await _move(previous, storage)
+                if journal.get("setup"):
+                    generations.restore_after_adoption(home, saved, journal["old"])
                 # The new launcher is set aside now, by this run or by an earlier
                 # rollback that was ended. Its record names the start programs it added.
                 await _settled(_restore_entries, prefix, journal["entries"],
@@ -785,7 +834,8 @@ async def _undo(service, home, journal, wait, *, earlier=False):
             Path(journal["wheel"]).unlink(missing_ok=True)
         except OSError:
             pass
-    _retire(home)
+    if not journal.get("setup"):
+        _retire(home)
     # The previous state is confirmed on disk. Now the app's own running state.
     running, ready = await _observe(service, wait if was_running else min(wait, 10))
     if was_running and running is not None and not (running and ready):
@@ -797,6 +847,13 @@ async def _undo(service, home, journal, wait, *, earlier=False):
         except Exception:
             running, ready = None, None
     settled = bool(running and ready) if was_running else running is not None
+    if journal.get("setup"):
+        # This exact durable record also authorizes native Setup's later stage
+        # cleanup. Keep it until cleanup, and never mark uncertainty as done.
+        settled = running is False and not _pending(home, journal)
+        if settled:
+            write_json(home, JOURNAL, {**journal, "done": True,
+                       "result": "rolled-back" if changed else "unchanged"})
     if not was_running and running is False:
         text = "Amplifier was not running before and is not running now."
     else:
@@ -1003,6 +1060,9 @@ async def automatic(home, request_id, *, service, wait=180, process=None,
     while True:
         with try_lock(home) as held:
             if held:
+                saved = read_json(home, JOURNAL)
+                if saved and saved.get("setup") and saved.get("done") is True:
+                    return {}  # Setup still owns cleanup; never replace its authority.
                 request = read_json(home, REQUEST)
                 if not request or request.get("id") != request_id or request.get("status") != "open":
                     return {}

@@ -253,7 +253,7 @@ def restore_after_adoption(home, saved, bootstrap):
             if any(original.get(key) != validated.get(key) for key in
                    ("revision", "generation", "version", "componentDigest", "consumerBundle")):
                 raise BindingChanged("The retained generation qualification changed.")
-            write_private(path, saved)
+            write_private(path, saved, **({"owned_root": home} if os.name == "nt" else {}))
 
 
 def restore(home, promoted, previous, bootstrap, *, expected_bootstrap):

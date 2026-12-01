@@ -105,10 +105,19 @@ graph then took 0.562 seconds. Its former 40-second total limit could not cover
 that work. The consumer child now has a finite 480-second limit: twice that
 observed inventory duration plus the graph budget and startup allowance. The
 legacy graph-only limit stays 40 seconds, and the ordinary process owner retains
-termination and settlement. This budget assumes no parallel speedup and is not a
+its direct-child termination and captured-pipe settlement rules. This does not
+add Windows descendant containment. This budget assumes no parallel speedup and is not a
 bound for every possible payload or machine. An already installed bootstrap must
 receive the correction through its supported maintenance owner; a newer candidate
 alone cannot replace the old verifier.
+
+A single read-only comparison on the same retained managed Windows candidate
+measured 127.241 seconds for the two-reader inventory and 0.544 seconds for its
+graph, with the same 41,019 regular-file checks and 20,509 digests. Both readers
+settled. The inventory wall time was 43% lower than the earlier 223.072-second
+observation, but cache and machine load were not controlled; this is neither a
+guaranteed speedup nor an installed-update qualification. The diagnostic's own
+Job cleanup is separate from the production command owner's behavior.
 
 ## Separate current presentation from historical evidence
 

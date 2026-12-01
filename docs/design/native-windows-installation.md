@@ -440,6 +440,57 @@ previous launcher is, and points to `--recover`.
 `config/services/launcher-refresh.json` records the outcome and the failed
 step, never output or paths from child programs.
 
+**Setup maintenance of a complete packaged installation.** A newer Setup can
+use the same refresh transaction before any app generation is active. After
+the person's Update choice, Setup authenticates the selected archive and keeps
+its complete payload in the private `new` folder, with the exact selection in
+`new.json` and authenticated archive in `new.zip`. This fixed staging path is
+shorter than the final `host` path; it does not reduce the installation's path
+budget. Setup claims the selection before staging and never overwrites a
+different or unowned stage. Setup runs that payload's own
+`windows_consumer_upgrade` with `--payload` and `--selection`, outside the app's
+Job and the `host` folder being replaced. It copies the staged payload; it never
+renames or deletes the interpreter from which maintenance runs.
+
+Stop and maintenance are separate calls to that same owner. After the person's
+consent, `--stop-for-maintenance` uses the normal owned Stop and confirms the
+task and native process have stopped. The transaction then requires the exact
+stopped task throughout, qualifies the new package and retained conversation
+environment offline, and keeps the original installation for rollback. It
+never starts the app. A later Start is a separate explicit choice, not a retry
+or a consequence of recovering an uncertain operation.
+
+The existing refresh journal holds Setup's exact source selection, task and
+pointer bytes; a missing pointer is recorded as `null`. The existing generation
+owner retires any saved selection before baseline replacement. Recovery restores
+only that selection after the original host and receipts are back. A changed
+task, new live run, different pointer, unfinished uninstall or another update
+handoff refuses without taking over its work. Rerunning the same Setup first
+recovers its exact unfinished transaction and stays stopped; it never combines
+recovery with another update attempt. The staged source and old program remain
+available until that operation is settled. Chats, settings, credentials, TLS,
+component selections and adopted data-folder bindings are preserved. A committed
+offline maintenance result is not a claim of healthy startup or live acceptance.
+
+For Setup, the same journal stays as `done: true` after a committed replacement
+or exact restored-and-stopped recovery. It remains the authority for removing
+the stage after the staged child exits; the best-effort support record grants
+no cleanup authority. Native Setup uses the existing owned removal boundary
+from the installed old or new Python, under the installation and refresh
+exclusions. It removes `new` and `new.zip`, then the exact selection, and the
+matched done journal last. An interrupted cleanup can resume from that journal
+without executing a partially removed stage, including when only the journal
+remains. Another maintenance attempt cannot overwrite this cleanup authority.
+Stage proof and Stop admission take the same exclusions, so a waiting child
+must recheck its source after cleanup has finished.
+
+Before any maintenance journal exists, cleanup admits only the original Setup's
+exact private selection and an unchanged installed binding, with no pending
+operation. It can remove an interrupted download without executing its contents.
+An older restored launcher does not have the new done-journal guard; cleanup
+therefore rechecks the exact journal under the existing lock and never assumes
+that a prior observation still grants removal authority.
+
 Evidence and limits. The `Windows launcher refresh` workflow installs a
 published earlier release (0.93.2) as the launcher and the candidate as the
 active generation with real uv installations, in setup's layout. It runs the
