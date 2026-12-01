@@ -1,0 +1,181 @@
+"""Sealed inventory uses verified installed commits without hiding new versions.
+
+The real archive validation, generation receipt and serving-runtime reader run
+here. Process qualification uses the existing synthetic candidate runner; this
+is source regression evidence, not a native installation or model acceptance.
+"""
+import copy
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from amplifier_web import consumer_updates, update_sequence, updates
+from amplifier_web.host import config as configuration
+from test_consumer_updates import stage
+
+
+BINDINGS = [(f'git+https://github.com/example/{name}@main', digit * 40)
+            for name, digit in [('skills', '1'), ('imagegen', '2'), ('context', '3'), ('routing', '4')]]
+SOURCES = [update_sequence.git_source(uri) for uri, _ in BINDINGS]
+
+
+@pytest.fixture
+async def packaged(tmp_path, monkeypatch):
+    home, candidate, _, _ = await stage(tmp_path, source_bindings=BINDINGS)
+    runtime = consumer_updates.selected_runtime(candidate['folder'], candidate)
+    for name, value in runtime.environment().items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(home))
+    monkeypatch.setattr(consumer_updates.sys, 'prefix', str(candidate['prefix']))
+    config = configuration.read_config(home, home=home, global_only=True)
+    config.settings['config'] = {'providers': [{'module': 'provider-openai', 'config': {'model': 'fixture'}}]}
+    monkeypatch.setattr(configuration, 'read_config', lambda *args, **kwargs: config)
+    monkeypatch.setattr(update_sequence, 'included_sources', lambda: ({'amplifier-unified'}, copy.deepcopy(SOURCES)))
+    consumer_updates._observed_runtime.cache_clear()
+    return SimpleNamespace(home=home, candidate=candidate, runtime=runtime, config=config)
+
+
+def classify(packaged, rows=None):
+    return update_sequence.classify(packaged.home, rows or [],
+        selection={'sources': copy.deepcopy(SOURCES), 'witness': 'f' * 64})
+
+
+async def test_four_included_sources_have_their_installed_commits_and_no_missing_environment(packaged):
+    rows = classify(packaged)
+    assert len(rows) == 4
+    assert [row['current'] for row in rows] == [revision for _, revision in BINDINGS]
+    assert all(row['kind'] == 'included source' and row['eligible']
+               and row['status'] == 'not_checked' and not row.get('missing') for row in rows)
+    assert all(row['appSelection'] == 'f' * 64 and row['updateTier'] == 'included' for row in rows)
+    assert not (packaged.home / 'runtime').exists()
+    assert updates.active_release(packaged.home) == {}
+
+
+@pytest.mark.parametrize('newer', [False, True])
+async def test_normal_update_check_still_compares_captured_commit_to_current_branch(packaged, monkeypatch, newer):
+    from amplifier_web import app_updates
+    from amplifier_web.service import AppService
+    # The existing manager executes its real branch policy/check loop. All
+    # remote observations are deterministic; no installer or resolver runs.
+    async def close():
+        pass
+    service = AppService(packaged.home, SimpleNamespace(close=close), workspace=packaged.home)
+    manager = updates.UpdateManager(service)
+    service.update_manager = manager
+    async def application():
+        return {'id': 'application', 'kind': 'app', 'status': 'current'}
+    async def inventory(**kwargs):
+        return update_sequence.classify(packaged.home, [], selection={
+            'sources': copy.deepcopy(SOURCES), 'witness': update_sequence.app_selection(packaged.home)['witness']})
+    queries = []
+    async def process(*args, **kwargs):
+        url = next(arg for arg in args if arg.startswith('https://'))
+        queries.append(url)
+        current = next(revision for uri, revision in BINDINGS if uri == 'git+' + url + '@main')
+        return ('a' * 40 if newer and url.endswith('/skills') else current) + '\trefs/heads/main'
+    monkeypatch.setattr(app_updates, 'check', application)
+    monkeypatch.setattr(manager, 'inventory_sources', inventory)
+    monkeypatch.setattr(updates, 'process', process)
+    try:
+        await manager.check()
+        assert len(queries) == 4, service.state['updates'].get('error')
+        assert service.state['updates']['error'] is None
+        changed = [row for row in manager.inventory if row['status'] == 'update']
+        assert len(changed) == int(newer), manager.inventory
+        if newer:
+            assert changed[0]['current'] == '1' * 40 and changed[0]['latest'] == 'a' * 40
+            assert not changed[0].get('missing')
+        assert service.state['updates']['available'] == int(newer)
+        assert not service.state['updates'].get('pendingRelease')
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize('change', ['extension', 'provider-source', 'module-override', 'instance-override',
+                                  'local-behavior', 'local-profile', 'custom-selected-profile'])
+async def test_custom_configuration_keeps_ordinary_preparation(packaged, monkeypatch, change):
+    if change == 'extension':
+        packaged.config.settings['bundle'] = {'added': {'custom': 'git+https://example.invalid/custom@main'}}
+    elif change == 'provider-source':
+        packaged.config.settings['config']['providers'][0]['source'] = 'git+https://example.invalid/provider@main'
+    elif change == 'module-override':
+        packaged.config.settings['sources'] = {'modules': {'provider-openai': '/custom/provider'}}
+    elif change == 'instance-override':
+        packaged.config.settings['overrides'] = {'openai': {'source': 'git+https://example.invalid/custom@main'}}
+    elif change == 'local-behavior':
+        packaged.config.settings['bundle'] = {'app': ['/custom/behavior.yaml']}
+    elif change == 'local-profile':
+        path = packaged.home / 'bundles/work/bundle.yaml'
+        path.parent.mkdir(parents=True)
+        path.write_text('bundle: {name: work}\n')
+    else:
+        packaged.config.settings['bundle'] = {'active': 'anchors'}
+    rows = classify(packaged)
+    assert len(rows) == 5 and all(row.get('missing') for row in rows)
+    assert rows[0]['id'] == 'runtime:environment'
+
+
+async def test_selected_component_generation_is_not_reclassified_by_the_serving_payload(packaged, monkeypatch):
+    from amplifier_web.deployment import write_private
+    from amplifier_web.runtime_environment import receipt_directory
+    generation = 'a' * 32
+    write_private(packaged.home / 'updates/active.json', json.dumps({'current': generation}), owned_root=packaged.home)
+    write_private(receipt_directory(packaged.home, generation) / 'runtime.lock', 'version=1\n', owned_root=packaged.home)
+    write_private(receipt_directory(packaged.home, generation) / 'runtime.toml', '[project]\ndependencies=[]\n', owned_root=packaged.home)
+    monkeypatch.setattr(consumer_updates, 'running_runtime', lambda *a: pytest.fail('Selected generation inspected baseline'))
+    rows = classify(packaged)
+    assert len(rows) == 4 and all(row.get('missing') for row in rows)
+
+
+@pytest.mark.parametrize('damage', ['absent-proof', 'receipt-hash', 'payload-file', 'wrong-interpreter'])
+async def test_unproven_or_damaged_payload_never_becomes_inventory_authority(packaged, monkeypatch, damage):
+    marker = packaged.candidate['folder'] / 'validated.json'
+    if damage == 'absent-proof':
+        marker.unlink()
+    elif damage == 'receipt-hash':
+        value = json.loads(marker.read_text())
+        value['consumerBundle']['manifestSha256'] = '0' * 64
+        marker.write_text(json.dumps(value))
+    elif damage == 'payload-file':
+        packaged.runtime.python.write_text('changed payload')
+    else:
+        monkeypatch.setattr(consumer_updates.sys, 'prefix', str(packaged.home / 'other-python'))
+    with pytest.raises((OSError, ValueError)):
+        classify(packaged)
+
+
+@pytest.mark.parametrize('missing', ['source', 'package'])
+async def test_unrepresented_declarations_still_need_preparation(packaged, monkeypatch, missing):
+    sources = copy.deepcopy(SOURCES)
+    if missing == 'source':
+        sources[0]['ref'] = 'another-branch'
+    monkeypatch.setattr(update_sequence, 'included_sources', lambda: (
+        {'not-in-the-payload'} if missing == 'package' else {'amplifier-unified'}, sources))
+    rows = update_sequence.classify(packaged.home, [])
+    assert rows[0]['id'] == 'runtime:environment'
+    assert len(rows) == 5 and all(row.get('missing') for row in rows)
+
+
+async def test_existing_source_row_keeps_its_newer_revision_and_policy(packaged):
+    row = {**SOURCES[0], 'id': 'shared:skills', 'kind': 'bundle / module',
+           'current': 'a' * 40, 'status': 'local_changes', 'eligible': False}
+    rows = classify(packaged, [row])
+    assert len(rows) == 4
+    assert rows[0] is row and row['current'] == 'a' * 40
+    assert row['status'] == 'local_changes' and not row['eligible']
+
+
+async def test_repeated_inventory_reuses_payload_proof_but_observes_configuration_changes(packaged, monkeypatch):
+    original = consumer_updates.load_runtime
+    calls = []
+    def load(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(consumer_updates, 'load_runtime', load)
+    for _ in range(4):
+        assert len(classify(packaged)) == 4
+    assert len(calls) == 1
+    packaged.config.settings['sources'] = {'modules': {'new': 'git+https://example.invalid/custom@main'}}
+    assert classify(packaged)[0]['id'] == 'runtime:environment'
+    assert len(calls) == 1

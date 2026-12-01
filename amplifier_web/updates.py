@@ -877,7 +877,7 @@ class UpdateManager:
         if smart: rows.extend(smart.update_sources())
         if (await asyncio.to_thread(app_selection, self.home)) != selection:
             raise ValueError('App behavior selection changed during inventory')
-        return classify(self.home, rows, selection=selection)
+        return await asyncio.to_thread(classify, self.home, rows, selection=selection)
 
     async def command(self, action, args=None, command_id=None, safe_update_retry=None):
         if getattr(self, '_manual_handoff_commit_unknown', False):

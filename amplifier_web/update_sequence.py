@@ -192,6 +192,43 @@ def verify_app_selection(manager, rows, *, stage=None):
             raise StaleAppSelection('Staged app behavior selection differs from the checked configuration.')
 
 
+def packaged_baseline(home, packages, sources):
+    """Observe an admitted serving payload, never turn setup health into authority.
+
+    The existing serving reader binds the interpreter and installation proof and
+    caches full payload verification. This inventory view grants no preparation
+    or activation authority and does not supersede a retained update failure.
+    """
+    from .consumer_updates import running_runtime
+    from .consumer_runtime import configuration_references
+    from .host.config import read_config
+    from .runtime_environment import package_name
+    from .updates import source_key
+
+    runtime = running_runtime(home)
+    if runtime is None:
+        return None
+    config = read_config(home, home=home, global_only=True)
+    # A picker's other built-in options are not selected dependencies. Custom
+    # chats keep their per-session preparation; this is the app configuration.
+    if configuration_references(runtime, config, [config.active_bundle]) is None:
+        return None
+    wheels = {package_name(row['name']) for row in runtime.manifest.get('build_inputs', {}).get('wheels', [])}
+    if not packages <= wheels:
+        return None
+    captured = {}
+    for row in runtime.sources:
+        source = git_source(row['uri'])
+        key = source_key(source['url'], source['ref'])
+        captured.setdefault(key, set()).add(row['revision'])
+    # The updater's ref identity deliberately maps omitted refs to main. If
+    # two authored aliases captured different commits, neither is guessed.
+    observed = {key: next(iter(revisions)) for key, revisions in captured.items() if len(revisions) == 1}
+    if any(source_key(row['url'], row['ref']) not in observed for row in sources):
+        return None
+    return observed
+
+
 def classify(home, rows, *, selection=None):
     from .updates import source_key, safe_label
     from .runtime_environment import project_path, receipt_directory
@@ -204,12 +241,13 @@ def classify(home, rows, *, selection=None):
     project = project_path(home, generation)
     lock = receipt_directory(home, generation) / 'runtime.lock'
     environment = (project / 'uv.lock').exists() or lock.exists()
+    packaged = packaged_baseline(home, packages, sources) if generation is None else None
     # With a worker environment and no component generation, a conversation
     # fetches a declared source itself at its first use. Until then the source
     # is absent, and no component update is needed to get it. A generation is
     # immutable, so there an update must add the source; with no environment
     # the first update prepares everything.
-    fetched_at_first_use = generation is None and environment
+    fetched_at_first_use = generation is None and environment and packaged is None
     seen = set()
     for row in rows:
         if row.get('kind') == 'smart tool':
@@ -231,13 +269,15 @@ def classify(home, rows, *, selection=None):
         seen.add(key)
         if fetched_at_first_use:continue
         from .updates import pinned
+        current = packaged.get(key) if packaged is not None else None
         rows.append({**source, 'id': 'included:' + hashlib.sha256(str(key).encode()).hexdigest()[:20],
                      'label': safe_label(source['url']), 'kind': 'included source', 'updateTier': 'included',
-                     'current': None, 'status': 'pinned' if pinned(source['ref']) else 'not_checked',
-                     'eligible': not pinned(source['ref']), 'missing': True,
+                     'current': current, 'status': 'pinned' if pinned(source['ref']) else 'not_checked',
+                     'eligible': not pinned(source['ref']),
+                     **({'missing': True} if current is None else {'provenance': 'verified packaged runtime'}),
                      **({'appSelection': selection['witness']} if selection is not None else {}),
                      'usage': 'configured', 'usageEvidence': ['Included with Amplifier Unified']})
-    if packages and not environment and not any(row.get('id') == 'runtime:environment' for row in rows):
+    if packages and not environment and packaged is None and not any(row.get('id') == 'runtime:environment' for row in rows):
         rows.insert(0, {'id': 'runtime:environment', 'label': 'Conversation worker environment',
                        'kind': 'runtime environment', 'updateTier': 'included', 'status': 'update',
                        'eligible': True, 'missing': True, 'current': None, 'latest': 'required',
