@@ -4,13 +4,17 @@ Status: direction accepted December 1, 2026; the native implementation and its
 qualification limits are described below.
 The observable promises live in [AP4](../../contracts/agent-protocol.v1.md) and
 [CX3](../../contracts/client-experience.v1.md). This note is the implementation
-plan, not another lifecycle authority or a claim that Pause is already shipped.
+design, not another lifecycle authority. The December 1 consumer UX revision
+keeps pause/resume internal to maintenance; the earlier manual controls are retired.
 
 ## The outcome
 
-A person can cancel a turn, or pause it and continue after an update or restart.
-The agent carries its own work forward. The updater and experience need neither
+A person can cancel a turn. Safe updates and planned shutdowns pause supported
+work and let its agent continue after restart. The agent carries its own work
+forward. The updater and experience need neither
 its private goal/task schema nor a second model conversation to make that happen.
+The consumer chat has no manual Pause/Resume controls; an already paused response
+can still be cancelled, without silently resuming an earlier manual pause.
 Frequently used operations get convenient single actions; agents can still use
 their constituent supported operations and choose other legitimate strategies.
 
@@ -53,7 +57,7 @@ real delegated children before switching maintenance to it. Unsupported agents
 retain a clear limitation; documentation or a renamed control cannot establish
 capability.
 
-Switch the updater and bundled controls together, removing update-only
+Switch the updater to the existing instance controls, removing update-only
 `handoff_maintenance.py`, root/child `saveAndYield` prompts/callbacks, synthetic
 continuation from `update_drain.enqueue_goal`, and private task/goal/revision
 enrollment as their replacements land. Remove the updater's continuation policy

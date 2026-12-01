@@ -74,6 +74,66 @@ def test_installed_health_does_not_hide_a_failed_command(native_fixture, monkeyp
         native_fixture.installed_health(tmp_path, candidate_source='b' * 40)
 
 
+@pytest.mark.parametrize('delayed', [False, True])
+def test_staged_candidate_health_preserves_first_observation_without_restarting(
+        native_fixture, private_health, monkeypatch, tmp_path, delayed):
+    subject = native_fixture.load('staged_candidate_health_fixture',
+                                  native_fixture.ROOT / 'tests/fixtures/windows_packaged_update_native.py')
+    calls = []
+    def status(argv, **options):
+        calls.append((argv, options))
+        if delayed and len(calls) == 1:
+            raise RuntimeError('HTTPS is still starting: ' + 'x' * 5000)
+        return json.dumps(private_health)
+    monkeypatch.setattr(native_fixture, 'call', status)
+    assert subject.candidate_health(tmp_path, tmp_path, native_fixture) == private_health
+    assert calls[0] == ([tmp_path / 'bin/amplifier-unified.exe', 'service', 'status', '--json'], {'cwd': tmp_path})
+    assert len(calls) == (2 if delayed else 1)
+    if delayed:
+        assert calls[1] == ([tmp_path / 'bin/amplifier-unified.exe', 'service', 'status', '--wait', '60', '--json'],
+                            {'cwd': tmp_path})
+    observations = json.loads((tmp_path / 'candidate-health-observations.json').read_text())
+    assert observations[-1]['result'] == private_health
+    assert [row['kind'] for row in observations] == (['immediate', 'bounded-wait'] if delayed else ['immediate'])
+    if delayed:
+        assert observations[0]['error'].startswith('HTTPS is still starting: ')
+        assert len(observations[0]['error']) == 4000 and 'result' not in observations[0]
+
+
+@pytest.mark.parametrize('storage_fails', [False, True])
+def test_staged_candidate_health_keeps_a_failed_bounded_wait(native_fixture, monkeypatch, tmp_path, storage_fails):
+    subject = native_fixture.load('staged_candidate_failed_health_fixture',
+                                  native_fixture.ROOT / 'tests/fixtures/windows_packaged_update_native.py')
+    failure = RuntimeError('installed owner did not become ready')
+    calls = []
+    def failed(argv, **options):
+        calls.append(argv)
+        raise failure
+    monkeypatch.setattr(native_fixture, 'call', failed)
+    if storage_fails:
+        def unavailable(*args):
+            raise OSError('observation storage unavailable')
+        monkeypatch.setattr(native_fixture, 'save', unavailable)
+    with pytest.raises(RuntimeError) as raised:
+        subject.candidate_health(tmp_path, tmp_path, native_fixture)
+    assert raised.value is failure and len(calls) == 2
+    if not storage_fails:
+        observations = json.loads((tmp_path / 'candidate-health-observations.json').read_text())
+        assert [row['error'] for row in observations] == [str(failure), str(failure)]
+
+
+@pytest.mark.parametrize('key', ['ok', 'processVerified', 'responding'])
+def test_staged_candidate_health_does_not_accept_an_unverified_result(
+        native_fixture, private_health, monkeypatch, tmp_path, key):
+    subject = native_fixture.load('staged_candidate_unverified_health_fixture',
+                                  native_fixture.ROOT / 'tests/fixtures/windows_packaged_update_native.py')
+    monkeypatch.setattr(native_fixture, 'call', lambda *args, **kwargs: json.dumps(private_health | {key: False}))
+    with pytest.raises(AssertionError):
+        subject.candidate_health(tmp_path, tmp_path, native_fixture)
+    observations = json.loads((tmp_path / 'candidate-health-observations.json').read_text())
+    assert len(observations) == 1 and observations[0]['result'][key] is False
+
+
 def test_native_repair_runs_the_selected_setup_cleanup_program(native_fixture):
     import re
     source = (native_fixture.ROOT / 'scripts/windows_bootstrap_native.cs').read_text(encoding='utf-8')
