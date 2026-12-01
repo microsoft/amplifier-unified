@@ -9,23 +9,25 @@ from .errors import AppError
 
 
 def attempt_id(endpoint):
-    if Path(endpoint["command"]).name not in {"resolve-staging-acp", "resolve-staging-acp.exe"}:
+    if Path(endpoint["command"]).name not in {
+        "amplifier-staging-resolve-acp", "amplifier-staging-resolve-acp.exe",
+    }:
         return None
     args = endpoint.get("args", [])
-    if len(args) != 11 or args[:-1:2] != [
-        "--state", "--service", "--binding-id", "--project-id", "--expected-attempt-id",
-    ]:
+    if (len(args) != 10 or args[:6:2] != ["--origin", "--project-id", "--azure-cli"]
+            or args[6] != "attach" or args[8] != "--expected-attempt-id"):
         return None
-    return args[-2] if re.fullmatch(r"[A-Za-z0-9_-]{1,200}", args[-2]) else None
+    return args[9] if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", args[9]) else None
 
 
 async def read(endpoint):
     identity = attempt_id(endpoint)
     if identity is None:
         raise AppError("This agent has no saved Resolve Attempt.", 409)
+    args = endpoint["args"]
     try:
         process = await asyncio.create_subprocess_exec(
-            endpoint["command"], "--usage-attempt-id", identity, *endpoint["args"],
+            endpoint["command"], *args[:6], "usage", *args[7:],
             cwd=endpoint.get("cwd"), stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )

@@ -12,10 +12,10 @@ from test_automatic_history import app_factory
 @pytest.mark.asyncio
 async def test_retained_read_only_uses_saved_attempt(monkeypatch):
     endpoint = {
-        "command": "/tools/resolve-staging-acp",
+        "command": "/tools/amplifier-staging-resolve-acp",
         "args": [
-            "--state", "/state", "--service", "staging", "--binding-id", "saved",
-            "--project-id", "project", "--expected-attempt-id", "attempt", "instance",
+            "--origin", "https://staging.example", "--project-id", "project",
+            "--azure-cli", "/usr/bin/az", "attach", "instance", "--expected-attempt-id", "attempt",
         ],
     }
     output = asyncio.StreamReader()
@@ -28,7 +28,7 @@ async def test_retained_read_only_uses_saved_attempt(monkeypatch):
     monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
     assert (await resolve_attempt_usage.read(endpoint))["tokens"] == {"input": 0}
     assert launch.call_args.args == (
-        "/tools/resolve-staging-acp", "--usage-attempt-id", "attempt", *endpoint["args"],
+        "/tools/amplifier-staging-resolve-acp", *endpoint["args"][:6], "usage", *endpoint["args"][7:],
     )
     with pytest.raises(AppError, match="no saved Resolve Attempt"):
         await resolve_attempt_usage.read({**endpoint, "command": "/tools/ordinary-acp"})
@@ -39,10 +39,10 @@ async def test_retained_read_only_uses_saved_attempt(monkeypatch):
 async def test_conversation_read_resolves_private_saved_source(app_factory, monkeypatch):
     app = app_factory()
     endpoint = {
-        "id": "resolve", "label": "Resolve", "command": "/tools/resolve-staging-acp",
+        "id": "resolve", "label": "Resolve", "command": "/tools/amplifier-staging-resolve-acp",
         "args": [
-            "--state", "/private/state", "--service", "staging", "--binding-id", "saved",
-            "--project-id", "project", "--expected-attempt-id", "attempt", "instance",
+            "--origin", "https://staging.example", "--project-id", "project",
+            "--azure-cli", "/private/az", "attach", "instance", "--expected-attempt-id", "attempt",
         ],
     }
     app.server_config = {"externalAgents": [endpoint]}
@@ -52,7 +52,7 @@ async def test_conversation_read_resolves_private_saved_source(app_factory, monk
     sid = created["result"]["sessionId"]
     binding = app._session(sid)["externalAgent"]
     assert binding["resolveAttemptUsage"] is True
-    assert "/private/state" not in json.dumps(binding)
+    assert "/private/az" not in json.dumps(binding)
     assert not binding.get("sessionId")
     read = AsyncMock(return_value={"attemptId": "attempt", "tokens": {"input": 0}})
     monkeypatch.setattr(resolve_attempt_usage, "read", read)
@@ -60,7 +60,7 @@ async def test_conversation_read_resolves_private_saved_source(app_factory, monk
     result = await app.dispatch("conversation.resolveAttemptUsage", args)
     assert result["result"] == {"attemptId": "attempt", "tokens": {"input": 0}}
     read.assert_awaited_once_with(endpoint)
-    endpoint["args"][-2] = "newer"
+    endpoint["args"][-1] = "newer"
     with pytest.raises(AppError, match="endpoint changed"):
         await app.dispatch("conversation.resolveAttemptUsage", args)
     read.assert_awaited_once()
