@@ -2,6 +2,7 @@
 import functools
 import json
 import os
+import sys
 
 import pytest
 
@@ -269,6 +270,7 @@ def privacy_request(script, delivery):
 
 
 @pytest.mark.parametrize("consent", [None, False, 1, "true"])
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux folder permissions and /proc mount identity")
 async def test_permission_recovery_requires_explicit_typed_consent_before_any_effect(privacy_request, consent):
     script, request = privacy_request
     request = dict(request)
@@ -286,6 +288,7 @@ async def test_permission_recovery_requires_explicit_typed_consent_before_any_ef
     {"mode": "retained-loopback-http", "origin": "http://127.0.0.1:18462"},
     {"origin": "https://existing.example:8941", "caFingerprint": "existing-ca"},
 ])
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux folder permissions and /proc mount identity")
 async def test_privacy_intent_precedes_change_and_success_prepares_once_without_network_changes(
         privacy_request, monkeypatch, network):
     from amplifier_web import consumer_adoption as adoption
@@ -330,6 +333,7 @@ async def test_privacy_intent_precedes_change_and_success_prepares_once_without_
 
 
 @pytest.mark.parametrize("interruption", ["before-effect", "after-effect", "failed-save", "process-death"])
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux folder permissions and /proc mount identity")
 async def test_uncertain_permission_effect_is_observed_without_retry_or_access_rollback(
         privacy_request, monkeypatch, interruption):
     from amplifier_web import consumer_adoption as adoption

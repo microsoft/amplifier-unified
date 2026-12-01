@@ -225,6 +225,7 @@ def test_native_discovery_wire_examples(account, script, installed, tmp_path):
         "discover-fresh": fresh, "discover-script": legacy, "discover-consumer": consumer}, indent=2))
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux folder permissions and /proc mount identity")
 def test_owned_group_writable_shared_home_is_discovered_without_permission_effects(script, monkeypatch):
     shared = script.paths["shared"]
     shared.chmod(0o775)
@@ -246,6 +247,7 @@ def test_owned_group_writable_shared_home_is_discovered_without_permission_effec
 
 
 @pytest.mark.parametrize("change", ["service", "service-state", "shared-inode", "shared-mode", "service-during-revalidation"])
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux folder permissions and /proc mount identity")
 def test_permission_recovery_rechecks_the_original_service_and_folder(script, monkeypatch, change):
     from amplifier_web import consumer_setup_permissions as permissions
     shared = script.paths["shared"]
@@ -283,6 +285,7 @@ def test_permission_recovery_rechecks_the_original_service_and_folder(script, mo
     assert not script.destination.exists()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Native Linux folder permissions and /proc mount identity")
 def test_confirmed_privacy_change_requires_new_strict_discovery_selection(script):
     shared = script.paths["shared"]
     shared.chmod(0o775)
