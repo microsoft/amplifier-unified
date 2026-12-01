@@ -1,6 +1,7 @@
 # Agent-owned continuation with a thin maintenance caller
 
-Status: direction accepted December 1, 2026; native integration remains pending.
+Status: direction accepted December 1, 2026; the native implementation and its
+qualification limits are described below.
 The observable promises live in [AP4](../../contracts/agent-protocol.v1.md) and
 [CX3](../../contracts/client-experience.v1.md). This note is the implementation
 plan, not another lifecycle authority or a claim that Pause is already shipped.
@@ -135,6 +136,10 @@ claim this capability from the ordinary streaming path's qualification.
 Focused checks exercise real Core/native loops with synthetic model replies and a
 counted tool, original process exit and a new process, same input/generation,
 steering, native writer conflicts, descendant cancellation, exact history, runtime
-receipt changes, and actual AppService startup and dormant admission. These are
-source-level checks, not a claim that the corresponding native components have
-already been accepted, selected, published or exercised on kept installations.
+receipt changes, and actual AppService startup and dormant admission. The maintained
+`smoke_runtime_controls.py --pause-resume` route also exercises real provider
+responses and a real delegated child across process exit and cold Resume in an
+owned isolated environment. It preserves the original input, call and child
+identities, steering and one counted effect. Its synthetic runtime receipts
+qualify the native/provider path; they do not qualify an installed generation.
+Published-package smoke and live installed adoption remain separate evidence.
