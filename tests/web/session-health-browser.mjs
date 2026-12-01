@@ -80,7 +80,10 @@ try{
    const disclosure=banner.locator('details');
    if(await disclosure.evaluate(node=>node.open)!==open)await disclosure.locator(':scope>summary').click();
    if(contextLimit&&open)await banner.evaluate(node=>node.scrollTo(0,0));
-   metrics.push(await assertConversationErrorGeometry({banner,composer:page.locator('form.a-composer'),label:`${theme.label}-${width}-${open}`}));
+   // The composer form is its own scroll container with a stable scrollbar
+   // gutter, and the notice is a row of the transcript, which reserves the same
+   // gutter. The column a person sees is the composer's bordered surface.
+   metrics.push(await assertConversationErrorGeometry({banner,composer:page.locator('form.a-composer [data-part=composer-surface]'),label:`${theme.label}-${width}-${open}`}));
    const measure=()=>banner.evaluate(element=>{
     const box=element.getBoundingClientRect(),style=getComputedStyle(element);
     const content=element.querySelector('.a-conversation-trouble-content').getBoundingClientRect();
@@ -97,7 +100,7 @@ try{
     });
     const innerWidth=element.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight);
     return {left:box.left,right:box.right,bottom:box.bottom,contentWidth:content.width,expectedContentWidth:innerWidth-(dismiss?dismiss.width+parseFloat(style.columnGap):0),
-     textWidth:text.width,textBottom:text.bottom,actionsTop:actions.top,controls,scrollHeight:element.scrollHeight,clientHeight:element.clientHeight};
+     textWidth:text.width,textBottom:text.bottom,actionsTop:actions.top,actionsBottom:actions.bottom,controls,scrollHeight:element.scrollHeight,clientHeight:element.clientHeight};
    });
    const bounds=await measure();
    await writeFile(output+`geometry-${theme.label}-${width}-${open?'open':'closed'}.json`,JSON.stringify(bounds,null,2)+'\n');
@@ -107,12 +110,13 @@ try{
    const expectedControls=[...(contextLimit?['Create recovery copy']:[]),'Details & reporting',...(open?['Technical details','Report a problem']:[])];
    assert.deepEqual(bounds.controls.map(control=>control.text),expectedControls,'Every visible action, including disabled recovery, must be measured');
    const assertContained=value=>{
-    const bottom=contextLimit&&open?flowBottom:value.bottom;
+    const bottom=contextLimit&&open?value.actionsBottom:value.bottom;
     for(const control of value.controls)assert.ok(control.left>=value.left&&control.right<=value.right+1&&control.top>=value.textBottom&&control.bottom<=bottom+1,'actions follow text and remain inside banner');
    };
    // Expanded long notices have an intentional height cap and scrollport.
    // Their controls must stay in normal flow, then be reachable individually.
-   const flowBottom=contextLimit&&open?await banner.locator('.a-conversation-trouble-actions').evaluate(node=>node.getBoundingClientRect().bottom):bounds.bottom;
+   // The notice is a row of the transcript, which follows its end when the
+   // notice grows, so the flow bottom is read with the controls, never earlier.
    assertContained(bounds);
    if(contextLimit&&open)metrics.push(await assertContextNoticeReach(page,banner,`${theme.label}-${width}`,activeWorker,theme.label==='current'&&width===390));
    else assert.ok(bounds.scrollHeight<=bounds.clientHeight+1,'failure explanation and actions are not clipped');
