@@ -80,6 +80,17 @@ try{
    const disclosure=banner.locator('details');
    if(await disclosure.evaluate(node=>node.open)!==open)await disclosure.locator(':scope>summary').click();
    if(contextLimit&&open)await banner.evaluate(node=>node.scrollTo(0,0));
+   // The client sizes the chat column from its own measurements, so a resize
+   // settles over a few frames. Read geometry once two frame-separated samples
+   // of both boxes agree; a mismatch that stays is still judged below.
+   let settledColumn;
+   await expect.poll(async()=>{
+    const sample=JSON.stringify(await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>
+     resolve(['[data-part=conversation-trouble]','form.a-composer [data-part=composer-surface]'].map(selector=>{
+      const box=document.querySelector(selector).getBoundingClientRect();return [box.x,box.width];
+     })))))));
+    const stable=sample===settledColumn;settledColumn=sample;return stable;
+   },{message:'notice and composer column settle'}).toBe(true);
    // The composer form is its own scroll container with a stable scrollbar
    // gutter, and the notice is a row of the transcript, which reserves the same
    // gutter. The column a person sees is the composer's bordered surface.
