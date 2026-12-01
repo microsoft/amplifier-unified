@@ -118,7 +118,8 @@ async def test_auth_failure_never_silently_changes_model(monkeypatch):
 async def test_safe_update_holds_new_voice_calls_and_previews_before_provider_request():
     from amplifier_web import voice_settings
     manager = VoiceService(Service(), api_key='fixture', http=object())
-    manager.service.state['updates'] = {'drain': {'safeUpdate': True, 'phase': 'waiting'}}
+    # A waiting safe update admits new work since 0.140.0; the replacement itself does not.
+    manager.service.state['updates'] = {'drain': {'safeUpdate': True, 'phase': 'draining'}}
     manager.request = AsyncMock(side_effect=AssertionError('Unexpected provider request'))
     with pytest.raises(VoiceError, match='update'):
         await manager.connect('v=0', provider='live')

@@ -60,7 +60,16 @@ async def test_checkout_probe_never_waits_for_the_initiating_command_or_saves():
     worker.checkpoint_idle.assert_not_awaited()
 
 
-@pytest.mark.parametrize('kind', ['configuration', 'update'])
+async def test_shared_boundary_refuses_an_app_update():
+    # Since 0.140.0 an app update pauses the agent's own execution
+    # (execution_suspension); it no longer waits at this boundary.
+    worker, _, _ = boundary_worker()
+    with pytest.raises(ValueError, match='native execution suspension owner'):
+        await inspect(worker, 'boundary', update=True)
+    assert getattr(worker, '_handoff_boundary', None) is None
+
+
+@pytest.mark.parametrize('kind', ['configuration'])
 async def test_shared_boundary_still_waits_for_positive_checkpoint_and_rechecks(kind):
     worker, _, _ = boundary_worker()
     entered, release = asyncio.Event(), asyncio.Event()

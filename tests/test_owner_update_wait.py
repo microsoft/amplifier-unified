@@ -64,6 +64,9 @@ async def waiting(tmp_path):
     app.update_manager = UpdateManager(app)
     app.state['updates'].update(phase='app-staged', pendingApp={
         'revision': 'b'*40, 'generation': 'c'*32, 'attemptId': 'a'*32})
+    # An editable installation, which `uv sync` makes, reports that it cannot
+    # install an application update. There is then no update target to start.
+    app.state['updates']['application']['canInstall'] = True
     session = app._session()
     session['status'] = 'working'
     app.runtime.workers[session['id']] = {'runtimeOwnerId': 'original'}
@@ -138,6 +141,225 @@ async def test_pause_reply_loss_is_observed_without_second_pause(waiting):
     assert row['ready'] and not row['unknown']
     await safe_update.enroll(app.update_manager)
     assert [op for op, _ in app.runtime.calls].count('execution.pause') == 1
+
+
+async def test_between_generations_finishes_naturally_without_refused_pause(waiting):
+    app = waiting
+    app.runtime.snapshot['canPause'] = False
+    await safe_update.enroll(app.update_manager)
+    row = next(iter(app.state['updates']['drain']['workers'].values()))
+    assert row['naturalFinish'] and row['ready']
+    assert not app.runtime.calls and not row.get('pauseRequested')
+    assert not await drain.prepare(app.update_manager, app.state['updates']['pendingApp'])
+    app._session()['status'] = 'idle'
+    assert await drain.prepare(app.update_manager, app.state['updates']['pendingApp'])
+
+
+@pytest.mark.parametrize('owner', ['original', 'absent', 'replacement'])
+async def test_unknown_no_record_pause_settles_only_from_native_quiescence(waiting, owner):
+    app = waiting
+    app.runtime.lost_pause = True
+    await safe_update.enroll(app.update_manager)
+    row = next(iter(app.state['updates']['drain']['workers'].values()))
+    assert row['unknown'] and row['pauseErrorType'] == 'TimeoutError'
+    app._session()['status'] = 'idle'
+    app.runtime.snapshot = {'supported': True, 'state': 'running', 'quiescent': False}
+    if owner == 'absent':
+        app.runtime.workers.clear()
+        app.runtime.snapshot.update(supported=False, state='absent')
+    elif owner == 'replacement':
+        app.runtime.workers[app._session()['id']] = {'runtimeOwnerId': 'replacement'}
+    await drain.observe_waiters(app.update_manager)
+    assert not row['ready']  # UI idle, absence and a changed owner are not proof.
+    app.runtime.snapshot['quiescent'] = True
+    await drain.observe_waiters(app.update_manager)
+    assert row['ready'] and row['naturalFinish'] and row['unknown']
+    assert row['pauseErrorType'] == 'TimeoutError'
+    assert await drain.prepare(app.update_manager, app.state['updates']['pendingApp'])
+    installed(app)
+    await drain.finish(app.update_manager, 'installed')
+    assert app.runtime.calls == [('execution.pause', {'epoch': row['epoch'], 'resumeAfterHandoff': True})]
+    assert not app.runtime.sent and app.state['updates']['drain']['phase'] == 'released'
+
+
+@pytest.mark.parametrize('phase', ['requested', 'claimed'])
+async def test_saved_unknown_pause_does_not_settle_from_quiescence(waiting, phase):
+    app = waiting
+    app.runtime.lost_pause = True
+    await safe_update.enroll(app.update_manager)
+    row = next(iter(app.state['updates']['drain']['workers'].values()))
+    app._session()['status'] = 'idle'
+    app.runtime.snapshot.update(state=phase, quiescent=True)
+    await drain.observe_waiters(app.update_manager)
+    assert not row['ready'] and row['unknown']
+
+
+@pytest.mark.parametrize('phase', ['paused', 'completed'])
+async def test_changed_owner_cannot_acknowledge_original_pause(waiting, phase):
+    app = waiting
+    await safe_update.enroll(app.update_manager)
+    row = next(iter(app.state['updates']['drain']['workers'].values()))
+    app.runtime.workers[app._session()['id']] = {'runtimeOwnerId': 'replacement'}
+    app.runtime.snapshot.update(state=phase, released=True)
+    await drain.observe_waiters(app.update_manager)
+    assert not row['ready'] and [op for op, _ in app.runtime.calls] == ['execution.pause']
+
+
+async def test_late_quiescence_cannot_settle_replaced_owner(waiting):
+    app = waiting
+    await safe_update.enroll(app.update_manager)
+    row = next(iter(app.state['updates']['drain']['workers'].values()))
+    async def status(sid, operation, args, **kwargs):
+        app.runtime.workers[sid] = {'runtimeOwnerId': 'replacement'}
+        return {'state': 'running', 'quiescent': True}
+    app.runtime.control = status
+    await drain.observe_waiters(app.update_manager)
+    assert not row['ready']
+
+
+async def test_owner_replaced_during_initial_status_is_not_paused(waiting):
+    app = waiting
+    native = app.runtime.control
+    async def status(sid, operation, args, **kwargs):
+        result = await native(sid, operation, args, **kwargs)
+        if operation == 'execution.status':
+            app.runtime.workers[sid] = {'runtimeOwnerId': 'replacement'}
+        return result
+    app.runtime.control = status
+    await safe_update.enroll(app.update_manager)
+    row = next(iter(app.state['updates']['drain']['workers'].values()))
+    assert row['naturalFinish'] and row['capabilityUnavailable']
+    assert not row.get('pauseRequested') and not app.runtime.calls
+
+
+async def test_owner_replaced_before_release_admission_is_not_released(waiting):
+    app = waiting
+    await safe_update.enroll(app.update_manager)
+    row = next(iter(app.state['updates']['drain']['workers'].values()))
+    app.runtime.snapshot['state'] = 'paused'
+    native = app.runtime.control
+    async def control(sid, operation, args, **kwargs):
+        if operation == 'execution.release':
+            app.runtime.workers[sid] = {'runtimeOwnerId': 'replacement'}
+        return await native(sid, operation, args, **kwargs)
+    app.runtime.control = control
+    with pytest.raises(AppError, match='owner changed'):
+        await drain.observe_waiters(app.update_manager)
+    assert not row['ready'] and [op for op, _ in app.runtime.calls] == ['execution.pause']
+
+
+@pytest.mark.parametrize('candidate', ['older', 'removed', 'same', 'newer', 'feature'])
+async def test_cold_manual_upgrade_settles_only_obsolete_wait_without_continuation(waiting, monkeypatch, candidate):
+    from amplifier_web.runtime import RuntimeManager
+    from amplifier_web import update_readiness
+    from amplifier_foundation.session import SharedSessionStore
+
+    app = waiting
+    app.runtime.lost_pause = True
+    await safe_update.enroll(app.update_manager)
+    state = app.state['updates']
+    pending = copy.deepcopy(state['pendingApp'])
+    pending['latest'] = {'same': '0.140.2', 'newer': '0.140.3'}.get(candidate, '0.140.1')
+    if candidate == 'feature':
+        pending['featureSelection'] = {'requestId': 'unchanged-feature'}
+    state['pendingApp'] = None if candidate == 'removed' else pending
+    app._session()['status'] = 'idle'
+    sid, home = app._session()['id'], app.data_dir
+    old_host = app.instance_id
+    app._publish_changes(sessions={sid}, globals={'updates'})
+    await app.close()
+
+    monkeypatch.setattr(update_readiness, 'running_identity', lambda: {
+        'version': '0.140.2', 'revision': 'd' * 40, 'instanceId': 'manual-newer-bootstrap'})
+    resumed = AppService(home, Pausable(), workspace=home.parent)
+    resumed.update_manager = UpdateManager(resumed)
+    native = RuntimeManager()
+    native.home = home
+    resumed.runtime.execution_status = native.execution_status
+    try:
+        state = resumed.state['updates']
+        current = state['drain']
+        row = current['workers'][sid]
+        component = state['pendingRelease'] = {'revision': 'e' * 40}
+        assert resumed.instance_id != old_host and current['hostInstanceId'] == old_host
+        assert row['unknown'] and not row['ready']
+        session = resumed._session(sid)
+        store = SharedSessionStore(session['workspace'], session.get('runtimeSessionId') or
+                                   session.get('nativeIdentity') or sid)
+        held = store.acquire(app='test-other-writer')
+        try:
+            await drain.observe_waiters(resumed.update_manager)
+            assert current['phase'] == 'waiting' and not row['ready']
+            assert state.get('pendingApp') == (None if candidate == 'removed' else pending)
+        finally:
+            held.release()
+        async with resumed.update_manager.lock:
+            await drain.observe_waiters(resumed.update_manager)
+            assert current['phase'] == 'waiting'
+            assert state.get('pendingApp') == (None if candidate == 'removed' else pending)
+        await drain.observe_waiters(resumed.update_manager)
+        assert row['ready'] and row['naturalFinish'] and row['unknown'] and row['quiescent']
+        if candidate in {'older', 'removed'}:
+            assert current['phase'] == 'released' and current['result'] == 'withdrawn'
+            assert state['pendingApp'] is None
+        else:
+            assert current['phase'] == 'waiting' and state['pendingApp'] == pending
+        assert current['target']['revision'] == pending['revision']
+        assert state['pendingRelease'] is component
+        assert row['pauseErrorType'] == 'TimeoutError'
+        assert not resumed.runtime.calls and not resumed.runtime.sent
+    finally:
+        await resumed.close()
+
+
+async def test_new_host_rechecks_cached_natural_quiescence(waiting):
+    app = waiting
+    app.runtime.lost_pause = True
+    await safe_update.enroll(app.update_manager)
+    row = next(iter(app.state['updates']['drain']['workers'].values()))
+    app.runtime.snapshot = {'state': 'running', 'quiescent': True}
+    await drain.observe_waiters(app.update_manager)
+    assert row['ready']
+    app.state['updates']['drain']['hostInstanceId'] = 'previous-host'
+    app.state['updates']['pendingApp'] = None
+    app.runtime.snapshot['quiescent'] = False
+    await drain.observe_waiters(app.update_manager)
+    assert not row['ready'] and app.state['updates']['drain']['phase'] == 'waiting'
+
+
+@pytest.mark.parametrize('phase', ['requested', 'checkpointed', 'paused', 'claimed'])
+async def test_new_host_cannot_withdraw_a_retained_pause(waiting, phase):
+    app = waiting
+    app.runtime.lost_pause = True
+    await safe_update.enroll(app.update_manager)
+    current = app.state['updates']['drain']
+    row = next(iter(current['workers'].values()))
+    current['hostInstanceId'] = 'previous-host'
+    app.state['updates']['pendingApp'] = None
+    app.runtime.workers.clear()
+    app.runtime.snapshot.update(state=phase, released=True)
+    await drain.observe_waiters(app.update_manager)
+    assert current['phase'] == 'waiting' and not row.get('naturalFinish')
+    assert [op for op, _ in app.runtime.calls] == ['execution.pause']
+
+
+@pytest.mark.parametrize('marker', ['pendingRestart', 'pendingReplacement'])
+async def test_natural_finish_cannot_clear_an_unresolved_replacement(waiting, marker):
+    app = waiting
+    app.runtime.lost_pause = True
+    await safe_update.enroll(app.update_manager)
+    state = app.state['updates']
+    current = state['drain']
+    row = next(iter(current['workers'].values()))
+    current['hostInstanceId'] = 'previous-host'
+    state['pendingApp']['latest'] = '0.140.1'
+    app.update_manager.running_identity['version'] = '0.140.2'
+    original = copy.deepcopy(state['pendingApp'])
+    state[marker] = {'unqualified': True}
+    app.runtime.snapshot = {'state': 'running', 'quiescent': True}
+    await drain.observe_waiters(app.update_manager)
+    assert current['phase'] == 'waiting' and not row['ready']
+    assert state['pendingApp'] == original and state[marker] == {'unqualified': True}
 
 
 async def test_unconfirmed_process_release_keeps_candidate_held_but_steering_open(waiting):

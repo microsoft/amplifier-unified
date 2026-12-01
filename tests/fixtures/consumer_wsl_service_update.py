@@ -150,22 +150,116 @@ def wait_for_settlement(host, stage, home, report):
         time.sleep(1)
 
 
+def observation_error(error):
+    """Keep native error codes and the two fixed refusals owned by Host.http."""
+    result = {"errorType": type(error).__name__}
+    for attribute in ("errno", "verify_code"):
+        code = getattr(error, attribute, None)
+        if type(code) is int and -2147483648 <= code <= 2147483647:
+            result[attribute] = code
+    # Host.http does not wrap transport/TLS exceptions. These two exact
+    # messages are its own checks, not server-supplied text or response bodies.
+    category = {
+        (ValueError, "The local listener changed its certificate."): "leaf-pin-mismatch",
+        (RuntimeError, "The app did not return a bounded successful response."): "http-status-or-body-limit",
+    }.get((type(error), str(error)))
+    if category:
+        result["category"] = category
+    return result
+
+
 def wait_for_retirement(host, stage, unused, report):
     deadline = time.monotonic() + 180
     transient = report.setdefault("transientReadErrors", [])
     while True:
+        observed = {"localhostHealth": {"matched": False}, "unusedProgramCopies": []}
         try:
             health = host.http("GET", "/api/health")
         except (OSError, ValueError, RuntimeError) as error:
             transient.append(type(error).__name__)
+            observed["localhostHealth"].update(observation_error(error))
         else:
-            if (health.get("ok") is True and health.get("app") == "amplifier-unified"
-                    and health.get("version") == stage["version"] and health.get("revision") == stage["source"]
-                    and not any(path.exists() for path in unused)):
-                return health
+            observed["localhostHealth"] = {
+                "matched": (health.get("ok") is True and health.get("app") == "amplifier-unified"
+                            and health.get("version") == stage["version"]
+                            and health.get("revision") == stage["source"]),
+                "ok": health.get("ok") is True,
+                "applicationMatches": health.get("app") == "amplifier-unified",
+                "versionMatches": health.get("version") == stage["version"],
+                "revisionMatches": health.get("revision") == stage["source"],
+            }
+        # Observe removal independently of localhost. A refused health request
+        # must not be reported as evidence that old program copies remain.
+        for path in unused:
+            row = {"path": str(path), "exists": None}
+            try:
+                row["exists"] = path.exists()
+            except OSError as error:
+                row.update(observation_error(error))
+            observed["unusedProgramCopies"].append(row)
+        report["retirementObservation"] = observed  # One latest finite observation.
+        if (observed["localhostHealth"]["matched"]
+                and all(row["exists"] is False for row in observed["unusedProgramCopies"])):
+            return health
         if time.monotonic() >= deadline:
-            raise TimeoutError("The restarted installation has not retired its exact unused program copies")
+            raise TimeoutError("Post-repair localhost health or unused program-copy retirement did not complete")
         time.sleep(1)
+
+
+def failure_diagnostics(home, report):
+    """Retain bounded service facts before cleanup, never free-form log content."""
+    details = report["failureDiagnostics"] = {}
+    try:
+        from amplifier_web.deployment import load_server_config
+        config = load_server_config(home, create=False)
+        details["endpointConfiguration"] = {"bind": config["bind"], "port": config["port"],
+            "publicOrigins": config["public_origins"], "tlsMethod": config["tls"]["method"],
+            "fixtureHealthHost": "localhost"}
+    except Exception as error:
+        details["endpointConfiguration"] = {"errorType": type(error).__name__}
+    commands = {
+        "service": ["systemctl", "--user", "show", "amplifier-unified.service",
+                    "--property=ActiveState,SubState,MainPID,NRestarts,Result,ExecMainCode,ExecMainStatus"],
+        "journal": ["journalctl", "--user", "-u", "amplifier-unified.service", "-n", "40",
+                    "--no-pager", "--output=json",
+                    "--output-fields=__REALTIME_TIMESTAMP,PRIORITY,_PID,MESSAGE"],
+    }
+    for name, arguments in commands.items():
+        try:
+            # journalctl omits JSON fields over 4096 bytes without --all. Limit
+            # both entry count and retained bytes; stderr is never retained.
+            result = subprocess.run(arguments, capture_output=True, timeout=10)
+            raw = result.stdout[:65536]
+            value = {"returncode": result.returncode, "truncated": len(result.stdout) > len(raw)}
+            if name == "service":
+                value["properties"] = dict(re.findall(
+                    rb"(?m)^(ActiveState|SubState|MainPID|NRestarts|Result|ExecMainCode|ExecMainStatus)=([a-z0-9-]+)$",
+                    raw))
+                value["properties"] = {key.decode(): item.decode() for key, item in value["properties"].items()}
+            else:
+                value["entries"] = []
+                for line in raw.splitlines()[:40]:
+                    try:
+                        entry = json.loads(line)
+                    except (ValueError, UnicodeDecodeError):
+                        value["truncated"] = True
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    row = {key: entry[key] for key in ("__REALTIME_TIMESTAMP", "PRIORITY", "_PID")
+                           if isinstance(entry.get(key), str) and re.fullmatch(r"[0-9]{1,20}", entry[key])}
+                    message = entry.get("MESSAGE")
+                    if isinstance(message, str):
+                        row["messageSha256"] = digest(message.encode())
+                        row["categories"] = [label for label in (
+                            "ConnectionRefusedError", "FileNotFoundError", "TimeoutError", "RuntimeError",
+                            "ValueError", "OSError", "SSLError", "SSLCertVerificationError",
+                            "EADDRINUSE", "EADDRNOTAVAIL") if re.search(r"\b" + label + r"\b", message)]
+                    value["entries"].append(row)
+                value["messageContentRetained"] = False
+            details[name] = value
+        except Exception as error:
+            details[name] = {"errorType": type(error).__name__}
 
 
 def repair_result(value, stage, previous_id):
@@ -327,6 +421,7 @@ def main(args):
             install.baseline_runtime(home)
             repairs.append({"case": label, "operation": operation, "damage": damage,
                             "stopped": stopped, "retainedStateEqual": True, "payloadVerified": True})
+            report["completedStoppedRepairs"] = list(repairs)
             unused.append(install.repair_folder(root, operation["id"]) / "previous")
         # Startup is a separate explicit action; neither repair may do it.
         run([launcher, "service", "start", "--json"], "after-repairs-explicit-start", timeout=180)
@@ -338,6 +433,11 @@ def main(args):
             scope="Actual installed update, stable-slot settlement, stopped same-version and missing-program repair; synthetic retained state, no model request")
     except BaseException as error:
         report["error"] = type(error).__name__ + ": " + str(error)
+        try:
+            if unit.exists() and deployment_service.managed(home):
+                failure_diagnostics(home, report)
+        except Exception as diagnostic_error:
+            report["failureDiagnosticsErrorType"] = type(diagnostic_error).__name__
         raise
     finally:
         try:

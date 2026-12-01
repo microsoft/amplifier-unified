@@ -628,6 +628,39 @@ def test_a_plan_part_judges_only_the_names_of_its_own_scenarios(tmp_path, monkey
         [other, 'named, but this run has no such item: remove the name']]
 
 
+def test_a_test_file_that_cannot_be_imported_is_one_error_and_the_other_files_still_run(tmp_path):
+    import xml.etree.ElementTree as ET
+    (tmp_path / 'test_broken.py').write_text('from test_good import gone\n\n\ndef test_never():\n    pass\n')
+    (tmp_path / 'test_good.py').write_text('def test_runs():\n    pass\n\n\ndef test_fails():\n    assert 0\n')
+
+    def run(*options):
+        return subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '-c', os.devnull,
+                               '--junitxml=junit.xml', *options], cwd=tmp_path, capture_output=True, text=True)
+
+    # Plain pytest stops at the file: exit code 2, which the runner reads as an unfinished session.
+    stopped = run()
+    assert stopped.returncode == 2 and 'Interrupted: 1 error during collection' in stopped.stdout
+    option = '--continue-on-collection-errors'
+    assert option in runner.PYTHON_COMMAND
+    complete = run(option)
+    assert complete.returncode == 1, complete.stdout + complete.stderr
+    root = ET.parse(tmp_path / 'junit.xml').getroot()
+    counts = runner.junit_counts(root)
+    assert counts == {'testcases': 3, 'failure': 1, 'error': 1, 'skipped': 0}
+    folder = tmp_path / 'out'
+    folder.mkdir()
+    (folder / 'junit.xml').write_bytes((tmp_path / 'junit.xml').read_bytes())
+    (folder / 'results.json').write_text(json.dumps({
+        'pytestSessionComplete': True, 'scenarios': [{'id': 'pytest', 'status': 'failed', 'reason': None}],
+        'junit': {'status': 'parsed', 'file': 'junit.xml', 'encoding': 'xml', 'counts': counts}}))
+    outcomes, total, incomplete = results.python_outcomes(folder, set())
+    assert (total, incomplete) == (3, None)
+    # The file is named as a module; a name for it can never excuse the error.
+    assert outcomes == {'test_broken': 'error', 'test_good::test_fails': 'failed'}
+    assert results.judge(outcomes, {'test_broken': 'Stale import.'}, {}) == [
+        ('test_broken', 'error'), ('test_good::test_fails', 'failed')]
+
+
 def test_the_runner_adds_the_part_to_the_one_fixed_python_command():
     assert runner.python_plan()['scenarios'] == [{'id': 'pytest', 'command': runner.PYTHON_COMMAND}]
     assert runner.python_plan('2/6')['scenarios'] == [{

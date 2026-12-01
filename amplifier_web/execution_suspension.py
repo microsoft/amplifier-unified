@@ -284,12 +284,13 @@ class Suspension:
     """Adapt the native checkpoint/claim capabilities to one existing owner."""
 
     def __init__(self, home, session, runtime, *, binding, interruption_revision,
-                 check_writer, checkpoint):
+                 check_writer, checkpoint, quiescent=None):
         self.home, self.session, self.runtime = Path(home), session, runtime
         self.identity = session.session_id
         self.binding = exact(binding)
         self.interruption_revision = interruption_revision
         self.check_writer, self.history_checkpoint = check_writer, checkpoint
+        self.quiescent = quiescent
         self.record = read(home, self.identity)
         self.requested_epoch = None
         self.resumed_claim = None  # Live confirmation only; never recovered from a claimed file.
@@ -340,9 +341,7 @@ class Suspension:
             return self.status()
         if resumed and saved['epoch'] == epoch:
             return self.status()  # An old Pause receipt cannot pause the resumed turn again.
-        if (not isinstance(epoch, str) or not 1 <= len(epoch) <= 128
-                or self.runtime.closed or not self.runtime.generation
-                or not callable(getattr(self.runtime, 'pause_supported', None)) or not self.runtime.pause_supported()):
+        if not isinstance(epoch, str) or not 1 <= len(epoch) <= 128 or not self.can_pause():
             raise ValueError("This execution does not support native suspension")
         self.check()
         self.store({"version": 1, "state": "requested", "epoch": epoch,
@@ -421,10 +420,22 @@ class Suspension:
              self.check_writer)
         self.record = read(self.home, self.identity)
 
+    def can_pause(self):
+        return bool(not self.runtime.closed and self.runtime.generation
+                    and callable(getattr(self.runtime, 'pause_supported', None))
+                    and self.runtime.pause_supported())
+
     def status(self):
         saved = self.record
         supported = callable(getattr(self.runtime, 'pause_supported', None)) and self.runtime.pause_supported()
+        # No saved pause is not a completed execution. Its current native writer
+        # can nevertheless prove that there is no work left to hand off.
+        quiescent = False
+        if saved is None and self.quiescent is not None and self.quiescent() is True:
+            self.current()
+            quiescent = True
         return {"supported": supported, "state": saved["state"] if saved else "running",
+                "canPause": self.can_pause(), "quiescent": quiescent,
                 'resumeAfterHandoff': bool(saved and saved.get('resumeAfterHandoff')),
                 'interruptionRevision': saved['interruptionRevision'] if saved else self.stop_revision,
                 **({'generationId': saved['envelope']['generation']['id']}
