@@ -8,6 +8,8 @@ const fixture = spawn(fixturePython(fileURLToPath(new URL('../../.venv/bin/pytho
  [fileURLToPath(new URL('../../tests/fixtures/companion_ui_server.py', import.meta.url))],
  {stdio: ['ignore', 'pipe', 'inherit']});
 let browser;
+// The header names the open chat in one heading, marked as the current page.
+const currentChat = target => target.getByRole('banner').locator('[data-part="session-heading"][aria-current="page"]');
 try {
  const ready = await new Promise((resolve, reject) => {
   let output = '';
@@ -42,12 +44,12 @@ try {
  });
  await page.addInitScript(()=>{Object.defineProperty(window,'launchQueue',{value:{setConsumer(fn){window.tempoLaunch=fn}},configurable:true})});
  await page.goto(ready.url + '/?chat=' + encodeURIComponent(ready.destination));
- await expect(page.getByRole('navigation',{name:'Breadcrumb'}).locator('[aria-current=page]')).toContainText('Companion destination');
+ await expect(currentChat(page)).toContainText('Companion destination');
  await expect(page).toHaveURL(ready.url + '/');
  assert.equal(actions.filter(row => row.action === 'session.select' && row.args.id === ready.destination).length, 1);
  assert.equal(actions.filter(row => row.action === 'conversation.send').length, 0, 'Opening a notification cannot send a turn');
  await page.reload();
- await expect(page.getByRole('navigation',{name:'Breadcrumb'}).locator('[aria-current=page]')).toContainText('Companion destination');
+ await expect(currentChat(page)).toContainText('Companion destination');
  assert.equal(actions.filter(row => row.action === 'session.select' && row.args.id === ready.destination).length, 1, 'Reload does not repeat navigation');
  await ordinary.reload();
  await expect(ordinary.locator('.a-adaptive-home')).toBeVisible();
@@ -56,9 +58,9 @@ try {
  // Warm installed-app launches preserve the document and select only this window.
  await page.evaluate(()=>{window.tempoDocumentMarker='same-document'});
  await page.evaluate(url=>window.tempoLaunch({targetURL:url}),ready.url+'/?chat='+ready.original);
- await expect(page.getByRole('navigation',{name:'Breadcrumb'}).locator('[aria-current=page]')).toContainText('Settings test');
+ await expect(currentChat(page)).toContainText('Settings test');
  await page.evaluate(url=>window.tempoLaunch({targetURL:url}),ready.url+'/?chat='+ready.destination);
- await expect(page.getByRole('navigation',{name:'Breadcrumb'}).locator('[aria-current=page]')).toContainText('Companion destination');
+ await expect(currentChat(page)).toContainText('Companion destination');
  assert.equal(await page.evaluate(()=>window.tempoDocumentMarker),'same-document','Launch must preserve the mounted document');
  await expect(ordinary.locator('.a-adaptive-home')).toBeVisible();
  assert.equal(await ordinary.evaluate(()=>window.amplifier.getState().selectedSessionId),ready.original);
@@ -87,12 +89,12 @@ try {
  await expect(page.frameLocator('.a-canvas-html').getByRole('textbox')).toHaveValue('canvas-local input');
  rejectNavigation=false;
  await page.getByRole('button',{name:'Retry opening chat',exact:true}).click();
- await expect(page.getByRole('navigation',{name:'Breadcrumb'}).locator('[aria-current=page]')).toContainText('Settings test');
+ await expect(currentChat(page)).toContainText('Settings test');
  await expect(page).toHaveURL(ready.url+'/');
  assert.equal(await page.evaluate(()=>window.tempoDocumentMarker),'same-document');
  assert.equal(await page.evaluate(()=>window.tempoCanvasMount===document.querySelector('#amp-one')),true);
  await page.evaluate(id=>window.amplifier.dispatch('session.select',{id}),ready.destination);
- await expect(page.getByRole('navigation',{name:'Breadcrumb'}).locator('[aria-current=page]')).toContainText('Companion destination');
+ await expect(currentChat(page)).toContainText('Companion destination');
  assert.equal(await page.evaluate(()=>window.amplifier.getState().view.draft),'unsent warm-launch draft');
  await expect(ordinary.locator('.a-adaptive-home')).toBeVisible();
  assert.equal(await ordinary.evaluate(()=>window.amplifier.getState().selectedSessionId),ready.original);
@@ -132,7 +134,7 @@ try {
  await login.getByLabel('Username').fill('fixture-user');
  await login.getByLabel('Password').fill('fixture-only');
  await login.getByRole('button', {name:'Sign in', exact:true}).click();
- await expect(login.getByRole('navigation',{name:'Breadcrumb'}).locator('[aria-current=page]')).toContainText('Companion destination');
+ await expect(currentChat(login)).toContainText('Companion destination');
  await expect(login).toHaveURL(ready.url + '/');
  assert.equal(submissions.filter(row => row.action === 'conversation.send').length, 0);
  assert.equal(actions.filter(row => row.action === 'conversation.send').length, 0);
