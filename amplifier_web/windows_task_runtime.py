@@ -247,8 +247,10 @@ def process(pid, *, query_only=False):
     Ancestry needs creation time and image, which require only
     PROCESS_QUERY_LIMITED_INFORMATION. Asking a Scheduler-owned ancestor for
     SYNCHRONIZE can be denied even when its identity is readable. The host and
-    Stop owners keep that right and their existing liveness proof. No access
-    denial becomes absence, and no failed open is retried with weaker rights.
+    Stop owners keep that right and their existing liveness proof. A retained
+    exited process can lose readable image metadata before its object disappears.
+    Only a signaled synchronized handle proves that exit; an identity-read error
+    never does. No failed open is retried with weaker rights.
     """
     if os.name != "nt":
         raise RuntimeError("Windows process identity requires native Windows.")
@@ -276,18 +278,35 @@ def process(pid, *, query_only=False):
             return
         raise failure("OpenProcess")
     try:
-        times = [W.FILETIME() for _ in range(4)]
-        if not kernel.GetProcessTimes(handle, *[C.byref(t) for t in times]):
-            raise failure("GetProcessTimes")
-        buffer, size = C.create_unicode_buffer(32768), W.DWORD(32768)
-        if not kernel.QueryFullProcessImageNameW(handle, 0, buffer, C.byref(size)):
-            raise failure("QueryFullProcessImageNameW")
-
         def exited():
             result = kernel.WaitForSingleObject(handle, 0)
             if result not in {0, 258}:
                 raise failure("WaitForSingleObject")
             return result == 0
+
+        if not query_only and exited():
+            yield None
+            return
+        try:
+            times = [W.FILETIME() for _ in range(4)]
+            if not kernel.GetProcessTimes(handle, *[C.byref(t) for t in times]):
+                raise failure("GetProcessTimes")
+            buffer, size = C.create_unicode_buffer(32768), W.DWORD(32768)
+            if not kernel.QueryFullProcessImageNameW(handle, 0, buffer, C.byref(size)):
+                raise failure("QueryFullProcessImageNameW")
+        except OSError as identity_error:
+            if query_only:
+                raise
+            # Exit can race either metadata read. Keep the same handle and the
+            # original error; a live or uncheckable object remains a refusal.
+            try:
+                terminal = exited()
+            except OSError as wait_error:
+                raise identity_error from wait_error
+            if not terminal:
+                raise
+            yield None
+            return
 
         identity = {"pid": pid, "created": str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime),
                     "image": buffer.value}
