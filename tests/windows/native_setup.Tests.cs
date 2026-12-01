@@ -294,16 +294,21 @@ namespace UnifiedBootstrap {
             } finally { for(int index=0;index<fields.Length;index++) fields[index].SetValue(null,previous[index]); }
         }
         static int ReceiptStandIn(string[] args) {
-            // Only the real AdoptExisting wrapper starts this narrow stand-in.
+            // The real adoption/recovery Child starts this narrow stand-in.
             // Its receipt effect goes through canonical Python; no installed
             // service or adoption lifecycle runs in this synthetic fixture.
             string root=Environment.GetEnvironmentVariable("AMPLIFIER_SETUP_RECEIPT_ROOT");
+            string action=Environment.GetEnvironmentVariable("AMPLIFIER_SETUP_RECEIPT_ACTION");
             var expected=new[]{"-I","-B","-m","amplifier_web.windows_consumer_adoption","--root",root,"--adopt"};
-            if(root==null || !args.SequenceEqual(expected)) return 9;
+            bool adopt=new[]{"adopt","fail","remove-fail"}.Contains(action) && args.SequenceEqual(expected);
+            bool observe=action=="observe" && args.SequenceEqual(new[]{"-B","-I","-m",
+                "amplifier_web.windows_consumer_adoption","--root",root,"--observe"});
+            bool rollback=new[]{"roundtrip","fail"}.Contains(action) && args.SequenceEqual(new[]{"-B","-I","-m",
+                "amplifier_web.windows_consumer_adoption","--root",root,"--rollback","--operation-id","synthetic-receipt-recovery"});
+            if(root==null || !(adopt || observe || rollback)) return 9;
             string output,error;
             int code=ReceiptProcess(Environment.GetEnvironmentVariable("AMPLIFIER_SETUP_RECEIPT_PYTHON"),
-                Environment.GetEnvironmentVariable("AMPLIFIER_SETUP_RECEIPT_FIXTURE"),root,
-                Environment.GetEnvironmentVariable("AMPLIFIER_SETUP_RECEIPT_ACTION"),out output,out error);
+                Environment.GetEnvironmentVariable("AMPLIFIER_SETUP_RECEIPT_FIXTURE"),root,action,out output,out error);
             Console.Out.Write(output); Console.Error.Write(error); return code;
         }
         static void AdoptionChildCheck(string work, string python, string fixture, string action, string name) {
@@ -426,9 +431,16 @@ namespace UnifiedBootstrap {
                 AdoptionChildCheck(work,python,fixture,pair[0],pair[1]);
 
             string recovery=Make(work,"ReceiptRecovery");
+            string standIn=Path.Combine(recovery,"receipt-python.exe");
             using(var storage=new InstallStorage(work,"ReceiptRecovery",true)) {
                 ReceiptFiles(storage); PrivateText(storage,"install.log","earlier setup log\r\n");
                 PrivateText(storage,"child-1.stderr.txt","earlier child failure");
+                // Setup's Child validates its executable and all its ancestors.
+                // Hosted Python is in a shared toolcache, unlike setup's private
+                // Python. Use the same privately created adapter as adoption;
+                // it still invokes the exact canonical Python writer below.
+                byte[] bytes=File.ReadAllBytes(Assembly.GetExecutingAssembly().Location);
+                using(var stream=storage.CreateFile(standIn)) stream.Write(bytes,0,bytes.Length);
             }
             // Reopen through Setup's actual Existing owner, then prepare its
             // actual recovery log before either child. No recovery window opens.
@@ -441,18 +453,24 @@ namespace UnifiedBootstrap {
                     prefix=(string)field.GetValue(null);
                     Need(System.Text.RegularExpressions.Regex.IsMatch(prefix,"^recovery-[a-f0-9]{32}-$"),
                         "actual recovery uses a unique diagnostic prefix");
-                    string[] args={"-I","-B",fixture,"--receipt-child",recovery,"observe"};
-                    InvokeInstaller("Child",python,args,new Dictionary<string,string>());
+                    var environment=new Dictionary<string,string> {
+                        {"AMPLIFIER_SETUP_RECEIPT_ROOT",recovery},{"AMPLIFIER_SETUP_RECEIPT_PYTHON",python},
+                        {"AMPLIFIER_SETUP_RECEIPT_FIXTURE",fixture},{"AMPLIFIER_SETUP_RECEIPT_ACTION","observe"}
+                    };
+                    string[] args={"-B","-I","-m","amplifier_web.windows_consumer_adoption","--root",recovery,"--observe"};
+                    InvokeInstaller("Child",standIn,args,environment);
                     Need(File.ReadAllText(Path.Combine(recovery,"consumer-install.json"))==ReceiptOriginal &&
                         File.ReadAllText(log).Contains("child exit 0"),"passive recovery observation appends before namespace-write permission");
                     // Match the real rollback branch after explicit consent:
                     // allow private namespace writes, still deny DELETE sharing.
                     storage.EnableToolWrites(recovery);
-                    args[args.Length-1]="roundtrip";
-                    var result=(string)InvokeInstaller("Child",python,args,new Dictionary<string,string>());
+                    args=new[]{"-B","-I","-m","amplifier_web.windows_consumer_adoption","--root",recovery,
+                        "--rollback","--operation-id","synthetic-receipt-recovery"};
+                    environment["AMPLIFIER_SETUP_RECEIPT_ACTION"]="roundtrip";
+                    var result=(string)InvokeInstaller("Child",standIn,args,environment);
                     ReceiptAttempts(new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(result),true,ReceiptOriginal);
-                    args[args.Length-1]="fail";
-                    Need(Refused(()=>InvokeInstaller("Child",python,args,new Dictionary<string,string>())),"recovery preserves failed child status");
+                    environment["AMPLIFIER_SETUP_RECEIPT_ACTION"]="fail";
+                    Need(Refused(()=>InvokeInstaller("Child",standIn,args,environment)),"recovery preserves failed child status");
                     InvokeInstaller("PrepareAdoptionRecovery",recovery);
                     Need((string)field.GetValue(null)!=prefix,"another recovery attempt never reuses its prior diagnostic prefix");
                 });
@@ -464,6 +482,7 @@ namespace UnifiedBootstrap {
                 Need(File.ReadAllText(Path.Combine(recovery,prefix+"3.stderr.txt")).Contains("synthetic canonical adoption failure"),
                     "recovery writes a distinct private child diagnostic");
                 Need(Refused(()=>Directory.Move(recovery,recovery+"-moved")),"recovery keeps existing private root pin");
+                Need(Refused(()=>File.Delete(standIn)),"recovery keeps its private executable pin");
             }
             return new Dictionary<string,object>{{"canonicalChild",true},{"originalSharingFailure",true},
                 {"replacementAndRollback",true},{"otherPinsPreserved",true},{"unsafeReplacementRefused",true},

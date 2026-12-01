@@ -1263,6 +1263,10 @@ def test_native_receipt_fixture_uses_canonical_writer_and_actual_shell_lifecycle
     assert 'InvokeInstaller("AdoptExisting",standIn,root,environment)' in native
     assert 'InvokeInstaller("Existing",recovery)' in native
     assert 'InvokeInstaller("PrepareAdoptionRecovery",recovery)' in native
+    recovery = native.split('string recovery=Make(work,"ReceiptRecovery");', 1)[1].split("return new Dictionary", 1)[0]
+    assert 'InvokeInstaller("Child",standIn,args,environment)' in recovery
+    assert 'InvokeInstaller("Child",python,' not in recovery  # shared hosted toolcache is not setup's private Python
+    assert '"--rollback","--operation-id","synthetic-receipt-recovery"' in recovery
     assert 'Convert.ToInt32(attempt["winError"])==32' in native
     assert "aggregate.Flatten().InnerExceptions.Count==2" in native
     assert 'new[]{"Missing","Acl","Hardlink"}' in native
