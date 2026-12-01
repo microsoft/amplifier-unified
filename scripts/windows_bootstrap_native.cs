@@ -163,11 +163,16 @@ namespace UnifiedBootstrap {
             }
             throw new IOException("Artifact redirect limit.");
         }
-        static void Extract(string archive, string destination, int entryLimit=4096, long expandedLimit=536870912) {
-            Storage.CreateDirectory(destination);
-            long expanded=0; var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        static void Extract(string archive, string destination, int entryLimit=4096, long expandedLimit=536870912,
+                            bool completeHost=false) {
+            long expanded=0; int files=0;
+            var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var directories=new HashSet<string>(StringComparer.OrdinalIgnoreCase) { destination };
             using(var zip=ZipFile.OpenRead(archive)) {
                 Need(zip.Entries.Count<=entryLimit,"Archive entry limit.");
+                // Inspect the complete archive before creating its destination.
+                // An archive usually omits directory entries, so count all unique
+                // parents too; each is a native pin that stays until setup ends.
                 foreach(var entry in zip.Entries) {
                     var name=entry.FullName.Replace('/','\\');
                     Need(!String.IsNullOrEmpty(name) && !Path.IsPathRooted(name) && !name.Contains(":") &&
@@ -177,8 +182,26 @@ namespace UnifiedBootstrap {
                     Need(type==0 || type==0x8000 || type==0x4000,"Archive special-file refusal.");
                     var target=Path.GetFullPath(Path.Combine(destination,name));
                     Need(target.StartsWith(destination+"\\",StringComparison.OrdinalIgnoreCase),"Archive escaped its root.");
+                    bool directory=name.EndsWith("\\",StringComparison.Ordinal);
+                    string parent=directory?target.TrimEnd('\\'):Path.GetDirectoryName(target);
+                    while(!String.Equals(parent,destination,StringComparison.OrdinalIgnoreCase)) {
+                        Need(parent.StartsWith(destination+"\\",StringComparison.OrdinalIgnoreCase),"Archive escaped its root.");
+                        directories.Add(parent);
+                        Need(directories.Count<=InstallStorage.MaxArchiveDirectories,"Archive directory limit.");
+                        parent=Path.GetDirectoryName(parent);
+                    }
+                    if(!directory) {
+                        files=checked(files+1);
+                        Need(files<=InstallStorage.MaxArchiveFiles,"Archive file limit.");
+                        expanded=checked(expanded+entry.Length); Need(expanded<=expandedLimit,"Expanded archive limit.");
+                    }
+                }
+                if(completeHost) Storage.ReserveArchive(files,directories.Count);
+                Storage.CreateDirectory(destination);
+                foreach(var entry in zip.Entries) {
+                    var name=entry.FullName.Replace('/','\\');
+                    var target=Path.GetFullPath(Path.Combine(destination,name));
                     if(name.EndsWith("\\",StringComparison.Ordinal)) { Storage.EnsureDirectory(target.TrimEnd('\\')); continue; }
-                    expanded=checked(expanded+entry.Length); Need(expanded<=expandedLimit,"Expanded archive limit.");
                     Storage.EnsureDirectory(Path.GetDirectoryName(target));
                     using(var input=entry.Open()) using(var output=Storage.CreateFile(target)) {
                         CopyBounded(input,output,entry.Length); Need(output.Length==entry.Length,"Truncated archive entry."); output.Flush(true);
@@ -370,6 +393,9 @@ namespace UnifiedBootstrap {
             using(Existing(root)) {
                 Need(Marked(root)=="unfinished","The folder is not an unfinished setup attempt.");
                 string saved=SaveDiagnostics(root); if(saved!=null) Diagnostics=saved;
+                if(saved==null && (File.Exists(Path.Combine(root,"install.log")) ||
+                        Directory.GetFiles(root,"child-*").Length!=0))
+                    throw new IOException("Setup diagnostics could not be preserved.");
                 RemoveContents("\\\\?\\"+Path.GetFullPath(root),Started);
             }
             Directory.Delete(root,false);  // Empty now. A link here would go as a link.
@@ -517,25 +543,74 @@ namespace UnifiedBootstrap {
                     "Check that this PC is connected to the internet. Then run setup again. If your organization filters downloads, github.com and pypi.org must be reachable."}
                 : new[]{"Setup could not finish this step: "+stage+".","Run setup again."};
         }
+        internal static Dictionary<string,object> FailureSummary(Exception error, string stage) {
+            // Only source-owned reason codes, a bounded stage and the exception's
+            // type/number. Raw messages, inner errors, paths and network/child
+            // output can contain credentials and never enter this record.
+            string reason="unclassified";
+            switch(error.Message) {
+                case "Bootstrap pin budget exceeded.": reason="pin-capacity"; break;
+                case "Bootstrap archive pin reservation refused.": reason="archive-pin-reservation"; break;
+                case "Archive entry limit.": reason="archive-entry-limit"; break;
+                case "Archive file limit.": reason="archive-file-limit"; break;
+                case "Archive directory limit.": reason="archive-directory-limit"; break;
+                case "Expanded archive limit.": reason="archive-expanded-limit"; break;
+                case "Unsafe/duplicate archive entry.": reason="archive-member"; break;
+                case "Archive special-file refusal.": reason="archive-file-type"; break;
+                case "Archive escaped its root.": reason="archive-path"; break;
+                case "Truncated archive entry.": reason="archive-truncated"; break;
+                case "Artifact SHA-256 mismatch.": reason="artifact-digest"; break;
+                case "Complete host size differs.": reason="artifact-size"; break;
+            }
+            string type=error.GetType().FullName;
+            if(type==null || type.Length>160 || !Regex.IsMatch(type,"\\A[A-Za-z0-9._+]+\\z")) type="Exception";
+            if(stage==null || stage.Length>120 || !Regex.IsMatch(stage,"\\A[A-Za-z0-9 ()-]+\\z")) stage="unknown";
+            return new Dictionary<string,object>{{"schema",1},{"stage",stage},{"type",type},
+                {"hresult",error.HResult},{"reason",reason}};
+        }
+        internal static bool RecordFailure(string root, Exception error) {
+            // InstallConsumer's outer catch runs after its using block disposed
+            // Storage. Reopen with the same private owner; never use that disposed
+            // instance or let a logging failure replace the original exception.
+            try {
+                using(var owned=Existing(root)) {
+                    string log=Path.Combine(root,"install.log");
+                    if(!File.Exists(log)) using(var empty=owned.CreateFile(log)) empty.Flush(true);
+                    owned.HoldFile(log,true);
+                    byte[] bytes=Utf8.GetBytes(Json.Serialize(FailureSummary(error,FailedStage??Stage))+"\r\n");
+                    if(new FileInfo(log).Length+bytes.Length>1048576) return false;
+                    using(var output=owned.OpenAppend(log)) { output.Write(bytes,0,bytes.Length); output.Flush(true); }
+                    Diagnostics=log;
+                    return true;
+                }
+            } catch(Exception) { return false; }
+        }
         internal static string SaveDiagnostics(string root) {
             // The unfinished folder is removed. Keep its small private records for
             // support in a new private folder of the same kind, created exclusively
-            // in the person's own temporary folder. Their text is never shown.
+            // beside it under the already-validated parent. A managed account's
+            // unrelated Temp permissions must not discard the original failure.
             try {
-                var files=Directory.GetFiles(root,"install.log").Concat(Directory.GetFiles(root,"child-*")).Take(32).ToArray();
+                var files=Directory.GetFiles(root,"install.log").Concat(Directory.GetFiles(root,"child-*")).Take(33).ToArray();
                 if(files.Length==0) return null;
-                string parent=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Temp");
+                Need(files.Length<=32,"Setup diagnostic file limit.");
+                string parent=Path.GetDirectoryName(root);
                 string name="AmplifierSetupLog-"+DateTime.Now.ToString("yyyyMMdd-HHmmss",CultureInfo.InvariantCulture)+
                     "-"+Guid.NewGuid().ToString("N").Substring(0,6);
-                using(var storage=new InstallStorage(parent,name)) {
+                using(var source=Existing(root)) {
                     foreach(string file in files) {
-                        if(new FileInfo(file).Length>1048576) continue;
-                        using(var input=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite))
-                        using(var output=storage.CreateFile(Path.Combine(storage.Root,Path.GetFileName(file)))) {
-                            CopyBounded(input,output,1048576); output.Flush(true);
-                        }
+                        source.HoldFile(file,false);
+                        Need(new FileInfo(file).Length<=1048576,"Setup diagnostic size limit.");
                     }
-                    return storage.Root;
+                    using(var storage=new InstallStorage(parent,name)) {
+                        foreach(string file in files) {
+                            using(var input=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read))
+                            using(var output=storage.CreateFile(Path.Combine(storage.Root,Path.GetFileName(file)))) {
+                                CopyBounded(input,output,1048576); output.Flush(true);
+                            }
+                        }
+                        return storage.Root;
+                    }
                 }
             } catch(Exception) { return null; }
         }
@@ -687,7 +762,7 @@ namespace UnifiedBootstrap {
                     CheckHash(archive,Text(artifact,"sha256"));
                     Need((plan["bytes"] is int || plan["bytes"] is long) &&
                         new FileInfo(archive).Length==Convert.ToInt64(plan["bytes"]),"Complete host size differs.");
-                    Extract(archive,Path.Combine(root,"host"),200001,8589934592L);
+                    Extract(archive,Path.Combine(root,"host"),200001,8589934592L,true);
                     CheckHash(Path.Combine(root,"host","bundle.json"),Text(artifact,"manifestSha256"));
                     basePython=Path.Combine(root,"host","python","python.exe");
                     Storage.EnsureDirectory(Path.Combine(root,"bin"));
@@ -752,14 +827,18 @@ namespace UnifiedBootstrap {
                 ConsumerShortcut(python,root,"Remove Amplifier sign-in host"," --uninstall");
                 Storage.Validate();
             }
-            } catch(Exception) {
+            } catch(Exception error) {
                 // Storage has released its pins. One fixed folder means that an
                 // unfinished attempt must not block the next one: remove what this
                 // run created, unless it already is a usable installation.
                 FailedStage=Stage;
+                bool recorded=!created || RecordFailure(root,error);
                 if(created && !Installed && !File.Exists(Path.Combine(root,"consumer-adoption-operation.json"))) {
                     Stage="Removing the unfinished files";
-                    try { RemoveUnfinished(root); Aftermath="Setup removed the files of this unfinished attempt."; }
+                    try {
+                        Need(recorded,"Setup failure details could not be saved.");
+                        RemoveUnfinished(root); Aftermath="Setup removed the files of this unfinished attempt.";
+                    }
                     catch(Exception) { Aftermath="Unfinished files remain in "+root+"."; }
                 }
                 throw;
@@ -1038,7 +1117,7 @@ namespace UnifiedBootstrap {
                     Storage.HoldFile(archive,false);
                     CheckHash(archive,Text(delivery,"sha256"));
                     Need(new FileInfo(archive).Length==Convert.ToInt64(plan["bytes"]),"Complete host size differs.");
-                    Extract(archive,host,200001,8589934592L);
+                    Extract(archive,host,200001,8589934592L,true);
                 } else Storage.EnsureDirectory(host);
                 string manifest=Path.Combine(host,"bundle.json");
                 Storage.HoldFile(manifest,false);
@@ -1087,7 +1166,7 @@ namespace UnifiedBootstrap {
                 form.Shown+=async(sender,e)=>{
                     timer.Start();
                     try {await Task.Run(()=>UpgradeConsumer(root));result=0;}
-                    catch(Exception error) {ShowStop(error);}
+                    catch(Exception error) {FailedStage=Stage;RecordFailure(root,error);ShowStop(error);}
                     finally {settled=true;timer.Stop();form.Close();}
                 };
                 Application.Run(form);timer.Dispose();

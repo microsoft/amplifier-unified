@@ -97,6 +97,11 @@ namespace UnifiedBootstrap {
         readonly Dictionary<string, Pin> pins =
             new Dictionary<string, Pin>(StringComparer.OrdinalIgnoreCase);
         readonly List<Pin> order = new List<Pin>();
+        // Ordinary bootstrap helpers keep their original bound. A complete host
+        // reserves its checked file and directory counts once, before extraction.
+        public const int MaxArchiveFiles = 200001, MaxArchiveDirectories = 200001;
+        int pinLimit = 4096;
+        bool archiveReserved;
         readonly string owner = WindowsIdentity.GetCurrent().User.Value;
         bool disposed;
         public string Root { get; private set; }
@@ -214,7 +219,7 @@ namespace UnifiedBootstrap {
         Pin Hold(string path, bool directory, bool privateAcl, bool mutable) {
             Pin old;
             if (pins.TryGetValue(path, out old)) { Verify(old); return old; }
-            if (order.Count >= 4096) throw new IOException("Bootstrap pin budget exceeded.");
+            if (order.Count >= pinLimit) throw new IOException("Bootstrap pin budget exceeded.");
             // OPEN_REPARSE_POINT + BACKUP_SEMANTICS. Deny DELETE sharing for
             // the entire lifetime, and deny WRITE sharing except our mutable log.
             // Metadata-only directory opens do not participate in NT sharing
@@ -301,6 +306,16 @@ namespace UnifiedBootstrap {
             if (disposed) throw new ObjectDisposedException("InstallStorage");
             foreach (Pin pin in order) Verify(pin);
         }
+        public void ReserveArchive(int files, int directories) {
+            if (disposed) throw new ObjectDisposedException("InstallStorage");
+            if (archiveReserved || files < 1 || files > MaxArchiveFiles ||
+                    directories < 1 || directories > MaxArchiveDirectories)
+                throw new IOException("Bootstrap archive pin reservation refused.");
+            // Keep every ancestor/file/directory pin. The 4096 ordinary slots
+            // also cover the fixed setup files before and after the host archive.
+            pinLimit = checked(4096 + files + directories);
+            archiveReserved = true;
+        }
         public void AssertOwnedPath(string path) {
             if (disposed) throw new ObjectDisposedException("InstallStorage");
             path = Address(path);
@@ -348,7 +363,7 @@ namespace UnifiedBootstrap {
         }
         public FileStream CreateFile(string path) {
             path = Address(path); AssertOwnedPath(path);
-            if (order.Count >= 4096) throw new IOException("Bootstrap pin budget exceeded.");
+            if (order.Count >= pinLimit) throw new IOException("Bootstrap pin budget exceeded.");
             // Explicit TokenUser owner and protected owner/SYSTEM DACL at
             // CREATE_NEW, not inherited defaults or ACL repair after a write.
             IntPtr descriptor; uint size;
