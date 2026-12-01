@@ -165,7 +165,14 @@ try{
  await page.reload();await page.waitForSelector('#amp-one');await openSettingsPage(page,'testing');
  await execution.getByText('Advanced execution limits',{exact:true}).click();
  for(const label of countLabels)await expect(execution.getByLabel(label,{exact:true})).toHaveValue('0');
- await expect(execution.getByText('Effective: No count limit',{exact:true})).toHaveCount(Object.values(uncapped.effectiveConcurrency).filter(value=>value===0).length);
+ // Every number field states its effective value: a count limit of 0, in Work
+ // concurrency and in Queue, reads "No count limit"; a queue wait of 0 does not.
+ const uncappedCounts=[...Object.values(uncapped.effectiveConcurrency),uncapped.effectiveQueue.maxPending,uncapped.effectiveQueue.maxPendingPerChat].filter(value=>value===0).length;
+ assert.equal(uncappedCounts,countLabels.length);
+ await expect(execution.getByText('Effective: No count limit',{exact:true})).toHaveCount(uncappedCounts);
+ for(const label of countLabels)await expect(execution.getByLabel(label,{exact:true})).toHaveAccessibleDescription('Effective: No count limit');
+ assert.equal(uncapped.effectiveQueue.defaultWaitSeconds,0);
+ await expect(execution.getByLabel('Default queue wait (seconds)',{exact:true})).toHaveAccessibleDescription('Effective: Until stopped or cancelled');
  await execution.getByLabel('Pending status watches per chat',{exact:true}).scrollIntoViewIfNeeded();
  await page.screenshot({path:process.env.PEER_INBOX_SETTINGS_SCREENSHOT||'/tmp/peer-inbox-settings-browser.png',fullPage:true});
  // Mounted remote-target setup is a bounded protocol fixture, not a host install.
