@@ -85,7 +85,18 @@ if [ "$version" = latest ]; then
   # platforms are delivered independently. Take the highest stable tag whose
   # checksums are public: a draft or unfinished publication has none yet.
   version=
-  release_tags="$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs https://github.com/microsoft/amplifier-unified.git 'v*' 2>>"$install_log" || true)"
+  read_release_tags() {
+    GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs https://github.com/microsoft/amplifier-unified.git 'v*' 2>>"$install_log"
+  }
+  if ! release_tags="$(read_release_tags)"; then
+    release_tags=
+    if [ "${AMPLIFIER_GITHUB_ACCESS:-}" != anonymous ]; then
+      # A rejected sign-in or personal rewrite must not block public tags.
+      # Retry only this read; keep the installer's and service's policy intact.
+      release_tags="$(anonymous_downloads
+        read_release_tags)" || release_tags=
+    fi
+  fi
   # sed prints the newest five without closing the pipe early (pipefail).
   release_candidates="$(printf '%s\n' "$release_tags" \
     | sed -n 's|^.*[[:space:]]refs/tags/v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' \
