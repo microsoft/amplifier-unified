@@ -528,6 +528,19 @@ jobs:
             ${{ runner.temp }}/native-consumer/native-install-evidence
             ${{ runner.temp }}/native-consumer/legacy-install-evidence
           if-no-files-found: warn
+      - name: Retain exact Windows dependency wheels after a failed original
+        if: failure() && matrix.target == 'windows-x86_64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: consumer-failed-windows-wheelhouse
+          # Git-built wheel hashes cannot recover the original archives later.
+          path: |
+            ${{ runner.temp }}/native-consumer/inputs/wheelhouse
+            ${{ runner.temp }}/native-consumer/inputs/materialization.json
+            ${{ runner.temp }}/native-consumer/inputs/wheel-receipts.json
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: warn
       - name: Retain finite native prerequisite evidence
         if: always() && matrix.target == 'windows-aarch64'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
