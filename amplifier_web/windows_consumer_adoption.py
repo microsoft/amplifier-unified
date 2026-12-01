@@ -37,29 +37,65 @@ def _file(path):
         return owned.read_private(path.name, limit=1024 * 1024)
 
 
+def _database_file(owned, name):
+    """Pin a SQLite file's identity, allowing its existing writer to continue.
+
+    SQLite owns content consistency. The normal private byte reader denies
+    writes and therefore cannot open a live database. This metadata-only handle
+    permits read/write sharing but denies replacement; it never reads content.
+    """
+    import ctypes
+    from .windows_files import _INVALID
+    path = owned.path / name
+    api = owned._api
+    owned._check()
+    handle = api.CreateFileW(str(path), 0x20080, 3, None, 3, 0x2200000, None)
+    if handle == _INVALID:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        api.validate_acl(handle, private=True)
+        info = api.info(handle, path, directory=False)
+        if info.volume != owned._pins[-1][2][0]:
+            raise PermissionError("Windows private database crosses volumes")
+        return handle
+    except BaseException:
+        api.close(handle)
+        raise
+
+
 class _Database:
-    """Keep the checked database and sidecars pinned for its read-only query."""
+    """A coherent SQLite read transaction with privately checked pinned paths."""
     def __init__(self, home):
         from .windows_files import directory
-        from .windows_read_files import open_file
+        from .windows_read_files import _ReadAPI
         self.held = ExitStack()
+        self.connection = None
         try:
             owned = self.held.enter_context(directory(home, owned_root=home, create=False))
+            # The private owner checks ACLs and exact paths. Retain actual
+            # directory read handles as well: attribute-only ownership pins do
+            # not prevent a parent rename before SQLite opens its pathname.
+            api, parent = _ReadAPI(), None
+            for part in [*reversed(home.parents), home]:
+                parent = api.open_read(part, parent, directory=True)
+                self.held.callback(api.close, parent)
             for name in ("app.sqlite3", "app.sqlite3-wal", "app.sqlite3-shm"):
                 try:
-                    handle = owned._existing(name)
+                    handle = _database_file(owned, name)
                 except FileNotFoundError:
                     if name == "app.sqlite3":
                         raise
                     continue
                 self.held.callback(owned._api.close, handle)
-                # Keep the leaf read-only and nonreplaceable, without reading
-                # the entire history database into memory.
-                self.held.enter_context(open_file(home / name))
+            owned._check()
             self.connection = sqlite3.connect((home / "app.sqlite3").as_uri() + "?mode=ro", uri=True)
             self.connection.execute("PRAGMA query_only=ON")
+            # All projected rows must come from one committed view while the
+            # running host remains free to save newer work. The caller repeats
+            # the snapshot before and after the exact normal service stop.
+            self.connection.execute("BEGIN")
         except BaseException:
-            self.held.close()
+            self.close()
             raise
 
     def execute(self, *args, **kwargs):
@@ -67,7 +103,9 @@ class _Database:
 
     def close(self):
         try:
-            self.connection.close()
+            if self.connection is not None:
+                self.connection.close()
+                self.connection = None
         finally:
             self.held.close()
 

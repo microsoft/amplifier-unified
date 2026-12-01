@@ -100,6 +100,12 @@ Native Windows Setup performs this pause only after the person accepts Install
 for a recognized script installation. It uses the original Task Scheduler XML
 and private runner identity with the existing normal stop owner, then repeats
 discovery and acquires the stopped host's normal repair and ownership locks.
+Its initial database snapshot runs while that host is still writing: dedicated
+metadata handles retain the privately checked SQLite, WAL and shared-memory
+files without denying those writes, while refusing file or ancestor replacement.
+A read-only SQLite transaction owns the consistent view of saved work. The
+generic private-file byte reader keeps its stricter sharing rule; the installer
+does not copy the history database or stop the host to make discovery succeed.
 These checks are not an atomic idle fence: work or intent that changes during
 shutdown refuses replacement. An early phase in the existing
 `consumer-adoption-operation.json` records the stop before its effect. Setup
