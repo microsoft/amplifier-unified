@@ -38,24 +38,20 @@ def producer_identity(source, run_id, attempt):
 def verify_original_sources(folder, chosen, github, destination):
     """Bind retained compiler bytes to the original Git objects, not this checkout."""
     selected = github.source_files(chosen, destination)
-    retained = handoff.load(folder / 'producer-scripts.json')
-    rows = retained.get('files', [])
-    if (selected.get('repository') != handoff.UNIFIED or selected.get('source') != chosen['source']
-            or set(selected.get('files', {})) != set(handoff.WINDOWS_SOURCES)
-            or retained.get('schema') != 1 or retained.get('source') != chosen['source']
-            or retained.get('directory') != 'producer-scripts' or not isinstance(rows, list)
-            or len(rows) != len(handoff.WINDOWS_SOURCES)
-            or {row.get('file') for row in rows} != set(handoff.WINDOWS_SOURCES)):
-        raise ValueError('Original Windows compiler selection changed')
-    for name in handoff.WINDOWS_SOURCES:
-        row = next(row for row in rows if row['file'] == name)
-        bound = selected['files'][name]
-        path = folder / 'producer-scripts' / name
-        if (row.get('path') != 'scripts/' + name or row.get('gitBlob') != bound['gitSha']
-                or row.get('sha256') != bound['sha256'] or row.get('bytes') != path.stat().st_size
-                or handoff.sha(path) != bound['sha256']):
-            raise ValueError('Original Windows compiler input changed')
+    handoff.verify_windows_compiler_receipt(folder, chosen, selected)
     return destination
+
+
+def native_checks(archive, archive_sha256, work, output):
+    """Exercise the maintained setup checks, including this exact large archive."""
+    receipt = output / 'native-checks.json'
+    subprocess.run([sys.executable, '-B', '-I', str(ROOT / 'tests/fixtures/windows_setup_native.py'),
+                    '--root', str(work / 'native-checks'), '--receipt', str(receipt),
+                    '--archive', str(archive), '--archive-sha256', archive_sha256],
+                   check=True, timeout=600)
+    result = handoff.load(receipt)
+    if result.get('schema') != 1 or result.get('ok') is not True:
+        raise ValueError('Native Setup checks did not qualify the selected archive')
 
 
 def compose(*, host, host_artifact_sha256, source, version, archive_sha256,
@@ -93,6 +89,7 @@ def compose(*, host, host_artifact_sha256, source, version, archive_sha256,
     retained = retain_windows_producer_scripts(output)
     if retained.get('source') != producer['source']:
         raise ValueError('Setup compiler checkout differs from its selected producer')
+    native_checks(archive, archive_sha256, work, output)
     setup = output / 'windows-setup'
     native.build_packaged(archive, source, version, setup,
                          archive_sha256=archive_sha256, manifest_sha256=manifest_sha256)

@@ -80,5 +80,6 @@ jobs:
             ${{ runner.temp }}/windows-setup-candidate/windows-setup
             ${{ runner.temp }}/windows-setup-candidate/producer-scripts
             ${{ runner.temp }}/windows-setup-candidate/producer-scripts.json
+            ${{ runner.temp }}/windows-setup-candidate/native-checks.json
             ${{ runner.temp }}/windows-setup-candidate/windows-setup-candidate.json
           if-no-files-found: warn

@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -95,10 +96,29 @@ def trial(tmp_path, monkeypatch):
         if mode['value'] == 'payload-mutation':
             path.write_bytes(b'changed')
 
+    def native_checks(argv, *, check, timeout):
+        calls.append(('native-checks', argv))
+        assert argv[0:3] == [subject.sys.executable, '-B', '-I']
+        assert Path(argv[3]) == ROOT / 'tests/fixtures/windows_setup_native.py'
+        assert check and timeout == 600
+        root = Path(argv[argv.index('--root') + 1])
+        receipt = Path(argv[argv.index('--receipt') + 1])
+        checked_archive = Path(argv[argv.index('--archive') + 1])
+        assert root.parent.name == 'new-setup-original'
+        assert receipt.name == 'native-checks.json' and receipt.parent.name == 'new-setup'
+        assert checked_archive.read_bytes() == archive.read_bytes()
+        assert argv[argv.index('--archive-sha256') + 1] == candidate['sha256']
+        if mode['value'] != 'native-missing':
+            receipt.write_text(json.dumps({'schema': 1, 'ok': mode['value'] not in {'native-exit', 'native-proof'}}))
+        if mode['value'] == 'native-exit':
+            raise subprocess.CalledProcessError(1, argv)
+        return SimpleNamespace(returncode=0)
+
     monkeypatch.setattr(subject.handoff, 'qualify_native', qualify)
     monkeypatch.setattr(subject.native, 'verify_packaged', verify)
     monkeypatch.setattr(subject.native, 'build_packaged', build)
     monkeypatch.setattr(subject, 'retain_windows_producer_scripts', retain)
+    monkeypatch.setattr(subject.subprocess, 'run', native_checks)
     arguments = {'host': {'source': OLD, 'runId': '101', 'attempt': 1},
                  'host_artifact_sha256': proof['transportSha256'], 'source': APP, 'version': VERSION,
                  'archive_sha256': candidate['sha256'], 'manifest_sha256': candidate['manifestSha256'],
@@ -129,7 +149,7 @@ def test_setup_only_records_distinct_producer_and_preserves_original_payload_and
     assert before == {str(path.relative_to(trial.original)): path.read_bytes()
                       for path in trial.original.rglob('*') if path.is_file()}
     assert [call[0] for call in trial.calls] == ['original', 'graph', 'original-sources',
-                                               'verify-original', 'retain-new', 'compile-setup-only']
+                                               'verify-original', 'retain-new', 'native-checks', 'compile-setup-only']
 
 
 @pytest.mark.parametrize('change', ['transport', 'archive', 'manifest', 'compiler-source', 'compiler-bytes',
@@ -159,6 +179,15 @@ def test_failed_scan_or_changed_payload_never_emits_success_receipt(trial, chang
     assert not (trial.arguments['output'] / subject.REPORT).exists()
     if change == 'new-scan':
         assert (trial.arguments['output'] / 'windows-setup' / 'windows-defender-scan.json').exists()
+
+
+@pytest.mark.parametrize('change', ['native-exit', 'native-proof', 'native-missing'])
+def test_failed_or_missing_native_archive_check_blocks_setup_compilation(trial, change):
+    trial.mode['value'] = change
+    with pytest.raises((ValueError, subprocess.CalledProcessError)):
+        subject.compose(**trial.arguments)
+    assert 'compile-setup-only' not in [call[0] for call in trial.calls]
+    assert not (trial.arguments['output'] / subject.REPORT).exists()
 
 
 def test_existing_output_is_never_reused_or_overwritten(trial):
@@ -191,3 +220,4 @@ def test_workflow_only_composes_setup_and_exports_its_finite_outputs():
     assert upload['if'] == 'always()' and upload['with']['name'] == 'consumer-windows-setup'
     assert 'windows-setup-candidate-original' not in upload['with']['path']
     assert 'windows-setup-candidate.json' in upload['with']['path']
+    assert 'native-checks.json' in upload['with']['path']
