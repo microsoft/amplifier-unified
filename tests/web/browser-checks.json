@@ -233,6 +233,11 @@
       }
     },
     {
+      "id": "update-channels",
+      "command": ["node", "tests/web/update-channels-browser.mjs"],
+      "env": {"AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/update-channels"}
+    },
+    {
       "id": "update-effects",
       "command": [
         "node",
@@ -1292,6 +1297,7 @@
     "update-restart",
     "update-configuration-hold",
     "update-effects",
+    "update-channels",
     "active-client-performance",
     "state-transport",
     "state-stream",
