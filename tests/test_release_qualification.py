@@ -3246,6 +3246,9 @@ def test_windows_plan_native_check_keeps_no_download_with_another_digest_and_ref
 
 def test_windows_plan_native_check_requires_the_plan_of_its_release_with_a_component_in_a_subdirectory(tmp_path, monkeypatch):
     fixture = native_plan_check()
+    subject_temp = tmp_path / 'user-temp'
+    subject_temp.mkdir()
+    monkeypatch.setenv('TEMP', str(subject_temp))
     rows = component_rows()
     records = [install_record(row) for row in rows]
     version, revision = fixture.RELEASE['version'], fixture.RELEASE['revision']
@@ -3285,10 +3288,17 @@ def test_windows_plan_native_check_requires_the_plan_of_its_release_with_a_compo
             assert result['ok'] is False and result['stage'] == 'installation'
             assert result['error'] == 'RuntimeError: ' + error
             assert not copy.exists()
+        assert Path(result['subjectRoot']).parent == subject_temp
+        assert result['subjectParent'] == 'checked-user-TEMP' and result['subjectRemoved'] is True
+        assert list(subject_temp.iterdir()) == []
+        assert not (temporary / 'consumer-plan-work').exists()
 
 
 def test_windows_plan_native_check_gives_its_commands_less_time_than_the_step_and_records_a_timeout(tmp_path, monkeypatch):
     fixture = native_plan_check()
+    subject_temp = tmp_path / 'user-temp'
+    subject_temp.mkdir()
+    monkeypatch.setenv('TEMP', str(subject_temp))
     workflow = yaml.load((ROOT / '.github/workflows/windows-consumer-plan.yml').read_text(), Loader=yaml.BaseLoader)
     job = workflow['jobs']['windows-consumer-plan']
     step = next(step for step in job['steps'] if 'windows_consumer_plan_native.py' in step.get('run', ''))
@@ -3359,6 +3369,7 @@ def test_windows_plan_native_check_gives_its_commands_less_time_than_the_step_an
     result = json.loads((tmp_path / 'used-up/consumer-plan-evidence/result.json').read_text())
     assert result['ok'] is False and result['stage'] == 'installation'
     assert result['error'] == 'RuntimeError: The check did not end in 12 minutes.'
+    assert result['subjectRemoved'] is True and list(subject_temp.iterdir()) == []
     assert len(made) == 3
     # Without uv, the preparation ends with a sentence.
     Clock.now = 0.0
@@ -3374,6 +3385,7 @@ def test_windows_plan_native_check_gives_its_commands_less_time_than_the_step_an
     result = json.loads((tmp_path / 'timeout/consumer-plan-evidence/result.json').read_text())
     assert result['ok'] is False and result['stage'] == 'installation'
     assert re.fullmatch('RuntimeError: ' + cut, result['error'])
+    assert result['subjectRemoved'] is True and list(subject_temp.iterdir()) == []
     assert len(made) == 4 and made[3].returncode not in (None, 0)
 
 
@@ -3387,6 +3399,7 @@ def test_windows_plan_native_workflow_covers_the_gate_paths_and_does_not_ignore_
     assert sorted(paths) == sorted([
         '.github/workflows/windows-consumer-plan.yml', '.github/workflows/release.yml',
         'scripts/release_qualification.py', 'tests/fixtures/windows_consumer_plan_native.py',
+        'tests/fixtures/manual_app_handoff_native.py',
         'scripts/windows_consumer_release.py', 'scripts/windows_bootstrap_native.py',
         'scripts/windows_bootstrap_native.cs', 'scripts/windows_bootstrap_capsule.py',
         'scripts/windows_private_git.py', 'scripts/install.ps1'])

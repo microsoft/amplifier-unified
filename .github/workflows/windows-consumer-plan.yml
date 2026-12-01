@@ -16,6 +16,7 @@ on:
       - .github/workflows/release.yml
       - scripts/release_qualification.py
       - tests/fixtures/windows_consumer_plan_native.py
+      - tests/fixtures/manual_app_handoff_native.py
       # The producer of the plan, and the files that its build reads.
       - scripts/windows_consumer_release.py
       - scripts/windows_bootstrap_native.py
