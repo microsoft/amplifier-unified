@@ -242,7 +242,7 @@ namespace UnifiedBootstrap {
             using(var storage=new InstallStorage(work,"MaintenanceRecord")) {
                 root=storage.Root;PrivateText(storage,NativeInstaller.Started,"{}");
                 storage.EnsureDirectory(Path.Combine(root,"config","services"));
-                PrivateText(storage,"config/services/journal.json","{\"done\":true}");
+                PrivateText(storage,Path.Combine("config","services","journal.json"),"{\"done\":true}");
             }
             using(var storage=new InstallStorage(work,"MaintenanceRecord",true)) {
                 var record=NativeInstaller.PrivateObject(storage,Path.Combine(root,"config","services","journal.json"));

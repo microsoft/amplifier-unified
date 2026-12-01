@@ -174,7 +174,7 @@ class InstallationGuidanceTests(unittest.TestCase):
         self.assertRegex(numbered, r" 4\. (?:(?! 5\. ).)*whether to install a certificate named ")
         # Below the steps and above the limits: three stops. The list is the one that follows this sentence.
         lead, limits = ("In these cases, setup or the first start does not finish. A message says what to do:",
-                        "Limits of this preview:")
+                        "## Preview limits")
         self.assertIn(lead, texts)
         self.assertIn(limits, texts)
         self.assertLess(steps, texts.index(lead))
