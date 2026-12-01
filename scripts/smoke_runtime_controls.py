@@ -14,7 +14,7 @@ async def main():
     parser.add_argument('--bundle',default='anchors-amp-dev')
     parser.add_argument('--report',required=True)
     parser.add_argument('--pause-resume', action='store_true',
-                        help='Two isolated real-provider native process checks; synthetic runtime receipts')
+                        help='Two isolated POSIX DTU real-provider process checks; synthetic runtime receipts')
     parser.add_argument('--isolation-root', type=Path)
     parser.add_argument('--model', default='gpt-6.2-sol')
     args=parser.parse_args()
@@ -174,6 +174,8 @@ async def suspension_worker(home, case, model):
     child_provider = LiveProvider(model, hold=case == 'child')
     state.provider = child_provider
     current = await fixture.start(state)
+    if current.owner.record:
+        parent_provider.hold = child_provider.hold = False
     current.owner.binding = saved.runtime_binding(state.home, 'a' * 32, 'a' * 32)
     coordinator = current.parent.coordinator
     await coordinator.mount('providers', parent_provider, name='fixture')
@@ -260,17 +262,19 @@ async def suspension_worker(home, case, model):
         os._exit(0 if failure is None else 1)
 
 
-async def suspension_case(root, case, model):
+async def suspension_case(root, case, model, *, released_process=None):
     from amplifier_web import execution_suspension as saved
     from amplifier_web.runtime import RuntimeManager
     home = root / case
-    home.mkdir()
+    if released_process is None:
+        home.mkdir()
     app = home / 'app'
     directory = app / 'updates/releases' / ('a' * 32)
-    directory.mkdir(parents=True)
-    for name in ('runtime.toml', 'runtime.lock', 'runtime-installed.json', 'validated.json'):
-        (directory / name).write_text('{}')
-    (directory / 'runtime-project.json').write_text(json.dumps({'project': 'q-' + 'a' * 32}))
+    if released_process is None:
+        directory.mkdir(parents=True)
+        for name in ('runtime.toml', 'runtime.lock', 'runtime-installed.json', 'validated.json'):
+            (directory / name).write_text('{}')
+        (directory / 'runtime-project.json').write_text(json.dumps({'project': 'q-' + 'a' * 32}))
     binding = saved.runtime_binding(app, 'a' * 32, 'a' * 32)
     manager = RuntimeManager(command=[sys.executable, '-u', str(Path(__file__).resolve()),
         '--suspension-worker', str(home), case, model], startup_timeout=15)
@@ -294,53 +298,89 @@ async def suspension_case(root, case, model):
                 'with the returned job_id until that child completes, then reply PARENT_DONE. '
                 'Never create a second delegate or repeat the child instruction.')
     try:
-        await manager.start(session, emit)
-        old = manager.workers[session['id']]
-        old['execution_runtime'] = binding
-        await manager._request(session['id'], 'send', text=original, input_id='original-input')
-        before = await status_until(lambda value: value['waiting'])
+        if released_process is None:
+            await manager.start(session, emit)
+            old = manager.workers[session['id']]
+            old['execution_runtime'] = binding
+            await manager._request(session['id'], 'send', text=original, input_id='original-input')
+            before = await status_until(lambda value: value['waiting'])
+            await manager.control(session['id'], 'execution.pause', {'epoch': 'owned-smoke'})
+            await manager.control(session['id'], 'smoke.release-response')
+            await status_until(lambda value: any(e['type'] == 'session.suspended' for e in value['events']))
+            await manager.control(session['id'], 'smoke.steer',
+                                  {'text': 'PRESERVE_STEERING: finish only the original assignment.', 'id': 'steering-1'})
+            paused = await status_until(lambda value: value['waiting'] is False)
+            assert not paused['effects'] and not paused['completions']
+            released = await manager.control(session['id'], 'execution.release', {'epoch': 'owned-smoke'})
+            assert released['released'] and old['process'].returncode == 0
+            old_pid = old['process'].pid
+        else:
+            # Explicit fixture-only continuation after a driver failure. Never
+            # submit the original input or repeat the already-returned API call.
+            path = Path(released_process).resolve(strict=True)
+            if path.parent != home or not path.name.startswith('process-'):
+                raise ValueError('The exact owned released-process receipt is required')
+            before = paused = json.loads(path.read_text())
+            old_pid = paused['pid']
+            assert path.name == f'process-{old_pid}.json' and paused['failure'] is None
+            assert not paused['effects'] and not paused['completions']
+            assert any(e['type'] == 'session.closed' and e['status'] == 'paused' for e in paused['events'])
         generation = before['generation']['id']
-        await manager.control(session['id'], 'execution.pause', {'epoch': 'owned-smoke'})
-        await manager.control(session['id'], 'smoke.release-response')
-        await status_until(lambda value: any(e['type'] == 'session.suspended' for e in value['events']))
-        await manager.control(session['id'], 'smoke.steer',
-                              {'text': 'PRESERVE_STEERING: finish only the original assignment.', 'id': 'steering-1'})
-        paused = await status_until(lambda value: value['waiting'] is False)
-        assert not paused['effects'] and not paused['completions']
-        released = await manager.control(session['id'], 'execution.release', {'epoch': 'owned-smoke'})
-        assert released['released'] and old['process'].returncode == 0
         record = saved.read(app, session['id'])
         assert record['state'] == 'paused' and record['envelope']['generation']['id'] == generation
+        def unchanged_pause():
+            if saved.read(app, session['id']) != record or session['interruptionRevision'] != record['interruptionRevision']:
+                raise ValueError('The owned paused execution changed before cold startup')
         # Explicit cold Resume: ordinary start only remounts; no new user input.
-        await manager.start(session, emit, preserve_configuration=True)
+        await manager.start(session, emit, guard=unchanged_pause, preserve_configuration=True)
         new = manager.workers[session['id']]
         new['execution_runtime'] = binding
-        assert new['process'].pid != old['process'].pid
+        assert new['process'].pid != old_pid
         cold = await status_until(lambda value: any(e['type'] == 'session.suspended' for e in value['events']))
         assert not cold['effects'] and not any(cold['providers'].values())
         await manager.control(session['id'], 'execution.resume', {'epoch': 'owned-smoke'})
         completed = await status_until(lambda value: any(e['type'] == 'generation.finished' for e in value['events']))
-        final = next(e for e in completed['events'] if e['type'] == 'generation.finished')
-        assert final['generation_id'] == generation
-        assert final['input_ids'] == ['original-input', 'steering-1']
-        assert len(completed['effects']) == 1
-        assert any(row['steeringPresent'] for row in completed['providers']['parent'])
-        assert not any(e['type'] == 'generation.started' for e in completed['events'])
+        verify_suspension_completion(case, generation, paused, completed)
         if case == 'child':
-            assert len(completed['completions']) == 1
-            original_job = next(iter(paused['jobs'].values()))
-            resumed_job = completed['jobs'][original_job['call_id']]
-            assert resumed_job['job_id'] == original_job['job_id'] and resumed_job['status'] == 'returned'
-            assert completed['completions'][0]['tool_call_id'] == original_job['call_id']
             child_id = record['children'][0]['sessionId']
             assert [child_id, True] in completed['creations']
             assert saved.read(app, child_id)['state'] == 'completed'
         assert saved.read(app, session['id'])['state'] == 'completed'
-        return {'case': case, 'originalPid': old['process'].pid, 'resumedPid': new['process'].pid,
+        return {'case': case, 'originalPid': old_pid, 'resumedPid': new['process'].pid,
                 'generationId': generation, 'originalInputId': 'original-input',
                 'paused': paused, 'cold': cold, 'completed': completed, 'passed': True}
     finally:
         await manager.close()
+
+
+def verify_suspension_completion(case, generation, paused, completed):
+    """Check finite original evidence without repeating any native/model effects."""
+    finals = [e for e in completed['events'] if e['type'] == 'generation.finished']
+    assert len(finals) == 1 and finals[0]['generation_id'] == generation
+    assert len(completed['effects']) == 1
+    assert any(row['steeringPresent'] for row in completed['providers']['parent'])
+    assert not any(e['type'] == 'generation.started' for e in completed['events'])
+    expected_inputs = ['original-input', 'steering-1']
+    if case == 'child':
+        assert len(paused['jobs']) == len(completed['jobs']) == len(completed['completions']) == 1
+        original_job = next(iter(paused['jobs'].values()))
+        call_id = original_job['call_id']
+        resumed_job = completed['jobs'][call_id]
+        assert resumed_job['job_id'] == original_job['job_id'] and resumed_job['status'] == 'returned'
+        assert completed['completions'][0]['tool_call_id'] == call_id
+        # A real child return is a new external observation, not a replacement
+        # user request. Require its exact original delegate identity.
+        reports = [e for e in completed['events'] if e['type'] == 'input.delivered'
+                   and e.get('source') == 'amplifier-delegate']
+        assert len(reports) == 1 and reports[0]['call_id'] == call_id
+        assert reports[0]['generation_id'] == generation
+        expected_inputs.append(reports[0]['input_id'])
+    else:
+        original_call = paused['providers']['parent'][0]['toolCalls']
+        assert len(original_call) == 1 and original_call[0]['name'] == 'effect'
+        effects = [e for e in completed['events'] if e['type'] == 'tool.pre' and e.get('tool') == 'effect']
+        assert len(effects) == 1 and effects[0]['call_id'] == original_call[0]['id']
+    assert finals[0]['input_ids'] == expected_inputs
 
 
 async def suspension_smoke(args):
