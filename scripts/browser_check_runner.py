@@ -949,8 +949,11 @@ PYTHON_JUNIT_BYTES = 8 * 1024 * 1024
 # These bound finalization only, not pytest's pre-existing raw XML producer.
 PYTHON_JUNIT_SCAN_BYTES = 32 * 1024 * 1024
 PYTHON_JUNIT_SCAN_SECONDS = 5
+# A test file that cannot be imported is one error in the record. Without the
+# last option pytest stops there with exit code 2 and runs no other file.
 PYTHON_COMMAND = ['.venv/bin/python', '-u', '-m', 'pytest', '-v', '--tb=short',
-                  '--junitxml=output/python-checks/junit.pending.xml']
+                  '--junitxml=output/python-checks/junit.pending.xml',
+                  '--continue-on-collection-errors']
 
 
 def only_named(plan, path):

@@ -936,7 +936,10 @@ readiness lane fails.
 The full Python lane runs as six jobs. Each job runs one part of the test files:
 `scripts/pytest_parts.py` gives a file its part from a hash of its path, so the
 parts together collect exactly what one plain pytest run collects, and
-`python scripts/pytest_parts.py 6 tests/<file>` prints the part of a file. Each
+`python scripts/pytest_parts.py 6 tests/<file>` prints the part of a file. A
+test file that cannot be imported is one error with the file's module name
+(`tests.test_example`), and the job runs the other files of its part
+(`--continue-on-collection-errors`). A name cannot excuse that error. Each
 job has a 90-minute limit and prints each test's identity as it
 runs, so a timeout does not conceal failed or unfinished test identities.
 It retains the verbose log and, when pytest completes, JUnit results. A partial

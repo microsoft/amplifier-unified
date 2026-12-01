@@ -781,7 +781,8 @@ def test_workflow_keeps_independent_artifacts_and_one_full_python_owner():
     assert complete['run'] == ('python -u scripts/browser_check_runner.py --python-suite '
                                '--part ${{ matrix.part }}/6 --output output/python-checks')
     assert runner.PYTHON_COMMAND == ['.venv/bin/python', '-u', '-m', 'pytest', '-v', '--tb=short',
-                                     '--junitxml=output/python-checks/junit.pending.xml']
+                                     '--junitxml=output/python-checks/junit.pending.xml',
+                                     '--continue-on-collection-errors']
 
 
 @pytest.mark.parametrize('fault', ['none', 'python-skip', 'frontend-skip', 'unrun-browser', 'missing-junit'])

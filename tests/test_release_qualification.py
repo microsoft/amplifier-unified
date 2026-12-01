@@ -866,7 +866,8 @@ def test_full_python_suite_is_post_release_or_manual_but_fast_proofs_remain():
                                '--part ${{ matrix.part }}/6 --output output/python-checks')
     runner = (ROOT / 'scripts/browser_check_runner.py').read_text()
     assert "PYTHON_COMMAND = ['.venv/bin/python', '-u', '-m', 'pytest', '-v', '--tb=short'," in runner
-    assert "'--junitxml=output/python-checks/junit.pending.xml']" in runner
+    assert "'--junitxml=output/python-checks/junit.pending.xml'," in runner
+    assert "'--continue-on-collection-errors']" in runner
     assert 'tee ' not in complete['run']
     assert '--maxfail' not in complete['run'] and ' tests/' not in complete['run']
     upload = next(step for step in python['steps']
@@ -918,7 +919,8 @@ def test_full_python_evidence_budget_precedes_setup_and_always_finalizes_before_
     command = next(ast.literal_eval(node.value) for node in module.body if isinstance(node, ast.Assign)
                    and any(isinstance(t, ast.Name) and t.id == 'PYTHON_COMMAND' for t in node.targets))
     assert command == ['.venv/bin/python', '-u', '-m', 'pytest', '-v', '--tb=short',
-                       '--junitxml=output/python-checks/junit.pending.xml']
+                       '--junitxml=output/python-checks/junit.pending.xml',
+                       '--continue-on-collection-errors']
     assert 'log_limit=PYTHON_LOG_BYTES, interrupt_grace=30' in source
     assert 'PYTHON_LOG_BYTES = 16 * 1024 * 1024' in source
     assert 'PYTHON_JUNIT_BYTES = 8 * 1024 * 1024' in source
