@@ -316,8 +316,11 @@ def test_workflow_reuses_originals_and_checks_package_receipts_before_native_ass
     release = jobs['release']['steps']
     checked = next(i for i, step in enumerate(release) if 'verify-receipts' in step.get('run', ''))
     native = next(i for i, step in enumerate(release) if 'consumer_release_handoff.py assets' in step.get('run', ''))
-    publish = next(i for i, step in enumerate(release) if 'publish --tag' in step.get('run', ''))
+    publish = next(i for i, step in enumerate(release) if '"$operation" --tag' in step.get('run', ''))
     assert checked < native < publish
+    assert release[publish]['run'].splitlines()[:2] == [
+        'operation=publish',
+        'if test -f amplifier_web/consumer_composition.py; then operation=publish-assets; fi']
     assert '--application-proof "$RUNNER_TEMP/native-application/handoff.json"' in release[native]['run']
     assert '--evidence "$RUNNER_TEMP/host-resolution"' in release[native]['run']
     assert release[publish]['env']['GH_TOKEN'] == '${{ github.token }}'

@@ -111,8 +111,8 @@ def test_changed_consumer_build_refuses_before_publication(built, changed):
 
 
 def test_only_the_application_release_can_become_latest():
-    # The stable setup link is releases/latest/download/<name>. A component
-    # release that became "latest" has no setup file and would break the link.
+    # Historical setup links still use releases/latest/download/<name>.
+    # Component and assets-only publication cannot take that complete marker.
     component = (SCRIPTS / "scheduling_release.py").read_text()
     assert component.count("make_latest=false") == 2 and "make_latest=true" not in component
     assert component.index('"draft=true", "-f", "make_latest=false"') < component.index(
@@ -122,8 +122,9 @@ def test_only_the_application_release_can_become_latest():
     # the link never points at a release without the file. Independent releases
     # must preserve this complete latest bridge until old clients upgrade.
     upload = application.index('run("gh", "release", "upload", tag')
-    publish = application.index('"--draft=false", "--latest=" + str(not newer and not independent).lower()')
+    publish = application.index('"--draft=false", "--latest=" + str(not newer and not independent and not assets_only).lower()')
     assert application.index('"--verify-tag", "--draft"') < upload < publish
+    assert application.index('assets_only = assets_only or composition_source(root)') < upload
     assets = ast.parse(application[application.rindex("assets = [", 0, upload):upload].strip()).body[0].value
     included = {item.value.id for item in assets.elts
                 if isinstance(item, ast.Starred) and isinstance(item.value, ast.Name)}
@@ -176,8 +177,11 @@ def test_workflow_builds_original_wheel_before_normal_publisher():
     steps = workflow["jobs"]["release"]["steps"]
     check = next(i for i, step in enumerate(steps) if "verify-receipts" in step.get("run", ""))
     download = next(i for i, step in enumerate(steps) if step.get("with", {}).get("name") == "windows-consumer")
-    publish = next(i for i, step in enumerate(steps) if "publish --tag" in step.get("run", ""))
+    publish = next(i for i, step in enumerate(steps) if '"$operation" --tag' in step.get("run", ""))
     assert check < download < publish
+    assert steps[publish]['run'].splitlines()[:2] == [
+        'operation=publish',
+        'if test -f amplifier_web/consumer_composition.py; then operation=publish-assets; fi']
     # The upload pattern with a version does not match the version-less name.
     uploaded = next(step["with"]["path"] for step in native["steps"]
                     if step.get("with", {}).get("name") == "windows-consumer").split()

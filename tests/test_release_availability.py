@@ -1,6 +1,8 @@
-"""Platform completion is independently visible; the legacy bridge stays usable."""
+"""Anonymous channels own current checks; retained bridge readers stay usable."""
+import ast
 import hashlib
 import inspect
+import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -145,7 +147,7 @@ async def test_new_platform_still_requires_valid_bridge_and_published_proof(chan
 @pytest.mark.parametrize('target',['darwin-aarch64','windows-x86_64','linux-x86_64'])
 async def test_unchanged_legacy_reader_still_uses_complete_latest_bridge(channel,target):
     # These are the actual retained reader functions, not a reimplementation of
-    # their checksum logic. The source hashes below bind the 0.137.2 definitions.
+    # their checksum logic. The source/body hashes below bind the 0.137.2 path.
     legacy=json.loads(await channel.read('repos/'+updates.artifacts.REPOSITORY+'/releases/latest'))
     source=await updates.release_revision(channel.read,legacy['tag_name'])
     delivery=await updates.release_delivery(legacy['tag_name'],source,target)
@@ -168,18 +170,46 @@ async def test_advertised_but_invalid_ready_platform_fails_closed(channel,change
     with pytest.raises(ValueError):await updates.available_release(channel.read,channel.legacy,'windows-x86_64')
 
 
-async def test_check_uses_ready_platform_without_git_or_worker(channel,monkeypatch):
-    from amplifier_web import app_updates
+@pytest.fixture
+def anonymous_channel(monkeypatch):
+    from unittest.mock import AsyncMock
+    from amplifier_web import app_updates, release_channels
+    from test_release_channels import artifact, recipe
+
+    chosen={**recipe('2.0.0'), 'revision':'b'*40, 'target':'windows-x86_64'}
+    raw=json.dumps(chosen).encode()
+    entry=artifact('release-windows.json',raw)
+    listing={'schemaVersion':1,'kind':'amplifier-release-channels','channels':{
+        'recommended':{'windows-x86_64':entry},'preview':{},'experimental':{}}}
+    files={release_channels.CATALOG_URL:json.dumps(listing).encode(),entry['url']:raw}
+    calls=[]
+    def read(url):
+        calls.append(url)
+        if url not in files:raise OSError('No release-note fixture')
+        return io.BytesIO(files[url])
+    monkeypatch.setattr(release_channels,'_open',read)
+    monkeypatch.setattr(release_channels,'target',lambda:'windows-x86_64')
     monkeypatch.setattr(app_updates,'__version__','1.2.3')
-    monkeypatch.setattr(app_updates,'application_state',lambda:{})
-    monkeypatch.setattr(updates,'running_runtime',lambda:SimpleNamespace(manifest={'target':'windows-x86_64'}))
-    monkeypatch.setattr(app_updates,'github_read',channel.read)
-    async def forbidden(*a,**k):pytest.fail('No Git, model, worker or component resolver is needed')
+    monkeypatch.setattr(app_updates,'application_state',lambda:{'current':'1.2.3','canInstall':True})
+    monkeypatch.setattr(updates,'current_delivery',lambda:None)
+    monkeypatch.setattr(app_updates,'_composed_bootstrap_ready',AsyncMock(return_value=True))
+    async def forbidden(*a,**k):pytest.fail('No GitHub API, Git, model, worker or component resolver is needed')
+    monkeypatch.setattr(app_updates,'github_read',forbidden)
     monkeypatch.setattr(app_updates,'process',forbidden)
     monkeypatch.setattr(app_updates.components,'updates',forbidden)
+    return SimpleNamespace(recipe=chosen,entry=entry,calls=calls,files=files)
+
+
+async def test_check_uses_anonymous_ready_platform_without_git_or_worker(anonymous_channel):
+    from amplifier_web import app_updates, release_channels
     result=await app_updates.check()
     assert result['status']=='update' and result['latest']=='v2.0.0'
     assert result['revision']=='b'*40 and result['consumerBundle']['target']=='windows-x86_64'
+    assert result['consumerBundle']['kind']=='composed'
+    assert result['consumerBundle']['recipe']==anonymous_channel.recipe
+    assert result['releaseRecipe']==anonymous_channel.entry and result['channel']=='recommended'
+    assert anonymous_channel.calls==[release_channels.CATALOG_URL,anonymous_channel.entry['url'],
+        'https://raw.githubusercontent.com/microsoft/amplifier-unified/'+'b'*40+'/amplifier_web/release-notes.json']
 
 
 @pytest.fixture
@@ -202,7 +232,7 @@ def public_api_denied(monkeypatch):
 
 
 @pytest.mark.parametrize('target',[None,'windows-x86_64','darwin-aarch64'])
-async def test_public_api_failure_recovers_full_bridge_metadata_through_cli(
+async def test_retained_api_reader_recovers_full_bridge_metadata_through_cli(
         channel,public_api_denied,monkeypatch,target):
     from amplifier_web import app_updates
 
@@ -216,25 +246,19 @@ async def test_public_api_failure_recovers_full_bridge_metadata_through_cli(
     monkeypatch.delenv('AMPLIFIER_GITHUB_ACCESS',raising=False)
     monkeypatch.setattr(app_updates.shutil,'which',lambda name:'/bin/gh' if name=='gh' else None)
     monkeypatch.setattr(app_updates,'process',process)
-    monkeypatch.setattr(app_updates,'__version__','1.2.3')
-    monkeypatch.setattr(app_updates,'application_state',lambda:{'current':'1.2.3'})
-    monkeypatch.setattr(updates,'running_runtime',lambda:SimpleNamespace(manifest={'target':target})
-                        if target is not None else None)
-    result=await app_updates.check()
+    legacy=json.loads(await app_updates.github_read('repos/'+updates.artifacts.REPOSITORY+'/releases/latest'))
+    row,revision,delivery=await updates.available_release(app_updates.github_read,legacy,target)
     ready=target in (None,'windows-x86_64')
-    assert result['status']==('update' if ready else 'current')
-    assert result['latest']==('v2.0.0' if ready else 'v1.2.3')
-    assert result['revision']==('b'*40 if ready else 'a'*40)
-    if target is not None:
-        assert result['consumerBundle']['target']==target
-    else:
-        assert 'consumerBundle' not in result
+    assert row['tag_name']==('v2.0.0' if ready else 'v1.2.3')
+    assert revision==('b'*40 if ready else None)
+    assert (delivery is not None)==(target=='windows-x86_64')
+    if delivery:assert delivery['target']==target
     assert 'repos/'+updates.artifacts.REPOSITORY+'/releases/7/assets?per_page=100' in cli
     assert not redirects
 
 
 @pytest.mark.parametrize('recovery',['missing-cli','anonymous','failed-cli'])
-async def test_unavailable_full_release_metadata_never_reports_current(
+async def test_retained_api_reader_failure_never_substitutes_an_incomplete_redirect(
         public_api_denied,monkeypatch,recovery):
     from amplifier_web import app_updates
 
@@ -246,20 +270,41 @@ async def test_unavailable_full_release_metadata_never_reports_current(
     monkeypatch.setenv('AMPLIFIER_GITHUB_ACCESS','anonymous' if recovery=='anonymous' else 'authenticated')
     monkeypatch.setattr(app_updates.shutil,'which',lambda name:None if recovery=='missing-cli' else '/bin/gh')
     monkeypatch.setattr(app_updates,'process',process)
-    monkeypatch.setattr(app_updates,'__version__','1.2.3')
-    monkeypatch.setattr(app_updates,'application_state',lambda:{'current':'1.2.3'})
-    result=await app_updates.check()
-    assert result['status']=='check_failed'
-    assert result['checkStage']=='release_metadata' and result['checkReason']=='unavailable'
-    assert 'latest' not in result and 'SECRET' not in json.dumps(result)
+    with pytest.raises(RuntimeError,match='release channel could not be reached') as failure:
+        await app_updates.github_read('repos/'+updates.artifacts.REPOSITORY+'/releases/latest')
+    assert 'SECRET' not in str(failure.value)
     assert len(requests)==1 and not redirects
     assert len(cli)==int(recovery=='failed-cli')
 
 
 def test_legacy_reader_definitions_still_match_01372():
-    expected={'validate_delivery': '8d932b55333cc499899773138d83ad1185a16bf0af1eff5264147b7590b57d1f', 'release_revision': 'ca29a57971c1129b8a095be82171fbcdaed78e7490917c5d0a12c8ce50fad8f5', 'release_delivery': 'b3e493116817eacc01a801506cc8de115199feac43285fc1a243cba43b12bfdc'}
+    expected={'release_revision': 'ca29a57971c1129b8a095be82171fbcdaed78e7490917c5d0a12c8ce50fad8f5', 'release_delivery': 'b3e493116817eacc01a801506cc8de115199feac43285fc1a243cba43b12bfdc'}
     for name,value in expected.items():
         assert hashlib.sha256(inspect.getsource(getattr(updates,name)).encode()).hexdigest()==value
+    # Composed deliveries add one initial branch. Bind the original source
+    # bytes, then compare ASTs under the same interpreter so Python's AST display
+    # defaults cannot change this legacy-path preservation check.
+    original=r'''def validate_delivery(value, *, version, target):
+    """Validate channel-selected identity; never discover or infer its digests."""
+    if (not isinstance(value, dict)
+            or set(value) != {"url", "sha256", "manifestSha256", "target"}
+            or not re.fullmatch(r"\d+\.\d+\.\d+", version)
+            or target not in TARGETS or value["target"] != target):
+        raise ValueError("Invalid consumer release selection")
+    expected = (f"{artifacts.SOURCE}/releases/download/v{version}/"
+                f"amplifier-unified-{version}-{target}.zip")
+    if value["url"] != expected or any(not isinstance(value[key], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", value[key])
+            for key in ("sha256", "manifestSha256")):
+        raise ValueError("Consumer payload needs the selected release URL and digests")
+    return dict(value)
+'''
+    assert hashlib.sha256(original.encode()).hexdigest()=='8d932b55333cc499899773138d83ad1185a16bf0af1eff5264147b7590b57d1f'
+    prior=ast.parse(original).body[0]
+    current=ast.parse(inspect.getsource(updates.validate_delivery)).body[0]
+    assert ast.dump(current.args)==ast.dump(prior.args)
+    body=lambda statements:ast.dump(ast.Module(body=statements,type_ignores=[]),include_attributes=False)
+    assert body(current.body[2:])==body(prior.body[1:])
 
 
 @pytest.mark.parametrize('client,target',[
@@ -477,22 +522,17 @@ async def test_malformed_followup_page_does_not_turn_partial_discovery_into_succ
     assert not any('/download/v2.0.0/' in call for call in channel.calls)
 
 
-async def test_application_check_reports_unavailable_bridge_index(channel,monkeypatch):
-    from amplifier_web import app_updates
-    original=channel.read
-    async def failed(path,**kwargs):
-        if '/assets?per_page=' in path:
-            raise RuntimeError('synthetic unavailable asset listing')
-        return await original(path,**kwargs)
-    async def forbidden(*args,**kwargs):
-        pytest.fail('Discovery failure must not prepare a runtime or resolve another graph')
-    monkeypatch.setattr(app_updates,'__version__','1.2.3')
-    monkeypatch.setattr(app_updates,'application_state',lambda:{})
-    monkeypatch.setattr(app_updates,'github_read',failed)
-    monkeypatch.setattr(app_updates,'process',forbidden)
-    monkeypatch.setattr(updates,'running_runtime',lambda:SimpleNamespace(manifest={'target':'windows-x86_64'}))
+async def test_application_check_reports_unavailable_anonymous_channel(anonymous_channel,monkeypatch):
+    from amplifier_web import app_updates, release_channels
+    def failed(url):
+        anonymous_channel.calls.append(url)
+        raise OSError('SECRET private transport details')
+    monkeypatch.setattr(release_channels,'_open',failed)
     result=await app_updates.check()
     assert result['status']=='check_failed' and 'consumerBundle' not in result
+    assert result['checkStage']=='release_metadata' and result['checkReason']=='unavailable'
+    assert 'latest' not in result and 'SECRET' not in json.dumps(result)
+    assert anonymous_channel.calls==[release_channels.CATALOG_URL]
 
 
 async def test_no_bridge_marker_preserves_pre_migration_latest_without_discovery(channel):
