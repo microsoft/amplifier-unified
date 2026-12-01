@@ -460,6 +460,22 @@ environment offline, and keeps the original installation for rollback. It
 never starts the app. A later Start is a separate explicit choice, not a retry
 or a consequence of recovering an uncertain operation.
 
+During Stop, Setup keeps its ordinary strict directory pins. Immediately before
+the authenticated maintenance or recovery child, the existing `EnableToolWrites`
+owner exchanges only the installation root's handle for a handle that shares
+read and write, never delete. It checks the same native directory identity and
+private ACL before closing the strict handle; there is no unpinned interval.
+This permits the Python transaction to rename `host` to its saved launcher name
+and replace the root's private receipts. The staged `new` payload, selection,
+archive, other directories and immutable files keep their pins. The root itself
+still cannot be renamed or replaced. Setup validates all retained pins after a
+successful child result, and disposes this storage context on success or failure;
+no later operation reuses its root write-sharing permission. A new context starts
+with the ordinary strict pins. The focused native directory-custody fixture
+checks the original refusal, the admitted sibling replacement and rollback,
+the remaining pins, and disposal inside disposable private scratch folders. It
+does not install, stop or start an app.
+
 The existing refresh journal holds Setup's exact source selection, task and
 pointer bytes; a missing pointer is recorded as `null`. The existing generation
 owner retires any saved selection before baseline replacement. Recovery restores

@@ -1,10 +1,12 @@
-"""CI-only native checks of setup extraction, folders, removal and stop messages.
+"""Native checks of setup extraction, folders, removal and stop messages.
 
 Compiles the actual setup sources with tests/windows/native_setup.Tests.cs on a
 Windows runner and runs that entry. It shows no setup window and installs
 nothing. An optional hash-bound original archive is only unpacked into a short
 owned temporary root and removed; none of its programs runs. The real setup
 file on a clean ordinary account is separate clean-room acceptance.
+The focused directory-custody mode uses only marked disposable scratch folders;
+it performs no account, task, registry, precheck, archive or window operation.
 """
 from __future__ import annotations
 
@@ -23,6 +25,75 @@ ROOT = Path(__file__).resolve().parents[2]
 RECEIPT_MARKER = b'{"schema":1,"purpose":"native-setup-receipt-handoff"}'
 ORIGINAL_RECEIPT = b'{"state":"original"}\n'
 ADOPTED_RECEIPT = b'{"state":"adopted"}\n'
+DIRECTORY_MARKER = b'{"schema":1,"purpose":"native-setup-directory-custody"}'
+DIRECTORY_ORIGINAL = b'synthetic previous host\n'
+DIRECTORY_NEW = b'synthetic new host\n'
+
+
+def directory_child(root, action):
+    """Exercise the actual rename while the native parent holds setup's pins."""
+    if sys.platform != "win32":
+        raise RuntimeError("The directory child requires native Windows.")
+    root = Path(root)
+    local = Path(os.environ["LOCALAPPDATA"]) / "Temp"
+    if (not root.is_absolute() or root.parent.parent != local
+            or not re.fullmatch(r"amplifier-setup-test-[0-9a-f]{8}", root.parent.name)
+            or not re.fullmatch(r"MaintenanceDirectory[A-Za-z]*", root.name)
+            or action not in {"roundtrip", "fail"}):
+        raise ValueError("Directory child accepts only its owned synthetic fixture.")
+    spec = importlib.util.spec_from_file_location("setup_fixture_windows_files", ROOT / "amplifier_web/windows_files.py")
+    files = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(files)
+    host, previous = root / "host", root / "launcher-synthetic"
+    with files.directory(root, owned_root=root, create=False) as owned:
+        if owned.read_private("directory-fixture.json", limit=256) != DIRECTORY_MARKER:
+            raise ValueError("Directory fixture marker differs.")
+        if owned.read_private("consumer-install.json", limit=256) != ORIGINAL_RECEIPT:
+            raise ValueError("Directory child refuses nonsynthetic receipt bytes.")
+        with files.directory(host, owned_root=root, create=False) as original:
+            if original.read_private("old.txt", limit=256) != DIRECTORY_ORIGINAL:
+                raise ValueError("Directory child refuses nonsynthetic host bytes.")
+        if set(path.name for path in host.iterdir()) != {"old.txt"} or os.path.lexists(previous):
+            raise ValueError("Directory fixture has unexpected host entries.")
+        renamed = {"ok": True}
+        try:
+            # This is the operation used by windows_launcher_refresh._move.
+            # No retry or alternate primitive can hide the original refusal.
+            os.rename(host, previous)
+        except OSError as error:
+            renamed = {"ok": False, "errorType": type(error).__name__,
+                       "winError": getattr(error, "winerror", None)}
+        replacements = []
+        installed = False
+        if renamed["ok"]:
+            try:
+                host.mkdir()
+                with (host / "new.txt").open("xb") as stream:
+                    stream.write(DIRECTORY_NEW)
+                installed = (host / "new.txt").read_bytes() == DIRECTORY_NEW
+                for content in (ADOPTED_RECEIPT, ORIGINAL_RECEIPT):
+                    owned.publish_private("consumer-install.json", content, replace=True)
+                    replacements.append({"ok": True})
+            finally:
+                # Only these exact synthetic names are part of this operation.
+                if host.is_dir():
+                    if (set(path.name for path in host.iterdir()) != {"new.txt"}
+                            or (host / "new.txt").read_bytes() != DIRECTORY_NEW):
+                        raise ValueError("Synthetic new host changed before rollback.")
+                    (host / "new.txt").unlink()
+                    host.rmdir()
+                os.rename(previous, host)
+        restored = ((host / "old.txt").read_bytes() == DIRECTORY_ORIGINAL
+                    and not os.path.lexists(previous)
+                    and owned.read_private("consumer-install.json", limit=256) == ORIGINAL_RECEIPT)
+    print(json.dumps({"rename": renamed, "receiptReplacements": replacements,
+                      "newHostInstalled": installed, "restored": restored}), flush=True)
+    if action == "fail":
+        if not renamed["ok"] or not restored:
+            raise RuntimeError("The synthetic failure requires completed replacement and rollback.")
+        print("synthetic maintenance child failure after rollback", file=sys.stderr, flush=True)
+        return 23
+    return 0
 
 
 def receipt_child(root, action):
@@ -100,7 +171,8 @@ def _digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def run(base, receipt, *, archive=None, archive_sha256=None, receipt_handoff=False):
+def run(base, receipt, *, archive=None, archive_sha256=None, receipt_handoff=False,
+        maintenance_directory_custody=False):
     report = {"schema": 1, "ok": False, "stage": "build", "setupFileQualified": False,
               "cleanAccountQualified": False}
     original = None
@@ -109,6 +181,8 @@ def run(base, receipt, *, archive=None, archive_sha256=None, receipt_handoff=Fal
         assert sys.platform == "win32"
         assert (archive is None) == (archive_sha256 is None), "Original archive requires its recorded SHA-256."
         assert not (receipt_handoff and archive is not None), "The focused receipt check does not unpack an archive."
+        assert not (maintenance_directory_custody and (receipt_handoff or archive is not None)), \
+            "The focused directory check runs only its synthetic directory cases."
         if archive is not None:
             report["stage"] = "verify original archive"
             path = Path(archive)
@@ -126,6 +200,8 @@ def run(base, receipt, *, archive=None, archive_sha256=None, receipt_handoff=Fal
                    "--receipt-fixture", str(Path(__file__).resolve())]
         if receipt_handoff:
             command.append("--receipt-handoff")
+        if maintenance_directory_custody:
+            command.append("--maintenance-directory-custody")
         if original is not None:
             command.extend(["--archive", str(original)])
         # The bounded metadata cases include 200002 ZIP entries. An optional
@@ -134,8 +210,18 @@ def run(base, receipt, *, archive=None, archive_sha256=None, receipt_handoff=Fal
         actual = json.loads(tested.stdout.strip().splitlines()[-1])
         report["native"] = actual
         assert tested.returncode == 0 and actual["ok"] is True, tested.stderr[-2000:]
-        assert actual["assertions"] >= (40 if receipt_handoff else 4250)
+        assert actual["assertions"] >= (25 if maintenance_directory_custody else 40 if receipt_handoff else 4250)
         assert actual["cleanup"] is True
+        if not receipt_handoff:
+            directory = actual["maintenanceDirectoryCustody"]
+            assert all(directory[name] is True for name in (
+                "originalSharingFailure", "replacementAndRollback", "otherPinsPreserved",
+                "childFailureRetained", "strictAfterReopen", "releasedAfterDispose"))
+            assert len(directory["nativeErrors"]) == 3 and all(code in (5, 32) for code in directory["nativeErrors"])
+        if maintenance_directory_custody:
+            assert not {"archive", "precheckStop", "signInTask", "receiptHandoff", "failureDiagnostics"} & actual.keys()
+            report.update(ok=True, stage="complete", scope="marked scratch directory custody only")
+            return 0
         assert actual["receiptHandoff"] == {
             "canonicalChild": True, "originalSharingFailure": True,
             "replacementAndRollback": True, "otherPinsPreserved": True,
@@ -189,6 +275,8 @@ def run(base, receipt, *, archive=None, archive_sha256=None, receipt_handoff=Fal
 def main():
     if len(sys.argv) == 4 and sys.argv[1] == "--receipt-child":
         return receipt_child(sys.argv[2], sys.argv[3])
+    if len(sys.argv) == 4 and sys.argv[1] == "--directory-child":
+        return directory_child(sys.argv[2], sys.argv[3])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--receipt", type=Path, required=True)
@@ -197,13 +285,18 @@ def main():
     parser.add_argument("--archive-sha256", help="Recorded SHA-256 required with --archive")
     parser.add_argument("--receipt-handoff", action="store_true",
                         help="Only receipt replacement and recovery logging; no archive or window checks")
+    parser.add_argument("--maintenance-directory-custody", action="store_true",
+                        help="Only marked scratch directory replacement; no account, task, registry, precheck, archive or window checks")
     args = parser.parse_args()
     if (args.archive is None) != (args.archive_sha256 is None):
         parser.error("--archive and --archive-sha256 must be supplied together")
     if args.receipt_handoff and args.archive is not None:
         parser.error("--receipt-handoff cannot be combined with --archive")
+    if args.maintenance_directory_custody and (args.receipt_handoff or args.archive is not None):
+        parser.error("--maintenance-directory-custody cannot be combined with --receipt-handoff or --archive")
     return run(args.root, args.receipt, archive=args.archive, archive_sha256=args.archive_sha256,
-               receipt_handoff=args.receipt_handoff)
+               receipt_handoff=args.receipt_handoff,
+               maintenance_directory_custody=args.maintenance_directory_custody)
 
 
 if __name__ == "__main__":

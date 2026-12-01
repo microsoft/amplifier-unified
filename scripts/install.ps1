@@ -357,9 +357,10 @@ namespace UnifiedBootstrap {
             CreateDirectory(path); // Only this context's prior creations can be reused.
         }
         public void EnableToolWrites(string path) {
-            // uv publishes by absolute-target rename: the destination directory
-            // must share WRITE, but never DELETE. Only private directories held
-            // by this exact context may opt in; ancestors/files stay strict.
+            // Tools and packaged maintenance publish by absolute-target rename:
+            // the destination directory must share WRITE, but never DELETE.
+            // Only private directories held by this exact context may opt in;
+            // ancestors/files stay strict, until this context releases its pins.
             path = Address(path);
             if(disposed) throw new ObjectDisposedException("InstallStorage");
             if(replacementUnconfirmed)
