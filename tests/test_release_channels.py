@@ -52,7 +52,8 @@ def test_moving_recipe_or_conflicting_identity_is_not_a_selection():
         channels.compare(recipe("1.2.4"), version="1.2.3", installed_recipe=recipe())
 
 
-@pytest.mark.parametrize("raw", [b'{"kind":1,"kind":2}', b'{"number":NaN}', b" " * (channels.MAX_METADATA + 1)])
+@pytest.mark.parametrize("raw", [b'{"kind":1,"kind":2}', b'{"number":NaN}', b" " * (channels.MAX_METADATA + 1)],
+                         ids=["duplicate-key", "nonfinite-number", "oversized-metadata"])
 def test_metadata_ambiguity_refused(raw):
     with pytest.raises(ValueError):
         channels.decode(raw)
