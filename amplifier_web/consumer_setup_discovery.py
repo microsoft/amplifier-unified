@@ -351,7 +351,10 @@ def _discover(destination, *, reserved=False):
     binding = paths["home"] / installation.BINDING
     records = {}
     if os.path.lexists(binding):
-        value = installation.record(paths["home"])
+        # External Setup must be able to replace corrupt program bytes without
+        # importing them. The private binding/launcher still proves this owner;
+        # only ordinary launch/readiness requires the old bootstrap metadata.
+        value = installation.record(paths["home"], repair=True)
         root = _directory(value["root"])
         if not value["target"].startswith("darwin-" if sys.platform == "darwin" else "linux-"):
             raise ValueError("The existing installation belongs to a different operating system.")
@@ -362,7 +365,7 @@ def _discover(destination, *, reserved=False):
                 workspace=paths["workspace"], ownership=paths["ownership"]):
             raise ValueError("The existing service differs from its completed installation.")
         bootstrap = _directory(value["bootstrap"])
-        owner = {"identity": generations.bootstrap_identity(bootstrap)}
+        owner = {"identity": value["installation"]}
         records = {"binding": _hash(_read(binding)), "record": _hash(_read(root / installation.RECORD))}
         kind, message = "consumer", "Amplifier is already installed. Keep using this installation."
     else:
@@ -382,10 +385,11 @@ def _discover(destination, *, reserved=False):
     pointer = paths["home"] / "updates/application-active.json"
     pointer_digest = None
     if os.path.lexists(pointer):
-        pointer_digest = _hash(_read(pointer))
-        selected = generations.active(paths["home"])
-        if selected is None or selected.get("bootstrap") != owner["identity"]:
-            raise ValueError("The selected app belongs to a different launcher.")
+        pointer_digest = _hash(installation._pointer_bytes(paths["home"]) if kind == "consumer" else _read(pointer))
+        if kind != "consumer":
+            selected = generations.active(paths["home"])
+            if selected is None or selected.get("bootstrap") != owner["identity"]:
+                raise ValueError("The selected app belongs to a different launcher.")
     from .consumer_ownership import inspect as ownership_directory
     _, ownership = ownership_directory(paths["ownership"])
     identity = {**common, "kind": kind, "root": str(root), "paths": {k: str(v) for k, v in paths.items()},

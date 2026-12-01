@@ -381,67 +381,6 @@ async def reconcile(manager, args, request_id):
             return copy.deepcopy(state[RESULTS][request_id])
 
 
-async def recovery_context(manager, *, expected=None):
-    """Revalidate the completed manual install only as an old app recovery target.
-
-    This does not grant optional-feature archive eligibility or create a restart
-    receipt. The next normal update still owns candidate/drain/Stop admission.
-    """
-    result = copy.deepcopy(manager.service.state['updates'].get('manualHandoff') or {})
-    if sys.platform != 'win32' or result.get('phase') != PHASE or result.get('status') != 'succeeded':
-        return None
-    proof = await _offloop(_proof, manager, result)
-    binding = await _offloop(_native_binding, manager)
-    previous = proof['binding']
-    _require(all(result.get(key) == previous[key] for key in ('version', 'revision')))
-    if binding != previous:
-        from .app_updates import version_tuple
-        _require(all(binding[key] == previous[key] for key in ('ownerSid', 'dataIdentity', 'extras')))
-        _require(binding['directories'][0] == previous['directories'][0])
-        current_version, old_version = version_tuple(binding['version']), version_tuple(previous['version'])
-        _require(current_version and old_version and current_version >= old_version)
-        if current_version == old_version:
-            _require(binding['revision'] == previous['revision'])
-    if expected is not None:
-        # Promotion has changed the launch pointer, not this still-serving
-        # installation. Revalidate its captured proof without rediscovering the
-        # candidate as our current target or fetching another release.
-        _require(isinstance(expected, dict) and set(expected) == {'artifact', 'app', 'proof', 'receipt'}
-                 and isinstance(expected.get('proof'), dict)
-                 and {'binding', 'artifact', 'payload', 'tlsPin'} <= expected['proof'].keys())
-        _require(result == expected['receipt'] and binding == expected['proof']['binding'])
-        _require(expected['artifact'] == expected['proof']['artifact'])
-        current = copy.deepcopy(expected['proof'])
-        _require(await _offloop(_payload, current) == current['payload'])
-        _require(await _health(manager, binding) == current['tlsPin'] == proof['tlsPin'])
-        proof = current
-    elif binding != previous:
-        # A normal side-by-side repair changes the package/prefix, not ownership
-        # of this physical data directory. Authenticate the NEW package; never
-        # relabel or rewrite the original manual receipt as proof of its bytes.
-        from .app_updates import installed_target
-        target = await installed_target()
-        _require(Path(target[2]).parent.parent == Path(sys.prefix)
-                 and target[3]['installation'] == str(Path(sys.prefix)))
-        artifact = await _published_artifact(manager, binding)
-        current = await _verify_installation(manager, binding, target,
-            {'binding': binding, 'artifact': artifact})
-        _require(current['tlsPin'] == proof['tlsPin'])
-        proof = current
-    else:
-        _require(await _offloop(_payload, proof) == proof['payload'])
-    _require(await _offloop(_native_binding, manager) == binding)
-    await _offloop(_proof, manager, result)  # The immutable anchor still has its recorded digest.
-    _require(manager.service.state['updates'].get('manualHandoff') == result)
-    from .app_component_graph import validate_graph
-    artifact = proof['artifact']
-    app = {'name': 'amplifier-unified', 'url': 'https://github.com/microsoft/amplifier-unified',
-           'version': binding['version'], 'revision': binding['revision'],
-           'delivery': {key: artifact[key] for key in ('url', 'sha256')}}
-    return {'artifact': copy.deepcopy(artifact), 'app': validate_graph([app])[0],
-            'proof': copy.deepcopy(proof), 'receipt': result}
-
-
 def continuing(manager):
     state = manager.service.state['updates']
     sequence = state.get('sequence') or {}
@@ -477,11 +416,14 @@ def _proof(manager, result):
 
 
 async def verify_current(manager, *, full=False):
-    """Reverify current identity even after its sequence completed; no intent."""
+    """Reverify this same repaired installation, never a historical version."""
     state = manager.service.state['updates']
     if (state.get('manualHandoff') or {}).get('phase') != PHASE:
         return False
     result = copy.deepcopy(manager.service.state['updates']['manualHandoff'])
+    if any(result.get(key) != manager.running_identity.get(key) for key in ('version', 'revision')):
+        manager._manual_handoff_verified = None
+        return False
     sequence = copy.deepcopy(manager.service.state['updates'].get('sequence'))
     intent = manager.service.state['updates'].get('intentRevision', 0)
     proof = await asyncio.to_thread(_proof, manager, result)

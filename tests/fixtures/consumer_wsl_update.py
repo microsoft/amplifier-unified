@@ -83,6 +83,17 @@ def baseline(folder, candidate=None):
     return result
 
 
+def installer(folder, receipt):
+    name = receipt.get("installer")
+    if (receipt.get("kind") != "linux-user-installer" or receipt.get("target") != TARGET
+            or not isinstance(name, str) or Path(name).name != name or not name.endswith(".run")):
+        raise ValueError("Select the original Linux installer for repair qualification")
+    path = Path(folder) / "linux-setup" / name
+    if path.is_symlink() or sha(path) != receipt.get("sha256"):
+        raise ValueError("The original repair installer changed")
+    return path
+
+
 def acquire(output, selection):
     # gh owns authentication. No credential enters an argument or saved proof.
     selected(selection)
@@ -124,6 +135,7 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
     newer = payload(artifact, source=receipt["revision"])
     if any(newer[key] != receipt["delivery"][key] for key in ("sha256", "manifestSha256")):
         raise ValueError("The installer and selected update payload differ")
+    selected_installer = installer(artifact, receipt)
     if (resource.get("home") != home or resource.get("kind") != "owned-consumer-installation-trial"
             or not isinstance(resource.get("uid"), int) or resource["uid"] < 20000
             or not re.fullmatch(r"[a-f0-9]{32}", resource.get("taskId", ""))):
@@ -131,6 +143,7 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
     fixtures = Path(__file__).parent
     destination = home + "/sealed-update"
     copies = {"baseline.zip": Path(older["archive"]), "candidate.zip": Path(newer["archive"]),
+              "installer.run": selected_installer,
               "consumer_installed_lifecycle.py": fixtures / "consumer_installed_lifecycle.py",
               "consumer_wsl_service_update.py": fixtures / "consumer_wsl_service_update.py",
               "consumer_script_migration.py": fixtures / "consumer_script_migration.py",
@@ -145,10 +158,14 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
     # The installed old updater and both exact payloads run offline. Only the
     # source of the selected download and readiness failure are fixture inputs.
     code = ("import sys; sys.path.insert(0,sys.argv[1]); import consumer_bundles as b; "
-            "b.stage_archive(sys.argv[1]+'/baseline.zip',sys.argv[1]+'/seed',"
+            "b.stage_archive(sys.argv[1]+'/'+sys.argv[4],sys.argv[1]+'/'+sys.argv[5],"
             "expected_archive_sha256=sys.argv[2],expected_sha256=sys.argv[3],target='linux-x86_64')")
     linux(["runuser", "--user", user, "--", "python3", "-B", "-c", code, destination,
-           older["sha256"], older["manifestSha256"]], "update-stage-old-interpreter", timeout=240)
+           older["sha256"], older["manifestSha256"], "baseline.zip", "seed"], "update-stage-old-interpreter", timeout=240)
+    # The observer must not execute from B or name B's program path in argv:
+    # either would correctly protect B from the cleanup being qualified.
+    linux(["runuser", "--user", user, "--", "python3", "-B", "-c", code, destination,
+           newer["sha256"], newer["manifestSha256"], "candidate.zip", "controller"], "update-stage-external-controller", timeout=240)
     original_namespace = decoded(linux(["readlink", "/proc/self/ns/net"], "update-original-network-namespace").stdout)
     if not re.fullmatch(r"net:\[[0-9]+\]", original_namespace):
         raise ValueError("The owning fixture could not observe its original network namespace")
@@ -198,9 +215,10 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
             "AMPLIFIER_WEB_HOME=" + staged["root"] + "/app",
             "AMPLIFIER_HOME=" + staged["root"] + "/shared",
             "AMPLIFIER_SESSION_STATE_HOME=" + staged["root"] + "/ownership",
-            staged["python"], "-B", "-I", destination + "/consumer_wsl_service_update.py",
+            destination + "/controller/python/bin/python3.13", "-B", "-I", destination + "/consumer_wsl_service_update.py",
             "--resource", home + "/migration-resource.json", "--stage", destination + "/result/service-update-stage.json",
-            "--output", destination + "/result/service-update"], "sealed-service-update", timeout=600)
+            "--installer", destination + "/installer.run", "--installer-sha256", receipt["sha256"],
+            "--output", destination + "/result/service-update"], "sealed-service-update", timeout=1200)
     finally:
         saved = linux(["cat", service_result], "sealed-service-update-result", check=False)
         if saved.returncode == 0:
@@ -208,6 +226,8 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
             (Path(output) / "sealed-service-update-result.json").write_text(json.dumps(observed, indent=2) + "\n")
     if (not isinstance(observed, dict) or observed.get("ok") is not True or observed.get("source") != newer["revision"]
             or observed.get("before") != observed.get("after")
+            or observed.get("stableSettlement", {}).get("ok") is not True
+            or observed.get("repair", {}).get("ok") is not True
             or observed.get("cleanup") != {"ownedServiceStopped": True, "unitAbsent": True}):
         raise RuntimeError("The original service update did not finish and preserve its saved state")
     result["successfulServiceUpdate"] = observed

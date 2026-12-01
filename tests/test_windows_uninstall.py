@@ -3304,10 +3304,16 @@ def test_setup_creates_no_top_level_name_that_uninstall_does_not_know():
     # Every way in which setup builds a name directly in the folder. A new way fails here.
     assert forms == {"Started", "Complete", "SourceStore", "Journal", "name", 'name+".zip"', 'name+".lnk"',
                      'name+".stderr.txt"', 'name+".stdout.txt"', 'name+".failure.json"', "relative", "pair.Substring(split+1",
-                     '"upgrade-"+attempt+".log"', 'Directory.Exists(Path.Combine(root'}
-    assert plan.sort(["upgrade-" + "a" * 32 + ".log",
-                      "upgrade-" + "a" * 32 + "-child-1.stderr.txt",
-                      "upgrade-" + "a" * 32 + "-child-1.stdout.txt"], packaged=True)["foreign"] == []
+                     '"upgrade-"+attempt+".log"', '"upgrade-"+attempt+"-previous.json"',
+                     'Directory.Exists(Path.Combine(root'}
+    upgrade = ["upgrade-" + "a" * 32 + ".log", "upgrade-" + "a" * 32 + "-previous.json",
+               "upgrade-" + "a" * 32 + "-child-1.stderr.txt",
+               "upgrade-" + "a" * 32 + "-child-1.stdout.txt"]
+    assert plan.sort(upgrade, packaged=True)["program"] == upgrade
+    assert plan.sort(upgrade)["foreign"] == upgrade
+    foreign = ["upgrade-" + "A" * 32 + "-previous.json", "upgrade-" + "a" * 31 + "-previous.json",
+               "upgrade-" + "a" * 32 + "-previous.json.bak", "upgrade-previous.json"]
+    assert plan.sort(foreign, packaged=True)["foreign"] == foreign
     # Setup builds the journal's name in two places, and it never writes or deletes the journal. The
     # first reads that file: the look that chooses the text for a folder with no launcher program
     # (`Emptied`). In the same look it builds each of uninstall's data names, to look at it. The second

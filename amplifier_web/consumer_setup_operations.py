@@ -6,11 +6,15 @@ command never repeats it, starts a host, or replaces an uncertain registration.
 from __future__ import annotations
 
 import hashlib
+import asyncio
+import copy
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import sys
+import time
 import uuid
 
 from filelock import FileLock
@@ -74,19 +78,225 @@ def _result(saved, *, status=None, message=None, **extra):
                if key in saved}, **extra}
 
 
+def _finished(saved):
+    return saved.get("phase") in {"ready", "installed", "rolled-back"} or (
+        saved.get("kind") == "consumer" and saved.get("phase") == "failed" and not saved.get("repair"))
+
+
+async def _settled_thread(function, *args, **kwargs):
+    """A cancelled maintenance owner waits for its filesystem work to end."""
+    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                break
+        # Retrieve any worker exception while preserving the caller's cancellation.
+        if not task.cancelled():
+            task.exception()
+        raise
+
+
+def owns_settlement_restart(current, expected):
+    """The existing restart owner may change only its request acknowledgement."""
+    from .app_replacement import qualified
+    if not isinstance(current, dict) or not isinstance(expected, dict) or not qualified(expected):
+        return False
+    actual = dict(current)
+    status = actual.pop("requestStatus", None)
+    return status in {None, "requesting", "accepted", "rejected", "uncertain"} and actual == expected
+
+
+class _SettlementDeferred(ValueError):
+    """A known pre-effect wait can use the same prepared operation later."""
+
+
+async def settle_running(manager):
+    """After acknowledged B boot, settle its program into the unused stable slot.
+
+    This is ordinary update maintenance, not an external repair permission.
+    Preparation copies the verified current payload. Final admission keeps the
+    existing runtime/update locks, records the ordinary restart fence, and uses
+    the same Setup journal and byte swap as stopped external repair.
+    """
+    from . import application_generations as generations, update_retention as retention
+    from .runtime_environment_retention import references_unchanged
+    from . import app_updates
+    if (sys.platform not in {"linux", "darwin"} or not os.path.lexists(manager.home / installation.BINDING)
+            or not os.path.lexists(manager.home / "updates/application-active.json")
+            or retention.maintenance_blocked(manager) or manager.blockers()):
+        return False
+    identity = dict(manager.running_identity)
+    result = manager.service.state["updates"].get("applicationResult") or {}
+    if (result.get("phase") != "restart-ack"
+            or any(result.get(key) != identity.get(key) for key in ("version", "revision"))):
+        return False
+    admitted, saved, root = False, None, None
+    try:
+        original, selected, _, _ = await _settled_thread(installation.running_selection, manager.home, identity)
+        root = Path(original["root"])
+        prior = installation._read(root / RECORD) if os.path.lexists(root / RECORD) else None
+        waiting = bool(prior and prior.get("phase") == "waiting" and not (prior.get("repair") or {}).get("expectedRestart")
+                       and (prior.get("settlement") or {}).get("generation") == selected["generation"])
+        if prior and not waiting and (not _finished(prior) or (prior.get("settlement") or {}).get("generation") == selected["generation"]):
+            return False
+        workspaces = retention.workspace_paths(manager)
+        query = {"home": str(manager.home), "workspaces": workspaces,
+                 "paths": [str(root / "bootstrap")]}
+        references = await retention._probe("application-references", query, timeout=45)
+        if references["protected"]:
+            return False
+        with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
+            current = installation._read(root / RECORD) if os.path.lexists(root / RECORD) else None
+            if current != prior:
+                return False
+            saved = {"schemaVersion": 1, "id": prior["id"] if waiting else uuid.uuid4().hex, "root": str(root),
+                     "kind": "consumer", "phase": "preparing", "startup": True,
+                     "home": str(manager.home), "launcher": original["launcher"],
+                     "version": identity["version"], "revision": identity["revision"],
+                     "settlement": {"generation": selected["generation"], "sourceInstanceId": identity["instanceId"]}}
+            folder = installation.repair_folder(root, saved["id"])
+            if not waiting:
+                folder.mkdir(mode=0o700)
+            if prior and not waiting:
+                installation._write(folder / "previous-operation.json", prior)
+            _save(root, saved)
+            repair, captured, admission = await _settled_thread(installation.prepare_settlement, manager.home, saved["id"], identity)
+            if captured != selected:
+                raise ValueError("The selected application changed during preparation.")
+            saved.update(phase="prepared", repair=repair, network=repair["network"])
+            _save(root, saved)
+            async with manager.service.runtime_lifecycle():
+                async with manager.lock:
+                    if retention.maintenance_blocked(manager, owned_lock=True) or manager.blockers():
+                        raise _SettlementDeferred("Work or another update started during preparation.")
+                    processes = await retention._probe("application-processes", {"paths": query["paths"]}, timeout=15)
+                    if processes or not references_unchanged(references) or retention.workspace_paths(manager) != workspaces:
+                        raise _SettlementDeferred("The old program is still referenced; its files were kept.")
+                    if not references_unchanged(admission):
+                        raise _SettlementDeferred("Retained work changed; the update will finish when it is idle.")
+                    installation.settlement_unchanged(root, repair, selected, identity)
+                    graph = repair["replacement"]["componentGraph"]
+                    marker = {"version": identity["version"], "revision": identity["revision"],
+                        "attemptId": saved["id"], "sourceInstanceId": identity["instanceId"], "requestedAt": time.time(),
+                        "qualification": {"app": next(row for row in graph if row["name"] == "amplifier-unified"),
+                            "extras": repair["replacement"]["extras"], "consumerBundle": repair["replacement"]["delivery"],
+                            "dependencyDigest": app_updates.components.digest([row for row in graph if row["name"] != "amplifier-unified"])}}
+                    with FileLock(root / ".consumer-install.lock", timeout=0, mode=0o600):
+                        async with manager.service.lock:
+                            if (retention.maintenance_blocked(manager, owned_lock=True) or manager.blockers()
+                                    or manager.running_identity != identity or not references_unchanged(references)
+                                    or not references_unchanged(admission)
+                                    or generations.binding_bytes(manager.home) != bytes.fromhex(repair["pointerBytes"])):
+                                raise _SettlementDeferred("The installation changed before restart admission.")
+                            repair["expectedRestart"] = copy.deepcopy(marker)
+                            saved.update(phase="activating", message="Finishing the application update.")
+                            _save(root, saved)
+                            manager.diagnostics.begin("application", identity["revision"], saved["id"],
+                                application_extras=marker["qualification"]["extras"])
+                            # Synchronous publication under the ordinary service lock:
+                            # no work can enter between the final gate and its fence.
+                            manager.service.state["updates"].update(phase="activating", pendingRestart=marker,
+                                error=None, detail="Finishing the application update, then restarting Amplifier.")
+                            admitted = True
+                            manager._derive_state()
+                            manager.service._publish_changes(globals={"updates"})
+                        await _settled_thread(installation._replace_payload, root, saved["id"], repair, manager.home)
+                        await app_updates.request_managed_restart(manager)
+        return True
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, TimeoutError, asyncio.CancelledError) as error:
+        if saved is not None:
+            saved.update(phase="unknown" if admitted else "waiting" if isinstance(error, _SettlementDeferred) else "failed",
+                         message=str(error) or "Maintenance was interrupted; no operation will be replayed.")
+            _save(root, saved)
+        if isinstance(error, asyncio.CancelledError):
+            raise
+        return admitted
+
+
+async def acknowledge_settlement(manager, health, target):
+    """Persist stable-B completion only at the ordinary authenticated restart ack.
+
+    True also means this is an unrelated ordinary restart. A matching unfinished
+    settlement must prove its stable bytes and exact successor before admission.
+    """
+    from . import application_generations as generations, deployment_service as services
+    from .auth import data_identity
+    if sys.platform not in {"linux", "darwin"} or not os.path.lexists(manager.home / installation.BINDING):
+        return True
+    try:
+        current = installation.record(manager.home)
+        root = Path(current["root"])
+        if not os.path.lexists(root / RECORD):
+            return True
+        saved = installation._read(root / RECORD)
+        if not saved.get("settlement") or saved.get("id") != target.get("attemptId"):
+            return True
+        repair = saved["repair"]
+        if (saved["phase"] not in {"activating", "unknown", "ready"}
+                or not owns_settlement_restart(target, repair.get("expectedRestart"))
+                or current != repair["replacement"] or Path(sys.prefix).resolve() != Path(current["bootstrap"])
+                or not Path(installation.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+                or generations.binding_bytes(manager.home) is not None
+                or health.get("ok") is not True or health.get("app") != "amplifier-unified"
+                or health.get("dataIdentity") != data_identity(manager.home)
+                or any(health.get(key) != manager.running_identity.get(key) for key in ("version", "revision", "instanceId"))
+                or any(current[key] != target.get(key) for key in ("version", "revision"))
+                or target.get("sourceInstanceId") == manager.running_identity.get("instanceId")
+                or not services.current_process_is_unit_managed(manager.home)):
+            return False
+        await _settled_thread(installation.baseline_runtime, manager.home)
+        path, registration = services.registration(manager.home)
+        if str(path) != repair["servicePath"] or hashlib.sha256(registration).hexdigest() != repair["serviceSha256"]:
+            return False
+        with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
+            if (installation._read(root / RECORD) != saved or installation.record(manager.home) != current
+                    or generations.binding_bytes(manager.home) is not None
+                    or not owns_settlement_restart(manager.service.state["updates"].get("pendingRestart"), repair["expectedRestart"])
+                    or any(health.get(key) != manager.running_identity.get(key) for key in ("version", "revision", "instanceId"))):
+                return False
+            saved.update(phase="ready", message="Amplifier is ready.",
+                service={"requested": True, "registered": True, "ready": True, "health": copy.deepcopy(health)})
+            _save(root, saved)
+        return True
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, TimeoutError):
+        return False
+
+
 async def discover(destination):
     from . import consumer_setup_discovery as discovery
     root = installation._root(destination)
     if os.path.lexists(root / RECORD):
         saved = installation._read(root / RECORD)
-        return await observe({"id": saved.get("id"), "root": str(root)})
+        if not _finished(saved):
+            return await observe({"id": saved.get("id"), "root": str(root)})
     found = discovery.discover(root)
     if found.get("kind") == "consumer":
-        from .consumer_setup import _observe
+        current_root = installation._root(found["root"])
+        if os.path.lexists(current_root / RECORD):
+            saved = installation._read(current_root / RECORD)
+            if not _finished(saved):
+                return await observe({"id": saved.get("id"), "root": str(current_root)})
+        found["canRepair"] = True
+        # Discovery runs in the separately verified installer. Do not execute
+        # the old launcher merely to decide whether its program needs repair.
+        from . import installation_health, deployment_service as services
+        from .consumer_network import existing_network
         try:
-            current = await _observe(found["launcher"])
-            found.update({k: current[k] for k in ("home", "launcher", "service", "network", "version", "revision")})
-            found["status"] = "ready" if current["ok"] else "installed"
+            value = installation.record(Path(found["home"]), repair=True)
+            expected = installation_health.started_identity(Path(found["home"]),
+                {key: value[key] for key in ("version", "revision")})
+            health = await installation_health.status(Path(found["home"]), expected=expected)
+            registered = services.managed(Path(found["home"]))
+            ready = registered is True and health.get("ok") is True
+            found.update(**expected, network=existing_network(Path(found["home"])),
+                         service={**found["service"], "registered": registered, "ready": ready, "health": health})
+            found["status"] = "ready" if ready else "installed"
         except (OSError, ValueError, RuntimeError, TimeoutError):
             found["status"] = "installed"
     return found
@@ -107,14 +317,45 @@ async def prepare(value):
     fingerprint = _fingerprint(value)
     if os.path.lexists(root / RECORD):
         previous = installation._read(root / RECORD)
-        if previous.get("requestSha256") != fingerprint:
+        if previous.get("requestSha256") == fingerprint and not _finished(previous):
+            return await observe({"id": previous.get("id"), "root": str(root)})
+        if not _finished(previous):
             raise ValueError("Another setup operation is saved here. Check its progress first.")
-        return await observe({"id": previous.get("id"), "root": str(root)})
     found = discovery.discover(root)
-    if found.get("kind") not in {"fresh", "script"}:
+    if found.get("kind") not in {"fresh", "script", "consumer"}:
         raise ValueError(found.get("message") or "Use this installation's normal updater.")
     if found.get("selection") != value["selection"]:
         raise ValueError("The installation changed. Check it again before continuing.")
+    if found["kind"] == "consumer":
+        if "port" in value or value.get("makeSharedPrivate"):
+            raise ValueError("Repair keeps the existing address and folder permissions.")
+        root = installation._root(found["root"])
+        with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
+            discovery.resolve(value["selection"], payload["destination"])
+            prior = installation._read(root / RECORD) if os.path.lexists(root / RECORD) else None
+            if prior and not _finished(prior):
+                raise ValueError("An earlier setup operation needs observation or recovery first.")
+            # The original operation remains finite rollback evidence, never
+            # another live operation or an instruction to replay old effects.
+            saved = {"schemaVersion": 1, "id": uuid.uuid4().hex, "root": str(root),
+                     "requestSha256": fingerprint, "kind": "consumer", "phase": "preparing",
+                     "startup": value.get("startup", found.get("service", {}).get("state") == "running"),
+                     "version": payload["version"], "revision": payload["revision"],
+                     "home": found["home"], "launcher": found["launcher"]}
+            folder = installation.repair_folder(root, saved["id"])
+            folder.mkdir(mode=0o700)
+            if prior:
+                installation._write(folder / "previous-operation.json", prior)
+            _save(root, saved)
+            try:
+                repair = await installation.prepare_repair(payload["archive"], root, saved["id"],
+                    **{key: payload[key] for key in ("delivery", "revision", "version", "target")})
+                saved.update(phase="prepared", repair=repair, network=repair["network"],
+                             message="Ready to replace Amplifier's program files and keep your chats.")
+            except Exception as error:
+                saved.update(phase="failed", message=str(error))
+            _save(root, saved)
+        return _result(saved)
     privacy = found.get("sharedFolderPrivacy")
     if privacy and value.get("makeSharedPrivate") is not True:
         raise ValueError("Confirm making this Amplifier folder private before continuing. Its files were kept.")
@@ -181,7 +422,7 @@ async def activate(operation):
         root, saved = _handle(operation)
         if saved["phase"] not in {"prepared", "waiting"}:
             return await observe(operation)
-        if saved["kind"] == "script":
+        if saved["kind"] in {"script", "consumer"}:
             state = installation_health.service_state(Path(saved["home"]))
             if state == "running":
                 # This explicit Update action can pause the selected idle host
@@ -190,7 +431,10 @@ async def activate(operation):
                 saved.update(phase="stopping", message="Pausing Amplifier to finish the update.")
                 _save(root, saved)
                 try:
-                    await adoption.pause_existing(root)
+                    if saved["kind"] == "consumer":
+                        await installation.pause_repair(root, saved["repair"], save=lambda: _save(root, saved))
+                    else:
+                        await adoption.pause_existing(root)
                 except adoption.PauseRefused as error:
                     saved.update(phase="waiting", message=str(error))
                     _save(root, saved)
@@ -206,7 +450,11 @@ async def activate(operation):
         saved.update(phase="activating", message="Finishing Amplifier setup.")
         _save(root, saved)
         try:
-            if saved["kind"] == "script":
+            if saved["kind"] == "consumer":
+                installation.replace_prepared(root, saved["id"], saved["repair"])
+                service = (await _start(saved["launcher"]) if saved["startup"] else
+                           {"requested": False, "registered": True, "ready": False})
+            elif saved["kind"] == "script":
                 outcome = await adoption.activate_existing(root, startup=saved["startup"])
                 service = {"requested": saved["startup"], "registered": True,
                            "ready": outcome["ready"], "health": outcome["health"]}
@@ -258,9 +506,14 @@ def rollback(operation):
     root, saved = _handle(operation)
     with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
         root, saved = _handle(operation)
-        if saved["kind"] != "script":
+        if saved["kind"] == "consumer":
+            if not saved.get("repair"):
+                raise ValueError("Repair did not replace any program files. Keep its preparation evidence.")
+            result = installation.restore_repair(root, saved["id"], saved["repair"])
+        elif saved["kind"] == "script":
+            result = adoption.rollback_existing(root)
+        else:
             raise ValueError("A new installation has no earlier installation to restore.")
-        result = adoption.rollback_existing(root)
         saved.update(phase="rolled-back", message=result["message"])
         _save(root, saved)
     return _result(saved, serviceStarted=False, historyRestored=False)

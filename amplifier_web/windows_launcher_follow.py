@@ -171,7 +171,6 @@ def _facts(manager, follow):
     """Read the facts that one host run cannot change; Scheduler may not be listening yet."""
     from . import windows_service, windows_task_runtime as runtime
     from . import application_generations as generations, windows_launcher_refresh as refresh
-    from .windows_launcher_files import differs
     from .app_updates import version_tuple
     spec = windows_service.update_owner(manager.home)
     if spec is None:
@@ -193,7 +192,9 @@ def _facts(manager, follow):
         'app': app, 'python': str(generations.executable(target).with_name('pythonw.exe')
                                  if validated.get('consumerBundle') else Path(target['prefix']) / 'Scripts/pythonw.exe'),
         'root': refresh._consumer(manager.home, prefix), 'confirmed': None,
-        'behind': bool(left and right and right > left and differs(prefix, target['prefix'])['differs'])}
+        # Every exact qualified selection settles, including same-version
+        # feature/dependency replacements whose app metadata did not change.
+        'behind': bool(left and right and right >= left)}
 
 
 def _confirmed(manager, follow):

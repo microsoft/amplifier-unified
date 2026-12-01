@@ -23,7 +23,10 @@ discovery and rejects a changed witness. Windows uses its native Task Scheduler,
 private-file and process-identity owners in `windows_consumer_adoption`.
 
 The outcomes are fresh, script, consumer or blocked. A completed consumer
-installation uses its existing updater. Ambiguous/custom registrations, foreign
+installation uses its existing updater for routine updates. An explicit external
+repair may instead select the same or a newer supplied package, independently of
+that updater. Discovery validates the private installation binding, saved identity
+and canonical launcher without trusting damaged old package bytes. Ambiguous/custom registrations, foreign
 roots, changed launchers and unavailable service managers remain visible refusals.
 Neither a plausible folder name nor an executable found on Setup's PATH proves
 ownership. Discovery alone never claims a healthy server or starts one.
@@ -126,6 +129,58 @@ and bounded private rollback evidence. It starts no host. Activation rechecks
 saved work/configuration and original service identity, acquires the existing
 repair/native writer/pointer locks, and replaces only the software binding and
 service registration. An uncertain manager result is observed, never repeated.
+
+For a completed POSIX consumer installation, explicit preparation may replace a
+finished prior Setup operation. The same operation record owns a private repair
+folder containing the staged program, the original installation record and raw
+application-selection bytes. The new package is independently verified and its
+retained worker compatibility is qualified before the normal service pause.
+Under the stopped host's repair and native conversation leases, replacement
+moves only `bootstrap`, updates the installation record and retires the exact
+old application pointer. The stable launcher, service registration and all data
+roots remain unchanged. Corrupt old package bytes and pointer JSON may be kept
+as inert restoration data; they are never treated as proof of a usable version.
+Rollback restores only those exact software bindings, with the service stopped,
+and refuses changed work, service identity or a newer pointer. Linux/WSL expose
+this explicit path as `--repair`, and uncertain setup restoration as
+`--restore-previous`. A native Mac client must offer the same existing
+discover/prepare/activate/observe/rollback actions before claiming this UX.
+
+After a full POSIX installation's application update has booted and received its normal authenticated
+restart acknowledgement, ordinary maintenance settles that running copy into the
+stable program folder. It first verifies the current managed service, selected
+payload and package graph, checks that no process or configuration still refers
+to the old stable program, and prepares a private copy of the running payload.
+This temporarily needs one extra program copy and a second managed restart; it
+does not download or install another dependency graph. The existing Setup
+operation record owns the copy and the previous stable program. There is no
+additional service, timer, launcher or operation database.
+
+Preparation and the saved-work scan run outside runtime admission. Final admission
+holds the runtime lifecycle owner followed by the update manager, rechecks file
+witnesses and current intent, and saves the ordinary same-version restart marker
+before replacing program files. The shared swap verifies the new stable payload
+before retiring the exact application pointer. Only the authenticated successor
+running from that stable payload makes the Setup operation ready. Normal retention
+can then remove the unused copies after its independent reference checks. Work
+that starts before admission defers the same prepared operation; an interrupted
+replacement or restart is never automatically repeated. Explicit stopped recovery
+restores only its exact software bindings and clears only its own restart intent,
+keeping the earlier failure and all chats, Stop state, queues and settings.
+
+Older POSIX script installations use the same post-acknowledgement maintenance
+cadence but keep their uv installation owner. Their environments contain paths
+that cannot be relocated. Maintenance reinstalls the exact current official
+wheel and qualified component graph at the stable uv location, leaving the
+running candidate untouched. This can download dependencies, as ordinary script
+updates do. The existing replacement and restart records carry the stable prefix
+and installation digest; readiness requires that exact stable installation with
+no active candidate selector. The earlier version stays available until the
+candidate's initial healthy start, and obsolete copies are removed only after
+stable readiness and the final reference checks. An uncertain stable replacement
+remains fenced for explicit recovery through `reset`, never silently replayed.
+Older VCS-only candidates without an official artifact wait for an ordinary
+official application update; their historical receipts are not relabeled.
 
 Historical chats retain their original canonical workspace/session addresses even
 when a workspace folder has been removed. After revalidating the private saved

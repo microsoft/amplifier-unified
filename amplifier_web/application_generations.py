@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -151,38 +152,123 @@ def _promote(home, validated, bootstrap):
     return active(home)
 
 
-def rebind(home, expected, bootstrap):
-    """Bind the active generation to a launcher that was replaced at its own path.
-
-    Only the launcher refresh calls this. It confirms that the host is stopped
-    immediately before the call. The stored launcher identity must equal
-    `expected` exactly, and the replacement must be at the same folder: a
-    pointer of another installation is never rebound. The write can land and a
-    later check here can still fail: the caller restores with `restore_binding`
-    from its saved bytes, not from this function's outcome. The retained
-    `previous` entry stays as history; the next promotion copies this rebound
-    top level, so a later rollback matches.
-    """
-    with _pointer_lock(home):
-        from .deployment import write_private
-
-        path = Path(home) / "updates/application-active.json"
-        record = json.loads(path.read_text())
-        current = bootstrap_identity(bootstrap)
-        if (record.get("schema") != 1 or record.get("bootstrap") != expected
-                or current["prefix"] != expected.get("prefix") or current == expected):
-            raise ValueError("The application launch target does not belong to the replaced launcher")
-        active(home)  # The pointer and its generation still agree before the write.
-        record["bootstrap"] = current
-        write_private(path, json.dumps(record), **({"owned_root": home} if os.name == "nt" else {}))
-        result = active(home)
-        if result["bootstrap"] != current:
-            raise ValueError("The application launch target was not rebound")
-        return result
-
-
 class BindingChanged(ValueError):
     """The launch record changed in a way that the launcher refresh did not make."""
+
+
+_BINDING_LIMIT = 256 * 1024
+
+
+@contextmanager
+def _binding_access(home):
+    """Pinned private bytes; the caller owns the ordinary pointer lock."""
+    folder, name = Path(home) / "updates", "application-active.json"
+    if os.name == "nt":
+        from .windows_files import directory
+        with directory(folder, owned_root=home) as pinned:
+            try:
+                current = pinned.read_private(name, limit=_BINDING_LIMIT)
+            except FileNotFoundError:
+                current = None
+            def replace(value):
+                if value is None:
+                    pinned.remove_private(name, hashlib.sha256(current).hexdigest())
+                else:
+                    pinned.publish_private(name, value, replace=current is not None)
+            yield current, replace
+        return
+    from .update_storage import _posix_directory
+    with _posix_directory(folder) as (parent, check):
+        try:
+            descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except FileNotFoundError:
+            current, info = None, None
+        else:
+            with os.fdopen(descriptor, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or info.st_uid != os.getuid() or info.st_mode & 0o077
+                        or info.st_size > _BINDING_LIMIT):
+                    raise BindingChanged("The application binding is not private.")
+                current = stream.read(_BINDING_LIMIT + 1)
+                if len(current) > _BINDING_LIMIT or os.fstat(stream.fileno()) != info:
+                    raise BindingChanged("The application binding changed while it was read.")
+        def unchanged():
+            check()
+            try:
+                actual = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                actual = None
+            if actual != info:
+                raise BindingChanged("The application binding changed during installation.")
+        def replace(value):
+            unchanged()
+            if value is None:
+                os.unlink(name, dir_fd=parent)
+            else:
+                import uuid
+                temporary = ".application-binding-" + uuid.uuid4().hex
+                descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                     0o600, dir_fd=parent)
+                try:
+                    with os.fdopen(descriptor, "wb") as stream:
+                        stream.write(value)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    unchanged()
+                    os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+                finally:
+                    try:
+                        os.unlink(temporary, dir_fd=parent)
+                    except FileNotFoundError:
+                        pass
+            os.fsync(parent)
+        unchanged()
+        yield current, replace
+
+
+def binding_bytes(home):
+    """Return bounded private pointer bytes, including corrupt historical data."""
+    with _pointer_lock(home), _binding_access(home) as (current, _):
+        return current
+
+
+def replace_binding(home, expected_bytes, replacement_bytes):
+    """Compare and replace installer-owned pointer bytes, never interpret them.
+
+    External installation/repair holds its service and repair exclusion and
+    independently verifies the replacement. Corrupt original bytes may be kept
+    and restored as data; this function never makes them a valid launch target.
+    """
+    if any(value is not None and (not isinstance(value, bytes) or len(value) > _BINDING_LIMIT)
+           for value in (expected_bytes, replacement_bytes)):
+        raise ValueError("The application binding is not bounded bytes.")
+    with _pointer_lock(home), _binding_access(home) as (current, replace):
+        if current != expected_bytes:
+            raise BindingChanged("The application binding changed during installation.")
+        if replacement_bytes == current:
+            return False
+        replace(replacement_bytes)
+        return True
+
+
+def settle_at_bootstrap(home, expected_target, old_bootstrap, new_bootstrap):
+    """Unselect the exact generation its owner installed at the stable path.
+
+    The installer owns qualification and health of the replacement. This step
+    only retires its old selector; it never removes software. The existing
+    installation transaction retains the old pointer bytes for rollback.
+    """
+    with _pointer_lock(home), _binding_access(home) as (raw, replace):
+        if (raw is None or not isinstance(expected_target, dict)
+                or not isinstance(old_bootstrap, dict)
+                or not isinstance(new_bootstrap, dict)
+                or expected_target.get("bootstrap") != old_bootstrap
+                or new_bootstrap.get("prefix") != old_bootstrap.get("prefix")
+                or bootstrap_identity(new_bootstrap["prefix"]) != new_bootstrap
+                or active(home) != expected_target):
+            raise BindingChanged("The application changed before its installation could settle.")
+        replace(None)
 
 
 def restore_binding(home, saved):

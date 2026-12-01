@@ -40,13 +40,17 @@ To open Amplifier later, use the Start menu: **Amplifier Unified**.
 
 ## Repair an update that times out
 
-An older Windows installation made with Setup can time out while checking an
-update's program files. Repairing it requires the new Windows Setup; publishing
-a newer app alone does not replace the installed updater.
+Use full Windows Setup when an update fails or Amplifier cannot start. Setup
+runs independently of the installed updater and keeps your data. The newest
+repair-capable installer can reinstall the same exact release or install a newer
+one. It can replace damaged program files without running them first.
+The installation's identity records must still be intact; Setup preserves an
+unrecognized installation rather than guessing which files belong to it.
 
-Use the **0.138.10 Windows installer** in the
-[download table](INSTALL.md#downloads). You do not need to uninstall Amplifier
-or delete any data:
+Check the [download table](INSTALL.md#downloads) and
+[repair availability](RESET.md) before choosing the installer. The 0.138.10
+preview fixes an older verification timeout, but does not include general
+same-version repair. You do not need to uninstall Amplifier or delete any data:
 
 1. Let running work finish. Open the repair Setup file under the same Windows
    account. Do not use **Run as administrator**.

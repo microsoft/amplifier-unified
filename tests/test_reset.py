@@ -220,6 +220,54 @@ def test_dependency_free_cli_ignores_corrupt_generation(tmp_path):
     assert not (tmp_path / "reset-backups").exists()
 
 
+@pytest.mark.parametrize("binding", ["record", "damaged", "dangling"])
+@pytest.mark.parametrize("option", ["--dry-run", "--yes", "--cleanup-only"])
+def test_standalone_reset_keeps_packaged_installation_before_any_effect(tmp_path, binding, option):
+    home = tmp_path / "data"
+    (home / "config").mkdir(parents=True)
+    marker = home / "config/consumer-installation.json"
+    if binding == "dangling":
+        marker.symlink_to(home / "missing-binding")
+    else:
+        marker.write_text('{"schemaVersion":1,"root":"/unread-installer"}' if binding == "record" else "not json")
+    updates = home / "updates"
+    updates.mkdir()
+    (updates / "application-active.json").write_bytes(b"broken update receipt")
+    (home / "chat-sentinel").write_bytes(b"history and Stop unchanged")
+    before = {str(p.relative_to(home)): p.read_bytes() for p in home.rglob("*") if p.is_file()}
+    result = subprocess.run([sys.executable, "-I", "-S", str(Path(reset.__file__)),
+                             "--data-dir", str(home), option],
+                            env={**os.environ, "HOME": str(tmp_path / "user")},
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0
+    assert "script reset cannot repair it" in result.stderr
+    assert "Your installation and data were not changed" in result.stderr
+    assert not result.stdout  # No confirmation, service lookup, report or installer.
+    assert {str(p.relative_to(home)): p.read_bytes() for p in home.rglob("*") if p.is_file()} == before
+    assert not (home / "reset-reports").exists()
+    assert not (home / "reset-backups").exists()
+    assert os.path.lexists(marker)
+
+
+def test_reset_internal_entrypoints_refuse_packaged_data_before_tools_or_locks(tmp_path, monkeypatch):
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/consumer-installation.json").write_text("damaged")
+    monkeypatch.setattr(reset, "find_uv", lambda: pytest.fail("Do not inspect or install a separate uv tool"))
+    monkeypatch.setattr(reset.reset_retention, "lease", lambda *_: pytest.fail("Do not create a repair operation"))
+    with pytest.raises(ValueError, match="script reset cannot repair it"):
+        reset.perform(SimpleNamespace(), tmp_path, None)
+    with pytest.raises(ValueError, match="script reset cannot repair it"):
+        reset.repair(tmp_path, "uv", tmp_path / "tools", tmp_path / "bin", "source", {}, None, True)
+
+
+def test_native_windows_reset_directs_to_same_account_setup(monkeypatch):
+    monkeypatch.setattr(reset, "os", SimpleNamespace(name="nt"))
+    with pytest.raises(SystemExit, match="Windows Setup under the same Windows account") as error:
+        reset.run(SimpleNamespace())
+    assert "WSL installations are separate" in str(error.value)
+    assert "not supported" not in str(error.value)
+
+
 def test_existing_host_lease_blocks_reset(tmp_path):
     with reset.repair_lock(tmp_path, shared=True):
         with pytest.raises(RuntimeError, match="already using"):

@@ -18,6 +18,19 @@ finish its turn before adopting the new one.
 
 ### Independent application and component updates
 
+A settled installation keeps one complete application version. During replacement
+it keeps the running version and the qualified candidate; the old version is
+temporary rollback until the successor is healthy and old processes have exited.
+Unused failed candidates and obsolete application payloads are then reclaimed,
+retaining their small diagnostic records. A launcher must select the current
+installation without requiring another full historical application. Component
+environments still referenced by agents follow their separate retention owner.
+
+Replacement and recovery use the verified current installation. Completed repair
+and migration records remain inspectable history, never selectors for a later
+update. External installation repair must preserve chats and settings and remain
+usable without the application's updater.
+
 - Update brings the application to the latest published Unified release when
   needed, and independently checks and advances managed components even when
   the application version is already current. Routine component advances must
@@ -746,8 +759,9 @@ component graph and optional extras. Only then may it restore the exact prior
 launch pointer, under the same pointer-write lock used for promotion. The current
 promotion and bootstrap binding must still match; another promotion or a manual
 bootstrap replacement is not overwritten. With no previous generation, recovery
-returns to the verified bootstrap. The candidate and original failure receipts
-remain retained, the update remains failed, and ordinary drain settlement can
+returns to the verified bootstrap. The original failure and qualification
+receipts remain retained; unused failed application bytes are reclaimed after
+their processes exit. The update remains failed, and ordinary drain settlement can
 release positively unsubmitted inputs once. A failed/cancelled recovery or
 unconfirmed state publication retains the work fence; pointer restoration alone
 is not installation success or permission to replay work.

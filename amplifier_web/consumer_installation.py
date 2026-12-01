@@ -2,12 +2,15 @@
 
 Native installers select a published delivery and call prepare. Registration,
 trust and browser opening remain explicit subsequent native setup operations.
-The launcher enters the existing CLI and application-generation owner; this
-module never chooses a newer version, stops work or owns another active pointer.
+External repair replaces only program files under the existing setup journal
+and normal stopped-service owner. It never chooses a release, replays work or
+owns another active pointer.
 """
 from __future__ import annotations
 
 import hashlib
+import asyncio
+from contextlib import contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
@@ -97,8 +100,12 @@ def _identity(root, delivery, version, revision, target, *, existing=None):
             "version": version, "revision": revision, "target": target}
 
 
-def record(home):
-    """Validate the installation's binding and stable launcher, without network."""
+def record(home, *, repair=False):
+    """Validate the owner; external repair may keep damaged bootstrap bytes inert.
+
+    ``repair`` validates the saved private identity and launcher, not the old
+    package. Only independently qualified new bytes may become runnable.
+    """
     if os.name == "nt":
         from .windows_consumer_payload import record as native_record
         return native_record(home)
@@ -125,12 +132,356 @@ def record(home):
             or value.get("launcherSha256") != hashlib.sha256(expected).hexdigest()):
         raise ValueError("The installed launcher changed; preserve this installation for recovery.")
     from .application_generations import bootstrap_identity
-    if value.get("installation") != bootstrap_identity(value["bootstrap"]):
+    if not repair and value.get("installation") != bootstrap_identity(value["bootstrap"]):
         raise ValueError("The installation's bootstrap changed.")
+    if repair and (not isinstance(value.get("installation"), dict)
+                   or value["installation"].get("prefix") != value["bootstrap"]):
+        raise ValueError("The installation's saved bootstrap identity is invalid.")
     from .app_component_graph import digest, validate_graph
     if digest(validate_graph(value.get("componentGraph"))) != value.get("componentDigest"):
         raise ValueError("The initial package qualification changed.")
     return value
+
+
+def repair_folder(root, operation):
+    import re
+    if not isinstance(operation, str) or not re.fullmatch("[a-f0-9]{32}", operation):
+        raise ValueError("Choose the saved repair operation.")
+    return _root(root) / ("repair-" + operation)
+
+
+def _directory_identity(path):
+    path = _root(path)
+    info = path.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise ValueError("The repair folder is not owned by this account.")
+    return [info.st_dev, info.st_ino]
+
+
+def _pointer_bytes(home):
+    from .application_generations import binding_bytes
+    return binding_bytes(home)
+
+
+def _previous_payload_snapshot(root, value):
+    from .consumer_bundles import repair_snapshot
+    try:
+        return repair_snapshot(root / "bootstrap", expected_sha256=value["delivery"]["manifestSha256"],
+                               target=value["target"])
+    except (OSError, ValueError, KeyError, TypeError):
+        # An unreadable manifest or unknown files do not forbid independent
+        # program repair, but they grant no cleanup authority over the backup.
+        return None
+
+
+def _verify_previous_payload(folder, repair):
+    from .consumer_bundles import repair_snapshot
+    expected = repair.get("previousPayloadSnapshot")
+    original = repair["original"]
+    if expected is not None and repair_snapshot(folder,
+            expected_sha256=original["delivery"]["manifestSha256"], target=original["target"]) != expected:
+        raise ValueError("The saved previous program files changed; they were kept.")
+
+
+async def prepare_repair(archive, root, operation, *, delivery, revision, version, target, run=None):
+    """Qualify new program bytes independently; preserve the existing data owner."""
+    from . import consumer_adoption as adoption, deployment_service as services, installation_health
+    from .consumer_updates import qualify_runtime, validate_delivery
+    from .consumer_network import existing_network
+    from .app_updates import version_tuple
+    root = _root(root)
+    home = installation_home(root)
+    original = record(home, repair=True)
+    if target != _target() or target != original["target"]:
+        raise ValueError("This download is for another kind of computer.")
+    if version_tuple(version) < version_tuple(original["version"]):
+        raise ValueError("Use this version or a newer installer to repair Amplifier.")
+    locations = paths(root, original)
+    service_state = installation_health.service_state(home)
+    if service_state not in {"running", "stopped"}:
+        raise ValueError("Confirm Amplifier's background service before repair.")
+    snapshot = adoption._snapshot_existing(home, locations=locations, allow_idle_workers=True)
+    service_path, service = services.registration(home)
+    pointer = _pointer_bytes(home)
+    if pointer is not None:
+        try:
+            selected = json.loads(pointer)
+        except (ValueError, UnicodeDecodeError):
+            selected = {}
+        selected_version = version_tuple(selected.get("version")) if isinstance(selected, dict) else None
+        if selected_version is not None and selected_version > version_tuple(version):
+            raise ValueError("Use an installer at least as new as the selected application.")
+    folder = repair_folder(root, operation)
+    folder.mkdir(mode=0o700, exist_ok=True)
+    _directory_identity(folder)
+    delivery = validate_delivery(delivery, version=version, target=target)
+    stage_archive(archive, folder / "payload", expected_archive_sha256=delivery["sha256"],
+                  expected_sha256=delivery["manifestSha256"], target=target)
+    runtime = load_runtime(folder / "payload", expected_sha256=delivery["manifestSha256"])
+    if any(runtime.manifest[key] != expected for key, expected in
+           (("source", revision), ("version", version), ("target", target))):
+        raise ValueError("The repair payload differs from the selected release.")
+    qualified = await qualify_runtime(runtime, run=run)
+    from . import app_worker_qualification
+    worker = app_worker_qualification.prepared(home)
+    worker_result = None
+    if snapshot["componentPointer"] is not None and (not worker or worker["readiness"] != "prepared"):
+        raise ValueError("The retained conversation runtime needs qualification before repair.")
+    if worker:
+        worker_result = await app_worker_qualification.qualify(home, runtime.python, folder, worker)
+        if worker_result.get("status") != "ready":
+            raise ValueError("The existing conversation runtime could not reopen; its installation was kept.")
+    from .application_generations import bootstrap_identity
+    identity = bootstrap_identity(runtime.python.parent.parent)
+    identity["prefix"] = original["bootstrap"]
+    replacement = {**original, **qualified, "delivery": delivery, "version": version,
+                   "revision": revision, "installation": identity}
+    repair = {"original": original, "recordBytes": (root / RECORD).read_bytes().hex(),
+              "pointerBytes": pointer.hex() if pointer is not None else None,
+              "servicePath": str(service_path), "serviceSha256": hashlib.sha256(service).hexdigest(),
+              "serviceState": service_state,
+              "snapshot": snapshot, "network": existing_network(home), "replacement": replacement,
+              "previousPayload": _directory_identity(root / "bootstrap"),
+              "previousPayloadSnapshot": _previous_payload_snapshot(root, original),
+              "newPayload": _directory_identity(folder / "payload"),
+              "retainedWorker": worker, "retainedWorkerResult": worker_result}
+    _repair_unchanged(root, repair, allow_idle_workers=True)
+    return repair
+
+
+def _repair_unchanged(root, repair, *, allow_idle_workers=False):
+    from . import consumer_adoption as adoption, deployment_service as services, installation_health
+    value = repair["original"]
+    locations = paths(root, value)
+    home = locations["home"]
+    service_path, service = services.registration(home)
+    if (record(home, repair=True) != value or (root / RECORD).read_bytes().hex() != repair["recordBytes"]
+            or _directory_identity(root / "bootstrap") != repair["previousPayload"]
+            or _pointer_bytes(home) != (bytes.fromhex(repair["pointerBytes"]) if repair["pointerBytes"] is not None else None)
+            or str(service_path) != repair["servicePath"]
+            or hashlib.sha256(service).hexdigest() != repair["serviceSha256"]
+            or installation_health.service_state(home) != repair["serviceState"]
+            or adoption._snapshot_existing(home, locations=locations, allow_idle_workers=allow_idle_workers) != repair["snapshot"]):
+        raise ValueError("The installation or saved work changed. Its files were kept.")
+
+
+async def pause_repair(root, repair, *, save):
+    from . import consumer_adoption as adoption, deployment_service as services, installation_health
+    home = paths(root, repair["original"])["home"]
+    try:
+        _repair_unchanged(root, repair, allow_idle_workers=True)
+        path, original, stopped = services.shutdown_registration(home,
+            expected_registration_sha256=repair["serviceSha256"])
+        if str(path) != repair["servicePath"] or hashlib.sha256(original).hexdigest() != repair["serviceSha256"]:
+            raise ValueError("The original service changed before repair.")
+    except Exception as error:
+        raise adoption.PauseRefused(str(error)) from error
+    repair["stoppedServiceSha256"] = hashlib.sha256(stopped).hexdigest()
+    save()  # Same setup operation; persist the exact normal-stop result before effects.
+    await asyncio.to_thread(services.command, "stop", home,
+                            expected_registration_sha256=repair["serviceSha256"])
+    if installation_health.service_state(home) != "stopped":
+        raise RuntimeError("The normal service stop is not confirmed; it will not be repeated.")
+    repair["serviceSha256"] = hashlib.sha256(stopped).hexdigest()
+    repair["serviceState"] = "stopped"
+    _repair_unchanged(root, repair)
+
+
+@contextmanager
+def replacement_locks(root, repair):
+    """Use the existing stopped-host and native conversation ownership boundary."""
+    from . import consumer_adoption as adoption, installation_health
+    from .reset import repair_lock
+    locations = paths(root, repair["original"])
+    home = locations["home"]
+    if installation_health.service_state(home) != "stopped":
+        raise ValueError("Stop Amplifier normally before replacing its program files.")
+    with repair_lock(home), ExitStack() as locks:
+        current = adoption._snapshot_existing(home, locations=locations,
+            **({"expected_update": repair["expectedRestart"]} if repair.get("expectedRestart") else {}))
+        if current != repair["snapshot"]:
+            raise ValueError("Work, Stop or settings changed; the existing data was kept.")
+        if current["ownershipDirectory"]["state"] == "present":
+            for row in current["sessions"]:
+                if row.get("workspace"):
+                    lease = adoption._retained_store(row, locations).acquire(app="amplifier-unified-setup")
+                    locks.callback(lease.release)
+        yield home
+
+
+def replace_prepared(root, operation, repair):
+    """Replace only the stable payload; the caller's setup operation journals intent."""
+    root = _root(root)
+    with FileLock(root / ".consumer-install.lock", timeout=0, mode=0o600), replacement_locks(root, repair) as home:
+        _repair_unchanged(root, repair)
+        _replace_payload(root, operation, repair, home)
+    return {"home": str(home), "launcher": repair["replacement"]["launcher"], "network": repair["network"]}
+
+
+def _replace_payload(root, operation, repair, home):
+    """Shared byte swap, only under the caller's demonstrated replacement authority.
+
+    External Setup owns stopped-service/repair/worker locks. Ordinary maintenance
+    instead owns live-B admission, its exact managed registration and a durable
+    restart fence; it has proved this stable A payload is unused. Neither caller
+    can obtain the other's authority by calling its public entry point.
+    """
+    from . import application_generations as generations
+    folder = repair_folder(root, operation)
+    if (_directory_identity(root / "bootstrap") != repair["previousPayload"]
+            or _directory_identity(folder / "payload") != repair["newPayload"]
+            or os.path.lexists(folder / "previous")):
+        raise ValueError("The prepared repair folders changed.")
+    value = repair["replacement"]
+    runtime = load_runtime(folder / "payload", expected_sha256=value["delivery"]["manifestSha256"])
+    if runtime.manifest["source"] != value["revision"] or runtime.manifest["version"] != value["version"]:
+        raise ValueError("The qualified repair changed before replacement.")
+    _verify_previous_payload(root / "bootstrap", repair)
+    (root / "bootstrap").rename(folder / "previous")
+    (folder / "payload").rename(root / "bootstrap")
+    _write(root / RECORD, value)
+    # Verify stable B before retiring the exact B selection. A failed swap
+    # keeps restart uncertainty and the original software recovery evidence.
+    baseline_runtime(home)
+    generations.replace_binding(home,
+        bytes.fromhex(repair["pointerBytes"]) if repair["pointerBytes"] is not None else None, None)
+
+
+def running_selection(home, identity):
+    """Identify this installed managed B process; a source checkout is no owner."""
+    from . import application_generations as generations, deployment_service as services
+    value = record(home)
+    selected = generations.active(home)
+    prefix = Path(sys.prefix).resolve()
+    if (selected is None or not selected.get("consumerBundle")
+            or prefix != selected["prefix"].resolve() or prefix == Path(value["bootstrap"])
+            or not Path(__file__).resolve().is_relative_to(prefix)
+            or selected.get("bootstrap") != value["installation"]
+            or any(selected[key] != identity.get(key) for key in ("version", "revision"))
+            or not services.current_process_is_unit_managed(home)):
+        raise ValueError("Only the acknowledged managed application can settle its installation.")
+    service_path, service = services.registration(home)
+    locations = paths(Path(value["root"]), value)
+    if not services.registration_targets(service, home=home, launcher=value["launcher"],
+            workspace=locations["workspace"], ownership=locations["ownership"]):
+        raise ValueError("The managed registration does not target this installation.")
+    return value, selected, service_path, service
+
+
+def prepare_settlement(home, operation, identity):
+    """Copy already qualified B; no release lookup, package install or new service."""
+    from . import application_generations as generations, consumer_adoption as adoption
+    from .consumer_updates import verify_candidate
+    from .consumer_network import existing_network
+    from .app_component_graph import digest, validate_graph
+    from .consumer_bundles import stage_bundle
+    from .runtime_environment_retention import stat_witness, references_unchanged
+    original, selected, service_path, service = running_selection(home, identity)
+    root = Path(original["root"])
+    pointer = _pointer_bytes(home)
+    validated = _read(selected["folder"] / "validated.json")
+    graph = validate_graph(validated["componentGraph"])
+    if digest(graph) != selected["componentDigest"]:
+        raise ValueError("The running application's qualified graph changed.")
+    runtime = verify_candidate(selected["folder"], validated)
+    folder = repair_folder(root, operation)
+    # A known pre-effect wait can reuse this exact verified stage. Interrupted
+    # preparation never reaches this entry again without explicit recovery.
+    if not os.path.lexists(folder / "payload"):
+        stage_bundle(runtime.folder, folder / "payload", expected_sha256=runtime.sha256,
+                     target=original["target"])
+    copied = load_runtime(folder / "payload", expected_sha256=validated["consumerBundle"]["manifestSha256"])
+    locations = paths(root, original)
+    witness_paths = [home / "app.sqlite3", home / "app.sqlite3-wal", home / "config/tls",
+                     locations["shared"] / "routing", root / RECORD, home / BINDING,
+                     Path(original["launcher"]), service_path, selected["folder"] / "validated.json"]
+    witnesses = {str(path): stat_witness(path) for path in witness_paths}
+    def read(path):
+        witnesses[str(path)] = stat_witness(path)
+        raw = path.read_bytes()
+        if stat_witness(path) != witnesses[str(path)]:
+            raise ValueError("Retained work changed during inspection.")
+        return raw
+    snapshot = adoption._snapshot_existing(home, locations=locations, allow_idle_workers=True, file_reader=read)
+    admission = {"witnesses": list(witnesses.items())}
+    if not references_unchanged(admission):
+        raise ValueError("Retained work changed during inspection.")
+    installed = generations.bootstrap_identity(copied.python.parent.parent)
+    installed["prefix"] = original["bootstrap"]
+    replacement = {**original, **{key: validated[key] for key in
+        ("version", "revision", "probe", "componentGraph", "componentDigest", "extras")},
+        "delivery": validated["consumerBundle"], "installation": installed}
+    repair = {"original": original, "recordBytes": (root / RECORD).read_bytes().hex(),
+        "pointerBytes": pointer.hex(), "servicePath": str(service_path),
+        "serviceSha256": hashlib.sha256(service).hexdigest(), "serviceState": "running",
+        "snapshot": snapshot, "network": existing_network(home), "replacement": replacement,
+        "previousPayload": _directory_identity(root / "bootstrap"),
+        "previousPayloadSnapshot": _previous_payload_snapshot(root, original),
+        "newPayload": _directory_identity(folder / "payload"),
+        "retainedWorker": validated.get("retainedWorker"), "retainedWorkerResult": validated.get("retainedWorkerResult")}
+    if running_selection(home, identity) != (original, selected, service_path, service):
+        raise ValueError("The running application changed during preparation.")
+    if _pointer_bytes(home) != pointer:
+        raise ValueError("The selected application changed during preparation.")
+    return repair, selected, admission
+
+
+def settlement_unchanged(root, repair, selected, identity):
+    """Final small owner checks; no saved-session scan or payload inventory."""
+    from . import deployment_service as services, application_generations as generations
+    path, registration = services.registration(paths(root, repair["original"])["home"])
+    if (Path(sys.prefix).resolve() != selected["prefix"].resolve()
+            or not Path(__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+            or any(selected[key] != identity.get(key) for key in ("version", "revision"))
+            or not services.current_process_is_unit_managed(paths(root, repair["original"])["home"])
+            or str(path) != repair["servicePath"]
+            or hashlib.sha256(registration).hexdigest() != repair["serviceSha256"]
+            or (root / RECORD).read_bytes().hex() != repair["recordBytes"]
+            or _directory_identity(root / "bootstrap") != repair["previousPayload"]
+            or generations.binding_bytes(paths(root, repair["original"])["home"]) != bytes.fromhex(repair["pointerBytes"])):
+        raise ValueError("The installation changed before replacement.")
+
+
+def restore_repair(root, operation, repair):
+    """Restore exact program bindings only; never restore a chat or settings snapshot."""
+    from . import application_generations as generations, deployment_service as services
+    from .deployment import write_private
+    root = _root(root)
+    folder = repair_folder(root, operation)
+    with FileLock(root / ".consumer-install.lock", timeout=0, mode=0o600), replacement_locks(root, repair) as home:
+        path, service = services.registration(home)
+        if (str(path) != repair["servicePath"] or hashlib.sha256(service).hexdigest()
+                not in {repair["serviceSha256"], repair.get("stoppedServiceSha256")}):
+            raise ValueError("The service changed after repair; its registration was kept.")
+        current = _read(root / RECORD)
+        if current not in (repair["original"], repair["replacement"]):
+            raise ValueError("The installation record changed after repair.")
+        pointer = _pointer_bytes(home)
+        previous_pointer = bytes.fromhex(repair["pointerBytes"]) if repair["pointerBytes"] is not None else None
+        if pointer not in (None, previous_pointer):
+            raise ValueError("A newer application selection must be kept.")
+        previous = (root / "bootstrap" if os.path.lexists(root / "bootstrap")
+                    and _directory_identity(root / "bootstrap") == repair["previousPayload"] else folder / "previous")
+        _verify_previous_payload(previous, repair)
+        if os.path.lexists(root / "bootstrap"):
+            identity = _directory_identity(root / "bootstrap")
+            if identity == repair["newPayload"]:
+                if os.path.lexists(folder / "payload"):
+                    raise ValueError("The repair stage is already occupied.")
+                (root / "bootstrap").rename(folder / "payload")
+            elif identity != repair["previousPayload"]:
+                raise ValueError("The installed program folder changed after repair.")
+        if not os.path.lexists(root / "bootstrap"):
+            if _directory_identity(folder / "previous") != repair["previousPayload"]:
+                raise ValueError("The previous program folder changed after repair.")
+            (folder / "previous").rename(root / "bootstrap")
+        write_private(root / RECORD, bytes.fromhex(repair["recordBytes"]).decode("utf-8"))
+        generations.replace_binding(home, pointer, previous_pointer)
+        if repair.get("expectedRestart"):
+            from .update_readiness import restore_settlement
+            restore_settlement(home, repair["expectedRestart"])
+    return {"status": "rolled-back", "serviceStarted": False, "historyRestored": False,
+            "message": "The previous program files were restored and remain stopped. Your chats were kept."}
 
 
 def baseline_runtime(home):

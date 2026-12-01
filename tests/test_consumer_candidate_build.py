@@ -268,6 +268,40 @@ def test_windows_package_only_selection_preserves_package_gates_and_worker_cover
     assert 'windows-acceptance-scope.json' in artifact['with']['path']
 
 
+@pytest.mark.parametrize('installed', [True, False])
+@pytest.mark.parametrize('repair', [True, False])
+def test_same_release_native_repair_is_opt_in_and_requires_installed_acceptance(
+        installed, repair, monkeypatch, tmp_path):
+    import yaml
+    workflow = yaml.load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text(),
+                         Loader=yaml.BaseLoader)
+    for trigger in ('workflow_dispatch', 'workflow_call'):
+        option = workflow['on'][trigger]['inputs']['windows_repair_acceptance']
+        assert option['type'] == 'boolean' and option['default'] == 'false'
+    steps = {step.get('name'): step for step in workflow['jobs']['native']['steps']}
+    step = steps['Record selected Windows acceptance scope']
+    assert step['env']['REPAIR_ACCEPTANCE'] == '${{ inputs.windows_repair_acceptance }}'
+    script = step['run'].split("<<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+    monkeypatch.setenv('INSTALLED_ACCEPTANCE', str(installed).lower())
+    monkeypatch.setenv('REPAIR_ACCEPTANCE', str(repair).lower())
+    monkeypatch.setenv('RUNNER_TEMP', str(tmp_path))
+    output = tmp_path / 'native-consumer'
+    output.mkdir()
+    receipt = output / 'windows-acceptance-scope.json'
+    if repair and not installed:
+        with pytest.raises(AssertionError, match='requires installed acceptance'):
+            exec(compile(script, '<acceptance-scope>', 'exec'), {})
+        assert not receipt.exists()
+    else:
+        exec(compile(script, '<acceptance-scope>', 'exec'), {})
+        scope = json.loads(receipt.read_bytes())
+        assert scope['sameReleaseRepair'] == ('requested' if repair else 'not-requested')
+        assert scope['publicAcceptance'] is False
+    native = steps['Exercise native Windows installation and owned scheduled host']
+    assert native['env']['REPAIR_ACCEPTANCE'] == '${{ inputs.windows_repair_acceptance }}'
+    assert "if ($env:REPAIR_ACCEPTANCE -eq 'true') { $baseline += @('--repair-current') }" in native['run']
+
+
 @pytest.mark.parametrize('prepare,freeze,selected,cancelled,expected', [
     ('success', 'success', 'success', False, True),
     ('skipped', 'success', 'success', False, True),

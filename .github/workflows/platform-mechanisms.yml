@@ -32,6 +32,9 @@ on:
       - amplifier_web/auth.py
       - amplifier_web/browser_entry.py
       - amplifier_web/application_generations.py
+      - amplifier_web/application_retention.py
+      - amplifier_web/update_retention.py
+      - tests/test_application_retention_native.py
       - amplifier_web/server.py
       - amplifier_web/static/browser-entry.js
       - amplifier_web/static/windows-login.html
@@ -276,6 +279,11 @@ jobs:
         run: |
           .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -p no:cacheprovider tests/test_deployment.py tests/test_windows_tls.py tests/test_windows_service.py tests/test_windows_task_runtime.py -k "not native_synthetic_task_create_run_stop_remove and not stop_reads_the_receipt_while_the_host_writes_its_phases"
           if ($LASTEXITCODE -ne 0) { throw 'Windows configuration, TLS or service policy checks failed.' }
+      - name: Require native current-account process observation and exact pointer repair
+        shell: pwsh
+        run: |
+          .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -p no:cacheprovider tests/test_application_retention_native.py | Tee-Object -Variable report
+          if ($LASTEXITCODE -ne 0 -or (($report -join "`n") -match '\bskipped\b')) { throw 'Application retention native checks did not pass.' }
       # setup-tls force records the root that it replaces, and a full record
       # stops it with nothing changed: the real private file store, and the
       # real read-only question to this account's root store. A skipped

@@ -219,7 +219,7 @@ def _maintenance_journal(root, setup, journal):
         raise refresh.Refused("The saved Setup repair does not belong to this installation. It was kept unchanged.")
 
 
-async def maintain(root, selection, folder, *, stop=False, process=None):
+async def maintain(root, selection, folder, *, stop=False, process=None, retry_completed=None, retry_evidence=None):
     """Update a packaged baseline through the existing refresh transaction.
 
     Stop is a separate explicitly requested native Setup step. A repair requires
@@ -234,8 +234,13 @@ async def maintain(root, selection, folder, *, stop=False, process=None):
     from .updates import active_release
     root = address(root)
     home = data_home(root)
+    retry = retry_completed is not None or retry_evidence is not None
+    if retry and (not isinstance(retry_completed, str) or not re.fullmatch("[a-f0-9]{64}", retry_completed)
+                  or retry_evidence is None or Path(retry_evidence).parent != root
+                  or not re.fullmatch(r"upgrade-[0-9a-f]{32}-previous\.json", Path(retry_evidence).name)):
+        raise refresh.Refused("The explicit repair retry has no matching diagnostic identity.")
     saved = refresh.read_json(home, refresh.JOURNAL)
-    if saved and saved.get("setup") and saved.get("done") is True:
+    if saved and saved.get("setup") and saved.get("done") is True and not retry:
         raise refresh.Refused("Run Setup again to finish removing its verified temporary files.")
     owner = refresh.TaskService(home)
     refresh._outside(owner)
@@ -244,11 +249,21 @@ async def maintain(root, selection, folder, *, stop=False, process=None):
             raise refresh.Refused("Removal of this installation has started. Setup kept the folder unchanged.")
         refresh._refuse_stale(home, owner.registration)
         saved = refresh.read_json(home, refresh.JOURNAL)
-        if saved and saved.get("setup") and saved.get("done") is True:
+        if saved and saved.get("setup") and saved.get("done") is True and not retry:
             raise refresh.Refused("Run Setup again to finish removing its verified temporary files.")
         # Cleanup takes these same exclusions. Recheck source custody after
         # admission so a child waiting for the lock cannot use a removed stage.
         selected, runtime, setup = _maintenance_source(root, selection, folder)
+        completed = None
+        if retry:
+            completed = _read(home, Path("config/services") / refresh.JOURNAL)
+            if (completed is None or hashlib.sha256(completed).hexdigest() != retry_completed
+                    or saved is None or saved.get("done") is not True
+                    or saved.get("result") not in {"rolled-back", "unchanged"}
+                    or saved.get("schema") != 1 or saved.get("packaged") is not True
+                    or saved.get("setup") != setup or saved.get("registration") != owner.registration
+                    or saved.get("root") != str(root) or saved.get("prefix") != str(payload.prefix(root))):
+                raise refresh.Refused("The previous repair is not a completed rollback. Check its result first.")
         journal = refresh.unfinished(home)
         if journal is not None:
             if stop or journal.get("setup") != setup:
@@ -269,8 +284,12 @@ async def maintain(root, selection, folder, *, stop=False, process=None):
         if Path(owner.launcher) != payload.prefix(root):
             raise ValueError("Setup's task starts another installation.")
         old = refresh.launcher_facts(owner.launcher)
-        if version_tuple(selected["version"]) <= version_tuple(old["version"]):
-            raise refresh.Refused("This Setup does not contain a newer Amplifier version. The installation was kept.")
+        if version_tuple(selected["version"]) < version_tuple(old["version"]):
+            raise refresh.Refused("This Setup contains an older Amplifier version. The installation was kept.")
+        if version_tuple(selected["version"]) == version_tuple(old["version"]) and (
+                selected["source"] != old["revision"] or selected["source"] != original["revision"]
+                or selected["delivery"] != original["delivery"]):
+            raise refresh.Refused("This version has a different package identity. The installation was kept.")
         target = generations.active(home)
         pointer = refresh._current(home / "updates/application-active.json")
         if target is not None:
@@ -291,8 +310,12 @@ async def maintain(root, selection, folder, *, stop=False, process=None):
         guarded = _StoppedService(root, home, owner, observed["xml"])
         if target is not None:
             generations.verify_candidate(target)
-        # Keep a verified untouched baseline for rollback, even with no pointer.
-        payload.runtime(root, original)
+        # Setup is also the repair route when installed program files are
+        # damaged. Preserve their exact observed bytes, not a claim that the
+        # old code can run. Private qualification/task identity still passed.
+        baseline = {"manifestSha256": original["delivery"]["manifestSha256"],
+                    "snapshot": payload.repair_snapshot(root / "host",
+                        expected_sha256=original["delivery"]["manifestSha256"])}
         checked = await qualify_runtime(runtime, **({"run": process} if process is not None else {}))
         worker = app_worker_qualification.prepared(home)
         worker_result = None
@@ -314,14 +337,26 @@ async def maintain(root, selection, folder, *, stop=False, process=None):
                     or payload.read(root) != original or refresh.launcher_facts(owner.launcher) != old
                     or any(_read(root, name) != raw for name, raw in original_files.items())
                     or refresh._current(home / "updates/application-active.json") != pointer
-                    or generations.active(home) != target or app_worker_qualification.prepared(home) != worker):
+                    or generations.active(home) != target or app_worker_qualification.prepared(home) != worker
+                    or payload.repair_snapshot(root / "host", expected_sha256=baseline["manifestSha256"])
+                       != baseline["snapshot"]):
                 raise ValueError("The installation changed while Setup checked the update.")
             return {"action": "refresh", "packaged": True, "setup": True, "old": old, "target": target, "pointer": pointer,
                     "validated": validated, "graph": checked["componentGraph"], "extras": checked["extras"],
                     "source": runtime.folder, "entries": [], "store": root, "wheel": None,
-                    "new": {"version": selected["version"], "revision": selected["source"]}}
+                    "new": {"version": selected["version"], "revision": selected["source"]},
+                    "setupBaseline": baseline}
 
-        result = await refresh._run(guarded, home, 0, process, setup=setup, setup_task=observed["xml"], select=plan)
+        if completed is not None:
+            # This is evidence only. Fresh current receipt/task/package checks
+            # above authorize the new explicit repair, never the old outcome.
+            relative = Path(retry_evidence).relative_to(root)
+            prior = _read(root, relative)
+            if prior not in (None, completed):
+                raise ValueError("The previous repair diagnostic changed.")
+            _set(root, relative, prior, completed)
+        result = await refresh._run(guarded, home, 0, process, setup=setup, setup_task=observed["xml"],
+                                    select=plan, replace_completed=completed)
         return {"committed": False, "started": False, "stopPreserved": True,
                 **result, "retainedWorker": worker, "retainedWorkerResult": worker_result}
 
@@ -484,10 +519,16 @@ def main():
     parser.add_argument("--selection", type=Path, required=True)
     parser.add_argument("--payload", type=Path, help="Setup's verified staged payload for packaged maintenance")
     parser.add_argument("--stop-for-maintenance", action="store_true", help="The separately consented normal Stop step")
+    parser.add_argument("--retry-completed", help="Exact completed rollback chosen for an explicit new repair")
+    parser.add_argument("--retry-evidence", type=Path, help="Private per-attempt previous-result diagnostic")
     args = parser.parse_args()
     if args.stop_for_maintenance and args.payload is None:
         parser.error("--stop-for-maintenance requires --payload")
-    result = asyncio.run(maintain(args.root, args.selection, args.payload, stop=args.stop_for_maintenance)
+    retry = {"retry_completed": args.retry_completed, "retry_evidence": args.retry_evidence} if (
+        args.retry_completed is not None or args.retry_evidence is not None) else {}
+    if retry and args.payload is None:
+        parser.error("An explicit repair retry requires --payload")
+    result = asyncio.run(maintain(args.root, args.selection, args.payload, stop=args.stop_for_maintenance, **retry)
                          if args.payload is not None else upgrade(args.root, args.selection))
     print(json.dumps(result, sort_keys=True))
     if not result["ok"]:

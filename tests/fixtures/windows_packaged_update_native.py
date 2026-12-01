@@ -262,14 +262,18 @@ async def automatic_refresh(root, selected, baseline, evidence, group, fixture):
         await asyncio.sleep(5)
     assert owner.unfinished(home) is None
     assert native.read(root)['revision'] == selected['revision']
-    assert generations.active(home)['generation'] == selected['generation']
+    assert generations.active(home) is None
+    from amplifier_web.windows_service import _launch_python
+    python, active = _launch_python(current.spec)
+    assert Path(python) == root / 'host/python/pythonw.exe' and active is None
     # Query the active firewall with the newly installed private interpreter too.
     code = "import json,runpy,sys; print(json.dumps(runpy.run_path(sys.argv[1])['prove'](sys.argv[2],sys.argv[3])))"
     network = json.loads(fixture.call([root / 'host/python/python.exe', '-B', '-I', '-c', code,
         ROOT / 'tests/fixtures/consumer_windows_network.py', root / 'host', group], cwd=root))
     result = {'ok': True, 'state': 'refreshed', 'ready': True, 'running': True,
               'mode': 'actual-host-and-scheduled-helper', **settled,
-              'networkBoundaryAfterRefresh': network, 'helperRetired': True, 'port': original_port,
+              'networkBoundaryAfterRefresh': network, 'helperRetired': True,
+              'stablePayloadSelected': True, 'port': original_port,
               'limits': ['Locally selected update with fixture confirmation after actual readiness.',
                          'No refresh request, hold, helper result or scheduler definition was forged.']}
     fixture.save(evidence / 'automatic-result.json', result)
@@ -363,9 +367,10 @@ async def refresh(root, evidence, group, fixture, *, automatic=False):
         assert completed['ready'] is True and completed['running'] is True
         assert native.read(root)['revision'] == staged['candidate']['source']
         assert native.runtime(root).manifest['source'] == staged['candidate']['source']
-        rebound = generations.active(home)
-        assert rebound['revision'] == staged['candidate']['source']
-        assert rebound['bootstrap'] == generations.bootstrap_identity(root / 'host/python')
+        assert generations.active(home) is None
+        from amplifier_web.windows_service import _launch_python
+        python, active = _launch_python(service.spec)
+        assert Path(python) == root / 'host/python/pythonw.exe' and active is None
         assert marker.read_bytes() == original_data
         assert owner.unfinished(home) is None
         result['stage'] = 'installed candidate authenticated health'
@@ -385,11 +390,106 @@ async def refresh(root, evidence, group, fixture, *, automatic=False):
     return result
 
 
+
+def preserved_repair_files(root):
+    """Hash only this disposable installation's saved work and trust identity."""
+    selected = []
+    for folder in ('app/sessions', 'app/config/tls', 'shared'):
+        base = root / folder
+        if base.exists():
+            selected.extend(path for path in base.rglob('*') if path.is_file())
+    selected.extend(root / name for name in ('app/retained-data.txt', 'app/config/server.yaml',
+        'app/config/settings.yaml', 'app/updates/active.json'))
+    return {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(set(selected)) if path.is_file()}
+
+
+async def repair(root, evidence, group, fixture):
+    """Actual stopped same-release repair, failed audit and explicit retry."""
+    from amplifier_web import application_generations as generations, updates
+    from amplifier_web import windows_consumer as consumer, windows_consumer_payload as native
+    from amplifier_web import windows_consumer_upgrade as upgrade, windows_launcher_refresh as owner
+    from amplifier_web import windows_service
+    from amplifier_web.consumer_runtime import load_runtime
+    from amplifier_web.deployment import write_private
+    home, stage, selection = root / 'app', root / 'new', root / 'new.json'
+    assert Path(sys.prefix) == stage / 'python'
+    selected = json.loads(selection.read_bytes())
+    original = native.read(root)
+    assert (selected['version'], selected['source'], selected['delivery']) == (
+        original['version'], original['revision'], original['delivery'])
+    runtime = load_runtime(stage, expected_sha256=original['delivery']['manifestSha256'])
+    os.environ.update(consumer.environment(root, original))
+    os.environ.update(runtime.environment())
+    network = fixture.load('repair_network_proof', ROOT / 'tests/fixtures/consumer_windows_network.py')
+    report = {'ok': False, 'stage': 'staged network boundary', 'sameRelease': True,
+              'source': original['revision'], 'version': original['version']}
+    try:
+        report['networkBoundary'] = network.prove(stage, group)
+        task, spec = windows_service._read(home)
+        assert spec is not None
+        registration, xml = spec.registration_id, task['xml']
+        report['stage'] = 'ordinary owned stop'
+        stopped = await upgrade.maintain(root, selection, stage, stop=True)
+        assert stopped['stopped'] and stopped['stopPreserved']
+        assert generations.active(home) is None
+        # This is saved synthetic work, not a user chat or another provider call.
+        state = home / 'sessions/repair-native-proof'
+        write_private(state / 'configuration.json', json.dumps({'model': 'unchanged-test-model'}), owned_root=home)
+        write_private(state / 'transcript.jsonl', b'{"role":"user","content":"retained"}\n', owned_root=home)
+        write_private(state / 'control.json', json.dumps({'stopRevision': 1, 'queue': ['held']}), owned_root=home)
+        preserved = preserved_repair_files(root)
+        receipts = {name: (root / name).read_bytes() for name in owner.RECEIPTS}
+        old_python = root / 'host/python/python.exe'
+        old_python.unlink()  # The actual old interpreter is gone before repair.
+        snapshot = native.repair_snapshot(root / 'host', expected_sha256=original['delivery']['manifestSha256'])
+        report['stage'] = 'failed same-release replacement'
+        injected = []
+        async def fail_audit(*args, **options):
+            if 'amplifier_web.windows_consumer' in map(str, args) and '--audit' in map(str, args):
+                injected.append(True)
+                raise RuntimeError('fixture: final audit refused')
+            return await updates.process(*args, **options)
+        failed = await upgrade.maintain(root, selection, stage, process=fail_audit)
+        assert injected == [True] and not failed['ok'] and failed['rolledBack'] and failed['settled']
+        assert not failed['running'] and not failed['ready'] and not old_python.exists()
+        assert native.repair_snapshot(root / 'host', expected_sha256=original['delivery']['manifestSha256']) == snapshot
+        assert preserved_repair_files(root) == preserved
+        assert all((root / name).read_bytes() == raw for name, raw in receipts.items())
+        original_terminal = (home / 'config/services' / owner.JOURNAL).read_bytes()
+        report['rollback'] = failed
+        fixture.save(evidence / 'repair-result.json', report)
+        report['stage'] = 'explicit fresh repair using staged interpreter'
+        diagnostic = root / ('upgrade-' + uuid.uuid4().hex + '-previous.json')
+        result = await upgrade.maintain(root, selection, stage,
+            retry_completed=hashlib.sha256(original_terminal).hexdigest(), retry_evidence=diagnostic)
+        assert result['ok'] and result['committed'] and result['stopPreserved']
+        assert not result['started'] and not result['running'] and not result['ready']
+        assert diagnostic.read_bytes() == original_terminal
+        assert native.runtime(root).manifest == runtime.manifest and generations.active(home) is None
+        assert old_python.read_bytes() == (stage / 'python/python.exe').read_bytes()
+        assert preserved_repair_files(root) == preserved
+        after, observed = windows_service._read(home)
+        assert observed.registration_id == registration and after['xml'] == xml and after['instances'] == 0
+        journal = (home / 'config/services' / owner.JOURNAL).read_bytes()
+        report.update(ok=True, stage='complete', repair=result, preservedFileCount=len(preserved),
+            preservedFilesDigest=hashlib.sha256(json.dumps(preserved, sort_keys=True).encode()).hexdigest(),
+            registrationPreserved=True, taskDefinitionPreserved=True, missingOldPython=True,
+            priorFailurePreserved=True, stoppedUntilExplicitStart=True,
+            journalSha256=hashlib.sha256(journal).hexdigest(),
+            selectionSha256=hashlib.sha256(selection.read_bytes()).hexdigest(),
+            limits=['One audit failure was injected; all file, qualification, rollback and retry effects are real.',
+                    'Saved work is synthetic; no interactive Setup, real provider or public discovery is claimed.'])
+        return report
+    finally:
+        fixture.save(evidence / 'repair-result.json', report)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--evidence', type=Path, required=True)
-    parser.add_argument('--phase', choices=('stage', 'refresh'), required=True)
+    parser.add_argument('--phase', choices=('stage', 'refresh', 'repair'), required=True)
     parser.add_argument('--candidate', type=Path)
     parser.add_argument('--firewall-group')
     parser.add_argument('--automatic-refresh', action='store_true')
@@ -406,6 +506,8 @@ def main():
         if args.phase == 'stage':
             result = asyncio.run(stage(args.root, json.loads(args.candidate.read_bytes()),
                                        args.firewall_group, args.evidence, fixture))
+        elif args.phase == 'repair':
+            result = asyncio.run(repair(args.root, args.evidence, args.firewall_group, fixture))
         else:
             result = asyncio.run(refresh(args.root, args.evidence, args.firewall_group, fixture,
                                          automatic=args.automatic_refresh))

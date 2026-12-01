@@ -2230,8 +2230,8 @@ def test_workflow_keeps_old_lane_commands_and_bounded_installed_candidate_job():
     # tests/test_windows_task_runtime.py (#1920). New checks go in a new job.
     golden = {"passive-process-check": "fa89a68443d5cbbda12ea3513cd5cfa12bb5cb42adbf0f7744f240fdeb3b3d8b",
               "windows-private-config-tls": "7a355e16976e1ff7fc3423f58f6dd637b14ed0fb91f7d42d6465bb705bae7980"}
-    # Accepted since the freeze: three steps that each run native cases with no
-    # skip (#2247, #2269), and the general command leaves out the case that one
+    # Accepted since the freeze: steps that each run native cases with no
+    # skip (#2247, #2269, #2650), and the general command leaves out the case that one
     # of them runs alone (#2247). The case takes exactly these out and compares
     # the rest with the frozen hashes, so every older command stays as it was.
     # Each accepted step is frozen too, as it was accepted.
@@ -2239,6 +2239,8 @@ def test_workflow_keeps_old_lane_commands_and_bounded_installed_candidate_job():
                  "Require the native replaced-while-read cases with no skip":
                      "1752535296af4fd5375953cfd22c4b232a5a5ff8a6d5becc5a386459e64942c5"},
              "windows-private-config-tls": {
+                 "Require native current-account process observation and exact pointer repair":
+                     "7db2f85d57aaea0edc6f2e1a04fc86948d0bcc6f889a05198fbf14c5cc0770b0",
                  "Require the native replaced-root record cases with no skip":
                      "931cce3200d4218944a7fd82412022b6707e419dcde1d278bd6b22612c30d6c7",
                  "Require the stop command's reads against a writing host with no skip":

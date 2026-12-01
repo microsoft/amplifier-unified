@@ -518,11 +518,11 @@ async def _activate_serialized(manager, *, force=None):
             if isinstance(selected,dict) and isinstance(selected.get('requestId'),str):
                 from .app_features import record
                 await record(manager, selected['requestId'], 'error', detail='Feature activation failed validation. No installation was replayed; inspect the update diagnostics.')
-            from .update_diagnostics import exception_type
+            from .update_diagnostics import exception_facts
             last=manager.diagnostics.state.get('latest',{})
             if last.get('status')!='failed':
                 manager.diagnostics.begin('application',pending.get('revision'),application_extras=pending.get('extras'))
-                manager.diagnostics.record('activation-validation','failed',errorType=exception_type(error))
+                manager.diagnostics.record('activation-validation','failed',**exception_facts(error))
             state=manager.service.state['updates']
             if isinstance(state.get('pendingApp'),dict) and state['pendingApp'].get('generation') and state.get('phase')!='activating':
                 # Preserve the failed generation as evidence, but allow a later
@@ -813,14 +813,9 @@ async def _activate(manager, *, force=None, holds=None):
                 raise ValueError('The serving interpreter does not match the previous launch target')
             if old_pointer and old_pointer['bootstrap'] != bootstrap_identity(bootstrap):
                 raise ValueError('The previous launch target belongs to another bootstrap')
-            manual = None
-            if sys.platform == 'win32' and previous_artifact is None and not selected:
-                from .manual_app_handoff import recovery_context
-                manual = await recovery_context(manager)
-            if manual is not None:
-                previous_artifact = manual['artifact']
-                previous['artifact'] = previous_artifact
-            running_app = manual['app'] if manual is not None else running_application(manager)
+            # Current installation owners supply recovery identity. Completed
+            # manual repairs are history, not a selector for this replacement.
+            running_app = running_application(manager)
             recovery = {'pointer': old_pointer, 'python': installed_python, 'extras': extras,
                 'artifact': previous_artifact, 'installation': bootstrap_identity(old_prefix),
                 'bootstrap': bootstrap_identity(bootstrap),
@@ -829,9 +824,10 @@ async def _activate(manager, *, force=None, holds=None):
             if previous_runtime is not None:
                 recovery['consumerBundle'] = consumer_updates.current_delivery(manager.home)
                 recovery['consumerFolder'] = str(previous_runtime.folder)
-            if manual is not None:
-                recovery['manualHandoff'] = copy.deepcopy(manual)
-        except (OSError, ValueError, metadata.PackageNotFoundError):
+        except (OSError, ValueError, metadata.PackageNotFoundError) as error:
+            if sys.platform == 'win32':
+                raise ValueError('Windows activation requires a verified untouched previous installation for recovery; '
+                                 'the running host and launch target were not changed.') from error
             # Lack of old-host proof does not invalidate a qualified candidate,
             # but cannot authorize reopening the old host after a failed probe.
             pass
@@ -914,8 +910,8 @@ async def _activate(manager, *, force=None, holds=None):
         resolution_args=['--overrides',str(folder/'components.txt'),
                          '--with-requirements',str(folder/'components.txt')] if graph is not None else []
         from .application_generations import promote
-        # Upgrade older bootstraps once through uv. Thereafter this tested app
-        # environment is itself the live target: no second install or relocation.
+        # Boot the tested generation first, keeping the previous bootstrap for
+        # recovery. Post-ack maintenance then settles it at the stable location.
         if can_promote:
             target = manager.diagnostics.sync('replacement-promote', promote, manager.home, validated, bootstrap)
             promoted = target
@@ -1046,11 +1042,6 @@ async def restore_promoted_application(manager, promoted, recovery, bootstrap):
     else:
         graph = await manager.diagnostics.run('replacement-previous-components', components.read_graph,
             process, python, **({'artifact': recovery['artifact']} if recovery['artifact'] is not None else {}))
-    manual = recovery.get('manualHandoff')
-    if manual is not None:
-        from .manual_app_handoff import recovery_context
-        if await recovery_context(manager, expected=manual) != manual:
-            raise ValueError('The manual application recovery proof changed')
     async with manager.service.lock:
         state = manager.service.state['updates']
         if (state.get('pendingReplacement') != recovery['replacement'] or state.get('pendingRestart')
@@ -1058,8 +1049,7 @@ async def restore_promoted_application(manager, promoted, recovery, bootstrap):
                 or installed_extras() != extras
                 or bootstrap_identity(previous_runtime.folder / 'python' if previous_runtime is not None else Path(python).parent.parent) != recovery['installation']
                 or graph != recovery['graph']
-                or sorted([*components.installed_graph(),
-                           manual['app'] if manual is not None else running_application(manager)],
+                or sorted([*components.installed_graph(), running_application(manager)],
                           key=lambda row: row['name']) != recovery['graph']):
             manager.diagnostics.record('replacement-previous-components', 'failed', errorType='ValueError')
             raise ValueError('The serving installation or replacement changed during recovery')
@@ -1078,8 +1068,212 @@ async def restore_promoted_application(manager, promoted, recovery, bootstrap):
             state.clear()
             state.update(before)
             raise  # An unconfirmed state commit must not open this host's gate.
+        manager._storage_policy_due = True
     manager.wakeup.set()
     return True
+
+
+def _uv_settlement_witness(prefix, folder, artifact):
+    """Bound graph/receipt metadata once; final admission only stats these paths."""
+    from .runtime_environment_retention import stat_witness
+    paths = {prefix, prefix / 'lib', prefix / 'pyvenv.cfg', folder / 'validated.json',
+             folder / 'components.txt', Path(artifact['path'])}
+    for library in (prefix / 'lib').glob('python*'):
+        site = library / 'site-packages'
+        paths.update((library, site))
+        for info in site.glob('*.dist-info'):
+            paths.update((info, info / 'METADATA', info / 'direct_url.json'))
+            if len(paths) > 8192:
+                raise ValueError('Application metadata exceeds its inspection bound')
+    return {'witnesses': [[str(path), stat_witness(path)] for path in sorted(paths)]}
+
+
+async def settle_uv_running(manager):
+    """Finish a healthy promoted uv update at its ordinary stable tool location.
+
+    A stays rollback until B's first authenticated restart acknowledgement. Only
+    then may uv recreate A with B's exact wheel and dependency graph. The serving
+    B is never relocated or changed. An uncertain uv write keeps the ordinary
+    replacement fence; no automatic install or restart request is replayed.
+    """
+    from . import application_generations as generations, deployment_service as services
+    from . import update_retention as retention, consumer_installation
+    from .application_retention import _read
+    from .consumer_setup_operations import _settled_thread
+    from .runtime_environment_retention import references_unchanged
+    from .shared_state import shared_state_home
+    if (sys.platform not in {'linux', 'darwin'}
+            or os.path.lexists(manager.home / consumer_installation.BINDING)
+            or not os.path.lexists(manager.home / 'updates/application-active.json')
+            or retention.maintenance_blocked(manager) or manager.blockers()):
+        return False
+    identity = dict(manager.running_identity)
+    state = manager.service.state['updates']
+    result = copy.deepcopy(state.get('applicationResult') or {})
+    intent = copy.deepcopy(state.get('applicationIntent'))
+    if (result.get('phase') != 'restart-ack'
+            or any(result.get(key) != identity.get(key) for key in ('version', 'revision'))):
+        return False
+    admitted = False
+    try:
+        selected = generations.active(manager.home)
+        prefix = Path(sys.prefix).resolve()
+        if (not selected or selected.get('consumerBundle') or selected['prefix'] != prefix
+                or not Path(__file__).resolve().is_relative_to(prefix)
+                or any(selected.get(key) != identity.get(key) for key in ('version', 'revision'))
+                or not services.current_process_is_unit_managed(manager.home)):
+            return False
+        pointer = generations.binding_bytes(manager.home)
+        uv, launcher, python, previous = await installed_target()
+        stable = Path(previous['installation'])
+        base_python = Path(sys._base_executable).resolve()
+        if (not uv or stable.resolve() != stable or stable == prefix
+                or prefix.is_relative_to(stable) or stable.is_relative_to(prefix)
+                or Path(python) != prefix / 'bin/python' or not base_python.is_file()
+                or base_python.is_relative_to(stable)
+                or generations.bootstrap_identity(stable) != selected['bootstrap']):
+            return False
+        registration = services.registration(manager.home)
+        if not services.registration_targets(registration[1], home=manager.home,
+                launcher=Path(launcher), workspace=Path(manager.service.default_workspace),
+                ownership=shared_state_home()):
+            return False
+        folder = selected['folder']
+        validated = json.loads(_read(folder / 'validated.json'))
+        artifact = validated.get('artifact')
+        # Old VCS-only stages have no official wheel identity to reproduce.
+        # Keep them untouched until a normal official application update.
+        if artifact is None:
+            return False
+        artifacts.validate_descriptor(artifact, identity['version'])
+        if Path(artifact['path']).parent != folder:
+            raise ValueError('The qualified wheel belongs to another generation')
+        graph = components.validate_graph(validated['componentGraph'])
+        extras = validated_extras(validated['extras'])
+        installation = generations.bootstrap_identity(prefix)
+        if (validated.get('installation') != installation
+                or validated['componentDigest'] != components.digest(graph)
+                or extras != installed_extras()
+                or _read(folder / 'components.txt').decode() != components.requirements(graph)):
+            raise ValueError('The running application qualification changed')
+        app = next((row for row in graph if row['name'] == 'amplifier-unified'), {})
+        if (app.get('url') != SOURCE or app.get('revision') != identity['revision']
+                or app.get('version') != identity['version']
+                or app.get('delivery') != {key: artifact[key] for key in ('url', 'sha256')}):
+            raise ValueError('The running app differs from its official release')
+        if not os.path.lexists(artifact['path']):
+            restored = await artifacts.prepare(folder, identity['version'], identity['revision'],
+                delivery={key: artifact[key] for key in ('url', 'sha256')})
+            if restored != artifact:
+                raise ValueError('The retained release artifact changed')
+        await _settled_thread(artifacts.verify, artifact, identity['version'], identity['revision'])
+        witness = await _settled_thread(_uv_settlement_witness, prefix, folder, artifact)
+        output = await process(python, '-I', '-c', PROBE, *extras, timeout=30)
+        verified_version(manager, output, identity['version'], 'settlement-current-version')
+        if await components.read_graph(process, python, artifact=artifact) != graph:
+            raise ValueError('The serving components differ from their qualification')
+        workspaces = retention.workspace_paths(manager)
+        references = await retention._probe('application-references',
+            {'home': str(manager.home), 'workspaces': workspaces, 'paths': [str(stable)]}, timeout=45)
+        if references['protected']:
+            return False
+        target = {'version': identity['version'], 'revision': identity['revision'],
+            'attemptId': uuid.uuid4().hex, 'sourceInstanceId': identity['instanceId'], 'requestedAt': time.time(),
+            'stableInstallation': {**installation, 'prefix': str(stable)},
+            'qualification': {'app': app, 'extras': extras, 'artifact': artifact,
+                'dependencyDigest': components.digest([row for row in graph if row['name'] != 'amplifier-unified'])}}
+        async with manager.service.runtime_lifecycle():
+            async with manager.lock:
+                if retention.maintenance_blocked(manager, owned_lock=True) or manager.blockers():
+                    return False
+                if await retention._probe('application-processes', {'paths': [str(stable)]}, timeout=15):
+                    return False
+                async with manager.service.lock:
+                    state = manager.service.state['updates']
+                    if (retention.maintenance_blocked(manager, owned_lock=True) or manager.blockers()
+                            or manager.running_identity != identity or state.get('applicationResult') != result
+                            or state.get('applicationIntent') != intent or installed_extras() != extras
+                            or retention.workspace_paths(manager) != workspaces
+                            or not references_unchanged(references) or not references_unchanged(witness)
+                            or generations.binding_bytes(manager.home) != pointer
+                            or generations.active(manager.home) != selected
+                            or generations.bootstrap_identity(stable) != selected['bootstrap']
+                            or services.registration(manager.home) != registration):
+                        return False
+                    manager.diagnostics.begin('application', identity['revision'], target['attemptId'],
+                        application_extras=extras)
+                    from .update_health import claim_replacement
+                    manager._replacing = target['attemptId']
+                    claim_replacement(manager._replacing)
+                    state.update(phase='activating', pendingReplacement=copy.deepcopy(target), error=None,
+                        detail='Finishing the application update, then restarting Amplifier.')
+                    admitted = True
+                    manager._derive_state()
+                    manager.service._publish_changes(globals={'updates'})
+                # venv scripts and uv receipts name their installation directory.
+                # Recreate through uv; never move/copy B or link its installed files.
+                env = {**git_environment(), 'UV_TOOL_DIR': str(stable.parent),
+                    'UV_TOOL_BIN_DIR': str(Path(launcher).parent), 'UV_NO_CONFIG': '1', 'UV_NO_PROGRESS': '1'}
+                await manager.diagnostics.run('settlement-install', process, uv, 'tool', 'install', '--force',
+                    '--python', str(base_python), '--link-mode', 'copy',
+                    '--overrides', str(folder / 'components.txt'), '--with-requirements', str(folder / 'components.txt'),
+                    install_requirement(identity['revision'], extras, artifact), env=env, timeout=900)
+                stable_python = stable / 'bin/python'
+                output = await manager.diagnostics.run('settlement-probe', process,
+                    stable_python, '-I', '-c', PROBE, *extras, timeout=30)
+                verified_version(manager, output, identity['version'], 'settlement-version')
+                actual = await manager.diagnostics.run('settlement-components', components.read_graph,
+                    process, stable_python, artifact=artifact)
+                if actual != graph or generations.bootstrap_identity(stable) != target['stableInstallation']:
+                    raise ValueError('The stable installation differs from the qualified app')
+                async with manager.service.lock:
+                    if (manager.service.state['updates'].get('pendingReplacement') != target
+                            or manager.running_identity != identity or not references_unchanged(witness)
+                            or services.registration(manager.home) != registration
+                            or generations.binding_bytes(manager.home) != pointer):
+                        raise ValueError('The installation changed before the final restart')
+                    generations.settle_at_bootstrap(manager.home, selected,
+                        selected['bootstrap'], target['stableInstallation'])
+                    manager.service.state['updates'].update(pendingReplacement=None,
+                        pendingRestart=copy.deepcopy(target), phase='activating', error=None)
+                    manager._derive_state()
+                    manager.service._publish_changes(globals={'updates'})
+                await request_managed_restart(manager)
+        return True
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, TimeoutError, asyncio.CancelledError) as error:
+        if admitted:
+            from .update_diagnostics import exception_facts
+            manager.diagnostics.record('settlement', 'failed', **exception_facts(error))
+            await manager.publish(phase='interrupted' if isinstance(error, asyncio.CancelledError) else 'error',
+                error='The final application installation could not be confirmed. Work remains paused until the installation is repaired and restarted.',
+                detail='No installation or conversation work will be replayed.')
+        if isinstance(error, asyncio.CancelledError):
+            raise
+        return admitted
+
+
+async def verify_uv_settlement(manager, target):
+    """Only the stable successor may acknowledge this same-version restart."""
+    if 'stableInstallation' not in target:
+        return True
+    from . import application_generations as generations, deployment_service as services, consumer_installation
+    try:
+        proof = target['stableInstallation']
+        prefix = Path(sys.prefix).resolve()
+        if (sys.platform not in {'linux', 'darwin'} or not isinstance(proof, dict)
+                or set(proof) != {'prefix', 'digest'} or str(prefix) != proof['prefix']
+                or not Path(__file__).resolve().is_relative_to(prefix)
+                or os.path.lexists(manager.home / consumer_installation.BINDING)
+                or generations.binding_bytes(manager.home) is not None
+                or generations.bootstrap_identity(prefix) != proof
+                or not services.current_process_is_unit_managed(manager.home)):
+            return False
+        uv, _, python, previous = await installed_target()
+        return bool(uv and Path(previous['installation']) == prefix and Path(python) == prefix / 'bin/python'
+            and generations.bootstrap_identity(prefix) == proof
+            and generations.binding_bytes(manager.home) is None)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return False
 
 
 async def request_managed_restart(manager, *, recovery=None):

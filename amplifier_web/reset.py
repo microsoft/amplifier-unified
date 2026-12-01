@@ -71,6 +71,17 @@ def home_path(args):
                 or os.environ.get("AMPLIFIER_WEB_DATA_DIR") or Path.home() / ".amplifier-unified").expanduser().resolve()
 
 
+def require_script_installation(home):
+    # This emergency owner stays dependency-free and never follows a damaged
+    # packaged binding. Its presence, including a dangling link, reserves the
+    # data for that installer: resetting a separate uv tool would not repair it.
+    if os.path.lexists(Path(home) / "config/consumer-installation.json"):
+        raise ValueError(
+            "This data folder belongs to a full installer. The script reset cannot repair it. "
+            "Keep the installation and follow the repair guidance in docs/RESET.md. "
+            "Your installation and data were not changed.")
+
+
 _REPORT = None
 
 
@@ -402,7 +413,8 @@ def service_commands(home):
         start = ["systemctl", "--user", "start", UNIT]
         loaded = None
     else:
-        raise ValueError("Reset supports Linux, WSL and macOS. Use WSL for Windows installations.")
+        raise ValueError("Reset repairs script installations on Linux, WSL and macOS. "
+                         "For native Windows, use Windows Setup under the same Windows account.")
     if "--data-dir" not in args or args.index("--data-dir") + 1 >= len(args):
         raise ValueError("The service data directory could not be verified.")
     owned = Path(args[args.index("--data-dir") + 1]).expanduser().resolve()
@@ -664,6 +676,7 @@ def tool_recovery_root(tool_root):
 
 
 def repair(home, uv, tool_root, bin_root, source, env, service, no_start):
+    require_script_installation(home)
     # Different profiles can share one uv tool directory. Acquire in the same
     # order as explicit/in-app retention; never invert these two process leases.
     with reset_retention.lease(home) as owner:
@@ -825,10 +838,12 @@ def run(args):
     report = None
     try:
         if os.name == "nt":
-            raise ValueError("Run reset inside WSL; native Windows hosting is not supported.")
+            raise ValueError("For native Windows, use Windows Setup under the same Windows account "
+                             "to keep your chats and settings. WSL installations are separate.")
         home = home_path(args)
         if home in {Path.home().resolve(), Path(home.anchor)}:
             raise ValueError("Use a dedicated Unified data directory, not a home or filesystem root.")
+        require_script_installation(home)
         if getattr(args, "cleanup_only", False):
             if args.dry_run:
                 print("Nothing changed. Cleanup retries only obsolete committed successful reset sets.")
@@ -892,6 +907,7 @@ def run(args):
 
 
 def perform(args, home, service):
+    require_script_installation(home)
     if os.environ.get("AMPLIFIER_SOURCE_STORE"):
         raise ValueError("Unset AMPLIFIER_SOURCE_STORE for reset. External/shared source stores are not reset.")
     uv = find_uv()

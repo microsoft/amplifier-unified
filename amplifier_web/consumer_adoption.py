@@ -66,8 +66,18 @@ def _record(db, kind, identity):
     return value
 
 
+def settlement_restart_matches(updates, expected):
+    """Only the exact automatic Setup operation may recover its restart fence."""
+    from .consumer_setup_operations import owns_settlement_restart
+    return (updates.get("phase") == "activating"
+            and owns_settlement_restart(updates.get("pendingRestart"), expected)
+            and not any(updates.get(key) for key in
+                ("pendingApp", "pendingReplacement", "pendingRelease", "pendingRollback", "pendingSmartTools", "activation"))
+            and (updates.get("drain") or {}).get("phase") not in {"waiting", "draining", "replacing", "releasing"})
+
+
 def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_reader=None,
-              allow_idle_workers=False):
+              allow_idle_workers=False, expected_update=None):
     from .update_blockers import working_sessions
     from .generation_leases import references
     from .session_projection import hydrate
@@ -88,6 +98,12 @@ def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_
         hydrate(home, state, db, file_reader=file_reader)
         sessions = state["sessions"]
         updates = _record(db, "global", "updates")
+        if expected_update is not None:
+            if not settlement_restart_matches(updates, expected_update):
+                raise ValueError("The saved update is not this installation's recovery operation.")
+            # Only stopped explicit recovery supplies the saved exact marker.
+            # Other pending owners below remain refusals; default reads remain strict.
+            updates = {**updates, "pendingRestart": None, "activation": None}
         settings = _record(db, "global", "settings")
         live_leases = lease_reader(home)
         if (working_sessions(SimpleNamespace(state=state)) or (live_leases and not allow_idle_workers)
@@ -157,12 +173,13 @@ def _retained_store(row, locations):
             os.environ["AMPLIFIER_HOME"] = previous
 
 
-def _snapshot_existing(home, *, locations, allow_idle_workers=False):
+def _snapshot_existing(home, *, locations, allow_idle_workers=False, expected_update=None, file_reader=None):
     # Windows supplies its own private readers to the shared snapshot above.
     # This additional missing-root admission belongs only to POSIX setup.
     from .consumer_ownership import inspect, require_unused
     _, ownership = inspect(locations["ownership"])
-    snapshot = _snapshot(home, locations=locations, allow_idle_workers=allow_idle_workers)
+    snapshot = _snapshot(home, locations=locations, allow_idle_workers=allow_idle_workers,
+                         expected_update=expected_update, file_reader=file_reader)
     if ownership["state"] == "absent":
         require_unused(home, locations["shared"])
     if inspect(locations["ownership"])[1] != ownership:

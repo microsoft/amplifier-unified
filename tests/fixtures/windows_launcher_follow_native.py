@@ -480,7 +480,7 @@ def run(case="follow"):
         from amplifier_web import auth, browser_entry
         from amplifier_web import windows_app_recovery as recovery, windows_consumer as consumer
         from amplifier_web import windows_consumer_shell as shell, windows_installation
-        from amplifier_web import windows_launcher_files as listed_files, windows_launcher_follow as offer
+        from amplifier_web import windows_launcher_follow as offer
         from amplifier_web import windows_launcher_refresh as refresher
         from amplifier_web import windows_launcher_task as task, windows_service
         from amplifier_web import windows_task_runtime as runtime, windows_uninstall
@@ -540,6 +540,21 @@ def run(case="follow"):
 
         def set_aside():
             return sorted(path.name for path in root.glob("launcher-*"))
+
+        def backups_recorded(previous=None):
+            with refresher.try_lock(home) as held:
+                if not held:
+                    return False
+                kept = record(refresher.KEPT) or {"schema": 1, "paths": []}
+                for name in set_aside():
+                    path = root / name
+                    assert str(path) in kept["paths"], (path, kept)
+                    if previous is not None and path == previous:
+                        assert generations.bootstrap_identity(path)["digest"] == earlier["identity"]["digest"]
+                    else:
+                        proof = kept.get("proofs", {}).get(str(path)) or {}
+                        assert name.startswith("launcher-not-used") and proof.get("kind") == "unused-launcher", kept
+                return True
 
         def observe():
             journal = record(refresher.JOURNAL) or {}
@@ -759,11 +774,7 @@ def run(case="follow"):
                 report["refusalAncestry"] = ancestry_observation(runtime, spec)
                 raise
             assert decision["ok"] and decision["action"] == "refresh" and not decision["changed"], decision
-            # A launcher from before this change lacks files that the list names
-            # now. The comparison reports them, and the launcher differs.
-            difference = listed_files.differs(launcher, prefixes[0])
-            assert difference["differs"] is True and difference["files"], difference
-            # The app is newer than the launcher and its files differ. No record
+            # The app is newer than the stable installation. No record
             # says that this app version's start was confirmed: nothing starts.
             assert recovery.read(spec) is None
             # The host saves what it compared. Only then is "no request" a decision.
@@ -777,7 +788,7 @@ def run(case="follow"):
             assert apps_list() == old["version"] and refresher.launcher_facts(launcher) == earlier
             assert healthy(health()) and not calls(root)
             passed(2, seconds=first["seconds"], port=port, health=started, decision=decision["message"],
-                   difference=difference, compared=compared, decided=decided, appState=app_state(home))
+                   compared=compared, decided=decided, appState=app_state(home))
 
             def update(index, uv_mode, status="acknowledged"):
                 """What an app update leaves, written with the app stopped. Then the launcher's own start."""
@@ -785,7 +796,7 @@ def run(case="follow"):
                 assert host_run and host_run["phase"] == "listening", host_run
                 stop()
                 use_uv(root, uv_mode)
-                if generations.active(home)["generation"] != validated[index]["generation"]:
+                if (generations.active(home) or {}).get("generation") != validated[index]["generation"]:
                     generations.promote(home, validated[index], launcher)
                 bootstrap = generations.bootstrap_identity(launcher)
                 recovery._write(spec, {
@@ -820,7 +831,7 @@ def run(case="follow"):
                 assert (helper["request"], helper["state"], helper["result"]) == (identity, "settled", "rolled-back"), helper
                 assert refresher.unfinished(home) is None
                 assert refresher.launcher_facts(launcher) == earlier, "The earlier launcher is not in place"
-                assert not set_aside(), set_aside()
+                wait("unused replacement copies belong to retention", backups_recorded, 60)
                 assert not (root / f"amplifier_unified-{new['version']}-py3-none-any.whl").exists()
                 assert json.loads((root / consumer.RECEIPT).read_text())["version"] == old["version"]
                 version = execute([launcher_python, "-I", "-c", "import amplifier_web; print(amplifier_web.__version__)"])
@@ -831,7 +842,7 @@ def run(case="follow"):
                 wait("the helper task is removed", lambda: helper_task().get("exists") is False, 240)
                 return helper, now
 
-            def followed(request, result, prefix):
+            def followed(request, result):
                 """After a refresh that worked: the launcher is the app's, and everything else is as before."""
                 assert result["result"] == "refreshed", result
                 helper = record(refresher.RECORD)
@@ -839,23 +850,21 @@ def run(case="follow"):
                 fresh = refresher.launcher_facts(launcher)
                 assert (fresh["version"], fresh["revision"]) == (new["version"], new["revision"])
                 assert fresh["identity"]["prefix"] == earlier["identity"]["prefix"], "The launcher is at another path"
-                assert generations.active(home)["bootstrap"] == fresh["identity"], "The launch record names another launcher"
+                assert generations.active(home) is None, "The settled installation retained a duplicate selection"
+                launch_python, target = windows_service._launch_python(spec)
+                assert target is None and os.path.samefile(launch_python, launcher / "Scripts/pythonw.exe")
                 assert refresher.unfinished(home) is None
                 previous = Path(helper["previous"])
-                assert generations.bootstrap_identity(previous)["digest"] == earlier["identity"]["digest"]
-                assert set_aside() == [previous.name]
-                # The helper writes this record after it released the refresh lock.
-                wait("the record of the kept launcher folder",
-                     lambda: record(refresher.KEPT) == {"schema": 1, "paths": [str(previous)]}, 60)
+                # Retention can finish before this observer. Read its exact
+                # record and payload together under the existing refresh lock.
+                wait("the previous installation is recorded or retired", lambda: backups_recorded(previous), 60)
                 assert json.loads((root / consumer.RECEIPT).read_text())["version"] == new["version"]
                 assert (root / consumer.QUALIFICATION).is_file()
                 wait("the app is ready on the new launcher", lambda: (lambda value: healthy(value) and value)(health()), 240)
                 assert windows_installation.saved_port(home) == port and windows_service._read(home)[1] == spec
                 assert apps_list() == new["version"] and shell.listed(root)
                 wait("the helper task is removed", lambda: helper_task().get("exists") is False, 240)
-                difference = listed_files.differs(launcher, prefix)
-                assert difference == {"differs": False, "files": [], "packages": [], "unreadable": []}, difference
-                return helper, fresh, previous, difference
+                return helper, fresh, previous
 
             begin(3)
             # As after a real update: the app starts, and the record does not say yet
@@ -926,7 +935,7 @@ def run(case="follow"):
                 assert request_seconds >= 0, (one["at"], pressed_at)
                 assert one["target"]["generation"] == validated[0]["generation"] and one["registration"] == spec.registration_id
                 settled = wait("the request is closed", closed(one["id"]), 1500)
-                helper, fresh, previous, difference = followed(one, settled, prefixes[0])
+                helper, fresh, previous = followed(one, settled)
                 # The app saved this attempt before the refresh, with no result. Wait for the result.
                 done = wait("the app has saved the result", lambda: (lambda value: (
                     value.get("attempt") or {}).get("id") == one["id"] and value["attempt"].get("result")
@@ -937,14 +946,15 @@ def run(case="follow"):
                 assert not automatic(), switches()
                 passed(5, action=pressed, secondsFromActionToRequest=request_seconds, helperRecord=helper,
                        launcher=launcher_now(), keptLauncher=previous.name, port=port, appsList=apps_list(),
-                       difference=difference, appState=app_state(home))
+                       stablePayloadSelected=True, appState=app_state(home))
 
                 begin(6)
                 decided = settle("after the refresh that the page asked for")
                 state = follow_state()
                 assert record(refresher.REQUEST) == settled
                 assert helper_task().get("exists") is False and not processes(HELPER)
-                assert refresher.launcher_facts(launcher) == fresh and set_aside() == [previous.name]
+                assert refresher.launcher_facts(launcher) == fresh
+                wait("obsolete installations remain recorded or retired", lambda: backups_recorded(previous), 60)
                 assert state.get("attempt") == done["attempt"] and not state.get("requested"), state
                 assert not automatic() and healthy(health())
                 passed(6, decided=decided, switches=switches(), appState=app_state(home))
@@ -1034,13 +1044,13 @@ def run(case="follow"):
             three = wait("the app's request for the next app version", request_after(one["id"], two["id"]), 600)
             assert three["target"]["generation"] == validated[2]["generation"]
             settled_three = wait("the request is closed", closed(three["id"]), 1500)
-            helper, fresh, previous, difference = followed(three, settled_three, prefixes[2])
+            helper, fresh, previous = followed(three, settled_three)
             assert calls(root) == ["fail", "hang"]
             done = wait("the app has saved the result", lambda: (lambda value: (
                 value.get("attempt") or {}).get("id") == three["id"] and value)(follow_state()), 120)
             assert done["attempt"]["result"] == "refreshed" and done["phase"] == "done", done
             passed(7, helperRecord=helper, launcher=launcher_now(), keptLauncher=previous.name, port=port,
-                   appsList=apps_list(), difference=difference, appState=app_state(home))
+                   appsList=apps_list(), stablePayloadSelected=True, appState=app_state(home))
 
             begin(8)
             before = health()

@@ -74,6 +74,29 @@ def test_installed_health_does_not_hide_a_failed_command(native_fixture, monkeyp
         native_fixture.installed_health(tmp_path, candidate_source='b' * 40)
 
 
+def test_native_repair_runs_the_selected_setup_cleanup_program(native_fixture):
+    import re
+    source = (native_fixture.ROOT / 'scripts/windows_bootstrap_native.cs').read_text(encoding='utf-8')
+    expected = re.search(r'internal const string MaintenanceCleanupCode=@"(.*?)";', source, re.S).group(1)
+    assert native_fixture.maintenance_cleanup_source() == expected.replace('""', '"')
+
+
+def test_native_repair_preservation_detects_changed_and_missing_work(native_fixture, tmp_path):
+    subject = native_fixture.load('packaged_repair_snapshot_fixture',
+                                  native_fixture.ROOT / 'tests/fixtures/windows_packaged_update_native.py')
+    history = tmp_path / 'app/sessions/owned/transcript.jsonl'
+    history.parent.mkdir(parents=True)
+    history.write_bytes(b'saved work\n')
+    baseline = subject.preserved_repair_files(tmp_path)
+    assert baseline == {'app/sessions/owned/transcript.jsonl': hashlib.sha256(b'saved work\n').hexdigest()}
+    (tmp_path / 'program.exe').write_bytes(b'replacement program')
+    assert subject.preserved_repair_files(tmp_path) == baseline
+    history.write_bytes(b'changed work\n')
+    assert subject.preserved_repair_files(tmp_path) != baseline
+    history.unlink()
+    assert subject.preserved_repair_files(tmp_path) == {}
+
+
 def payload(folder, version, revision):
     site = folder / "python/Lib/site-packages"
     info = site / f"amplifier_unified-{version}.dist-info"
@@ -118,8 +141,9 @@ def rows(runtime):
 
 
 @pytest.fixture
-async def installed(tmp_path, monkeypatch):
-    root, old, new = tmp_path / "installation", ("1.0.0", "a" * 40), ("2.0.0", "b" * 40)
+async def installed(tmp_path, monkeypatch, request):
+    root, new = tmp_path / "installation", ("2.0.0", "b" * 40)
+    old = new if getattr(request, "param", None) == "same-version" else ("1.0.0", "a" * 40)
     home = root / "app"
     (home / "config/services").mkdir(parents=True)
     delivery = payload(root / "host", *old)
@@ -147,6 +171,15 @@ async def installed(tmp_path, monkeypatch):
                 raw = (path / name).read_bytes()
                 assert len(raw) <= limit
                 return raw
+            def publish_private(self, name, content, *, replace=False):
+                target = path / name
+                if target.exists() and not replace:
+                    raise FileExistsError(name)
+                target.write_bytes(content)
+            def remove_private(self, name, expected_sha256):
+                target = path / name
+                assert hashlib.sha256(target.read_bytes()).hexdigest() == expected_sha256
+                target.unlink()
         yield Owned()
     monkeypatch.setattr(windows_files, "address", lambda path: Path(path))
     monkeypatch.setattr(windows_files, "directory", directory)
@@ -233,6 +266,20 @@ async def test_native_setup_selection_is_private_and_bound_to_inventory(installe
         native.runtime(t.root)
 
 
+@pytest.mark.parametrize('installed', ['same-version'], indirect=True)
+async def test_same_version_active_payload_settles_without_duplicate_or_metadata_change(installed):
+    t = installed
+    before = generations.bootstrap_identity(t.root / 'host/python')
+    target = generations.active(t.home)
+    assert target['version'] == t.old[0] == t.new[0]
+    assert refresh.plan(t.service, t.home)['action'] == 'refresh'
+    result = await refresh.refresh(t.service, t.home, process=t.process)
+    assert result['ok'] and result['ready']
+    assert generations.active(t.home) is None
+    assert generations.bootstrap_identity(t.root / 'host/python') == before
+    assert native.runtime(t.root).manifest['source'] == t.new[1]
+
+
 async def test_shared_baseline_reads_complete_native_installation_binding(installed):
     from amplifier_web import consumer_installation
     t = installed
@@ -262,7 +309,7 @@ async def test_changed_setup_receipt_never_becomes_an_update_target(installed, m
     assert not t.service.events
 
 
-async def test_complete_launcher_refresh_reuses_pointer_and_keeps_manifest_bytes(installed):
+async def test_complete_refresh_runs_from_one_selected_installed_payload(installed):
     t = installed
     original = (t.root / "host/bundle.json").read_bytes()
     target = generations.active(t.home)
@@ -272,8 +319,43 @@ async def test_complete_launcher_refresh_reuses_pointer_and_keeps_manifest_bytes
     assert (t.root / "host/bundle.json").read_bytes() == expected
     assert (Path(result["previousLauncher"]) / "bundle.json").read_bytes() == original
     assert native.record(t.home)["revision"] == t.new[1]
-    assert generations.active(t.home)["bootstrap"] == generations.bootstrap_identity(t.root / "host/python")
-    assert generations.active(t.home)["generation"] == target["generation"]
+    assert generations.active(t.home) is None
+    task = SimpleNamespace(python=str(t.root / "host/python/pythonw.exe"), data_dir=str(t.home))
+    python, current = service._launch_python(task)
+    assert Path(python) == t.root / "host/python/pythonw.exe" and current is None
+    # The helper still executes from the staged payload. Retention must leave
+    # it until this process exits, while the restarted host uses the stable one.
+    assert target["folder"].is_dir()
+    assert not any('print("compatible")' in part for call in t.calls for part in call)
+    assert not refresh.unfinished(t.home)
+
+
+async def test_complete_refresh_removes_pointer_before_starting_successor(installed):
+    t = installed
+    start = t.service.start
+    observations = []
+    def starting():
+        observations.append((generations.active(t.home), native.record(t.home)["revision"]))
+        start()
+    t.service.start = starting
+    result = await refresh.refresh(t.service, t.home, process=t.process)
+    assert result["ok"] and observations == [(None, t.new[1])]
+
+
+async def test_landed_pointer_settlement_failure_restores_original_selection(installed, monkeypatch):
+    t = installed
+    pointer = t.home / "updates/application-active.json"
+    saved = pointer.read_bytes()
+    settle = generations.settle_at_bootstrap
+    def fail_after_settle(*args):
+        settle(*args)
+        assert not pointer.exists()
+        raise OSError("lost result after the pointer was retired")
+    monkeypatch.setattr(generations, "settle_at_bootstrap", fail_after_settle)
+    result = await refresh.refresh(t.service, t.home, process=t.process)
+    assert not result["ok"] and result["rolledBack"] and result["ready"]
+    assert pointer.read_bytes() == saved
+    assert native.runtime(t.root).manifest["source"] == t.old[1]
     assert not refresh.unfinished(t.home)
 
 
@@ -342,3 +424,20 @@ async def test_native_companion_observation_rejects_another_task(installed, monk
     with pytest.raises(ValueError, match='another installation'):
         await native.observe_installed(t.root)
     assert t.service.events == []
+
+
+async def test_complete_failed_payload_is_recorded_for_retention_without_early_deletion(installed, monkeypatch):
+    t = installed
+    t.fault['audit'] = True
+    async def forbidden(_):
+        pytest.fail('The complete failed copy must remain owned until retention proves it inactive')
+    monkeypatch.setattr(refresh, '_discard', forbidden)
+    result = await refresh.refresh(t.service, t.home, process=t.process)
+    assert result['rolledBack'] and result['ready']
+    kept = refresh.read_json(t.home, refresh.KEPT)
+    unused = Path(kept['paths'][0])
+    proof = kept['proofs'][str(unused)]
+    assert unused.name == 'launcher-not-used' and unused.is_dir()
+    assert proof['kind'] == 'unused-launcher'
+    assert native.repair_snapshot(unused, expected_sha256=proof['manifestSha256']) == proof['snapshot']
+    assert refresh.unfinished(t.home) is None

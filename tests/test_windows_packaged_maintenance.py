@@ -1,5 +1,6 @@
 """Stopped Setup repair through the real packaged refresh/rollback owners."""
 from contextlib import contextmanager, nullcontext
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -82,6 +83,214 @@ async def test_setup_updates_baseline_keeps_old_files_and_never_starts(maintenan
     assert journal["setup"]["selection"] == str(t.selection)
 
 
+def same_release(t):
+    """The exact published package can repair itself without another version."""
+    (t.home / "updates/application-active.json").unlink()
+    shutil.rmtree(t.stage)
+    shutil.copytree(t.root / "host", t.stage)
+    t.selection.write_text(json.dumps({"schema": 2, "kind": payload.KIND,
+        "version": t.old[0], "source": t.old[1], "delivery": t.receipt["delivery"]}))
+
+
+@pytest.mark.parametrize("damage", ["none", "changed", "missing"])
+async def test_explicit_same_release_repair_restores_program_files_and_preserves_stopped_data(maintenance, damage):
+    t = maintenance
+    same_release(t)
+    path = t.root / "host/python/python.exe"
+    if damage == "changed":
+        path.write_bytes(b"damaged original program")
+    elif damage == "missing":
+        path.unlink()
+    before = path.read_bytes() if path.exists() else None
+    observed = payload.repair_snapshot(t.root / "host",
+        expected_sha256=t.receipt["delivery"]["manifestSha256"])
+    result = await run(t)
+    assert result["ok"] and result["committed"] and not result["started"] and not result["ready"]
+    assert payload.runtime(t.root).manifest["version"] == t.old[0]
+    assert path.read_bytes() == (t.stage / "python/python.exe").read_bytes()
+    previous = Path(result["previousLauncher"])
+    old_file = previous / "python/python.exe"
+    assert (old_file.read_bytes() if old_file.exists() else None) == before
+    proof = {"manifestSha256": t.receipt["delivery"]["manifestSha256"], "snapshot": observed}
+    assert refresh.read_json(t.home, refresh.JOURNAL)["setupBaseline"] == proof
+    assert refresh.read_json(t.home, refresh.KEPT)["proofs"][str(previous)] == proof
+    assert generations.active(t.home) is None and not t.service.events
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+
+
+@pytest.mark.parametrize("missing", [False, True])
+async def test_failed_repair_restores_exact_damaged_bytes_without_claiming_health(maintenance, missing):
+    t = maintenance
+    same_release(t)
+    path = t.root / "host/python/python.exe"
+    if missing:
+        path.unlink()
+    else:
+        path.write_bytes(b"damaged original program")
+    before = originals(t)
+    snapshot = payload.repair_snapshot(t.root / "host", expected_sha256=t.receipt["delivery"]["manifestSha256"])
+    t.fault["audit"] = True
+    result = await run(t)
+    assert not result["ok"] and result["rolledBack"] and result["settled"]
+    assert not result["running"] and not result["ready"] and result["stopPreserved"]
+    assert payload.repair_snapshot(t.root / "host", expected_sha256=t.receipt["delivery"]["manifestSha256"]) == snapshot
+    with pytest.raises((OSError, ValueError)):
+        payload.runtime(t.root)
+    unchanged(t, before)
+    assert refresh.unfinished(t.home) is None
+
+
+@pytest.mark.parametrize("missing", [False, True])
+async def test_explicit_retry_uses_verified_stage_when_old_python_cannot_run(maintenance, missing):
+    t = maintenance
+    same_release(t)
+    path = t.root / "host/python/python.exe"
+    if missing:
+        path.unlink()
+    else:
+        path.write_bytes(b"original Python cannot run")
+    t.fault["audit"] = True
+    failed = await run(t)
+    assert failed["rolledBack"] and failed["settled"] and not failed["ready"]
+    journal_path = t.home / "config/services" / refresh.JOURNAL
+    previous = journal_path.read_bytes()
+    evidence = t.root / ("upgrade-" + "f" * 32 + "-previous.json")
+    t.fault.clear()
+    repaired = await run(t, retry_completed=hashlib.sha256(previous).hexdigest(), retry_evidence=evidence)
+    assert repaired["ok"] and repaired["committed"] and not repaired["started"] and not repaired["ready"]
+    assert evidence.read_bytes() == previous
+    assert payload.runtime(t.root).manifest["version"] == t.old[0]
+    assert path.read_bytes() == (t.stage / "python/python.exe").read_bytes()
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+    assert not t.service.events and generations.active(t.home) is None
+
+
+async def test_retry_validates_current_baseline_instead_of_reusing_failed_attempt_snapshot(maintenance):
+    t = maintenance
+    same_release(t)
+    path = t.root / "host/python/python.exe"
+    path.unlink()
+    t.fault["audit"] = True
+    assert (await run(t))["rolledBack"]
+    journal_path = t.home / "config/services" / refresh.JOURNAL
+    historical = json.loads(journal_path.read_bytes())
+    historical["old"] = {"not": "current installation authority"}
+    historical["setupTask"] = "historical task, not the current observed owner"
+    journal_path.write_text(json.dumps(historical))
+    previous = journal_path.read_bytes()
+    # The completed record is history. A later known-file change does not make
+    # it an unfinished operation or authorize restoring its earlier snapshot.
+    path.write_bytes(b"current damaged Python")
+    t.fault.clear()
+    repaired = await run(t, retry_completed=hashlib.sha256(previous).hexdigest(),
+                         retry_evidence=t.root / ("upgrade-" + "f" * 32 + "-previous.json"))
+    assert repaired["committed"]
+    assert (Path(repaired["previousLauncher"]) / "python/python.exe").read_bytes() == b"current damaged Python"
+
+
+async def test_retry_interrupted_before_new_journal_keeps_terminal_result_and_can_try_again(maintenance, monkeypatch):
+    t = maintenance
+    same_release(t)
+    (t.root / "host/python/python.exe").unlink()
+    t.fault["audit"] = True
+    assert (await run(t))["rolledBack"]
+    journal_path = t.home / "config/services" / refresh.JOURNAL
+    previous = journal_path.read_bytes()
+    digest = hashlib.sha256(previous).hexdigest()
+    evidence = t.root / ("upgrade-" + "f" * 32 + "-previous.json")
+    t.fault.clear()
+    write = refresh._write
+    def ended(owner, path, raw):
+        if path == journal_path and not json.loads(raw).get("done"):
+            raise KeyboardInterrupt()
+        return write(owner, path, raw)
+    monkeypatch.setattr(refresh, "_write", ended)
+    with pytest.raises(KeyboardInterrupt):
+        await run(t, retry_completed=digest, retry_evidence=evidence)
+    assert journal_path.read_bytes() == previous and evidence.read_bytes() == previous
+    monkeypatch.setattr(refresh, "_write", write)
+    assert (await run(t, retry_completed=digest, retry_evidence=evidence))["committed"]
+
+
+@pytest.mark.parametrize("change", ["digest", "unknown", "committed", "evidence", "selection"])
+async def test_explicit_retry_never_replays_an_unknown_or_different_operation(maintenance, change):
+    t = maintenance
+    same_release(t)
+    (t.root / "host/python/python.exe").unlink()
+    t.fault["audit"] = True
+    assert (await run(t))["rolledBack"]
+    t.fault.clear()
+    journal_path = t.home / "config/services" / refresh.JOURNAL
+    journal = json.loads(journal_path.read_bytes())
+    if change == "unknown":
+        journal.pop("done")
+    elif change == "committed":
+        journal["result"] = "refreshed"
+    elif change == "selection":
+        journal["setup"]["selectionSha256"] = "0" * 64
+    journal_path.write_text(json.dumps(journal))
+    previous = journal_path.read_bytes()
+    digest = "0" * 64 if change == "digest" else hashlib.sha256(previous).hexdigest()
+    evidence = t.root / ("upgrade-" + "f" * 32 + "-previous.json")
+    if change == "evidence":
+        evidence.write_text("different private diagnostic")
+    before = originals(t)
+    with pytest.raises((ValueError, refresh.Refused)):
+        await run(t, retry_completed=digest, retry_evidence=evidence)
+    assert journal_path.read_bytes() == previous
+    unchanged(t, before)
+
+
+@pytest.mark.parametrize("change", ["source", "delivery", "older"])
+async def test_repair_selection_cannot_change_identity_or_downgrade(maintenance, monkeypatch, change):
+    from tests.test_windows_packaged_host import payload as make_payload
+    t = maintenance
+    same_release(t)
+    selected = json.loads(t.selection.read_text())
+    if change != "delivery":
+        shutil.rmtree(t.stage)
+        selected["version"] = "0.9.0" if change == "older" else t.old[0]
+        selected["source"] = "f" * 40
+        selected["delivery"] = make_payload(t.stage, selected["version"], selected["source"])
+    else:
+        selected["delivery"]["sha256"] = "0" * 64
+    t.selection.write_text(json.dumps(selected))
+    before = originals(t)
+    monkeypatch.setattr(upgrade.service, "command", lambda *args: pytest.fail("Invalid selection must not Stop"))
+    with pytest.raises(refresh.Refused, match="older|different package identity"):
+        await run(t, stop=True)
+    unchanged(t, before)
+
+
+@pytest.mark.parametrize("change", ["manifest", "metadata", "receipt", "extra", "link", "hardlink"])
+async def test_repair_never_bypasses_unknown_ownership_or_payload_topology(maintenance, change):
+    import os
+    t = maintenance
+    same_release(t)
+    path = t.root / "host/python/python.exe"
+    if change == "manifest":
+        (t.root / "host/bundle.json").write_text("{}")
+    elif change == "metadata":
+        next((t.root / "host").rglob("METADATA")).write_text("unknown identity")
+    elif change == "receipt":
+        (t.root / payload.QUALIFICATION).write_text("{}")
+    elif change == "extra":
+        (t.root / "host/foreign-user-file").write_text("not ours")
+    else:
+        path.unlink()
+        source = t.root / "user-program"
+        source.write_bytes(b"outside owned payload")
+        if change == "link":
+            path.symlink_to(source)
+        else:
+            os.link(source, path)
+    before = originals(t)
+    with pytest.raises((OSError, ValueError)):
+        await run(t)
+    unchanged(t, before)
+    assert refresh.unfinished(t.home) is None
+
+
 @pytest.mark.parametrize("active", [False, True])
 @pytest.mark.parametrize("failure", ["probe", "audit"])
 async def test_failed_setup_restores_exact_pointer_receipts_and_stopped_state(maintenance, active, failure):
@@ -145,7 +354,7 @@ async def test_reentry_recovers_interrupted_absent_pointer_without_retry(mainten
     assert refresh.read_json(t.home, refresh.JOURNAL)["done"] is True
 
 
-@pytest.mark.parametrize("changed", ["task", "running", "selection", "pointer"])
+@pytest.mark.parametrize("changed", ["task", "running", "selection", "pointer", "baseline"])
 async def test_changed_admission_does_not_replace_baseline(maintenance, monkeypatch, changed):
     t = maintenance
     before = originals(t)
@@ -159,6 +368,8 @@ async def test_changed_admission_does_not_replace_baseline(maintenance, monkeypa
             t.task.update(instances=1, state=4)
         elif changed == "selection":
             t.selection.write_text("{}")
+        elif changed == "baseline":
+            (t.root / "host/python/python.exe").write_bytes(b"changed after admission")
         else:
             (t.home / "updates/application-active.json").unlink()
         return {"status": "ready"}
@@ -284,7 +495,7 @@ async def test_late_superseding_work_is_kept_and_recovery_remains_open(maintenan
 
 def test_setup_stage_names_belong_only_to_packaged_uninstall():
     from amplifier_web import windows_uninstall
-    names = ["new", "new.json", "new.zip", "new-personal"]
+    names = ["new", "new.json", "new.zip", "upgrade-" + "f" * 32 + "-previous.json", "new-personal"]
     assert set(windows_uninstall.sort(names)["foreign"]) == set(names)
     assert windows_uninstall.sort(names, packaged=True)["foreign"] == ["new-personal"]
 

@@ -1,8 +1,76 @@
 # Repair a broken installation
 
+Choose the repair for the installation you already use. Keep its data folder;
+you do not need to delete chats or uninstall to diagnose a failed update.
+
+* **Windows Setup installation:** use the latest full Windows Setup under the same
+  Windows account. Choose **Update or repair Amplifier and keep your chats and
+  settings**, then choose whether to start it. This runs outside the installed
+  updater. See [Windows repair steps](INSTALL-WINDOWS.md#repair-an-update-that-times-out).
+  Repair-capable Setup can reinstall the same exact release or install a newer
+  one, including when ordinary program files are damaged or missing. It requires
+  intact installation identity metadata and records, and verifies the original
+  account and registration. Keep
+  its message and recovery files if those cannot be verified.
+* **Earlier script installation on Mac, Linux or WSL:** use the reset command
+  below. It installs the latest published application without running the
+  failed in-app updater. It still downloads dependencies from package registries.
+* **Full Linux or WSL installer:** run the matching full installer with
+  `--repair`, as described below. It uses the program included in that download
+  without running the broken updater or downloading its dependencies again.
+* **Full Mac installer:** open a repair-capable full Setup and choose **Repair or
+  update Amplifier**. It replaces the program using that download and keeps
+  chats, settings and the connection. A healthy installation keeps **Open** as
+  its primary choice. Older Setup downloads only observe an existing install;
+  the separate Mac **Recovery** download fixes a specific startup-cache problem
+  and is not a general repair. The script reset does not apply to full installs.
+
+WSL and native Windows have separate installations and data. Repair WSL inside
+the same distribution; Windows Setup does not move or repair its chats.
+
+**Download availability:** the previews currently linked in the download table
+predate the same-version and damaged-program repair improvements. Those require
+new full installers; publishing a newer application alone does not add repair
+to an old downloaded Setup file. Do not uninstall or delete data to work around
+an older installer's refusal.
+
+## Repair a full Linux or WSL installation
+
+Download the full installer for the same platform and processor. Use the same
+version or a newer version, then run it under the account that installed Amplifier:
+
+```sh
+sh "/path/to/the-downloaded-file.run" --repair
+```
+
+An older installer that does not recognize `--repair` cannot provide this path.
+Keep the existing installation and obtain a newer full installer; do not remove
+its data or installation record to force a fresh install.
+
+Let active work finish first. Repair verifies the supplied program separately,
+pauses the existing service normally and replaces only its program files.
+Chats, settings, accounts, addresses, certificates, held messages and Stop
+decisions stay in place. An already stopped service stays stopped; use its normal
+start command when ready. A running service restarts after successful repair,
+unless you add `--no-start`.
+
+An interrupted repair retains its original operation and previous program files.
+Reopening the installer checks that operation; it does not repeat an uncertain
+stop, replacement or start. Keep its reported operation for recovery. Restoration
+changes only the program and its launch selection, never a saved chat snapshot.
+To request that restoration, run the same installer with `--restore-previous`.
+It requires Amplifier to be stopped and leaves it stopped. If another service or
+newer work now owns the installation, it refuses rather than overwriting it.
+An unrecognized owner or ongoing update/configuration operation still needs its
+original owner; repair does not discard it.
+
+## Repair an earlier script installation
+
 Use `amplifier-unified reset` when an update was interrupted, installed packages
 were edited, or damaged runtime caches prevent Unified from starting. It repairs
-the supported **uv tool installation** on Linux, WSL and macOS.
+the supported **uv tool installation** on Linux, WSL and macOS, preserving the
+existing data folder. A full-installer binding, even a damaged one, stops reset
+before service changes, downloads or cache retirement.
 
 ```sh
 amplifier-unified reset --dry-run

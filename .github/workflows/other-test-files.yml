@@ -32,11 +32,8 @@ on:
   pull_request:
     paths: &inputs
       - .github/workflows/other-test-files.yml
-      # tests/test_windows_launcher_files.py fails when a change makes the
-      # launcher load another file. That change can be in any file of the app
-      # or in the lock, so every one of them starts this workflow. Several
-      # listed files start the whole app service, which imports the packages
-      # of the three other folders.
+      # These owner tests exercise the whole app service and its installed
+      # dependencies, so changes to any host package or the lock start them.
       - amplifier_web/**
       - amplifier_operations/**
       - amplifier_kernels/**
@@ -199,7 +196,6 @@ jobs:
           tests/test_windows_packaged_host.py
           tests/test_windows_packaged_release.py
           tests/test_windows_consumer_scan.py
-          tests/test_windows_launcher_files.py
           tests/test_windows_launcher_follow.py
           tests/test_windows_launcher_follow_workflow.py
           tests/test_windows_launcher_refresh.py

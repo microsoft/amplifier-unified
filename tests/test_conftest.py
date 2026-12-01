@@ -206,7 +206,7 @@ def test_settings_writers_require_isolation_when_conftest_is_disabled(tmp_path):
     selected = (
         'test_update_sequence.py::test_app_is_checked_before_any_component_inventory[update]',
         'test_updates_cache.py::test_only_verified_existing_cache_artifacts_are_eligible',
-        'test_manual_app_handoff.py::test_postpromotion_recovery_verifies_serving_witness_not_new_launch_target[None]',
+        'test_manual_app_handoff.py::test_historical_completed_repair_is_not_opened_by_new_host',
         'test_update_diagnostics.py::test_real_freeze_mismatch_reaches_install_error_and_sanitized_report',
     )
     # No credentials, service selection or pytest options from the caller.

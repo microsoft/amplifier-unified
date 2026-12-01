@@ -17,13 +17,17 @@ from test_update_replacement import stage_replacement, saved_updates
 @pytest.fixture
 async def promoted(managed, monkeypatch, request):
     prefix = Path(managed.previous["installation"])
+    packaged = getattr(request, "param", None) == "consumer"
+    if packaged:
+        prefix = prefix / "host/python"
+        managed.previous['installation'] = str(prefix)
     info = prefix / "lib/python3.13/site-packages/amplifier_unified-old.dist-info"
     info.mkdir(parents=True)
     (info / "METADATA").write_text(f"Name: amplifier-unified\nVersion: {HOST_APP['version']}\n")
     (info.parent / "amplifier_web").mkdir()
     (info.parent / "amplifier_web/application_generations.py").touch()
-    old_python = prefix / "bin/python"
-    old_python.parent.mkdir()
+    old_python = prefix / ("python.exe" if packaged else "bin/python")
+    old_python.parent.mkdir(exist_ok=True)
     old_python.touch()
     managed.bootstrap = prefix
     if getattr(request, "param", None) == "generation":
@@ -41,6 +45,16 @@ async def promoted(managed, monkeypatch, request):
         "/fixture/uv", "/fixture/launcher", old_python, managed.previous)))
     monkeypatch.setattr(generations, "can_read_candidate", AsyncMock(return_value=True))
     await stage_replacement(managed, "app")
+    if packaged:
+        from types import SimpleNamespace
+        from amplifier_web import consumer_updates
+        old_runtime = SimpleNamespace(folder=prefix.parent, python=old_python,
+                                      environment=lambda: {})
+        monkeypatch.setattr(consumer_updates, 'running_runtime', lambda home: old_runtime)
+        monkeypatch.setattr(consumer_updates, 'current_delivery', lambda home: {'manifestSha256': '7' * 64})
+        async def consumer_graph(*args):
+            return copy.deepcopy(managed.old_graph)
+        monkeypatch.setattr(consumer_updates, 'read_graph', consumer_graph)
     managed.old_python = old_python
     managed.old_graph = sorted([*copy.deepcopy(BASELINE), copy.deepcopy(HOST_APP)], key=lambda row: row["name"])
     candidate = copy.deepcopy(app_updates.components.read_graph.return_value)
@@ -210,64 +224,66 @@ async def test_successful_cold_probe_keeps_normal_managed_restart(promoted):
     promoted.restart.assert_awaited_once_with(promoted.manager)
 
 
-@pytest.mark.parametrize("outcome", ["missing", "restart", "restore", "changed-proof"])
-async def test_windows_next_app_recovery_uses_manual_proof_without_feature_grant(
+@pytest.mark.parametrize("promoted", [None, "generation", "consumer"], indirect=True)
+@pytest.mark.parametrize("outcome", ["missing-current-proof", "restart", "restore", "changed-current-proof"])
+async def test_windows_recovery_uses_current_installation_not_historical_manual_record(
         promoted, monkeypatch, outcome):
     from types import SimpleNamespace
     from amplifier_web import app_features, manual_app_handoff, update_readiness, windows_service
     monkeypatch.setattr(app_updates, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(windows_service, "update_owner", lambda home: object())
     monkeypatch.setattr(update_readiness, "artifact_context", lambda manager: None)
-    def local_archive_refused(manager):
-        raise ValueError("The local archive has no optional-feature delivery context")
-    monkeypatch.setattr(app_features, "running_application", local_archive_refused)
-    artifact = {"url": "https://github.com/microsoft/amplifier-unified/releases/download/v"
-                + HOST_APP["version"] + "/amplifier_unified-" + HOST_APP["version"] + "-py3-none-any.whl",
-                "sha256": "a" * 64, "path": str(promoted.bootstrap / "original.whl")}
-    context = {"artifact": artifact, "app": {**HOST_APP,
-               "delivery": {key: artifact[key] for key in ("url", "sha256")}}}
-    reader = AsyncMock(return_value=context if outcome != "missing" else None)
-    if outcome == "changed-proof":
-        reader.side_effect = [context, None]
-    monkeypatch.setattr(manual_app_handoff, "recovery_context", reader)
-    promoted.old_graph = sorted([*copy.deepcopy(BASELINE), context["app"]], key=lambda row: row["name"])
-    if outcome in {"missing", "restart"}:
+    # This obsolete, unreadable completed receipt caused the actual Arcade
+    # failure despite a valid current packaged installation. No old proof file
+    # is supplied: neither forward replacement nor rollback may open one.
+    history = {"phase": "manual-handoff", "status": "succeeded", "version": "0.84.1",
+               "requestId": "historical-repair", "proofDigest": "f" * 64}
+    state = promoted.service.state["updates"]
+    state["manualHandoff"] = copy.deepcopy(history)
+    monkeypatch.setattr(manual_app_handoff, "_proof", lambda *a: pytest.fail("Historical repair is inert"))
+    if outcome == "missing-current-proof":
+        def current_refused(manager):
+            raise ValueError("Current installation cannot be verified")
+        monkeypatch.setattr(app_features, "running_application", current_refused)
+    elif outcome == "changed-current-proof":
+        observed = copy.deepcopy(HOST_APP)
+        monkeypatch.setattr(app_features, 'running_application', lambda manager: dict(observed))
+        promoted.on_previous = lambda: observed.update(revision='e' * 40)
+    if outcome in {"missing-current-proof", "restart"}:
         promoted.candidate_failure = None
-    if outcome == "missing":
+    old = getattr(promoted, "previous_pointer", None)
+    if outcome == "missing-current-proof":
         with pytest.raises(ValueError, match="verified untouched previous installation"):
             await app_updates.activate(promoted.manager)
-        assert generations.active(promoted.manager.home) is None
+        assert generations.active(promoted.manager.home) == old
         promoted.restart.assert_not_awaited()
+        event = promoted.manager.diagnostics.state['events'][-1]
+        assert event['phase'] == 'activation-validation' and event['status'] == 'failed'
+        assert event.get('failureLocation')  # sanitized origin survives wrapping
+        assert not state.get('pendingReplacement')
     elif outcome == "restart":
         await app_updates.activate(promoted.manager)
         promoted.restart.assert_awaited_once()
-        recovery = promoted.restart.await_args.kwargs["recovery"]
-        assert recovery["artifact"] == artifact
-        assert next(row for row in recovery["graph"] if row["name"] == "amplifier-unified") == context["app"]
-        assert promoted.service.state["updates"]["pendingRestart"]
+        recovered = promoted.restart.await_args.kwargs["recovery"]
+        assert "manualHandoff" not in recovered
+        assert recovered["artifact"] is None
+        assert next(row for row in recovered["graph"] if row["name"] == "amplifier-unified") == HOST_APP
+        assert state["pendingRestart"]
     else:
         await app_updates.activate(promoted.manager)
         assert promoted.probe_calls[-1] == promoted.old_python
         promoted.restart.assert_not_awaited()
-        state = promoted.service.state["updates"]
         assert not state.get("pendingRestart")
         if outcome == "restore":
-            assert generations.active(promoted.manager.home) is None
+            assert generations.active(promoted.manager.home) == old
             assert not state.get("pendingReplacement")
             assert not saved_updates(promoted.service).get("pendingReplacement")
             assert not work_paused(promoted.service.state)
-            assert "restored" in state["detail"].lower()
         else:
-            assert generations.active(promoted.manager.home)
+            assert generations.active(promoted.manager.home) != old
             assert saved_updates(promoted.service)["pendingReplacement"]
             assert work_paused(promoted.service.state)
-        assert reader.await_count == 2
-    if outcome in {"missing", "restart"}:
-        assert reader.await_count == 1
-        reader.assert_awaited_with(promoted.manager)
-    else:
-        reader.assert_awaited_with(promoted.manager, expected=context)
-    assert not getattr(promoted.manager, "_running_artifact", None)
+    assert state['manualHandoff'] == history
 
 
 async def test_failed_restore_retains_unknown_marker(promoted, monkeypatch):

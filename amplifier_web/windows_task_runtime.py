@@ -240,8 +240,49 @@ def request_restart(spec, target):
     return value
 
 
+def _process_command_line(handle):
+    """Read private arguments through an already retained limited-query handle."""
+    class UnicodeString(C.Structure):
+        _fields_ = [('length', C.c_uint16), ('maximum', C.c_uint16), ('buffer', C.c_void_p)]
+    try:
+        query = C.WinDLL('ntdll').NtQueryInformationProcess
+    except (AttributeError, OSError):
+        raise OSError('Native process command-line inspection is unavailable.') from None
+    query.argtypes = [C.c_void_p, C.c_uint32, C.c_void_p, C.c_uint32, C.POINTER(C.c_uint32)]
+    query.restype = C.c_int32
+    size = C.c_uint32()
+    status = query(handle, 60, None, 0, C.byref(size))
+
+    def failed(code):
+        error = OSError(f'Native process command-line inspection failed: NTSTATUS=0x{code & 0xffffffff:08x}.')
+        error.native_operation = 'NtQueryInformationProcess'
+        error.native_status = code & 0xffffffff
+        return error
+
+    if status & 0xffffffff not in {0xc0000004, 0xc0000023, 0x80000005}:  # Required buffer size.
+        raise failed(status)
+    if not C.sizeof(UnicodeString) <= size.value <= 128 * 1024:
+        raise ValueError('Native process command-line size is invalid.')
+    buffer = C.create_string_buffer(size.value)
+    status = query(handle, 60, buffer, len(buffer), C.byref(size))
+    if status != 0:
+        raise failed(status)
+    if not C.sizeof(UnicodeString) <= size.value <= len(buffer):
+        raise ValueError('Native process command-line result is invalid.')
+    value = UnicodeString.from_buffer(buffer)
+    start = C.addressof(buffer)
+    if (value.length % 2 or value.maximum % 2 or value.length > value.maximum
+            or value.maximum and (value.buffer is None or value.buffer < start + C.sizeof(UnicodeString)
+                                  or value.buffer + value.maximum > start + size.value)):
+        raise ValueError('Native process command-line string is invalid.')
+    text = C.string_at(value.buffer, value.length).decode('utf-16-le') if value.length else ''
+    if '\x00' in text:
+        raise ValueError('Native process command-line string is invalid.')
+    return text
+
+
 @contextmanager
-def process(pid, *, query_only=False):
+def process(pid, *, query_only=False, command_line=False):
     """Retain native identity; only the default handle can probe exit state.
 
     Ancestry needs creation time and image, which require only
@@ -251,10 +292,12 @@ def process(pid, *, query_only=False):
     exited process can lose readable image metadata before its object disappears.
     Only a signaled synchronized handle proves that exit; an identity-read error
     never does. No failed open is retried with weaker rights.
+    The optional private command line uses the same limited-query handle;
+    missing access remains a refusal, never permission to omit a process.
     """
     if os.name != "nt":
         raise RuntimeError("Windows process identity requires native Windows.")
-    if type(query_only) is not bool:
+    if type(query_only) is not bool or type(command_line) is not bool:
         raise ValueError("Choose an explicit process-handle capability.")
     from ctypes import wintypes as W
     kernel = C.WinDLL("kernel32", use_last_error=True)
@@ -294,6 +337,7 @@ def process(pid, *, query_only=False):
             buffer, size = C.create_unicode_buffer(32768), W.DWORD(32768)
             if not kernel.QueryFullProcessImageNameW(handle, 0, buffer, C.byref(size)):
                 raise failure("QueryFullProcessImageNameW")
+            arguments = _process_command_line(handle) if command_line else None
         except OSError as identity_error:
             if query_only:
                 raise
@@ -310,6 +354,8 @@ def process(pid, *, query_only=False):
 
         identity = {"pid": pid, "created": str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime),
                     "image": buffer.value}
+        if command_line:
+            identity['commandLine'] = arguments
         if not query_only:
             identity["exited"] = exited
         yield identity

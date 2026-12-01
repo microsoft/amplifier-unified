@@ -12,9 +12,10 @@ inside the app, so the command refuses to run from inside it:
         -I -m amplifier_web.windows_launcher_refresh --data-dir <data> [--check | --recover]
 
 It installs the launcher again at the same path, from the active version's own
-verified release file and exact package list. The previous launcher folder is
-kept beside it. The task definition, port, certificates, settings, chats and
-the private Python are not touched.
+verified release file and exact package list. Packaged and script installations
+then run from the stable installation directly, without a second active copy.
+The previous launcher is temporary rollback material until startup succeeds.
+The task definition, port, certificates, settings and chats are not touched.
 
 Before its first effect it saves everything that a rollback needs in one
 private record. After any failure it puts the previous launcher and launch
@@ -197,9 +198,6 @@ def plan(service, home):
         raise Refused("An app update is still finishing. Wait until Amplifier has restarted, then run this again.")
     validated = json.loads((target["folder"] / "validated.json").read_text())
     version, revision, artifact = validated["version"], validated["revision"], validated.get("artifact")
-    if old["revision"] is not None and old["revision"] == revision:
-        return {"action": "none", "old": old, "new": {"version": version, "revision": revision},
-                "reason": f"The launcher already has the app's version ({version})."}
     if (version_tuple(old["version"]) and version_tuple(version)
             and version_tuple(old["version"]) > version_tuple(version)):
         raise Refused(f"The launcher (version {old['version']}) is newer than the active app version ({version}).")
@@ -476,7 +474,8 @@ def _report(selected):
                        "and start Amplifier again. Nothing was changed now."}
 
 
-async def _run(service, home, wait, process, *, request=None, setup=None, setup_task=None, select=None):
+async def _run(service, home, wait, process, *, request=None, setup=None, setup_task=None, select=None,
+               replace_completed=None):
     from . import app_component_graph as components, application_generations as generations
     from .app_updates import PROBE, install_requirement
     from .update_diagnostics import probe_record
@@ -510,11 +509,20 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
                "wheel": None if wheel is None or wheel.exists() else str(wheel)}
     if selected.get("packaged"):
         journal["packaged"] = True
+        journal["replacementManifestSha256"] = validated["consumerBundle"]["manifestSha256"]
+    if setup is None:
+        # The selected app ends at the stable command's own runtime. Older
+        # saved journals still describe a pointer rebind.
+        journal["settlesAtBootstrap"] = True
     if setup is not None:
         journal["setup"] = setup
         journal["setupTask"] = setup_task
+        if selected.get("setupBaseline") is not None:
+            journal["setupBaseline"] = selected["setupBaseline"]
     # Everything that a rollback needs is saved before the first effect. If this
     # process is ended, the next run puts the previous state back from it.
+    if replace_completed is not None and _current(_services(home) / JOURNAL) != replace_completed:
+        raise Refused("The previous repair result changed before the new repair began.")
     _write(home, _services(home) / JOURNAL, json.dumps(journal))
     if request is not None:
         _automatic_record(home, request, state="stopped", stoppedApp=True, previous=str(previous))
@@ -555,8 +563,7 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
         else:
             await stopped()
         state["step"] = "recording the result"
-        _write(home, _services(home) / JOURNAL, json.dumps({**journal, "done": True,
-               **({"result": "refreshed"} if setup is not None else {})}))
+        _write(home, _services(home) / JOURNAL, json.dumps({**journal, "done": True, "result": "refreshed"}))
     except BaseException as error:
         result = await _undo(service, home, journal, wait)
         if request is None:
@@ -569,8 +576,20 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
                 "message": (str(error) + " " if isinstance(error, Refused) else
                             f"The launcher refresh did not finish. It stopped at this step: {state['step']}. ")
                            + result["message"]}
-    if setup is None:
-        _retire(home)
+    try:
+        if request is not None:
+            # Same-version dependency replacements can keep identical app
+            # metadata. Save their actual result before discarding rollback
+            # evidence; a restarted helper must not infer it from the version.
+            _automatic_record(home, request, state="settled", result="refreshed", previous=str(previous))
+        _retain_for_cleanup(home, previous, proof=journal.get("setupBaseline"))
+    except (OSError, ValueError, TypeError):
+        # The completed journal still names this owned backup. Its failure
+        # to join the cleanup list cannot undo a verified replacement.
+        pass
+    else:
+        if setup is None:
+            _retire(home)
     fresh = {"version": selected["new"]["version"], "revision": selected["new"]["revision"]}
     if request is None:
         _record(home, {"result": "refreshed", "from": facts["launcher"], "to": fresh, "previous": str(previous)})
@@ -611,7 +630,7 @@ async def _refresh_payload(service, home, selected, previous, root, receipts, pr
     if qualified["componentDigest"] != validated["componentDigest"]:
         raise ValueError("The complete launcher's packages differ from the active app.")
     fresh = launcher_facts(prefix)
-    if fresh["revision"] != selected["new"]["revision"] or fresh["identity"] == selected["old"]["identity"]:
+    if fresh["revision"] != selected["new"]["revision"] or fresh["version"] != selected["new"]["version"]:
         raise ValueError("The complete launcher identity is not the expected one.")
     await stopped()
     state["step"] = "updating setup's records"
@@ -627,12 +646,13 @@ async def _refresh_payload(service, home, selected, previous, root, receipts, pr
         if _current(home / "updates/application-active.json") is not None:
             raise generations.BindingChanged("The application selection changed during Setup.")
         return
-    if not await generations.can_read_candidate(process, prefix, generations.executable(selected["target"]),
-                                                validated, home=home):
-        raise ValueError("The complete launcher cannot read the active app version.")
     await stopped()
-    state["step"] = "binding the app to the new launcher"
-    generations.rebind(home, selected["old"]["identity"], prefix)
+    state["step"] = "selecting the complete installed app"
+    # The newly audited payload already contains the app and its complete
+    # graph. Starting the same version from staging would keep two full copies
+    # indefinitely and make another bootstrap refresh part of every launch.
+    generations.settle_at_bootstrap(home, selected["target"],
+                                   selected["old"]["identity"], fresh["identity"])
 
 
 async def _refresh_wheel(service, home, selected, previous, root, receipts, process, stopped, state, wheel):
@@ -666,16 +686,9 @@ async def _refresh_wheel(service, home, selected, previous, root, receipts, proc
         raise ValueError("The new launcher does not start as the expected version.")
     if await components.read_graph(process, python, artifact=artifact) != selected["graph"]:
         raise ValueError("The new launcher's packages differ from the app's packages.")
-    # The new launcher's own reader must accept the active app before it owns it.
-    if not await generations.can_read_candidate(process, prefix, _python(target["prefix"]),
-                                                validated, home=home):
-        raise ValueError("The new launcher cannot read the active app version.")
     fresh = launcher_facts(prefix)
-    if fresh["revision"] != selected["new"]["revision"] or fresh["identity"] == old["identity"]:
+    if fresh["revision"] != selected["new"]["revision"] or fresh["version"] != selected["new"]["version"]:
         raise ValueError("The new launcher identity is not the expected one.")
-    state["step"] = "binding the app to the new launcher"
-    await stopped()
-    generations.rebind(home, old["identity"], prefix)
     if root is not None:
         state["step"] = "updating setup's records"
         receipt = json.loads(receipts["consumer-install.json"])
@@ -684,6 +697,9 @@ async def _refresh_wheel(service, home, selected, previous, root, receipts, proc
         await _settled(_write, root, root / "consumer-install.json", json.dumps(receipt))
         await process(python, "-I", "-B", "-m", "amplifier_web.windows_consumer", "--root", str(root),
                       "--audit", env=environment, timeout=300)
+    state["step"] = "selecting the complete installed app"
+    await stopped()
+    generations.settle_at_bootstrap(home, target, old["identity"], fresh["identity"])
 
 
 def _current(path):
@@ -720,6 +736,36 @@ def _entries_restored(prefix, entries):
     return True
 
 
+def _unused_recorded(home, unused):
+    """This transaction's failed copy has been handed to the retention owner."""
+    kept = read_json(home, KEPT) or {}
+    proofs, paths = kept.get("proofs", {}), kept.get("paths", [])
+    if not isinstance(proofs, dict) or not isinstance(paths, list):
+        return False
+    proof = proofs.get(str(unused))
+    return (kept.get("schema") == 1 and str(unused) in paths
+            and isinstance(proof, dict) and proof.get("kind") == "unused-launcher")
+
+
+def _unused_proof(unused, journal):
+    """Prove the complete failed copy before transferring disposal ownership."""
+    if journal.get("packaged"):
+        from .consumer_bundles import validate_bundle
+        from .windows_consumer_payload import repair_snapshot
+        digest = journal.get("replacementManifestSha256")
+        if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+            raise ValueError("The failed replacement has no selected manifest proof.")
+        validate_bundle(unused, expected_sha256=digest, target="windows-x86_64")
+        return {"kind": "unused-launcher", "manifestSha256": digest,
+                "snapshot": repair_snapshot(unused, expected_sha256=digest)}
+    from .runtime_environment_retention import inspect_environment
+    inspect_environment(unused, windows_interpreters=os.name == "nt")
+    facts = launcher_facts(unused)
+    if any(facts[key] != journal["to"][key] for key in ("version", "revision")):
+        raise ValueError("The failed replacement identity changed.")
+    return {"kind": "unused-launcher", "installation": facts["identity"]}
+
+
 def _pending(home, journal, *, unused=True):
     """Whether anything that a rollback puts back still differs. Read from the disk only.
 
@@ -733,14 +779,21 @@ def _pending(home, journal, *, unused=True):
     home, prefix = Path(home), Path(journal["prefix"])
     root = Path(journal["root"]) if journal.get("root") else None
     try:
-        if Path(journal["previous"]).exists() or (unused and Path(journal["unused"]).exists()):
+        unused_path = Path(journal["unused"])
+        if (Path(journal["previous"]).exists()
+                or (unused and unused_path.exists() and not _unused_recorded(home, unused_path))):
             return True
         for name, text in (journal.get("consumer") or {}).items():
             if _current(root / name) != (None if text is None else base64.b64decode(text)):
                 return True
         if journal.get("packaged") is True:
-            from .windows_consumer_payload import runtime, qualification
-            runtime(root)
+            from .windows_consumer_payload import runtime, qualification, repair_snapshot
+            baseline = journal.get("setupBaseline")
+            if journal.get("setup") and baseline is not None:
+                if repair_snapshot(root / "host", expected_sha256=baseline["manifestSha256"]) != baseline["snapshot"]:
+                    return True
+            else:
+                runtime(root)
             qualification(root)
         if journal.get("setup"):
             return (generations.bootstrap_identity(prefix) != journal["old"]
@@ -783,9 +836,9 @@ async def _undo(service, home, journal, wait, *, earlier=False):
             try:
                 # First, and only over this refresh's own change: a record that
                 # changed in another way belongs to a later update.
-                if journal.get("setup"):
+                if journal.get("setup") or journal.get("settlesAtBootstrap"):
                     if _current(home / "updates/application-active.json") not in (None, saved):
-                        raise generations.BindingChanged("The application selection changed after Setup.")
+                        raise generations.BindingChanged("The application selection changed after replacement.")
                 else:
                     generations.restore_binding(home, saved)
             except generations.BindingChanged:
@@ -804,7 +857,7 @@ async def _undo(service, home, journal, wait, *, earlier=False):
                     if storage.exists():
                         await _move(storage, unused)
                     await _move(previous, storage)
-                if journal.get("setup"):
+                if journal.get("setup") or journal.get("settlesAtBootstrap"):
                     generations.restore_after_adoption(home, saved, journal["old"])
                 # The new launcher is set aside now, by this run or by an earlier
                 # rollback that was ended. Its record names the start programs it added.
@@ -817,7 +870,19 @@ async def _undo(service, home, journal, wait, *, earlier=False):
         # The set-aside new launcher goes only after the disk shows the previous
         # state: until then its record is the list of start programs to remove.
         if not problems and unused.exists():
-            leftover = await _discard(unused)
+            try:
+                proof = await asyncio.to_thread(_unused_proof, unused, journal)
+            except (OSError, ValueError, KeyError, TypeError):
+                # An incomplete install still belongs to this transaction.
+                # If immediate removal cannot finish, retain its identity but
+                # give future retention no authority to guess its contents.
+                leftover = await _discard(unused)
+                proof = {"kind": "unused-launcher", "unverified": True}
+            if unused.exists():
+                try:
+                    _retain_for_cleanup(home, unused, proof=proof)
+                except Exception:
+                    problems.append("the unused installation cleanup could not be recorded")
     if problems:
         running, ready = await _observe(service, min(wait, 10))
         return {"rolledBack": False, "state": "rollback-incomplete", "changed": True, "settled": False,
@@ -969,7 +1034,11 @@ async def _recover_automatic(service, home, request, journal, record, wait, reco
 
 async def _settle_automatic(service, home, request, record, wait):
     from .application_generations import bootstrap_identity
-    result = ("refreshed" if bootstrap_identity(service.launcher) != request["launcher"] else
+    completed = read_json(home, JOURNAL) or {}
+    confirmed = (completed.get("done") is True and completed.get("result") == "refreshed"
+                 and completed.get("registration") == service.registration
+                 and completed.get("request") == request["id"])
+    result = ("refreshed" if confirmed or bootstrap_identity(service.launcher) != request["launcher"] else
               "rolled-back" if record["state"] in {"stopped", "waiting"} else "withdrawn")
     if record.get("stoppedApp") and not service.running():
         try:
@@ -1022,30 +1091,27 @@ async def _first_automatic(service, home, request, wait, process, hold_wait, pol
                              result="rolled-back" if result["rolledBack"] else "refused", **details)
 
 
-def _keep_previous(home, launcher, previous):
-    """Only folders recorded by automatic refreshes belong to this cleanup."""
+def _retain_for_cleanup(home, previous, *, proof=None):
+    """Give the existing maintenance owner this transaction's obsolete copy.
+
+    No files are removed here: the helper can still be using a staged runtime,
+    and maintenance owns the process, saved-source and pending-operation checks.
+    A successful refresh has no permanently protected previous app version.
+    """
     kept = read_json(home, KEPT) or {"schema": 1, "paths": []}
-    protected = set()
-    for path in [_services(home) / JOURNAL, *_services(home).glob("launcher-refresh-journal-stale-*.json")]:
-        journal = read_json(home, path.name)
-        if journal and not journal.get("done"):
-            protected.update(journal.get(key) for key in ("prefix", "previous", "unused"))
-    store, remaining = Path(launcher).parent.parent.resolve(), []
-    for name in kept["paths"]:
-        path = Path(name)
-        safe = (path.parent.resolve() == store
-                and re.fullmatch(r"launcher-\d+\.\d+\.\d+-[a-f0-9]{8}(?:-\d+)?", path.name)
-                and not path.is_symlink() and not (getattr(path, "is_junction", lambda: False)())
-                and path.is_dir() and not any(name and _same(path, name) for name in protected)
-                and not _same(path, previous))
-        if safe:
-            try:
-                shutil.rmtree(path)
-            except OSError:
-                pass
-        if path.exists() or path.is_symlink():
-            remaining.append(name)
-    write_json(home, KEPT, {"schema": 1, "paths": list(dict.fromkeys([*remaining, previous]))})
+    if (kept.get("schema") != 1 or not isinstance(kept.get("paths"), list)
+            or not all(isinstance(value, str) for value in kept["paths"])):
+        raise ValueError("The previous application cleanup record is invalid.")
+    proofs = kept.get("proofs", {})
+    if not isinstance(proofs, dict) or any(key not in kept["paths"] for key in proofs):
+        raise ValueError("The previous application cleanup proofs are invalid.")
+    if proof is not None:
+        if str(previous) in proofs and proofs[str(previous)] != proof:
+            raise ValueError("The previous application cleanup proof changed.")
+        proofs = {**proofs, str(previous): proof}
+    write_json(home, KEPT, {"schema": 1,
+                           "paths": list(dict.fromkeys([*kept["paths"], str(previous)])),
+                           **({"proofs": proofs} if proofs else {})})
 
 
 async def automatic(home, request_id, *, service, wait=180, process=None,
@@ -1111,11 +1177,6 @@ async def automatic(home, request_id, *, service, wait=180, process=None,
             return {}
         # The lock is a file: a try costs nothing. Only a look at the app is slow.
         await asyncio.sleep(min(poll, 1.0, left))
-    if result.get("state") == "settled" and result.get("result") == "refreshed" and result.get("previous"):
-        try:
-            _keep_previous(home, service.launcher, result["previous"])
-        except Exception:
-            pass  # A cleanup failure must not change a settled refresh.
     return result
 
 

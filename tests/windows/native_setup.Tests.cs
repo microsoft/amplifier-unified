@@ -183,7 +183,9 @@ namespace UnifiedBootstrap {
                 {"version","1.2.3"},{"revision",new string('d',40)},{"delivery",delivery}};
             Need(NativeInstaller.PackagedSelectionNeedsUpdate(installed,selected),"older packaged bootstrap offers explicit maintenance");
             installed["version"]="1.2.4";installed["revision"]=selected["source"];
-            Need(!NativeInstaller.PackagedSelectionNeedsUpdate(installed,selected),"same exact package only reopens");
+            Need(NativeInstaller.PackagedSelectionNeedsUpdate(installed,selected),"same exact package offers explicit repair");
+            var retry=new NativeInstaller.PackagedMaintenance("owned-stage",false,"terminal-digest","selection-digest",true);
+            Need(retry.Retry && !retry.Recovery && !retry.CleanupOnly,"explicit new repair is separate from uncertain recovery and cleanup");
             installed["revision"]=new string('e',40);
             Need(Refused(()=>NativeInstaller.PackagedSelectionNeedsUpdate(installed,selected)),"same version cannot change source identity");
             installed["revision"]=selected["source"];

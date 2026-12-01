@@ -140,6 +140,9 @@ def perform_setup(python, base, selected, args, destination):
     if discovered.get("operation"):
         observed = setup_action(python, base, {"schemaVersion": 1, "action": "observe",
                                               "operation": discovered["operation"]})
+        if getattr(args, "restore_previous", False):
+            return setup_action(python, base, {"schemaVersion": 1, "action": "rollback",
+                                               "operation": discovered["operation"]})
         if (observed.get("ok") is True and observed.get("canActivate") is True
                 and observed.get("status") in {"prepared", "waiting"}):
             print(observed.get("message") or "An earlier installation is ready to continue.")
@@ -152,11 +155,19 @@ def perform_setup(python, base, selected, args, destination):
             return {**observed, "message": (observed.get("message") or "Setup is waiting.") +
                     " Run with --continue-setup when you are ready to continue."}
         return observed
+    if getattr(args, "restore_previous", False):
+        return {**discovered, "ok": False, "status": "waiting",
+                "message": "No interrupted setup operation was found to restore. Your installation was kept."}
     kind = discovered.get("kind")
     if kind == "consumer":
-        # Reopening setup does not revive a deliberately stopped installation.
-        return discovered
-    if kind not in {"fresh", "script"}:
+        confirmed = getattr(args, "repair", False)
+        if not confirmed and sys.stdin.isatty():
+            print("Setup will replace Amplifier's program files and keep your chats, settings and address.")
+            confirmed = input("Update or repair this installation? [y/N] ").strip().lower() in {"y", "yes"}
+        if not confirmed:
+            discovered["message"] = "Your installation was kept. Run this installer with --repair to replace its program files and keep your chats."
+            return discovered
+    if kind not in {"fresh", "script", "consumer"}:
         raise ValueError("Setup could not identify this installation")
     if args.continue_setup:
         return {**discovered, "ok": False, "status": "waiting",
@@ -164,6 +175,9 @@ def perform_setup(python, base, selected, args, destination):
     if kind == "fresh" and args.adopt_existing:
         return {**discovered, "ok": False, "status": "waiting",
                 "message": "No existing installation was found. Run without --adopt-existing to create one."}
+    if kind != "consumer" and getattr(args, "repair", False):
+        return {**discovered, "ok": False, "status": "waiting",
+                "message": "No completed full installation was found. Run without --repair to install or adopt it."}
     privacy = discovered.get("sharedFolderPrivacy")
     private_confirmed = getattr(args, "make_shared_private", False)
     if privacy and not private_confirmed:
@@ -213,6 +227,8 @@ def main(argv=None):
     parser.add_argument("--no-start", action="store_true", help="Install only; do not start a service or host")
     parser.add_argument("--no-open", action="store_true", help="Do not open the browser")
     parser.add_argument("--adopt-existing", action="store_true", help="Keep and adopt the detected script installation without another prompt")
+    parser.add_argument("--repair", action="store_true", help="Replace the detected full installation's program files, keeping chats and settings")
+    parser.add_argument("--restore-previous", action="store_true", help="Restore the previous program after interrupted setup; keep Amplifier stopped and chats unchanged")
     parser.add_argument("--make-shared-private", action="store_true", help="Confirm making the recognized Amplifier shared folder private; contents and ownership stay unchanged")
     parser.add_argument("--continue-setup", action="store_true", help="Continue an earlier setup that is confirmed ready to continue")
     parser.add_argument("--windows-sign-in", action="store_true",
@@ -224,6 +240,8 @@ def main(argv=None):
         raise ValueError("Run the Linux installer as your regular account, without sudo")
     if args.foreground and args.no_start:
         raise ValueError("Choose either foreground operation or installation without starting")
+    if sum((args.repair, args.restore_previous, args.continue_setup)) > 1:
+        raise ValueError("Choose repair, continue setup, or restore the previous program")
     if args.make_shared_private and not args.adopt_existing:
         raise ValueError("Use --make-shared-private with --adopt-existing to confirm updating this installation")
     if args.windows_sign_in and (args.foreground or args.no_start or not os.environ.get("WSL_DISTRO_NAME")):

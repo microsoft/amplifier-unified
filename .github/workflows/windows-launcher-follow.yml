@@ -32,7 +32,6 @@ on:
       - amplifier_web/windows_launcher_follow.py
       - amplifier_web/windows_launcher_refresh.py
       - amplifier_web/windows_launcher_task.py
-      - amplifier_web/windows_launcher_files.py
       - amplifier_web/windows_consumer_shell.py
       - amplifier_web/windows_service.py
       - amplifier_web/windows_task_runtime.py

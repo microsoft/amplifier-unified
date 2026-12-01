@@ -1,15 +1,20 @@
 """Observe one real managed update after the separate offline rollback case.
 
-Run with the staged candidate Python in the same owned WSL account. The old
-stable launcher starts the ordinary service, which owns activation and restart.
-No provider call, public selection, runtime patch or replay is performed here.
+Run with the same candidate's external verified Python in the owned WSL account.
+The service owns activation, stable-slot settlement and restart. Then the exact
+external installer repairs the deliberately stopped test installation, including
+one missing program file. No provider call, public selection or replay is made.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import re
+import stat
 import subprocess
 import sys
 import time
@@ -61,6 +66,119 @@ def completed(health, updates, stage):
             and not any(updates.get(key) for key in ("pendingApp", "pendingRestart", "pendingReplacement")))
 
 
+def settled(health, updates, stage, installed, operation, pointer):
+    """A source match alone cannot qualify the second, stable-slot restart."""
+    result = updates.get("applicationResult") or {}
+    expected = operation.get("repair", {}).get("expectedRestart") or {}
+    return (health.get("ok") is True and health.get("app") == "amplifier-unified"
+            and all(health.get(key) == stage[field] == installed.get(key) for key, field in (
+                ("version", "version"), ("revision", "source")))
+            and operation.get("phase") == "ready" and operation.get("kind") == "consumer"
+            and operation.get("settlement", {}).get("generation") == stage["generation"]
+            and re.fullmatch(r"[a-f0-9]{32}", operation.get("id", "")) is not None
+            and result.get("phase") == "restart-ack" and result.get("attemptId") == operation["id"]
+            and result.get("revision") == stage["source"] and pointer is None
+            and bool(health.get("instanceId"))
+            and expected.get("sourceInstanceId") == operation["settlement"].get("sourceInstanceId")
+            and bool(expected.get("sourceInstanceId"))
+            and health["instanceId"] != expected["sourceInstanceId"]
+            and not any(updates.get(key) for key in ("pendingApp", "pendingRestart", "pendingReplacement")))
+
+
+def stopped_state(text):
+    values = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    if values != {"ActiveState": "inactive", "MainPID": "0"}:
+        raise RuntimeError("The owned service has not confirmed its stopped state")
+    return values
+
+
+def wait_for_settlement(host, stage, home, report):
+    from amplifier_web import application_generations as generations, consumer_installation as install
+    from amplifier_web import consumer_setup_operations as operations
+    deadline = time.monotonic() + 360
+    transient = report.setdefault("transientReadErrors", [])
+    original_ack = None
+    while True:
+        try:
+            health = host.http("GET", "/api/health")
+            updates = host.http("GET", "/api/state")["updates"]
+        except (OSError, ValueError, RuntimeError) as error:
+            transient.append(type(error).__name__)
+        else:
+            # An explicit terminal update result is never a transient read.
+            if updates.get("phase") in {"error", "interrupted"}:
+                report["failedUpdates"] = updates
+                raise RuntimeError("The original service update failed; do not replay it")
+            if completed(health, updates, stage):
+                original_ack = updates["applicationResult"]
+            try:
+                current = install.record(home)
+                operation = install._read(home.parent / operations.RECORD)
+                pointer = generations.binding_bytes(home)
+            except (OSError, ValueError, RuntimeError) as error:
+                # The stable directory and its record are published separately.
+                transient.append(type(error).__name__)
+            else:
+                if settled(health, updates, stage, current, operation, pointer):
+                    return health, updates, operation, original_ack
+        if time.monotonic() >= deadline:
+            raise TimeoutError("The original update has not acknowledged its stable-slot restart")
+        time.sleep(1)
+
+
+def wait_for_retirement(host, stage, unused, report):
+    deadline = time.monotonic() + 180
+    transient = report.setdefault("transientReadErrors", [])
+    while True:
+        try:
+            health = host.http("GET", "/api/health")
+        except (OSError, ValueError, RuntimeError) as error:
+            transient.append(type(error).__name__)
+        else:
+            if (health.get("ok") is True and health.get("app") == "amplifier-unified"
+                    and health.get("version") == stage["version"] and health.get("revision") == stage["source"]
+                    and not any(path.exists() for path in unused)):
+                return health
+        if time.monotonic() >= deadline:
+            raise TimeoutError("The restarted installation has not retired its exact unused program copies")
+        time.sleep(1)
+
+
+def repair_result(value, stage, previous_id):
+    operation = value.get("operation") or {}
+    service = value.get("service") or {}
+    if (value.get("ok") is not True or value.get("status") != "installed"
+            or value.get("root") != stage["root"] or operation.get("root") != stage["root"]
+            or not re.fullmatch(r"[a-f0-9]{32}", operation.get("id", ""))
+            or operation["id"] == previous_id
+            or value.get("version") != stage["version"] or value.get("revision") != stage["source"]
+            or service.get("requested") is not False or service.get("ready") is not False
+            or value.get("canStart") is not True):
+        raise RuntimeError("The explicit repair did not finish as a new stopped operation")
+    return operation
+
+
+def damage_owned_program(root, expected_manifest):
+    """One manifest-bound executable, only after the caller confirms normal stop."""
+    from amplifier_web.consumer_runtime import load_runtime
+    runtime = load_runtime(root / "bootstrap", expected_sha256=expected_manifest)
+    relative = "python/bin/python3.13"
+    row = next(item for item in runtime.manifest["files"] if item["path"] == relative)
+    path = root / "bootstrap" / relative
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+            or path == Path(sys.executable).resolve() or info.st_size != row["size"]):
+        raise ValueError("The selected test program file is not an unused owned regular file")
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    after = path.lstat()
+    if digest != row["sha256"] or any(getattr(after, key) != getattr(info, key) for key in (
+            "st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")):
+        raise ValueError("The selected test program changed before the deliberate failure")
+    path.unlink()
+    return {"path": relative, "sha256": digest, "removed": not path.exists()}
+
+
 def snapshot(host, stage):
     from amplifier_web import auth
     root = Path(stage["root"])
@@ -86,8 +204,22 @@ def main(args):
     expected = Path(resource["home"]) / "sealed-update/result/installed"
     if root != expected or root.resolve() != root or args.output != root.parent / "service-update":
         raise ValueError("Use only this fixture's restored baseline installation")
-    if Path(sys.executable).resolve() != Path(stage["python"]).resolve():
-        raise ValueError("Observe with the exact staged candidate Python")
+    from amplifier_web.consumer_runtime import load_runtime
+    controller = root.parent.parent / "controller"
+    if (Path(sys.executable).resolve() != controller / "python/bin/python3.13"
+            or controller.resolve() != controller
+            or Path(args.installer) != root.parent.parent / "installer.run"):
+        raise ValueError("Observe and repair from the exact external candidate, not a retained program")
+    runtime = load_runtime(controller, expected_sha256=stage["delivery"]["manifestSha256"])
+    if (runtime.manifest["target"] != stage["delivery"]["target"]
+            or any(runtime.manifest[key] != stage[field] for key, field in (("source", "source"), ("version", "version")))):
+        raise ValueError("The external controller differs from the selected candidate")
+    info = args.installer.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o022:
+        raise ValueError("Use the original owned external installer")
+    with args.installer.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != args.installer_sha256:
+            raise ValueError("The external installer changed")
     from amplifier_web import application_generations as generations, consumer_installation as install
     from amplifier_web import deployment_service
     home = root / "app"
@@ -110,6 +242,8 @@ def main(args):
               "baselineVersion": stage["baselineVersion"], "version": stage["version"],
               "source": stage["source"], "generation": stage["generation"], "before": before,
               "waitingQueue": stage["waitingQueue"]}
+    # These are fixture observation bounds, not product limits or retry clocks.
+    report["fixtureBoundsSeconds"] = {"updateAndSettlement": 360, "eachRepair": 300, "unusedCopyCleanup": 180}
 
     def run(arguments, label, timeout=120):
         result = subprocess.run([str(value) for value in arguments], capture_output=True,
@@ -129,27 +263,10 @@ def main(args):
         # its ordinary managed host consume pendingApp and own the restart.
         run([launcher, "--data-dir", home, "--workspace", root / "workspace",
              "service", "install", "--json"], "service-install")
-        deadline = time.monotonic() + 300
-        transient = []
-        while True:
-            try:
-                health = host.http("GET", "/api/health")
-                updates = host.http("GET", "/api/state")["updates"]
-            except (OSError, ValueError, RuntimeError) as error:
-                transient.append(type(error).__name__)
-            else:
-                if completed(health, updates, stage):
-                    break
-                if updates.get("phase") in {"error", "interrupted"}:
-                    report["failedUpdates"] = updates
-                    raise RuntimeError("The original service update failed; do not replay it")
-            if time.monotonic() >= deadline:
-                raise TimeoutError("The original update has not acknowledged a healthy restart")
-            time.sleep(1)
-        active = generations.active(home)
-        if (not active or active["revision"] != stage["source"] or active["generation"] != stage["generation"]
-                or not deployment_service.managed(home)):
-            raise ValueError("The managed host differs from the exact staged generation")
+        health, updates, operation, original_ack = wait_for_settlement(host, stage, home, report)
+        if not deployment_service.managed(home):
+            raise ValueError("The stable successor is not managed by the original service")
+        install.baseline_runtime(home)  # Full stable B inventory, not version text alone.
         after = snapshot(host, stage)
         if after != before or health.get("dataIdentity") != before["dataIdentity"]:
             raise ValueError("The update changed retained history, Stop, queue, TLS or configuration")
@@ -158,10 +275,43 @@ def main(args):
         values = dict(line.split("=", 1) for line in state.splitlines() if "=" in line)
         if values.get("ActiveState") != "active" or int(values.get("MainPID", "0")) <= 0 or not values.get("InvocationID"):
             raise ValueError("The updated user service is not active")
-        report.update(ok=True, after=after, health={key: health.get(key) for key in (
+        report.update(after=after, health={key: health.get(key) for key in (
             "version", "revision", "instanceId", "dataIdentity")}, applicationResult=updates["applicationResult"],
-            service=values, transientReadErrors=transient,
-            scope="Actual installed updater activation and systemd restart; synthetic retained state, no model request")
+            service=values,
+            stableSettlement={"ok": True, "operation": {"id": operation["id"], "root": str(root)},
+                              "originalUpdateAckObserved": original_ack,
+                              "selectedPointerAbsent": True, "stablePayloadVerified": True})
+        unused = [generations.directory(home, stage["source"], stage["generation"]) / "payload",
+                  install.repair_folder(root, operation["id"]) / "previous"]
+        run([launcher, "service", "stop"], "before-repair-stop")
+        stopped_state(run(["systemctl", "--user", "show", "amplifier-unified.service",
+                           "--property=ActiveState,MainPID"], "before-repair-stopped").stdout)
+        repairs = []
+        for label in ("same-version", "missing-program"):
+            damage = None
+            if label == "missing-program":
+                damage = damage_owned_program(root, stage["delivery"]["manifestSha256"])
+            selected_result = args.output / (label + "-repair.json")
+            run(["sh", args.installer, "--headless", "--no-open", "--repair", "--no-start",
+                 "--destination", root, "--result", selected_result], label + "-repair", timeout=300)
+            value = json.loads(read(selected_result))
+            operation = repair_result(value, stage, operation["id"])
+            stopped = stopped_state(run(["systemctl", "--user", "show", "amplifier-unified.service",
+                                         "--property=ActiveState,MainPID"], label + "-stopped").stdout)
+            if snapshot(host, stage) != before or generations.binding_bytes(home) is not None:
+                raise ValueError("Repair changed retained data or left another selected program")
+            install.baseline_runtime(home)
+            repairs.append({"case": label, "operation": operation, "damage": damage,
+                            "stopped": stopped, "retainedStateEqual": True, "payloadVerified": True})
+            unused.append(install.repair_folder(root, operation["id"]) / "previous")
+        # Startup is a separate explicit action; neither repair may do it.
+        run([launcher, "service", "start", "--json"], "after-repairs-explicit-start", timeout=180)
+        health = wait_for_retirement(host, stage, unused, report)
+        if snapshot(host, stage) != before or health.get("dataIdentity") != before["dataIdentity"]:
+            raise ValueError("The explicit restart changed retained history or identity")
+        report.update(ok=True, repair={"ok": True, "cases": repairs, "explicitStartReady": True,
+            "unusedProgramCopiesAbsent": [str(path) for path in unused]},
+            scope="Actual installed update, stable-slot settlement, stopped same-version and missing-program repair; synthetic retained state, no model request")
     except BaseException as error:
         report["error"] = type(error).__name__ + ": " + str(error)
         raise
@@ -193,4 +343,6 @@ if __name__ == "__main__":
     parser.add_argument("--resource", type=Path, required=True)
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--installer", type=Path, required=True)
+    parser.add_argument("--installer-sha256", required=True)
     print(json.dumps(main(parser.parse_args())))

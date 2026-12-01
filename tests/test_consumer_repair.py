@@ -1,0 +1,334 @@
+"""External repair replaces program files, never chat or service identity."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import zipfile
+
+import pytest
+
+from amplifier_web import consumer_installation as installation, consumer_setup_operations as operations
+from amplifier_web import consumer_setup_discovery as discovery, consumer_setup as entry
+from amplifier_web import consumer_updates, deployment_service as services, installation_health
+from amplifier_web import application_generations as generations
+from test_consumer_installation import delivery, install  # noqa: F401
+from test_consumer_updates import fake_runner, payload, SOURCE, TARGET, VERSION
+from test_consumer_setup_discovery import unit
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX external repair")
+
+
+@pytest.fixture
+async def current(tmp_path, delivery, monkeypatch):
+    root, value = await install(tmp_path, delivery)
+    home = root / "app"
+    session = {"id": "retained-chat", "interruptionRevision": 2, "executionRevision": 7,
+               "nextMessage": {"model": "kept-model"}, "queuedMessages": {"revision": 4, "status": "held"}}
+    with sqlite3.connect(home / "app.sqlite3") as db:
+        db.execute("create table state_records(kind text,id text,value text,primary key(kind,id))")
+        db.executemany("insert into state_records values(?,?,?)", [
+            ("session", session["id"], json.dumps(session)),
+            ("global", "settings", json.dumps({"updates": {"autoInstall": False}})),
+            ("global", "updates", json.dumps({"phase": "error"}))])
+    (home / "history-sentinel").write_bytes(b"original conversation\n")
+    (home / "updates").mkdir(mode=0o700)
+    pointer = home / "updates/application-active.json"
+    pointer.write_bytes(b"corrupt original updater pointer")
+    pointer.chmod(0o600)
+    service = tmp_path / "amplifier-unified.service"
+    service.write_text(unit([value["launcher"], "--no-open", "--data-dir", str(home),
+                             "--workspace", str(root / "workspace"), "serve"], root / "ownership"))
+    service.chmod(0o600)
+    state = {"value": "stopped", "stops": 0, "starts": 0}
+    monkeypatch.setattr(services, "unit_path", lambda: service)
+    monkeypatch.setattr(discovery, "_manager", lambda _: state["value"])
+    monkeypatch.setattr(installation_health, "service_state", lambda _: state["value"])
+    run, calls = fake_runner(delivery[2])
+    qualify = consumer_updates.qualify_runtime
+    async def qualified(runtime, *, run=None):
+        return await qualify(runtime, run=run or runner)
+    runner = run
+    monkeypatch.setattr(consumer_updates, "qualify_runtime", qualified)
+    async def start(_):
+        state["starts"] += 1
+        state["value"] = "running"
+        return {"requested": True, "registered": True, "ready": True}
+    monkeypatch.setattr(entry, "_start", start)
+    async def observe(_):
+        installed = installation.record(home)
+        return {"ok": state["value"] == "running", "home": str(home), "launcher": value["launcher"],
+                "version": installed["version"], "revision": installed["revision"], "network": value["network"],
+                "service": {"ready": state["value"] == "running", "health": {"service": state["value"]}}}
+    monkeypatch.setattr(entry, "_observe", observe)
+    async def health(_, **kwargs):
+        return {"ok": state["value"] == "running", "service": state["value"]}
+    monkeypatch.setattr(installation_health, "status", health)
+    monkeypatch.setattr(services, "shutdown_registration", lambda *a, **k: (service, service.read_bytes(), service.read_bytes()))
+    def stop(command, selected_home, **kwargs):
+        assert command == "stop" and selected_home == home
+        assert kwargs["expected_registration_sha256"] == hashlib.sha256(service.read_bytes()).hexdigest()
+        state["stops"] += 1
+        state["value"] = "stopped"
+    monkeypatch.setattr(services, "command", stop)
+    before = {path: path.read_bytes() for path in [home / "app.sqlite3", home / "history-sentinel", service,
+                                                  *list((home / "config").rglob("*.crt"))]}
+    return root, home, state, before, calls
+
+
+async def prepare(current, delivery, **extra):
+    root, home, _, _, _ = current
+    found = await operations.discover(root)
+    assert found["kind"] == "consumer" and found["canRepair"]
+    return await operations.prepare({"schemaVersion": 1, "action": "prepare", "archive": str(delivery[0]),
+        "destination": str(root), "delivery": delivery[1], "revision": SOURCE,
+        "version": VERSION, "target": TARGET, "selection": found["selection"], **extra})
+
+
+@pytest.mark.parametrize("corruption", ["pointer", "python", "metadata"])
+async def test_same_version_external_repair_preserves_data_and_replaces_corrupt_program(current, delivery, corruption):
+    root, home, state, before, calls = current
+    if corruption == "python":
+        (root / "bootstrap/python/bin/python3.13").write_text("broken interpreter")
+    if corruption == "metadata":
+        next((root / "bootstrap").rglob("METADATA")).write_text("broken metadata")
+    original = (root / installation.RECORD).read_bytes()
+    result = await prepare(current, delivery)
+    assert result["status"] == "prepared", result
+    assert (root / installation.RECORD).read_bytes() == original
+    assert len(calls) == 2 and state["starts"] == state["stops"] == 0
+    result = await operations.activate(result["operation"])
+    assert result["status"] == "installed" and result["canStart"]
+    assert not (home / "updates/application-active.json").exists()
+    assert installation.baseline_runtime(home).manifest["source"] == SOURCE
+    assert state["starts"] == state["stops"] == 0
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+    assert (installation.repair_folder(root, result["operation"]["id"]) / "previous").is_dir()
+
+
+async def test_running_repair_stops_once_through_normal_owner_and_uses_same_registration(current, delivery):
+    _, _, state, before, _ = current
+    state["value"] = "running"
+    prepared = await prepare(current, delivery)
+    result = await operations.activate(prepared["operation"])
+    assert result["status"] == "ready", result
+    assert state["stops"] == state["starts"] == 1
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+    await operations.activate(prepared["operation"])
+    assert state["stops"] == state["starts"] == 1
+
+
+@pytest.mark.parametrize("boundary", ["after-old-move", "after-new-move", "after-record", "after-pointer"])
+async def test_interrupted_replace_is_not_replayed_and_explicit_rollback_keeps_data(current, delivery, monkeypatch, boundary):
+    root, home, state, before, _ = current
+    original = (root / installation.RECORD).read_bytes()
+    pointer = (home / "updates/application-active.json").read_bytes()
+    prepared = await prepare(current, delivery)
+    rename, write, replace = Path.rename, installation._write, generations.replace_binding
+    with monkeypatch.context() as patch:
+        if boundary in {"after-old-move", "after-new-move"}:
+            def fail_move(path, destination):
+                result = rename(path, destination)
+                if (boundary == "after-old-move" and path == root / "bootstrap"
+                        or boundary == "after-new-move" and Path(destination) == root / "bootstrap"):
+                    raise OSError("lost after move")
+                return result
+            patch.setattr(Path, "rename", fail_move)
+        elif boundary == "after-record":
+            def fail_write(path, value):
+                write(path, value)
+                if path == root / installation.RECORD:
+                    raise OSError("lost after record")
+            patch.setattr(installation, "_write", fail_write)
+        else:
+            def fail_pointer(*args):
+                replace(*args)
+                raise OSError("lost after pointer")
+            patch.setattr(generations, "replace_binding", fail_pointer)
+        unknown = await operations.activate(prepared["operation"])
+    assert unknown["status"] == "unknown"
+    calls = []
+    monkeypatch.setattr(installation, "replace_prepared", lambda *a: calls.append(a))
+    await operations.activate(prepared["operation"])
+    assert not calls
+    result = operations.rollback(prepared["operation"])
+    assert result["status"] == "rolled-back" and not result["historyRestored"]
+    assert (root / installation.RECORD).read_bytes() == original
+    assert (home / "updates/application-active.json").read_bytes() == pointer
+    assert state["starts"] == 0
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
+async def test_changed_stop_after_preparation_prevents_replacement(current, delivery):
+    root, home, _, _, _ = current
+    prepared = await prepare(current, delivery)
+    original = (root / installation.RECORD).read_bytes()
+    with sqlite3.connect(home / "app.sqlite3") as db:
+        row = json.loads(db.execute("select value from state_records where kind='session'").fetchone()[0])
+        row["interruptionRevision"] += 1
+        db.execute("update state_records set value=? where kind='session'", (json.dumps(row),))
+    result = await operations.activate(prepared["operation"])
+    assert result["status"] == "unknown"
+    assert (root / installation.RECORD).read_bytes() == original
+    assert (home / "updates/application-active.json").exists()
+
+
+async def test_completed_operation_allows_new_explicit_repair_but_unknown_one_does_not(current, delivery):
+    root, _, _, _, _ = current
+    installation._write(root / operations.RECORD, {"schemaVersion": 1, "id": "b" * 32, "root": str(root),
+        "phase": "installed", "kind": "fresh", "requestSha256": "earlier"})
+    result = await prepare(current, delivery)
+    assert result["status"] == "prepared" and result["operation"]["id"] != "b" * 32
+    saved = installation._read(installation.repair_folder(root, result["operation"]["id"]) / "previous-operation.json")
+    assert saved["id"] == "b" * 32
+    current_record = installation._read(root / operations.RECORD)
+    current_record["phase"] = "activating"
+    installation._write(root / operations.RECORD, current_record)
+    assert (await operations.discover(root))["status"] == "unknown"
+
+
+async def test_new_explicit_repair_after_success_can_repair_later_corruption(current, delivery):
+    root, _, _, _, _ = current
+    first = await prepare(current, delivery)
+    await operations.activate(first["operation"])
+    second = await prepare(current, delivery)
+    await operations.activate(second["operation"])
+    (root / "bootstrap/python/bin/python3.13").write_text("damaged after completed repair")
+    third = await prepare(current, delivery)
+    assert third["status"] == "prepared" and third["operation"] != second["operation"]
+    await operations.activate(third["operation"])
+    assert installation.baseline_runtime(root / "app").manifest["version"] == VERSION
+
+
+async def test_unknown_normal_stop_is_never_replayed_and_can_restore_stopped_original(current, delivery, monkeypatch):
+    root, _, state, before, _ = current
+    state["value"] = "running"
+    prepared = await prepare(current, delivery)
+    def uncertain(*args, **kwargs):
+        state["stops"] += 1
+        state["value"] = "stopped"
+        raise RuntimeError("normal stop outcome lost")
+    monkeypatch.setattr(services, "command", uncertain)
+    first = await operations.activate(prepared["operation"])
+    assert first["status"] == "unknown"
+    await operations.activate(prepared["operation"])
+    assert state["stops"] == 1 and state["starts"] == 0
+    assert operations.rollback(prepared["operation"])["status"] == "rolled-back"
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
+async def test_repair_refuses_changed_pointer_before_program_swap(current, delivery):
+    root, home, _, _, _ = current
+    prepared = await prepare(current, delivery)
+    (home / "updates/application-active.json").write_bytes(b"a later update owns this")
+    original = (root / installation.RECORD).read_bytes()
+    result = await operations.activate(prepared["operation"])
+    assert result["status"] == "unknown" and (root / installation.RECORD).read_bytes() == original
+    with pytest.raises(ValueError, match="newer application"):
+        operations.rollback(prepared["operation"])
+
+
+async def test_newer_supplied_release_becomes_the_only_launch_selection(current, tmp_path):
+    from amplifier_web.consumer_bundles import manifest_digest
+    root, home, _, before, _ = current
+    build = tmp_path / "new-release"
+    build.mkdir()
+    archive, selected, rows = payload(build, version="99.0.1", source="f" * 40)
+    folder = build / "input"
+    metadata = folder / "python/lib/python3.13/site-packages/amplifier_unified-99.0.1.dist-info/METADATA"
+    metadata.parent.mkdir()
+    metadata.write_text("Name: amplifier-unified\nVersion: 99.0.1\n")
+    metadata.chmod(0o644)
+    manifest = json.loads((folder / "bundle.json").read_bytes())
+    manifest["files"].append({"path": metadata.relative_to(folder).as_posix(), "mode": 0o644,
+        "size": metadata.stat().st_size, "sha256": hashlib.sha256(metadata.read_bytes()).hexdigest()})
+    (folder / "bundle.json").write_text(json.dumps(manifest))
+    with zipfile.ZipFile(archive, "w") as output:
+        for path in sorted(folder.rglob("*")):
+            if path.is_file():
+                output.write(path, path.relative_to(folder).as_posix())
+    selected.update(sha256=hashlib.sha256(archive.read_bytes()).hexdigest(), manifestSha256=manifest_digest(folder))
+    runner, _ = fake_runner(rows)
+    repair = await installation.prepare_repair(archive, root, "c" * 32, delivery=selected,
+        revision="f" * 40, version="99.0.1", target=TARGET, run=runner)
+    installation.replace_prepared(root, "c" * 32, repair)
+    assert installation.record(home)["version"] == "99.0.1"
+    assert installation.baseline_runtime(home).manifest["source"] == "f" * 40
+    assert not (home / "updates/application-active.json").exists()
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
+async def test_older_installer_does_not_replace_newer_selected_release(current, delivery):
+    root, home, _, before, _ = current
+    (home / "updates/application-active.json").write_text(json.dumps({"version": "100.0.0"}))
+    original = (root / installation.RECORD).read_bytes()
+    result = await prepare(current, delivery)
+    assert result["status"] == "failed" and "at least as new" in result["message"]
+    assert (root / installation.RECORD).read_bytes() == original
+    assert not (installation.repair_folder(root, result["operation"]["id"]) / "payload").exists()
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
+async def test_unconfirmed_start_keeps_new_program_without_repeating_start(current, delivery, monkeypatch):
+    root, home, state, before, _ = current
+    prepared = await prepare(current, delivery, startup=True)
+    async def unknown(_):
+        state["starts"] += 1
+        raise TimeoutError("start outcome lost")
+    monkeypatch.setattr(entry, "_start", unknown)
+    result = await operations.activate(prepared["operation"])
+    assert result["status"] == "unknown" and not result["canStart"]
+    assert installation.baseline_runtime(home).manifest["source"] == SOURCE
+    await operations.activate(prepared["operation"])
+    await operations.start(prepared["operation"])
+    assert state["starts"] == 1
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
+async def test_known_damaged_release_files_have_exact_inert_backup_proof(current, delivery):
+    from amplifier_web.consumer_bundles import repair_snapshot
+    root, _, state, _, _ = current
+    (root / "bootstrap/python/bin/python3.13").write_text("broken original interpreter")
+    prepared = await prepare(current, delivery)
+    assert prepared["status"] == "prepared"
+    saved = installation._read(root / operations.RECORD)
+    assert saved["repair"]["previousPayloadSnapshot"]
+    assert (await operations.activate(prepared["operation"]))["status"] == "installed"
+    backup = installation.repair_folder(root, prepared["operation"]["id"]) / "previous"
+    assert repair_snapshot(backup, expected_sha256=delivery[1]["manifestSha256"], target=TARGET) == saved["repair"]["previousPayloadSnapshot"]
+    (backup / "python/bin/python3.13").write_text("changed after repair")
+    with pytest.raises(ValueError, match="previous program files changed"):
+        operations.rollback(prepared["operation"])
+    assert state["starts"] == 0
+
+
+async def test_unknown_old_payload_files_are_kept_without_cleanup_authority(current, delivery):
+    root, _, _, _, _ = current
+    (root / "bootstrap/user-owned.txt").write_text("kept unknown file")
+    prepared = await prepare(current, delivery)
+    assert prepared["status"] == "prepared"
+    saved = installation._read(root / operations.RECORD)
+    assert saved["repair"]["previousPayloadSnapshot"] is None
+    assert (await operations.activate(prepared["operation"]))["status"] == "installed"
+    backup = installation.repair_folder(root, prepared["operation"]["id"]) / "previous"
+    assert (backup / "user-owned.txt").read_text() == "kept unknown file"
+
+
+async def test_custom_consumer_root_is_rediscovered_from_default_and_operation_keeps_bound_root(current, delivery, tmp_path):
+    root, _, _, _, _ = current
+    proposed = tmp_path / "different default"
+    found = await operations.discover(proposed)
+    assert found["root"] == str(root) and found["canRepair"] and found["operation"] is None
+    prepared = await operations.prepare({"schemaVersion": 1, "action": "prepare", "archive": str(delivery[0]),
+        "destination": str(proposed), "delivery": delivery[1], "revision": SOURCE,
+        "version": VERSION, "target": TARGET, "selection": found["selection"]})
+    assert prepared["status"] == "prepared" and prepared["operation"]["root"] == str(root)
+    assert not proposed.exists()
+    # Reopening uses ordinary discovery of the service; no native remembered
+    # root and no old launcher invocation is needed to recover the handle.
+    value = installation._read(root / operations.RECORD)
+    value["phase"] = "activating"
+    installation._write(root / operations.RECORD, value)
+    reopened = await operations.discover(proposed)
+    assert reopened["status"] == "unknown" and reopened["operation"] == prepared["operation"]
+    assert not reopened["canActivate"] and not reopened["canStart"]

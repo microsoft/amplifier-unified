@@ -22,6 +22,13 @@ Already using Amplifier? Use **Settings → Updates** for routine updates. To mo
 an earlier script installation to the full installer, follow
 [Keep your existing chats](#keep-your-existing-chats).
 
+If an update fails, follow [Repair a broken installation](RESET.md) for your
+installation type. A newer Windows Setup can repair the program while keeping
+its data, and earlier Mac/Linux/WSL script installations have a separate reset
+command. Full Linux/WSL installers with `--repair` can replace their program
+without using the failed updater. The current native Mac preview still lacks a
+general external repair choice. Keep your chats and installation folders in place.
+
 ### Windows
 
 Open the downloaded `.exe` under your usual Windows account and follow Setup.

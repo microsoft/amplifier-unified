@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -124,6 +125,7 @@ def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(t
              "manifestSha256": "4" * 64, "archive": str(tmp_path / "newer.zip")}
     monkeypatch.setattr(fixture, "baseline", lambda *args: older)
     monkeypatch.setattr(fixture, "payload", lambda *args, **kwargs: newer)
+    monkeypatch.setattr(fixture, "installer", lambda *args: tmp_path / "selected.run")
     (tmp_path / "original-baseline.json").write_text('{"selection":"fixture"}')
     result = {"source": newer["revision"], "archiveSha256": newer["sha256"],
               "baselineVersion": older["version"], "candidateVersion": newer["version"],
@@ -134,6 +136,7 @@ def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(t
              "baselineSource": older["revision"], "baselineVersion": older["version"],
              "root": root, "delivery": newer, "python": root + "/app/updates/qualified/python"}
     success = {"ok": True, "source": newer["revision"], "before": {"stop": 1}, "after": {"stop": 1},
+               "stableSettlement": {"ok": True}, "repair": {"ok": True},
                "cleanup": {"ownedServiceStopped": True, "unitAbsent": True}}
     resource = {"kind": "owned-consumer-installation-trial", "home": "/home/owned", "uid": 20071,
                 "taskId": "c" * 32}
@@ -159,7 +162,13 @@ def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(t
     assert observed["successfulServiceUpdate"] == success
     managed = next(args for args, label in calls if label == "sealed-service-update")
     assert managed[:5] == ["runuser", "--user", "owned", "--", "env"]
-    assert stage["python"] in managed
+    assert stage["python"] not in " ".join(managed)
+    assert root + "/app/updates/" not in " ".join(managed)
+    assert "/home/owned/sealed-update/controller/python/bin/python3.13" in managed
+    assert managed[managed.index("--installer") + 1] == "/home/owned/sealed-update/installer.run"
+    assert managed[managed.index("--installer-sha256") + 1] == newer["sha256"]
+    controller = next(args for args, label in calls if label == "update-stage-external-controller")
+    assert controller[-4:] == [newer["sha256"], newer["manifestSha256"], "candidate.zip", "controller"]
     assert "AMPLIFIER_CONSUMER_SCRIPT_TRIAL=" + resource["taskId"] in managed
     assert "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/20071/bus" in managed
     assert sum(label == "sealed-service-update" for _, label in calls) == 1
@@ -172,6 +181,192 @@ def service_fixture():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("fault", ["kind", "target", "path", "changed", "symlink"])
+def test_repair_installer_is_verified_before_any_guest_effect(tmp_path, monkeypatch, fault):
+    folder = tmp_path / "linux-setup"
+    folder.mkdir()
+    path = folder / "selected.run"
+    path.write_bytes(b"original installer")
+    receipt = {"kind": "linux-user-installer", "target": fixture.TARGET, "installer": path.name,
+               "sha256": fixture.sha(path), "revision": "b" * 40,
+               "delivery": {"sha256": "1" * 64, "manifestSha256": "2" * 64}}
+    assert fixture.installer(tmp_path, receipt) == path
+    if fault == "kind": receipt["kind"] = "other"
+    elif fault == "target": receipt["target"] = "linux-aarch64"
+    elif fault == "path": receipt["installer"] = "../selected.run"
+    elif fault == "changed": path.write_bytes(b"different installer")
+    else:
+        path.rename(folder / "original.run")
+        path.symlink_to("original.run")
+    monkeypatch.setattr(fixture, "baseline", lambda *a: {})
+    monkeypatch.setattr(fixture, "payload", lambda *a, **k: receipt["delivery"])
+    def forbidden(*args, **kwargs):
+        pytest.fail("No guest command before original installer validation")
+    with pytest.raises(ValueError):
+        fixture.qualify(baseline_artifact=tmp_path, artifact=tmp_path, receipt=receipt,
+            home="/home/owned", user="owned", resource={}, linux=forbidden, decoded=forbidden, output=tmp_path)
+
+
+def settlement_case():
+    stage = {"source": "a" * 40, "version": "0.139.0", "attemptId": "b" * 32, "generation": "c" * 32}
+    health = {"ok": True, "app": "amplifier-unified", "revision": stage["source"],
+              "version": stage["version"], "instanceId": "stable-successor"}
+    operation = {"id": "d" * 32, "kind": "consumer", "phase": "ready",
+                 "settlement": {"generation": stage["generation"], "sourceInstanceId": "running-candidate"},
+                 "repair": {"expectedRestart": {"sourceInstanceId": "running-candidate"}}}
+    updates = {"applicationResult": {"phase": "restart-ack", "revision": stage["source"], "attemptId": operation["id"]}}
+    installed = {"revision": stage["source"], "version": stage["version"]}
+    return stage, health, updates, installed, operation
+
+
+@pytest.mark.parametrize("fault", [None, "not-ready", "generation", "old-ack", "same-process",
+    "wrong-process", "unknown-process", "record-source", "record-version", "pointer", "pending", "malformed-id"])
+def test_stable_settlement_requires_its_own_acknowledged_successor(fault):
+    module = service_fixture()
+    stage, health, updates, installed, operation = settlement_case()
+    pointer = None
+    if fault == "not-ready": operation["phase"] = "activating"
+    elif fault == "generation": operation["settlement"]["generation"] = "e" * 32
+    elif fault == "old-ack": updates["applicationResult"]["attemptId"] = stage["attemptId"]
+    elif fault == "same-process": health["instanceId"] = "running-candidate"
+    elif fault == "wrong-process": operation["repair"]["expectedRestart"]["sourceInstanceId"] = "unrelated"
+    elif fault == "unknown-process": operation["repair"]["expectedRestart"] = {}
+    elif fault == "record-source": installed["revision"] = "e" * 40
+    elif fault == "record-version": installed["version"] = "0.138.0"
+    elif fault == "pointer": pointer = b"still selected"
+    elif fault == "pending": updates["pendingRestart"] = {"attemptId": operation["id"]}
+    elif fault == "malformed-id": operation["id"] = updates["applicationResult"]["attemptId"] = "invalid"
+    assert module.settled(health, updates, stage, installed, operation, pointer) is (fault is None)
+
+
+@pytest.mark.parametrize("reader", ["record", "operation", "pointer"])
+def test_settlement_wait_preserves_transient_swap_errors_then_observes_without_replay(tmp_path, monkeypatch, reader):
+    from amplifier_web import consumer_installation as install, application_generations as generations
+    module = service_fixture()
+    stage, health, updates, installed, operation = settlement_case()
+    calls = []
+    def value(name, result):
+        def read(*args):
+            calls.append(name)
+            if name == reader and calls.count(name) == 1:
+                raise FileNotFoundError("between program and record publication")
+            return result
+        return read
+    monkeypatch.setattr(install, "record", value("record", installed))
+    monkeypatch.setattr(install, "_read", value("operation", operation))
+    monkeypatch.setattr(generations, "binding_bytes", value("pointer", None))
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    host = SimpleNamespace(http=lambda method, path: health if path == "/api/health" else {"updates": updates})
+    report = {}
+    actual = module.wait_for_settlement(host, stage, tmp_path / "app", report)
+    assert actual == (health, updates, operation, None)
+    assert report["transientReadErrors"] == ["FileNotFoundError"]
+    assert calls.count(reader) == 2
+
+
+@pytest.mark.parametrize("phase", ["error", "interrupted"])
+def test_terminal_update_result_is_not_hidden_by_a_transient_installation_read(tmp_path, monkeypatch, phase):
+    from amplifier_web import consumer_installation as install
+    module = service_fixture()
+    stage, health, updates, _, _ = settlement_case()
+    updates["phase"] = phase
+    monkeypatch.setattr(install, "record", lambda *_: pytest.fail("Terminal result must stop before reading program records"))
+    host = SimpleNamespace(http=lambda method, path: health if path == "/api/health" else {"updates": updates})
+    report = {}
+    with pytest.raises(RuntimeError, match="do not replay"):
+        module.wait_for_settlement(host, stage, tmp_path / "app", report)
+    assert report["failedUpdates"] == updates
+
+
+def test_retirement_observer_waits_through_restart_and_uses_no_install_action(tmp_path, monkeypatch):
+    module = service_fixture()
+    stage, health, *_ = settlement_case()
+    unused = tmp_path / "previous"
+    unused.mkdir()
+    calls = []
+    def http(method, path):
+        assert (method, path) == ("GET", "/api/health")
+        calls.append(path)
+        if len(calls) == 1:
+            raise ConnectionRefusedError("restarting")
+        if len(calls) == 3:
+            unused.rmdir()
+        return health
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    report = {}
+    assert module.wait_for_retirement(SimpleNamespace(http=http), stage, [unused], report) == health
+    assert len(calls) == 3 and report["transientReadErrors"] == ["ConnectionRefusedError"]
+
+
+def test_retirement_timeout_preserves_unremoved_program(tmp_path, monkeypatch):
+    module = service_fixture()
+    stage, health, *_ = settlement_case()
+    unused = tmp_path / "previous"
+    unused.mkdir()
+    ticks = iter([0, 181])
+    monkeypatch.setattr(module.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(TimeoutError):
+        module.wait_for_retirement(SimpleNamespace(http=lambda *_: health), stage, [unused], {})
+    assert unused.is_dir()
+
+
+@pytest.mark.parametrize("text", ["ActiveState=active\nMainPID=12", "ActiveState=inactive\nMainPID=12", "MainPID=0"])
+def test_damage_requires_confirmed_stopped_service(text):
+    module = service_fixture()
+    assert module.stopped_state("ActiveState=inactive\nMainPID=0") == {"ActiveState": "inactive", "MainPID": "0"}
+    with pytest.raises(RuntimeError):
+        module.stopped_state(text)
+
+
+@pytest.mark.parametrize("fault", [None, "unknown", "same-operation", "started", "not-startable", "root", "version"])
+def test_explicit_repair_requires_a_new_completed_stopped_operation(fault):
+    module = service_fixture()
+    stage = {"root": "/owned/install", "version": "0.139.0", "source": "a" * 40}
+    result = {"ok": True, "status": "installed", "root": stage["root"], "version": stage["version"],
+              "revision": stage["source"], "operation": {"id": "b" * 32, "root": stage["root"]},
+              "service": {"requested": False, "ready": False}, "canStart": True}
+    if fault == "unknown": result["status"] = "unknown"
+    elif fault == "same-operation": result["operation"]["id"] = "c" * 32
+    elif fault == "started": result["service"].update(requested=True, ready=True)
+    elif fault == "not-startable": result["canStart"] = False
+    elif fault == "root": result["operation"]["root"] = "/another/install"
+    elif fault == "version": result["version"] = "0.138.0"
+    if fault:
+        with pytest.raises(RuntimeError):
+            module.repair_result(result, stage, "c" * 32)
+    else:
+        assert module.repair_result(result, stage, "c" * 32) == result["operation"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Owned POSIX program file")
+@pytest.mark.parametrize("fault", [None, "changed", "hardlink", "observer"])
+def test_deliberate_damage_removes_only_verified_unreferenced_program(tmp_path, monkeypatch, fault):
+    from amplifier_web import consumer_runtime
+    module = service_fixture()
+    path = tmp_path / "bootstrap/python/bin/python3.13"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"verified fixture program")
+    untouched = tmp_path / "chat.json"
+    untouched.write_bytes(b"preserve chat")
+    digest = fixture.sha(path)
+    runtime = SimpleNamespace(manifest={"files": [{"path": "python/bin/python3.13", "size": path.stat().st_size, "sha256": digest}]})
+    def load(root, *, expected_sha256):
+        assert root == tmp_path / "bootstrap" and expected_sha256 == "a" * 64
+        return runtime
+    monkeypatch.setattr(consumer_runtime, "load_runtime", load)
+    if fault == "changed": path.write_bytes(b"changed! fixture program")
+    elif fault == "hardlink": os.link(path, tmp_path / "alias")
+    elif fault == "observer": monkeypatch.setattr(module, "sys", SimpleNamespace(executable=str(path)))
+    if fault:
+        with pytest.raises(ValueError):
+            module.damage_owned_program(tmp_path, "a" * 64)
+        assert path.is_file()
+    else:
+        assert module.damage_owned_program(tmp_path, "a" * 64) == {"path": "python/bin/python3.13", "sha256": digest, "removed": True}
+        assert not path.exists()
+    assert untouched.read_bytes() == b"preserve chat"
 
 
 async def test_prequeue_baseline_seeds_stop_and_real_native_history_without_newer_api(tmp_path, monkeypatch):
