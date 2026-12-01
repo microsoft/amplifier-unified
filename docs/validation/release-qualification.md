@@ -844,7 +844,36 @@ Python coverage belongs to the full Python lane. Full frontend units belong to
 the unfiltered browser lane; readiness does not repeat them. The [integration ownership
 checklist](integration-coverage.md) assigns optional dependencies and rejects
 unexpected skips. The short publication runtime group is not duplicated there.
-The full Python lane has a 90-minute limit and prints each test's identity as it
+
+Every item of the readiness, browser and full Python lanes has its own result,
+and one failing item does not stop the items after it. After a lane's run,
+`scripts/nightly_results.py` compares each result with
+`tests/nightly-known-failures.json`:
+
+- A failing item that the file does not name fails the lane.
+- An item named under `fails` must fail. When it passes, the lane fails until
+  the name is removed, so the list cannot fall behind a repair.
+- An item named under `unstable` may pass or fail.
+- An item without a result, and a name that matches no item, fail the lane.
+
+Each name has a reason. A name is a debt and not an acceptance: repair the test
+or the product, and remove the name in the same change. The file is beside the
+tests and not in a workflow because the nightly checks out a release: a release
+is compared with the names of its own revision. A revision without the file
+names nothing. The comparison is in the job summary and in `verdict.json` of the
+lane's results.
+
+Readiness runs its scripts through the browser runner from two plans:
+`tests/web/readiness-checks.json`, and after the package reinstall
+`tests/web/readiness-after-install-checks.json`. Each script has its own
+evidence folder. A revision without these plans has no script results, and its
+readiness lane fails.
+
+The full Python lane runs as six jobs. Each job runs one part of the test files:
+`scripts/pytest_parts.py` gives a file its part from a hash of its path, so the
+parts together collect exactly what one plain pytest run collects, and
+`python scripts/pytest_parts.py 6 tests/<file>` prints the part of a file. Each
+job has a 90-minute limit and prints each test's identity as it
 runs, so a timeout does not conceal failed or unfinished test identities.
 It retains the verbose log and, when pytest completes, JUnit results. A partial
 log or absent JUnit file is not a successful or complete suite.
@@ -858,7 +887,10 @@ attributes can temporarily occupy that bound. The receipt names the encoding,
 file, retained hash and, for gzip, exact source bytes/hash. Compression omits
 no identities, outcome elements or diagnostic content; it is not a summary
 promoted to full JUnit. Declared counts must match observed structure through
-valid EOF. Invalid, incomplete, over-budget or unsafe evidence never supplies
+valid EOF, with one allowance: the declared number of tests may be larger than
+the number of testcase entries, because pytest counts every subtest there and
+writes one entry for the test that holds them. The counts in the receipt are
+the observed entries. Invalid, incomplete, over-budget or unsafe evidence never supplies
 authoritative counts. Exit, interruption and cleanup still determine session
 completion independently. The deadline is checked between bounded operations,
 not hard preemption of filesystem/parser calls. These are finalization and
@@ -872,8 +904,11 @@ A failed scenario remains failed while later independent scenarios run. The
 runner retires only its owned process group and uniquely tagged descendants
 (including detached Chromium processes) before proceeding; leaked processes
 fail that scenario, and uncertain cleanup, cancellation or the bounded run budget
-leaves the remainder explicitly unrun. Any failure or unrun scenario fails the
-job. Per-scenario logs, durations, commands, declared environment, source/tree,
+leaves the remainder explicitly unrun. The run budget is 75 minutes, enough for
+every scenario of a plan of 200 to start. Any unrun scenario fails the job. In
+a fixed manual selection any failed scenario fails it too; in the full plan a
+failed scenario fails it unless the known-failure file names that scenario.
+Per-scenario logs, durations, commands, declared environment, source/tree,
 plan/runner hashes and build-metadata digest are retained with the run/attempt.
 These are observations for that exact source, not reusable release receipts.
 Fixtures must continue owning their synthetic state and cleaning resources;

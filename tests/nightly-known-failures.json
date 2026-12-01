@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "readiness": {"fails": {}, "unstable": {}},
+  "browser": {"fails": {}, "unstable": {}},
+  "python": {"fails": {}, "unstable": {}}
+}

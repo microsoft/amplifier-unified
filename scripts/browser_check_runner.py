@@ -947,9 +947,21 @@ PYTHON_COMMAND = ['.venv/bin/python', '-u', '-m', 'pytest', '-v', '--tb=short',
                   '--junitxml=output/python-checks/junit.pending.xml']
 
 
-def python_plan():
-    # No selectors, maxfail, retries or collection omissions.
-    return {'schemaVersion': 1, 'scenarios': [{'id': 'pytest', 'command': PYTHON_COMMAND}]}
+def python_parts():
+    """The part rule that pytest loads; read here only to refuse a bad --part early."""
+    path = Path(__file__).resolve().parent / 'pytest_parts.py'
+    spec = importlib.util.spec_from_file_location('pytest_parts', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def python_plan(part=None):
+    # No selectors, maxfail, retries or collection omissions. A part is one
+    # job's share of the test files (scripts/pytest_parts.py); all the parts
+    # of a run together collect exactly what the plain command collects.
+    command = PYTHON_COMMAND + (['-p', 'scripts.pytest_parts', '--part', part] if part else [])
+    return {'schemaVersion': 1, 'scenarios': [{'id': 'pytest', 'command': command}]}
 
 
 class JunitCounter:
@@ -964,15 +976,27 @@ class JunitCounter:
         self.stack = []
         self.total = dict.fromkeys(self.counter_names.values(), 0)
         self.suites = 0
+        self.declared_tests = 0  # The sum of the suites' own `tests`, subtests included.
 
-    def declared(self, attributes, counts, *, required):
+    def declared(self, attributes, counts, *, required, tests=None):
         for key, count in self.counter_names.items():
             value = attributes.get(key)
             if value is None and not required:
                 continue
             if value is None or not re.fullmatch(r'[0-9]{1,10}', value):
                 raise ValueError('missing_or_invalid_counter')
-            if int(value) != counts[count]:
+            # Pytest counts every subtest in a suite's `tests` and writes one
+            # testcase for the test that holds them, so that number can be
+            # larger than the entries, never smaller. Each failed, errored or
+            # skipped subtest still has its own outcome element. A root's
+            # `tests` is the sum of what its suites declare.
+            if key != 'tests':
+                wrong = int(value) != counts[count]
+            elif tests is None:
+                wrong = int(value) < counts[count]
+            else:
+                wrong = int(value) != tests
+            if wrong:
                 raise ValueError('counter_mismatch')
 
     def start(self, tag, attributes):
@@ -1010,12 +1034,13 @@ class JunitCounter:
         _, attributes = self.stack.pop()
         if tag == 'testsuite':
             self.declared(attributes, self.counts, required=True)
+            self.declared_tests += int(attributes['tests'])
             for key in self.total:
                 self.total[key] += self.counts[key]
         elif tag == 'testsuites':
             if not self.suites:
                 raise ValueError('unsupported_junit_root')
-            self.declared(attributes, self.total, required=False)
+            self.declared(attributes, self.total, required=False, tests=self.declared_tests)
 
 
 def junit_counts(root):
@@ -1185,12 +1210,12 @@ def read_python_report(output):
     return json.loads(data)
 
 
-def python_suite(root, output, provenance, deadline, *, initialize=False, finalize=False):
+def python_suite(root, output, provenance, deadline, *, initialize=False, finalize=False, part=None):
     """One full pytest invocation inside the existing scenario/process owner."""
     if not math.isfinite(deadline) or deadline <= 0:
         raise ValueError('A finite early-job monotonic deadline is required')
     ensure_evidence_directory(output)
-    initial = initial_report(python_plan(), provenance)
+    initial = initial_report(python_plan(part), provenance)
     initial.update(deadlineMonotonic=deadline, budgetSeconds=PYTHON_BUDGET_SECONDS,
                    scenarioListComplete=False, pytestSessionComplete=False,
                    pytestSessionStatus='not_started',
@@ -1217,7 +1242,7 @@ def python_suite(root, output, provenance, deadline, *, initialize=False, finali
     if saved['source'] != provenance or saved['deadlineMonotonic'] != deadline:
         raise ValueError('Python evidence source or original deadline changed')
     row, = saved['scenarios']
-    if row['command'] != PYTHON_COMMAND:
+    if row['command'] != python_plan(part)['scenarios'][0]['command']:
         raise ValueError('Python selection changed')
     if finalize:
         if row['status'] == 'unrun':
@@ -1234,7 +1259,7 @@ def python_suite(root, output, provenance, deadline, *, initialize=False, finali
         row['reason'] = 'budget_exhausted_before_pytest'
         return finish_python_report(output, saved)
     # Carry the early receipt's fields through every atomic running checkpoint.
-    run_scenarios(root, python_plan(), output, provenance=provenance, cwd=root,
+    run_scenarios(root, python_plan(part), output, provenance=provenance, cwd=root,
                   deadline=deadline, case_timeout=PYTHON_BUDGET_SECONDS,
                   log_limit=PYTHON_LOG_BYTES, interrupt_grace=30,
                   junit_output=output / 'junit.pending.xml',
@@ -1284,6 +1309,7 @@ def main():
     parser.add_argument('--initialize', action='store_true', help='Record unrun coverage before dependency setup')
     parser.add_argument('--python-suite', action='store_true', help='Full Python CI with an early job deadline')
     parser.add_argument('--finalize', action='store_true', help='Retain partial Python outcome; never execute')
+    parser.add_argument('--part', metavar='K/N', help='Full Python only: run part K of N of the test files')
     parser.add_argument('--app004-qualification', action='store_true',
                         help='Append fixed APP004 units and reload control, without reducing normal coverage')
     parser.add_argument('--attachment-consumption', action='store_true',
@@ -1294,15 +1320,20 @@ def main():
     if args.python_suite:
         if args.plan or args.app004_qualification or args.attachment_consumption or args.captured_message_delivery or args.initialize and args.finalize:
             parser.error('Full Python uses its fixed plan, separately from browser modes')
-    elif not args.plan or args.finalize:
-        parser.error('Browser modes require --plan; --finalize is Python-only')
+    elif not args.plan or args.finalize or args.part:
+        parser.error('Browser modes require --plan; --finalize and --part are Python-only')
+    if args.part:
+        try:
+            python_parts().parse(args.part)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.attachment_consumption and args.app004_qualification:
         parser.error('Attachment consumption and APP004 are separate selections')
     if args.captured_message_delivery and (args.attachment_consumption or args.app004_qualification):
         parser.error('Captured message delivery is a separate fixed selection')
     root = Path(__file__).resolve().parents[1]
     plan, plan_provenance = (load_plan(root, args.plan) if not args.python_suite else
-                             (None, {'planSha256': hashlib.sha256(json.dumps(python_plan(), sort_keys=True).encode()).hexdigest()}))
+                             (None, {'planSha256': hashlib.sha256(json.dumps(python_plan(args.part), sort_keys=True).encode()).hexdigest()}))
     git = lambda *parts: subprocess.check_output(['git', *parts], cwd=root).strip()
     provenance = {'revision': git('rev-parse', 'HEAD').decode(),
                   'tree': git('rev-parse', 'HEAD^{tree}').decode(),
@@ -1315,7 +1346,7 @@ def main():
     if args.python_suite:
         return python_suite(root, args.output.absolute(), provenance,
                             float(os.environ['PYTHON_CHECK_DEADLINE']),
-                            initialize=args.initialize, finalize=args.finalize)
+                            initialize=args.initialize, finalize=args.finalize, part=args.part)
     if args.attachment_consumption:
         plan = attachment_consumption_plan(plan)
         provenance['selection'] = 'attachment-consumption-only'

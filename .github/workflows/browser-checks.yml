@@ -75,8 +75,10 @@ jobs:
   browser:
     if: ${{ !inputs.suggestion_readiness && !inputs.permissions_history && !inputs.readiness_trio && !inputs.canvas_qualification && !inputs.peer_messages && !inputs.mcp_boundary && !inputs.compact_composer && !inputs.destination_history && !inputs.settings_close_diagnostic && !inputs.attachment_experience }}
     runs-on: ubuntu-latest
-    # Leave setup and evidence-upload time around the unchanged 25-minute runner budget.
-    timeout-minutes: 45
+    # The plan holds at most 200 scenarios of about 18 seconds each. The runner
+    # budget of 75 minutes lets every one start; the rest of the job time is for
+    # setup and evidence upload.
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -269,13 +271,22 @@ jobs:
         run: python scripts/web_client_build.py verify
       - name: Run all extended browser scenarios serially
         if: ${{ !inputs.multi_quote }}
+        # The full plan only records results here; the comparison step below
+        # decides the job. A fixed manual selection keeps the runner's own verdict.
+        continue-on-error: ${{ !inputs.multi_quote && !inputs.app004_qualification && !inputs.attachment_consumption && !inputs.captured_message_delivery }}
         run: |
           if test -f tests/web/package.json; then
-            uv run --no-sync python scripts/browser_check_runner.py --plan tests/web/browser-checks.json --output output/browser-checks --budget-seconds 1500 ${{ inputs.app004_qualification && '--app004-qualification' || '' }} ${{ inputs.attachment_consumption && '--attachment-consumption' || '' }} ${{ inputs.captured_message_delivery && '--captured-message-delivery' || '' }}
+            uv run --no-sync python scripts/browser_check_runner.py --plan tests/web/browser-checks.json --output output/browser-checks --budget-seconds 4500 ${{ inputs.app004_qualification && '--app004-qualification' || '' }} ${{ inputs.attachment_consumption && '--attachment-consumption' || '' }} ${{ inputs.captured_message_delivery && '--captured-message-delivery' || '' }}
           else
             # Historical selected checkout keeps its authored web layout.
-            uv run --no-sync python scripts/browser_check_runner.py --plan frontend/tests/browser-checks.json --output output/browser-checks --budget-seconds 1500 ${{ inputs.app004_qualification && '--app004-qualification' || '' }} ${{ inputs.attachment_consumption && '--attachment-consumption' || '' }}
+            uv run --no-sync python scripts/browser_check_runner.py --plan frontend/tests/browser-checks.json --output output/browser-checks --budget-seconds 4500 ${{ inputs.app004_qualification && '--app004-qualification' || '' }} ${{ inputs.attachment_consumption && '--attachment-consumption' || '' }}
           fi
+      # A scenario that fails must be named in tests/nightly-known-failures.json
+      # with its reason, and a named scenario must fail. A scenario without a
+      # result fails the job.
+      - name: Compare every scenario result with the named known failures
+        if: ${{ !cancelled() && !inputs.multi_quote && !inputs.app004_qualification && !inputs.attachment_consumption && !inputs.captured_message_delivery }}
+        run: python scripts/nightly_results.py browser --results output/browser-checks/results.json --verdict output/browser-checks/verdict.json
       - name: Run fixed multi-quote source and installed proof
         if: ${{ inputs.multi_quote }}
         run: uv run --no-sync python scripts/multi_quote_checks.py --output output/multi-quote --installed

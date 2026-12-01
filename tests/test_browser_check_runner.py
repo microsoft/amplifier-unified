@@ -674,7 +674,8 @@ def test_workflow_keeps_independent_artifacts_and_one_full_python_owner():
     assert job['env']['CHECK_SUITE'] == "${{ inputs.suite || 'full' }}"
     complete = next(step for step in job['steps'] if step.get('name') == 'Run the complete Python suite')
     assert complete['if'] == "${{ env.CHECK_SUITE == 'full' }}"
-    assert complete['run'] == 'python -u scripts/browser_check_runner.py --python-suite --output output/python-checks'
+    assert complete['run'] == ('python -u scripts/browser_check_runner.py --python-suite '
+                               '--part ${{ matrix.part }}/6 --output output/python-checks')
     assert runner.PYTHON_COMMAND == ['.venv/bin/python', '-u', '-m', 'pytest', '-v', '--tb=short',
                                      '--junitxml=output/python-checks/junit.pending.xml']
 
@@ -2039,12 +2040,29 @@ def test_agent_navigation_journeys_use_current_host_harness_not_client_or_legacy
     assert "new URL('../fixtures/settings_ui_server.py'" in settings_fixture
 
 
+def readiness_commands(steps):
+    """Each readiness command with the index of its step.
+
+    A step that runs a readiness plan counts as the scripts of that plan, in
+    the plan's order: the plan gives each script its own result.
+    """
+    rows = []
+    for index, step in enumerate(steps):
+        run = step.get('run', '')
+        plan = re.search(r'browser_check_runner\.py --plan (tests/web/readiness[a-z-]*\.json) ', run)
+        if plan:
+            rows += [(index, coverage_paths('node ' + (Path(row.get('cwd', '.')) / row['command'][1]).as_posix()))
+                     for row in json.loads((ROOT / plan[1]).read_text())['scenarios']]
+        else:
+            rows += [(index, coverage_paths(line.strip())) for line in current_layout_commands(run).splitlines()]
+    return rows
+
+
 def test_source_browser_duplicates_have_one_owner_and_package_overlaps_remain():
     workflows = ROOT / '.github/workflows'
     readiness = yaml.load((workflows / 'public-readiness.yml').read_text(), Loader=yaml.BaseLoader)
     steps = readiness['jobs']['critical']['steps']
-    commands = [(index, coverage_paths(line.strip())) for index, step in enumerate(steps)
-                for line in current_layout_commands(step.get('run', '')).splitlines()]
+    commands = readiness_commands(steps)
     readiness_scripts = {match.group(1) for _, line in commands
                          if (match := re.search(r'node (tests/[^ ]+-browser\.mjs)', line))}
     appearance_lifecycle_browser_addition(current_plan()['scenarios'], readiness_scripts)
@@ -2088,8 +2106,8 @@ def test_source_browser_duplicates_have_one_owner_and_package_overlaps_remain():
     # paths make them visible here; validate their sole owners before excluding
     # them from the frozen counts below, without inventing two new journeys.
     relocated_readiness = {
-        'tests/block-copy-browser.mjs': ('Check rendered block and saved source copying',
-                                         'node tests/block-copy-browser.mjs'),
+        'tests/block-copy-browser.mjs': ('Run each recovery and first-use script on its own',
+                                         '--plan tests/web/readiness-checks.json '),
         'tests/inline-media-browser.mjs': ('Check retained inline media in installed package',
                                            'node tests/web/inline-media-browser.mjs'),
     }
@@ -2100,6 +2118,9 @@ def test_source_browser_duplicates_have_one_owner_and_package_overlaps_remain():
         step = steps[matches[0]]
         assert step['name'] == owner
         assert command in current_layout_commands(step['run'])
+    block_copy, = [row for row in json.loads((ROOT / 'tests/web/readiness-checks.json').read_text())['scenarios']
+                   if row['id'] == 'block-copy']
+    assert block_copy['command'] == ['node', 'tests/block-copy-browser.mjs'] and 'cwd' not in block_copy
     # All 108 original scripts, three navigation regressions, confirmed restart,
     # Smart Tool recovery, archive feedback and appearance preview navigation
     # and sequential keyboard reflow, saved MCP recovery, device pairing, and media transition
@@ -2278,7 +2299,7 @@ def test_captured_message_delivery_workflow_is_manual_fixed_and_retains_failures
     runs = [step for step in steps if 'python scripts/browser_check_runner.py --plan' in step.get('run', '')]
     flag = "${{ inputs.captured_message_delivery && '--captured-message-delivery' || '' }}"
     assert len(runs) == 2 and all(flag in step['run'] for step in runs)
-    assert '--budget-seconds 1500' in runs[1]['run']
+    assert '--budget-seconds 4500' in runs[1]['run']
     full = next(step for step in steps if step.get('name') == 'Run full frontend units for unfiltered nightly/manual coverage')
     assert '!inputs.captured_message_delivery' in full['if']
     for identity in ('captured-host', 'captured-client'):
@@ -2336,7 +2357,7 @@ def test_attachment_focus_workflow_retains_failures_and_default_coverage():
     assert len(runs) == 2
     flag = "${{ inputs.attachment_consumption && '--attachment-consumption' || '' }}"
     assert all(flag in step['run'] for step in runs)
-    assert '--budget-seconds 1500' in runs[1]['run']
+    assert '--budget-seconds 4500' in runs[1]['run']
     host = next(step for step in job['steps'] if step.get('id') == 'attachment-contracts')
     assert host['if'] == '${{ inputs.attachment_consumption }}' and host['continue-on-error'] == 'true'
     targets = re.findall(r'tests/test_[\w]+\.py', host['run'])
@@ -2854,7 +2875,8 @@ def test_python_oversized_junit_rejects_invalid_whole_document(tmp_path, shape, 
     elif shape == 'namespace':
         xml = xml.replace(b'<testsuites>', b'<testsuites xmlns="private">')
     elif shape == 'counter':
-        xml = xml.replace(b'tests="1"', b'tests="2"')
+        # Fewer declared tests than entries. More is what pytest writes for subtests.
+        xml = xml.replace(b'tests="1"', b'tests="0"')
     elif shape == 'nested':
         xml = xml.replace(b'<testcase name="one"/>', b'<system-out><testcase name="one"/></system-out>')
     elif shape == 'missing-name':
