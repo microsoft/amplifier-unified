@@ -1168,7 +1168,8 @@ class Worker:
                     binding=config['_executionRuntime'],
                     interruption_revision=lambda: config.get('interruptionRevision', 0) + self.stop_revision,
                     check_writer=check_suspension_writer,
-                    checkpoint=self.session.coordinator.get_capability('live.checkpoint')).install()
+                    checkpoint=self.session.coordinator.get_capability('live.checkpoint'),
+                    quiescent=self.idle).install()
             elif retained(suspended):
                 raise ValueError('The exact saved execution runtime was not selected')
             if config.get("forkContext") and not report.get("resumed"):

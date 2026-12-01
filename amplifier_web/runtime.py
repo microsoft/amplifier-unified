@@ -2453,7 +2453,16 @@ class RuntimeManager:
         self._check_execution(session['id'], session)
         record = read(self.home or app_home(), identity)
         if record is None:
-            return {'supported': False, 'state': 'absent', 'resumeAfterHandoff': False, 'released': False}
+            result = {'supported': False, 'state': 'absent', 'resumeAfterHandoff': False,
+                      'released': False, 'quiescent': False}
+            # Absence of a pause record alone proves nothing about a writer.
+            # Reuse normal stopped ownership; never invent a completed pause.
+            try:
+                with self.stopped_boundary(session):
+                    result['quiescent'] = read(self.home or app_home(), identity) is None
+            except (OSError, ValueError, RuntimeError):
+                pass
+            return result
         if record.get('kind') == 'child':
             raise ValueError('A delegated execution cannot be controlled as a root')
         result = {'supported': True, 'state': record['state'], 'epoch': record['epoch'],
