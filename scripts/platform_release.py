@@ -142,6 +142,260 @@ def publish(root, repository, tag, revision, dist, *, owner):
             'supersededAdvertisementsRemoved': removed, 'advertised': not assets_only}
 
 
+def _original_file(dist, row, *, name=None):
+    """Read only the named original artifact, never an arbitrary upload path."""
+    from amplifier_web.consumer_bundles import _regular
+    if not isinstance(row, dict):
+        raise ValueError('Invalid original consumer asset receipt')
+    selected = name or Path(str(row.get('path', row.get('file', '')))).name
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', selected) or selected.endswith('.'):
+        raise ValueError('Invalid original consumer asset name')
+    path = dist / selected
+    size = _regular(path).st_size
+    if (not 0 < size <= 8 * 1024 ** 3 or sha(path) != row.get('sha256')
+            or ('size' in row and (type(row['size']) is not int or row['size'] != size))):
+        raise ValueError('Consumer asset differs from its original producer receipt')
+    return path
+
+
+def _bootstrap_assets(root, dist, receipt, *, version, revision):
+    from package_consumer_bootstrap import bootstrap, build
+    value = load(receipt)
+    if value.get('version') != version or value.get('source') != revision:
+        raise ValueError('Bootstrap receipt differs from the selected application source')
+    path = _original_file(dist, value, name='amplifier-unified-bootstrap.pyz')
+    metadata = bootstrap(path, value['sha256'])
+    if metadata.get('source') != revision or metadata.get('version') != version:
+        raise ValueError('Bootstrap archive differs from its original receipt')
+    # The small deterministic archive contains exactly the selected stdlib
+    # owners. A receipt hash alone cannot bind a substituted bootstrap source.
+    with tempfile.TemporaryDirectory(prefix='bootstrap-source-') as temporary:
+        expected = build(Path(temporary) / path.name, version=version, source=revision, root=root)
+    if expected['sha256'] != value['sha256']:
+        raise ValueError('Bootstrap bytes differ from the selected source')
+    return path
+
+
+def _installer_asset(root, dist, receipt, bootstrap, *, version, revision, owner):
+    from package_consumer_bootstrap import python_asset, TARGETS
+    value = load(receipt)
+    kind = value.get('kind')
+    if set(value) == {'file', 'sha256', 'bootstrapSha256'}:
+        from package_consumer_bootstrap import shell
+        path = _original_file(dist, value, name='install.sh')
+        if value['bootstrapSha256'] != sha(bootstrap):
+            raise ValueError('Shell installer differs from the selected bootstrap')
+        with tempfile.TemporaryDirectory(prefix='installer-source-') as temporary:
+            expected = shell(Path(temporary) / path.name, archive=bootstrap, archive_sha256=sha(bootstrap),
+                url=f'https://github.com/microsoft/amplifier-unified/releases/download/v{version}/{bootstrap.name}', root=root)
+        if expected['sha256'] != value['sha256']:
+            raise ValueError('Shell installer differs from its selected source and public bootstrap')
+        return path
+    if value.get('schemaVersion') != 1:
+        raise ValueError('Invalid online installer receipt')
+    if kind == 'amplifier-online-installer-macos':
+        notary = load(Path(receipt).parent / 'NOTARY.json')
+        if (value.get('bootstrapSource') != revision or value.get('bootstrapSHA256') != sha(bootstrap)
+                or value.get('pythonLockSHA256') != sha(root / 'packaging/consumer/python/lock.json')
+                or not re.fullmatch(r'[a-f0-9]{40}', str(value.get('nativeSource', '')))
+                or value.get('architectures') != ['arm64', 'x86_64']
+                or value.get('signed') is not True or value.get('notarized') is not True
+                or notary.get('status') != 'Accepted' or not value.get('notaryRequest')
+                or notary.get('id') != value['notaryRequest']
+                or value.get('asset', {}).get('name') != 'Amplifier-Installer.pkg'):
+            raise ValueError('Mac installer differs from its original signed/notarized selection')
+        source = json.loads(owner.run('gh', 'api',
+            'repos/microsoft/amplifier-client-macos/commits/' + value['nativeSource']))
+        if source.get('sha') != value['nativeSource']:
+            raise ValueError('Mac installer source is not the selected public native source')
+        # This native version is deliberately independent of the app version.
+        return _original_file(dist, value['asset'], name='Amplifier-Installer.pkg')
+    if (value.get('version') != version or value.get('source') != revision
+            or value.get('bootstrapSha256') != sha(bootstrap)):
+        raise ValueError('Online installer differs from the selected bootstrap')
+    target = value.get('target')
+    if kind == 'windows-inno-online-bootstrap':
+        if (target not in {'windows-x86_64', 'windows-aarch64'} or value.get('compiled') is not True
+                or value.get('pythonArchiveSha256') != python_asset(target, root=root)['sha256']):
+            raise ValueError('Inno installer lacks its exact compiled bootstrap inputs')
+        name = f'AmplifierSetup-{version}-{target}.exe'
+    elif kind == 'ubuntu-online-bootstrap':
+        if (target not in {'linux-x86_64', 'linux-aarch64'}
+                or value.get('installsApplication') is not False or value.get('changesUserData') is not False
+                or value.get('python', {}).get('archive_sha256') != python_asset(target, root=root)['sha256']
+                or value['python'].get('target') != TARGETS[target]):
+            raise ValueError('Ubuntu installer lacks its exact bootstrap-only inputs')
+        name = Path(str(value.get('file', ''))).name
+        if not name.endswith('.deb'):
+            raise ValueError('Ubuntu installer is not a Debian package')
+    else:
+        raise ValueError('Unrecognized online installer producer')
+    return _original_file(dist, value, name=name)
+
+
+def _composition_assets(dist, receipt, native_original, *, version, revision, owner):
+    from amplifier_web import consumer_composition as composition
+    value = load(receipt)
+    if (value.get('status') != 'prepared' or value.get('version') != version
+            or value.get('revision') != revision or value.get('runtimeRebuilt') is not False):
+        raise ValueError('Composition receipt differs from the selected application')
+    recipe_path = _original_file(dist, value['recipe'],
+        name=f'amplifier-release-{version}-{value.get("target")}.json')
+    recipe = composition.validate_recipe(load(recipe_path), target=value.get('target'))
+    if any(recipe[key] != value[key] for key in ('version', 'revision', 'sequence')):
+        raise ValueError('Composition recipe differs from the original selection')
+    paths, tags = {}, {}
+    for key in ('application', 'runtime', 'manifest'):
+        address = recipe[key]['url'][len(composition.RELEASE_URL):].split('/')
+        tags[key], name = address
+        paths[key] = _original_file(dist, recipe[key], name=name)
+        if key != 'runtime' and tags[key] != 'v' + version:
+            raise ValueError('Application and manifest must belong to the selected release')
+    manifest = _original_file(dist, value['manifest'])
+    if manifest != paths['manifest']:
+        raise ValueError('Composition manifest differs from its producer receipt')
+    package, app = composition._application_archive(paths['application'])
+    with package:
+        _, runtime = composition._read_runtime_manifest(paths['runtime'])
+        if (runtime['target'] != recipe['target']
+                or manifest.read_bytes() != composition._json(composition.composed_manifest(app, runtime))):
+            raise ValueError('Composition manifest differs from its exact application/runtime')
+    if tags['runtime'] == 'v' + version:
+        if native_original is None:
+            raise ValueError('A new runtime needs its original qualified native producer')
+        from consumer_release_handoff import qualify_native, selected_signed_host, validate_run
+        original = Path(native_original)
+        candidate, _ = qualify_native(original, source=revision, version=version, target=recipe['target'])
+        bound = {'application': {'name': paths['application'].name, **{k: recipe['application'][k] for k in ('sha256', 'size')}},
+                 'runtime': {'name': paths['runtime'].name, **{k: recipe['runtime'][k] for k in ('sha256', 'size')},
+                             'inputSha256': runtime['composition']['inputSha256']},
+                 'completeManifestSha256': candidate['manifestSha256']}
+        if candidate.get('composition') != bound or load(original / 'composition/inputs.json') != bound:
+            raise ValueError('Runtime differs from its original native composition receipt')
+        if recipe['target'].startswith('darwin-'):
+            signed = load(original / 'SIGNED-HOST-INFO.json')
+            selected_signed_host(original, target=recipe['target'], source=revision,
+                producer_source=signed['producer']['revision'], producer_run=signed['producer']['run_id'],
+                original_run=signed['original_inputs']['run_id'])
+            attempt = signed.get('producer_run_attempt')
+            if not isinstance(attempt, str) or not re.fullmatch('[1-9][0-9]*', attempt):
+                raise ValueError('Select the original signed runtime producer attempt')
+            producer = signed['producer']
+            observed = json.loads(owner.run('gh', 'api', 'repos/' + producer['repository'] + '/actions/runs/'
+                + producer['run_id'] + '/attempts/' + attempt))
+            validate_run(observed, {'source': producer['revision'], 'runId': producer['run_id'], 'attempt': int(attempt)},
+                         repository=producer['repository'], workflows=('signed-host-candidate.yml',))
+            if signed.get('composition') != bound:
+                raise ValueError('Runtime differs from its final signed composition receipt')
+        archive = original / 'archive' / f'amplifier-unified-{version}-{recipe["target"]}.zip'
+        # Existing canonical readers verify the complete original and unchanged
+        # split, including native signatures in its final inventory. Nothing runs.
+        with tempfile.TemporaryDirectory(prefix='composition-original-') as temporary:
+            host = Path(temporary) / 'host'
+            composition.bundles.stage_archive(archive, host, expected_archive_sha256=candidate['sha256'],
+                expected_sha256=candidate['manifestSha256'], target=recipe['target'])
+            composition.verify_runtime(host, paths['application'], paths['runtime'],
+                expected_manifest_sha256=candidate['manifestSha256'], target=recipe['target'])
+    return recipe_path, recipe, paths, tags
+
+
+def publish_composition(root, repository, tag, revision, dist, *, owner,
+                        recipe_receipt=None, native_original=None, bootstrap_receipt=None, installer_receipts=()):
+    """Append named original composition/installer assets; never select a channel.
+
+    Uses the same sole publication owner as publish-platform. Recipes become
+    public only after every referenced payload is confirmed. Uncertain uploads
+    are inspected on reentry; immutable public names are never overwritten.
+    """
+    from amplifier_web import consumer_composition as composition
+    if (repository != 'microsoft/amplifier-unified' or not re.fullmatch(r'[a-f0-9]{40}', revision or '')
+            or tag != 'v' + owner.version_at(root)
+            or owner.run('git', 'rev-parse', 'HEAD', cwd=root) != revision):
+        raise ValueError('Consumer publication requires the exact official selected source')
+    if not recipe_receipt and not bootstrap_receipt:
+        raise ValueError('Select an original composition or bootstrap receipt')
+    remote = owner.run('git', 'ls-remote', 'origin', 'refs/tags/' + tag, 'refs/tags/' + tag + '^{}', cwd=root)
+    rows = [row.split() for row in remote.splitlines()]
+    resolved = next((r[0] for r in rows if len(r) == 2 and r[1].endswith('^{}')),
+                    rows[0][0] if len(rows) == 1 and len(rows[0]) == 2 else None)
+    if resolved != revision:
+        raise ValueError('Published application tag differs from the selected source')
+    version = tag[1:]
+    common = dist / f'amplifier-application-{version}.zip'
+    if common.is_symlink() or not common.is_file():
+        raise ValueError('Preserve the original common application; append does not rebuild it')
+    owner.verify_dist(root, dist, version, repository, revision)
+    app = owner.common_application(root, dist, version, revision)[0]
+    inventories = {}
+    def inventory(chosen, *, refresh=False):
+        if chosen not in inventories or refresh:
+            record = json.loads(owner.run('gh', 'api', f'repos/{repository}/releases/tags/{chosen}'))
+            if (record.get('tag_name') != chosen or record.get('draft') is not False
+                    or record.get('prerelease') is not False):
+                raise ValueError('The original application release must already be published')
+            if chosen == tag and record.get('immutable') is True:
+                raise ValueError('GitHub has locked this release; consumer assets cannot be appended')
+            inventories[chosen] = {a['name']: a for a in catalog_assets(repository, record.get('id'), owner=owner)}
+        return inventories[chosen]
+    existing = inventory(tag)
+    def confirmed(path, chosen, *, required=False):
+        items = inventory(chosen)
+        if path.name not in items:
+            if required:
+                raise ValueError('Original public application or reused runtime is missing')
+            return False
+        item = items[path.name]
+        expected_url = composition.RELEASE_URL + chosen + '/' + path.name
+        if item.get('state') != 'uploaded' or item.get('browser_download_url') != expected_url:
+            raise ValueError('Published consumer asset has an unconfirmed public location')
+        matching_asset(repository, chosen, path, item, owner=owner)
+        return True
+    for path in (app, dist / f'amplifier_unified-{version}-py3-none-any.whl', dist / f'amplifier_unified-{version}.tar.gz'):
+        confirmed(path, tag, required=True)
+    payloads, recipes = [], []
+    if recipe_receipt:
+        selected, recipe, paths, tags = _composition_assets(dist, recipe_receipt, native_original,
+                                                            version=version, revision=revision, owner=owner)
+        if paths['application'] != app:
+            raise ValueError('Recipe must use the original public common application')
+        confirmed(paths['runtime'], tags['runtime'], required=tags['runtime'] != tag)
+        payloads += [paths['manifest']]
+        if tags['runtime'] == tag:
+            payloads.insert(0, paths['runtime'])
+        recipes.append(selected)
+    if bootstrap_receipt:
+        bootstrap = _bootstrap_assets(root, dist, bootstrap_receipt, version=version, revision=revision)
+        payloads.append(bootstrap)
+        payloads.extend(_installer_asset(root, dist, receipt, bootstrap, version=version, revision=revision, owner=owner)
+                        for receipt in installer_receipts)
+    elif installer_receipts:
+        raise ValueError('Online installers require their original common bootstrap receipt')
+    paths = payloads + recipes
+    if len({p.name for p in paths}) != len(paths):
+        raise ValueError('Consumer publication selects duplicate asset names')
+    originals = {path: (path.stat().st_size, sha(path)) for path in paths}
+    def unchanged(path):
+        if path.is_symlink() or (path.stat().st_size, sha(path)) != originals[path]:
+            raise ValueError('Selected consumer original changed during publication')
+    for path in paths:
+        confirmed(path, tag)  # Every existing conflict is checked before effects.
+        unchanged(path)
+    uploaded = []
+    for group in (payloads, recipes):
+        for path in group:
+            unchanged(path)
+            if path.name not in existing:
+                owner.run('gh', 'release', 'upload', tag, str(path), '--repo', repository)
+                uploaded.append(path.name)
+        existing = inventory(tag, refresh=True)
+        for path in group:
+            confirmed(path, tag, required=True)
+            unchanged(path)
+    return {'published': True, 'tag': tag, 'source': revision, 'assets': [p.name for p in paths],
+            'uploaded': uploaded, 'existingAssetsUnchanged': True, 'advertised': False,
+            'channelPromoted': False, 'installerQualified': False}
+
+
 BRIDGE = availability.BRIDGE
 
 

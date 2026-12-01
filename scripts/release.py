@@ -703,7 +703,7 @@ def main():
         '--version X.Y.Z --repository OWNER/REPO --revision FULL_COMMIT_SHA. '
         'The workflow verifies its candidate receipt before staging; the record is not publication proof.'
     ))
-    parser.add_argument("command", choices=["prepare", "import-dates", "plan", "stage-source", "verify", "publish", "publish-assets", "advertise", "publish-platform"])
+    parser.add_argument("command", choices=["prepare", "import-dates", "plan", "stage-source", "verify", "publish", "publish-assets", "advertise", "publish-platform", "publish-composition"])
     parser.add_argument("--dist", type=Path, default=Path("dist"))
     parser.add_argument("--version")
     parser.add_argument("--notes-file", type=Path, help="One authored release entry as JSON (prepare only)")
@@ -714,6 +714,10 @@ def main():
     parser.add_argument("--revision", help="Full selected commit SHA (plan, stage-source, verify, publish)")
     parser.add_argument("--fetch-tag", action="store_true", help="Fetch only the exact remote version tag before planning")
     parser.add_argument("--repository", help="Selected GitHub owner/repo (stage-source, verify, publish)")
+    parser.add_argument("--recipe-receipt", type=Path, help="Original package_consumer_composition release result (publish-composition)")
+    parser.add_argument("--native-original", type=Path, help="Original qualified native artifact directory, required for a new runtime")
+    parser.add_argument("--bootstrap-receipt", type=Path, help="Original package_consumer_bootstrap build result (publish-composition)")
+    parser.add_argument("--installer-receipt", type=Path, action="append", default=[], help="Original online installer result; repeat per target (publish-composition)")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     root = Path.cwd()
@@ -754,6 +758,11 @@ def main():
         from platform_release import publish as publish_platform
         print(json.dumps(publish_platform(root, args.repository, args.tag, args.revision, args.dist,
                                          owner=sys.modules[__name__])))
+    elif args.command == 'publish-composition':
+        from platform_release import publish_composition
+        print(json.dumps(publish_composition(root, args.repository, args.tag, args.revision, args.dist,
+            owner=sys.modules[__name__], recipe_receipt=args.recipe_receipt, native_original=args.native_original,
+            bootstrap_receipt=args.bootstrap_receipt, installer_receipts=args.installer_receipt)))
     elif args.command == 'advertise':
         print(json.dumps(advertise(root, args.repository, args.tag, args.revision, args.dist)))
     else:
