@@ -915,7 +915,11 @@ A failed scenario remains failed while later independent scenarios run. The
 runner retires only its owned process group and uniquely tagged descendants
 (including detached Chromium processes) before proceeding; leaked processes
 fail that scenario, and uncertain cleanup, cancellation or the bounded run budget
-leaves the remainder explicitly unrun. The run budget is 75 minutes, enough for
+leaves the remainder explicitly unrun. The full plan runs as four jobs. A
+scenario's part comes from a hash of its name (`name_part` in
+`scripts/pytest_parts.py`), so a scenario keeps its part when others are added
+or removed, and the parts together hold every scenario once. A fixed manual
+selection runs as one job. Each job's run budget is 75 minutes, enough for
 every scenario of a plan of 200 to start. Any unrun scenario fails the job. In
 a fixed manual selection any failed scenario fails it too; in the full plan a
 failed scenario fails it unless the known-failure file names that scenario.

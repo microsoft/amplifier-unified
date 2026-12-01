@@ -977,6 +977,20 @@ def python_parts():
     return module
 
 
+def plan_part(plan, part):
+    """One job's share of a plan: the scenarios whose name belongs to this part.
+
+    A scenario keeps its part when other scenarios are added or removed, and
+    all the parts of a run together hold every scenario of the plan once.
+    """
+    parts = python_parts()
+    index, count = parts.parse(part)
+    rows = [row for row in validate_plan(plan) if parts.name_part(row['id'], count) == index]
+    if not rows:
+        raise ValueError('This part holds no scenario of the plan')
+    return {'schemaVersion': 1, 'scenarios': rows}
+
+
 def python_plan(part=None):
     # No selectors, maxfail, retries or collection omissions. A part is one
     # job's share of the test files (scripts/pytest_parts.py); all the parts
@@ -1332,7 +1346,8 @@ def main():
     parser.add_argument('--finalize', action='store_true', help='Retain partial Python outcome; never execute')
     parser.add_argument('--only', type=Path, metavar='FILE',
                         help='Run only the scenarios of the plan that FILE names, one name on a line')
-    parser.add_argument('--part', metavar='K/N', help='Full Python only: run part K of N of the test files')
+    parser.add_argument('--part', metavar='K/N',
+                        help='Run part K of N: of the test files for full Python, of the scenarios for a plan')
     parser.add_argument('--app004-qualification', action='store_true',
                         help='Append fixed APP004 units and reload control, without reducing normal coverage')
     parser.add_argument('--attachment-consumption', action='store_true',
@@ -1343,8 +1358,10 @@ def main():
     if args.python_suite:
         if args.plan or args.only or args.app004_qualification or args.attachment_consumption or args.captured_message_delivery or args.initialize and args.finalize:
             parser.error('Full Python uses its fixed plan, separately from browser modes')
-    elif not args.plan or args.finalize or args.part:
-        parser.error('Browser modes require --plan; --finalize and --part are Python-only')
+    elif not args.plan or args.finalize:
+        parser.error('Browser modes require --plan; --finalize is Python-only')
+    elif args.part and (args.app004_qualification or args.attachment_consumption or args.captured_message_delivery):
+        parser.error('A part is a share of the full plan, not of a fixed selection')
     if args.part:
         try:
             python_parts().parse(args.part)
@@ -1378,6 +1395,9 @@ def main():
     if args.captured_message_delivery:
         plan = captured_message_delivery_plan(plan)
         provenance['selection'] = 'captured-message-delivery-only'
+    if args.part:
+        plan = plan_part(plan, args.part)
+        provenance['part'] = args.part
     if args.only:
         plan = only_named(plan, args.only)
         provenance['selection'] = 'named-scenarios'

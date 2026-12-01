@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Run one part of the test files, so that several jobs share the full suite.
 
+The same rule gives a browser scenario its part from its name (``name_part``);
+``browser_check_runner.py --plan ... --part 2/4`` uses it.
+
 Loaded only on request: ``pytest -p scripts.pytest_parts --part 2/6``.
 
 Pytest still decides what a test file is. This plugin only leaves a file out
@@ -36,6 +39,11 @@ def parse(value):
 def part_of(path, count, root=ROOT):
     """The part, from 1 to ``count``, of a file below ``root``."""
     name = Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
+    return int(hashlib.sha256(name.encode()).hexdigest(), 16) % count + 1
+
+
+def name_part(name, count):
+    """The part, from 1 to ``count``, of an item with a name and no file, such as a browser scenario."""
     return int(hashlib.sha256(name.encode()).hexdigest(), 16) % count + 1
 
 

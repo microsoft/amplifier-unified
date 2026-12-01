@@ -79,6 +79,13 @@ jobs:
     # budget of 75 minutes lets every one start; the rest of the job time is for
     # setup and evidence upload.
     timeout-minutes: 100
+    # Four jobs share the full plan: a scenario's part comes from a hash of its
+    # name (scripts/pytest_parts.py), and together the parts hold every
+    # scenario once. A fixed manual selection runs as one job.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON((!inputs.multi_quote && !inputs.app004_qualification && !inputs.attachment_consumption && !inputs.captured_message_delivery) && '[1, 2, 3, 4]' || '[1]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -120,10 +127,10 @@ jobs:
         if: ${{ !inputs.multi_quote }}
         run: |
           if test -f tests/web/package.json; then
-            python scripts/browser_check_runner.py --plan tests/web/browser-checks.json --output output/browser-checks --initialize ${{ inputs.app004_qualification && '--app004-qualification' || '' }} ${{ inputs.attachment_consumption && '--attachment-consumption' || '' }} ${{ inputs.captured_message_delivery && '--captured-message-delivery' || '' }}
+            python scripts/browser_check_runner.py --plan tests/web/browser-checks.json --output output/browser-checks --initialize ${{ (!inputs.multi_quote && !inputs.app004_qualification && !inputs.attachment_consumption && !inputs.captured_message_delivery) && format('--part {0}/4', matrix.part) || '' }} ${{ inputs.app004_qualification && '--app004-qualification' || '' }} ${{ inputs.attachment_consumption && '--attachment-consumption' || '' }} ${{ inputs.captured_message_delivery && '--captured-message-delivery' || '' }}
           else
             # Historical selected checkout keeps its authored web layout.
-            python scripts/browser_check_runner.py --plan frontend/tests/browser-checks.json --output output/browser-checks --initialize ${{ inputs.app004_qualification && '--app004-qualification' || '' }} ${{ inputs.attachment_consumption && '--attachment-consumption' || '' }}
+            python scripts/browser_check_runner.py --plan frontend/tests/browser-checks.json --output output/browser-checks --initialize ${{ (!inputs.multi_quote && !inputs.app004_qualification && !inputs.attachment_consumption && !inputs.captured_message_delivery) && format('--part {0}/4', matrix.part) || '' }} ${{ inputs.app004_qualification && '--app004-qualification' || '' }} ${{ inputs.attachment_consumption && '--attachment-consumption' || '' }}
           fi
       - name: Bind captured delivery source before setup
         if: ${{ inputs.captured_message_delivery }}
@@ -167,7 +174,8 @@ jobs:
             npm ci --prefix frontend
           fi
       - name: Run full frontend units for unfiltered nightly/manual coverage
-        if: ${{ !inputs.multi_quote && !inputs.attachment_consumption && !inputs.app004_qualification && !inputs.mcp_boundary && !inputs.captured_message_delivery }}
+        # Once per run: the first part runs them.
+        if: ${{ matrix.part == 1 && !inputs.multi_quote && !inputs.attachment_consumption && !inputs.app004_qualification && !inputs.mcp_boundary && !inputs.captured_message_delivery }}
         run: |
           set -o pipefail
           if test -f tests/web/package.json; then
@@ -204,7 +212,8 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
       - name: Retain the successful production web build
-        if: ${{ steps.frontend-build.outcome == 'success' }}
+        # Every part builds the same source; one copy is kept.
+        if: ${{ matrix.part == 1 && steps.frontend-build.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: browser-static-${{ steps.build-source.outputs.revision }}-${{ github.run_attempt }}
@@ -276,10 +285,10 @@ jobs:
         continue-on-error: ${{ !inputs.multi_quote && !inputs.app004_qualification && !inputs.attachment_consumption && !inputs.captured_message_delivery }}
         run: |
           if test -f tests/web/package.json; then
-            uv run --no-sync python scripts/browser_check_runner.py --plan tests/web/browser-checks.json --output output/browser-checks --budget-seconds 4500 ${{ inputs.app004_qualification && '--app004-qualification' || '' }} ${{ inputs.attachment_consumption && '--attachment-consumption' || '' }} ${{ inputs.captured_message_delivery && '--captured-message-delivery' || '' }}
+            uv run --no-sync python scripts/browser_check_runner.py --plan tests/web/browser-checks.json --output output/browser-checks --budget-seconds 4500 ${{ (!inputs.multi_quote && !inputs.app004_qualification && !inputs.attachment_consumption && !inputs.captured_message_delivery) && format('--part {0}/4', matrix.part) || '' }} ${{ inputs.app004_qualification && '--app004-qualification' || '' }} ${{ inputs.attachment_consumption && '--attachment-consumption' || '' }} ${{ inputs.captured_message_delivery && '--captured-message-delivery' || '' }}
           else
             # Historical selected checkout keeps its authored web layout.
-            uv run --no-sync python scripts/browser_check_runner.py --plan frontend/tests/browser-checks.json --output output/browser-checks --budget-seconds 4500 ${{ inputs.app004_qualification && '--app004-qualification' || '' }} ${{ inputs.attachment_consumption && '--attachment-consumption' || '' }}
+            uv run --no-sync python scripts/browser_check_runner.py --plan frontend/tests/browser-checks.json --output output/browser-checks --budget-seconds 4500 ${{ (!inputs.multi_quote && !inputs.app004_qualification && !inputs.attachment_consumption && !inputs.captured_message_delivery) && format('--part {0}/4', matrix.part) || '' }} ${{ inputs.app004_qualification && '--app004-qualification' || '' }} ${{ inputs.attachment_consumption && '--attachment-consumption' || '' }}
           fi
       # Diagnose an unexpected failure once without replacing its first result.
       # Uncertain cleanup stops further scenarios on this host.
@@ -290,7 +299,7 @@ jobs:
       # still fail the job, including a failure followed by a diagnostic pass.
       - name: Compare every scenario result with the named known failures
         if: ${{ !cancelled() && !inputs.multi_quote && !inputs.app004_qualification && !inputs.attachment_consumption && !inputs.captured_message_delivery }}
-        run: python scripts/nightly_results.py browser --results output/browser-checks/results.json --second output/browser-checks/second-run/results.json --verdict output/browser-checks/verdict.json
+        run: python scripts/nightly_results.py browser --results output/browser-checks/results.json --second output/browser-checks/second-run/results.json --part ${{ matrix.part }}/4 --verdict output/browser-checks/verdict.json
       - name: Run fixed multi-quote source and installed proof
         if: ${{ inputs.multi_quote }}
         run: uv run --no-sync python scripts/multi_quote_checks.py --output output/multi-quote --installed
@@ -323,7 +332,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: extended-browser-evidence-${{ github.run_attempt }}
+          name: extended-browser-evidence-${{ matrix.part }}-${{ github.run_attempt }}
           path: |
             output/browser-checks/
             output/active-client-performance/

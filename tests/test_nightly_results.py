@@ -568,6 +568,44 @@ def test_a_real_pytest_record_with_subtests_is_counted(tmp_path):
     assert list(outcomes)[0].endswith('Group::test_two_fail')
 
 
+def test_the_parts_of_a_plan_hold_every_scenario_once_and_keep_its_part():
+    plan = {'schemaVersion': 1, 'scenarios': [{'id': f'scenario-{index}', 'command': ['node', 'x.mjs']}
+                                              for index in range(40)]}
+    shares = [runner.plan_part(plan, f'{part}/4')['scenarios'] for part in (1, 2, 3, 4)]
+    assert sorted(row['id'] for rows in shares for row in rows) == sorted(row['id'] for row in plan['scenarios'])
+    assert all(rows for rows in shares)
+    # A scenario keeps its part when another scenario leaves the plan.
+    smaller = {'schemaVersion': 1, 'scenarios': plan['scenarios'][1:]}
+    for part, rows in enumerate(shares, 1):
+        kept = [row for row in rows if row != plan['scenarios'][0]]
+        assert runner.plan_part(smaller, f'{part}/4')['scenarios'] == kept
+    with pytest.raises(ValueError, match='holds no scenario'):
+        runner.plan_part({'schemaVersion': 1, 'scenarios': plan['scenarios'][:1]}, '32/32')
+
+
+def test_this_repository_s_browser_plan_has_scenarios_in_each_of_its_four_parts():
+    names = json.loads((ROOT / 'tests/web/browser-checks.json').read_text())['scenarioOrder']
+    found = {part: sum(parts.name_part(name, 4) == part for name in names) for part in (1, 2, 3, 4)}
+    assert sum(found.values()) == len(names) and min(found.values()) >= len(names) // 8
+
+
+def test_a_plan_part_judges_only_the_names_of_its_own_scenarios(tmp_path, monkeypatch):
+    monkeypatch.delenv('GITHUB_STEP_SUMMARY', raising=False)
+    mine = next(f'scenario-{index}' for index in range(50) if parts.name_part(f'scenario-{index}', 4) == 1)
+    other = next(f'scenario-{index}' for index in range(50) if parts.name_part(f'scenario-{index}', 4) == 2)
+    names(tmp_path, browser={'fails': {mine: 'Stale.', other: 'Stale.'}})
+    path = receipt(tmp_path / 'out/results.json', [(mine, 'failed', None)])
+    assert results.main(['browser', '--results', str(path), '--part', '1/4'], root=tmp_path) == 0
+    # Without a part every name belongs to the run, and the other one is missing.
+    assert results.main(['browser', '--results', str(path)], root=tmp_path) == 1
+    verdict = tmp_path / 'verdict.json'
+    assert results.main(['browser', '--results', str(path), '--part', '2/4', '--verdict', str(verdict)],
+                        root=tmp_path) == 1
+    # The second part owns the other name and has no result for it.
+    assert json.loads(verdict.read_text())['problems'] == [
+        [other, 'named, but this run has no such item: remove the name']]
+
+
 def test_the_runner_adds_the_part_to_the_one_fixed_python_command():
     assert runner.python_plan()['scenarios'] == [{'id': 'pytest', 'command': runner.PYTHON_COMMAND}]
     assert runner.python_plan('2/6')['scenarios'] == [{
@@ -577,7 +615,10 @@ def test_the_runner_adds_the_part_to_the_one_fixed_python_command():
 @pytest.mark.parametrize('arguments', [
     ['--python-suite', '--part', '7/6', '--output', 'out'],
     ['--python-suite', '--part', 'two', '--output', 'out'],
-    ['--plan', 'tests/web/browser-checks.json', '--part', '1/6', '--output', 'out'],
+    ['--plan', 'tests/web/browser-checks.json', '--part', '5/4', '--output', 'out'],
+    ['--plan', 'tests/web/browser-checks.json', '--part', '1/4', '--attachment-consumption', '--output', 'out'],
+    ['--plan', 'tests/web/browser-checks.json', '--part', '1/4', '--app004-qualification', '--output', 'out'],
+    ['--plan', 'tests/web/browser-checks.json', '--part', '1/4', '--captured-message-delivery', '--output', 'out'],
     ['--python-suite', '--only', 'items.txt', '--output', 'out'],
     ['--plan', 'tests/web/browser-checks.json', '--only', 'items.txt', '--attachment-consumption', '--output', 'out'],
     ['--only', 'items.txt', '--output', 'out'],
@@ -677,11 +718,17 @@ def test_readiness_runs_both_plans_then_compares_and_keeps_every_result():
     assert int(job['timeout-minutes']) * 60 > 2400 + 1200 + 2 * 900
 
 
-def test_the_browser_lane_lets_every_scenario_start_and_compares_the_full_plan_only():
+def test_the_browser_lane_runs_the_full_plan_in_four_parts_and_compares_each():
     job = steps('browser-checks.yml', 'browser')
     plain = ('!inputs.multi_quote && !inputs.app004_qualification && !inputs.attachment_consumption '
              '&& !inputs.captured_message_delivery')
+    # A fixed manual selection is one job, and its commands get no part.
+    assert job['strategy'] == {'fail-fast': 'false', 'matrix': {
+        'part': "${{ fromJSON((" + plain + ") && '[1, 2, 3, 4]' || '[1]') }}"}}
+    part = "${{ (" + plain + ") && format('--part {0}/4', matrix.part) || '' }}"
+    initialize = next(row for row in job['steps'] if '--initialize' in row.get('run', ''))
     run = next(row for row in job['steps'] if row.get('name') == 'Run all extended browser scenarios serially')
+    assert initialize['run'].count(part) == run['run'].count(part) == 2
     assert run['run'].count('--budget-seconds 4500') == 2 and '1500' not in run['run']
     assert run['continue-on-error'] == '${{ ' + plain + ' }}'
     again, = [row for row in job['steps'] if 'nightly_second_run.py' in row.get('run', '')]
@@ -692,7 +739,13 @@ def test_the_browser_lane_lets_every_scenario_start_and_compares_the_full_plan_o
     assert compare['if'] == '${{ !cancelled() && ' + plain + ' }}'
     assert compare['run'] == ('python scripts/nightly_results.py browser --results output/browser-checks/results.json '
                               '--second output/browser-checks/second-run/results.json '
-                              '--verdict output/browser-checks/verdict.json')
+                              '--part ${{ matrix.part }}/4 --verdict output/browser-checks/verdict.json')
+    # Each part keeps its own evidence; what every part would repeat runs or is kept once.
+    upload = next(row for row in job['steps'] if row.get('name') == 'Retain scenario coverage and diagnostics')
+    assert upload['with']['name'] == 'extended-browser-evidence-${{ matrix.part }}-${{ github.run_attempt }}'
+    once = [row for row in job['steps'] if row.get('name') in (
+        'Run full frontend units for unfiltered nightly/manual coverage', 'Retain the successful production web build')]
+    assert len(once) == 2 and all(row['if'].startswith('${{ matrix.part == 1 && ') for row in once)
     assert job['steps'].index(run) < job['steps'].index(again) < job['steps'].index(compare)
     # 200 scenarios is the plan's limit; at the measured 18 seconds each they need 60 minutes.
     assert 4500 >= 200 * 18 and int(job['timeout-minutes']) * 60 > 4500

@@ -720,7 +720,7 @@ def test_workflow_keeps_independent_artifacts_and_one_full_python_owner():
     uploads = [step for step in steps if step.get('uses') == 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02']
     assert len(uploads) == 3
     by_name = {step['with']['name']: step for step in uploads}
-    diagnostics_name = 'extended-browser-evidence-${{ github.run_attempt }}'
+    diagnostics_name = 'extended-browser-evidence-${{ matrix.part }}-${{ github.run_attempt }}'
     static_name = 'browser-static-${{ steps.build-source.outputs.revision }}-${{ github.run_attempt }}'
     captured_name = 'captured-frontend-build-${{ github.sha }}-${{ github.run_attempt }}'
     assert set(by_name) == {diagnostics_name, static_name, captured_name}
@@ -734,7 +734,7 @@ def test_workflow_keeps_independent_artifacts_and_one_full_python_owner():
         'path': 'output/browser-checks/\noutput/active-client-performance/\noutput/state-transport-browser/\noutput/scoped-navigation/\noutput/selected-context/\noutput/multi-quote/\n',
         'if-no-files-found': 'warn',
     }
-    assert static['if'] == "${{ steps.frontend-build.outcome == 'success' }}"
+    assert static['if'] == "${{ matrix.part == 1 && steps.frontend-build.outcome == 'success' }}"
     assert static['with'] == {
         'name': static_name, 'path': 'amplifier_web/static/',
         'include-hidden-files': 'true', 'if-no-files-found': 'error',
