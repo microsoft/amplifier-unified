@@ -163,8 +163,11 @@ try{
  const usage=page.getByRole('region',{name:'Conversation usage'});
  await usage.getByText(/3 recorded model calls/).waitFor();
  assert.match(await usage.innerText(),/30/);assert.match(await usage.innerText(),/\$0.03/);
- await page.getByText('Usage data',{exact:true}).click();
- const exported=JSON.parse(await usage.locator('pre').innerText());assert.equal(exported.metrics.calls.value,3);assert.equal(exported.metrics.grossTotalTokens.value,30);
+ // The client no longer offers a "Usage data" JSON copy of these metrics. Read
+ // the same exact totals from the rows that the conversation totals show.
+ const totals=Object.fromEntries(await usage.getByRole('region',{name:'Conversation totals',exact:true}).locator(':scope > dl.a-usage-grid > div')
+  .evaluateAll(rows=>rows.map(row=>[row.querySelector('dt').textContent,row.querySelector('dd').textContent])));
+ assert.equal(totals['Recorded calls'],'3');assert.equal(totals['Total tokens'],'30');
  assert.deepEqual(errors,[]);
  console.log('Feedback lifecycle browser passed: report/comments, unknown delivery reconciliation without reposting, persistent correction drafts, explicit original/previous/latest/proposed review and confirmation, maintainer text preservation, exact agent retry, close/reopen without body changes, independent client drafts, narrow layout, and complete conversation usage totals; no live GitHub writes.');
 }catch(error){
