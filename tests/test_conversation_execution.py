@@ -532,10 +532,13 @@ async def test_public_actions_use_actual_native_process_and_resume_original_turn
         await until(lambda: session['status'] == 'paused')
         receipt = await app.dispatch('conversation.pause', args, command_id='public-pause', include_state=False)
         assert receipt['result']['completed']
-        released = await runtime.control(sid, 'execution.release', {'epoch': epoch})
-        assert released['released'] and row['process'].returncode == 0
-        assert json.loads((tmp_path / 'effects.json').read_text()) == []
+        # Ordinary host shutdown must release this confirmed Pause itself; no
+        # caller invokes the private maintenance handoff before closing.
+        first_pid = row['process'].pid
         await app.close()
+        assert row['process'].returncode == 0 and not runtime.workers
+        assert saved.read(tmp_path, 'original-native-session')['state'] == 'paused'
+        assert json.loads((tmp_path / 'effects.json').read_text()) == []
         runtime = manager()
         app = AppService(tmp_path, runtime, workspace=workspace)
         session = app._session(sid)
@@ -543,6 +546,7 @@ async def test_public_actions_use_actual_native_process_and_resume_original_turn
         args = {'sessionId': sid, 'epoch': epoch, 'interruptionRevision': 0}
         resumed = await app.dispatch('conversation.resume', args, command_id='public-resume', include_state=False)
         assert resumed['accepted'] and resumed['result']['state'] != 'superseded'
+        assert runtime.workers[sid]['process'].pid != first_pid
         await runtime.control(sid, 'fixture.request')
         await until(lambda: session['status'] == 'working')
         observed = await app.dispatch('conversation.resume', args, command_id='public-resume', include_state=False)

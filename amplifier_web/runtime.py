@@ -1682,7 +1682,8 @@ class RuntimeManager:
         """Only confirmed process exit settles its native children/background calls."""
         if row.get("executionEnded"): return
         pause_proof = None
-        if row.get('paused_release') and row.get('stop_reason') != 'stopped':
+        if (row.get('paused_release') and row['process'].returncode == 0
+                and row.get('stop_reason') != 'stopped'):
             from .execution_suspension import read
             saved = read(self.home or os.environ.get('AMPLIFIER_WEB_HOME', Path.home()/'.amplifier-unified'),
                          row.get('runtime_id') or sid)
@@ -2480,6 +2481,16 @@ class RuntimeManager:
         A later Stop, move or writer change refuses the remaining writes; it never
         authorizes mounting an execution to discover whether cancellation worked.
         """
+        sid = session['id']
+        # Shutdown closes admission, not an already authorized Cancel. This
+        # path never mounts a worker or admits input; the same writer/settlement
+        # checks below still apply under the existing per-session lock.
+        boundary = (self._locks.setdefault(sid, asyncio.Lock()) if self._closed
+                    else self._admission(sid))
+        async with boundary:
+            return await self._cancel_suspended_locked(session, current=current)
+
+    async def _cancel_suspended_locked(self, session, *, current=None, settling=None):
         from .execution_suspension import read, retained, save
         from .host.config import app_home
         from .execution_suspension import cancel_saved_children
@@ -2490,40 +2501,40 @@ class RuntimeManager:
         revision = session.get('interruptionRevision', 0)
         directory = session['workspace']
         execution_revision = session.get('executionRevision', 0)
-        async with self._admission(sid):
-            saved = read(home, identity)
-            if not saved or not retained(saved) and saved['state'] != 'cancelled':
-                return False
-            if saved.get('kind') == 'child':
-                raise ValueError('A delegated execution cannot be cancelled as a root')
-            def check():
-                self._check_execution(sid, session)
-                if (session.get('interruptionRevision', 0) != revision or session['workspace'] != directory
-                        or session.get('executionRevision', 0) != execution_revision
-                        or (session.get('runtimeSessionId') or session.get('nativeIdentity') or sid) != identity
-                        or (current is not None and not current())):
-                    raise RuntimeError('The Stop owner changed before saved execution cancellation settled')
-                row = self.workers.get(sid)
-                if (sid in self._preparations or row and (
-                        row['process'].returncode is None or not row.get('executionEnded')
-                        or any(not task.done() for task in row.get('bridge_tasks', ()))
-                        or row.get('stop_task') and not row['stop_task'].done())):
-                    raise RuntimeError('Wait for this chat and its workers to settle before continuing.')
-                if read(home, identity) != saved:
-                    raise RuntimeError('The saved execution changed during cancellation')
-            check()
-            held = await SharedSessionStore(directory, identity).acquire_async(app='amplifier-unified-stop-recovery')
-            try:
-                def check_writer():
-                    held.check()
-                    check()
-                check_writer()
-                await cancel_saved_children(home, identity, check_writer)
-                if retained(saved):
-                    save(home, identity, {**saved, 'state': 'cancelled', 'resumeAfterHandoff': False,
-                                         'revision': saved['revision'] + 1}, check_writer)
-            finally:
-                held.release()
+        saved = read(home, identity)
+        if not saved or not retained(saved) and saved['state'] != 'cancelled':
+            return False
+        if saved.get('kind') == 'child':
+            raise ValueError('A delegated execution cannot be cancelled as a root')
+        def check():
+            self._check_execution(sid, session)
+            if (session.get('interruptionRevision', 0) != revision or session['workspace'] != directory
+                    or session.get('executionRevision', 0) != execution_revision
+                    or (session.get('runtimeSessionId') or session.get('nativeIdentity') or sid) != identity
+                    or (current is not None and not current())):
+                raise RuntimeError('The Stop owner changed before saved execution cancellation settled')
+            row = self.workers.get(sid)
+            if (sid in self._preparations or row and (
+                    row['process'].returncode is None or not row.get('executionEnded')
+                    or any(not task.done() for task in row.get('bridge_tasks', ()))
+                    or row.get('stop_task') and not row['stop_task'].done()
+                    and not (row is settling and row['stop_task'] is asyncio.current_task()))):
+                raise RuntimeError('Wait for this chat and its workers to settle before continuing.')
+            if read(home, identity) != saved:
+                raise RuntimeError('The saved execution changed during cancellation')
+        check()
+        held = await SharedSessionStore(directory, identity).acquire_async(app='amplifier-unified-stop-recovery')
+        try:
+            def check_writer():
+                held.check()
+                check()
+            check_writer()
+            await cancel_saved_children(home, identity, check_writer)
+            if retained(saved):
+                save(home, identity, {**saved, 'state': 'cancelled', 'resumeAfterHandoff': False,
+                                     'revision': saved['revision'] + 1}, check_writer)
+        finally:
+            held.release()
         return True
 
     async def integration_validation_supported(self, session_id):
@@ -2813,6 +2824,22 @@ class RuntimeManager:
         if not row["ready"].done():
             row["ready"].cancel()
         proc = row["process"]
+        pause = None
+        if row.get('stop_reason') == 'shutdown' and proc.returncode is None:
+            from .execution_suspension import read
+            home = self.home or os.environ.get('AMPLIFIER_WEB_HOME', Path.home()/'.amplifier-unified')
+            try:
+                self._check_execution(session_id, row.get('start_session'))
+                saved = read(home, row['runtime_id'])
+                if (saved and saved['state'] == 'paused' and saved.get('kind', 'root') == 'root'
+                        and saved['runtime'] == row.get('execution_runtime')
+                        and saved['interruptionRevision'] == row.get('start_session', {}).get('interruptionRevision', 0)):
+                    pause = saved
+            except (OSError, ValueError):
+                # An uncertain frame is not permission to release/resume it.
+                _LOG.warning('Paused shutdown proof unavailable for %s', session_id, exc_info=True)
+        command = ({'op': 'control', 'operation': 'execution.release',
+                    'arguments': {'epoch': pause['epoch']}} if pause else {'op': 'stop'})
         windows_owner = row.get('windows_owner')
         if windows_owner is not None:
             if proc.returncode is None:
@@ -2820,7 +2847,7 @@ class RuntimeManager:
                     # Bound the write as well as the wait: a full stdin pipe
                     # must not prevent job cleanup after a real user Stop.
                     async with asyncio.timeout(_WINDOWS_STOP_SECONDS):
-                        await self._write(row, {"op": "stop"})
+                        await self._write(row, command)
                         await windows_owner.wait()
                 except (TimeoutError, BrokenPipeError, ConnectionResetError):
                     await windows_owner.close()
@@ -2829,7 +2856,7 @@ class RuntimeManager:
             await windows_owner.wait()
         elif proc.returncode is None:
             try:
-                await self._write(row, {"op": "stop"})
+                await self._write(row, command)
                 await asyncio.wait_for(proc.wait(), 15)
             except (TimeoutError, BrokenPipeError, ConnectionResetError):
                 if proc.returncode is None:
@@ -2845,11 +2872,35 @@ class RuntimeManager:
                         else:
                             proc.kill()
                         await proc.wait()
+        if pause:
+            # OS exit can precede consumption of session.closed(paused). Read
+            # the original terminal proof before cancelling transport readers.
+            try:
+                await asyncio.wait_for(asyncio.shield(row['reader']), 15)
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                _LOG.warning('Paused shutdown reader was cancelled for %s', session_id)
+            except Exception:
+                _LOG.warning('Paused shutdown terminal proof unavailable for %s', session_id, exc_info=True)
         for task in [row["reader"], row["stderr_task"], row["heartbeat"], *row["bridge_tasks"]]:
             if not task.done():
                 task.cancel()
         await asyncio.gather(row["reader"], row["stderr_task"], row["heartbeat"], *row["bridge_tasks"], return_exceptions=True)
         await self._execution_ended(session_id, row, "stopped")
+        if pause and (row.get('stop_reason') == 'stopped'
+                      or not row.get('paused_release') or proc.returncode != 0):
+            # Explicit Cancel wins even if it arrived after the release write.
+            # A forced/unconfirmed release likewise cannot leave Resume ready.
+            # Reuse cancellation's original root/child writer, with this exact
+            # confirmed-dead stop task as the only in-progress settlement.
+            async with self._locks.setdefault(session_id, asyncio.Lock()):
+                def current():
+                    saved = read(home, row['runtime_id'])
+                    return (self.workers.get(session_id) is row and saved is not None
+                            and all(saved[key] == pause[key]
+                                    for key in ('epoch', 'runtime', 'interruptionRevision')))
+                await self._cancel_suspended_locked(row['start_session'], current=current, settling=row)
         cold = row.get('stop_reason') in {'configuration', 'shutdown', 'retention', 'update'}
         await row["emit"]("runtime.warmth" if cold else "runtime.status",
                           {"sessionId": session_id, "status": "cold" if cold else "stopped",

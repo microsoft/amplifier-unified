@@ -354,7 +354,11 @@ async def _process_worker(home):
     # Exercise the product capability observer and real parent pipe binding.
     observer = Worker()
     observer.session, observer.runtime, observer.suspension = state.session, state.runtime, state.owner
-    state.runtime.observer = observer.observe
+    def observe(event):
+        if '--omit-release-proof' in sys.argv and event.get('type') == 'session.closed':
+            return  # Controlled transport loss; the saved native frame still exists.
+        observer.observe(event)
+    state.runtime.observer = observe
     observer.observe({'type': 'session.ready', 'session_id': state.runtime.session_id})
     async def ended():
         await state.task
@@ -480,6 +484,81 @@ async def test_actual_worker_process_exit_remount_and_stop_fence(tmp_path, monke
         assert replacement['process'].returncode == 0, (tmp_path / 'terminal.json').read_text()
         assert json.loads((tmp_path / 'effects.json').read_text()) == [{}]
         assert not saved.retained(saved.read(tmp_path, session['id']))
+    finally:
+        await manager.stop(session['id'])
+
+
+@pytest.mark.parametrize('boundary', ['cancel-during-release', 'missing-terminal', 'cancelled-reader', 'requested'])
+async def test_shutdown_pause_never_resumes_cancelled_or_unconfirmed_execution(tmp_path, monkeypatch, boundary):
+    import sys
+    from amplifier_web.runtime import RuntimeManager, RuntimeHostClosingError
+    generation = 'a' * 32
+    directory = tmp_path / 'updates/releases' / generation
+    directory.mkdir(parents=True)
+    for name in ('runtime.toml', 'runtime.lock', 'runtime-installed.json', 'validated.json'):
+        (directory / name).write_text('{}')
+    (directory / 'runtime-project.json').write_text(json.dumps({'project': 'q-' + generation}))
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    command = [sys.executable, '-B', '-u', __file__, '--worker', str(tmp_path)]
+    if boundary == 'missing-terminal':
+        command.append('--omit-release-proof')
+    manager = RuntimeManager(command=command, startup_timeout=5)
+    manager.home = tmp_path
+    events, writes = [], []
+    async def emit(kind, payload):
+        events.append((kind, payload))
+    async def until(predicate):
+        async with asyncio.timeout(5):
+            while not predicate():
+                await asyncio.sleep(.01)
+    session = {'id': 'original-native-session', 'workspace': str(workspace), 'interruptionRevision': 0}
+    cancel = None
+    try:
+        await manager.start(session, emit)
+        row = manager.workers[session['id']]
+        row['execution_runtime'] = saved.runtime_binding(tmp_path, generation, generation)
+        await manager._request(session['id'], 'send', text='original request', input_id='original-input')
+        await manager.control(session['id'], 'fixture.request')
+        await manager.control(session['id'], 'execution.pause', {'epoch': 'shutdown'})
+        if boundary != 'requested':
+            await manager.control(session['id'], 'fixture.reply')
+            await until(lambda: any(k == 'runtime.suspension' and p['event'] == 'session.suspended'
+                                   for k, p in events))
+        else:
+            assert saved.read(tmp_path, session['id'])['state'] == 'requested'
+        original_write = manager._write
+        async def write(owner, command):
+            nonlocal cancel
+            writes.append(command)
+            await original_write(owner, command)
+            if boundary == 'cancelled-reader' and command.get('operation') == 'execution.release':
+                owner['reader'].cancel()
+            if boundary == 'cancel-during-release' and command.get('operation') == 'execution.release':
+                # The original release has crossed the pipe before explicit
+                # Cancel wins. Coalesced stop settlement must still revoke it.
+                cancel = asyncio.create_task(manager.stop(session['id']))
+                await until(lambda: owner.get('stop_reason') == 'stopped')
+        monkeypatch.setattr(manager, '_write', write)
+        await manager.close()
+        if cancel:
+            await cancel
+        assert row['process'].returncode == 0
+        assert not manager.workers
+        assert saved.read(tmp_path, session['id'])['state'] == 'cancelled'
+        assert json.loads((tmp_path / 'effects.json').read_text()) == []
+        assert not any(k == 'runtime.ended' and p['status'] == 'paused' for k, p in events)
+        assert [p.get('operation', p['op']) for p in writes] == [
+            'stop' if boundary == 'requested' else 'execution.release']
+        # Closing never reopens ordinary admission for the private release.
+        with pytest.raises(RuntimeHostClosingError):
+            await manager.start(session, emit)
+        replacement = RuntimeManager(command=command, startup_timeout=5)
+        replacement.home = tmp_path
+        assert replacement.execution_status(session)['state'] == 'cancelled'
+        assert await replacement.resume_planned(session, emit, 'shutdown', guard=lambda: None) == {
+            'resumed': False, 'state': 'cancelled'}
+        assert not replacement.workers
     finally:
         await manager.stop(session['id'])
 
