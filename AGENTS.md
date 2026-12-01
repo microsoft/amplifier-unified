@@ -20,6 +20,13 @@ sacrificing accessibility, authority, meaningful feedback or recovery. Measure t
 whole journey, including entry, repeated setup and keyboard/focus behavior, rather
 than optimizing one control in isolation.
 
+Show the current outcome, not an accumulating diagnostic history. A successful
+retry clears its superseded failure from ordinary chat, banners and badges;
+retain technical evidence in logs or deliberate reporting views. An unresolved
+problem gets one concise, familiar explanation and useful next action. Do not
+make users dismiss obsolete warnings after recovery, or conceal a newer current
+problem. Keep this behavior in the existing operation/status owner.
+
 ## Web client: public source selection
 
 Author browser source, client tests and client build tools in
@@ -46,6 +53,39 @@ source/artifact provenance and served routes after rebuilding; a source-only
 login check does not prove packaged browser entry.
 
 ## Assess scope and design before taking on issues or PRs
+
+### Challenge mechanisms by their outcome
+
+User direction, December 1, 2026: simplify deliberately and when encountering
+unnecessary complexity in the work at hand. For each gate, state, store, retry
+path or abstraction, name the user outcome it serves and ask whether an existing
+owner can achieve it more directly. Remove superseded code, tests and guidance
+together; do not make unrelated rewrites prerequisites. Apply this within the
+mechanisms that remain, not only between components. Fewer lines alone are not
+evidence of simplicity: fewer independent decisions and failure paths are.
+
+Prefer forward progress from current valid state. Historical failures are
+evidence, not automatic vetoes: name the actual unfinished operation, reused
+result or uncertain effect that makes old state relevant to the new action.
+Rebuild disposable preparation from current inputs when it has no effects to
+reconcile. Keep the old evidence without requiring users to repair obsolete
+attempts or repeat confirmations to authorize the work already requested.
+
+Leave planning, tool choice, continuation and recovery with the agent instance
+and its execution owner. Frequent workflows may have one-step automations, but
+those are optional shortcuts over supported operations, not exclusive routes or
+new authority gates. Preserve actual user cancellation, permissions, ownership
+and honest effect outcomes without prescribing the agent's strategy. Keep
+Unified-specific agent features behind that agent boundary so their value can
+travel to other Constellation experiences. Follow the
+[continuation design](docs/design/agent-continuation.md) and the existing
+[five-role mapping](docs/architecture/VISION.md#constellation-boundaries).
+
+Use **Cancel / Pause / Resume** for turn control with the meanings in CX3/AP4.
+Do not rename an unsupported cancellation into Pause, or blindly replace saved
+`stop` fields, public methods, service-stop commands or historical evidence.
+Change bundled code and UI together; retain explicit legacy mappings at public
+or persisted boundaries until their owning migration is qualified.
 
 User direction, October 13, 2026: an issue or PR is a proposal, not an automatic
 commitment. Before implementing, sponsoring an upstream change, or calling it a

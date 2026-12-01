@@ -60,6 +60,21 @@ Keep evidence bound to the source and inputs actually checked.
 
 ## Keep guidance small and current
 
+Challenge existing mechanisms by the outcome they protect. When changing a path,
+remove needless gates, duplicated state and obsolete recovery branches that are
+part of that path, together with their tests and instructions. Do the same
+analysis inside mechanisms that must remain. Prefer existing owners and direct
+operations; do not replace removed complexity with a mandatory workflow, scoring
+system or approval layer. Keep unrelated redesign separate. Agent-owned policies
+and optional one-step automations should travel with the agent rather than
+becoming assumptions of every Experience or updater.
+
+For a recovery gate, identify what the new operation actually depends on. A
+historical mismatch alone is insufficient: current ownership, reused work or
+uncertain effects must make it relevant. Prefer rebuilding disposable preparation
+from valid current inputs, retaining the original failure for diagnosis. Qualify
+both forward progress and the real dependency that still needs protection.
+
 Record the principle behind a choice at its canonical owner: the user outcome,
 the failure it prevents, and what evidence would justify changing it. Link that
 short rationale from the relevant interface or contributor entrypoint so an agent
