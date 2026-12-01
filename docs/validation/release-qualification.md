@@ -167,6 +167,18 @@ The eight affected native Windows database cases subsequently
 That regression coverage ran independently of application publication; actual
 Setup and migration acceptance remained a separate installer requirement.
 
+Application 0.138.8 took **6m24.5s** (384.496477 seconds), from **02:25:55.504 UTC**
+preparation through **02:32:20 UTC** package smoke on December 1, 2026. This saved
+**2m22.2s (27%)** versus 0.138.6, but still missed the five-minute total target.
+The [required Fast checks](https://github.com/microsoft/amplifier-unified/actions/runs/46561135720)
+took **136s** from workflow creation through completion, including queues
+(**135s** from first job creation). Source acceptance at **02:29:31 UTC** through
+smoke took **2m49s**; [publication](https://github.com/microsoft/amplifier-unified/actions/runs/46561468972)
+at **02:31:41 UTC** was followed by **39s** to
+[package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/46561772536).
+Native packaging, actual installer journeys and live adoption were still pending
+separately; these application timings do not establish a whole-installer speedup.
+
 The first [parallel Fast run](https://github.com/microsoft/amplifier-unified/actions/runs/46541456157)
 took **2m24s (144 seconds)** from workflow creation to required-check completion,
 including queues, versus **3m45s (225 seconds)** for the
