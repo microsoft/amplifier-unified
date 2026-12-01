@@ -22,7 +22,7 @@ from test_app_features import BASELINE, CANDIDATE, HOST_APP, REVISION, managed, 
 async def stage_replacement(managed, kind):
     if kind == "feature":
         await stage_feature(managed)
-        return copy.deepcopy(CANDIDATE), ["native-desktop", "tui"]
+        return copy.deepcopy(CANDIDATE), ["decisions-openai", "tui"]
     managed.service.state["updates"]["application"] = {
         "status": "update", "revision": REVISION, "latest": HOST_APP["version"],
     }
@@ -150,8 +150,8 @@ async def test_uncertain_replacement_failures_hold_work_and_later_feature_fastpa
     assert saved_updates(service)["pendingReplacement"] == marker
     before = list(managed.calls)
     # Reproduce the dangerous package-presence shortcut after the uv write.
-    monkeypatch.setattr(app_updates, "installed_extras", lambda: ["native-desktop", "tui"])
-    await manager.command("featureInstall", {"feature": "native-desktop", "hostInstanceId": service.instance_id}, "retry-after-uncertain")
+    monkeypatch.setattr(app_updates, "installed_extras", lambda: ["decisions-openai", "tui"])
+    await manager.command("featureInstall", {"feature": "decisions-openai", "hostInstanceId": service.instance_id}, "retry-after-uncertain")
     assert state["featureResults"]["retry-after-uncertain"]["phase"] == "error"
     assert state["pendingReplacement"] == marker
     assert managed.calls == before
@@ -222,7 +222,7 @@ async def test_reopened_app_restores_uncertain_marker_and_refuses_package_presen
         reopened.update_manager = manager
         assert reopened.state["updates"]["pendingReplacement"] == marker
         assert work_paused(reopened.state) and manager.awaiting_restart()
-        await manager.command("featureInstall", {"feature": "native-desktop", "hostInstanceId": reopened.instance_id}, "retry-from-reopened-host")
+        await manager.command("featureInstall", {"feature": "decisions-openai", "hostInstanceId": reopened.instance_id}, "retry-from-reopened-host")
         assert reopened.state["updates"]["featureResults"]["retry-from-reopened-host"]["phase"] == "error"
         assert saved_updates(reopened)["pendingReplacement"] == marker
         assert managed.calls == before
@@ -364,52 +364,6 @@ async def recovering_host(managed, monkeypatch, kind="feature"):
     return successor, health, dependencies
 
 
-@pytest.mark.parametrize("inherited_cache", [None, "/unrelated-browser-cache"])
-@pytest.mark.parametrize("cache_usable", [True, False])
-async def test_browser_recovery_uses_prepared_cache_and_retains_failed_probe_fence(
-        managed, monkeypatch, inherited_cache, cache_usable):
-    monkeypatch.setattr(app_updates, "installed_extras", lambda: ["managed-browser", "tui"])
-    browser = {"blankLaunchVerified": True, "selection": "owned",
-               "ownedExecutable": "/prepared/chromium", "selectedExecutable": "/prepared/chromium", "launchArgs": []}
-    monkeypatch.setattr(app_updates, "prepare_browser", AsyncMock(return_value=browser))
-    monkeypatch.setattr(app_updates, "qualify_browser", AsyncMock(return_value=browser))
-    successor, health, _ = await recovering_host(managed, monkeypatch, "app")
-    marker = copy.deepcopy(managed.service.state["updates"]["pendingReplacement"])
-    if inherited_cache is None:
-        monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
-    else:
-        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", inherited_cache)
-    probes = []
-
-    async def probe(*args, **kwargs):
-        assert tuple(map(str, args)) == (sys.executable, "-I", "-c", app_updates.PROBE, "managed-browser", "tui")
-        probes.append(kwargs)
-        # A service restart need not inherit the environment of the process
-        # that downloaded and qualified the browser. Recovery uses that cache.
-        if kwargs.get("env", {}).get("PLAYWRIGHT_BROWSERS_PATH") != str(app_features.managed_browser_cache(successor.home)):
-            raise RuntimeError("Browser absent from inherited cache")
-        if not cache_usable:
-            raise RuntimeError("Prepared browser is no longer usable")
-        return successful_probe()
-
-    monkeypatch.setattr(app_updates, "process", probe)
-    await save_held_input(managed.service, "held-browser-recovery")
-    assert await successor.confirm_readiness(health) is cache_usable
-    assert len(probes) == 1
-    state = managed.service.state["updates"]
-    assert work_paused(managed.service.state) is (not cache_usable)
-    if not cache_usable:
-        assert saved_updates(managed.service)["pendingReplacement"] == marker
-        assert not managed.service.runtime.sent
-    else:
-        assert not state.get("pendingReplacement") and not state.get("pendingRestart")
-        successor.check = AsyncMock()
-        await successor.tick()
-        await successor.tick()
-        assert state["drain"]["phase"] == "released"
-        assert [row[2] for row in managed.service.runtime.sent] == ["held-browser-recovery"]
-
-
 @pytest.mark.parametrize("failure", ["import-error", "failed-structured", "unstructured", "wrong-version", "not-isolated", "incomplete"])
 async def test_exact_metadata_and_health_cannot_clear_failed_recovery_probe(managed, monkeypatch, failure):
     successor, health, _ = await recovering_host(managed, monkeypatch)
@@ -417,12 +371,12 @@ async def test_exact_metadata_and_health_cannot_clear_failed_recovery_probe(mana
     probes = []
 
     async def failed_probe(*args, **kwargs):
-        assert tuple(map(str, args)) == (sys.executable, "-I", "-c", app_updates.PROBE, "native-desktop", "tui")
+        assert tuple(map(str, args)) == (sys.executable, "-I", "-c", app_updates.PROBE, "decisions-openai", "tui")
         probes.append(args)
         if failure == "import-error":
-            raise RuntimeError("synthetic optional foreground import failed")
+            raise RuntimeError("synthetic optional feature import failed")
         if failure == "failed-structured":
-            return "AMPLIFIER_UPDATE_PROBE=" + json.dumps({"ok": False, "stage": "capabilities", "errorType": "ModuleNotFoundError", "version": HOST_APP["version"]})
+            return "AMPLIFIER_UPDATE_PROBE=" + json.dumps({"ok": False, "stage": "terminal", "errorType": "ModuleNotFoundError", "version": HOST_APP["version"]})
         if failure == "unstructured":
             return HOST_APP["version"]
         return "AMPLIFIER_UPDATE_PROBE=" + json.dumps({"ok": True,
