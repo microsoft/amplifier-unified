@@ -177,7 +177,19 @@ def parallel_fast_checks(scope):
     """Stream isolated lane pipes; cancellation cleans only their owned groups."""
     if os.name != 'posix':
         raise ValueError('Fast checks require the configured POSIX runner')
+    from array import array
+    import fcntl
+    import termios
+
     processes = {}
+
+    def forward(fd, limit=65536):
+        chunk = os.read(fd, limit)
+        if chunk:
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+        return len(chunk)
+
     def interrupt(signum, frame):
         raise KeyboardInterrupt
     previous = signal.signal(signal.SIGTERM, interrupt)
@@ -193,14 +205,28 @@ def parallel_fast_checks(scope):
         # pipes keep that flag out of Python's stdout and this sole log writer.
         # Drain both while they run, in bounded chunks without line buffering.
         while output.get_map():
-            for key, _ in output.select():
-                chunk = os.read(key.fd, 65536)
-                if chunk:
-                    sys.stdout.buffer.write(chunk)
-                    sys.stdout.buffer.flush()
-                else:
+            for key, _ in output.select(timeout=.1):
+                if not forward(key.fd):
                     output.unregister(key.fileobj)
                     key.fileobj.close()
+            for process in processes.values():
+                stream = process.stdout
+                if stream.closed or os.waitid(os.P_PID, process.pid,
+                        os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+                    continue
+                # A descendant can keep the pipe open after its lane exits.
+                # Drain only this snapshot, not an endless descendant stream.
+                # Do not reap the leader before the existing group cleanup.
+                pending = array('i', [0])
+                fcntl.ioctl(stream.fileno(), termios.FIONREAD, pending, True)
+                remaining = pending[0]
+                while remaining:
+                    consumed = forward(stream.fileno(), min(remaining, 65536))
+                    if not consumed:
+                        break
+                    remaining -= consumed
+                output.unregister(stream)
+                stream.close()
         return {name: process.wait() for name, process in processes.items()}
     finally:
         # Stop interrupted lanes before reaping their leaders. A completed and

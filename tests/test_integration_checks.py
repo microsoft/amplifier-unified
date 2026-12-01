@@ -397,6 +397,66 @@ result = checks.parallel_fast_checks('full')
         assert completed.stdout.count(marker) == bytes_per_stream
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='Fast checks use POSIX pipes and process groups')
+@pytest.mark.parametrize('writing', [False, True])
+def test_fast_completion_does_not_wait_for_descendants_output(tmp_path, writing):
+    (tmp_path / 'descendant.py').write_text('''import os, pathlib, sys, time
+name = sys.argv[1]
+pathlib.Path(name + '.ready').touch()
+deadline = time.monotonic() + 10
+try:
+    while not pathlib.Path('stop').exists() and time.monotonic() < deadline:
+        if ''' + repr(writing) + ''':
+            os.write(1, b'x' * 4096)
+        else:
+            time.sleep(.01)
+except BrokenPipeError:
+    pass
+finally:
+    pathlib.Path(name + '.finished').touch()
+''')
+    lane = tmp_path / 'lane.py'
+    lane.write_text('''import pathlib, subprocess, sys, time
+name = sys.argv[sys.argv.index('--lane') + 1]
+subprocess.Popen([sys.executable, 'descendant.py', name])
+deadline = time.monotonic() + 5
+while not pathlib.Path(name + '.ready').exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit(97)
+    time.sleep(.01)
+''')
+    driver = tmp_path / 'driver.py'
+    driver.write_text('''import importlib.util, json
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('checks', ''' + repr(str(ROOT / 'scripts/integration_checks.py')) + ''')
+checks = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(checks)
+checks.__file__ = ''' + repr(str(lane)) + '''
+checks.ROOT = Path.cwd()
+Path('result.json').write_text(json.dumps(checks.parallel_fast_checks('full')))
+''')
+    process = subprocess.Popen([sys.executable, str(driver)], cwd=tmp_path,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        assert process.wait(timeout=2) == 0
+        assert json.loads((tmp_path / 'result.json').read_text()) == {'python': 0, 'frontend': 0}
+        if not writing:
+            assert not any((tmp_path / (name + '.finished')).exists() for name in ('python', 'frontend'))
+    finally:
+        (tmp_path / 'stop').touch()
+        if process.poll() is None:
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.send_signal(signal.SIGTERM)
+                process.wait(timeout=10)
+        deadline = time.monotonic() + 3
+        for name in ('python', 'frontend'):
+            while (tmp_path / (name + '.ready')).exists() and not (tmp_path / (name + '.finished')).exists():
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+
+
 def test_failed_lane_command_stops_its_remaining_checks(monkeypatch, tmp_path):
     monkeypatch.setattr(checks, 'python_commands', lambda scope: [
         ([sys.executable, '-c', 'raise SystemExit(7)'], tmp_path),

@@ -829,7 +829,9 @@ It shares checkout and tool/dependency preparation, then runs Python and fronten
 tests concurrently through `integration_checks.py fast-check`. Either lane failing
 fails the required check. Each lane has its own output pipe, drained in bounded
 chunks by the parent: Node's nonblocking pipe mode must not affect Python's
-output. Both lanes must settle before the asset build rewrites
+output. A lane's exit ends its output after the queued bytes are drained;
+background descendants cannot keep the required check waiting for pipe closure.
+Both lanes must settle before the asset build rewrites
 the shared static output. Successful frontend output may be retained for diagnosis
 when Python fails, but cannot qualify publication. There is no separately queued
 summary job. Only superseded runs of the same PR are cancelled; manual runs remain
