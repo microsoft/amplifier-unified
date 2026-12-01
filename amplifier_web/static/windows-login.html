@@ -6,12 +6,13 @@
 <title>Open from Windows - Amplifier</title>
 <link rel="stylesheet" href="/app-pages.css">
 </head><body><main>
-<h1>Open from your owner launcher</h1>
-<p id="entry-status" role="status">Run <code>amplifier-unified open</code> with the same data folder and port on the Windows computer running this host.</p>
-<p>No Windows password or Hello PIN is needed. Remote browser pairing is not available in this candidate.</p>
+<h1>Open Amplifier on Windows</h1>
+<p id="entry-status" role="status">__REOPEN__</p>
+<p>No Windows password or Hello PIN is needed for this local sign-in.</p>
+<details><summary>Using another device?</summary><p>Open this host’s configured remote HTTPS address and sign in with your Amplifier username and password, not your Windows password or Hello PIN. Remote access must be configured first; follow the <a href="https://github.com/microsoft/amplifier-unified/blob/main/docs/DEPLOYMENT.md#windows-host-reach-unified-from-another-device" target="_blank" rel="noopener noreferrer">Windows deployment steps</a>. Do not continue past a certificate warning. Remote sign-in is separate from connecting a device or granting browser access.</p></details>
 <form id="browser-entry" method="post" action="/api/browser-entry/redeem" hidden>
 <input type="hidden" name="csrf" value="__CSRF__">
 <input type="hidden" name="ticket" value="">
 </form>
-<noscript>JavaScript is required for the one-use owner handoff. Open from the owner launcher again after enabling it.</noscript>
+<noscript>JavaScript is required for the one-use local sign-in. Enable it, then follow the opening instruction above again.</noscript>
 </main></body></html>

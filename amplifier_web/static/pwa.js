@@ -21,7 +21,9 @@ if (document.querySelector('[data-offline-recovery]')) {
     clearTimeout(timer);
     if (pending || !active || document.hidden || leaving) return;
     pending = true;
-    retry.disabled = true;
+    // Keep the native button in the focus order while the check is running.
+    retry.setAttribute('aria-disabled', 'true');
+    retry.setAttribute('aria-busy', 'true');
     retry.textContent = 'Checking…';
     status.textContent = 'Checking the connection…';
     controller = new AbortController();
@@ -47,14 +49,18 @@ if (document.querySelector('[data-offline-recovery]')) {
       clearTimeout(timeout);
       controller = null;
       pending = false;
-      retry.disabled = leaving;
+      retry.setAttribute('aria-disabled', String(leaving));
+      retry.setAttribute('aria-busy', 'false');
       retry.textContent = 'Try again';
       schedule();
       delay = Math.min(delay * 2, 30000);
     }
   }
   const resume = () => { delay = 2000; check(); };
-  retry.addEventListener('click', resume);
+  retry.addEventListener('click', () => {
+    // aria-disabled does not suppress clicks. Ignore repeats without resetting backoff.
+    if (!pending && !leaving) resume();
+  });
   window.addEventListener('online', resume);
   window.addEventListener('pageshow', () => { active = true; resume(); });
   window.addEventListener('pagehide', () => { active = false; clearTimeout(timer); controller?.abort(); });
