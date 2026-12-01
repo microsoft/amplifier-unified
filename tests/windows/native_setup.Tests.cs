@@ -229,6 +229,246 @@ namespace UnifiedBootstrap {
                 File.ReadAllText(Path.Combine(saved,"install.log"))==contents,"original cleanup retains exact diagnostics beside the installation");
             Clean(saved);
         }
+        const string ReceiptOriginal="{\"state\":\"original\"}\n";
+        const string ReceiptAdopted="{\"state\":\"adopted\"}\n";
+        static void ReceiptFiles(InstallStorage storage) {
+            PrivateText(storage,"receipt-fixture.json","{\"schema\":1,\"purpose\":\"native-setup-receipt-handoff\"}");
+            storage.HoldFile(Path.Combine(storage.Root,"receipt-fixture.json"),false);
+            PrivateText(storage,"consumer-install.json",ReceiptOriginal);
+        }
+        static int ReceiptProcess(string python, string fixture, string root, string action,
+                                  out string output, out string error) {
+            // Run the canonical writer. File.Replace opens the parent for write
+            // and would test a different boundary from the actual adoption child.
+            var args=new[]{"-I","-B",fixture,"--receipt-child",root,action};
+            var info=new ProcessStartInfo(python,String.Join(" ",args.Select(NativeInstaller.Quote))) {
+                UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,
+                WorkingDirectory=root
+            };
+            using(var process=new Process {StartInfo=info}) {
+                process.Start();
+                var stdout=process.StandardOutput.ReadToEndAsync();
+                var stderr=process.StandardError.ReadToEndAsync();
+                if(!process.WaitForExit(30000)) {
+                    process.Kill(); process.WaitForExit();
+                    throw new Exception("Owned receipt fixture child timed out.");
+                }
+                output=stdout.Result; error=stderr.Result;
+                Need(output.Length<=4096 && error.Length<=8192,"receipt child output is bounded");
+                return process.ExitCode;
+            }
+        }
+        static Dictionary<string,object> ReceiptCall(string python, string fixture, string root, string action,
+                                                     int expected=0) {
+            string output,error;
+            int code=ReceiptProcess(python,fixture,root,action,out output,out error);
+            Need(code==expected,"canonical receipt child exits with its expected status");
+            return new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(output);
+        }
+        static void ReceiptAttempts(Dictionary<string,object> result, bool success, string contents) {
+            var attempts=(System.Collections.IEnumerable)result["attempts"];
+            int count=0;
+            foreach(Dictionary<string,object> attempt in attempts) {
+                count++;
+                Need((bool)attempt["ok"]==success,"canonical adoption and rollback replacement status");
+                if(!success) Need(Convert.ToInt32(attempt["winError"])==32,"original receipt pin causes WinError 32");
+            }
+            Need(count==2 && (string)result["receipt"]==contents,"both canonical replacement attempts preserve expected receipt");
+        }
+        static object InvokeInstaller(string name, params object[] arguments) {
+            var method=typeof(NativeInstaller).GetMethod(name,BindingFlags.Static|BindingFlags.NonPublic);
+            Need(method!=null,"actual native installer lifecycle method exists: "+name);
+            try { return method.Invoke(null,arguments); }
+            catch(TargetInvocationException error) { throw error.InnerException; }
+        }
+        static void InstallerContext(InstallStorage storage, string prefix, Action action) {
+            var names=new[]{"Storage","LogPath","ChildPrefix","ChildSequence","Stage"};
+            var fields=names.Select(name=>typeof(NativeInstaller).GetField(name,
+                BindingFlags.Static|BindingFlags.NonPublic|BindingFlags.Public)).ToArray();
+            var previous=fields.Select(field=>field.GetValue(null)).ToArray();
+            try {
+                fields[0].SetValue(null,storage); fields[1].SetValue(null,Path.Combine(storage.Root,"install.log"));
+                fields[2].SetValue(null,prefix); fields[3].SetValue(null,0);
+                fields[4].SetValue(null,"Pausing Amplifier and keeping your chats and settings");
+                action();
+            } finally { for(int index=0;index<fields.Length;index++) fields[index].SetValue(null,previous[index]); }
+        }
+        static int ReceiptStandIn(string[] args) {
+            // Only the real AdoptExisting wrapper starts this narrow stand-in.
+            // Its receipt effect goes through canonical Python; no installed
+            // service or adoption lifecycle runs in this synthetic fixture.
+            string root=Environment.GetEnvironmentVariable("AMPLIFIER_SETUP_RECEIPT_ROOT");
+            var expected=new[]{"-I","-B","-m","amplifier_web.windows_consumer_adoption","--root",root,"--adopt"};
+            if(root==null || !args.SequenceEqual(expected)) return 9;
+            string output,error;
+            int code=ReceiptProcess(Environment.GetEnvironmentVariable("AMPLIFIER_SETUP_RECEIPT_PYTHON"),
+                Environment.GetEnvironmentVariable("AMPLIFIER_SETUP_RECEIPT_FIXTURE"),root,
+                Environment.GetEnvironmentVariable("AMPLIFIER_SETUP_RECEIPT_ACTION"),out output,out error);
+            Console.Out.Write(output); Console.Error.Write(error); return code;
+        }
+        static void AdoptionChildCheck(string work, string python, string fixture, string action, string name) {
+            using(var storage=new InstallStorage(work,name)) {
+                string root=storage.Root, receipt=Path.Combine(root,"consumer-install.json");
+                ReceiptFiles(storage); storage.HoldFile(receipt,false); storage.EnableToolWrites(root);
+                PrivateText(storage,"install.log","original log\r\n"); storage.HoldFile(Path.Combine(root,"install.log"),true);
+                string standIn=Path.Combine(root,"receipt-python.exe");
+                byte[] bytes=File.ReadAllBytes(Assembly.GetExecutingAssembly().Location);
+                using(var stream=storage.CreateFile(standIn)) stream.Write(bytes,0,bytes.Length);
+                var environment=new Dictionary<string,string> {
+                    {"AMPLIFIER_SETUP_RECEIPT_ROOT",root},{"AMPLIFIER_SETUP_RECEIPT_PYTHON",python},
+                    {"AMPLIFIER_SETUP_RECEIPT_FIXTURE",fixture},{"AMPLIFIER_SETUP_RECEIPT_ACTION",action}
+                };
+                Exception failure=null;
+                InstallerContext(storage,"child-",()=>{
+                    try { InvokeInstaller("AdoptExisting",standIn,root,environment); }
+                    catch(Exception error) { failure=error; }
+                });
+                if(action=="adopt") {
+                    Need(failure==null && File.ReadAllText(receipt)==ReceiptAdopted,"actual adoption wrapper delegates and re-pins the receipt");
+                    storage.Validate();
+                    Need(Refused(()=>File.Delete(receipt)),"successful adoption wrapper restores immutable receipt pin");
+                } else {
+                    Need(failure!=null,"actual adoption wrapper retains child failure");
+                    Need(File.ReadAllText(Path.Combine(root,"child-1.stderr.txt")).Contains("synthetic canonical adoption failure"),
+                        "actual child failure keeps its private diagnostic before re-pin");
+                    var diagnostic=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(
+                        File.ReadAllText(Path.Combine(root,"child-1.failure.json")));
+                    Need(Convert.ToInt32(diagnostic["exitCode"])==23,"actual child failure keeps original exit status");
+                    if(action=="fail") {
+                        Need(failure.Message.Contains("Bootstrap child failed") && File.ReadAllText(receipt)==ReceiptOriginal,
+                            "child failure and canonical rollback survive successful re-pin");
+                        storage.Validate();
+                        Need(Refused(()=>File.Delete(receipt)),"exception unwind restores immutable receipt pin");
+                    } else {
+                        var aggregate=failure as AggregateException;
+                        Need(aggregate!=null && aggregate.Flatten().InnerExceptions.Count==2,
+                            "child and re-pin failures are both retained");
+                        Need(aggregate.Flatten().InnerExceptions.Any(error=>error.Message.Contains("Bootstrap child failed")),
+                            "double failure does not replace the child exception");
+                        Need(aggregate.Flatten().InnerExceptions.Any(error=>error is System.ComponentModel.Win32Exception ||
+                            error is IOException),"double failure retains private receipt re-pin refusal");
+                        Need(Refused(()=>storage.Validate()),"an unresolved receipt replacement cannot validate");
+                        Need(Refused(()=>PrivateText(storage,"must-not-write","x")),"failed re-pin fences later writes");
+                    }
+                }
+                Need(File.ReadAllText(Path.Combine(root,"install.log")).StartsWith("original log\r\n"),
+                    "actual adoption child appends without replacing old log bytes");
+                Need(Refused(()=>Directory.Move(root,root+"-moved")),"adoption wrapper keeps root pin");
+                Need(Refused(()=>File.Delete(standIn)),"adoption wrapper keeps its executable pin");
+            }
+        }
+        static Dictionary<string,object> ReceiptChecks(string work, string python, string fixture) {
+            Need(Path.IsPathRooted(python) && File.Exists(python) && Path.IsPathRooted(fixture) && File.Exists(fixture),
+                "exact existing Python and fixture selected for canonical writer");
+            using(var storage=new InstallStorage(work,"ReceiptLease")) {
+                string root=storage.Root, receipt=Path.Combine(root,"consumer-install.json");
+                ReceiptFiles(storage); storage.HoldFile(receipt,false);
+                // Match normal setup's namespace-write policy. Neither the lease
+                // nor these tests enable DELETE sharing on any directory.
+                storage.EnableToolWrites(root);
+                PrivateText(storage,"sibling.exe","pinned executable"); storage.TrustExecutable(Path.Combine(root,"sibling.exe"));
+                PrivateText(storage,"host.zip","pinned archive"); storage.HoldFile(Path.Combine(root,"host.zip"),false);
+                PrivateText(storage,"unheld.txt","unheld");
+                PrivateText(storage,"install.log","old log\r\n"); storage.HoldFile(Path.Combine(root,"install.log"),true);
+                ReceiptAttempts(ReceiptCall(python,fixture,root,"roundtrip"),false,ReceiptOriginal);
+                foreach(string rejected in new[]{root,Path.Combine(root,"unheld.txt"),Path.Combine(root,"install.log"),
+                                                 Path.Combine(work,"outside.json")})
+                    Need(Refused(()=>{ using(storage.ReplaceableFile(rejected)) {} }),"lease refuses a nonheld immutable private file");
+                using(storage.ReplaceableFile(receipt)) {
+                    Need(Refused(()=>{ using(storage.ReplaceableFile(receipt)) {} }),"nested lease of the same receipt is refused");
+                    Need(Refused(()=>storage.Validate()),"active delegated replacement is not final validation");
+                    ReceiptAttempts(ReceiptCall(python,fixture,root,"roundtrip"),true,ReceiptOriginal);
+                    foreach(string held in new[]{"sibling.exe","host.zip","receipt-fixture.json"})
+                        Need(Refused(()=>File.Delete(Path.Combine(root,held))),"receipt lease keeps sibling pin: "+held);
+                    Need(Refused(()=>Directory.Move(root,root+"-moved")),"receipt lease keeps root directory pin");
+                }
+                storage.Validate();
+                ReceiptAttempts(ReceiptCall(python,fixture,root,"roundtrip"),false,ReceiptOriginal);
+                try {
+                    using(storage.ReplaceableFile(receipt)) {
+                        ReceiptCall(python,fixture,root,"adopt");
+                        throw new InvalidOperationException("synthetic caller failure");
+                    }
+                } catch(InvalidOperationException error) { Need(error.Message=="synthetic caller failure","original caller exception survives unwind"); }
+                storage.Validate();
+                Need(File.ReadAllText(receipt)==ReceiptAdopted && Refused(()=>File.Delete(receipt)),"unwind re-pins the replacement identity");
+            }
+            // Never accept a missing, foreign-accessible or multiply-linked
+            // replacement as the newly immutable receipt.
+            foreach(string damage in new[]{"Missing","Acl","Hardlink"}) {
+                using(var storage=new InstallStorage(work,"Receipt"+damage)) {
+                    string root=storage.Root, receipt=Path.Combine(root,"consumer-install.json");
+                    ReceiptFiles(storage); storage.HoldFile(receipt,false); storage.EnableToolWrites(root);
+                    var saved=File.GetAccessControl(receipt);
+                    var lease=storage.ReplaceableFile(receipt);
+                    if(damage=="Missing") ReceiptCall(python,fixture,root,"remove-fail",23);
+                    else if(damage=="Acl") {
+                        var changed=File.GetAccessControl(receipt);
+                        changed.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid,null),
+                            FileSystemRights.Modify,AccessControlType.Allow));
+                        File.SetAccessControl(receipt,changed);
+                    } else {
+                        using(var process=Process.Start(new ProcessStartInfo("cmd.exe","/d /c mklink /H \""+
+                            Path.Combine(root,"receipt-link")+"\" \""+receipt+"\"") {UseShellExecute=false,CreateNoWindow=true,
+                            RedirectStandardOutput=true,RedirectStandardError=true})) {
+                            if(!process.WaitForExit(10000)) { process.Kill(); process.WaitForExit(); throw new Exception("Owned hardlink fixture timed out."); }
+                            Need(process.ExitCode==0,"owned hardlink fixture created without elevation");
+                        }
+                    }
+                    Need(Refused(()=>lease.Dispose()),"unsafe receipt re-pin is refused: "+damage);
+                    Need(Refused(()=>storage.Validate()),"unsafe re-pin remains unresolved: "+damage);
+                    Need(Refused(()=>PrivateText(storage,"must-not-write","x")),"unsafe re-pin fences later write: "+damage);
+                    if(damage=="Acl") File.SetAccessControl(receipt,saved);
+                }
+            }
+            foreach(var pair in new[]{new[]{"adopt","ReceiptAdopt"},new[]{"fail","ReceiptChildFailure"},
+                                      new[]{"remove-fail","ReceiptDoubleFailure"}})
+                AdoptionChildCheck(work,python,fixture,pair[0],pair[1]);
+
+            string recovery=Make(work,"ReceiptRecovery");
+            using(var storage=new InstallStorage(work,"ReceiptRecovery",true)) {
+                ReceiptFiles(storage); PrivateText(storage,"install.log","earlier setup log\r\n");
+                PrivateText(storage,"child-1.stderr.txt","earlier child failure");
+            }
+            // Reopen through Setup's actual Existing owner, then prepare its
+            // actual recovery log before either child. No recovery window opens.
+            using(var storage=(InstallStorage)InvokeInstaller("Existing",recovery)) {
+                string log=Path.Combine(recovery,"install.log"), prefix=null;
+                Need(Refused(()=>{ using(var stream=storage.OpenAppend(log)) {} }),"existing log must be pinned mutable before append");
+                InstallerContext(storage,"child-",()=>{
+                    InvokeInstaller("PrepareAdoptionRecovery",recovery);
+                    var field=typeof(NativeInstaller).GetField("ChildPrefix",BindingFlags.Static|BindingFlags.NonPublic);
+                    prefix=(string)field.GetValue(null);
+                    Need(System.Text.RegularExpressions.Regex.IsMatch(prefix,"^recovery-[a-f0-9]{32}-$"),
+                        "actual recovery uses a unique diagnostic prefix");
+                    string[] args={"-I","-B",fixture,"--receipt-child",recovery,"observe"};
+                    InvokeInstaller("Child",python,args,new Dictionary<string,string>());
+                    Need(File.ReadAllText(Path.Combine(recovery,"consumer-install.json"))==ReceiptOriginal &&
+                        File.ReadAllText(log).Contains("child exit 0"),"passive recovery observation appends before namespace-write permission");
+                    // Match the real rollback branch after explicit consent:
+                    // allow private namespace writes, still deny DELETE sharing.
+                    storage.EnableToolWrites(recovery);
+                    args[args.Length-1]="roundtrip";
+                    var result=(string)InvokeInstaller("Child",python,args,new Dictionary<string,string>());
+                    ReceiptAttempts(new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(result),true,ReceiptOriginal);
+                    args[args.Length-1]="fail";
+                    Need(Refused(()=>InvokeInstaller("Child",python,args,new Dictionary<string,string>())),"recovery preserves failed child status");
+                    InvokeInstaller("PrepareAdoptionRecovery",recovery);
+                    Need((string)field.GetValue(null)!=prefix,"another recovery attempt never reuses its prior diagnostic prefix");
+                });
+                storage.Validate();
+                Need(File.ReadAllText(log).StartsWith("earlier setup log\r\n") && File.ReadAllText(log).Contains("child exit 23"),
+                    "reopened recovery appends actual child exit to original log");
+                Need(File.ReadAllText(Path.Combine(recovery,"child-1.stderr.txt"))=="earlier child failure",
+                    "recovery preserves earlier child diagnostics");
+                Need(File.ReadAllText(Path.Combine(recovery,prefix+"3.stderr.txt")).Contains("synthetic canonical adoption failure"),
+                    "recovery writes a distinct private child diagnostic");
+                Need(Refused(()=>Directory.Move(recovery,recovery+"-moved")),"recovery keeps existing private root pin");
+            }
+            return new Dictionary<string,object>{{"canonicalChild",true},{"originalSharingFailure",true},
+                {"replacementAndRollback",true},{"otherPinsPreserved",true},{"unsafeReplacementRefused",true},
+                {"childFailureRetained",true},{"doubleFailureRetained",true},{"recoveryLog",true}};
+        }
         static void Junction(string link, string target) {
             var process=Process.Start(new ProcessStartInfo("cmd.exe","/d /c mklink /J \""+link+"\" \""+target+"\"") {
                 UseShellExecute=false,CreateNoWindow=true});
@@ -339,19 +579,38 @@ namespace UnifiedBootstrap {
             return 0;
         }
         static int Main(string[] args) {
+            if(Environment.GetEnvironmentVariable("AMPLIFIER_SETUP_RECEIPT_ROOT")!=null) {
+                try { return ReceiptStandIn(args); }
+                catch(Exception error) { Console.Error.WriteLine("Receipt stand-in refused: "+error.GetType().Name); return 9; }
+            }
             // Only a stand-in inherits this value: the checks below set it, and
             // nothing sets it for the checks themselves. Any other arguments end
             // the stand-in with 9; they never run the checks a second time.
             if(Environment.GetEnvironmentVariable("AMPLIFIER_SETUP_TEST_ROOT")!=null) return StandIn(args);
             if(args.Length==1 && args[0]=="--account") return Account();
-            string original=args.Length==2 && args[0]=="--archive"?Path.GetFullPath(args[1]):null;
-            if(args.Length!=0 && original==null) return 9;
+            string original=null, receiptPython=null, receiptFixture=null;
+            bool receiptOnly=false;
+            for(int index=0;index<args.Length;index++) {
+                if(args[index]=="--receipt-handoff") { if(receiptOnly) return 9; receiptOnly=true; continue; }
+                if(index+1>=args.Length) return 9;
+                string name=args[index++], value=Path.GetFullPath(args[index]);
+                if(name=="--archive" && original==null) original=value;
+                else if(name=="--receipt-python" && receiptPython==null) receiptPython=value;
+                else if(name=="--receipt-fixture" && receiptFixture==null) receiptFixture=value;
+                else return 9;
+            }
+            if((receiptPython==null)!=(receiptFixture==null) || (receiptOnly && (receiptPython==null || original!=null))) return 9;
             string local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string work=Path.Combine(local,"Temp","amplifier-setup-test-"+Guid.NewGuid().ToString("N").Substring(0,8));
             Directory.CreateDirectory(work);
             string outcome="unknown", task="unknown", plain="unknown", reached="unknown", elevation=NativeInstaller.Elevation();
             var report=new Dictionary<string,object>{{"ok",false},{"elevation",elevation},{"stage","archive"}};
             try {
+                if(receiptPython!=null) {
+                    report["stage"]="receipt handoff and recovery log";
+                    report["receiptHandoff"]=ReceiptChecks(work,receiptPython,receiptFixture);
+                }
+                if(!receiptOnly) {
                 // The fixed folder: short, and the same on every run.
                 Need(NativeInstaller.RootName=="Amplifier" && NativeInstaller.MaxRootLength==59,"folder constants");
                 Need(NativeInstaller.SourceStore=="s" && NativeInstaller.EarlierSourceStore=="source-store","source store folder names");
@@ -892,9 +1151,10 @@ namespace UnifiedBootstrap {
 
                 foreach(string bad in new[]{"","..","a\\b","Amplifier ","con:",new string('a',65)})
                     Need(Refused(()=>Make(work,bad)),"unsafe folder name");
-                report["ok"]=true; report["stage"]="complete";
                 report["precheck"]=outcome; report["precheckStop"]=reached;
                 report["signInTask"]=task; report["ordinaryFolder"]=plain;
+                }
+                report["ok"]=true; report["stage"]="complete";
             } catch(Exception error) {
                 report["ok"]=false;
                 Console.Error.WriteLine(error.Message);

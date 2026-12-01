@@ -110,8 +110,8 @@ def test_selected_software_folder_is_created_exclusively_and_marked():
     # Successful runtime audit and the native owner's committed response both
     # precede completion. A failed/unknown adoption cannot become a fresh setup.
     adoption_order = [consumer.index(text) for text in (
-        '"--audit"', "if(adopting) {", '"amplifier_web.windows_consumer_adoption"',
-        '(bool)adopted["committed"]', "PrivateText(Path.Combine(root,Complete)", "Installed=true;")]
+        '"--audit"', "if(adopting) {", "AdoptExisting(python,root,env)",
+        "PrivateText(Path.Combine(root,Complete)", "Installed=true;")]
     assert adoption_order == sorted(adoption_order)
     assert ('if(!adopting) {\n                Stage="Starting Amplifier";\n'
             '                Process.Start(AppStart(root));\n            }') in consumer
@@ -1201,3 +1201,70 @@ def test_downloads_retry_in_the_same_private_file_and_refusals_do_not():
     assert "attempt==3 || !(error is WebException || error is IOException)" in copy
     assert copy.index("output.SetLength(0)") < copy.index("System.Threading.Thread.Sleep")
     assert copy.count("Storage.CreateFile(temporary)") == 1  # never a second, adopted file
+
+
+def test_adoption_delegates_only_the_receipt_and_keeps_both_failure_causes():
+    adoption = between("internal static Dictionary<string,object> AdoptExisting(",
+                       "internal static void PrepareAdoptionRecovery(")
+    order = [adoption.index(text) for text in (
+        'Storage.ReplaceableFile(Path.Combine(root,"consumer-install.json"))',
+        'Child(python,new[]{"-I","-B","-m",', '"--adopt"',
+        '(bool)adopted["committed"]', "return adopted;", "replacement.Dispose();")]
+    assert order == sorted(order)
+    assert 'catch(Exception error) { childFailure=error; throw; }' in adoption
+    assert 'throw new AggregateException(' in adoption and 'childFailure,pinFailure' in adoption
+    assert "Storage.Dispose" not in adoption and "EnableToolWrites" not in adoption
+    # No other program/archive/directory pin is released by this call site.
+    assert SOURCE.count("Storage.ReplaceableFile(") == 1
+
+
+def test_receipt_scope_requires_private_immutable_pin_and_revalidates_replacement():
+    storage = (SCRIPTS / "install.ps1").read_text(encoding="utf-8")
+    lease = between("public IDisposable ReplaceableFile(", "void RestoreReplacement(", storage)
+    assert "AssertOwnedPath(path)" in lease
+    assert "replacements.Contains(path)" in lease and "!pins.TryGetValue(path,out pin)" in lease
+    assert "pin.directory || !pin.privateAcl || pin.mutable" in lease
+    assert lease.index("Verify(pin)") < lease.index("pins.Remove(path)") < lease.index("pin.handle.Dispose()")
+    assert "order.Remove(pin)" in lease
+    assert not any(name in lease for name in ("pins.Clear", "order.Clear", "EnableToolWrites", "CreateFileW"))
+    restore = between("void RestoreReplacement(", "public void TrustExecutable(", storage)
+    assert "AssertOwnedPath(path); Hold(path,false,true,false);" in restore
+    assert "replacementUnconfirmed=true; throw;" in restore
+    validate = between("public void Validate(", "public void ReserveArchive(", storage)
+    assert "replacementUnconfirmed || replacements.Count!=0" in validate
+    owned = between("public void AssertOwnedPath(", "public void CreateDirectory(", storage)
+    assert "replacementUnconfirmed" in owned
+
+
+def test_recovery_pins_existing_log_and_waits_for_consent_before_namespace_writes():
+    prepare = between("internal static void PrepareAdoptionRecovery(", "static int AdoptionRecoveryWindow(")
+    assert 'LogPath=Path.Combine(root,"install.log")' in prepare
+    assert "Storage.HoldFile(LogPath,true)" in prepare
+    assert 'ChildPrefix="recovery-"+Guid.NewGuid().ToString("N")+"-"' in prepare
+    assert "ChildSequence=0" in prepare
+    assert "PrivateText" not in prepare and "EnableToolWrites" not in prepare
+    recovery = between("static int AdoptionRecoveryWindow(", "static int InstallWindow(")
+    order = [recovery.index(text) for text in (
+        "using(Storage=Existing(root))", "PrepareAdoptionRecovery(root)", '"--observe"',
+        "!=DialogResult.Yes) return 0", "Storage.EnableToolWrites(root)", '"--rollback"')]
+    assert order == sorted(order)
+    assert "RemoveUnfinished" not in recovery
+
+
+def test_native_receipt_fixture_uses_canonical_writer_and_actual_shell_lifecycle():
+    native = (ROOT / "tests/windows/native_setup.Tests.cs").read_text(encoding="utf-8")
+    fixture = (ROOT / "tests/fixtures/windows_setup_native.py").read_text(encoding="utf-8")
+    assert 'owned.publish_private("consumer-install.json", content, replace=True)' in fixture
+    assert 'owned.read_private("receipt-fixture.json", limit=256) != RECEIPT_MARKER' in fixture
+    assert 'amplifier-setup-test-[0-9a-f]{8}' in fixture
+    assert 'root.parent.parent != local' in fixture
+    child = fixture.split("def receipt_child(", 1)[1].split("def build(", 1)[0]
+    assert "windows_consumer_adoption" not in child and "subprocess.run" not in child
+    assert 'InvokeInstaller("AdoptExisting",standIn,root,environment)' in native
+    assert 'InvokeInstaller("Existing",recovery)' in native
+    assert 'InvokeInstaller("PrepareAdoptionRecovery",recovery)' in native
+    assert 'Convert.ToInt32(attempt["winError"])==32' in native
+    assert "aggregate.Flatten().InnerExceptions.Count==2" in native
+    assert 'new[]{"Missing","Acl","Hardlink"}' in native
+    assert 'if(!receiptOnly) {' in native and '"--receipt-handoff"' in fixture
+    assert '"scope"' not in child  # a child does not claim consumer install acceptance

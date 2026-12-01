@@ -809,10 +809,7 @@ namespace UnifiedBootstrap {
                 if(!packaged) Child(uv,new[]{"pip","check","--python",python},env);
                 if(adopting) {
                     Stage="Pausing Amplifier and keeping your chats and settings";
-                    var adopted=Json.Deserialize<Dictionary<string,object>>(Child(python,new[]{"-I","-B","-m",
-                        "amplifier_web.windows_consumer_adoption","--root",root,"--adopt"},env));
-                    Need(adopted!=null && adopted.ContainsKey("committed") && adopted["committed"] is bool &&
-                        (bool)adopted["committed"],"The existing installation was not adopted.");
+                    AdoptExisting(python,root,env);
                 }
                 // The checked installation is usable from here. After its first
                 // start it holds the person's chats and settings: a later setup
@@ -1294,11 +1291,42 @@ namespace UnifiedBootstrap {
                 return InstallWindow(root,state);
             }
         }
+        internal static Dictionary<string,object> AdoptExisting(string python, string root,
+                Dictionary<string,string> environment) {
+            // The canonical child compares and atomically replaces this receipt
+            // under its adoption locks. Its parent must not pin the old file
+            // against that replacement or the child's exact rollback.
+            var replacement=Storage.ReplaceableFile(Path.Combine(root,"consumer-install.json"));
+            Exception childFailure=null;
+            try {
+                var adopted=Json.Deserialize<Dictionary<string,object>>(Child(python,new[]{"-I","-B","-m",
+                    "amplifier_web.windows_consumer_adoption","--root",root,"--adopt"},environment));
+                Need(adopted!=null && adopted.ContainsKey("committed") && adopted["committed"] is bool &&
+                    (bool)adopted["committed"],"The existing installation was not adopted.");
+                return adopted;
+            } catch(Exception error) { childFailure=error; throw; }
+            finally {
+                try { replacement.Dispose(); }
+                catch(Exception pinFailure) {
+                    if(childFailure!=null) throw new AggregateException(
+                        "Adoption failed and its private receipt could not be revalidated.",childFailure,pinFailure);
+                    throw;
+                }
+            }
+        }
+        internal static void PrepareAdoptionRecovery(string root) {
+            LogPath=Path.Combine(root,"install.log");
+            // This context did not create the original log. Validate and pin the
+            // existing private object explicitly before Child appends its result.
+            Storage.HoldFile(LogPath,true);
+            ChildPrefix="recovery-"+Guid.NewGuid().ToString("N")+"-";
+            ChildSequence=0;
+        }
         static int AdoptionRecoveryWindow(string root) {
             try {
                 string recovered;
                 using(Storage=Existing(root)) {
-                    LogPath=Path.Combine(root,"install.log");
+                    PrepareAdoptionRecovery(root);
                     var env=EnvironmentFor(Path.Combine(root,"uv","uv.exe"),Path.Combine(root,"git","cmd","git.exe"));
                     Stage="Checking the earlier setup";
                     var progress=Json.Deserialize<Dictionary<string,object>>(
@@ -1310,6 +1338,9 @@ namespace UnifiedBootstrap {
                         "Select Yes to recover the earlier installation. It will stay stopped. Select No to leave everything as it is.",
                         MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes) return 0;
                     Stage="Restoring the earlier installation";
+                    // The exact rollback owner must publish private records in
+                    // this validated root. Keep its no-DELETE directory pin.
+                    Storage.EnableToolWrites(root);
                     var result=Json.Deserialize<Dictionary<string,object>>(
                         Child(Path.Combine(root,"host","python","python.exe"),new[]{"-B","-I","-m",
                             "amplifier_web.windows_consumer_adoption","--root",root,"--rollback",
