@@ -571,8 +571,10 @@ class RuntimeManager:
         This boundary is usable by future host/agent protocol adapters as well.
         """
         self.retention.protected = protected or (lambda sid: False)
+        configuration = self._configuration_revision()
         for sid, row in self.workers.items():
-            row['update_pending'] = row.get('generation') != generation
+            channel_current = row.get('channel_runtime') and row.get('configurationRevision') == configuration
+            row['update_pending'] = not channel_current and row.get('generation') != generation
         self.retention.wake()
 
     def generation_usage(self):
@@ -591,11 +593,13 @@ class RuntimeManager:
     def _consumer_runtime(self, generation, *, home=None, session=None):
         """Use the release-selected payload for an unchanged offered profile.
 
-        A component generation or explicit custom setup keeps its existing
-        preparation owner. Payload verification is once per selected immutable
+        Explicit custom setup keeps its existing preparation owner. A composed
+        release owns new default starts even when an older component pointer is
+        retained; existing/suspended workers keep their original binding.
+        Payload verification is once per selected immutable
         bundle per manager, rather than a full installation scan for each chat.
         """
-        if self.command or generation:
+        if self.command or generation and session is None:
             return None
         bundle = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
         checksum = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256')
@@ -610,6 +614,10 @@ class RuntimeManager:
             cached = (key, load_runtime(Path(bundle), expected_sha256=checksum))
             self._consumer_runtime_cache = cached
         selected = cached[1]
+        from .consumer_runtime import channel_selected, channel_configuration
+        channel = channel_selected(selected)
+        if generation and not channel:
+            return None
         if session is not None:
             from .host.config import read_config
             config = read_config(session['workspace'], home=home,
@@ -631,7 +639,8 @@ class RuntimeManager:
             # Use the bundled interpreter when each such source is explicitly
             # captured in this release; unknown sources keep extension setup.
             from .consumer_runtime import configuration_references
-            references = configuration_references(selected, config,
+            select = channel_configuration if channel else configuration_references
+            references = select(selected, config,
                 [session.get('bundle') or config.active_bundle], edited=edited)
             if references is None:
                 return None
@@ -826,13 +835,18 @@ class RuntimeManager:
                     generation = active_release(home).get('current')
                     source_generation = generation
                     execution_runtime = None
-                reservation = acquire(home, generation, os.getpid())
                 packaged_runtime = None
-                if (not self.command and not generation
+                if (not self.command and not retained(suspended)
                         and (os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
                              or os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256'))):
                     packaged_runtime = await asyncio.to_thread(
                         self._consumer_runtime, generation, home=home, session=session)
+                if packaged_runtime is not None:
+                    # New default work belongs to the selected complete app,
+                    # not the retained component environment's lease or resume
+                    # receipt. Neither pointer nor existing workers are changed.
+                    generation = source_generation = None
+                reservation = acquire(home, generation, os.getpid())
                 if not self.command and packaged_runtime is None and not retained(suspended):
                     from .runtime_profiles import ensure
                     setup_started = time.monotonic()
@@ -867,7 +881,7 @@ class RuntimeManager:
                     environment['AMPLIFIER_RUNTIME_IMMUTABLE'] = '1'
                 # Finish fallible host reads before a process can exist without
                 # readers or a registered cleanup owner.
-                update_pending = generation != active_release(home).get('current')
+                update_pending = packaged_runtime is None and generation != active_release(home).get('current')
                 if guard is not None: guard()
                 command = self._command(source_generation, home=home, packaged=packaged_runtime)
                 if _WINDOWS:
@@ -1008,6 +1022,10 @@ class RuntimeManager:
                "started_at": time.monotonic(), "phase": "runtime-setup",
                "detail": "Preparing the pinned Amplifier runtime. First use may install dependencies."}
         self.workers[sid] = row
+        if packaged_runtime is not None:
+            from .consumer_runtime import channel_selected
+            if channel_selected(packaged_runtime):
+                row['channel_runtime'] = packaged_runtime.sha256
         if windows_owner is not None:
             row['windows_owner'] = windows_owner
         if session.get('bundleReplacement', {}).get('deferred'):

@@ -22,23 +22,30 @@ building packages or installing dependencies. Incomplete or changed payloads fai
 closed; they do not trigger a replacement download during worker preparation.
 Manifest coverage alone does not establish that a profile has passed a real chat.
 
-Independently selected component generations keep their existing preparation and
-qualification. Custom profiles, extension sources and edited session configuration
-also keep the ordinary runtime owner. Provider model settings alone do not require
-another dependency environment. Optional features come from the selected payload's
-declaration and use the current public feature names.
+Custom profiles, explicit source choices and module-source edits keep the ordinary
+runtime owner and its existing component generation. Provider model settings alone
+do not require another dependency environment. A composed channel release selects
+the verified packaged environment for new default workers even when an old
+component pointer remains. It neither changes that pointer nor switches an existing
+worker. A paused execution always remounts its recorded generation and receipts;
+missing or changed receipts refuse resumption rather than selecting another graph.
+Optional features come from the selected payload's declaration.
 
 Before the first independent component generation, update inventory recognizes
 the verified serving payload as the included profiles' existing environment.
 It uses the same profile/configuration eligibility as chat admission and the
 installation-bound, cached payload reader; a manifest's presence or the legacy
-setup health record alone is insufficient. Captured source commits remain
-ordinary branch-check inputs, so a newer commit is still an update. Unknown
-extensions, missing declared packages/sources and selected component generations
-keep their existing preparation rules. Inventory neither rewrites prior failure
-evidence nor authorizes preparation, and source admission still verifies bytes
-when a chat loads them. Cold payload verification runs outside the host event
-loop; repeated inventory reads reuse the existing bounded verification cache.
+setup health record alone is insufficient. Historical complete payloads keep their
+ordinary branch checks. For composed channel releases, default components report
+the captured package/source versions and do not independently query registries or
+moving branches. Custom sources, explicit pins, local changes and Smart Tools
+retain their own update rules. The selected payload digest invalidates the existing
+inventory index even when only the runtime changes. Inventory neither rewrites
+prior failure evidence nor authorizes preparation, and source admission still
+verifies bytes when a chat loads them. Cold payload verification runs outside the
+host event loop; repeated inventory reads reuse the bounded verification cache.
+An unrelated component promotion does not retire a channel-bound worker; normal
+configuration revision and per-chat source/configuration checks still do.
 
 [`consumer_updates`](../../amplifier_web/consumer_updates.py) qualifies a candidate's
 installed package, worker imports and exact component graph. Staging publishes no

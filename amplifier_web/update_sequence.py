@@ -205,6 +205,11 @@ def verify_app_selection(manager, rows, *, stage=None):
 
 
 def packaged_baseline(home, packages, sources):
+    observation = _packaged_observation(home, packages, sources)
+    return observation['sources'] if observation is not None else None
+
+
+def _packaged_observation(home, packages, sources):
     """Observe an admitted serving payload, never turn setup health into authority.
 
     The existing serving reader binds the interpreter and installation proof and
@@ -212,7 +217,7 @@ def packaged_baseline(home, packages, sources):
     or activation authority and does not supersede a retained update failure.
     """
     from .consumer_updates import running_runtime
-    from .consumer_runtime import configuration_references
+    from .consumer_runtime import channel_configuration, configuration_references
     from .host.config import read_config
     from .runtime_environment import package_name
     from .updates import source_key
@@ -225,20 +230,58 @@ def packaged_baseline(home, packages, sources):
     # chats keep their per-session preparation; this is the app configuration.
     if configuration_references(runtime, config, [config.active_bundle]) is None:
         return None
-    wheels = {package_name(row['name']) for row in runtime.manifest.get('build_inputs', {}).get('wheels', [])}
-    if not packages <= wheels:
+    channel = channel_configuration(runtime, config, [config.active_bundle]) is not None
+    wheels = {package_name(row['name']): row for row in runtime.manifest.get('build_inputs', {}).get('wheels', [])}
+    if not packages <= wheels.keys():
+        if channel:
+            raise ValueError('The selected release runtime omits required application packages.')
         return None
-    captured = {}
+    captured, declarations = {}, {}
     for row in runtime.sources:
         source = git_source(row['uri'])
         key = source_key(source['url'], source['ref'])
         captured.setdefault(key, set()).add(row['revision'])
+        declarations[key] = source
     # The updater's ref identity deliberately maps omitted refs to main. If
     # two authored aliases captured different commits, neither is guessed.
     observed = {key: next(iter(revisions)) for key, revisions in captured.items() if len(revisions) == 1}
-    if any(source_key(row['url'], row['ref']) not in observed for row in sources):
+    if channel and len(observed) != len(captured):
+        raise ValueError('The selected release runtime has ambiguous source identities.')
+    if not channel and any(source_key(row['url'], row['ref']) not in observed for row in sources):
         return None
-    return observed
+    return {'sources': observed, 'declarations': list(declarations.values()), 'wheels': wheels,
+            'channel': channel, 'sha256': runtime.sha256,
+            'runtimeInputSha256': runtime.manifest.get('composition', {}).get('runtimeInputSha256')}
+
+
+def _channel_rows(rows, observed):
+    """Project the active default graph, leaving authored custom choices alone."""
+    from .updates import source_key
+    for row in rows:
+        if (row.get('kind') == 'smart tool' or row.get('override')
+                or row.get('status') in {'local_changes', 'check_failed', 'pinned', 'local'}):
+            continue
+        try:
+            key = source_key(row['url'], row['ref']) if row.get('url') and row.get('ref') else None
+        except ValueError:
+            continue
+        if row.get('kind') == 'runtime environment':
+            current = observed['runtimeInputSha256']
+        elif key in observed['sources']:
+            current = observed['sources'][key]
+        elif not key and row.get('package') in observed['wheels']:
+            current = observed['wheels'][row['package']]['version']
+        else:
+            continue
+        # This view names the verified default runtime, not an old cache or
+        # retained generation. Their files and qualification records are inert
+        # here and remain untouched for existing/custom workers.
+        for name in ('path', 'missing', 'policyOrigin', 'cacheManaged', 'sharedSource'):
+            row.pop(name, None)
+        row.update(current=current, latest=current, status='current', eligible=False,
+                   channelManaged=True, provenance='verified channel runtime',
+                   channelManifestSha256=observed['sha256'])
+    return rows
 
 
 def classify(home, rows, *, selection=None):
@@ -248,12 +291,18 @@ def classify(home, rows, *, selection=None):
     packages, sources = included_sources()
     if selection is not None:
         sources = selection['sources']
-    required = {source_key(row['url'], row['ref']) for row in sources}
     generation = active_release(home).get('current')
     project = project_path(home, generation)
     lock = receipt_directory(home, generation) / 'runtime.lock'
     environment = (project / 'uv.lock').exists() or lock.exists()
-    packaged = packaged_baseline(home, packages, sources) if generation is None else None
+    observation = _packaged_observation(home, packages, sources)
+    channel = observation if observation is not None and observation['channel'] else None
+    if channel:
+        # An older generation's qualified closure is retained evidence, not
+        # the selected channel's new default graph.
+        sources = channel['declarations']
+    required = {source_key(row['url'], row['ref']) for row in sources}
+    packaged = observation['sources'] if observation is not None and (generation is None or channel) else None
     # With a worker environment and no component generation, a conversation
     # fetches a declared source itself at its first use. Until then the source
     # is absent, and no component update is needed to get it. A generation is
@@ -295,7 +344,7 @@ def classify(home, rows, *, selection=None):
                        'eligible': True, 'missing': True, 'current': None, 'latest': 'required',
                        **({'appSelection': selection['witness']} if selection is not None else {}),
                        'usage': 'configured', 'usageEvidence': ['Included worker components need installation']})
-    return rows
+    return _channel_rows(rows, channel) if channel else rows
 
 
 def summary(rows, *, checked=True):

@@ -65,7 +65,7 @@ async def test_normal_update_check_still_compares_captured_commit_to_current_bra
     service = AppService(packaged.home, SimpleNamespace(close=close), workspace=packaged.home)
     manager = updates.UpdateManager(service)
     service.update_manager = manager
-    async def application():
+    async def application(**kwargs):
         return {'id': 'application', 'kind': 'app', 'status': 'current'}
     async def inventory(**kwargs):
         return update_sequence.classify(packaged.home, [], selection={
@@ -125,9 +125,11 @@ async def test_selected_component_generation_is_not_reclassified_by_the_serving_
     write_private(packaged.home / 'updates/active.json', json.dumps({'current': generation}), owned_root=packaged.home)
     write_private(receipt_directory(packaged.home, generation) / 'runtime.lock', 'version=1\n', owned_root=packaged.home)
     write_private(receipt_directory(packaged.home, generation) / 'runtime.toml', '[project]\ndependencies=[]\n', owned_root=packaged.home)
-    monkeypatch.setattr(consumer_updates, 'running_runtime', lambda *a: pytest.fail('Selected generation inspected baseline'))
+    before = {path: path.read_bytes() for path in (packaged.home / 'updates').rglob('*') if path.is_file()}
     rows = classify(packaged)
     assert len(rows) == 4 and all(row.get('missing') for row in rows)
+    assert not any(row.get('channelManaged') for row in rows)
+    assert all(path.read_bytes() == content for path, content in before.items())
 
 
 @pytest.mark.parametrize('damage', ['absent-proof', 'receipt-hash', 'payload-file', 'wrong-interpreter'])
