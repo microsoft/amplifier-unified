@@ -514,6 +514,68 @@ def test_denied_process_session_exclusion_requires_stable_live_identities(monkey
         assert counts == {target: 3, leader: 2}  # Existing scan/denial plus three bounded rechecks.
 
 
+@pytest.mark.parametrize('outcome', ['owned', 'unrelated', 'zombie', 'absent', 'reused',
+    'uid-changed', 'stat-denied', 'persistent', 'slow-denial', 'slow-identity', 'slow-uid',
+    'slow-readable', 'reuse-during-read', 'close-denied'])
+def test_transient_environment_denial_needs_fresh_identity_and_original_ownership(monkeypatch, outcome):
+    import io
+    from types import SimpleNamespace
+    target = Path('/proc/91001')
+    token, denial = 'a' * 32, PermissionError('Original denial')
+    clock, opens, sleeps = [0.0], [], []
+    originals = {name: getattr(Path, name) for name in ('read_text', 'open', 'stat', 'iterdir')}
+    def read(path, *args, **kwargs):
+        if path != target / 'stat':
+            return originals['read_text'](path, *args, **kwargs)
+        if clock[0] and outcome == 'absent':
+            raise FileNotFoundError('The exact process exited')
+        if clock[0] and outcome == 'stat-denied':
+            raise PermissionError('Identity cannot be read')
+        if clock[0] and outcome == 'slow-identity': clock[0] = .025
+        fields = ['0'] * 20
+        fields[0], fields[3], fields[19] = 'S', '91001', '200'
+        if clock[0] and outcome == 'zombie': fields[0] = 'Z'
+        if (clock[0] and outcome == 'reused') or (len(opens) == 2 and outcome == 'reuse-during-read'):
+            fields[19] = '201'
+        return '91001 (process) ' + ' '.join(fields)
+    def uid(path, *args, **kwargs):
+        if path == target:
+            if clock[0] and outcome == 'slow-uid': clock[0] = .025
+            return SimpleNamespace(st_uid=os.geteuid() + int(bool(clock[0]) and outcome == 'uid-changed'))
+        return originals['stat'](path, *args, **kwargs)
+    def environment(path, *args, **kwargs):
+        if path != target / 'environ':
+            return originals['open'](path, *args, **kwargs)
+        opens.append(clock[0])
+        if outcome == 'slow-denial': clock[0] = .025
+        if len(opens) == 2 and outcome == 'slow-readable': clock[0] = .025
+        if len(opens) == 1 or outcome in {'persistent', 'slow-denial'}:
+            raise denial
+        raw = b'OTHER=value\0' if outcome == 'unrelated' else (runner.OWNER_ENV + '=' + token + '\0').encode()
+        class Stream(io.BytesIO):
+            def __exit__(self, *args):
+                super().__exit__(*args)
+                if outcome == 'close-denied': raise denial
+        return Stream(raw)
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+    monkeypatch.setattr(Path, 'iterdir', lambda path: iter([target]) if path == Path('/proc') else originals['iterdir'](path))
+    monkeypatch.setattr(Path, 'read_text', read)
+    monkeypatch.setattr(Path, 'stat', uid)
+    monkeypatch.setattr(Path, 'open', environment)
+    monkeypatch.setattr(runner.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(runner.time, 'sleep', sleep)
+    if outcome in {'owned', 'unrelated', 'zombie', 'absent'}:
+        assert runner.owned_members(88000, token, {}, {}, deadline=.025) == ({91001: '200'} if outcome == 'owned' else {})
+    else:
+        with pytest.raises(PermissionError):
+            runner.owned_members(88000, token, {}, {}, deadline=.025)
+    assert clock[0] <= .025 and sum(sleeps) <= .025
+    assert len(opens) == (3 if outcome in {'persistent', 'close-denied'} else
+                          2 if outcome in {'owned', 'unrelated', 'slow-readable', 'reuse-during-read'} else 1)
+
+
 def test_new_unreadable_identity_is_not_exempt_and_stops_coverage(tmp_path, monkeypatch):
     ready = tmp_path / 'owned.pid'
     source = ('import subprocess,sys,json;from pathlib import Path;'

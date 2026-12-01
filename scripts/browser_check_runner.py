@@ -305,7 +305,7 @@ def preexisting_session(entry, first, current, preexisting):
         return False  # A missing/unreadable identity leaves the original denial.
 
 
-def owned_members(group, token, known, preexisting=None, *, failure=None):
+def owned_members(group, token, known, preexisting=None, *, failure=None, deadline=None):
     """Return PID/start identities, including cooperatively tagged nested children.
 
     Tokens supplement group/identity checks for new same-UID descendants. They
@@ -335,22 +335,62 @@ def owned_members(group, token, known, preexisting=None, *, failure=None):
                 operation = 'uid_stat'
                 if not in_group and entry.stat().st_uid != os.geteuid():
                     continue
-                try:
-                    operation = 'environ_open'
-                    with (entry / 'environ').open('rb') as stream:
-                        operation = 'environ_read'
-                        environment = stream.read(1024 * 1024 + 1)
-                        operation = 'environ_close'
-                except PermissionError:
-                    # Preserve the existing post-denial zombie check, not a retry.
-                    denied_operation, operation = operation, 'post_denial_stat'
-                    current = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
-                    if current[0] == 'Z':
-                        continue
-                    if preexisting_session(entry, fields, current, preexisting):
-                        continue
-                    operation = denied_operation
-                    raise
+                denied, environment = None, None
+                while True:
+                    if denied is not None:
+                        operation = denied_operation
+                        if time.monotonic() >= deadline:
+                            raise denied
+                        operation = 'identity_recheck'
+                        current = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
+                        if current[19] != birth:
+                            raise denied
+                        if current[0] == 'Z':
+                            break
+                        if time.monotonic() >= deadline:
+                            raise denied
+                        operation = 'uid_stat'
+                        if entry.stat().st_uid != os.geteuid():
+                            raise denied
+                        if time.monotonic() >= deadline:
+                            raise denied
+                    try:
+                        operation = 'environ_open'
+                        with (entry / 'environ').open('rb') as stream:
+                            operation = 'environ_read'
+                            environment = stream.read(1024 * 1024 + 1)
+                            operation = 'environ_close'
+                    except PermissionError as error:
+                        environment = None
+                        denied_operation, operation = operation, 'post_denial_stat'
+                        current = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
+                        if current[0] == 'Z' or preexisting_session(entry, fields, current, preexisting):
+                            break
+                        operation = denied_operation
+                        remaining = 0 if deadline is None else deadline - time.monotonic()
+                        if current[19] != birth or remaining <= 0:
+                            raise
+                        # Exit/exec can briefly revoke environ before stat shows
+                        # a zombie. Time proves nothing: re-open only this exact
+                        # same-UID identity within the existing cleanup budget.
+                        denied = error
+                        time.sleep(min(.01, remaining))
+                    else:
+                        if denied is not None:
+                            if time.monotonic() >= deadline:
+                                raise denied
+                            operation = 'identity_recheck'
+                            current = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
+                            if current[19] != birth:
+                                raise denied
+                            if time.monotonic() >= deadline:
+                                raise denied
+                            operation = 'uid_stat'
+                            if entry.stat().st_uid != os.geteuid():
+                                raise denied
+                        break
+                if environment is None:
+                    continue
                 operation = 'environ_bound'
                 if len(environment) > 1024 * 1024:
                     raise RuntimeError('Process ownership environment exceeds inspection bound')
@@ -400,7 +440,7 @@ def retire_group(group, token, preexisting=None, *, drain=None):
                 drain_error = cleanup_failure(exc, phase, 'ownership_scan')['errorType']
         failure.clear()
         try:
-            current = owned_members(group, token, known, preexisting, failure=failure)
+            current = owned_members(group, token, known, preexisting, failure=failure, deadline=deadline)
         except (OSError, RuntimeError) as exc:
             if not failure:
                 failure.update(cleanup_failure(exc, phase, 'ownership_scan'))
@@ -412,10 +452,11 @@ def retire_group(group, token, preexisting=None, *, drain=None):
     try:
         # Fixtures commonly send termination in finally before Node itself exits.
         # Give that normal shutdown time to finish before declaring an orphan.
-        grace = time.monotonic() + .5
+        deadline = grace = time.monotonic() + .5
         while inspect() and time.monotonic() < grace:
             time.sleep(.05)
         phase = 'initial_scan'
+        deadline = time.monotonic() + 2
         initial = inspect()
         for pid, birth in initial.items():
             if len(observed) == 32:
@@ -439,6 +480,8 @@ def retire_group(group, token, preexisting=None, *, drain=None):
             observed.append(row)
 
         for sig in (signal.SIGTERM, signal.SIGKILL):
+            if sig == signal.SIGKILL:
+                deadline = time.monotonic() + 2
             phase = 'termination'
             current = inspect()
             if not current:
@@ -488,7 +531,6 @@ def retire_group(group, token, preexisting=None, *, drain=None):
                     failure.update(cleanup_failure(exc, phase, operation,
                                                   pid=pid, birth=birth, ownership=ownership))
                     raise
-            deadline = time.monotonic() + 2
             phase = 'term_wait' if sig == signal.SIGTERM else 'kill_wait'
             while time.monotonic() < deadline and inspect():
                 time.sleep(.05)

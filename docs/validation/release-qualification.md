@@ -989,8 +989,11 @@ Each scenario records existing PID/start-time pairs and starts in a new process
 session. Unchanged pre-existing processes are outside its inherited-token
 ownership. An unreadable process is also outside that ownership only when fresh
 identity checks prove it remains in a session led by a still-live, exact
-prelaunch process; a scenario's descendants cannot join that session. Unknown, vanished or
-reused identities still stop cleanup. Permission denial alone proves nothing.
+prelaunch process; a scenario's descendants cannot join that session. A transient
+environment-read denial may be observed again for the same PID, birth and account
+within the existing cleanup deadline. Only ordinary ownership or exit evidence
+settles it; persistent denial or a changed identity still stops cleanup. Neither
+permission denial nor elapsed time proves that a process is safe to ignore.
 
 Identical source-mode browser journeys have one background owner: extended
 browser checks runs interim replies, draft reload, draft switch, activity feedback
