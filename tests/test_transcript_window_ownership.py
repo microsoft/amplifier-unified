@@ -96,8 +96,8 @@ async def test_changed_owner_during_preparation_never_retains_or_returns_old_pag
 
     async def hold_preparation(function, *args, **kwargs):
         # Hold the completed page before returning it to the owner thread.
-        # Native/cold physical reads still run normally, as does real copying/sizing.
-        if function.__name__ != 'prepare':
+        # One job now owns the physical read and the copying/sizing; both still run.
+        if function.__name__ != 'read_and_prepare':
             return await to_thread(function, *args, **kwargs)
 
         def held():
