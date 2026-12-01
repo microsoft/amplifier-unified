@@ -31,6 +31,98 @@ def snapshot(service, client):
         return service.browser_state()
 
 
+@pytest.mark.parametrize('requested_resume,existing_target,expected', [
+    ('prior', False, 'prior'),
+    ('missing', False, None),
+    (None, False, None),
+    ('prior', True, None),
+])
+async def test_attach_reports_only_an_actual_prior_view_copy(
+        authenticated_client, tmp_path, requested_resume, existing_target, expected):
+    app = await create_app(tmp_path, preload_providers=False, workspace=tmp_path,
+                           runtime=Runtime(), voice=False, background_updates=False)
+    service = app['service']
+    service.clients.attach('prior')
+    with service.clients.bind('prior'):
+        service.clients.draft(None, 'Private prior view')
+    service.clients.records['prior']['questionAttachmentClientId'] = 'private-custodian'
+    if existing_target:
+        service.clients.attach('current')
+    client = await authenticated_client(app)
+    payload = {'clientId': 'current', 'includeState': False}
+    if requested_resume is not None:
+        payload['resumeClientId'] = requested_resume
+    response = await client.post('/api/clients/attach', json=payload)
+    assert response.status == 200, await response.text()
+    result = await response.json()
+    assert result['resumedClientId'] == expected
+    assert result['clientId'] == 'current'
+    assert result['hostInstanceId'] == service.instance_id
+    assert 'private-custodian' not in json.dumps(result)
+    assert 'Private prior view' not in json.dumps(result)
+    assert service.clients.records['current']['view'].get('draft', '') == (
+        'Private prior view' if expected else '')
+    repeated = await client.post('/api/clients/attach', json=payload)
+    assert repeated.status == 200
+    assert (await repeated.json())['resumedClientId'] is None
+
+
+async def test_attach_does_not_report_resume_without_authentication(aiohttp_client, tmp_path):
+    app = await create_app(tmp_path, preload_providers=False, workspace=tmp_path,
+                           runtime=Runtime(), voice=False, background_updates=False)
+    app['service'].clients.attach('prior')
+    client = await aiohttp_client(app)
+    response = await client.post('/api/clients/attach', json={
+        'clientId': 'current', 'resumeClientId': 'prior', 'includeState': False})
+    assert response.status in {401, 403}
+    assert 'resumedClientId' not in await response.text()
+    assert 'current' not in app['service'].clients.records
+
+
+async def test_attach_acknowledges_immediate_predecessor_across_reload_and_host_restart(
+        authenticated_client, tmp_path):
+    home = tmp_path / 'app'
+    app = await create_app(home, preload_providers=False, workspace=tmp_path,
+                           runtime=Runtime(), voice=False, background_updates=False)
+    service = app['service']
+    client = await authenticated_client(app)
+
+    async def attach(transport, identity, resume=None):
+        payload = {'clientId': identity, 'protocolVersion': 1, 'includeState': False}
+        if resume is not None:
+            payload['resumeClientId'] = resume
+        response = await transport.post('/api/clients/attach', json=payload)
+        assert response.status == 200, await response.text()
+        return await response.json()
+
+    assert (await attach(client, 'tab-a'))['resumedClientId'] is None
+    with service.clients.bind('tab-a'):
+        service.clients.draft(None, 'Private draft survives reload')
+    service._save_changes()
+    first = await attach(client, 'tab-b', 'tab-a')
+    assert first['resumedClientId'] == 'tab-a'
+    assert service.clients.records['tab-b']['questionAttachmentClientId'] == 'tab-a'
+    second = await attach(client, 'tab-c', 'tab-b')
+    assert second['resumedClientId'] == 'tab-b'
+    assert service.clients.records['tab-c']['questionAttachmentClientId'] == 'tab-a'
+    assert service.clients.records['tab-a']['drafts'][''] == 'Private draft survives reload'
+    assert all('questionAttachmentClientId' not in result for result in (first, second))
+    assert not service.runtime.sent and not service.runtime.started
+    await client.close()
+
+    restarted = await create_app(home, preload_providers=False, workspace=tmp_path,
+                                 runtime=Runtime(), voice=False, background_updates=False)
+    transport = await authenticated_client(restarted)
+    restored = await attach(transport, 'tab-d', 'tab-c')
+    record = restarted['service'].clients.records['tab-d']
+    assert restored['resumedClientId'] == 'tab-c'
+    assert record['questionAttachmentClientId'] == 'tab-a'
+    assert record['drafts'][''] == 'Private draft survives reload'
+    assert not restarted['service'].runtime.sent and not restarted['service'].runtime.started
+    assert (await attach(transport, 'fresh-tab'))['resumedClientId'] is None
+    assert 'questionAttachmentClientId' not in restarted['service'].clients.records['fresh-tab']
+
+
 @pytest.mark.parametrize('pinned', [False, True])
 async def test_new_web_document_retains_canvas_controls(live, pinned):
     service, first, _ = live

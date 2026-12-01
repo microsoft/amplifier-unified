@@ -46,6 +46,11 @@ remain ways into the same work, with the same essential actions. Neither density
 nor a change of interface changes what a status means or grants more authority.
 Clients express these promises in the form that fits their device.
 
+People can end a response or pause and return to it without losing its place.
+**Cancel**, **Pause** and **Resume** reflect the agent's actual capabilities,
+consistently across clients. [CX3](../../contracts/client-experience.v1.md#the-promises)
+defines those controls and their feedback.
+
 Consumer-level usability is the baseline, including for people who are not
 developers. Routine work and personalization use familiar controls, plain language
 and useful defaults without teaching storage, synchronization or agent internals.
@@ -73,6 +78,10 @@ recovery while the host continues unattended work and preserves its results.
 People can tell whether input is pending, work is running, a connection is lost,
 or a decision is needed. Feedback lives where the person acted and uses motion,
 state and emphasis economically. It never claims completion from mere acceptance.
+After a successful retry, the everyday experience shows the successful result.
+Past diagnostics stay available for investigation without lingering notices or
+requiring cleanup by the person. A current problem gets concise, understandable
+language and a direct next action.
 
 ### 5. Configuration has a place and a time
 People understand which host, workspace or conversation a change affects and

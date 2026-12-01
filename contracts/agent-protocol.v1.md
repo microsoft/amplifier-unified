@@ -84,6 +84,17 @@ evidence does not imply every Agent Instance or multi-tenant promise is qualifie
    Capabilities without a faithful mapping are explicit limitations or negotiated extensions.
    Broken: an admission response is treated as a finished turn. Affected: clients and automation.
 
+   Advertised **Cancel / Pause / Resume** follow
+   [Constellation's execution controls](https://github.com/microsoft/amplifier-constellation/blob/main/contracts/work-continuity.md#execution-controls).
+   The adapter keeps continuation and delegated execution with the instance;
+   callers neither inspect private checkpoints nor resend old input to resume.
+   ACP v1 cancellation ends a turn and session restoration alone does not save
+   an in-flight execution. Expose durable pause only through a faithful optional
+   capability, using existing controls or an advertised extension. Unified's
+   private task/goal schema is not part of that public promise. The
+   [continuation design](../docs/design/agent-continuation.md) records implementation
+   scope and qualification, separately from these obligations.
+
    Optional conditional retirement is distinct from Stop and session closure.
    A host may close an idle attachment only after its exact native owner
    acknowledges that the attached execution has saved and retired, with no

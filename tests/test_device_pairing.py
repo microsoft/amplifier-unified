@@ -77,6 +77,19 @@ async def test_browser_approval_and_scoped_authority(aiohttp_client, tmp_path):
     attached = await client.post('/api/clients/attach', headers=native,
                                 json={'clientId': 'tempo-test', 'kind': 'native', 'protocolVersion': 1})
     assert attached.status == 200
+    assert (await attached.json())['resumedClientId'] is None
+    app['service'].clients.attach('another-device-view', device='another-device')
+    refused = await client.post('/api/clients/attach', headers=native, json={
+        'clientId': 'foreign-resume', 'resumeClientId': 'another-device-view',
+        'kind': 'native', 'protocolVersion': 1, 'includeState': False})
+    assert refused.status == 403
+    assert 'resumedClientId' not in await refused.text()
+    assert 'foreign-resume' not in app['service'].clients.records
+    resumed = await client.post('/api/clients/attach', headers=native, json={
+        'clientId': 'same-device-resume', 'resumeClientId': 'tempo-test',
+        'kind': 'native', 'protocolVersion': 1, 'includeState': False})
+    assert resumed.status == 200
+    assert (await resumed.json())['resumedClientId'] == 'tempo-test'
     assert (await client.get('/api/attention', headers=native)).status in {200, 503}
     assert (await client.get('/api/state', headers=native)).status == 403
     assert (await client.get('/devices', headers=native)).status == 403

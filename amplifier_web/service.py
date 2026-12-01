@@ -56,7 +56,7 @@ def settle_stream(session):
 def command_fingerprint(action, args, origin, client_id, *, caller_session_id=None):
     # One ledger identity for admission and passive receipt retrieval.
     values = [action, args, origin]
-    if client_id is not None and action not in {'conversation.send', 'worker.message'} and not action.startswith('question.') and not (action=='session.create' and args.get('fromDraft')):
+    if client_id is not None and action not in {'conversation.send', 'worker.message'} and (not action.startswith('question.') or action.startswith('question.attachment.')) and not (action=='session.create' and args.get('fromDraft')):
         values.append(client_id)
     # Later-file receipts belong to their conversation even when no browser is
     # attached. This is a stable replay identity, not a fresh permission check.
@@ -233,7 +233,7 @@ ACTION_DEFINITIONS = {
     "history.shared.open": ("Open the same shared conversation without copying its runtime history",schema({"id":string(200),"workspace":string(4000)},["id","workspace"])),
     "history.import": ("Open a persisted or legacy session",schema({"id":string(200)})),
     "history.export": ("Export runtime transcript and metadata",schema({"sessionId":string(200),"format":{"enum":["json","jsonl"]}},["sessionId"])),
-    "history.cleanup": ("Preview or clean old conversation entries",schema({"days":{"type":"integer","minimum":1},"apply":{"type":"boolean"},"purge":{"type":"boolean"}},[])),
+    "history.cleanup": ("Preview old conversation entries with days and purge choices; apply only that client's unchanged reviewed selection using its confirmationToken. A new preview or host restart requires fresh review. Shared CLI transcripts and event files are retained.",schema({"days":{"type":"integer","minimum":1},"apply":{"type":"boolean"},"purge":{"type":"boolean"},"confirmationToken":string(32)},[])),
     "maintenance.backup": ("Back up shared session files, app settings, artifacts and receipts",schema()),
     "maintenance.canonicalizeBundleReferences": ("Preview or repair legacy Work chat IDs to work without replacing bundles or replaying messages", schema({"apply": {"type": "boolean"}})),
     "maintenance.restoreResource": ("Restore missing saved content from an exact hash-matching JSON value without replaying tools",schema({"id":string(64),"value":{"type":"object"}},["id","value"])),
@@ -2174,6 +2174,8 @@ class AppService:
                 resolved = configuration_target(self, args)
                 args["scope"] = resolved["scope"]
         except ValidationError as exc:
+            if action == 'question.attachment.add':
+                raise AppError('Invalid question upload request. Nothing was sent.') from None
             if action.startswith('feedback.excerpt.'):
                 message = 'Choose a smaller excerpt, up to 64 KB. Nothing was sent.' if list(exc.path) == ['text'] else 'Invalid feedback excerpt request. Nothing was sent.'
                 raise AppError(message) from None
@@ -2182,6 +2184,14 @@ class AppService:
             raise AppError(str(exc)) from None
         from .workspace_work_effects import guard as work_effect_guard
         work_effect_guard(self, action, args, origin, caller_session_id)
+        if action.startswith('question.attachment.'):
+            # Guard before receipt replay too. An old upload command cannot
+            # reveal private metadata after closure or to another caller.
+            self.questions.attachment_scope(args, origin)
+            if action == 'question.attachment.add':
+                if command_id is not None and command_id != args['uploadId']:
+                    raise AppError('Use uploadId as the stable command ID.', 409)
+                command_id = args['uploadId']
         recovery_operator = None
         if (action in {'configuration.operation.read', 'configuration.operation.reconcile', 'configuration.operation.resume', 'configuration.operation.cancel'}
                 and origin not in {'ui', 'user'}
@@ -2548,6 +2558,9 @@ class AppService:
             async with self.lock:
                 return {'accepted': True, 'result': self.questions.read(action, args),
                         **({'state': self.browser_state()} if include_state else {})}
+        if action in {'question.attachment.list', 'question.attachment.status'}:
+            async with self.lock:
+                return {'accepted': True, 'result': self.questions.attachment_command(action, args, origin)}
         if action.startswith("coordination."):
             try:
                 return await self.coordination.dispatch(action, args, origin, command_id, include_state, caller_session_id,
@@ -2658,7 +2671,9 @@ class AppService:
                     current=self._session(sid, hydrate=False)
                     if current.get('configurationPending') and current.get('configurationRefresh',{}).get('phase')=='error':
                         raise AppError(current['configurationRefresh']['error'],409)
-        fingerprint = command_fingerprint(action, args, origin, client_id, caller_session_id=caller_session_id)
+        receipt_client = (self.clients.record().get('questionAttachmentClientId', client_id)
+                          if action.startswith('question.attachment.') else client_id)
+        fingerprint = command_fingerprint(action, args, origin, receipt_client, caller_session_id=caller_session_id)
         prepared_workspace = None
         prepared_identity = None
         prepared_draft_id = None
@@ -2847,6 +2862,8 @@ class AppService:
                 raise AppError(str(exc), 409) from None
         pending = []
         async with self.shell.action_lock(self.lock, action, args, command_id), AsyncExitStack() as recovery_boundary:
+            if action.startswith('question.attachment.'):
+                self.questions.attachment_scope(args, origin)
             if action == 'session.select' and 'peerPreview' in args:
                 self.peer_preview.select(args, origin)
                 self.canvas_views.guard_transition(action, args)
@@ -4176,6 +4193,8 @@ class AppService:
                     # cannot lend new authority to this older command.
                     target = self._session(args['sessionId'])
                     values += ({'recovery': self.management.recovery_admission_binding(target)},)
+                elif action == 'history.cleanup':
+                    values += ({'origin': origin, 'callerSessionId': caller_session_id},)
                 pending.append((self.management.command, values))
             elif action == "updates.failureDisposition":
                 if getattr(self.update_manager, '_manual_handoff_commit_unknown', False):
@@ -4419,10 +4438,13 @@ class AppService:
                     receipt['navigationPost'] = copy.deepcopy(message['navigationPost'])
             if action == 'conversation.retry':receipt['result']={'delivery':'sending', 'message':'The saved message is being checked and sent. No additional resend was started.'}
             if diagnostic_result is not None:receipt['result']=diagnostic_result
+            if action == 'question.attachment.add':
+                receipt['questionUpload'] = {**{key: args[key] for key in ('sessionId', 'questionId', 'contentRevision')},
+                                             'clientId': receipt_client}
             if action in {'configuration.operation.reconcile', 'configuration.operation.resume', 'configuration.operation.cancel'}:
                 receipt['configurationRecovery'] = {'action': action, 'sessionId': args['sessionId'],
                     'operationId': args['operationId'], 'expectedRevision': args['expectedRevision']}
-            if action in {"locations.create", "notifications.save"} or action.startswith("providers.") or action.startswith("smartTools.") and action != "smartTools.context" or action.startswith('permissions.') and args.get('scope') == 'session':
+            if action in {"locations.create", "notifications.save", "history.cleanup"} or action.startswith("providers.") or action.startswith("smartTools.") and action != "smartTools.context" or action.startswith('permissions.') and args.get('scope') == 'session':
                 receipt["operationId"] = command_id
             if action in {"feedback.submit", "feedback.get", "feedback.comment", "feedback.reconcile", "feedback.update", "feedback.close", "feedback.reopen",
                           "feedback.attachments.review", "feedback.attachments.add", "feedback.attachments.reconcile"}:

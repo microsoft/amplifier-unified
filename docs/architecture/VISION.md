@@ -95,6 +95,11 @@ own memory/context strategy; the platform does not require a copied transcript o
 private context for every relationship. Leaving a view does not cancel accepted
 work. A workspace container does not become another orchestrator or history owner.
 
+An agent owns how its accepted work continues, including its delegated work.
+Experiences and maintenance use its supported controls without depending on its
+private execution strategy. That independence lets agents evolve and move
+between Constellation experiences.
+
 ### 7. Small updates perform small work
 A change visits its resource, dependencies and subscribers. It does not copy,
 serialize or hash unrelated historical state. Slow subscribers have bounded
@@ -123,6 +128,11 @@ Clients distinguish local intent, confirmed shared state and unknown outcomes.
 Reconnect restores state through upstream rules and never assumes tool work is
 safe to repeat. Old sessions remain native-resumable when qualified, otherwise
 inspectable with a clear limitation. Saved configuration is not mounted behavior.
+
+Recovery starts from current valid state. People can move forward without
+repairing obsolete attempts; only work that depends on an unresolved outcome
+waits for it. [Work continuity](https://github.com/microsoft/amplifier-constellation/blob/main/contracts/work-continuity.md)
+defines that boundary.
 
 Update health has one current authority: the update owner's operation, desired
 sources and verified active installation. Historical failed attempts remain
@@ -182,6 +192,11 @@ The [workspace context contract](../workspaces/contracts/context.v1.md) applies
 this principle to provenance, freshness, personal memory and validation.
 
 ## What this deliberately resists
+
+Every mechanism must earn its place through a user outcome. Prefer fewer states
+and independent decisions, including within necessary mechanisms. Useful
+automations make frequent work easier while leaving agents free to choose other
+supported approaches. Retire the workarounds their replacements make unnecessary.
 
 - A global application snapshot as the default read, update or persistence unit.
 - Loading dormant agents to fill a sidebar or make a session selectable.

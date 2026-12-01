@@ -24,6 +24,96 @@ def current_plan():
     return runner.load_plan(ROOT, ROOT / 'tests/web/browser-checks.json')[0]
 
 
+def accessible_ux_owners():
+    """Exact additive owners; retirement is recorded in the client, not passed."""
+    names = (
+        'entry65-safe-entry shell-refresh-recovery v5-extension-contracts '
+        'navigation-workspace-remainders workspace-navigation-focus workspace-create-validation '
+        'question-answer-focus computer-picker-focus new-draft-focus canvas-file-focus '
+        'check-delivery-focus advanced-read-focus output-read-focus entry-recovery pdf-page-focus '
+        'settings-reverse-tab settings-depth model-options-depth computers-scope computers-controls '
+        'u03-u08-settings u04-diagnostics u05-storage u06-capacity i01-destructive-unknown-negative '
+        'i07-crossfield-retained-pair u07-advanced u08-everyday work-ux-components work-ux-visible-entry'
+    ).split()
+    scripts = {'entry65-safe-entry': 'entry65', 'v5-extension-contracts': 'v5-extension-contract',
+               'computer-picker-focus': 'computer-panel-focus', 'computers-scope': 'ui-use-scope',
+               'computers-controls': 'ui-use-controls',
+               'i01-destructive-unknown-negative': 'i01-destructive-unknown',
+               'i07-crossfield-retained-pair': 'u06-capacity',
+               'work-ux-components': 'work-ux', 'work-ux-visible-entry': 'work-entry'}
+    build = {'workspace-navigation-focus', 'workspace-create-validation', 'question-answer-focus',
+             'new-draft-focus', 'canvas-file-focus', 'check-delivery-focus', 'settings-reverse-tab'}
+    result = [{'id': 'question-answer-host', 'command': ['node', 'tests/web/question-answer-host-browser.mjs'],
+               'env': {'AMPLIFIER_TEST_PYTHON': '{root}/.venv/bin/python',
+                       'AMPLIFIER_TEST_ARTIFACTS': '{root}/output/browser-checks/question-answer-host'}},
+              {'id': 'external-question-text-host',
+               'command': ['node', 'tests/web/question-answer-host-browser.mjs', '--external-text'],
+               'env': {'AMPLIFIER_TEST_PYTHON': '{root}/.venv/bin/python',
+                       'AMPLIFIER_TEST_ARTIFACTS': '{root}/output/browser-checks/external-question-text-host'}}]
+    for name in names:
+        env = {'entry65-safe-entry': 'ENTRY65_OUTPUT', 'u07-advanced': 'U07_BROWSER_OUTPUT'}.get(
+            name, 'AMPLIFIER_TEST_ARTIFACTS')
+        row = {'id': name, 'command': ['node', f'tests/{scripts.get(name, name)}-browser.mjs'],
+               'env': {env: '{root}/output/browser-checks/' + name}, 'cwd': '.build/web-client'}
+        if name in build:
+            row['command'].append('--build')
+        if name == 'i07-crossfield-retained-pair':
+            row['env']['U06_BROWSER_CASE'] = 'U06.DOM.execution-crossfield'
+        result.append(row)
+    return result
+
+
+def accessible_ux_browser_additions(rows, readiness_scripts=()):
+    expected = accessible_ux_owners()
+    identities = {row['id'] for row in expected}
+    scripts = {Path(row['command'][1]).name for row in expected}
+    owners = [row for row in rows if row['id'] in identities
+              or any(Path(part).name in scripts for part in row['command'])]
+    assert sorted(owners, key=lambda row: row['id']) == sorted(expected, key=lambda row: row['id']), (
+        'accessible-ux: expected exact independent client and host owners')
+    assert not any(Path(part).name in scripts for part in readiness_scripts), (
+        'accessible-ux: duplicate readiness owner')
+    assert not {'computer-panel-focus', 'ui-use-scope'} & {row['id'] for row in rows}, (
+        'accessible-ux: retired controller journeys are not current coverage')
+    return identities
+
+
+def test_accessible_ux_composition_preserves_every_prior_owner():
+    host = json.loads((ROOT / 'tests/web/browser-checks.json').read_text())
+    plan = current_plan()
+    additions = accessible_ux_browser_additions(plan['scenarios'])
+    assert len(additions) == 32 and len(plan['scenarios']) == 215
+    assert host['scenarioOrder'][-32:] == [row['id'] for row in accessible_ux_owners()]
+    previous = [row['id'] for row in plan['scenarios'] if row['id'] not in additions]
+    assert len(previous) == 183
+    assert hashlib.sha256(json.dumps(previous).encode()).hexdigest() == (
+        '289d5ad07022c0cc177fa29d9a17de61864f6f8cbccd439abb0800935d4ab701')
+    assert not additions & {row['id'] for row in coverage_plan()['scenarios']}
+
+
+@pytest.mark.parametrize('identity', [row['id'] for row in accessible_ux_owners()])
+@pytest.mark.parametrize('fault', ['missing', 'duplicate', 'command', 'cwd', 'environment', 'readiness'])
+def test_accessible_ux_rejects_mutated_owner_before_historical_exclusion(identity, fault):
+    rows = accessible_ux_owners()
+    assert len(accessible_ux_browser_additions(rows)) == 32
+    owner = next(row for row in rows if row['id'] == identity)
+    readiness = ()
+    if fault == 'missing':
+        rows.remove(owner)
+    elif fault == 'duplicate':
+        rows.append({**owner, 'id': 'duplicate'})
+    elif fault == 'command':
+        owner['command'].append('--skip')
+    elif fault == 'cwd':
+        owner['cwd'] = 'wrong-owner'
+    elif fault == 'environment':
+        owner['env']['UNEXPECTED'] = '1'
+    else:
+        readiness = (owner['command'][1],)
+    with pytest.raises(AssertionError, match='accessible-ux'):
+        accessible_ux_browser_additions(rows, readiness)
+
+
 def before_control_retirement(order):
     """Compare frozen order hashes allowing only the retired host-owned check."""
     assert 'desktop-readiness' not in order
@@ -109,7 +199,8 @@ def test_suggestion_readiness_keeps_all_prior_registry_rows_and_order():
     assert suggestion_readiness_browser_addition(plan['scenarios']) == {'suggestion-readiness'}
     assert [row['id'] for row in plan['scenarios']] == host['scenarioOrder']
     assert [name for name in host['scenarioOrder']
-            if name not in queued_messages_browser_addition(plan['scenarios'])][-3:] == [
+            if name not in queued_messages_browser_addition(plan['scenarios'])
+            | accessible_ux_browser_additions(plan['scenarios'])][-3:] == [
         'transcript-suggestion-mounted', 'transcript-suggestion-boot', 'suggestion-readiness']
     assert 'suggestion-readiness' not in {row['id'] for row in coverage_plan()['scenarios']}
 
@@ -1209,11 +1300,15 @@ def test_linked_instances_has_one_client_owner_and_preserves_prior_order():
     index = host['scenarioOrder'].index('linked-instances')
     assert host['scenarioOrder'][index - 1:index + 2] == [
         'device-pairing', 'linked-instances', 'standard-ux-keyboard-reflow']
-    previous = [name for name in host['scenarioOrder'] if name not in {'linked-instances', 'session-health-retry-preparation', 'peer-rollup'} | suggestion_readiness_browser_addition(plan['scenarios']) | queued_messages_browser_addition(plan['scenarios'])]
+    additions = (suggestion_readiness_browser_addition(plan['scenarios'])
+                 | queued_messages_browser_addition(plan['scenarios'])
+                 | accessible_ux_browser_additions(plan['scenarios']))
+    previous = [name for name in host['scenarioOrder']
+                if name not in {'linked-instances', 'session-health-retry-preparation', 'peer-rollup'} | additions]
     assert len(previous) == len(set(previous)) == 178
     assert hashlib.sha256(json.dumps(before_control_retirement(previous)).encode()).hexdigest() == (
         '162ea1e700375b94b7ef9123f738c5475451f8e93374b9d660dd2a425d1ad9c8')
-    assert len(plan['scenarios']) == len({row['id'] for row in plan['scenarios']}) == 181 + len(suggestion_readiness_browser_addition(plan['scenarios'])) + len(queued_messages_browser_addition(plan['scenarios']))
+    assert len(plan['scenarios']) == len({row['id'] for row in plan['scenarios']}) == 181 + len(additions)
     assert 'linked-instances' not in {row['id'] for row in coverage_plan()['scenarios']}
     assert proof['registrySha256'] == {'unified': runner.digest(host_path),
                                       'client': runner.digest(client_path)}
@@ -1307,7 +1402,8 @@ def browser_additions_after_update_configuration_hold(rows, readiness_scripts=()
             | transcript_suggestion_browser_addition(rows, readiness_scripts)
             | linked_instances_browser_addition(rows, readiness_scripts)
             | suggestion_readiness_browser_addition(rows, readiness_scripts)
-            | queued_messages_browser_addition(rows, readiness_scripts))
+            | queued_messages_browser_addition(rows, readiness_scripts)
+            | accessible_ux_browser_additions(rows, readiness_scripts))
 
 
 def grouped_work_browser_addition(rows, readiness_scripts=()):
@@ -1661,7 +1757,9 @@ def test_transcript_suggestion_is_composed_once_without_reordering_prior_owners(
     names = TRANSCRIPT_SUGGESTION_BROWSER_IDS
     assert transcript_suggestion_browser_addition(plan['scenarios']) == set(names)
     assert [name for name in host['scenarioOrder']
-            if name not in suggestion_readiness_browser_addition(plan['scenarios']) | queued_messages_browser_addition(plan['scenarios'])][-2:] == list(names)
+            if name not in suggestion_readiness_browser_addition(plan['scenarios'])
+            | queued_messages_browser_addition(plan['scenarios'])
+            | accessible_ux_browser_additions(plan['scenarios'])][-2:] == list(names)
     client_path = source_test('tests/transcript-suggestion-boot-browser.mjs').with_name('browser-checks.json')
     client = json.loads(client_path.read_text())
     for name in names:
@@ -1719,7 +1817,7 @@ def test_shared_room_is_composed_once_from_selected_client_owner():
     changelog_ids = changelog_days_browser_addition(plan['scenarios'])
     activity_ids = retained_activity_browser_addition(plan['scenarios'])
     suggestion_ids = transcript_suggestion_browser_addition(plan['scenarios'])
-    preceding_order = [identity for identity in host['scenarioOrder'] if identity not in pass2_ids | changelog_ids | activity_ids | suggestion_ids | suggestion_readiness_browser_addition(plan['scenarios']) | queued_messages_browser_addition(plan['scenarios']) | {'external-approval', 'attachment-preview'}]
+    preceding_order = [identity for identity in host['scenarioOrder'] if identity not in pass2_ids | changelog_ids | activity_ids | suggestion_ids | suggestion_readiness_browser_addition(plan['scenarios']) | queued_messages_browser_addition(plan['scenarios']) | accessible_ux_browser_additions(plan['scenarios']) | {'external-approval', 'attachment-preview'}]
     assert preceding_order[-2:] == ['external-multiparty', name]
     assert shared_room_browser_addition(plan['scenarios']) == {name}
     assert [row['id'] for row in plan['scenarios']] == host['scenarioOrder']
@@ -4099,6 +4197,46 @@ def test_split_registry_initialization_preserves_order_and_binds_both_sources(tm
     assert not (tmp_path / '.build').exists(), 'Reading initial coverage must not prepare or execute the client'
 
 
+def test_two_bounded_registries_compose_without_reducing_coverage():
+    host_rows = [scenario(f'host-{index}', 'pass') for index in range(runner.OWNER_SCENARIO_LIMIT)]
+    client_rows = [scenario(f'client-{index}', 'pass') for index in range(runner.OWNER_SCENARIO_LIMIT)]
+    order = [row['id'] for row in host_rows + client_rows]
+    host = {'schemaVersion': 1, 'scenarios': host_rows, 'scenarioOrder': order}
+    client = {'schemaVersion': 1, 'scenarios': client_rows}
+    plan = runner.compose_browser_plan(host, client)
+    assert [row['id'] for row in runner.validate_plan(plan)] == order
+    report = runner.initial_report(plan, {})
+    assert len(report['scenarios']) == runner.ASSEMBLED_SCENARIO_LIMIT
+    assert all(row['status'] == 'unrun' for row in report['scenarios'])
+    assert not report['passed'] and not report['complete']
+
+
+@pytest.mark.parametrize('fault', ['host-over-limit', 'client-over-limit', 'assembled-over-limit',
+                                  'missing', 'duplicate', 'not-a-list'])
+def test_assembled_inventory_keeps_owner_bounds_and_exact_membership(fault):
+    host_rows = [scenario(f'host-{index}', 'pass') for index in range(146)]
+    client_rows = [scenario(f'client-{index}', 'pass') for index in range(66)]
+    host = {'schemaVersion': 1, 'scenarios': host_rows,
+            'scenarioOrder': [row['id'] for row in host_rows + client_rows]}
+    client = {'schemaVersion': 1, 'scenarios': client_rows}
+    if fault == 'host-over-limit':
+        host['scenarios'] = [scenario(f'host-{index}', 'pass') for index in range(201)]
+    elif fault == 'client-over-limit':
+        client['scenarios'] = [scenario(f'client-{index}', 'pass') for index in range(201)]
+    elif fault == 'missing':
+        host['scenarioOrder'].pop()
+    elif fault == 'duplicate':
+        client['scenarios'][-1] = host_rows[0]
+    elif fault == 'not-a-list':
+        host['scenarios'] = {}
+    with pytest.raises(ValueError):
+        if fault == 'assembled-over-limit':
+            runner.validate_plan({'schemaVersion': 1, 'scenarios': [
+                scenario(f'case-{index}', 'pass') for index in range(runner.ASSEMBLED_SCENARIO_LIMIT + 1)]})
+        else:
+            runner.compose_browser_plan(host, client)
+
+
 @pytest.mark.parametrize('fault', ['missing-client', 'duplicate-id', 'missing-order-id',
                                   'extra-order-id', 'unknown-order-id', 'duplicate-order-id', 'stale-prepared'])
 def test_split_registry_never_falls_back_or_loses_coverage(tmp_path, fault):
@@ -4200,7 +4338,8 @@ def test_current_composed_registry_owns_every_executable_and_both_mixed_suites()
     assert sum(row.get('cwd') == '.build/web-client' for row in preceding) == 14
     suggestion_ids = transcript_suggestion_browser_addition(plan['scenarios'])
     linked_ids = linked_instances_browser_addition(plan['scenarios'])
-    assert sum(row.get('cwd') == '.build/web-client' for row in plan['scenarios']) == 17 + len(preview_ids) + len(appearance_ids) + len(responsive_ids) + len(notices_ids) + len(shared_room_ids) + len(repair_ids) + len(layout_ids) + len(pass2_ids) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(suggestion_ids) + len(linked_ids) + len(queued_messages_browser_addition(plan['scenarios']))
+    ux_client_ids = accessible_ux_browser_additions(plan['scenarios']) - {'question-answer-host', 'external-question-text-host'}
+    assert sum(row.get('cwd') == '.build/web-client' for row in plan['scenarios']) == 17 + len(preview_ids) + len(appearance_ids) + len(responsive_ids) + len(notices_ids) + len(shared_room_ids) + len(repair_ids) + len(layout_ids) + len(pass2_ids) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(suggestion_ids) + len(linked_ids) + len(queued_messages_browser_addition(plan['scenarios'])) + len(ux_client_ids)
     client_path = source_test('tests/input-status-browser.mjs').with_name('browser-checks.json')
     assert proof['registrySha256'] == {'unified': runner.digest(host_path), 'client': runner.digest(client_path)}
     assert proof['clientSelectionSha256'] == runner.digest(ROOT / 'components/web-client.source.json')
@@ -4438,7 +4577,8 @@ def test_layout_pass2_assembly_retains_prior_order_and_binds_all_four_selected_o
     suggestion_ids = transcript_suggestion_browser_addition(plan['scenarios'])
     linked_ids = linked_instances_browser_addition(plan['scenarios'])
     queued_ids = queued_messages_browser_addition(plan['scenarios'])
-    preceding_client_ids = [row['id'] for row in client['scenarios'] if row['id'] not in identities | changelog_ids | activity_ids | context_ids | suggestion_ids | linked_ids | queued_ids | {'attachment-preview'}]
+    ux_ids = accessible_ux_browser_additions(plan['scenarios']) - {'question-answer-host', 'external-question-text-host'}
+    preceding_client_ids = [row['id'] for row in client['scenarios'] if row['id'] not in identities | changelog_ids | activity_ids | context_ids | suggestion_ids | linked_ids | queued_ids | ux_ids | {'attachment-preview'}]
     assert preceding_client_ids == [
         'shared-controls', 'composer-return-mounted', 'composer-return', 'conversation-error',
         'installation-repair', 'shared-room', 'shared-notices-motion', 'input-status',
@@ -4449,7 +4589,7 @@ def test_layout_pass2_assembly_retains_prior_order_and_binds_all_four_selected_o
         'history-refresh', 'appearance-lifecycle',
     ]
     assert len(preceding_client_ids) == 25
-    assert len(client['scenarios']) == 26 + len(identities) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(suggestion_ids) + len(linked_ids) + len(queued_ids)
+    assert len(client['scenarios']) == 26 + len(identities) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(suggestion_ids) + len(linked_ids) + len(queued_ids) + len(ux_ids)
     # Accepted f544781 host order includes worktree-move after assignment-adoption.
     # The other three guarded owners are additive to these exact 165 identities.
     new_ids = identities - {'worktree-move'}

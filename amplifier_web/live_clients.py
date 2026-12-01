@@ -62,12 +62,19 @@ def setup_routes(app, streams):
             raise AppError("Unsupported client protocol version.", 409)
         identity = payload.get("clientId")
         async with service.lock:
+            resume = payload.get("resumeClientId")
+            new_identity = isinstance(identity, str) and identity not in service.clients.records
+            previous = service.clients.records.get(resume) if isinstance(resume, str) else None
             service.clients.attach(identity, payload.get("resumeClientId"), payload.get("kind", "web"),
                                    device=request.get("companion_device"))
             service._save_changes()
             with service.clients.bind(identity):
                 from .client_observations import discovery
                 return web.json_response({"clientId": identity, "protocolVersion": 1,
+                    # A requested ID is not proof that a prior view existed.
+                    # Report only a copy made by this successful locked attach,
+                    # never the private question-attachment custodian.
+                    "resumedClientId": resume if new_identity and previous else None,
                     "hostInstanceId": service.instance_id, "reconnect": "snapshot",
                     **({"historyScope": request["history_scope"]} if request.get("history_scope") else {}),
                     **discovery(service),
