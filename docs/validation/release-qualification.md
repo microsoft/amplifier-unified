@@ -240,6 +240,11 @@ The [unchanged-source retry](https://github.com/microsoft/amplifier-unified/acti
 reuses the original application and host package; the first failed run and the
 diagnosis interval remain part of the delivery clock. Neither overlap nor reused
 device evidence is counted as a shorter successful build.
+The retry passed in **11m21s**, with stable Defender definitions. Its single owner
+acquired only the **291,540-byte** new Setup artifact and reused the original host
+and application inputs: canonical assembly took **20.098s**, and the verified
+publisher handoff was ready **41.179s** after the run ended. These timings exclude
+the earlier failed attempt, which remains recorded above.
 
 For the [0.138.9 Windows original](https://github.com/microsoft/amplifier-unified/actions/runs/46573465053),
 the same owner acquired the artifacts and completed canonical assembly in
