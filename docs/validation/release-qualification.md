@@ -165,6 +165,21 @@ so these are package-path measurements, not completed installer delivery. Keep
 that failure and the remaining installation work explicit while reducing handoff
 delays.
 
+The corrected [Setup-only producer](https://github.com/microsoft/amplifier-unified/actions/runs/46548770990)
+took **10m45s** from creation to terminal success. One owner acquired and
+canonically assembled its output in **16.76s**, including **1.95s** for the new
+artifact download, reusing the unchanged original 0.138.6 runtime. Total time
+from producer creation to the distribution being ready was **12m07.98s**.
+These measurements cover a Setup correction and handoff; the runtime was not
+rebuilt, so they do not establish a comparable native-build speedup.
+
+The producer remains the main bottleneck. Its native checks took **288.909s**,
+including **209.867s** to extract the original runtime alone. Another **82.98s**
+elapsed after producer completion, including acquisition and assembly, leaving
+observation and orchestration overhead to reduce. Actual installation acceptance
+was still pending at this handoff; the extraction checks did not run Setup's UI
+or qualify an installation.
+
 ## Version choice and release notes
 
 The release owner chooses the version from the combined changes since the last
