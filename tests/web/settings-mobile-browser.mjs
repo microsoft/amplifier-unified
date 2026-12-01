@@ -4,6 +4,7 @@ import {settingsToolObservations} from './settings-tool-observations.mjs';
 import {settingsSections} from '../../.build/web-client/src/settings-navigation.js';
 import {createSettingsReloadObservation} from './settings-reload-observation.mjs';
 import {spawn} from 'node:child_process';
+import {once} from 'node:events';
 import {mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -143,4 +144,6 @@ try{
  await expect(page.getByRole('searchbox',{name:'Filter loaded modules',exact:true})).toBeVisible();await expect(page.getByRole('checkbox',{name:'Enable context-simple',exact:true})).toBeChecked();await expect(page.getByRole('checkbox',{name:'Enable context-simple',exact:true})).toBeDisabled();await page.screenshot({path:join(evidence,'settings-mobile-modules.png')});
  assert.deepEqual(errors,[]);console.log('Mobile Settings: index, browser Back/Forward, private drafts, nested routing, footer actions, ordering, catalog selection and all destinations at 5 widths passed.');
 }catch(error){if(reloadObservation)try{await reloadObservation.save(error)}catch{console.error('[settings-reload:evidence-write-failed]')}if(page)await page.screenshot({path:join(evidence,'settings-mobile-failure.png')});throw error;}
-finally{reloadObservation?.dispose();await browser?.close();fixture.kill('SIGTERM');}
+// Wait until the fixture has ended. A failed step ends Node as soon as this block
+// is done, and a fixture that is still stopping is then left for the runner to stop.
+finally{reloadObservation?.dispose();try{await browser?.close()}finally{if(fixture.exitCode===null&&fixture.signalCode===null){const ended=once(fixture,'exit');fixture.kill('SIGTERM');const timer=setTimeout(()=>fixture.kill('SIGKILL'),5000);try{await ended}finally{clearTimeout(timer)}}}}
