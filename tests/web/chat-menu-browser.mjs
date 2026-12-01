@@ -67,6 +67,19 @@ try{
 
  const action=(name,args={})=>page.evaluate(([name,args])=>window.amplifier.dispatch(name,args),[name,args]);
  const calls=[];page.on('request',request=>{if(request.url().includes('/api/actions')){try{calls.push(request.postDataJSON())}catch{}}});
+ // Actions that the page itself starts, for example the bundle choices that a
+ // chat panel loads when it opens. Each receipt names the state it produced.
+ const unanswered=new Set();let answeredRevision=0;
+ page.on('request',request=>{if(request.method()==='POST'&&new URL(request.url()).pathname==='/api/actions')unanswered.add(request)});
+ page.on('requestfailed',request=>unanswered.delete(request));
+ page.on('response',response=>{
+  const request=response.request();if(!unanswered.has(request))return;
+  response.json().then(receipt=>{answeredRevision=Math.max(answeredRevision,receipt.stateRevision||0)},()=>{}).finally(()=>unanswered.delete(request));
+ });
+ const settled=async()=>{
+  await expect.poll(()=>unanswered.size).toBe(0);
+  await page.waitForFunction(revision=>window.amplifier.getState().revision>=revision&&!document.querySelector('.a-management-status'),answeredRevision);
+ };
  const openChat=async label=>{await page.getByRole('button',{name:'Chat',exact:true}).click();await page.getByRole('group',{name:'Chat',exact:true}).getByRole('button',{name:label,exact:true}).click()};
  const close=async()=>{await page.getByRole('button',{name:'Close panel',exact:true}).click();await expect(page.getByRole('dialog')).toHaveCount(0)};
  await expect(page.getByRole('button',{name:'Chat controls',exact:true})).toHaveCount(0);
@@ -113,7 +126,7 @@ try{
  await page.getByRole('button',{name:'Diagnostic recording settings',exact:true}).click();
  await expect(page.getByRole('heading',{name:'App diagnostic capture',exact:true})).toBeVisible();await close();
  await openChat('Advanced');
- const groups=['Work & automation','Model & tools','Context & recovery','Computer access'];
+ const groups=['Work & automation','Model & tools','Context & recovery','Screen sharing'];
  for(const name of groups){
   await page.getByRole('navigation',{name:'Advanced chat options'}).getByRole('button',{name:new RegExp('^'+name.replace('&','&'))}).click();
   await expect(page.locator('#panel-title')).toHaveText(name);
@@ -130,7 +143,12 @@ try{
  await close();
  // Existing agent navigation must still reveal the requested computer section.
  await action('view.update',{patch:{panel:'runtime',runtimeDraft:{section:'screen-source'}}});
- await expect(page.locator('[data-runtime-section="screen-source"]')).toBeVisible();await close();
+ await expect(page.locator('[data-runtime-section="screen-source"]')).toBeVisible();
+ // This panel also loads the chat's bundle choices when it opens. While a load
+ // runs, a status line changes the height of the centered dialog, and Close
+ // moves under the pointer. Wait until the page's own actions are answered
+ // and their state is shown before pointing at Close.
+ await settled();await close();
  await page.getByRole('button',{name:'Open canvas',exact:true}).click();
  await expect(page.locator('.a-canvas-delivery summary').filter({hasText:'Outputs & review'})).toBeVisible();
  await expect(page.locator('.a-canvas-delivery summary').filter({hasText:/^Publishing$/})).toBeVisible();
