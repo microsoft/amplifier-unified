@@ -243,8 +243,8 @@ wheels outside the checkout. Candidate failure still retains the running host.
 
 An installation older than 0.137.5 updates to 0.137.5 first. Every updater
 before 0.137.5 finds its update through GitHub's "latest" marker, and so does
-`amplifier-unified reset`. The marker stays on v0.137.5 while platforms are
-delivered independently. An updater from 0.137.5 on reads the bridge's catalogue
+the `reset` command of those versions. The marker stays on v0.137.5 while
+platforms are delivered independently. An updater from 0.137.5 on reads the bridge's catalogue
 and goes to the newest release for its installation. So the oldest updater that
 adopts a new release is the one of 0.137.5.
 
