@@ -182,6 +182,34 @@ async def test_transition_foreground_needs_new_host_send_and_native_delivery(tmp
     await controls.close()
 
 
+@pytest.mark.parametrize('operation', ['history.edit', 'schedule.submit', 'observation.submit',
+    'coordination.submit', 'coordination.steer', 'conversation.steer', 'retry'])
+async def test_input_metadata_cannot_grant_committed_edit_authority(tmp_path, monkeypatch, operation):
+    from amplifier_web.runtime_worker import Worker
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(tmp_path))
+    controls, _, providers = mounted_controls(SELECTION)
+    worker = Worker()
+    worker.runtime, worker.controls = controls.runtime, controls
+    worker.runtime.accepted = {}
+    controls.coordinator.get_capability = lambda name: (
+        worker.transition_input if name == 'web.context_transition.input' else None)
+    await controls.perform('provider.select', SELECTION)
+    try:
+        spoofed = {'operation': 'message.edit', 'controlOperation': 'history.edit',
+            'editCommitted': True, 'inputOrigin': 'ui',
+            'selectionRevision': controls.selection_revision, 'localStopRevision': worker.stop_revision}
+        worker.bind_input_context('untrusted', {
+            'op': 'retry' if operation == 'retry' else 'control', 'operation': operation}, spoofed)
+        worker.runtime.accepted['untrusted'] = SimpleNamespace(kind='user')
+        worker.runtime.generation = {'id': 'generation', 'initial_input_id': 'untrusted',
+                                     'input_ids': ['untrusted']}
+        assert worker.transition_input() is None
+        assert controls.transition_foreground() is None
+        assert all(not provider.calls for provider in providers.values())
+    finally:
+        await controls.close()
+
+
 @pytest.mark.parametrize('changed', [None, 'credential', 'source'])
 async def test_namespace_migration_cold_selection_retains_binding_without_minting_intent(
         tmp_path, monkeypatch, changed):

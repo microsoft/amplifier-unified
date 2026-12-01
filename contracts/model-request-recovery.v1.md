@@ -252,6 +252,13 @@ history size. Saving requires no extra confirmation. Hints grant no authority.
 On a genuinely admitted foreground turn the same preparation path applies to
 an already active or newly started worker. Opening the chat, steering and
 automatic job or scheduled continuation do not create a fresh recovery grant.
+Saving and resubmitting an edited human message also admits a new foreground
+turn. Only after the canonical history revision commits may its exact new input
+use the already saved, verified model choice for transition preparation. The
+worker binds that human edit to its original operation, selection revision and
+Stop boundary; the actual delivered generation must still match. Merely opening
+an editor, changing history through another control, or observing an interrupted
+edit grants no transition and never resubmits the earlier input.
 Identity includes the mounted connection, model and applicable options. The
 target provider can locally qualify a complete native checkpoint for reuse.
 The standalone OpenAI Responses window stays intact across qualified Astra
@@ -434,8 +441,9 @@ rule does not claim portable transfer of the recovery journal or its paid ledger
 Historical explicit-recovery dispositions are not fresh recovery commands, and
 must not skip a separate model-transition check. An effect-free failed or refused
 generic recovery may coexist with an eligible new transition. A new ordinary
-human Send with an explicitly chosen different model may also supersede an
-recognized manual recovery in a failed, refused or unknown terminal state when
+human Send, including a committed human edit-and-resubmit, with an explicitly
+chosen different model may also supersede a recognized manual recovery in a
+failed, refused or unknown terminal state when
 its accepted source checkpoint and the earlier attempt's canonical source prefix
 still validate, and it has no candidate or installation receipt. The new transition durably
 binds that decision to the exact retained attempt, source, selected connection,
