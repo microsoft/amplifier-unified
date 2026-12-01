@@ -86,6 +86,9 @@ async def mount(home, provider, effect, *, authority=None, binding=BINDING):
     if previous:
         await context.set_messages(previous[0])
     coordinator.register_capability('live.runtime', runtime)
+    from amplifier_web.runtime_worker import Worker
+    worker = Worker()
+    worker.session, worker.runtime, worker.shared_handle = session, runtime, authority
 
     async def checkpoint(status):
         authority.check()
@@ -94,11 +97,11 @@ async def mount(home, provider, effect, *, authority=None, binding=BINDING):
 
     owner = saved.Suspension(home, session, runtime, binding=binding,
         interruption_revision=lambda: authority.stopped, check_writer=authority.check,
-        checkpoint=checkpoint).install()
+        checkpoint=checkpoint, quiescent=worker.idle).install()
     task = asyncio.create_task(session.execute(''))
     await runtime.wait_for(lambda e: e['type'] == 'session.ready', 3)
     return SimpleNamespace(session=session, runtime=runtime, owner=owner, task=task,
-                           store=store, authority=authority)
+                           store=store, authority=authority, worker=worker)
 
 
 async def close(state):
@@ -106,6 +109,100 @@ async def close(state):
         state.task.cancel()
     await asyncio.gather(state.task, return_exceptions=True)
     await state.session.cleanup()
+
+
+async def test_no_record_pause_refusal_then_native_quiescence_needs_no_completion_record(tmp_path):
+    provider, effect = Provider(), Effect()
+    state = await mount(tmp_path, provider, effect)
+    try:
+        assert state.owner.status()['canPause'] is False
+        assert state.owner.status()['quiescent'] is True
+        with pytest.raises(ValueError, match='does not support native suspension'):
+            await state.owner.request('between-generations', resume_after_handoff=True)
+        assert saved.read(tmp_path, state.runtime.session_id) is None
+        await state.runtime.submit(Input('user', 'ordinary work', id='ordinary-input'))
+        await provider.request()
+        assert state.owner.status()['canPause'] is True
+        assert state.owner.status()['quiescent'] is False
+        sequence = state.runtime.sequence
+        await provider.reply('finished naturally')
+        await state.runtime.wait_for(lambda event: event['type'] == 'session.idle'
+                                     and event['sequence'] > sequence, 3)
+        state.owner.finish('completed')
+        assert state.owner.status()['quiescent'] is True
+        assert state.owner.status()['canPause'] is False
+        assert saved.read(tmp_path, state.runtime.session_id) is None
+        assert not effect.calls and provider.requests.empty()
+    finally:
+        await close(state)
+
+
+@pytest.mark.parametrize('pending', ['input', 'child', 'approval', 'operation', 'writer'])
+async def test_no_record_status_uses_existing_native_work_and_writer_guards(tmp_path, pending, monkeypatch):
+    state = await mount(tmp_path, Provider(), Effect())
+    try:
+        if pending == 'input':
+            state.runtime.queued_inputs += 1
+        elif pending == 'child':
+            state.session.coordinator.register_capability('live.children',
+                SimpleNamespace(rows={'child': {'status': 'idle'}}))
+        elif pending == 'approval':
+            state.worker.approvals['approval'] = object()
+        elif pending == 'operation':
+            state.worker.operation_ids.add('operation')
+        else:
+            state.authority.held = False
+        if pending == 'writer':
+            with pytest.raises(RuntimeError, match='Writer changed'):
+                state.owner.status()
+        else:
+            def unexpected_read(*args):
+                raise AssertionError('Busy native status must not read saved history or control state')
+            with monkeypatch.context() as patch:
+                patch.setattr(saved, 'read', unexpected_read)
+                assert state.owner.status()['quiescent'] is False
+        assert saved.read(tmp_path, state.runtime.session_id) is None
+    finally:
+        await close(state)
+
+
+@pytest.mark.parametrize('phase', ['requested', 'checkpointed', 'paused', 'claimed'])
+async def test_saved_uncertainty_never_becomes_no_record_quiescence(tmp_path, phase):
+    state = await pause(tmp_path, Provider(), Effect(), planned=True)
+    try:
+        state.owner.store({**state.owner.record, 'state': phase})
+        state.owner.quiescent = lambda: True
+        status = state.owner.status()
+        assert status['state'] == phase and status['quiescent'] is False
+        assert saved.read(tmp_path, state.runtime.session_id)['state'] == phase
+    finally:
+        await close(state)
+
+
+@pytest.mark.parametrize('pending', [None, 'preparation', 'worker', 'native-writer'])
+def test_absent_pause_needs_existing_stopped_writer_boundary(tmp_path, pending):
+    from amplifier_foundation.session import SharedSessionStore
+    from amplifier_web.runtime import RuntimeManager
+
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    session = {'id': 'original', 'workspace': str(workspace), 'interruptionRevision': 0}
+    manager = RuntimeManager()
+    manager.home = tmp_path
+    held = None
+    if pending == 'preparation':
+        manager._preparations['original'] = object()
+    elif pending == 'worker':
+        manager.workers['original'] = {'process': SimpleNamespace(returncode=None)}
+    elif pending == 'native-writer':
+        held = SharedSessionStore(workspace, 'original').acquire(app='other-owner')
+    try:
+        result = manager.execution_status(session)
+        assert result['state'] == 'absent' and result['quiescent'] is (pending is None)
+        assert saved.read(tmp_path, 'original') is None
+    finally:
+        if held:
+            held.release()
 
 
 async def pause(home, provider, effect, *, planned=False):

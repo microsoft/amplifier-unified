@@ -132,6 +132,17 @@ plain host start does not resume a saved execution. The caller must explicitly
 request planned resume after proving the exact healthy replacement or its own
 pre-effect withdrawal. An ordinary manual pause has no such automatic plan.
 
+Native pause support does not mean a turn is currently available to pause.
+Between generations, maintenance waits for ordinary work to finish. If a pause
+reply was lost but no pause record exists, the current native writer's existing
+idle check, or the existing stopped-writer ownership boundary, can prove that
+nothing remains to hand off. This ends the wait without inventing a completed
+pause or calling Resume; the earlier unknown outcome remains in diagnostics.
+A new host rechecks this proof before ending an obsolete wait. A newer manually
+installed app also retires its matching older ordinary staged candidate, keeping
+the original candidate and diagnostics. Saved requests, checkpoints and claims
+remain unresolved until their native owner settles them.
+
 Current adapter qualification covers immutable qualified component generations.
 Mutable first-start environments and sealed package baselines without that
 generation are explicitly unsupported for cross-process native pause. They must

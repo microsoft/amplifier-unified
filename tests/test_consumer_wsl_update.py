@@ -325,9 +325,116 @@ def test_retirement_timeout_preserves_unremoved_program(tmp_path, monkeypatch):
     unused.mkdir()
     ticks = iter([0, 181])
     monkeypatch.setattr(module.time, "monotonic", lambda: next(ticks))
+    report = {}
     with pytest.raises(TimeoutError):
-        module.wait_for_retirement(SimpleNamespace(http=lambda *_: health), stage, [unused], {})
+        module.wait_for_retirement(SimpleNamespace(http=lambda *_: health), stage, [unused], report)
     assert unused.is_dir()
+    assert report["retirementObservation"]["localhostHealth"]["matched"] is True
+    assert report["retirementObservation"]["unusedProgramCopies"] == [{"path": str(unused), "exists": True}]
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_retirement_records_copy_existence_even_when_localhost_refuses(tmp_path, monkeypatch, exists):
+    module = service_fixture()
+    stage, *_ = settlement_case()
+    unused = tmp_path / "previous"
+    if exists:
+        unused.mkdir()
+    ticks = iter([0, 181])
+    monkeypatch.setattr(module.time, "monotonic", lambda: next(ticks))
+    def refused(*_):
+        raise ConnectionRefusedError("private failure detail must not be retained")
+    report = {}
+    with pytest.raises(TimeoutError, match="localhost health or"):
+        module.wait_for_retirement(SimpleNamespace(http=refused), stage, [unused], report)
+    assert report["retirementObservation"] == {
+        "localhostHealth": {"matched": False, "errorType": "ConnectionRefusedError"},
+        "unusedProgramCopies": [{"path": str(unused), "exists": exists}],
+    }
+    assert "private failure" not in json.dumps(report)
+
+
+def test_retirement_does_not_treat_an_unreadable_copy_as_absent(tmp_path, monkeypatch):
+    module = service_fixture()
+    stage, health, *_ = settlement_case()
+    class Unreadable:
+        def __str__(self): return str(tmp_path / "previous")
+        def exists(self): raise PermissionError("private detail")
+    ticks = iter([0, 181])
+    monkeypatch.setattr(module.time, "monotonic", lambda: next(ticks))
+    report = {}
+    with pytest.raises(TimeoutError):
+        module.wait_for_retirement(SimpleNamespace(http=lambda *_: health), stage, [Unreadable()], report)
+    assert report["retirementObservation"]["localhostHealth"]["matched"] is True
+    assert report["retirementObservation"]["unusedProgramCopies"][0]["errorType"] == "PermissionError"
+    assert report["retirementObservation"]["unusedProgramCopies"][0]["exists"] is None
+
+
+def test_observation_errors_retain_native_codes_and_fixed_owner_categories_only():
+    import ssl
+    module = service_fixture()
+    tls = ssl.SSLCertVerificationError(1, "PRIVATE TLS detail")
+    tls.verify_code = 10
+    for error, expected in (
+        (ConnectionRefusedError(111, "PRIVATE endpoint"), {"errorType": "ConnectionRefusedError", "errno": 111}),
+        (tls, {"errorType": "SSLCertVerificationError", "errno": 1, "verify_code": 10}),
+        (ValueError("The local listener changed its certificate."),
+         {"errorType": "ValueError", "category": "leaf-pin-mismatch"}),
+        (RuntimeError("The app did not return a bounded successful response."),
+         {"errorType": "RuntimeError", "category": "http-status-or-body-limit"}),
+        (RuntimeError("PRIVATE response body"), {"errorType": "RuntimeError"}),
+    ):
+        assert module.observation_error(error) == expected
+        assert "PRIVATE" not in json.dumps(module.observation_error(error))
+
+
+def test_failure_diagnostics_keep_finite_service_facts_without_private_content(tmp_path, monkeypatch):
+    from amplifier_web import deployment
+    module = service_fixture()
+    config = {"bind": ["0.0.0.0", "::"], "port": 18941, "public_origins": ["https://localhost:18941"],
+              "tls": {"method": "auto", "key": "PRIVATE-KEY-PATH"}, "credential": "PRIVATE-CREDENTIAL"}
+    monkeypatch.setattr(deployment, "load_server_config", lambda home, create: config)
+    calls = []
+    message = "RuntimeError: PRIVATE-MESSAGE Bearer PRIVATE-CREDENTIAL"
+    entry = {"__REALTIME_TIMESTAMP": "12345", "PRIORITY": "3", "_PID": "17",
+             "MESSAGE": message, "PRIVATE-CONTENT": "not retained"}
+    def run(arguments, **options):
+        calls.append((arguments, options))
+        if arguments[0] == "systemctl":
+            raw = b"ActiveState=active\nMainPID=17\nNRestarts=4\nEnvironment=PRIVATE-CREDENTIAL\n"
+        else:
+            raw = (json.dumps(entry).encode() + b"\n") * 45 + b"x" * 70000
+        return SimpleNamespace(returncode=0, stdout=raw, stderr=b"PRIVATE-STDERR")
+    monkeypatch.setattr(module.subprocess, "run", run)
+    report = {}
+    module.failure_diagnostics(tmp_path, report)
+    details = report["failureDiagnostics"]
+    assert details["endpointConfiguration"] == {"bind": ["0.0.0.0", "::"], "port": 18941,
+        "publicOrigins": ["https://localhost:18941"], "tlsMethod": "auto", "fixtureHealthHost": "localhost"}
+    assert details["service"]["properties"] == {"ActiveState": "active", "MainPID": "17", "NRestarts": "4"}
+    assert len(details["journal"]["entries"]) == 40
+    assert details["journal"]["truncated"] is True
+    assert details["journal"]["messageContentRetained"] is False
+    assert details["journal"]["entries"][0] == {"__REALTIME_TIMESTAMP": "12345", "PRIORITY": "3", "_PID": "17",
+        "messageSha256": hashlib.sha256(message.encode()).hexdigest(), "categories": ["RuntimeError"]}
+    assert "PRIVATE" not in json.dumps(report)
+    assert all(options == {"capture_output": True, "timeout": 10} for _, options in calls)
+    assert all("--user" in arguments for arguments, _ in calls)
+
+
+def test_failure_diagnostic_errors_do_not_raise_or_retain_exception_output(tmp_path, monkeypatch):
+    from amplifier_web import deployment
+    module = service_fixture()
+    def unavailable(*args, **kwargs): raise ValueError("PRIVATE-CONFIG")
+    def timeout(*args, **kwargs):
+        raise module.subprocess.TimeoutExpired(args[0], 10, output=b"PRIVATE-OUTPUT", stderr=b"PRIVATE-STDERR")
+    monkeypatch.setattr(deployment, "load_server_config", unavailable)
+    monkeypatch.setattr(module.subprocess, "run", timeout)
+    report = {}
+    module.failure_diagnostics(tmp_path, report)
+    assert report["failureDiagnostics"] == {"endpointConfiguration": {"errorType": "ValueError"},
+        "service": {"errorType": "TimeoutExpired"}, "journal": {"errorType": "TimeoutExpired"}}
+    assert "PRIVATE" not in json.dumps(report)
 
 
 @pytest.mark.parametrize("text", ["ActiveState=active\nMainPID=12", "ActiveState=inactive\nMainPID=12", "MainPID=0"])

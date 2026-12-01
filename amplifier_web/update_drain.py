@@ -106,9 +106,11 @@ def _guard(service, current, row, *, resume=False):
     """Update identity only; execution/settings authority belongs to the agent."""
     from .errors import AppError
     session = service._session(row['sessionId'])
+    worker = getattr(service.runtime, 'workers', {}).get(row['sessionId'])
     if (service.state['updates'].get('drain') is not current
             or current['workers'].get(row['sessionId']) is not row
             or current.get('phase') != ('releasing' if resume else 'waiting')
+            or not resume and worker and worker.get('runtimeOwnerId') != row['owner']
             or session.get('interruptionRevision', 0) != row['interruptionRevision']
             or service.assignments.blocked(session)):
         raise AppError('This update pause was cancelled or its owner changed.', 409)
@@ -145,7 +147,7 @@ async def request_pause(manager, sid, *, command_id=None):
         # Observation has no pause effect. Unsupported owners finish naturally.
         status = await _status(service, session)
         _guard(service, current, row)
-        if not status.get('supported'):
+        if not status.get('supported') or status.get('canPause') is False:
             row.update(ready=True, naturalFinish=True, waitingFor=[])
         else:
             row['pauseRequested'] = True
@@ -156,10 +158,11 @@ async def request_pause(manager, sid, *, command_id=None):
                 {'epoch': epoch, 'resumeAfterHandoff': True},
                 guard=lambda: _guard(service, current, row))
             row['state'] = status.get('state')
-    except Exception:
+    except Exception as error:
         if row.get('pauseRequested'):
             # After admission inspect this epoch; never reissue Pause.
-            row.update(unknown=True, waitingFor=['pause-outcome-unknown'])
+            row.update(unknown=True, waitingFor=['pause-outcome-unknown'],
+                       pauseErrorType=type(error).__name__)
         else:
             # A failed read-only query has no pause effect. Actual work still
             # blocks replacement through ordinary readiness.
@@ -257,24 +260,39 @@ async def observe_waiters(manager):
     current = state.get('drain') or {}
     if current.get('phase') != 'waiting' or any(state.get(k) for k in ('pendingRestart', 'pendingReplacement')):
         return
+    original_host = current.get('hostInstanceId') == service.instance_id
     for sid, row in list(current['workers'].items()):
         if service.state['updates'].get('drain') is not current:
             return
-        if row.get('ready'):
+        if row.get('ready') and (original_host or not row.get('naturalFinish')):
             continue
+        if not original_host and row.get('naturalFinish'):
+            # A new host rechecks natural settlement; a saved display fact
+            # cannot prove that no native continuation remains now.
+            row.update(ready=False, quiescent=False)
         if row.get('initializing'):
             if current.get('hostInstanceId') == service.instance_id:
                 continue
             row.update(initializing=False, unknown=True)
         session = service._session(sid)
         if row.get('epoch'):
-            status = ({'state': 'cancelled'} if session.get('interruptionRevision', 0) != row['interruptionRevision']
+            worker = getattr(service.runtime, 'workers', {}).get(sid)
+            cancelled = session.get('interruptionRevision', 0) != row['interruptionRevision']
+            status = ({'state': 'cancelled'} if cancelled
                       else await _status(service, session))
             if service.state['updates'].get('drain') is not current or current['workers'].get(sid) is not row:
                 return
-            if status.get('state') in {'cancelled', 'completed'}:
+            if worker is not getattr(service.runtime, 'workers', {}).get(sid):
+                continue
+            same_owner = not worker or worker.get('runtimeOwnerId') == row['owner']
+            if status.get('quiescent') is True and not status.get('epoch'):
+                # Current native quiescence settles the need for a handoff,
+                # not the earlier request's unknown historical outcome.
+                row.update(ready=True, naturalFinish=True, quiescent=True,
+                           state=status.get('state'), waitingFor=[])
+            elif (same_owner or cancelled) and status.get('state') in {'cancelled', 'completed'}:
                 row.update(ready=True, state=status.get('state'), waitingFor=[], resumeRequested=True)
-            elif status.get('epoch') == row['epoch'] and status.get('state') == 'paused':
+            elif same_owner and status.get('epoch') == row['epoch'] and status.get('state') == 'paused':
                 if not status.get('released'):
                     status = await service.runtime.control(sid, 'execution.release', {'epoch': row['epoch']},
                         guard=lambda: _guard(service, current, row))
@@ -288,17 +306,33 @@ async def observe_waiters(manager):
         async with service.lock:
             save_wait(service, row, 'paused' if row.get('state') == 'paused' and row.get('ready') else 'waiting')
             service._publish_changes(globals={'updates'})
-    if state.get('drain') is not current:
-        return
-    pending = state.get('pendingApp') or {}
-    changed = current.get('restartRefused') or any(pending.get(k) != v for k, v in current['target'].items())
-    # Only the original host can prove this pre-effect withdrawal.
-    if changed and current.get('hostInstanceId') == service.instance_id and all(
-            row.get('ready') for row in current['workers'].values()):
-        async with service.lock:
-            current.update(phase='releasing', result='withdrawn')
-            service._publish_changes(globals={'updates'})
-        await finish(manager, 'withdrawn')
+    async with service.lock:
+        if state.get('drain') is not current or any(state.get(k) for k in ('pendingRestart', 'pendingReplacement')):
+            return
+        pending = state.get('pendingApp') or {}
+        no_continuation = all(row.get('ready') and row.get('quiescent') and row.get('naturalFinish')
+                              for row in current['workers'].values())
+        from .app_updates import version_tuple
+        running_version = version_tuple(manager.running_identity.get('version'))
+        pending_version = version_tuple(pending.get('latest') or pending.get('version'))
+        superseded = (not original_host and no_continuation and not pending.get('featureSelection')
+                      and all(pending.get(k) == v for k, v in current['target'].items())
+                      and running_version and pending_version and running_version > pending_version)
+        changed = current.get('restartRefused') or any(pending.get(k) != v for k, v in current['target'].items())
+        # Only the original host may resume on a pre-effect withdrawal. A new
+        # host may end an obsolete wait with fresh proof that nothing can resume.
+        if not ((changed or superseded) and (original_host or no_continuation and not manager.lock.locked())
+                and all(row.get('ready') for row in current['workers'].values())):
+            return
+        if superseded:
+            # A normal manual upgrade may have replaced the bootstrap.
+            # Keep the old candidate files/diagnostics, never downgrade to it.
+            state['pendingApp'] = None
+            if state.get('phase') == 'app-staged':
+                state.update(phase='idle', detail='The running application is newer than the prepared update.')
+        current.update(phase='releasing', result='withdrawn')
+        service._publish_changes(globals={'updates'})
+    await finish(manager, 'withdrawn')
 
 
 
