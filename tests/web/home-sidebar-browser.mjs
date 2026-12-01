@@ -102,7 +102,8 @@ try{
  };
  for(const width of [320,216]){
   await act('view.update',{patch:{navWidth:width,navPinned:true,navExpanded:true}});
-  await oneRow();await resetScroll();
+  // The age change above reloads the rows, and an empty list cannot scroll.
+  await oneRow();await settled();await resetScroll();
   const positions=()=>sidebar.evaluate(node=>Object.fromEntries(['.a-sidebar-modes','.a-nav-search-launch','.a-chat-age-filter','.a-work-footer'].map(selector=>[selector,node.querySelector(selector).getBoundingClientRect().top])));
   const top=await positions();await scroller.evaluate(node=>{node.scrollTop=node.scrollHeight});
   await expect.poll(()=>scroller.evaluate(node=>node.scrollTop)).toBeGreaterThan(0);
