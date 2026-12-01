@@ -93,6 +93,143 @@ async def test_warm_idle_model_switch_binds_current_identity_before_fitting(
     raw.complete.assert_not_awaited()
 
 
+@pytest.mark.parametrize('prior_recovery', [None, 'refused', 'unknown', 'transition-refused'])
+async def test_ordinary_model_change_uses_bounded_history_then_saves_current_checkpoint(tmp_path, prior_recovery):
+    from amplifier_core import ChatRequest, Message
+    config = {'durable_checkpoints': True, 'foreground_continuation': True,
+              'compaction_schedule': 'after_turn', 'archive_recovery': False}
+    original = native_history()
+    original[1]['content'] = 'FILLER:' + 'research ' * 12000
+    first, raw, _, prior, _, _, prepare = await native_fixture(tmp_path, original, context_config=config)
+    raw.input_limit = 50000
+    await prepare(finish_turn=True)
+    settled = await first.context.get_messages()
+    accepted = prior.path.read_bytes()
+    assert json.loads(accepted)['summary']['kind'] == 'native'
+    if prior_recovery and prior_recovery != 'transition-refused':
+        bind_continuity_recovery_guards(first, prior, {'fixture': 1})
+        await prior.request_recovery('retained-recovery', 0)
+        record = prior._recovery_record()
+        record.update(state=prior_recovery, code='recovery_preparation_failed')
+        if prior_recovery == 'unknown':
+            record['calls'].append({'state': 'reserved', 'report': {
+                'method': 'native', 'targetIdentity': record['identity'],
+                'sourceCheckpointSha256': None, 'requestSha256': 'b' * 64,
+                'maxOutputTokens': 100}})
+        prior._write_recovery()
+    retained = prior.recovery_path.read_bytes() if prior.recovery_path.exists() else None
+
+    for restart in range(2):
+        c, model, target, adapter, checkpoint, _, _ = await native_fixture(
+            tmp_path, settled, context_config=config)
+        target.selection.update(instance='fixture', model='new-model')
+        bind_continuity_recovery_guards(c, adapter, {'fixture': 1})
+        c.register_capability('web.context_transition.foreground', lambda: {
+            'selection': target.selection, 'selectionRevision': 'new-model-choice',
+            'connection': 'fixture-connection', 'generationId': 'generation',
+            'inputId': 'fresh-input', 'inputIds': ['fresh-input']})
+        if prior_recovery == 'transition-refused' and restart == 0:
+            await adapter.preserve(settled)
+            record = await adapter._prepare_transition()
+            record.update(state='refused', code='recovery_preparation_failed')
+            adapter._write_recovery()
+            retained = adapter.recovery_path.read_bytes()
+        measured = []
+
+        async def count(rows):
+            # Simulate the observed count endpoint failure without sending any
+            # history. The ordinary selector must never offer the huge view.
+            assert len(json.dumps(rows)) < 80000, 'whole-history count would time out'
+            assert not any((row.get('metadata') or {}).get('fixture-native') for row in rows)
+            request = ChatRequest(model='new-model', messages=[Message(**row) for row in rows])
+            measured.append(request.model_copy(deep=True))
+            return {'dispatch': request, 'budget_decision': await target.request_budget(request)}
+
+        result = await c.context.get_measured_request_view(
+            provider=target, retain_contents=(), count_view=count)
+        assert result['continuation'] == 'incomplete_history'
+        assert result['final_attempt']['dispatch'] == measured[-1]
+        assert result['measured_after'] <= result['policy_budget']
+        assert any('inspect saved history' in str(row.content)
+                   for row in result['final_attempt']['dispatch'].messages)
+        assert await c.context.get_messages() == settled
+        assert adapter.path.read_bytes() == accepted
+        assert (adapter.recovery_path.read_bytes() if adapter.recovery_path.exists() else None) == retained
+        assert model.compactions == model.sent == []
+        if restart == 0:
+            await c.context.add_message({'role': 'assistant', 'content': 'A new ordinary response.'})
+            await checkpoint()
+            settled = await c.context.get_messages()
+
+    # Normal target maintenance can now produce its own valid checkpoint. It
+    # neither adopts nor clears the older journal, even an unknown paid call.
+    model.input_limit = 50000
+    saved = asyncio.Event()
+    persist = c.get_capability('context.persist_checkpoint')
+    def save_current():
+        outcome = persist()
+        if adapter.path.read_bytes() != accepted:
+            saved.set()
+        return outcome
+    c.register_capability('context.persist_checkpoint', save_current)
+    async def maintenance_count(rows):
+        request = ChatRequest(model='new-model', messages=[Message(**row) for row in rows])
+        return {'dispatch': request, 'budget_decision': await target.request_budget(request)}
+    try:
+        assert c.context.schedule_settled_compaction(
+            provider=target, retain_contents=(), count_view=maintenance_count)
+        await asyncio.wait_for(saved.wait(), 5)
+    finally:
+        await c.context.close_settled_compaction()
+    saved_record = json.loads(adapter.path.read_text())
+    assert saved_record['identity']['model'] == 'new-model'
+    assert saved_record['summary'] and not saved_record.get('progress')
+    assert adapter._transition is None
+    assert (adapter.recovery_path.read_bytes() if adapter.recovery_path.exists() else None) == retained
+    assert await c.context.get_messages() == settled
+    assert len(model.compactions) == 1 and model.sent == []
+    reopened, cold, chosen, restore, _, _, _ = await native_fixture(tmp_path, settled, context_config=config)
+    chosen.selection['model'] = 'new-model'
+    await restore.preserve(settled)
+    assert restore.public()['status'] == 'restored'
+    assert reopened.context.summary_identity['model'] == 'new-model'
+    assert cold.compactions == cold.sent == cold.counted == []
+
+
+@pytest.mark.parametrize('changed', ['model', 'source', 'invalid-export', 'partial-export'])
+async def test_ordinary_target_checkpoint_save_rechecks_its_source_and_selection(tmp_path, changed):
+    from amplifier_module_context_managed.boundary import BoundaryContextManager
+    case = await target_transition_fixture(tmp_path)
+    case.coordinator.context.config.update(foreground_continuation=True, compaction_schedule='after_turn')
+    await case.adapter.preserve(case.source)
+    current = copy.deepcopy(case.adapter.current_identity())
+    candidate = BoundaryContextManager(copy.deepcopy(case.coordinator.context.config))
+    candidate.messages = copy.deepcopy(case.source)
+    candidate.summary = (3, 'New ordinary target note from preserved originals.')
+    candidate.summary_identity = current
+    record = candidate.export_checkpoint(current)
+    assert candidate.classify_checkpoint_transition(record, current)['status'] == 'compatible'
+    case.coordinator.register_capability('context.checkpoint.export', lambda identity: record)
+    if changed == 'model':
+        case.selected.selection['model'] = 'another-model'
+    elif changed == 'source':
+        case.adapter.path.write_text('{}')
+    elif changed == 'invalid-export':
+        record['sha256'] = 'a' * 64
+    else:
+        record['progress'] = {'completed': 1}
+    previous = case.adapter.path.read_bytes()
+    if changed == 'source':
+        from amplifier_web.context_continuity import ContextRecoveryError
+        with pytest.raises(ContextRecoveryError, match='recovery_source_changed'):
+            case.adapter.save()
+    else:
+        assert case.adapter.save() is False
+    assert case.adapter.path.read_bytes() == previous
+    assert case.adapter._transition is not None
+    assert case.raw.compactions == case.raw.sent == case.raw.counted == []
+
+
 async def test_actual_context_multiple_compactions_restart_and_saved_task(tmp_path, monkeypatch):
     monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(tmp_path / 'home'))
     original = [{'role': 'user', 'content': 'Build the report without replacing originals.'},
