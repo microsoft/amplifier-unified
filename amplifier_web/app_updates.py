@@ -265,6 +265,7 @@ async def check(*, channel=None):
         current_recipe = installed.get('recipe') if installed else None
         comparison = release_channels.compare(recipe, version=__version__, installed_recipe=current_recipe)
         available = comparison == 'update'
+        launcher_ready = not available or not base['canInstall'] or await _composed_bootstrap_ready()
         if version_tuple(recipe['version']) > version_tuple(__version__):
             from .release_notes import parse, history
             try:
@@ -275,13 +276,15 @@ async def check(*, channel=None):
             except (ValueError, RuntimeError, OSError, TimeoutError):
                 base['releaseNotesWarning'] = 'Release notes could not be loaded. Installed history is still available.'
         return {**base, 'status': 'update' if available else 'current',
+                'canInstall': base['canInstall'] and launcher_ready,
                 'latest': 'v' + recipe['version'], 'revision': recipe['revision'],
                 'consumerBundle': release_channels.delivery(selected),
                 'releaseRecipe': selected['artifact'], 'releaseSequence': recipe['sequence'],
                 'componentUpdates': [], 'publishedAt': None,
                 'url': SOURCE + '/releases/tag/v' + recipe['version'],
                 'releaseBehind': comparison == 'ahead',
-                'detail': ('This installation is newer than this channel. Updates will resume when it catches up.'
+                'detail': (COMPOSED_BOOTSTRAP_WAIT if not launcher_ready else
+                           'This installation is newer than this channel. Updates will resume when it catches up.'
                            if comparison == 'ahead' else
                            'An update is available. Amplifier will keep your chats and settings.' if available else
                            'Amplifier is up to date for this channel.')}
@@ -297,6 +300,45 @@ def _require_channel(manager, release):
     # candidates bind the captured preference across every qualification await.
     if release.get('releaseRecipe') is not None and release.get('channel') != selected(manager.service):
         raise ValueError('The update channel changed. Check for updates again.')
+
+
+COMPOSED_BOOTSTRAP_WAIT = (
+    'Amplifier needs to finish updating its launcher first. '
+    'If this message remains after restarting, run the installer again. Your chats will be kept.')
+
+
+async def _composed_bootstrap_ready(home=None):
+    """The current reader must be installed where the stable launcher starts.
+
+    A new app reached through an old launch pointer cannot teach that launcher
+    the composed receipt format. Normal settlement or external setup does that;
+    neither a public channel listing nor the running app version proves it.
+    """
+    from .application_generations import active
+    from .host.config import app_home
+    home = app_home() if home is None else home
+    if active(home) is not None:
+        return False
+    from .consumer_updates import running_runtime
+    if running_runtime(home) is not None:
+        # Serving provenance already verifies the payload using the canonical
+        # signature cache. Read its private stable binding, rather than hash a
+        # complete native runtime again for each availability check.
+        from .consumer_installation import record
+        stable_prefix = record(home)['bootstrap']
+    else:
+        _, _, _, installed = await installed_target()
+        stable_prefix = installed['installation']
+    prefix = Path(sys.prefix).resolve()
+    return (prefix == Path(stable_prefix).resolve()
+            and Path(__file__).resolve().is_relative_to(prefix)
+            and active(home) is None)
+
+
+async def _require_composed_bootstrap(release, home):
+    if ((release.get('consumerBundle') or {}).get('kind') == 'composed'
+            and not await _composed_bootstrap_ready(home)):
+        raise ValueError(COMPOSED_BOOTSTRAP_WAIT)
 
 
 async def stage(manager, *, feature=None, request_id=None):
@@ -410,6 +452,7 @@ async def _stage_consumer(manager, release, extras):
         raise ValueError('The selected release has no complete payload for this installation.')
     version = artifacts.stable_version(release['latest'])
     selection = consumer_updates.validate_delivery(selection, version=version, target=selection.get('target'))
+    await _require_composed_bootstrap(release, manager.home)
     generation = uuid.uuid4().hex
     folder = directory(manager.home, release['revision'], generation)
     # Download belongs to the attempt, outside the not-yet-created generation.
@@ -436,6 +479,7 @@ async def _stage_consumer(manager, release, extras):
                   retainedWorker=worker, retainedWorkerResult=readiness)
     manager.diagnostics.sync('candidate-record', write_private, folder/'validated.json', json.dumps(record))
     _require_channel(manager, release)
+    await _require_composed_bootstrap(release, manager.home)
     manager.diagnostics.clear_failure()
     manager.diagnostics.record('stage', 'succeeded', observedVersion=version)
     intent = manager.service.state['updates'].get('applicationIntent')
@@ -601,6 +645,7 @@ async def _activate(manager, *, force=None, holds=None):
     if not release:return
     release = copy.deepcopy(release)
     _require_channel(manager, release)
+    await _require_composed_bootstrap(release, manager.home)
     intent = copy.deepcopy(manager.service.state['updates'].get('applicationIntent'))
     from .update_readiness import valid_update_intent
     if not valid_update_intent(intent):

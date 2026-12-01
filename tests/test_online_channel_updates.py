@@ -7,7 +7,12 @@ from amplifier_web import app_updates, consumer_updates, release_channels
 from test_release_channels import artifact, recipe
 
 
-async def test_app_check_uses_one_public_recipe_without_registry_git_or_api(monkeypatch):
+@pytest.fixture
+def ready_launcher(monkeypatch):
+    monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=True))
+
+
+async def test_app_check_uses_one_public_recipe_without_registry_git_or_api(monkeypatch, ready_launcher):
     chosen = recipe(version=app_updates.__version__, sequence=10)
     seen = []
     def resolve(name):
@@ -23,7 +28,7 @@ async def test_app_check_uses_one_public_recipe_without_registry_git_or_api(monk
     assert seen == ["preview"]
 
 
-async def test_same_app_new_runtime_and_older_channel(monkeypatch):
+async def test_same_app_new_runtime_and_older_channel(monkeypatch, ready_launcher):
     old = recipe(version=app_updates.__version__, sequence=10)
     new = recipe(version=app_updates.__version__, sequence=11)
     monkeypatch.setattr(consumer_updates, "current_delivery", lambda: {"recipe": old})
@@ -35,6 +40,83 @@ async def test_same_app_new_runtime_and_older_channel(monkeypatch):
     monkeypatch.setattr(release_channels, "resolve", lambda name: {"channel": name, "recipe": old, "artifact": artifact("release.json")})
     value = await app_updates.check()
     assert value["status"] == "current" and value["releaseBehind"]
+
+
+async def test_channel_keeps_update_visible_until_launcher_is_ready(monkeypatch):
+    chosen = recipe(version=app_updates.__version__)
+    monkeypatch.setattr(release_channels, 'resolve', lambda name: {
+        'channel': name, 'recipe': chosen, 'artifact': artifact('release.json')})
+    monkeypatch.setattr(consumer_updates, 'current_delivery', lambda: None)
+    monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=False))
+    value = await app_updates.check()
+    assert value['status'] == 'update' and value['canInstall'] is False
+    assert value['consumerBundle']['recipe'] == chosen
+    assert value['detail'] == app_updates.COMPOSED_BOOTSTRAP_WAIT
+
+
+async def test_old_launch_pointer_cannot_admit_composed_candidate(tmp_path, monkeypatch):
+    from amplifier_web import application_generations as generations
+    pointer = {'prefix': tmp_path / 'old-bootstrap'}
+    monkeypatch.setattr(generations, 'active', lambda home: pointer)
+    target = AsyncMock(side_effect=AssertionError('No target process before settlement'))
+    monkeypatch.setattr(app_updates, 'installed_target', target)
+    assert not await app_updates._composed_bootstrap_ready(tmp_path)
+    target.assert_not_awaited()
+    assert pointer == {'prefix': tmp_path / 'old-bootstrap'}
+
+
+@pytest.mark.parametrize('source_in_prefix,pointer_appears,prefix_matches,expected', [
+    (True, False, True, True), (False, False, True, False),
+    (True, True, True, False), (True, False, False, False)])
+async def test_composed_reader_must_be_the_settled_launcher(
+        tmp_path, monkeypatch, source_in_prefix, pointer_appears, prefix_matches, expected):
+    from amplifier_web import application_generations as generations
+    current = tmp_path / 'installed'
+    monkeypatch.setattr(app_updates.sys, 'prefix', str(current))
+    monkeypatch.setattr(app_updates, '__file__', str(
+        (current if source_in_prefix else tmp_path / 'checkout') / 'amplifier_web/app_updates.py'))
+    pointers = iter([None, {'generation': 'later'} if pointer_appears else None])
+    monkeypatch.setattr(generations, 'active', lambda home: next(pointers))
+    monkeypatch.setattr(app_updates, 'installed_target', AsyncMock(return_value=(
+        None, 'launcher', current / 'bin/python',
+        {'installation': str(current if prefix_matches else tmp_path / 'old-bootstrap')})))
+    assert await app_updates._composed_bootstrap_ready(tmp_path) is expected
+
+
+async def test_composed_stage_refuses_before_download_and_activation_before_drain(tmp_path, monkeypatch):
+    release = {'consumerBundle': release_channels.delivery({'recipe': recipe()}),
+               'latest': recipe()['version'], 'revision': recipe()['revision']}
+    monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=False))
+    monkeypatch.setattr(consumer_updates, 'download', AsyncMock(side_effect=AssertionError('No download')))
+    manager = SimpleNamespace(home=tmp_path)
+    with pytest.raises(ValueError, match='launcher first'):
+        await app_updates._stage_consumer(manager, release, [])
+    consumer_updates.download.assert_not_awaited()
+    manager.service = SimpleNamespace(state={'updates': {'pendingApp': release}})
+    with pytest.raises(ValueError, match='launcher first'):
+        await app_updates._activate(manager)
+    assert not list(tmp_path.iterdir())
+    assert manager.service.state['updates']['pendingApp'] == release
+
+
+async def test_packaged_transition_reuses_serving_verification(monkeypatch, tmp_path):
+    from amplifier_web import application_generations as generations, consumer_installation
+    prefix = tmp_path / 'bootstrap/python'
+    monkeypatch.setattr(app_updates.sys, 'prefix', str(prefix))
+    monkeypatch.setattr(app_updates, '__file__', str(prefix / 'lib/amplifier_web/app_updates.py'))
+    monkeypatch.setattr(generations, 'active', lambda home: None)
+    monkeypatch.setattr(consumer_updates, 'running_runtime', lambda home: object())
+    monkeypatch.setattr(consumer_installation, 'record', lambda home: {'bootstrap': str(prefix)})
+    monkeypatch.setattr(app_updates, 'installed_target',
+                        AsyncMock(side_effect=AssertionError('Do not rescan the complete payload')))
+    assert await app_updates._composed_bootstrap_ready(tmp_path)
+    app_updates.installed_target.assert_not_awaited()
+
+
+async def test_historical_complete_payload_keeps_its_existing_transition(monkeypatch, tmp_path):
+    monkeypatch.setattr(app_updates, '_composed_bootstrap_ready',
+                        AsyncMock(side_effect=AssertionError('Old receipt must keep its protocol')))
+    await app_updates._require_composed_bootstrap({'consumerBundle': {'url': 'original'}}, tmp_path)
 
 
 async def test_failed_channel_never_reports_current(monkeypatch):

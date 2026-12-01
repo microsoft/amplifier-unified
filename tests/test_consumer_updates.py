@@ -238,25 +238,18 @@ async def test_release_tag_resolution_does_not_loop():
         await updates.release_revision(read, "v99.0.0")
 
 
-async def test_consumer_channel_check_never_uses_git_or_package_index(tmp_path, monkeypatch):
-    from amplifier_web import app_updates, update_checks
-    _, selection, _ = payload(tmp_path)
-    calls = []
-    async def cached(_key, callback): return await callback()
-    async def read(path, **kwargs):
-        calls.append(path)
-        if "releases?per_page=" in path:return "[]"
-        if path.endswith("releases/latest"):
-            return json.dumps({"tag_name": "v" + app_updates.__version__, "draft": False, "prerelease": False})
-        return json.dumps({"object": {"type": "commit", "sha": SOURCE}})
+async def test_consumer_channel_check_never_uses_git_or_package_index(monkeypatch):
+    from amplifier_web import app_updates, release_channels
+    from test_release_channels import recipe, artifact
+    selected = recipe(app_updates.__version__)
+    selection = release_channels.delivery({'recipe': selected})
     async def no_network(*args, **kwargs): pytest.fail("consumer check called Git or PyPI")
-    async def delivery(*args): return selection
-    monkeypatch.setattr(update_checks, "cached", cached)
-    monkeypatch.setattr(app_updates, "github_read", read)
+    monkeypatch.setattr(release_channels, 'resolve', lambda name: {
+        'channel': name, 'recipe': selected, 'artifact': artifact('recipe.json')})
+    monkeypatch.setattr(updates, 'current_delivery', lambda: selection)
+    monkeypatch.setattr(app_updates, "github_read", no_network)
     monkeypatch.setattr(app_updates, "process", no_network)
     monkeypatch.setattr(updates.components, "updates", no_network)
-    monkeypatch.setattr(updates, "running_runtime", lambda *args: SimpleNamespace(manifest={"target": TARGET}))
-    monkeypatch.setattr(updates, "release_delivery", delivery)
     observed = await app_updates.check()
     assert observed["status"] == "current"
     assert observed["consumerBundle"] == selection

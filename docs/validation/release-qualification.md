@@ -61,6 +61,38 @@ Keep public-PR isolation and the separate read-only build / write-enabled publis
 boundary when selecting runners. A warm machine changes where a job executes;
 it does not replace qualification or immutable-artifact checks.
 
+### Online installers and release channels
+
+The [channel design](../design/release-channels.md) uses one common application
+archive and reusable platform runtimes. Native installers download one exact
+recipe anonymously from public HTTPS URLs. Rebuild the common application when
+its contents change, the runtime when its compatibility inputs change, and the
+installer only when its own behavior changes. Signing precedes runtime splitting;
+never substitute an unsigned native build for the signed runtime.
+
+1. Publish immutable packages and their recipe without advertising an incomplete
+   transition to installed users. Reuse the original common archive across targets.
+2. Verify public downloads, then prepare Experimental with
+   `scripts/promote_release_channel.py`. Commit its output to the
+   `release-channels` branch by normal fast-forward; never force a raced pointer.
+3. Run the native `post-release.yml` composed-package smoke for that exact recipe.
+   Use its passing result to promote the same bytes to Preview. Promote to
+   Recommended only after the release owner's explicit recommendation.
+4. Qualify actual setup and repair separately. A package smoke or compiled shell
+   does not prove certificate approval, service startup or preserved conversations.
+
+During transition, keep the full-form bridge that older launchers understand.
+Advertise the new application only when every declared target has its verified
+Recommended recipe and the bridge is complete. The app waits for its new reader
+to reach the stable launcher before taking a composed update. Package assets,
+channel promotion and installer readiness remain separate receipts.
+
+Record common-app build, native runtime build, shell compilation, signing,
+public smoke and real installation times separately. The initial Windows online
+shell qualification compiled both x64 and ARM in **29 seconds** from dispatch to
+terminal result ([46753876614](https://github.com/microsoft/amplifier-unified/actions/runs/46753876614));
+it executed no Setup and proves no installation or runtime-build time.
+
 ### Publish platforms in parallel
 
 The application and each native platform have separate delivery records. Follow

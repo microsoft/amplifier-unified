@@ -87,3 +87,13 @@ independently through the [release guide](../validation/release-qualification.md
 Keep published old assets usable by installed readers during transition. Remove
 superseded source paths when their consumers move; do not leave parallel setup
 resolvers, private registries or competing lifecycle owners.
+
+The transition release retains the complete payload understood by older
+launchers. Publishing new assets does not itself advertise that transition.
+Before advertising it, all declared targets need verified public Recommended
+recipes and the complete-payload bridge. The running app admits a composed
+update only after its current reader is installed in the verified stable
+bootstrap and the previous application pointer has been retired. Normal
+settlement or external setup establishes that state; a channel listing alone
+does not. Check, preparation and activation enforce this boundary, and the
+existing final launcher/candidate compatibility probe remains required.

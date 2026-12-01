@@ -185,6 +185,7 @@ async def test_release_check_requires_exact_recipe_revision(monkeypatch):
         return {'channel': name, 'recipe': selected, 'artifact': artifact('recipe.json')}
     monkeypatch.setattr(release_channels, 'resolve', resolve)
     monkeypatch.setattr(consumer_updates, 'current_delivery', lambda: None)
+    monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=True))
     monkeypatch.setattr(release_channels, 'read_public', lambda _: (_ for _ in ()).throw(OSError('notes unavailable')))
     monkeypatch.setattr(app_updates, 'process', AsyncMock(side_effect=AssertionError('No Git or account fallback')))
     result=await app_updates.check()
@@ -201,7 +202,7 @@ async def test_release_check_keeps_closed_failure_boundary_and_recovery(error,re
     from test_release_channels import recipe, artifact
     selected=recipe('1.2.3')
     monkeypatch.setattr(app_updates,'__version__','1.2.3')
-    monkeypatch.setattr(app_updates,'application_state',lambda:{'current':'1.2.3','status':'not_checked'})
+    monkeypatch.setattr(app_updates,'application_state',lambda:{'current':'1.2.3','status':'not_checked','canInstall':True})
     monkeypatch.setattr(consumer_updates,'current_delivery',lambda:{'recipe':selected})
     failing=True
     def resolve(name):
