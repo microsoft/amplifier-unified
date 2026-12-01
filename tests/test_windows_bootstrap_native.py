@@ -251,3 +251,265 @@ def test_packaged_upgrade_pending_journal_requires_same_selection_before_reentry
     assert 'Hash(selection)==Text(pending,"selectionSha256")' in route
     assert 'SequenceEqual(Convert.FromBase64String(NativePins.ConsumerPlan))' in route
     assert route.index('Text(pending,"kind")') < route.index('return true;')
+
+
+def test_packaged_maintenance_observes_exact_recovery_before_offering_new_work():
+    source = (SCRIPTS / "windows_bootstrap_native.cs").read_text()
+    route = source[source.index('static PackagedMaintenance PackagedMaintenanceOffer'):source.index('static bool SameMaintenance')]
+    assert route.index('launcher-refresh-journal.json') < route.index('PackagedSelectionNeedsUpdate(installed,plan)')
+    assert 'MaintenanceHome(root,installed,owned)' in route
+    assert 'new PackagedMaintenance(payload,false,Hash(journal)' in route
+    assert 'Hash(selection)==Text(setup,"selectionSha256")' in route
+    assert 'File.ReadAllBytes(selection).SequenceEqual(Convert.FromBase64String(NativePins.ConsumerPlan))' in route
+    assert 'pending["schema"] is int && (int)pending["schema"]==1' in route
+    assert 'Text(setup,"selection")==selection' in route
+    assert 'Child(' not in route and 'PrivateText(' not in route
+    home = source[source.index('static string MaintenanceHome'):source.index('static PackagedMaintenance PackagedMaintenanceOffer')]
+    assert 'Hash(identity)==Text(adoption,"identitySha256")' in home
+    assert 'Text(binding,"root")==root' in home
+    assert 'Text(binding,"identitySha256")==Text(adoption,"identitySha256")' in home
+
+
+def test_packaged_maintenance_stages_outside_replaced_host_and_never_overwrites_receipts():
+    source = (SCRIPTS / "windows_bootstrap_native.cs").read_text()
+    body = source[source.index('static Dictionary<string,object> MaintainPackaged'):source.index('static int PackagedMaintenanceWindow')]
+    assert 'using(Storage=Existing(root))' in body
+    assert 'offered.Payload??Path.Combine(root,"new")' in body
+    assert body.index('ClaimMaintenanceSelection(') < body.index('CopyOrDownload(')
+    assert 'ChildPrefix="upgrade-"+attempt+"-child-"' in body
+    order = [body.index(value) for value in (
+        'CheckHash(archive,Text(delivery,"sha256"))',
+        'Extract(archive,payload,200001,8589934592L,true)',
+        'CheckHash(manifest,Text(delivery,"manifestSha256"))',
+        'arguments.Concat(new[]{"--stop-for-maintenance"})',
+        'Child(python,arguments,environment)',
+    )]
+    assert order == sorted(order)
+    assert '"--root",root,"--selection",selection,"--payload",payload' in body
+    assert body.count('if(!offered.Recovery) {') == 1
+    assert 'if(!offered.Recovery && !Directory.Exists(payload))' in body
+    for forbidden in ('"consumer-install.json"', '"application-active.json"', 'Task.Stop', 'schtasks',
+                      'File.Delete', 'Directory.Delete', 'Directory.Move', 'OpenInstalled(', 'SecondRun('):
+        assert forbidden not in body
+    assert 'Flag(result,"dataPreserved",true)' in body
+    assert 'Flag(result,"running",false)' in body and 'Flag(result,"ready",false)' in body
+
+
+def test_packaged_maintenance_recovery_does_not_replay_and_start_requires_a_separate_choice():
+    source = (SCRIPTS / "windows_bootstrap_native.cs").read_text()
+    body = source[source.index('static int PackagedMaintenanceWindow'):source.index('static void UpgradeConsumer')]
+    assert body.index('DialogResult.Yes') < body.index('MaintainPackaged(root,offered)')
+    assert body.count('MaintainPackaged(root,offered)') == 1
+    recovery = body[body.index('if(!(bool)outcome["committed"])'):body.index('Start Amplifier now?')]
+    assert 'return 0;' in recovery and 'SecondRun(' not in recovery
+    assert body.index('Start Amplifier now?') < body.index('return SecondRun(root,false,true,true)')
+    assert body.count('DialogResult.Yes') == 2
+    native = (ROOT / 'tests/windows/native_setup.Tests.cs').read_text()
+    assert 'MaintenanceChecks(work);' in native
+    assert 'same version cannot change sealed archive' in native
+    assert 'older setup does not downgrade a newer bootstrap' in native
+
+
+def test_maintenance_stage_length_is_refused_before_payload_creation():
+    source = (SCRIPTS / "windows_bootstrap_native.cs").read_text()
+    extract = source[source.index('static void Extract('):source.index('static Dictionary<string,string> EnvironmentFor')]
+    assert extract.index('Need(target.Length<=240') < extract.index('Storage.CreateDirectory(destination)')
+    storage = (SCRIPTS / 'install.ps1').read_text()
+    assert 'path.Length > 240' in storage  # The preflight retains the canonical storage bound.
+    native = (ROOT / 'tests/windows/native_setup.Tests.cs').read_text()
+    assert 'ArchiveRefusal(work,"PathBound",longArchive,"archive-path-length"' in native
+    assert 'every installable host path fits the fixed maintenance stage' in native
+    assert 'another selection cannot overwrite the claimed fixed slot' in native
+    assert 'unbound retained archive cannot be adopted' in native
+
+
+@pytest.fixture
+def maintenance_cleanup(monkeypatch, tmp_path):
+    """Execute the actual Setup-authored cleanup against modeled native owners."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    import sys
+    source = (SCRIPTS / 'windows_bootstrap_native.cs').read_text()
+    body = re.search(r'internal const string MaintenanceCleanupCode=@"(.*?)";', source, re.S).group(1)
+    namespace = {'__name__': 'setup_cleanup_fixture'}
+    exec(compile(body, '<native-setup-cleanup>', 'exec'), namespace)
+    root = tmp_path / 'Amplifier'
+    prefix = root / 'host/python'
+    home = root / 'app'
+    selection = b'exact selected package'
+    selected_sha = hashlib.sha256(selection).hexdigest()
+    state = {'names': {'new', 'new.zip', 'new.json'}, 'selection': selection,
+             'calls': [], 'partial': False, 'request': None, 'handoff': False, 'uninstall': False}
+    journal = {'schema': 1, 'done': True, 'packaged': True, 'root': str(root), 'prefix': str(prefix),
+               'registration': 'same-task', 'result': 'refreshed',
+               'setup': {'root': str(root), 'payload': str(root / 'new'),
+                         'selection': str(root / 'new.json'), 'selectionSha256': selected_sha}}
+    state['journal'] = json.dumps(journal).encode()
+
+    @contextmanager
+    def lock(name):
+        state['calls'].append(('lock', name))
+        yield
+
+    class PrivateDirectory:
+        def __init__(self, path):
+            self.path = path
+
+        def read_private(self, name, *, limit):
+            value = state['journal'] if name == 'journal' else state['selection']
+            if value is None:
+                raise FileNotFoundError(name)
+            assert len(value) <= limit
+            return value
+
+        @contextmanager
+        def removal_private(self, name, expected):
+            if hashlib.sha256(self.read_private(name, limit=1048576)).hexdigest() != expected:
+                raise ValueError('Owned private file changed; removal refused')
+            state['calls'].append(('pin', name))
+            def remove():
+                state['calls'].append(('remove-private', name))
+                if name == 'journal':
+                    state['journal'] = None
+                else:
+                    state['names'].remove(name)
+                    state['selection'] = None
+            yield remove
+            state['calls'].append(('unpin', name))
+
+    @contextmanager
+    def directory(path, **kwargs):
+        yield PrivateDirectory(path)
+
+    class Folder:
+        def names(self):
+            return sorted(state['names'])
+
+        def remove(self, names):
+            assert names == ['new', 'new.zip']
+            state['calls'].append(('remove-stage', tuple(names)))
+            state['names'].discard('new')
+            if state['partial']:
+                return {'leftCount': 1}
+            state['names'].discard('new.zip')
+            return {'leftCount': 0}
+
+    @contextmanager
+    def folder(path):
+        assert path == root
+        yield Folder()
+
+    owner = SimpleNamespace(launcher=prefix, registration='same-task',
+                            handoff_in_flight=lambda: state['handoff'])
+    modules = {
+        'windows_files': SimpleNamespace(address=lambda value: Path(value), directory=directory),
+        'windows_removal': SimpleNamespace(folder=folder, same_name=str.casefold),
+        'windows_launcher_refresh': SimpleNamespace(_lock=lambda value: lock('refresh'),
+            TaskService=lambda value: owner, REQUEST='request', JOURNAL='journal',
+            read_json=lambda *args: state['request']),
+        'windows_uninstall': SimpleNamespace(unfinished=lambda value: state['uninstall']),
+        'windows_consumer_payload': SimpleNamespace(prefix=lambda value: prefix,
+            read=lambda value: {}, qualification=lambda *args: None, __file__=str(prefix / 'payload.py')),
+        'windows_consumer_paths': SimpleNamespace(home=lambda value: home, from_home=lambda value: root),
+        'windows_consumer': SimpleNamespace(_one_at_a_time=lambda value: lock('consumer')),
+    }
+    import amplifier_web
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, 'amplifier_web.' + name, module)
+        monkeypatch.setattr(amplifier_web, name, module, raising=False)
+    # Only this program's import sees the modeled OS; pathlib keeps the host OS.
+    monkeypatch.setitem(sys.modules, 'os', SimpleNamespace(name='nt'))
+    monkeypatch.setattr(sys, 'executable', str(prefix / 'python.exe'))
+    def invoke(*, no_journal=False, sha=None):
+        digest = sha or hashlib.sha256(state['journal']).hexdigest()
+        return namespace['cleanup'](str(root), 'absent' if no_journal else digest, selected_sha)
+    return state, invoke, journal
+
+
+def test_maintenance_cleanup_deletes_only_stage_then_selection_then_exact_journal(maintenance_cleanup):
+    state, invoke, _ = maintenance_cleanup
+    assert invoke() == {'ok': True, 'cleaned': True, 'started': False}
+    assert state['names'] == set() and state['journal'] is None
+    effects = [row for row in state['calls'] if row[0].startswith('remove')]
+    assert effects == [('remove-stage', ('new', 'new.zip')), ('remove-private', 'new.json'),
+                       ('remove-private', 'journal')]
+    assert state['calls'][:2] == [('lock', 'consumer'), ('lock', 'refresh')]
+
+
+def test_maintenance_cleanup_partial_removal_keeps_authority_and_can_resume(maintenance_cleanup):
+    state, invoke, _ = maintenance_cleanup
+    before = state['journal']
+    state['partial'] = True
+    with pytest.raises(ValueError, match='still in use'):
+        invoke()
+    assert state['journal'] == before and state['selection'] is not None
+    assert state['names'] == {'new.zip', 'new.json'}
+    state['partial'] = False
+    assert invoke()['cleaned'] is True
+    assert state['names'] == set() and state['journal'] is None
+
+
+def test_maintenance_cleanup_crash_after_selection_removal_retires_only_exact_journal(maintenance_cleanup):
+    state, invoke, _ = maintenance_cleanup
+    state['names'] = set()
+    state['selection'] = None
+    assert invoke()['cleaned'] is True
+    assert [row for row in state['calls'] if row[0] == 'remove-private'] == [('remove-private', 'journal')]
+
+
+@pytest.mark.parametrize('change', ['unfinished', 'other-root', 'other-selection', 'other-registration',
+                                    'journal-changed', 'selection-changed', 'missing-selection',
+                                    'alias', 'request', 'handoff', 'uninstall'])
+def test_maintenance_cleanup_refuses_changed_or_unsettled_authority_before_removal(maintenance_cleanup, change):
+    state, invoke, journal = maintenance_cleanup
+    expected = hashlib.sha256(state['journal']).hexdigest()
+    if change == 'unfinished': journal['done'] = False
+    elif change == 'other-root': journal['setup']['root'] += '-other'
+    elif change == 'other-selection': journal['setup']['selectionSha256'] = 'f' * 64
+    elif change == 'other-registration': journal['registration'] = 'another-task'
+    elif change == 'journal-changed': journal['extra'] = 'changed after discovery'
+    elif change == 'selection-changed': state['selection'] = b'different selection'
+    elif change == 'missing-selection': state['names'].remove('new.json')
+    elif change == 'alias': state['names'].add('NEW')
+    elif change == 'request': state['request'] = {'status': 'open'}
+    elif change == 'handoff': state['handoff'] = True
+    elif change == 'uninstall': state['uninstall'] = True
+    state['journal'] = json.dumps(journal).encode()
+    with pytest.raises(ValueError):
+        invoke(sha=expected if change == 'journal-changed' else None)
+    assert not any(row[0].startswith('remove') for row in state['calls'])
+
+
+def test_maintenance_cleanup_prejournal_selection_requires_no_journal(maintenance_cleanup):
+    state, invoke, _ = maintenance_cleanup
+    with pytest.raises(ValueError, match='journal is present'):
+        invoke(no_journal=True)
+    state['journal'] = None
+    assert invoke(no_journal=True, sha='absent')['cleaned'] is True
+    assert state['names'] == set()
+
+
+def test_maintenance_failure_keeps_bounded_private_stdout_without_accepting_exit_two():
+    source = (SCRIPTS / 'windows_bootstrap_native.cs').read_text()
+    child = source[source.index('static string Child('):source.index('static string Helper(')]
+    assert 'Drain(process.StandardOutput,1048576,true)' in child
+    failure = child[child.index('if(process.ExitCode!=0)'):]
+    assert 'ChildPrefix.StartsWith("upgrade-",StringComparison.Ordinal)' in failure
+    assert 'name+".stdout.txt"),stdout.Result' in failure
+    assert 'failure.Add("stdoutCharacterLimit",1048576)' in failure
+    assert 'Need(process.ExitCode==0' in failure
+    assert 'Console.Write' not in failure
+
+
+def test_resumed_maintenance_verifies_retained_archive_without_installed_python():
+    source = (SCRIPTS / 'windows_bootstrap_native.cs').read_text()
+    body = source[source.index('static Dictionary<string,object> MaintainPackaged'):source.index('static int PackagedMaintenanceWindow')]
+    recovery = body[body.index('if(offered.Recovery)'):body.index('var arguments=')]
+    assert recovery.index('CheckHash(archive,') < recovery.index('CheckExtracted(archive,payload,')
+    assert 'Child(' not in recovery and 'ConsumerPython(' not in recovery
+    native = (ROOT / 'tests/windows/native_setup.Tests.cs').read_text()
+    for assertion in ('retained verification needs no installed host',
+                      'changed retained source refuses before execution',
+                      'unlisted retained source refuses before execution',
+                      'retained source remains pinned after verification'):
+        assert assertion in native

@@ -253,7 +253,7 @@ def restore_after_adoption(home, saved, bootstrap):
             if any(original.get(key) != validated.get(key) for key in
                    ("revision", "generation", "version", "componentDigest", "consumerBundle")):
                 raise BindingChanged("The retained generation qualification changed.")
-            write_private(path, saved)
+            write_private(path, saved, **({"owned_root": home} if os.name == "nt" else {}))
 
 
 def restore(home, promoted, previous, bootstrap, *, expected_bootstrap):
@@ -338,9 +338,13 @@ else:
     if consumer and (Path(bootstrap).parent / 'bundle.json').is_file():
         from .consumer_installation import baseline_runtime
         launcher = baseline_runtime(home).python
+    # A consumer bootstrap verifies the complete payload before its 30s graph
+    # probe. A managed Windows inventory of 20,509 files took 223s; allow twice
+    # that observed scan plus the graph and startup, without assuming faster IO.
+    timeout = 480 if consumer else 40
     output = await process(str(launcher), *(['-B'] if consumer else []), '-I', '-c', script, str(prefix),
         str(folder), validated['componentDigest'], str(home or ''),
-        validated.get('revision', ''), validated.get('generation', ''), timeout=40)
+        validated.get('revision', ''), validated.get('generation', ''), timeout=timeout)
     if output.strip() not in {'unsupported', 'compatible'}:
         raise ValueError('The application bootstrap compatibility check returned invalid data')
     return output.strip() == 'compatible'

@@ -33,10 +33,10 @@ DATA = ("shared", "app", "capture", "ownership", "import", "workspace", "export"
 # The running program. `finish` deletes these last, with one difference: a
 # file that this running program has mapped is moved into PARK instead.
 RUNNING = ("python", "tools")
-PACKAGED_RUNNING = ("host", "bin")
+PACKAGED_RUNNING = ("host", "bin", "new")
 PACKAGED_FILES = ("host.zip", "consumer-upgrade-selection.json",
-                  "consumer-adoption.json", "consumer-adoption-operation.json")
-_UPGRADE_FORMS = (r"upgrade-[0-9a-f]{32}\.log", r"upgrade-[0-9a-f]{32}-child-\d+\.(stderr\.txt|failure\.json)")
+                  "consumer-adoption.json", "consumer-adoption-operation.json", "new.json", "new.zip")
+_UPGRADE_FORMS = (r"upgrade-[0-9a-f]{32}\.log", r"upgrade-[0-9a-f]{32}-child-\d+\.(stderr\.txt|stdout\.txt|failure\.json)")
 # The flat folder that `finish` creates and holds for those few files. Only
 # the step after exit deletes in it.
 PARK = "unified-uninstall-last"

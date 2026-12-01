@@ -93,6 +93,7 @@ on:
       - tests/test_windows_consumer.py
       - tests/test_windows_consumer_adoption.py
       - tests/test_windows_consumer_upgrade.py
+      - tests/test_windows_packaged_maintenance.py
       - tests/test_windows_retained_worker_qualification.py
       - tests/test_windows_packaged_host.py
       - tests/test_windows_packaged_release.py
@@ -193,6 +194,7 @@ jobs:
           tests/test_windows_consumer.py
           tests/test_windows_consumer_adoption.py
           tests/test_windows_consumer_upgrade.py
+          tests/test_windows_packaged_maintenance.py
           tests/test_windows_retained_worker_qualification.py
           tests/test_windows_packaged_host.py
           tests/test_windows_packaged_release.py
@@ -241,6 +243,8 @@ jobs:
                   "portable transaction fixture replaces the Windows private-file transport; native packaged acceptance owns actual Windows writes",
               "tests/test_windows_consumer_upgrade.py":
                   "portable legacy transaction fixture uses POSIX paths and replaces Scheduler/private-file transport; native legacy acceptance is separate",
+              "tests/test_windows_packaged_maintenance.py":
+                  "portable packaged maintenance fixture replaces Scheduler/private-file transport; native Setup and installed maintenance acceptance are separate",
               "tests/test_windows_consumer_adoption.py":
                   "portable migration cases replace Scheduler/private-file transport; the real native database cases are selected individually above",
               "tests/test_updates_cache.py::test_real_edits_and_unproven_links_stay_protected[bytecode-mode]": NO_FILE_MODE,

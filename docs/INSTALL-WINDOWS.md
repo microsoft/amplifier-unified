@@ -38,6 +38,36 @@ Amplifier shows "Preparing chat…" during that time.
 
 To open Amplifier later, use the Start menu: **Amplifier Unified**.
 
+## Repair an update that times out
+
+An older Windows installation made with Setup can time out while checking an
+update's program files. Repairing it requires the new Windows Setup; publishing
+a newer app alone does not replace the installed updater.
+
+**The 0.138.10 Windows repair installer is still pending.** The current 0.138.9
+preview is not this repair. Use these steps only after the
+[download table](INSTALL.md#downloads) offers the repair installer:
+
+1. Let running work finish. Open the repair Setup file under the same Windows
+   account. Do not use **Run as administrator**.
+2. Choose **Yes** when Setup asks **“Update or repair Amplifier and keep your
+   chats and settings?”** Setup stops Amplifier normally before replacing its
+   program files. Your chats, settings and saved accounts stay in place.
+3. Wait for Setup to finish. Starting Amplifier is a separate choice: select
+   **Yes** at **“Start Amplifier now?”**, or **No** to leave it stopped and open
+   **Amplifier Unified** from the Start menu later.
+
+Keep that same Setup file. If the operation is interrupted, reopen it and follow
+its recovery or temporary-file cleanup prompt. Recovery checks the saved result
+without starting another update. Amplifier stays stopped until you choose to
+start it. If Setup asks you to run it again to finish updating, follow that message.
+
+This repair does not change your organization's download or certificate policies.
+Blocked component downloads are a separate issue; see
+[Network access](INSTALL.md#network-access) and share the blocked address with IT.
+
+## Other setup messages
+
 In these cases, setup or the first start does not finish. A message says what
 to do:
 
@@ -51,7 +81,7 @@ to do:
   organization manages this PC, ask its IT support to trust the certificate
   file named in the message for your account.
 
-Limits of this preview:
+## Preview limits
 
 - **PC:** Windows 11 with an Intel or AMD processor. ARM processors are not
   supported yet.

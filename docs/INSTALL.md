@@ -6,12 +6,12 @@ separately for each platform, so their current versions can differ.
 ## Downloads
 
 Use a download marked **Ready**, then follow the steps for your computer below.
-Mac previews are also available, with the limits described below. A pending row
+Windows and Mac previews are also available, with the limits described below. A pending row
 has no installer link yet.
 
 | Computer | Version | Download |
 | --- | --- | --- |
-| Windows 11, Intel or AMD | 0.138.9 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/AmplifierUnifiedSetup-0.138.9-windows-x64.exe) |
+| Windows 11, Intel or AMD | 0.138.9 | **Preview:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/AmplifierUnifiedSetup-0.138.9-windows-x64.exe) |
 | Mac, Apple silicon | 0.138.9 | **Preview:** [Download disk image](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-setup-0.138.9-darwin-aarch64.dmg) |
 | Mac, Intel | 0.138.9 | **Preview:** [Download disk image](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-setup-0.138.9-darwin-x86_64.dmg) |
 | Linux, Intel or AMD (x86-64) | 0.138.9 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-0.138.9-linux-x86_64.run) |
@@ -27,6 +27,11 @@ an earlier script installation to the full installer, follow
 Open the downloaded `.exe` under your usual Windows account and follow Setup.
 Do not use **Run as administrator**. When Amplifier opens, connect an AI account.
 Later, open **Amplifier Unified** from the Start menu.
+
+If an older Windows installation times out while checking an update's files,
+it needs the new Windows Setup repair. The **0.138.10 repair installer is still
+pending**; the app and its Windows installer become available separately. See
+[Repair an update that times out](INSTALL-WINDOWS.md#repair-an-update-that-times-out).
 
 The Windows preview is unsigned. Microsoft Edge may mark it as an uncommon
 download. If your computer permits it, open Downloads, choose the file's

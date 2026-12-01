@@ -165,6 +165,13 @@ namespace UnifiedBootstrap {
         }
         static void Extract(string archive, string destination, int entryLimit=4096, long expandedLimit=536870912,
                             bool completeHost=false) {
+            ArchiveContents(archive,destination,entryLimit,expandedLimit,completeHost,false);
+        }
+        static void CheckExtracted(string archive, string destination, int entryLimit, long expandedLimit) {
+            ArchiveContents(archive,destination,entryLimit,expandedLimit,true,true);
+        }
+        static void ArchiveContents(string archive, string destination, int entryLimit, long expandedLimit,
+                                    bool completeHost, bool retained) {
             long expanded=0; int files=0;
             var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var directories=new HashSet<string>(StringComparer.OrdinalIgnoreCase) { destination };
@@ -182,6 +189,9 @@ namespace UnifiedBootstrap {
                     Need(type==0 || type==0x8000 || type==0x4000,"Archive special-file refusal.");
                     var target=Path.GetFullPath(Path.Combine(destination,name));
                     Need(target.StartsWith(destination+"\\",StringComparison.OrdinalIgnoreCase),"Archive escaped its root.");
+                    // Same bound as InstallStorage.Address, checked during the
+                    // preflight so a longer maintenance stage writes no payload.
+                    Need(target.Length<=240,"Archive path length limit.");
                     bool directory=name.EndsWith("\\",StringComparison.Ordinal);
                     string parent=directory?target.TrimEnd('\\'):Path.GetDirectoryName(target);
                     while(!String.Equals(parent,destination,StringComparison.OrdinalIgnoreCase)) {
@@ -197,11 +207,45 @@ namespace UnifiedBootstrap {
                     }
                 }
                 if(completeHost) Storage.ReserveArchive(files,directories.Count);
-                Storage.CreateDirectory(destination);
+                if(retained) {
+                    // Read the exact authenticated archive again, pinning every
+                    // retained source file before any of its Python can run.
+                    // This works even if recovery has moved root/host aside.
+                    var pending=new Stack<string>();pending.Push(destination);
+                    while(pending.Count>0) {
+                        string folder=pending.Pop();
+                        using(var owned=Existing(folder)) {
+                            foreach(string path in Directory.EnumerateFileSystemEntries(folder)) {
+                                var attributes=File.GetAttributes(path);
+                                Need((attributes&FileAttributes.ReparsePoint)==0,"Retained archive contains a link.");
+                                if((attributes&FileAttributes.Directory)!=0) {
+                                    Need(directories.Contains(path),"Retained archive contains an unlisted folder.");
+                                    pending.Push(path);
+                                } else {
+                                    string relative=path.Substring(destination.Length+1);
+                                    Need(names.Contains(relative),"Retained archive contains an unlisted file.");
+                                }
+                            }
+                            owned.Validate();
+                        }
+                    }
+                } else Storage.CreateDirectory(destination);
                 foreach(var entry in zip.Entries) {
                     var name=entry.FullName.Replace('/','\\');
                     var target=Path.GetFullPath(Path.Combine(destination,name));
-                    if(name.EndsWith("\\",StringComparison.Ordinal)) { Storage.EnsureDirectory(target.TrimEnd('\\')); continue; }
+                    if(name.EndsWith("\\",StringComparison.Ordinal)) {
+                        if(!retained) Storage.EnsureDirectory(target.TrimEnd('\\'));
+                        continue;
+                    }
+                    if(retained) {
+                        Storage.TrustExecutable(target);
+                        Need(new FileInfo(target).Length==entry.Length,"Retained archive member size differs.");
+                        using(var input=entry.Open()) using(var digest=SHA256.Create()) {
+                            string expected=BitConverter.ToString(digest.ComputeHash(input)).Replace("-","").ToLowerInvariant();
+                            CheckHash(target,expected);
+                        }
+                        continue;
+                    }
                     Storage.EnsureDirectory(Path.GetDirectoryName(target));
                     using(var input=entry.Open()) using(var output=Storage.CreateFile(target)) {
                         CopyBounded(input,output,entry.Length); Need(output.Length==entry.Length,"Truncated archive entry."); output.Flush(true);
@@ -270,10 +314,15 @@ namespace UnifiedBootstrap {
                     // public status fields. Do not discard the only failure cause.
                     string name=ChildPrefix+sequence.ToString(CultureInfo.InvariantCulture);
                     PrivateText(Path.Combine(Storage.Root,name+".stderr.txt"),stderr.Result);
-                    PrivateText(Path.Combine(Storage.Root,name+".failure.json"),Json.Serialize(new Dictionary<string,object> {
+                    var failure=new Dictionary<string,object> {
                         {"stage",Stage},{"exitCode",process.ExitCode},{"stderrFile",name+".stderr.txt"},
                         {"stderrCharacterLimit",65536},{"mayBeTruncated",stderr.Result.Length==65536}
-                    }));
+                    };
+                    if(ChildPrefix.StartsWith("upgrade-",StringComparison.Ordinal)) {
+                        PrivateText(Path.Combine(Storage.Root,name+".stdout.txt"),stdout.Result);
+                        failure.Add("stdoutFile",name+".stdout.txt");failure.Add("stdoutCharacterLimit",1048576);
+                    }
+                    PrivateText(Path.Combine(Storage.Root,name+".failure.json"),Json.Serialize(failure));
                 }
                 Need(process.ExitCode==0,"Bootstrap child failed; partial state retained, no automatic retry.");
                 return stdout.Result.Trim();
@@ -558,6 +607,7 @@ namespace UnifiedBootstrap {
                 case "Unsafe/duplicate archive entry.": reason="archive-member"; break;
                 case "Archive special-file refusal.": reason="archive-file-type"; break;
                 case "Archive escaped its root.": reason="archive-path"; break;
+                case "Archive path length limit.": reason="archive-path-length"; break;
                 case "Truncated archive entry.": reason="archive-truncated"; break;
                 case "Artifact SHA-256 mismatch.": reason="artifact-digest"; break;
                 case "Complete host size differs.": reason="artifact-size"; break;
@@ -1090,6 +1140,387 @@ namespace UnifiedBootstrap {
                 return Text(installed,"kind")=="windows-consumer-preview";
             }
         }
+        // This fixed setup-authored program runs in the installed old/new Python,
+        // never the stage being removed. Its removal owners already ship in .6.
+        internal const string MaintenanceCleanupCode=@"
+def cleanup(root_text, journal_sha, selection_sha):
+    import hashlib, json, os, re, sys
+    from contextlib import ExitStack
+    from pathlib import Path
+    from amplifier_web import windows_files as files, windows_removal as removal
+    from amplifier_web import windows_launcher_refresh as refresh, windows_uninstall as uninstall
+    from amplifier_web import windows_consumer_payload as payload, windows_consumer_paths as paths
+    from amplifier_web.windows_consumer import _one_at_a_time
+    root = files.address(root_text)
+    prefix = payload.prefix(root)
+    if (os.name != 'nt' or files.address(sys.executable) != prefix / 'python.exe'
+            or not Path(payload.__file__).resolve().is_relative_to(prefix.resolve())
+            or not re.fullmatch('[a-f0-9]{64}', selection_sha)
+            or journal_sha != 'absent' and not re.fullmatch('[a-f0-9]{64}', journal_sha)):
+        raise ValueError('Installed cleanup binding refused')
+    home = paths.home(root)
+    if paths.from_home(home) != root:
+        raise ValueError('Installation data binding changed')
+    with _one_at_a_time(root), refresh._lock(home), ExitStack() as pins:
+        if uninstall.unfinished(root):
+            raise ValueError('Uninstall is unfinished')
+        owner = refresh.TaskService(home)
+        if Path(owner.launcher) != prefix or owner.handoff_in_flight():
+            raise ValueError('The installation is changing')
+        request = refresh.read_json(home, refresh.REQUEST)
+        if request and request.get('status') == 'open':
+            raise ValueError('Launcher maintenance is unfinished')
+        payload.qualification(root, payload.read(root))
+        services = pins.enter_context(files.directory(home / 'config/services', owned_root=home, create=False))
+        try:
+            raw = services.read_private(refresh.JOURNAL, limit=1048576)
+        except FileNotFoundError:
+            raw = None
+        journal_remove = None
+        if journal_sha == 'absent':
+            if raw is not None:
+                raise ValueError('Another maintenance journal is present')
+        else:
+            if raw is None or hashlib.sha256(raw).hexdigest() != journal_sha:
+                raise ValueError('The completed maintenance journal changed')
+            journal = json.loads(raw)
+            expected = {'root': str(root), 'selection': str(root / 'new.json'),
+                        'payload': str(root / 'new'), 'selectionSha256': selection_sha}
+            if (type(journal.get('schema')) is not int or journal['schema'] != 1
+                    or journal.get('done') is not True or journal.get('packaged') is not True
+                    or journal.get('setup') != expected or journal.get('root') != str(root)
+                    or journal.get('prefix') != str(prefix) or journal.get('registration') != owner.registration
+                    or journal.get('result') not in ('refreshed', 'rolled-back', 'unchanged')):
+                raise ValueError('No settled Setup operation owns these files')
+            journal_remove = pins.enter_context(services.removal_private(refresh.JOURNAL, journal_sha))
+        root_pin = pins.enter_context(files.directory(root, owned_root=root, create=False))
+        with removal.folder(root) as folder:
+            names = folder.names()
+            wanted = ('new', 'new.zip', 'new.json')
+            if any(name not in wanted and removal.same_name(name) in {removal.same_name(n) for n in wanted}
+                   for name in names):
+                raise ValueError('Maintenance names changed spelling')
+            selection_remove = None
+            if 'new.json' in names:
+                selection_remove = pins.enter_context(root_pin.removal_private('new.json', selection_sha))
+            elif journal_remove is None or 'new' in names or 'new.zip' in names:
+                raise ValueError('Staged files have no selected owner')
+            result = folder.remove(['new', 'new.zip'])
+            if result['leftCount'] or any(name in folder.names() for name in ('new', 'new.zip')):
+                raise ValueError('Some update files are still in use; run Setup again')
+            if selection_remove is not None:
+                selection_remove()
+            if journal_remove is not None:
+                journal_remove()
+        return {'ok': True, 'cleaned': True, 'started': False}
+if __name__ == '__main__':
+    import json, sys
+    print(json.dumps(cleanup(*sys.argv[1:])))
+";
+        internal sealed class PackagedMaintenance {
+            internal readonly string Payload;
+            internal readonly bool CleanupOnly;
+            internal readonly string OperationSha, SelectionSha;
+            internal bool Recovery { get {return Payload!=null && !CleanupOnly;} }
+            internal PackagedMaintenance(string payload, bool cleanupOnly=false, string journalSha=null, string selectionSha=null) {
+                Payload=payload;CleanupOnly=cleanupOnly;OperationSha=journalSha;SelectionSha=selectionSha;
+            }
+        }
+        internal static Dictionary<string,object> PrivateObject(InstallStorage owned, string path) {
+            // Nested service records need their private parents pinned too.
+            owned.TrustExecutable(path);
+            owned.HoldFile(path,false);
+            Need(new FileInfo(path).Length<=1048576,"Private setup record exceeds limit.");
+            var value=Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(path,Utf8));
+            Need(value!=null,"Private setup record is invalid.");
+            return value;
+        }
+        static bool SameTextFields(Dictionary<string,object> left, Dictionary<string,object> right, string[] names) {
+            return left.Count==names.Length && right.Count==names.Length && names.All(name=>Text(left,name)==Text(right,name));
+        }
+        static bool Flag(Dictionary<string,object> value, string name, bool expected) {
+            object actual;
+            return value!=null && value.TryGetValue(name,out actual) && actual is bool && (bool)actual==expected;
+        }
+        internal static bool PackagedSelectionNeedsUpdate(Dictionary<string,object> installed, Dictionary<string,object> selected) {
+            Need(Text(installed,"kind")=="windows-consumer-packaged" && installed["schema"] is int &&
+                (int)installed["schema"]==2,"The installed package record is invalid.");
+            Version previous=null, next=null;
+            Need(Regex.IsMatch(Text(installed,"version"),@"\A\d+\.\d+\.\d+\z") &&
+                Regex.IsMatch(Text(installed,"revision"),@"\A[a-f0-9]{40}\z") &&
+                Version.TryParse(Text(installed,"version"),out previous),"The installed version is invalid.");
+            Need(Version.TryParse(Text(selected,"version"),out next),"The selected version is invalid.");
+            // An older setup only opens the newer installation. The same public
+            // version must have exactly the same immutable identity.
+            int comparison=previous.CompareTo(next);
+            if(comparison==0) Need(Text(installed,"revision")==Text(selected,"source") &&
+                SameTextFields(Object(installed,"delivery"),Object(selected,"delivery"),
+                    new[]{"url","sha256","manifestSha256","target"}),"The same installed version has a different package identity.");
+            return comparison<0;
+        }
+        internal static string MaintenancePayload(string root, string payload) {
+            Need(payload==Path.Combine(root,"new"),"The saved maintenance package belongs to another folder.");
+            return payload;
+        }
+        internal static void ClaimMaintenanceSelection(InstallStorage owned, string root, byte[] selected) {
+            string selection=Path.Combine(root,"new.json");
+            if(File.Exists(selection)) {
+                owned.HoldFile(selection,false);
+                Need(new FileInfo(selection).Length<=262144 && File.ReadAllBytes(selection).SequenceEqual(selected),
+                    "Another Amplifier update is already staged in this folder.");
+                return;
+            }
+            Need(!Directory.Exists(selection) && !Directory.Exists(Path.Combine(root,"new")) &&
+                !File.Exists(Path.Combine(root,"new")) && !File.Exists(Path.Combine(root,"new.zip")) &&
+                !Directory.Exists(Path.Combine(root,"new.zip")),"Existing update files have no matching setup selection.");
+            // CREATE_NEW establishes custody before download or extraction.
+            // Never replace a different selection or adopt unbound stage files.
+            using(var output=owned.CreateFile(selection)) {output.Write(selected,0,selected.Length);output.Flush(true);}
+            owned.HoldFile(selection,false);
+        }
+        static string MaintenanceHome(string root, Dictionary<string,object> installed, InstallStorage owned) {
+            if(!installed.ContainsKey("paths") && !installed.ContainsKey("adoption")) return Path.Combine(root,"app");
+            // Read the existing adoption binding, never infer another data home.
+            // The Python owner validates it again before Stop or replacement.
+            string identity=Path.Combine(root,"consumer-adoption.json");
+            var record=PrivateObject(owned,identity);
+            var adoption=Object(installed,"adoption");
+            Need(adoption.Count==1 && Hash(identity)==Text(adoption,"identitySha256") &&
+                record["schemaVersion"] is int && (int)record["schemaVersion"]==1 && Text(record,"root")==root &&
+                SameTextFields(Object(record,"paths"),Object(installed,"paths"),new[]{"home","shared","ownership","workspace"}),
+                "The preserved installation identity changed.");
+            string home=Text(Object(record,"paths"),"home");
+            Need(Path.IsPathRooted(home) && Path.GetFullPath(home)==home && home!=root &&
+                !home.StartsWith(root+"\\",StringComparison.OrdinalIgnoreCase) &&
+                !root.StartsWith(home+"\\",StringComparison.OrdinalIgnoreCase),"The preserved data folder is invalid.");
+            using(var data=Existing(home)) {
+                var binding=PrivateObject(data,Path.Combine(home,"config","consumer-installation.json"));
+                Need(binding.Count==3 && binding["schemaVersion"] is int && (int)binding["schemaVersion"]==1 &&
+                    Text(binding,"root")==root && Text(binding,"identitySha256")==Text(adoption,"identitySha256"),
+                    "The preserved data folder belongs to another installation.");
+            }
+            return home;
+        }
+        static PackagedMaintenance PackagedMaintenanceOffer(string root) {
+            var plan=ConsumerSelection(NativePins.ConsumerPlan);
+            if(Text(plan,"kind")!="windows-consumer-packaged") return null;
+            using(var owned=Existing(root)) {
+                var installed=PrivateObject(owned,Path.Combine(root,"consumer-install.json"));
+                if(Text(installed,"kind")!="windows-consumer-packaged") return null;
+                string home=MaintenanceHome(root,installed,owned);
+                using(var data=Existing(home)) {
+                    string journal=Path.Combine(home,"config","services","launcher-refresh-journal.json");
+                    if(File.Exists(journal)) {
+                        var pending=PrivateObject(data,journal);
+                        object done;
+                        if(Flag(pending,"done",true) && pending.ContainsKey("setup")) {
+                            var setup=Object(pending,"setup");
+                            string payload=MaintenancePayload(root,Text(setup,"payload"));
+                            string selection=payload+".json", digest=Text(setup,"selectionSha256");
+                            Need(pending["schema"] is int && (int)pending["schema"]==1 && Flag(pending,"packaged",true) &&
+                                setup.Count==4 && Text(setup,"root")==root && Text(setup,"selection")==selection &&
+                                Regex.IsMatch(digest,@"\A[a-f0-9]{64}\z"),"The completed update record is invalid.");
+                            if(File.Exists(selection)) {owned.HoldFile(selection,false);CheckHash(selection,digest);}
+                            else Need(!Directory.Exists(selection) && !Directory.Exists(payload) && !File.Exists(payload) &&
+                                !Directory.Exists(payload+".zip") && !File.Exists(payload+".zip"),
+                                "The completed update files have no selected owner.");
+                            return new PackagedMaintenance(payload,true,Hash(journal),digest);
+                        }
+                        if(!pending.TryGetValue("done",out done) || !(done is bool) || !(bool)done) {
+                            Need(pending["schema"] is int && (int)pending["schema"]==1 &&
+                                pending.ContainsKey("packaged") && pending["packaged"] is bool && (bool)pending["packaged"],
+                                "Another launcher operation needs recovery.");
+                            var setup=Object(pending,"setup");
+                            string payload=MaintenancePayload(root,Text(setup,"payload"));
+                            string selection=payload+".json";
+                            Need(setup.Count==4 && Text(setup,"root")==root && Text(setup,"selection")==selection,
+                                "Another packaged maintenance operation needs recovery.");
+                            owned.HoldFile(selection,false);
+                            Need(new FileInfo(selection).Length<=262144 &&
+                                Hash(selection)==Text(setup,"selectionSha256") &&
+                                File.ReadAllBytes(selection).SequenceEqual(Convert.FromBase64String(NativePins.ConsumerPlan)),
+                                "Use the same setup file to recover this update.");
+                            return new PackagedMaintenance(payload,false,Hash(journal),Text(setup,"selectionSha256"));
+                        }
+                    }
+                }
+                string stagedSelection=Path.Combine(root,"new.json");
+                if(File.Exists(stagedSelection) || Directory.Exists(stagedSelection) ||
+                        File.Exists(Path.Combine(root,"new")) || Directory.Exists(Path.Combine(root,"new")) ||
+                        File.Exists(Path.Combine(root,"new.zip")) || Directory.Exists(Path.Combine(root,"new.zip"))) {
+                    owned.HoldFile(stagedSelection,false);
+                    Need(new FileInfo(stagedSelection).Length<=262144 &&
+                        File.ReadAllBytes(stagedSelection).SequenceEqual(Convert.FromBase64String(NativePins.ConsumerPlan)),
+                        "Use the original setup file to finish clearing its unfinished download.");
+                    return new PackagedMaintenance(Path.Combine(root,"new"),true,"absent",Hash(stagedSelection));
+                }
+                return PackagedSelectionNeedsUpdate(installed,plan)?new PackagedMaintenance(null):null;
+            }
+        }
+        static bool SameMaintenance(PackagedMaintenance left, PackagedMaintenance right) {
+            return left!=null && right!=null && left.Payload==right.Payload && left.CleanupOnly==right.CleanupOnly &&
+                left.OperationSha==right.OperationSha && left.SelectionSha==right.SelectionSha;
+        }
+        static void CleanupMaintenance(string root, PackagedMaintenance offered) {
+            Need(offered.CleanupOnly && SameMaintenance(PackagedMaintenanceOffer(root),offered),
+                "The maintenance cleanup changed; check it again.");
+            using(Storage=Existing(root)) {
+                string attempt=Guid.NewGuid().ToString("N");
+                LogPath=Path.Combine(root,"upgrade-"+attempt+".log");PrivateText(LogPath,"");
+                ChildPrefix="upgrade-"+attempt+"-child-";
+                string python=ConsumerPython(root,false);
+                var environment=EnvironmentFor(Path.Combine(root,"uv","uv.exe"),Path.Combine(root,"git","cmd","git.exe"));
+                Stage="Finishing the previous setup";
+                Need(Marked(root)=="installed","The folder is not a finished installation.");
+                // Child pins this installed executable through the existing
+                // Storage owner; no staged files remain pinned by Setup.
+                var result=Json.Deserialize<Dictionary<string,object>>(Child(python,
+                    new[]{"-B","-I","-c",MaintenanceCleanupCode,root,offered.OperationSha,offered.SelectionSha},environment));
+                Need(Flag(result,"ok",true) && Flag(result,"cleaned",true) && Flag(result,"started",false),
+                    "The installation did not confirm removal of its temporary update files.");
+                Storage.Validate();
+            }
+        }
+        static Dictionary<string,object> MaintainPackaged(string root, PackagedMaintenance offered) {
+            // Consent does not retain stale discovery authority. Recheck before
+            // staging, then the admitted Python owner checks again before effects.
+            var current=PackagedMaintenanceOffer(root);
+            Need(!offered.CleanupOnly && SameMaintenance(current,offered),"The installation changed; check it again.");
+            var plan=ConsumerSelection(NativePins.ConsumerPlan);
+            var delivery=Object(plan,"delivery");
+            Dictionary<string,string> environment;
+            using(Storage=Existing(root)) {
+                environment=EnvironmentFor(Path.Combine(root,"uv","uv.exe"),Path.Combine(root,"git","cmd","git.exe"));
+            }
+            // Keep the stage shorter than root/host, preserving the installed
+            // package's ordinary 240-character path budget on every account.
+            string payload=offered.Payload??Path.Combine(root,"new");
+            MaintenancePayload(root,payload);
+            string selection=payload+".json", archive=payload+".zip";
+            // Root/host and installed receipts are deliberately not pinned here:
+            // the canonical transaction must replace them and roll them back.
+            bool childStarted=false;
+            try {
+            using(Storage=Existing(root)) {
+                ClaimMaintenanceSelection(Storage,root,Convert.FromBase64String(NativePins.ConsumerPlan));
+                string attempt=Guid.NewGuid().ToString("N");
+                LogPath=Path.Combine(Storage.Root,"upgrade-"+attempt+".log");PrivateText(LogPath,"");
+                ChildPrefix="upgrade-"+attempt+"-child-";
+                if(!offered.Recovery && !Directory.Exists(payload)) {
+                    Need(!File.Exists(payload),"The saved update payload is not a folder.");
+                    Stage="Downloading the Amplifier update";
+                    if(!File.Exists(archive)) {
+                        string included=Path.Combine(Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location),"host.zip");
+                        CopyOrDownload(File.Exists(included)?included:Text(delivery,"url"),archive,8589934592L);
+                    }
+                    Storage.HoldFile(archive,false);
+                    CheckHash(archive,Text(delivery,"sha256"));
+                    Need(new FileInfo(archive).Length==Convert.ToInt64(plan["bytes"]),"Complete host size differs.");
+                    Stage="Unpacking the Amplifier update";
+                    Extract(archive,payload,200001,8589934592L,true);
+                }
+                string manifest=Path.Combine(payload,"bundle.json");
+                using(var staged=Existing(payload)) {
+                    staged.HoldFile(manifest,false);CheckHash(manifest,Text(delivery,"manifestSha256"));
+                    staged.Validate();
+                }
+                if(offered.Recovery) {
+                    Storage.HoldFile(archive,false);CheckHash(archive,Text(delivery,"sha256"));
+                    Need(new FileInfo(archive).Length==Convert.ToInt64(plan["bytes"]),"Complete host size differs.");
+                    Stage="Checking the saved Amplifier package";
+                    CheckExtracted(archive,payload,200001,8589934592L);
+                }
+                string python=Path.Combine(payload,"python","python.exe");
+                var arguments=new[]{"-B","-I","-m","amplifier_web.windows_consumer_upgrade",
+                    "--root",root,"--selection",selection,"--payload",payload};
+                if(!offered.Recovery) {
+                    Stage="Stopping Amplifier and keeping your work";
+                    childStarted=true;
+                    var stopped=Json.Deserialize<Dictionary<string,object>>(Child(python,
+                        arguments.Concat(new[]{"--stop-for-maintenance"}).ToArray(),environment));
+                    Need(Flag(stopped,"ok",true) && Flag(stopped,"stopped",true) && Flag(stopped,"started",false) &&
+                        Flag(stopped,"stopPreserved",true),
+                        "Amplifier did not confirm that it stopped.");
+                }
+                Stage=offered.Recovery?"Recovering the previous Amplifier update":"Updating Amplifier and keeping your chats";
+                childStarted=true;
+                var result=Json.Deserialize<Dictionary<string,object>>(Child(python,arguments,environment));
+                Need(Flag(result,"ok",true) && result.ContainsKey("committed") && result["committed"] is bool &&
+                    Flag(result,"started",false) && Flag(result,"stopPreserved",true),
+                    "The installation owner did not confirm its result.");
+                bool committed=(bool)result["committed"];
+                Need(committed?Text(result,"version")==Text(plan,"version") && Text(result,"revision")==Text(plan,"source") &&
+                    Flag(result,"dataPreserved",true) && Flag(result,"running",false) && Flag(result,"ready",false):
+                    result.ContainsKey("recovered") && result["recovered"] is bool && (bool)result["recovered"],
+                    "The installation owner did not confirm this update or recovery.");
+                Storage.Validate();
+                return result;
+            }
+            } catch {
+                // No staged program was started. The same fixed owner can clear
+                // this invocation's download/extraction after all pins close.
+                // An unknown child outcome never authorizes cleanup here.
+                if(!childStarted) {
+                    try {
+                        var cleanup=PackagedMaintenanceOffer(root);
+                        if(cleanup!=null && cleanup.CleanupOnly && cleanup.OperationSha=="absent")
+                            CleanupMaintenance(root,cleanup);
+                    } catch { /* Retain the exact selection and refuse a replay. */ }
+                }
+                throw;
+            }
+        }
+        static int PackagedMaintenanceWindow(string root, PackagedMaintenance offered) {
+            string question=offered.CleanupOnly?
+                "Finish clearing the previous setup's temporary files?\n\nYour installed app, chats and settings will stay as they are. Setup will not start or update Amplifier.":offered.Recovery?
+                "Recover the unfinished Amplifier update?\n\nSetup will check its saved result and leave Amplifier stopped. It will not start another update.":
+                "Update or repair Amplifier and keep your chats and settings?\n\nSetup will stop Amplifier before replacing its program files. You can start it again when the update finishes.";
+            if(Say(question,MessageBoxButtons.YesNo,MessageBoxIcon.Information)!=DialogResult.Yes) return 0;
+            Aftermath="Your chats and settings were not replaced. Keep this setup file to check or recover this update.";
+            Dictionary<string,object> outcome=null;bool settled=false;
+            using(var form=new Form {Text="Amplifier Setup",ClientSize=new Size(540,140),
+                FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false}) {
+                Stage="Preparing the Amplifier update";
+                var label=new Label {Left=20,Top=20,Width=500,Height=55,Text=Stage+"..."};
+                var bar=new ProgressBar {Left=20,Top=85,Width=500,Style=ProgressBarStyle.Marquee};
+                form.Controls.Add(label);form.Controls.Add(bar);
+                var timer=new System.Windows.Forms.Timer {Interval=250};
+                timer.Tick+=(sender,e)=>{label.Text=Stage+"...\n\nKeep this window open.";};
+                form.FormClosing+=(sender,e)=>{if(!settled)e.Cancel=true;};
+                form.Shown+=async(sender,e)=>{
+                    timer.Start();
+                    try {outcome=await Task.Run(()=>{
+                        if(offered.CleanupOnly) {
+                            CleanupMaintenance(root,offered);
+                            return new Dictionary<string,object>{{"cleaned",true}};
+                        }
+                        var result=MaintainPackaged(root,offered);
+                        var cleanup=PackagedMaintenanceOffer(root);
+                        Need(cleanup!=null && cleanup.CleanupOnly && cleanup.OperationSha!="absent",
+                            "The completed update did not leave its cleanup record.");
+                        CleanupMaintenance(root,cleanup);
+                        return result;
+                    });}
+                    catch(Exception error) {FailedStage=Stage;RecordFailure(root,error);ShowStop(error);}
+                    finally {settled=true;timer.Stop();form.Close();}
+                };
+                Application.Run(form);timer.Dispose();
+            }
+            if(outcome==null) return 1;
+            if(offered.CleanupOnly) {
+                Say("Setup cleared its temporary files. It did not start or update Amplifier.\n\nRun setup again when you are ready to continue.",
+                    MessageBoxButtons.OK,MessageBoxIcon.Information);
+                return 0;
+            }
+            if(!(bool)outcome["committed"]) {
+                Say("Setup recovered the previous update and left Amplifier stopped.\n\nNo new update was started. Run this setup file again when you are ready to update.",
+                    MessageBoxButtons.OK,MessageBoxIcon.Information);
+                return 0;
+            }
+            if(Say("Amplifier was updated. Your chats and settings were preserved.\n\nStart Amplifier now?",
+                MessageBoxButtons.YesNo,MessageBoxIcon.Information)!=DialogResult.Yes) return 0;
+            return SecondRun(root,false,true,true);
+        }
         static void UpgradeConsumer(string root) {
             var plan=ConsumerSelection(NativePins.ConsumerPlan);
             Need(Text(plan,"kind")=="windows-consumer-packaged","Complete host upgrade required.");
@@ -1285,7 +1716,11 @@ namespace UnifiedBootstrap {
                 catch(Exception error) { ShowStop(error); return 1; }
                 if(state=="adoption-pending") return AdoptionRecoveryWindow(root);
                 if(state=="installed") {
-                    try {return OffersPackagedUpgrade(root)?UpgradeWindow(root):OpenInstalled(root);}
+                    try {
+                        var maintenance=PackagedMaintenanceOffer(root);
+                        if(maintenance!=null) return PackagedMaintenanceWindow(root,maintenance);
+                        return OffersPackagedUpgrade(root)?UpgradeWindow(root):OpenInstalled(root);
+                    }
                     catch(Exception error) {ShowStop(error);return 1;}
                 }
                 return InstallWindow(root,state);
