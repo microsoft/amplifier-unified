@@ -95,12 +95,15 @@ try{
  await page.getByRole('button',{name:'Manage saved task',exact:true}).click();
  const task=page.getByRole('region',{name:'Saved task'});
  await task.getByLabel('Task objective').fill('Prepare weekday planning summaries');
+ // While a request is in flight the region also has a status for that request
+ // ("Saving task change…"). The saved task's own state line begins with "Task".
+ const taskState=task.getByRole('status').filter({hasText:/^Task /});
  await task.getByRole('button',{name:'Save task',exact:true}).click();
- await expect(task.getByRole('status')).toContainText('Task active');
+ await expect(taskState).toContainText('Task active');
  await task.getByRole('button',{name:'Pause task',exact:true}).click();
- await expect(task.getByRole('status')).toContainText('Task paused');
+ await expect(taskState).toContainText('Task paused');
  await task.getByRole('button',{name:'Resume task',exact:true}).click();
- await expect(task.getByRole('status')).toContainText('Task active');
+ await expect(taskState).toContainText('Task active');
  await call('view.update',{patch:{panel:'automation'}});
  await hub.getByRole('button',{name:'Create schedule',exact:true}).click();
  await expect(prompt).toHaveValue('Summarize weekday decisions and open risks. Do not send messages.');
