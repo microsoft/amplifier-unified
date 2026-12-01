@@ -143,6 +143,18 @@ that nothing changed. Recovery releases an early pause only after
 the unchanged original is confirmed stopped; it never repeats stop or starts
 either host. Installation leaves the host stopped until the person chooses Start.
 
+The native Setup parent delegates replacement of only `consumer-install.json`
+to that canonical adoption child. It validates and releases that exact private
+file's immutable handle for the child's compare-and-replace and rollback, then
+opens and validates the current named private file before continuing. Directory,
+executable and archive pins stay held; no retained handle gains DELETE sharing.
+A missing, linked or untrusted replacement leaves the parent unusable for further
+effects. If the child fails and revalidation also fails, both errors are retained.
+The recovery window separately validates and pins its existing private log for
+append, uses distinct private child diagnostics, and allows the already-validated
+root's ordinary entry writes only for the explicitly chosen rollback. Its
+directory pin still refuses replacement or deletion of the root itself.
+
 An omitted startup choice during migration preserves the discovery observation:
 an already stopped host stays stopped. A successful no-start migration is
 `installed`, not `ready`. Setup can offer **Start Amplifier** as a separate explicit

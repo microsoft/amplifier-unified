@@ -1620,10 +1620,14 @@ exact additional file and directory counts once: at most 200,001 files (the
 bundle's 200,000 inventory members and its manifest) and 200,001 directories.
 The combined ceiling is therefore 404,098 pins, including 4,096 slots for the
 other setup work. The entry and expanded-byte bounds also apply before writes.
-All owner, ACL, path, file-identity and sharing checks remain, and every pin
-stays held until its storage context closes. This fixes a complete package with
-more than 4,096 files failing during unpacking; it does not release pins early
-or treat a successful extraction as installation or model-use acceptance.
+All owner, ACL, path, file-identity and sharing checks remain. Extracted program
+and archive pins stay held until the storage context closes. The sole mutable
+adoption receipt uses the scoped child handoff described in
+[consumer installation](consumer-installation.md): its old file pin cannot also
+forbid the canonical child's atomic replacement and rollback. No retained handle
+gains DELETE sharing, and the replacement is privately revalidated before further
+effects. The extraction budget fixes complete packages with more than 4,096
+files; extraction success is not installation or model-use acceptance.
 
 Setup reads the sign-in task and changes no task. Only "not found" counts as
 absence.
