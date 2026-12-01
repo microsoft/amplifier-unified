@@ -81,6 +81,16 @@ namespace UnifiedBootstrap {
             NativeInstaller.RemoveUnfinished(root);
             Need(!Directory.Exists(root),name+": original unfinished cleanup completed");
         }
+        static void CheckExtracted(InstallStorage storage, string archive, string destination) {
+            var field=typeof(NativeInstaller).GetField("Storage",BindingFlags.Static|BindingFlags.NonPublic);
+            var method=typeof(NativeInstaller).GetMethod("CheckExtracted",BindingFlags.Static|BindingFlags.NonPublic);
+            object previous=field.GetValue(null);
+            try {
+                field.SetValue(null,storage);
+                try {method.Invoke(null,new object[]{archive,destination,200001,8589934592L});}
+                catch(TargetInvocationException error) {throw error.InnerException;}
+            } finally {field.SetValue(null,previous);}
+        }
         static Dictionary<string,object> ArchiveChecks(string work, string original) {
             var report=new Dictionary<string,object>();
             string archive=Path.Combine(work,"many-files.zip");
@@ -132,6 +142,10 @@ namespace UnifiedBootstrap {
             NativeInstaller.RemoveUnfinished(root);
             Need(!Directory.Exists(root),"partial ordinary-helper extraction is cleaned by the original owner");
             report["ordinaryPinBudgetPreserved"]=true;
+            string longArchive=Path.Combine(work,"long-path.zip");
+            string longName=new string('p',241-Path.Combine(work,"PathBound","host").Length-1);
+            Archive(longArchive,1,index=>longName,1);
+            ArchiveRefusal(work,"PathBound",longArchive,"archive-path-length",4096,536870912,true);
             string bytesArchive=Path.Combine(work,"expanded.zip");
             Archive(bytesArchive,1,index=>"implicit/large",17);
             ArchiveRefusal(work,"ExpandedBound",bytesArchive,"archive-expanded-limit",4096,16,true);
@@ -159,6 +173,107 @@ namespace UnifiedBootstrap {
             report["prewriteRefusals"]=new[]{"default-entry","expanded-bytes","files","implicit-directories","reservation"};
             if(original!=null) report["original"]=OriginalArchiveCheck(original);
             return report;
+        }
+        static void MaintenanceChecks(string work) {
+            var json=new JavaScriptSerializer();
+            var delivery=new Dictionary<string,object>{{"url","https://github.com/microsoft/amplifier-unified/releases/download/v1.2.4/amplifier-unified-1.2.4-windows-x86_64.zip"},
+                {"sha256",new string('a',64)},{"manifestSha256",new string('b',64)},{"target","windows-x86_64"}};
+            var selected=new Dictionary<string,object>{{"version","1.2.4"},{"source",new string('c',40)},{"delivery",delivery}};
+            var installed=new Dictionary<string,object>{{"schema",2},{"kind","windows-consumer-packaged"},
+                {"version","1.2.3"},{"revision",new string('d',40)},{"delivery",delivery}};
+            Need(NativeInstaller.PackagedSelectionNeedsUpdate(installed,selected),"older packaged bootstrap offers explicit maintenance");
+            installed["version"]="1.2.4";installed["revision"]=selected["source"];
+            Need(!NativeInstaller.PackagedSelectionNeedsUpdate(installed,selected),"same exact package only reopens");
+            installed["revision"]=new string('e',40);
+            Need(Refused(()=>NativeInstaller.PackagedSelectionNeedsUpdate(installed,selected)),"same version cannot change source identity");
+            installed["revision"]=selected["source"];
+            var altered=json.Deserialize<Dictionary<string,object>>(json.Serialize(delivery));
+            altered["sha256"]=new string('f',64);installed["delivery"]=altered;
+            Need(Refused(()=>NativeInstaller.PackagedSelectionNeedsUpdate(installed,selected)),"same version cannot change sealed archive");
+            installed["version"]="1.2.5";
+            Need(!NativeInstaller.PackagedSelectionNeedsUpdate(installed,selected),"older setup does not downgrade a newer bootstrap");
+            installed["version"]="unreadable";
+            Need(Refused(()=>NativeInstaller.PackagedSelectionNeedsUpdate(installed,selected)),"unreadable installed version refuses");
+            installed["version"]="1.2.3";installed["kind"]="windows-consumer-preview";
+            Need(Refused(()=>NativeInstaller.PackagedSelectionNeedsUpdate(installed,selected)),"legacy route is not packaged maintenance");
+            string root=Path.Combine(Path.GetTempPath(),"Amplifier");
+            string payload=Path.Combine(root,"new");
+            Need(NativeInstaller.MaintenancePayload(root,payload)==payload,"exact short private stage accepted");
+            foreach(string bad in new[]{Path.Combine(root,"host"),Path.Combine(root,"temp","u1234abcd"),
+                Path.Combine(root,"NEW"),Path.Combine(root,"new","host"),
+                Path.Combine(root,"temp","..","new"),Path.Combine(root+"-other","new")})
+                Need(Refused(()=>NativeInstaller.MaintenancePayload(root,bad)),"foreign, aliased or malformed maintenance stage refused");
+            byte[] selection=System.Text.Encoding.UTF8.GetBytes("exact immutable selection");
+            using(var storage=new InstallStorage(work,"MaintenanceSelection")) {
+                root=storage.Root;PrivateText(storage,NativeInstaller.Started,"{}");
+                NativeInstaller.ClaimMaintenanceSelection(storage,root,selection);
+                NativeInstaller.ClaimMaintenanceSelection(storage,root,selection);
+                Need(Refused(()=>NativeInstaller.ClaimMaintenanceSelection(storage,root,new byte[]{1,2,3})),
+                    "another selection cannot overwrite the claimed fixed slot");
+                Need(File.ReadAllBytes(Path.Combine(root,"new.json")).SequenceEqual(selection),
+                    "the original selected bytes remain intact");
+                storage.Validate();
+            }
+            NativeInstaller.RemoveUnfinished(root);
+            Need(!Directory.Exists(root),"selection fixture cleanup");
+            using(var storage=new InstallStorage(work,"MaintenanceOrphan")) {
+                root=storage.Root;PrivateText(storage,NativeInstaller.Started,"{}");
+                PrivateText(storage,"new.zip","unbound archive");
+                Need(Refused(()=>NativeInstaller.ClaimMaintenanceSelection(storage,root,selection)),
+                    "unbound retained archive cannot be adopted");
+                Need(!File.Exists(Path.Combine(root,"new.json")),"refusal leaves the fixed slot unclaimed");
+            }
+            NativeInstaller.RemoveUnfinished(root);
+            Need(!Directory.Exists(root),"unbound archive fixture cleanup");
+            string pathArchive=Path.Combine(work,"maintenance-path-budget.zip");
+            using(var storage=new InstallStorage(work,"MaintenancePaths")) {
+                root=storage.Root;PrivateText(storage,NativeInstaller.Started,"{}");
+                string relative=new string('p',240-Path.Combine(root,"host").Length-1);
+                Need(Path.Combine(root,"host",relative).Length==240 && Path.Combine(root,"new",relative).Length==239 &&
+                    Path.Combine(root,"temp","u1234abcd",relative).Length>240,
+                    "every installable host path fits the fixed maintenance stage");
+                Archive(pathArchive,1,index=>relative,1);
+                Extract(storage,pathArchive,Path.Combine(root,"new"),200001,8589934592L,true);
+                Need(File.Exists(Path.Combine(root,"new",relative)),"near-bound maintenance extraction succeeds");
+                storage.Validate();
+            }
+            NativeInstaller.RemoveUnfinished(root);
+            Need(!Directory.Exists(root),"near-bound stage fixture cleanup");
+            using(var storage=new InstallStorage(work,"MaintenanceRecord")) {
+                root=storage.Root;PrivateText(storage,NativeInstaller.Started,"{}");
+                storage.EnsureDirectory(Path.Combine(root,"config","services"));
+                PrivateText(storage,"config/services/journal.json","{\"done\":true}");
+            }
+            using(var storage=new InstallStorage(work,"MaintenanceRecord",true)) {
+                var record=NativeInstaller.PrivateObject(storage,Path.Combine(root,"config","services","journal.json"));
+                Need(record["done"] is bool && (bool)record["done"],"nested private journal traversed and pinned before reading");
+                storage.Validate();
+            }
+            NativeInstaller.RemoveUnfinished(root);
+            Need(!Directory.Exists(root),"nested journal fixture cleanup");
+            string retainedArchive=Path.Combine(work,"maintenance-retained.zip"), retainedFile;
+            Archive(retainedArchive,3,index=>"python/file"+index,1);
+            using(var storage=new InstallStorage(work,"MaintenanceRetained")) {
+                root=storage.Root;PrivateText(storage,NativeInstaller.Started,"{}");
+                Extract(storage,retainedArchive,Path.Combine(root,"new"),200001,8589934592L,true);
+                retainedFile=Path.Combine(root,"new","python","file0");
+            }
+            using(var storage=new InstallStorage(work,"MaintenanceRetained",true)) {
+                CheckExtracted(storage,retainedArchive,Path.Combine(root,"new"));
+                Need(!Directory.Exists(Path.Combine(root,"host")),"retained verification needs no installed host");
+                Need(Refused(()=>File.WriteAllText(retainedFile,"changed")),"retained source remains pinned after verification");
+            }
+            byte[] original=File.ReadAllBytes(retainedFile);
+            File.WriteAllText(retainedFile,"changed");
+            using(var storage=new InstallStorage(work,"MaintenanceRetained",true))
+                Need(Refused(()=>CheckExtracted(storage,retainedArchive,Path.Combine(root,"new"))),"changed retained source refuses before execution");
+            File.WriteAllBytes(retainedFile,original);
+            string extra=Path.Combine(root,"new","unexpected.py");File.WriteAllText(extra,"extra source");
+            using(var storage=new InstallStorage(work,"MaintenanceRetained",true))
+                Need(Refused(()=>CheckExtracted(storage,retainedArchive,Path.Combine(root,"new"))),"unlisted retained source refuses before execution");
+            File.Delete(extra);
+            NativeInstaller.RemoveUnfinished(root);
+            Need(!Directory.Exists(root),"retained source fixture cleanup");
         }
         static Dictionary<string,object> OriginalArchiveCheck(string archive) {
             int entries, files; long expanded;
@@ -638,6 +753,8 @@ namespace UnifiedBootstrap {
                 report["stage"]="failure diagnostics";
                 FailureChecks(work);
                 report["failureDiagnostics"]=true;
+                MaintenanceChecks(work);
+                report["packagedMaintenanceRoutes"]=true;
                 report["stage"]="existing native checks";
 
                 // Folder states, in a folder that this person owns privately.
