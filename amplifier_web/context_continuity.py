@@ -27,9 +27,11 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()).hexdigest()
 
 
-def _source_digest(messages):
+def _source_digest(messages, *, prefixes=None):
     """Hash the same canonical array without allocating one history-sized value."""
     if type(messages) is not list:
+        if prefixes:
+            raise ContextRecoveryError("recovery_source_changed")
         return digest(messages)
     state = hashlib.sha256(b"[")
     try:
@@ -41,7 +43,14 @@ def _source_digest(messages):
             encoded = json.dumps([row], sort_keys=True, separators=(",", ":"),
                                  ensure_ascii=False, allow_nan=False).encode()
             state.update(memoryview(encoded)[1:-1])
+            if prefixes and index + 1 in prefixes:
+                prefix = state.copy()
+                prefix.update(b"]")
+                if prefix.hexdigest() != prefixes[index + 1]:
+                    raise ContextRecoveryError("recovery_source_changed")
     except UnicodeEncodeError:
+        if prefixes:
+            raise  # Never fall back to a whole-history hash without its prefix checks.
         # Preserve the original whole-input error position.
         return digest(messages)
     state.update(b"]")
@@ -462,6 +471,8 @@ class ContextContinuity:
                                        or call["report"].get("sourceCheckpointSha256") is not None
                                        for call in calls)):
                             raise ValueError()
+                for row in journal["attempts"].values():
+                    self._superseded_recoveries(row, journal["attempts"])
             except FileNotFoundError:
                 journal = {"version": 1, "current": None, "attempts": {}}
             except (ValueError, OSError, TypeError, AttributeError, KeyError):
@@ -843,17 +854,66 @@ class ContextContinuity:
             raise
         current_guard()
 
-    def _check_other_recovery_ownership(self, own):
+    @staticmethod
+    def _manual_recovery_digest(row, identity):
+        # This receipt remains uncertain evidence. A different selected model
+        # can own independent work, never adopt its progress or installation.
+        if (not isinstance(row, dict) or "uncountedVersion" in row
+                or "kind" in row and row["kind"] != "native-recovery"
+                or row.get("state") not in {"failed", "refused", "unknown"}
+                or "candidateSha256" in row or "installedCandidate" in row
+                or not isinstance(row.get("identity"), dict)
+                or not all(isinstance(row["identity"].get(key), str) and row["identity"][key].strip()
+                           for key in ("provider", "model"))
+                or row.get("identity") == identity):
+            return None
+        state = hashlib.sha256()
+        encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"),
+                                   ensure_ascii=False, allow_nan=False)
+        for chunk in encoder.iterencode(row):
+            state.update(chunk.encode())
+        return state.hexdigest()
+
+    @classmethod
+    def _superseded_recoveries(cls, record, attempts):
+        if "supersededRecoveries" not in record:
+            return {}
+        bindings = record["supersededRecoveries"]
+        if (record.get("kind") != "model-transition"
+                or not record.get("sourceCheckpointSha256")
+                or not isinstance(bindings, dict) or not bindings):
+            raise ValueError("Invalid manual recovery supersession")
+        for command, expected in bindings.items():
+            if (command == record["commandId"] or command not in attempts
+                    or not isinstance(expected, str)
+                    or cls._manual_recovery_digest(attempts[command], record["identity"]) != expected):
+                raise ValueError("Changed manual recovery supersession")
+        return bindings
+
+    def _check_other_recovery_ownership(self, own, *, supersede=False):
+        try:
+            retained = self._superseded_recoveries(own, self._journal["attempts"]) if own else {}
+        except ValueError:
+            raise ContextRecoveryError("recovery_unreconciled") from None
+        bindings = {}
         for row in self._journal["attempts"].values():
             if row.get("setAside") and "uncountedVersion" in row:
                 continue
             if row is own:
                 continue
+            if row["commandId"] in retained:
+                continue
             if (row["state"] in {"pending", "running", "installing", "unknown"}
                     or row["state"] != "committed" and (
-                        row.get("candidateSha256") or row.get("kind") != "model-transition"
+                        "candidateSha256" in row or "installedCandidate" in row
+                        or row.get("kind") != "model-transition"
                         and (row.get("progress") or row.get("completedParts")))):
+                witness = self._manual_recovery_digest(row, self._identity) if supersede else None
+                if witness:
+                    bindings[row["commandId"]] = witness
+                    continue
                 raise ContextRecoveryError("recovery_unreconciled")
+        return bindings
 
     async def _reconcile_transition(self, record):
         """Inspect a possibly committed install, never replay its write or calls."""
@@ -885,6 +945,7 @@ class ContextContinuity:
         """Create one bounded journal transaction, never a rejected-import escape."""
         foreground = self._foreground()
         guard, contract = self._fresh_guard(transition=True)
+        guard = self._transition_guard({"foreground": foreground, "contract": contract})
         messages = await _guarded(guard, self.coordinator.get_capability("context.history"))
         if not isinstance(messages, list) or not messages:
             raise ContextRecoveryError("recovery_source_unavailable")
@@ -898,7 +959,8 @@ class ContextContinuity:
         existing = self._journal["attempts"].get(command)
         # Check other ownership before either creating OR rebinding this row.
         # Its own acknowledged progress has separate, stricter resume guards.
-        self._check_other_recovery_ownership(existing)
+        superseded = self._check_other_recovery_ownership(existing,
+            supersede=existing is None and checkpoint is not None and self._transition is not None)
         if existing:
             if existing["state"] == "committed":
                 if existing["contract"] != contract:
@@ -953,17 +1015,38 @@ class ContextContinuity:
         maximum = getattr(self.coordinator.get("context"), "config", {}).get("summary_max_calls", 16)
         if type(maximum) is not int or maximum < 1:
             raise ContextRecoveryError("transition_budget_unavailable")
+        prefixes = {}
+        for prior_command in superseded:
+            source = self._journal["attempts"][prior_command]["sourceRevision"]
+            end, sha = source["messages"], source["sha256"]
+            if (not 0 < end <= len(messages)
+                    or end in prefixes and prefixes[end] != sha):
+                raise ContextRecoveryError("recovery_source_changed")
+            prefixes[end] = sha
+        source_sha = _source_digest(messages, prefixes=prefixes)
+        if superseded:
+            self._check_transition_file({"sourceCheckpointDigest": source_digest})
         epoch = await _guarded(guard, self._interruption_revision)
+        if superseded:
+            self._check_transition_file({"sourceCheckpointDigest": source_digest})
+            if self._check_other_recovery_ownership(None, supersede=True) != superseded:
+                raise ContextRecoveryError("recovery_unreconciled")
         record = {"commandId": command, "kind": "model-transition", "state": "pending", "code": None,
             "interruptionRevision": epoch, "targetBytes": 1_500_000, "contract": contract,
             "identity": copy.deepcopy(self._identity), "foreground": foreground,
-            "sourceRevision": {"messages": len(messages), "sha256": digest(messages)},
+            "sourceRevision": {"messages": len(messages), "sha256": source_sha},
             "sourceCheckpointDigest": source_digest, "sourceCheckpoint": checkpoint,
             "sourceCheckpointSha256": (checkpoint or {}).get("sha256"),
             "progress": None, "completedParts": 0, "calls": [], "maxCalls": maximum}
+        if superseded:
+            record["supersededRecoveries"] = superseded
         self._journal["attempts"][command] = record
         self._journal["current"] = command
-        self._write_recovery()
+        try:
+            self._write_recovery()
+        except BaseException:
+            self._journal = None  # An unacknowledged save grants no in-memory authority.
+            raise
         guard()
         return record
 
