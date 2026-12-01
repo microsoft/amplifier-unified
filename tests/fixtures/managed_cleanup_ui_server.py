@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -12,6 +13,9 @@ from amplifier_web.session_files import sessions_dir
 
 
 async def main(home):
+    # Native history and execution ownership have separate roots. Keep both
+    # inside this disposable scene rather than inheriting the runner's home.
+    os.environ['AMPLIFIER_SESSION_STATE_HOME'] = str(home / 'ownership')
     app = await fixture.main(home)
     service = app['service']
     records = {}

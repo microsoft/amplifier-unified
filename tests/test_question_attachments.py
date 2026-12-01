@@ -48,6 +48,8 @@ class MediaRuntime:
     def __init__(self, home):
         from amplifier_web.host.media import NAMESPACE, RequestOnlyRegistry
         self.sent, self.canonical = [], []
+        self.workers = {}
+        self.admission_lock = asyncio.Lock()
         self.home = home
         self.registry = RequestOnlyRegistry(home / 'test-issuance.json')
         capabilities = {'web.media.composer': object(),
@@ -57,6 +59,11 @@ class MediaRuntime:
         self.coordinator = SimpleNamespace(get_capability=capabilities.get)
         self.context = attachments.MediaAttachmentContext(
             SimpleNamespace(add_message=self.append), self.coordinator)
+
+    def _admission(self, _sid):
+        # The current send adapter checks existing workers before preparation.
+        # This in-process collector has none; retain its serialized admission.
+        return self.admission_lock
 
     def _check_execution(self, *args):
         return None
@@ -105,7 +112,7 @@ async def test_answer_media_enters_normal_runtime_checkpoint_once_without_chat_d
             saved = (await app.dispatch('question.answer', args, command_id='answer-with-media'))['result']
             assert saved['answer']['text'] == '**Review** these files'
             assert saved['answer']['attachments'] == [first, second]
-            assert saved['delivery']['status'] == 'accepted'
+            assert saved['delivery']['status'] == 'accepted', saved['delivery']
             assert {key: client.get(key) for key in ordinary} == ordinary
             duplicate = await app.dispatch('question.answer', args, command_id='answer-with-media')
             assert duplicate['duplicate']
@@ -319,6 +326,13 @@ async def test_question_answer_actual_loop_creates_native_provenance_and_pixels(
     class LoopTransport:
         send = RuntimeManager.send
 
+        def __init__(self):
+            self.workers = {}
+            self.admission_lock = asyncio.Lock()
+
+        def _admission(self, _sid):
+            return self.admission_lock
+
         def _check_execution(self, *args):
             return None
 
@@ -341,7 +355,7 @@ async def test_question_answer_actual_loop_creates_native_provenance_and_pixels(
         with app.clients.bind('writer'):
             row = (await upload(app, q))['result']['attachment']
             result = await app.dispatch('question.answer', answer(q, [row], text=''))
-        assert result['result']['delivery']['status'] == 'accepted'
+        assert result['result']['delivery']['status'] == 'accepted', result['result']['delivery']
         async with asyncio.timeout(5):
             while not any(event['type'] == 'generation.finished' for event in loop_runtime.events):
                 if execution.done():

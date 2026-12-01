@@ -1246,6 +1246,14 @@
     {
       "id": "suggestion-readiness",
       "command": ["node", "tests/web/suggestion-readiness-browser.mjs"]
+    },
+    {
+      "id": "question-answer-host",
+      "command": ["node", "tests/web/question-answer-host-browser.mjs"],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/question-answer-host"
+      }
     }
   ],
   "scenarioOrder": [
@@ -1431,6 +1439,37 @@
     "attachment-preview",
     "transcript-suggestion-mounted",
     "transcript-suggestion-boot",
-    "suggestion-readiness"
+    "suggestion-readiness",
+    "question-answer-host",
+    "entry65-safe-entry",
+    "shell-refresh-recovery",
+    "v5-extension-contracts",
+    "navigation-workspace-remainders",
+    "workspace-navigation-focus",
+    "workspace-create-validation",
+    "question-answer-focus",
+    "computer-picker-focus",
+    "new-draft-focus",
+    "canvas-file-focus",
+    "check-delivery-focus",
+    "advanced-read-focus",
+    "output-read-focus",
+    "entry-recovery",
+    "pdf-page-focus",
+    "settings-reverse-tab",
+    "settings-depth",
+    "model-options-depth",
+    "computers-scope",
+    "computers-controls",
+    "u03-u08-settings",
+    "u04-diagnostics",
+    "u05-storage",
+    "u06-capacity",
+    "i01-destructive-unknown-negative",
+    "i07-crossfield-retained-pair",
+    "u07-advanced",
+    "u08-everyday",
+    "work-ux-components",
+    "work-ux-visible-entry"
   ]
 }
