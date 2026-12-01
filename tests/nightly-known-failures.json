@@ -39,6 +39,7 @@
       "cross-workspace-handoff": "Hangs in about 1 of 8 runs since 0.138.11, also on the hosted runner: in phase failed-open-guard the canvas.show action never returns (cross-workspace-handoff-browser.mjs:359) and the scenario ends at its time limit. Not seen in 30 runs at 0.138.10. Cause not found.",
       "delivery-new-chat": "Owned by the selected web client. Requires that Close sends no action and on most runs finds a passive externalAgents.list; it passed in 1 of 8 hosted runs of 2026-12-01. Cause not examined.",
       "execution-actions": "Failed and then passed in one hosted run of 2026-12-01: an expected object with `current: true` and a `recent-events` receipt did not match what the page reported (execution-actions-browser.mjs:30). Cause not examined.",
+      "execution-observability": "Failed in one of eleven hosted runs of 2026-12-01 (46653107074): the \"Conversation status\" region was not found (execution-observability-browser.mjs:34). Cause not examined.",
       "grouped-work-inspector": "Its fixture control sometimes answers 400 \"The requested conversation changed. Open it again.\" Failed on 3 of the 4 nights that reached it. May be a real race in the product.",
       "input-status": "Owned by the selected web client. Compares an exact list of actions and on most runs finds the passive computers.list that the computer chooser of 0.137.0 sends; it passed in 1 of 8 hosted runs of 2026-12-01.",
       "live-history": "Failed in 1 of 4 hosted runs of 2026-12-01 and in 3 of 5 local runs: in step \"single-wheel-held-page\" a count that must be 2 was 1. Cause not examined.",
@@ -54,7 +55,8 @@
       "shared-landing": "Failed in 1 of 4 hosted runs of 2026-12-01: a count that must be greater than 1 was 1 (shared-landing-browser.mjs:130). Cause not examined.",
       "state-transport": "On some runs `color-scheme` is \"light dark\" where \"dark\" is expected (3 of the last 7 nights; failed and then passed in one hosted run of 2026-12-01). Cause not examined.",
       "storage-cleanup-settings": "The alert in \"Saved test evidence\" is sometimes not found. Cause not found.",
-      "suggestion-readiness": "Failed in 2 of 4 hosted runs of 2026-12-01: the \"Use suggested message\" button did not appear. Cause not examined."
+      "suggestion-readiness": "Failed in 2 of 4 hosted runs of 2026-12-01: the \"Use suggested message\" button did not appear. Cause not examined.",
+      "tool-previews": "Failed and then passed in one hosted run of 2026-12-01 (46667001363): an expected object did not match what the page reported (tool-previews-browser.mjs:25). Cause not examined."
     }
   },
   "python": {

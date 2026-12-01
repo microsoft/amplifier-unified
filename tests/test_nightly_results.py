@@ -106,7 +106,6 @@ def test_a_diagnostic_pass_keeps_the_first_unexpected_failure_and_both_results()
               'steady': 'failed'}
     changed = {}
     assert results.judge(outcomes, named_failures, {}, second=second, changed=changed) == [
-        ('flaky-failure', 'failed, then passed: classify or repair the unexpected failure'),
         ('not-run-again', 'failed'),
         ('real-failure', 'failed twice'),
         ('steady', 'failed on the second run')]
@@ -134,7 +133,7 @@ def test_unsafe_cleanup_and_unrun_items_stay_red_despite_later_results_and_named
     assert changed == {name: (first, second[name]) for name, first in outcomes.items()}
 
 
-def test_a_changed_result_is_reported_without_clearing_the_unexpected_failure(tmp_path, monkeypatch, capsys):
+def test_a_complete_diagnostic_pass_is_unstable_and_preserves_both_results(tmp_path, monkeypatch, capsys):
     summary = tmp_path / 'summary.md'
     monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(summary))
     names(tmp_path, browser={'fails': {'stale': 'Reason.'}})
@@ -144,10 +143,12 @@ def test_a_changed_result_is_reported_without_clearing_the_unexpected_failure(tm
     verdict = tmp_path / 'verdict.json'
     command = ['browser', '--results', str(first), '--verdict', str(verdict)]
     assert results.main(command, root=tmp_path) == 1
-    assert results.main([*command, '--second', str(again), str(tmp_path / 'missing/results.json')], root=tmp_path) == 1
+    assert results.main([*command, '--second', str(again), str(tmp_path / 'missing/results.json')], root=tmp_path) == 0
     assert json.loads(verdict.read_text())['changedOnSecondRun'] == {'flaky': ['failed', 'passed']}
-    assert json.loads(verdict.read_text())['problems'] == [
-        ['flaky', 'failed, then passed: classify or repair the unexpected failure']]
+    assert json.loads(verdict.read_text())['problems'] == []
+    assert json.loads(verdict.read_text())['outcome'] == 'unstable'
+    assert json.loads(verdict.read_text())['newlyUnstable'] == ['flaky']
+    assert json.loads(first.read_text())['scenarios'][1]['status'] == 'failed'
     assert '::warning title=Changed result on a second run::flaky: failed, then passed.' in capsys.readouterr().out
     text = summary.read_text()
     assert '### Changed result on a second run' in text and '| `flaky` | failed | passed |' in text
@@ -165,7 +166,8 @@ def test_recovered_named_failure_is_a_pass_with_visible_stale_debt(tmp_path, mon
     assert results.main(['browser', '--results', str(path), '--verdict', str(verdict)], root=tmp_path) == 0
     assert json.loads(verdict.read_text())['recovered'] == ['repaired']
     assert json.loads(verdict.read_text())['problems'] == []
-    assert 'RECOVERED  repaired: review and remove the stale debt entry' in capsys.readouterr().out
+    assert '::warning title=Recovered named failure::repaired: review and remove the stale debt entry' in capsys.readouterr().out
+    assert json.loads(verdict.read_text())['outcome'] == 'passed'
     assert '### Recovered named failures' in summary.read_text()
     assert '| `repaired` | Original failure. |' in summary.read_text()
 
@@ -310,7 +312,7 @@ def test_a_plan_lane_reads_every_receipt_and_keeps_an_unrun_reason(tmp_path):
     first = receipt(tmp_path / 'a/results.json', [('one', 'passed', None), ('two', 'failed', 'timeout')])
     second = receipt(tmp_path / 'b/results.json', [('three', 'unrun', 'budget_exhausted'), ('four', 'running', None)])
     outcomes, seconds = results.plan_outcomes([first, second])
-    assert outcomes == {'one': 'passed', 'two': 'failed', 'three': 'no result (budget_exhausted)',
+    assert outcomes == {'one': 'passed', 'two': 'no result (timeout)', 'three': 'no result (budget_exhausted)',
                         'four': 'no result (running)'}
     assert seconds['one'] == 1.5
 
@@ -331,6 +333,7 @@ def test_a_plan_lane_passes_only_when_results_match_the_names(tmp_path, monkeypa
     assert results.main(['readiness', '--results', str(path), '--verdict', str(verdict)], root=tmp_path) == 0
     assert json.loads(verdict.read_text()) == {
         'schemaVersion': 1, 'lane': 'readiness', 'part': None, 'results': 3, 'complete': True, 'problems': [],
+        'outcome': 'passed', 'newlyUnstable': [],
         'failedAsNamed': ['stale'], 'recovered': [], 'unstable': {'varies': 'passed'}, 'changedOnSecondRun': {}}
     assert 'FAILED AS NAMED  stale' in capsys.readouterr().out
     receipt(path, [('good', 'failed', None), ('stale', 'passed', None), ('varies', 'failed', None)])
@@ -406,6 +409,25 @@ def test_named_debt_cannot_excuse_execution_errors_or_missing_test_coverage(tmp_
     assert results.judge({'known': 'skipped'}, {}, {'known': 'r'}) == [('known', 'skipped')]
     assert results.judge({'known': 'failed'}, {'known': 'r'}, {}, second={'known': 'error'}) == [
         ('known', 'second run: error')]
+
+
+@pytest.mark.parametrize('change,expected', [
+    ({'reason': 'timeout'}, 'no result (timeout)'),
+    ({'reason': 'log_capture_timeout'}, 'no result (log_capture_timeout)'),
+    ({'reason': 'interrupted'}, 'no result (interrupted)'),
+    ({'cleanup': {'terminated': 1, 'remaining': []}}, 'error (cleanup)'),
+    ({'cleanup': {'terminated': 0, 'remaining': ['unknown']}}, 'error (unsafe_cleanup)'),
+])
+def test_nonassertion_failure_is_never_retry_eligible_or_excused_by_later_pass(tmp_path, change, expected):
+    first = receipt(tmp_path / 'out/results.json', [('case', 'failed', None)])
+    data = json.loads(first.read_text())
+    data['scenarios'][0].update(change)
+    first.write_text(json.dumps(data))
+    outcomes, _ = results.plan_outcomes([first])
+    assert outcomes == {'case': expected}
+    assert results.unexpected(outcomes, {}, {}) == []
+    assert results.judge(outcomes, {}, {}, second={'case': 'passed'}) == [('case', expected)]
+    assert results.judge(outcomes, {'case': 'debt'}, {}, second={'case': 'passed'}) == [('case', expected)]
 
 
 def test_python_reads_the_compressed_record_too(tmp_path):

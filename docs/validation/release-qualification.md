@@ -850,17 +850,20 @@ and one failing item does not stop the items after it. After a lane's run,
 `scripts/nightly_results.py` compares each result with
 `tests/nightly-known-failures.json`:
 
-- A failing item that the file does not name fails the lane.
+- An unnamed assertion failure fails the lane unless its one diagnostic run
+  completes and passes. That pair is **unstable**, never a clean pass.
 - An item named under `fails` that passes is reported as recovered. Review and
-  remove its stale debt entry; recovery never fails the lane or triggers a rerun.
+  remove its stale debt entry; a warning and summary keep it visible, but recovery
+  never fails the lane or triggers a rerun.
 - An item named under `unstable` may pass or fail.
-- Setup/teardown errors, an item without a result, and a name that matches no
-  item fail the lane, even when the item has a named debt.
+- Setup/teardown errors, timeouts, cleanup intervention, an item without a result,
+  and a name that matches no item fail the lane, even with a named debt.
 
 An unnamed readiness or browser failure can run once more for diagnosis, with
 a fresh evidence folder (`scripts/nightly_second_run.py`). Both results remain
-visible. A later pass does not clear the unexpected failure: classify it with
-its evidence or repair it. More than 20 unexpected failures do not run again.
+visible. A failed-then-passed pair is reported as unstable and needs investigation;
+failed twice stays red. No result is rewritten and no debt entry is added
+automatically. More than 20 unexpected failures do not run again.
 The runner stops when cleanup is unresolved. No diagnostic rerun, later
 readiness phase or remaining scenario starts on that same host; missing results
 stay red. An error on a diagnostic run also stays red. The full Python lane has
@@ -873,6 +876,15 @@ tests and not in a workflow because the nightly checks out a release: a release
 is compared with the names of its own revision. A revision without the file
 names nothing. The comparison is in the job summary and in `verdict.json` of the
 lane's results.
+
+The existing post-release report reads small verdict-only artifacts, without
+downloading browser captures or Python logs. It names newly unstable and recovered
+items and links the original verification run containing both results. A newly
+unstable result keeps the existing per-release issue open (or creates that one
+issue), without making the lane red or calling it passed. Recovered-only items
+create no issue. Missing verdict detail remains visible as incomplete reporting.
+On a partial rerun, the report uses each part's latest verdict for the same release;
+other parts retain their original results. Package-smoke reports remain separate.
 
 Readiness runs its scripts through the browser runner from two plans:
 `tests/web/readiness-checks.json`, and after the package reinstall

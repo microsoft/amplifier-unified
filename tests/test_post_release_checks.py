@@ -625,6 +625,141 @@ def test_failure_tracking_is_per_release_and_recovery_closes_it(monkeypatch, fai
         assert writes[0][1]['title'] == 'Post-release verification: v1.2.3'
 
 
+def nightly_detail(lane='browser', part='1/4', **changes):
+    return {'schemaVersion': 1, 'lane': lane, 'part': part, 'complete': True, 'problems': [],
+            'failedAsNamed': [], 'unstable': {}, 'changedOnSecondRun': {}, 'newlyUnstable': [],
+            'recovered': [], **changes}
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_unstable_broad_outcome_tracks_same_issue_without_failing_lane(monkeypatch, existing):
+    row = nightly_detail(newlyUnstable=['varies'], recovered=['repaired'])
+    report = checks.build_report(results(), 'owner/app', '12', '11', verdicts=[row])
+    assert report['outcome'] == 'unstable' and report['failed'] == []
+    assert report['unstable'] == ['browser / varies']
+    assert '**unstable**' in report['body'] and '**passed**' not in report['body']
+    assert 'failed, then passed' in report['body'] and 'repaired' in report['body']
+    assert 'actions/runs/12' in report['body']
+    calls = []
+    def gh(*args, payload=None):
+        calls.append((args, payload))
+        return [[{'number': 10, 'body': report['marker']}] if existing else []] if payload is None else {}
+    monkeypatch.setattr(checks, 'gh', gh)
+    checks.track_report('owner/app', report)
+    writes = [(args, payload) for args, payload in calls if payload is not None]
+    assert len(writes) == 1
+    if existing:
+        assert 'PATCH' in writes[0][0] and writes[0][1]['state'] == 'open'
+    else:
+        assert 'POST' in writes[0][0] and writes[0][1]['title'] == report['title']
+
+
+def test_recovered_detail_is_visible_but_does_not_create_an_issue(monkeypatch):
+    report = checks.build_report(results(), 'owner/app', '12', '11',
+                                 verdicts=[nightly_detail(recovered=['repaired'])])
+    assert report['outcome'] == 'passed' and report['recovered'] == ['browser / repaired']
+    calls = []
+    monkeypatch.setattr(checks, 'gh', lambda *a, **kw: calls.append((a, kw)) or [[]])
+    checks.track_report('owner/app', report)
+    assert len(calls) == 1 and not calls[0][1]
+    smoke = checks.build_report(results(), 'owner/app', '12', '11', scope='smoke',
+                                 verdicts=[nightly_detail(newlyUnstable=['varies'])])
+    assert smoke['unstable'] == [] and 'varies' not in smoke['body']
+
+
+def test_real_job_or_item_error_remains_failed_despite_unstable_diagnosis():
+    value = results()
+    value['browser']['result'] = 'failure'
+    report = checks.build_report(value, 'owner/app', '12', '11',
+                                 verdicts=[nightly_detail(newlyUnstable=['varies'])])
+    assert report['outcome'] == 'failed' and report['failed'] == ['browser']
+    report = checks.build_report(results(), 'owner/app', '12', '11', verdicts=[
+        nightly_detail(problems=[['timeout', 'no result (timeout)']], newlyUnstable=['varies'])])
+    assert report['outcome'] == 'failed' and report['failed'] == ['browser']
+    assert 'no result (timeout)' in report['body']
+
+
+def test_small_verdict_reader_keeps_latest_attempt_and_all_unrerun_parts(tmp_path):
+    revision = 'a' * 40
+    def save(lane, part, attempt, **changes):
+        suffix = '' if part is None else '-' + part.split('/')[0]
+        directory = tmp_path / f'nightly-verdict-{lane}{suffix}-{revision}-{attempt}'
+        directory.mkdir()
+        path = directory / 'verdict.json'
+        path.write_text(json.dumps(nightly_detail(lane, part, **changes)))
+        return path
+    save('readiness', None, 1)
+    for n in range(1, 5):
+        save('browser', f'{n}/4', 1)
+    for n in range(1, 7):
+        save('python', f'{n}/6', 1)
+    latest = save('browser', '1/4', 2, changedOnSecondRun={'varies': ['failed', 'passed']},
+                  recovered=['repaired'])
+    # Other releases and unrelated artifacts never supply this release's result.
+    other = tmp_path / f'nightly-verdict-browser-1-{"b" * 40}-9'
+    other.mkdir()
+    (other / 'verdict.json').write_text('not JSON')
+    rows = checks.nightly_verdicts(tmp_path, revision)
+    assert len(rows) == 11 and all(row['complete'] for row in rows)
+    report = checks.build_report(results(), 'owner/app', '12', '11', verdicts=rows)
+    assert report['outcome'] == 'unstable' and report['unstable'] == ['browser / varies']
+    assert report['recovered'] == ['browser / repaired']
+    latest.write_text('not JSON')
+    report = checks.build_report(results(), 'owner/app', '12', '11',
+                                 verdicts=checks.nightly_verdicts(tmp_path, revision))
+    assert report['failed'] == ['browser'] and 'Missing or unusable item detail' in report['body']
+
+
+def test_absent_verdicts_are_visible_and_never_clean_item_acceptance(tmp_path):
+    report = checks.build_report(results(), 'owner/app', '12', '11',
+                                 verdicts=checks.nightly_verdicts(tmp_path, 'a' * 40))
+    assert report['outcome'] == 'failed'
+    assert set(report['failed']) == {'readiness', 'browser', 'python'}
+    assert report['body'].count('Missing or unusable item detail') == 11
+
+
+@pytest.mark.parametrize('change', [
+    {'part': '2/4'}, {'lane': 'python'}, {'problems': ['truncated']},
+    {'recovered': [None]}, {'changedOnSecondRun': {'case': 'passed'}},
+])
+def test_inconsistent_or_malformed_verdict_detail_stays_visible(tmp_path, change):
+    folder = tmp_path / f'nightly-verdict-browser-1-{"a" * 40}-1'
+    folder.mkdir()
+    (folder / 'verdict.json').write_text(json.dumps(nightly_detail(**change)))
+    row = next(row for row in checks.nightly_verdicts(tmp_path, 'a' * 40)
+               if row['lane'] == 'browser' and row['part'] == '1/4')
+    assert not row['complete'] and row['problems'][0][0] == 'verdict'
+
+
+def test_small_verdict_uploads_preserve_each_lane_part_and_selected_revision():
+    for workflow_name, job_name, lane, count, path in [
+        ('public-readiness.yml', 'critical', 'readiness', None, 'output/readiness-checks/verdict.json'),
+        ('browser-checks.yml', 'browser', 'browser', 4, 'output/browser-checks/verdict.json'),
+        ('python-checks.yml', 'python', 'python', 6, 'output/python-checks/verdict.json'),
+    ]:
+        workflow = yaml.load((ROOT / '.github/workflows' / workflow_name).read_text(), Loader=yaml.BaseLoader)
+        step, = [row for row in workflow['jobs'][job_name]['steps']
+                 if row.get('name') == 'Retain small nightly verdict for the release report']
+        part = '-${{ matrix.part }}' if count else ''
+        assert step['with']['name'] == ('nightly-verdict-' + lane + part
+            + '-${{ inputs.revision || github.sha }}-${{ github.run_attempt }}')
+        assert step['with']['path'] == path
+        assert 'always()' in step['if']
+
+
+def test_report_downloads_only_small_verdicts_from_the_same_run_and_revision():
+    workflow = yaml.load((ROOT / '.github/workflows/post-release.yml').read_text(), Loader=yaml.BaseLoader)
+    job = workflow['jobs']['report']
+    download, = [row for row in job['steps'] if 'download-artifact@' in row.get('uses', '')]
+    assert download['with'] == {
+        'pattern': 'nightly-verdict-*-${{ needs.resolve.outputs.revision }}-*',
+        'path': '${{ runner.temp }}/nightly-verdicts'}
+    assert download['if'] == "github.event_name == 'schedule' || inputs.broad"
+    report = job['steps'][-1]
+    assert report['if'] == 'always()' and '--verdict-directory' in report['run']
+    assert job['permissions']['actions'] == 'read'
+
+
 def test_fast_required_check_runs_on_every_pr_without_exhaustive_suites():
     workflow = yaml.load((ROOT / '.github/workflows/work-workflows.yml').read_text(), Loader=yaml.BaseLoader)
     assert workflow['on']['pull_request'] == ''
