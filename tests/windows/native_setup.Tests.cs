@@ -346,6 +346,124 @@ namespace UnifiedBootstrap {
         }
         const string ReceiptOriginal="{\"state\":\"original\"}\n";
         const string ReceiptAdopted="{\"state\":\"adopted\"}\n";
+        static void DirectoryInputs(InstallStorage storage) {
+            string root=storage.Root;
+            storage.TrustExecutable(Path.Combine(root,"new","python","python.exe"));
+            foreach(string name in new[]{"directory-fixture.json","new.json","new.zip"})
+                storage.HoldFile(Path.Combine(root,name),false);
+        }
+        static Dictionary<string,object> DirectoryCall(string python, string fixture, string root, string action,
+                                                       int expected=0) {
+            var args=new[]{"-I","-S","-B",fixture,"--directory-child",root,action};
+            var info=new ProcessStartInfo(python,String.Join(" ",args.Select(NativeInstaller.Quote))) {
+                UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,
+                WorkingDirectory=root
+            };
+            using(var process=new Process {StartInfo=info}) {
+                process.Start();
+                var stdout=process.StandardOutput.ReadToEndAsync();
+                var stderr=process.StandardError.ReadToEndAsync();
+                if(!process.WaitForExit(30000)) {
+                    process.Kill(); process.WaitForExit();
+                    throw new Exception("Owned directory fixture child timed out.");
+                }
+                string output=stdout.Result, error=stderr.Result;
+                Need(output.Length<=4096 && error.Length<=8192,"directory child output is bounded");
+                Need(process.ExitCode==expected,"directory child preserves its expected exit status");
+                if(expected!=0) Need(error.Contains("synthetic maintenance child failure after rollback"),
+                    "the failed directory child retains its cause");
+                return new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(output);
+            }
+        }
+        static int DirectoryRefusal(Dictionary<string,object> result) {
+            var rename=(Dictionary<string,object>)result["rename"];
+            Need(!(bool)rename["ok"] && (string)rename["errorType"]=="PermissionError",
+                "the old strict LIST root pin refuses the real os.rename");
+            int error=Convert.ToInt32(rename["winError"]);
+            Need(error==5 || error==32,"the native directory refusal is access/sharing, not another failure");
+            Need((bool)result["restored"] && !(bool)result["newHostInstalled"] &&
+                !((System.Collections.IEnumerable)result["receiptReplacements"]).Cast<object>().Any(),
+                "strict refusal leaves original host and receipt bytes with no backup");
+            return error;
+        }
+        static void DirectoryRoundtrip(Dictionary<string,object> result) {
+            Need((bool)((Dictionary<string,object>)result["rename"])["ok"] &&
+                (bool)result["newHostInstalled"] && (bool)result["restored"],
+                "write-sharing permits old-host preservation, new sibling and exact rollback");
+            var replacements=((System.Collections.IEnumerable)result["receiptReplacements"]).Cast<Dictionary<string,object>>().ToArray();
+            Need(replacements.Length==2 && replacements.All(row=>(bool)row["ok"]),
+                "the canonical private writer publishes and restores the unpinned synthetic receipt");
+        }
+        static void DirectoryPinsRemain(string root, string work) {
+            Need(Refused(()=>Directory.Move(root,root+"-moved")),"write-sharing keeps root no-DELETE custody");
+            Need(Refused(()=>Directory.Move(work,work+"-moved")),"write-sharing leaves ancestor pins strict");
+            string payload=Path.Combine(root,"new");
+            Need(Refused(()=>Directory.Move(payload,payload+"-moved")),"the immutable new payload stays pinned");
+            foreach(string relative in new[]{"directory-fixture.json","new.json","new.zip",Path.Combine("new","python","python.exe")})
+                Need(Refused(()=>File.Delete(Path.Combine(root,relative))),"immutable file pin remains: "+relative);
+            Need(File.ReadAllText(Path.Combine(root,"new","python","python.exe"))=="synthetic staged program\n" &&
+                File.ReadAllText(Path.Combine(root,"new.json"))=="synthetic selection\n" &&
+                File.ReadAllText(Path.Combine(root,"new.zip"))=="synthetic archive\n",
+                "staged program, selection and archive bytes stay unchanged");
+        }
+        static Dictionary<string,object> DirectoryCustodyChecks(string work, string python, string fixture) {
+            string root;
+            // Close creation handles before reopening setup's existing-root
+            // context. The incumbent host must not itself be pinned by this test.
+            using(var created=new InstallStorage(work,"MaintenanceDirectory")) {
+                root=created.Root;
+                PrivateText(created,"directory-fixture.json","{\"schema\":1,\"purpose\":\"native-setup-directory-custody\"}");
+                PrivateText(created,"consumer-install.json",ReceiptOriginal);
+                created.CreateDirectory(Path.Combine(root,"host"));
+                PrivateText(created,Path.Combine("host","old.txt"),"synthetic previous host\n");
+                created.EnsureDirectory(Path.Combine(root,"new","python"));
+                PrivateText(created,Path.Combine("new","python","python.exe"),"synthetic staged program\n");
+                PrivateText(created,"new.json","synthetic selection\n");
+                PrivateText(created,"new.zip","synthetic archive\n");
+            }
+            var nativeErrors=new List<int>();
+            using(var storage=new InstallStorage(work,"MaintenanceDirectory",true)) {
+                DirectoryInputs(storage);storage.Validate();
+                nativeErrors.Add(DirectoryRefusal(DirectoryCall(python,fixture,root,"roundtrip")));
+                Need(Refused(()=>storage.EnableToolWrites(Path.Combine(work,"foreign"))),"foreign directory cannot receive write sharing");
+                Need(Refused(()=>storage.EnableToolWrites(Path.Combine(root,"new.json"))),"immutable file cannot receive directory write sharing");
+                storage.EnableToolWrites(root);
+                DirectoryRoundtrip(DirectoryCall(python,fixture,root,"roundtrip"));
+                DirectoryPinsRemain(root,work);storage.Validate();
+            }
+            bool childFailure=false;
+            try {
+                using(var storage=new InstallStorage(work,"MaintenanceDirectory",true)) {
+                    DirectoryInputs(storage);storage.Validate();
+                    nativeErrors.Add(DirectoryRefusal(DirectoryCall(python,fixture,root,"roundtrip")));
+                    storage.EnableToolWrites(root);
+                    DirectoryRoundtrip(DirectoryCall(python,fixture,root,"fail",23));
+                    childFailure=true;
+                    DirectoryPinsRemain(root,work);storage.Validate();
+                    throw new InvalidOperationException("synthetic parent sees failed maintenance child");
+                }
+            } catch(InvalidOperationException error) {
+                Need(error.Message=="synthetic parent sees failed maintenance child" && childFailure,
+                    "a failed child unwinds the same existing storage context");
+            }
+            using(var storage=new InstallStorage(work,"MaintenanceDirectory",true)) {
+                DirectoryInputs(storage);storage.Validate();
+                nativeErrors.Add(DirectoryRefusal(DirectoryCall(python,fixture,root,"roundtrip")));
+            }
+            // Once that context ends every retained pin is gone. Reopening it
+            // above, rather than a global default change, restored strict sharing.
+            Directory.Move(root,root+"-moved");Directory.Move(root+"-moved",root);
+            string staged=Path.Combine(root,"new");
+            Directory.Move(staged,staged+"-moved");Directory.Move(staged+"-moved",staged);
+            using(var released=new FileStream(Path.Combine(staged,"python","python.exe"),FileMode.Open,
+                    FileAccess.ReadWrite,FileShare.None)) Need(released.Length>0,"disposed immutable file pin is released");
+            Need(File.ReadAllText(Path.Combine(root,"host","old.txt"))=="synthetic previous host\n" &&
+                File.ReadAllText(Path.Combine(root,"consumer-install.json"))==ReceiptOriginal &&
+                !Directory.Exists(Path.Combine(root,"launcher-synthetic")),"every synthetic child finishes with original bytes");
+            return new Dictionary<string,object>{{"scratchRoot",root},{"originalSharingFailure",true},{"nativeErrors",nativeErrors},
+                {"replacementAndRollback",true},{"otherPinsPreserved",true},{"childFailureRetained",childFailure},
+                {"failureExitCode",23},{"strictAfterReopen",true},{"releasedAfterDispose",true}};
+        }
         static void ReceiptFiles(InstallStorage storage) {
             PrivateText(storage,"receipt-fixture.json","{\"schema\":1,\"purpose\":\"native-setup-receipt-handoff\"}");
             storage.HoldFile(Path.Combine(storage.Root,"receipt-fixture.json"),false);
@@ -723,9 +841,10 @@ namespace UnifiedBootstrap {
             if(Environment.GetEnvironmentVariable("AMPLIFIER_SETUP_TEST_ROOT")!=null) return StandIn(args);
             if(args.Length==1 && args[0]=="--account") return Account();
             string original=null, receiptPython=null, receiptFixture=null;
-            bool receiptOnly=false;
+            bool receiptOnly=false, directoryOnly=false;
             for(int index=0;index<args.Length;index++) {
                 if(args[index]=="--receipt-handoff") { if(receiptOnly) return 9; receiptOnly=true; continue; }
+                if(args[index]=="--maintenance-directory-custody") { if(directoryOnly) return 9; directoryOnly=true; continue; }
                 if(index+1>=args.Length) return 9;
                 string name=args[index++], value=Path.GetFullPath(args[index]);
                 if(name=="--archive" && original==null) original=value;
@@ -733,18 +852,26 @@ namespace UnifiedBootstrap {
                 else if(name=="--receipt-fixture" && receiptFixture==null) receiptFixture=value;
                 else return 9;
             }
-            if((receiptPython==null)!=(receiptFixture==null) || (receiptOnly && (receiptPython==null || original!=null))) return 9;
+            if((receiptPython==null)!=(receiptFixture==null) || (receiptOnly && directoryOnly) ||
+                ((receiptOnly || directoryOnly) && (receiptPython==null || original!=null))) return 9;
             string local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string work=Path.Combine(local,"Temp","amplifier-setup-test-"+Guid.NewGuid().ToString("N").Substring(0,8));
             Directory.CreateDirectory(work);
-            string outcome="unknown", task="unknown", plain="unknown", reached="unknown", elevation=NativeInstaller.Elevation();
+            string outcome="unknown", task="unknown", plain="unknown", reached="unknown",
+                elevation=directoryOnly?"not-requested":NativeInstaller.Elevation();
             var report=new Dictionary<string,object>{{"ok",false},{"elevation",elevation},{"stage","archive"}};
             try {
                 if(receiptPython!=null) {
-                    report["stage"]="receipt handoff and recovery log";
-                    report["receiptHandoff"]=ReceiptChecks(work,receiptPython,receiptFixture);
+                    if(!receiptOnly) {
+                        report["stage"]="maintenance directory custody";
+                        report["maintenanceDirectoryCustody"]=DirectoryCustodyChecks(work,receiptPython,receiptFixture);
+                    }
+                    if(!directoryOnly) {
+                        report["stage"]="receipt handoff and recovery log";
+                        report["receiptHandoff"]=ReceiptChecks(work,receiptPython,receiptFixture);
+                    }
                 }
-                if(!receiptOnly) {
+                if(!receiptOnly && !directoryOnly) {
                 // The fixed folder: short, and the same on every run.
                 Need(NativeInstaller.RootName=="Amplifier" && NativeInstaller.MaxRootLength==59,"folder constants");
                 Need(NativeInstaller.SourceStore=="s" && NativeInstaller.EarlierSourceStore=="source-store","source store folder names");

@@ -80,6 +80,14 @@ matrix. Its default is `true`. Selecting `false` is not an installation pass:
 assign the affected real Setup journey separately before advertising that installer
 as ready. Preserve skipped and failed cases in the result.
 
+Exercise live Windows Setup acceptance through a normal launch from the signed-in
+desktop. A short-lived remote harness can leave process ancestry that Setup cannot
+verify and cause a refusal before Stop. Preserve the original error and record
+whether the running app, chats and settings stayed unchanged. Use supported
+cleanup or recovery before a distinct normal desktop trial. When evidence confines
+the defect to the operator's launch route, keep the ancestry guards and reuse
+unaffected package qualification; do not repeat unrelated builds or checks.
+
 Reuse a prior passing scenario only when its relevant implementation, fixture and
 dependencies are unchanged; retain the exact comparison and original result.
 A passing scenario inside a failed run remains reusable at that scope, but never
