@@ -133,15 +133,24 @@ and [package smoke 46537357575](https://github.com/microsoft/amplifier-unified/a
 Windows qualification and Mac fresh-setup checks proceeded independently;
 neither was reported as passed by the application smoke.
 
-The [0.138.5 Fast run](https://github.com/microsoft/amplifier-unified/actions/runs/46536271653)
-took **220 seconds** serially: release/handoff tests took 82 seconds, access tests
-25 seconds, frontend dependencies 10 seconds, frontend tests 58 seconds and the
-build 17 seconds. Running Python and frontend checks on separate runners is
-estimated to reduce this required-check path to **135–150 seconds**, including
-the aggregate job's setup. This is an **estimate**, not a measured improvement or
-a five-minute release result. Record the first parallel run's original ID, each
-job's queue/setup/execution time and the aggregate completion before reporting
-the saving; do not subtract overlapping job durations from total release time.
+Application 0.138.6 took **8m46.7s** (526.693465 seconds) from preparation through
+smoke; automatic publication through smoke took **2m51s**. This saved **47.2s**
+versus 0.138.5, but was **25.6s slower** than 0.138.3 and still missed the
+five-minute goal. It still used serial Fast checks (**3m6s**). Another **1m39s**
+elapsed between Fast completion and merge, including **33.1s** before the
+successful result was observed. The originals are
+[publication 46541515032](https://github.com/microsoft/amplifier-unified/actions/runs/46541515032)
+and [package smoke 46541854753](https://github.com/microsoft/amplifier-unified/actions/runs/46541854753).
+Native packaging, installer journeys and live adoption remain separately
+qualified; application smoke does not establish those results.
+
+The first [parallel Fast run](https://github.com/microsoft/amplifier-unified/actions/runs/46541456157)
+took **2m24s (144 seconds)** from workflow creation to required-check completion,
+including queues, versus **3m45s (225 seconds)** for the
+[serial 0.138.5 run](https://github.com/microsoft/amplifier-unified/actions/runs/46536271653).
+This saved **1m21s (36%)** with every existing check retained. The earlier
+220-second serial figure excluded its initial queue. This is one measured
+required-CI result, not a whole-release timing or a guarantee for later runs.
 
 ## Version choice and release notes
 
