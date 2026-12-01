@@ -172,11 +172,17 @@ jobs:
       - name: Run a script that follows the reinstall again when its result is not the one on record
         if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' && steps.readiness_diagnostic.outcome == 'success' }}
         run: python scripts/nightly_second_run.py readiness --plan tests/web/readiness-after-install-checks.json --results output/readiness-after-install-checks/results.json
-      # Named debts may recover. Unexpected failures, errors and missing results
-      # still fail the job, including a failure followed by a diagnostic pass.
+      # A complete diagnostic pass is unstable; errors and missing results stay red.
       - name: Compare every script result with the named known failures
         if: ${{ !cancelled() }}
         run: python scripts/nightly_results.py readiness --results output/readiness-checks/results.json output/readiness-after-install-checks/results.json --second output/readiness-checks/second-run/results.json output/readiness-after-install-checks/second-run/results.json --verdict output/readiness-checks/verdict.json
+      - name: Retain small nightly verdict for the release report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-verdict-readiness-${{ inputs.revision || github.sha }}-${{ github.run_attempt }}
+          path: output/readiness-checks/verdict.json
+          if-no-files-found: ignore
       - name: Gate full-scenario core inline media regression
         if: always()
         env:

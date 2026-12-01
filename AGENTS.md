@@ -167,12 +167,14 @@ The readiness, browser and full Python lanes give every item its own result and
 compare it with `tests/nightly-known-failures.json`; the
 [Fast Release Guide](docs/validation/release-qualification.md) has the rule. A
 name there is a debt with a reason, not an acceptance. When you repair a named
-test, or the product behind it, remove its name in the same change: a named
-item that passes fails its lane. Add a name only with a reason that the next
-reader can act on, never only to make a lane pass. A browser item whose result
-changes on its second run is listed in the job summary: treat that as a report
-of an unstable check, not as a pass. No pull-request check runs
-these lanes, so a product change can break a test that only the nightly runs;
+test, or the product behind it, remove its name in the same change. A named
+failure that passes is a recovered warning, never a lane failure. Add a name only
+with a reason that the next reader can act on, never only to make a lane pass.
+A browser item whose result changes from an ordinary assertion failure to a
+complete pass on its one diagnostic run is unstable, not passed. Keep both results
+in the existing summary and tracking issue; errors, timeouts, missing results and
+unresolved cleanup remain red. No pull-request check runs these lanes, so a
+product change can break a test that only the nightly runs;
 the next nightly then names it as a new failure.
 
 ## Bundled client and server evolve together
