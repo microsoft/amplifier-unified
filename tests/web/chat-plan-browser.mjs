@@ -1,5 +1,5 @@
 import {showFixtureConversation} from './browser-chat-pages.mjs';
-import {settledAppearance} from './settings-fixture.mjs';
+import {settledAppearance,updateAppearance} from './settings-fixture.mjs';
 import {ownFixture,finishFixture} from './fixture-lifecycle.mjs';
 import {spawn} from 'node:child_process';
 import {createServer} from 'vite';
@@ -48,45 +48,72 @@ try{
   await control({op:'patch',sessions:{[alpha]:{status:value}}});
   await page.waitForFunction(([id,value])=>window.amplifier.getState().sessions.find(row=>row.id===id)?.status===value,[alpha,value]);
  };
- await expect(plan).toHaveCount(1);await expect(plan).toHaveClass(/a-chat-plan-composer/);
+ // Plans scroll inline with the conversation; none sits above the message
+ // box. The host's default and the values that an earlier version saved
+ // ("composer", "active") all show the plan inline. Only "overview" hides it.
+ const inline=async()=>{
+  await expect(plan).toHaveCount(1);await expect(plan).toHaveClass(/a-chat-plan-inline/);
+  assert.equal(await plan.evaluate(el=>!!el.closest('.a-messages')),true);
+  await expect(page.locator('.a-chat-plan-composer')).toHaveCount(0);
+ };
+ await inline();
  await expect(plan).toContainText('1 of 3 done');await expect(plan.getByRole('status')).toHaveText(reported);
  await expect(plan).not.toContainText('Drafting the team update');
- assert.equal(await plan.evaluate(el=>!!el.closest('.a-messages')),false);
- // Expansion renders optimistically. Reload only after its durable save responds.
- const expandedSaved=page.waitForResponse(response=>{if(response.request().method()!=='POST'||!response.url().includes('/api/actions'))return false;const raw=response.request().postDataJSON(),body=raw.action==='shell.command'?raw.args:raw;return body.action==='view.update'&&body.args?.patch?.planExpanded?.[alpha]===true&&response.ok()});
- await plan.locator('summary').click();await expect(plan.getByText('Prepare a document to share',{exact:true})).toBeVisible();
+ assert.equal((await settledAppearance(page)).effective.planPlacement,'composer');
+ // An inline plan starts open. Each change renders optimistically. Reload only
+ // after its durable save responds.
+ const item=plan.getByText('Prepare a document to share',{exact:true});
+ const expansionSaved=value=>page.waitForResponse(response=>{if(response.request().method()!=='POST'||!response.url().includes('/api/actions'))return false;const raw=response.request().postDataJSON(),body=raw.action==='shell.command'?raw.args:raw;return body.action==='view.update'&&body.args?.patch?.planExpanded?.[alpha]===value&&response.ok()});
+ await expect(item).toBeVisible();
+ const collapsedSaved=expansionSaved(false);
+ await plan.locator('summary').click();await expect(item).toBeHidden();
+ assert.equal((await(await collapsedSaved).json()).accepted,true);
+ await page.reload();await expect(plan).toContainText('1 of 3 done');await expect(item).toBeHidden();
+ await expect(plan.getByRole('status')).toHaveText(reported);
+ const expandedSaved=expansionSaved(true);
+ await plan.locator('summary').click();await expect(item).toBeVisible();
  assert.equal((await(await expandedSaved).json()).accepted,true);
- await page.reload();await expect(plan).toContainText('1 of 3 done');await expect(plan.getByText('Prepare a document to share',{exact:true})).toBeVisible();
+ await page.reload();await expect(plan).toContainText('1 of 3 done');await expect(item).toBeVisible();
  await page.evaluate(id=>window.amplifier.dispatch('session.select',{id}),beta);
  await page.evaluate(id=>window.amplifier.dispatch('session.select',{id}),alpha);
- await expect(plan.getByText('Prepare a document to share',{exact:true})).toBeVisible();
- assert.equal((await settledAppearance(page)).effective.planPlacement,'composer');
- await placement('inline');
- await expect(plan).toHaveClass(/a-chat-plan-inline/);
- assert.equal(await plan.evaluate(el=>!!el.closest('.a-messages')),true);
- await page.reload();await expect(plan).toHaveClass(/a-chat-plan-inline/);await expect(plan).toContainText('1 of 3 done');
- // An interrupted or paused chat does not rewrite the reported checklist.
- await status('interrupted');
- await expect(plan.getByRole('status')).toHaveText(reported);await expect(plan).toContainText('1 of 3 done');
- await expect(plan).not.toContainText('Outcome unknown');
- await placement('composer');
- await status('paused');
- await expect(plan.getByRole('status')).toHaveText(reported);await expect(plan).toContainText('1 of 3 done');
- await expect(plan).not.toContainText('Paused');
- await placement('active');
- await expect(plan).toHaveCount(0);
- await control({op:'chat-plan',status:'working'});await expect(plan).toHaveClass(/a-chat-plan-composer/);
- await control({op:'patch',sessions:{[alpha]:{status:'idle'}}});await expect(plan).toHaveCount(0);
+ await expect(item).toBeVisible();
+ // Settings offers the two remaining places and shows a saved earlier value as inline.
+ await openSettingsPage(page,'appearance',{activate:(_label,control,options)=>control.click(options)});
+ if(!await page.locator('details.a-appearance-more').evaluate(el=>el.open))await page.locator('details.a-appearance-more > summary').click();
+ const location=page.getByRole('combobox',{name:'Plan location',exact:true});
+ await expect(location).toHaveValue('inline');
+ assert.deepEqual(await location.locator('option').evaluateAll(options=>options.map(option=>option.value)),['inline','overview']);
+ await page.getByRole('button',{name:'Close panel',exact:true}).click();
  await placement('overview');
+ await expect(plan).toHaveCount(0);
  await page.evaluate(()=>window.amplifier.dispatch('canvas.visibility',{open:true}));
  await expect(page.locator('#workspace-canvas')).toHaveAttribute('data-navigation','compact');
  await page.locator('#workspace-canvas').getByRole('button',{name:'Chat overview',exact:true}).click();
  await expect(plan).toHaveClass(/a-chat-plan-overview/);
  await expect(plan.getByText('Prepare a document to share',{exact:true})).toBeVisible();
+ assert.equal(await plan.evaluate(el=>!!el.closest('.a-messages')),false);
  await page.evaluate(()=>window.amplifier.dispatch('canvas.visibility',{open:false}));
- await placement('composer');
+ await placement('inline');
+ await inline();
+ await page.reload();await inline();await expect(plan).toContainText('1 of 3 done');
+ // An interrupted or paused chat does not rewrite the reported checklist.
+ await status('interrupted');
+ await expect(plan.getByRole('status')).toHaveText(reported);await expect(plan).toContainText('1 of 3 done');
+ await expect(plan).not.toContainText('Outcome unknown');
+ await status('paused');
+ await expect(plan.getByRole('status')).toHaveText(reported);await expect(plan).toContainText('1 of 3 done');
+ await expect(plan).not.toContainText('Paused');
+ // "active" once showed the plan only while a response ran. The host still
+ // accepts that saved value; the plan now stays inline in every chat state.
+ assert.equal((await updateAppearance(page,{planPlacement:'active'})).effective.planPlacement,'active');
+ await inline();
+ await control({op:'chat-plan',status:'working'});await inline();
+ await control({op:'patch',sessions:{[alpha]:{status:'idle'}}});
+ await page.waitForFunction(id=>window.amplifier.getState().sessions.find(row=>row.id===id)?.status==='idle',alpha);
+ await inline();await expect(plan).toContainText('1 of 3 done');
  await page.setViewportSize({width:390,height:844});
- await expect(page.locator('.a-chat-plan-composer')).toBeVisible();assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+ await expect(page.locator('.a-messages .a-chat-plan-inline')).toBeVisible();assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+ const bounds=await plan.boundingBox();assert.ok(bounds.x>=0&&bounds.x+bounds.width<=390,'The inline plan fits a narrow window');
  const output=process.env.AMPLIFIER_TEST_ARTIFACTS||'/tmp/chat-plan';await mkdir(output,{recursive:true});
  await page.screenshot({path:join(output,'chat-plan-app-mobile.png')});
  await control({op:'chat-plan',items:[],status:'idle'});await expect(plan).toHaveCount(0);
