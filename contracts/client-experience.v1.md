@@ -49,14 +49,11 @@ The target AHP/ACP boundary follows [HP](host-protocol.v1.md) and [AP](agent-pro
    In the bundled chat client, Send now steers active work with its existing settings;
    saving future settings cannot block that steering. Send after this turn retains an
    editable, cancellable, reorderable message until a completed turn permits admission.
-   Delegate waiting is not completion. Cancel ends the current turn and prevents
-   further steps and automatic follow-up; completed effects remain. Later input
-   starts a new turn. Pause requests a checkpoint between execution steps and
-   preserves that execution for Resume, including across process/system restart.
-   Resume rehydrates that continuation, without requiring a provider cache hit;
-   a cache miss may change latency and cost. Pausing is not yet Paused, and an
-   agent's text is not evidence that execution has yielded. During a pending
-   pause, steering remains available until the execution owner closes admission
+   Delegate waiting is not completion. Cancel/Pause/Resume use
+   [Constellation's execution meanings](https://github.com/microsoft/amplifier-constellation/blob/main/contracts/work-continuity.md#execution-controls)
+   through AP4. Show Pausing until the execution owner confirms Paused; an agent's
+   prose is not that confirmation. During a pending pause, steering remains
+   available until the execution owner closes admission
    for the actual handoff; a later instruction is retained with a clear status.
    Cancellation also holds queued automatic delivery until an explicit queue
    action; sending one held item does not resume the rest. Waiting messages survive

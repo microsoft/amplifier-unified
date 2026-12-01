@@ -46,13 +46,10 @@ remain ways into the same work, with the same essential actions. Neither density
 nor a change of interface changes what a status means or grants more authority.
 Clients express these promises in the form that fits their device.
 
-Turn controls use **Cancel**, **Pause** and **Resume** consistently. Cancel ends
-the current turn with no automatic continuation; Pause saves a continuation at an
-execution boundary; Resume continues it, including after a restart. Neither
-undoes completed external effects. The agent owns that meaning and reports
-support and progress; the experience does not infer a checkpoint from reassuring
-prose or a disconnected process. [CX3](../../contracts/client-experience.v1.md#the-promises)
-defines the observable behavior, separately from delivered capability.
+People can end a response or pause and return to it without losing its place.
+**Cancel**, **Pause** and **Resume** reflect the agent's actual capabilities,
+consistently across clients. [CX3](../../contracts/client-experience.v1.md#the-promises)
+defines those controls and their feedback.
 
 Consumer-level usability is the baseline, including for people who are not
 developers. Routine work and personalization use familiar controls, plain language

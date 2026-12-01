@@ -95,12 +95,10 @@ own memory/context strategy; the platform does not require a copied transcript o
 private context for every relationship. Leaving a view does not cancel accepted
 work. A workspace container does not become another orchestrator or history owner.
 
-The agent instance owns continuing accepted work: how to checkpoint, pause,
-resume, cancel, recover and coordinate its children. Experiences present the
-agent's supported controls; maintenance callers request an outcome without
-reading its private goals, task schema or execution frames. Agent designs can
-therefore evolve and move between Constellation experiences independently.
-Optional capabilities need not become requirements for every agent.
+An agent owns how its accepted work continues, including its delegated work.
+Experiences and maintenance use its supported controls without depending on its
+private execution strategy. That independence lets agents evolve and move
+between Constellation experiences.
 
 ### 7. Small updates perform small work
 A change visits its resource, dependencies and subscribers. It does not copy,
@@ -131,11 +129,10 @@ Reconnect restores state through upstream rules and never assumes tool work is
 safe to repeat. Old sessions remain native-resumable when qualified, otherwise
 inspectable with a clear limitation. Saved configuration is not mounted behavior.
 
-Recovery favors forward progress from current valid state. An earlier failure
-constrains new work only through a present dependency: an active owner, reused
-result or unresolved effect that the new work would repeat or overwrite.
-Disposable failed preparation can be rebuilt for new intent while retaining its
-history. Users should not have to repair obsolete attempts to do unrelated work.
+Recovery starts from current valid state. People can move forward without
+repairing obsolete attempts; only work that depends on an unresolved outcome
+waits for it. [Work continuity](https://github.com/microsoft/amplifier-constellation/blob/main/contracts/work-continuity.md)
+defines that boundary.
 
 Update health has one current authority: the update owner's operation, desired
 sources and verified active installation. Historical failed attempts remain
@@ -196,12 +193,10 @@ this principle to provenance, freshness, personal memory and validation.
 
 ## What this deliberately resists
 
-Every mechanism must earn its place through a user outcome. Prefer fewer owners,
-states and decisions, using existing operations directly. Simplify inside needed
-mechanisms as well as removing redundant ones. Automate frequent multi-step work
-for convenience while leaving agents free to use the underlying supported
-operations and choose their own strategy. Remove obsolete workarounds as their
-replacements land; a local repair need not wait for a system-wide redesign.
+Every mechanism must earn its place through a user outcome. Prefer fewer states
+and independent decisions, including within necessary mechanisms. Useful
+automations make frequent work easier while leaving agents free to choose other
+supported approaches. Retire the workarounds their replacements make unnecessary.
 
 - A global application snapshot as the default read, update or persistence unit.
 - Loading dormant agents to fill a sidebar or make a session selectable.
