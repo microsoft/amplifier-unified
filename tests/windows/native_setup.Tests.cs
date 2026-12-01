@@ -799,6 +799,68 @@ namespace UnifiedBootstrap {
             thread.IsBackground=true; thread.SetApartmentState(ApartmentState.STA); thread.Start();
             return thread.Join(45000)?result:-2;
         }
+        static Dictionary<string,object> MaintenanceEntryChecks(string work) {
+            // The same listed-state observation and second-run window used
+            // after maintenance's explicit Start choice. Only scratch records
+            // and this fixture's command stand-in are used; no shell integration.
+            byte[] self=File.ReadAllBytes(Assembly.GetExecutingAssembly().Location);
+            string root;
+            using(var storage=new InstallStorage(work,"MaintenanceEntries")) {
+                root=storage.Root;
+                string scripts=Path.Combine(root,"tools","amplifier-unified","Scripts");
+                storage.EnsureDirectory(scripts); storage.EnsureDirectory(Path.Combine(root,"workspace"));
+                foreach(string name in new[]{"python.exe","pythonw.exe"})
+                    using(var stream=storage.CreateFile(Path.Combine(scripts,name))) stream.Write(self,0,self.Length);
+                PrivateText(storage,NativeInstaller.Complete,"{}");
+            }
+            string folder=Make(work,"RecordedEntries"), link=Path.Combine(folder,"Amplifier Unified.lnk"),
+                receipt=Path.Combine(root,"consumer-shell.json"), ran=Path.Combine(work,"maintenance-entries-ran.txt");
+            var json=new JavaScriptSerializer();
+            string installed=json.Serialize(new Dictionary<string,object>{{"status","installed"},{"folder",folder}});
+            string[] names={"AMPLIFIER_SETUP_TEST_ROOT","AMPLIFIER_SETUP_TEST_EXIT",
+                "AMPLIFIER_SETUP_TEST_WAIT_MS","AMPLIFIER_SETUP_TEST_RAN"};
+            var previous=names.ToDictionary(name=>name,name=>Environment.GetEnvironmentVariable(name));
+            try {
+                Environment.SetEnvironmentVariable(names[0],root);
+                Environment.SetEnvironmentVariable(names[1],"0");
+                Environment.SetEnvironmentVariable(names[2],null);
+                Environment.SetEnvironmentVariable(names[3],ran);
+                Need(!NativeInstaller.Listed(root),"maintenance absent receipt is not listed");
+                Need(Window(root,NativeInstaller.Listed(root),true)==0 && File.ReadAllText(ran)=="entries,start,",
+                    "maintenance absent receipt adds entries before starting");
+                File.WriteAllText(receipt,installed); File.Delete(ran);
+                Need(!NativeInstaller.Listed(root),"maintenance installed receipt needs its recorded launch link");
+                Need(Window(root,NativeInstaller.Listed(root),true)==0 && File.ReadAllText(ran)=="entries,start,",
+                    "maintenance missing link adds entries before starting");
+                File.WriteAllText(link,"synthetic shortcut"); File.Delete(ran);
+                Need(NativeInstaller.Listed(root),"maintenance preserved receipt and link are listed");
+                Need(Window(root,NativeInstaller.Listed(root),true)==0 && File.ReadAllText(ran)=="start,",
+                    "maintenance start keeps installed entries and succeeds");
+                Environment.SetEnvironmentVariable(names[1],"23"); File.Delete(ran);
+                Need(Window(root,NativeInstaller.Listed(root),true)==1 && File.ReadAllText(ran)=="start,",
+                    "maintenance start preserves a launcher failure");
+                Need(File.ReadAllText(receipt)==installed && File.ReadAllText(link)=="synthetic shortcut",
+                    "maintenance entry read and start preserve the recorded entries");
+                Environment.SetEnvironmentVariable(names[1],"0");
+                foreach(string row in new[]{"null","{}","not JSON",
+                    json.Serialize(new Dictionary<string,object>{{"status","removed"},{"folder",folder}}),
+                    json.Serialize(new Dictionary<string,object>{{"status","preparing"},{"folder",folder}}),
+                    json.Serialize(new Dictionary<string,object>{{"status","installed"},{"folder",folder+"-missing"}})}) {
+                    File.WriteAllText(receipt,row); File.Delete(ran);
+                    Need(!NativeInstaller.Listed(root),"maintenance noninstalled or unreadable receipt is not listed");
+                    Need(Window(root,NativeInstaller.Listed(root),true)==0 && File.ReadAllText(ran)=="entries,start,",
+                        "maintenance unlisted receipt adds entries before starting");
+                }
+                Environment.SetEnvironmentVariable(names[1],"23"); File.Delete(ran);
+                Need(Window(root,NativeInstaller.Listed(root),false)==1 && File.ReadAllText(ran)=="entries,",
+                    "maintenance failed entries remain a failure without a start");
+            } finally {
+                foreach(string name in names) Environment.SetEnvironmentVariable(name,previous[name]);
+            }
+            return new Dictionary<string,object>{{"installedEntriesKept",true},{"missingEntriesAdded",true},
+                {"unlistedReceipts",6},{"launcherFailureRetained",true},{"entryFailureRetained",true},
+                {"receiptAndLinkUnchanged",true}};
+        }
         static int ClosedEarly(string root) {
             // The person closes setup's window while setup only waits for the
             // launcher. A request that comes before that is refused; ask again.
@@ -841,10 +903,11 @@ namespace UnifiedBootstrap {
             if(Environment.GetEnvironmentVariable("AMPLIFIER_SETUP_TEST_ROOT")!=null) return StandIn(args);
             if(args.Length==1 && args[0]=="--account") return Account();
             string original=null, receiptPython=null, receiptFixture=null;
-            bool receiptOnly=false, directoryOnly=false;
+            bool receiptOnly=false, directoryOnly=false, entriesOnly=false;
             for(int index=0;index<args.Length;index++) {
                 if(args[index]=="--receipt-handoff") { if(receiptOnly) return 9; receiptOnly=true; continue; }
                 if(args[index]=="--maintenance-directory-custody") { if(directoryOnly) return 9; directoryOnly=true; continue; }
+                if(args[index]=="--maintenance-entries") { if(entriesOnly) return 9; entriesOnly=true; continue; }
                 if(index+1>=args.Length) return 9;
                 string name=args[index++], value=Path.GetFullPath(args[index]);
                 if(name=="--archive" && original==null) original=value;
@@ -853,15 +916,20 @@ namespace UnifiedBootstrap {
                 else return 9;
             }
             if((receiptPython==null)!=(receiptFixture==null) || (receiptOnly && directoryOnly) ||
+                (entriesOnly && (receiptOnly || directoryOnly || original!=null)) ||
                 ((receiptOnly || directoryOnly) && (receiptPython==null || original!=null))) return 9;
             string local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string work=Path.Combine(local,"Temp","amplifier-setup-test-"+Guid.NewGuid().ToString("N").Substring(0,8));
             Directory.CreateDirectory(work);
             string outcome="unknown", task="unknown", plain="unknown", reached="unknown",
-                elevation=directoryOnly?"not-requested":NativeInstaller.Elevation();
+                elevation=directoryOnly || entriesOnly?"not-requested":NativeInstaller.Elevation();
             var report=new Dictionary<string,object>{{"ok",false},{"elevation",elevation},{"stage","archive"}};
             try {
-                if(receiptPython!=null) {
+                if(entriesOnly) {
+                    report["stage"]="maintenance entries";
+                    report["maintenanceEntries"]=MaintenanceEntryChecks(work);
+                }
+                if(receiptPython!=null && !entriesOnly) {
                     if(!receiptOnly) {
                         report["stage"]="maintenance directory custody";
                         report["maintenanceDirectoryCustody"]=DirectoryCustodyChecks(work,receiptPython,receiptFixture);
@@ -871,7 +939,7 @@ namespace UnifiedBootstrap {
                         report["receiptHandoff"]=ReceiptChecks(work,receiptPython,receiptFixture);
                     }
                 }
-                if(!receiptOnly && !directoryOnly) {
+                if(!receiptOnly && !directoryOnly && !entriesOnly) {
                 // The fixed folder: short, and the same on every run.
                 Need(NativeInstaller.RootName=="Amplifier" && NativeInstaller.MaxRootLength==59,"folder constants");
                 Need(NativeInstaller.SourceStore=="s" && NativeInstaller.EarlierSourceStore=="source-store","source store folder names");
@@ -882,6 +950,7 @@ namespace UnifiedBootstrap {
                 report["failureDiagnostics"]=true;
                 MaintenanceChecks(work);
                 report["packagedMaintenanceRoutes"]=true;
+                report["maintenanceEntries"]=MaintenanceEntryChecks(work);
                 report["stage"]="existing native checks";
 
                 // Folder states, in a folder that this person owns privately.

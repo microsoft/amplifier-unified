@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import re
 
@@ -368,7 +369,7 @@ def test_setup_without_a_launcher_program_says_what_its_own_look_finds():
     opened = between("static int OpenInstalled(", "static int ConsumerWindow()")
     assert opened.index("if(!File.Exists(AppStart(root).FileName)) {\n"
                         "                Say(Unopened(root),MessageBoxButtons.OK,MessageBoxIcon.Warning);\n"
-                        "                return 1;\n            }") < opened.index("bool listed=false;")
+                        "                return 1;\n            }") < opened.index("bool listed=Listed(root);")
     # Nothing but comments stands before that look in `OpenInstalled`.
     first = [line.strip() for line in opened.splitlines() if line.strip() and not line.strip().startswith("//")]
     assert first[:2] == ["string root) {", "if(!File.Exists(AppStart(root).FileName)) {"]
@@ -642,8 +643,10 @@ def test_second_setup_restores_entries_before_start_and_waits_without_pins():
     assert order == sorted(order)
     # "Listed" needs the entry record AND the Start-menu entry itself: a removal
     # whose last record write was refused leaves the record with no entry.
-    assert ('listed=receipt!=null && Text(receipt,"status")=="installed" &&\n'
-            '                    File.Exists(Path.Combine(Text(receipt,"folder"),"Amplifier Unified.lnk"));') in opened
+    listed = between("internal static bool Listed(", "static int OpenInstalled(")
+    assert ('return receipt!=null && Text(receipt,"status")=="installed" &&\n'
+            '                    File.Exists(Path.Combine(Text(receipt,"folder"),"Amplifier Unified.lnk"));') in listed
+    assert "bool listed=Listed(root);" in opened
     # A failed entries step does not keep the person from the app, and its
     # message never sends the person to a Start-menu entry that is not there.
     failure = between("internal static string Unadded(", "internal static string Removing(")
@@ -749,7 +752,7 @@ def test_a_second_setup_run_says_that_chats_and_settings_are_kept_only_where_its
     # One use of the looks in a run with the launcher program, before the first message of that run.
     opened = between("static int OpenInstalled(", "internal static int SecondRun(")
     order = [opened.index(text) for text in (
-        "if(!File.Exists(AppStart(root).FileName)) {", "bool listed=false;", "string signs=Signs(root);",
+        "if(!File.Exists(AppStart(root).FileName)) {", "bool listed=Listed(root);", "string signs=Signs(root);",
         'if(signs=="removal") {',
         'if(Say(Offer(listed,signs=="kept"),MessageBoxButtons.YesNo,MessageBoxIcon.Information)!=DialogResult.Yes) return 0;',
         'return SecondRun(root,listed,true,signs=="kept");')]
@@ -763,12 +766,7 @@ def test_a_second_setup_run_says_that_chats_and_settings_are_kept_only_where_its
         "Say(Unopened(root),MessageBoxButtons.OK,MessageBoxIcon.Warning);",
         "return 1;",
         "}",
-        "bool listed=false;",
-        "try {",
-        'var receipt=Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(Path.Combine(root,"consumer-shell.json")));',
-        'listed=receipt!=null && Text(receipt,"status")=="installed" &&',
-        'File.Exists(Path.Combine(Text(receipt,"folder"),"Amplifier Unified.lnk"));',
-        "} catch(Exception) {}",
+        "bool listed=Listed(root);",
         "string signs=Signs(root);",
         'if(signs=="removal") {',
         "if(listed) { Say(Removing(root,true),MessageBoxButtons.OK,MessageBoxIcon.Warning); return 1; }",
@@ -784,7 +782,7 @@ def test_a_second_setup_run_says_that_chats_and_settings_are_kept_only_where_its
     # message comes after the looks.
     says = [match.start() for match in re.finditer(r"Say\(", opened)]
     assert len(says) == 5 and code_of(opened).count("Signs(") == 1
-    assert says[0] < opened.index("bool listed=false;") < opened.index("string signs=Signs(root);") < says[1]
+    assert says[0] < opened.index("bool listed=Listed(root);") < opened.index("string signs=Signs(root);") < says[1]
     # The question: with a Start-menu entry, and without one. The sentence only with `kept`.
     ending = '+(kept?" Your chats and settings are kept.":"")'
     conditions, texts = returns(between("internal static string Offer(", "internal static string Unadded("))
@@ -1317,3 +1315,44 @@ def test_directory_probe_mode_cannot_add_other_native_scopes(tmp_path, monkeypat
             fixture.main()
         assert refused.value.code == 2
     assert not (tmp_path / "work").exists() and not (tmp_path / "receipt.json").exists()
+
+
+def test_maintenance_entry_mode_cannot_add_other_native_scopes(tmp_path, monkeypatch):
+    import pytest
+
+    fixture = _native_setup_fixture()
+    base = ["windows_setup_native.py", "--root", str(tmp_path / "work"),
+            "--receipt", str(tmp_path / "receipt.json"), "--maintenance-entries"]
+    for extra in (["--receipt-handoff"], ["--maintenance-directory-custody"],
+                  ["--archive", "host.zip", "--archive-sha256", "a" * 64]):
+        monkeypatch.setattr(fixture.sys, "argv", [*base, *extra])
+        with pytest.raises(SystemExit) as refused:
+            fixture.main()
+        assert refused.value.code == 2
+    assert not (tmp_path / "work").exists() and not (tmp_path / "receipt.json").exists()
+
+
+def test_maintenance_entry_mode_runs_only_the_selected_native_cases(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    fixture = _native_setup_fixture()
+    monkeypatch.setattr(fixture.sys, "platform", "win32")
+    monkeypatch.setattr(fixture, "build", lambda base: tmp_path / "fixture.exe")
+    commands = []
+    native = {"ok": True, "assertions": 21, "cleanup": True, "maintenanceEntries": {
+        "installedEntriesKept": True, "missingEntriesAdded": True,
+        "unlistedReceipts": 6, "launcherFailureRetained": True,
+        "entryFailureRetained": True, "receiptAndLinkUnchanged": True,
+    }}
+
+    def run(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(native), stderr="")
+
+    monkeypatch.setattr(fixture.subprocess, "run", run)
+    receipt = tmp_path / "receipt.json"
+    assert fixture.run(tmp_path / "work", receipt, maintenance_entries=True) == 0
+    assert len(commands) == 1 and commands[0][-1] == "--maintenance-entries"
+    actual = json.loads(receipt.read_text())
+    assert actual["ok"] and actual["native"] == native
+    assert not actual["setupFileQualified"] and not actual["cleanAccountQualified"]
