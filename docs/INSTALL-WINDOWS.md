@@ -1,9 +1,8 @@
 # Windows installation details
 
-The Windows installer is currently **Pending** in the
-[download table](INSTALL.md#downloads). These details describe the existing
-unsigned preview and its limits; use a Windows installer only when the table
-offers one marked **Ready**.
+The Windows installer is available in the [download table](INSTALL.md#downloads).
+Setup can preserve a recognized earlier installation and its original data folders.
+The folder observations below describe fresh installations.
 
 If your organization blocks a download or certificate, ask IT for help. These
 steps do not override the policies on a managed computer.
@@ -13,7 +12,7 @@ confirm the download. You do not need WSL, Python, Git or a terminal. The steps
 below describe Microsoft Edge.
 
 1. Download the setup file from the Windows row of the
-   [download table](INSTALL.md#downloads), once that row is marked **Ready**.
+   [download table](INSTALL.md#downloads).
 2. Microsoft Edge holds the download and says that the file "isn't commonly
    downloaded". In the Downloads list, point at the file and select
    **More actions (…)**, then **Keep**. Edge then shows "Publisher: Unknown".
