@@ -550,6 +550,10 @@ async def test_production_callback_start_wrapper_send_takeover_and_budget_barrie
     body=FIXTURE.replace("'phase':'completed','sessionId':identity", "'phase':'completed','usage':{'totalTokens':3},'sessionId':identity")
     body=body.replace("'operation':'get_state','args':{}", "'operation':'capacity.admit','args':{'call':{'id':'blocked','kind':'llm','phase':'running','sessionId':root,'rootSessionId':root}}")
     body=body.replace("elif op=='stop':", "elif op=='resume':\n        print(json.dumps({'op':'reply','id':data['id'],'result':{}}),flush=True)\n    elif op=='stop':")
+    # Like the real worker: an idle owner declines the first question, so that the host prepares.
+    declined="    elif op=='send' and data.get('configuration_if_idle'):\n        print(json.dumps({'op':'reply','id':data['id'],'result':{'accepted':False,'effect':'none','configurationRequired':True}}),flush=True)\n"
+    assert body.count("    elif op=='send':\n")==1
+    body=body.replace("    elif op=='send':\n", declined+"    elif op=='send':\n")
     fixture=tmp_path/'worker.py'; fixture.write_text(body)
     replies=[]; bridge_done=asyncio.Event()
     async def bridge(op,args,identity):
