@@ -196,6 +196,14 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
         raise ValueError("This download is for another kind of computer.")
     if version_tuple(version) < version_tuple(original["version"]):
         raise ValueError("Use this version or a newer installer to repair Amplifier.")
+    delivery = validate_delivery(delivery, version=version, target=target)
+    def require_channel_order(current):
+        if delivery.get("kind") == "composed":
+            from .release_channels import compare
+            previous = (current.get("delivery") or current.get("consumerBundle") or {}).get("recipe")
+            if compare(delivery["recipe"], version=current["version"], installed_recipe=previous) == "ahead":
+                raise ValueError("This channel has an older release. Keep this installation until the channel catches up.")
+    require_channel_order(original)
     locations = paths(root, original)
     service_state = installation_health.service_state(home)
     if service_state not in {"running", "stopped"}:
@@ -211,10 +219,11 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
         selected_version = version_tuple(selected.get("version")) if isinstance(selected, dict) else None
         if selected_version is not None and selected_version > version_tuple(version):
             raise ValueError("Use an installer at least as new as the selected application.")
+        if selected_version is not None:
+            require_channel_order(selected)
     folder = repair_folder(root, operation)
     folder.mkdir(mode=0o700, exist_ok=True)
     _directory_identity(folder)
-    delivery = validate_delivery(delivery, version=version, target=target)
     stage_payload(archive, folder / "payload", delivery)
     runtime = load_runtime(folder / "payload", expected_sha256=delivery["manifestSha256"])
     if any(runtime.manifest[key] != expected for key, expected in

@@ -53,6 +53,19 @@ async def test_changed_discovery_witness_has_no_effect(selected):
     assert not root.exists()
 
 
+async def test_script_conversion_never_replaces_newer_installed_application(script, delivery):
+    script.metadata.write_text('Name: amplifier-unified\nVersion: 999.0.0\n')
+    before = script.service.read_bytes()
+    found = discovery.discover(script.destination)
+    assert found['kind'] == 'script'
+    with pytest.raises(ValueError, match='older release'):
+        await operations.prepare({'schemaVersion': 1, 'action': 'prepare',
+            'archive': str(delivery[0]), 'destination': str(script.destination), 'delivery': delivery[1],
+            'revision': SOURCE, 'version': VERSION, 'target': TARGET, 'selection': found['selection']})
+    assert script.service.read_bytes() == before
+    assert not script.destination.exists()
+
+
 async def test_selected_missing_ownership_cannot_appear_between_resolve_and_prepare(script, delivery, monkeypatch):
     script.paths['ownership'].rmdir()
     found = discovery.discover(script.destination)

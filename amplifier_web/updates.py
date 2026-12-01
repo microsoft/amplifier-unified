@@ -1105,7 +1105,11 @@ class UpdateManager:
                 application = state.get('application', {})
                 if tier == 'application':
                     from .app_updates import check as check_application
-                    application = await check_application()
+                    from .release_channel_settings import selected as selected_channel
+                    checked_channel = selected_channel(self.service)
+                    application = await check_application(channel=checked_channel)
+                    if checked_channel != selected_channel(self.service):
+                        raise ValueError('The update channel changed. Check for updates again.')
                     previous=self.service.state['updates'].get('application',{})
                     if application.get('status')=='check_failed':
                         from .release_notes import history

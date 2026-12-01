@@ -466,6 +466,13 @@ async def download(folder, delivery, *, version, target):
     import hashlib
     import httpx
     delivery = validate_delivery(delivery, version=version, target=target)
+    if delivery.get("kind") == "composed":
+        from . import release_channels
+        from .consumer_setup_operations import _settled_thread
+        from threading import Event
+        cancelled = Event()
+        return await _settled_thread(release_channels.download, delivery["recipe"], Path(folder),
+                                     cancelled=cancelled, on_cancel=cancelled.set)
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     final = folder / "host.zip"

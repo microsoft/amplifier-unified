@@ -1,0 +1,203 @@
+"""Public, anonymous release selection shared by setup and the running app.
+
+Keep this module standard-library-only: the small bootstrap imports it before
+the application exists. An operation captures one catalog selection; subsequent
+downloads never reread a moving channel or resolve individual dependencies.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import ssl
+import sys
+import time
+from urllib.parse import urlsplit
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
+
+from .consumer_bundles import TARGETS, _object
+from .consumer_composition import validate_artifact, validate_recipe
+
+CHANNELS = ("recommended", "preview", "experimental")
+DEFAULT = "recommended"
+CATALOG_URL = "https://raw.githubusercontent.com/microsoft/amplifier-unified/release-channels/channels.json"
+MAX_METADATA = 128 * 1024
+FILES = {"application": "application.zip", "runtime": "runtime.zip", "manifest": "manifest.json"}
+DOWNLOAD_HOSTS = frozenset({"github.com", "raw.githubusercontent.com", "objects.githubusercontent.com",
+                            "release-assets.githubusercontent.com"})
+
+
+def channel(value):
+    if not isinstance(value, str) or value not in CHANNELS:
+        raise ValueError("Choose Recommended, Preview or Experimental updates.")
+    return value
+
+
+def target():
+    system = {"win32": "windows", "darwin": "darwin", "linux": "linux"}.get(sys.platform)
+    arch = {"aarch64": "aarch64", "arm64": "aarch64", "amd64": "x86_64", "x86_64": "x86_64"}.get(platform.machine().lower())
+    selected = f"{system}-{arch}"
+    if selected not in TARGETS:
+        raise ValueError("Amplifier does not have a download for this computer.")
+    return selected
+
+
+def decode(raw, *, limit=MAX_METADATA):
+    if not isinstance(raw, bytes) or len(raw) > limit:
+        raise ValueError("Release metadata exceeds its size limit.")
+    def constant(_):
+        raise ValueError("Invalid release metadata number.")
+    return json.loads(raw, object_pairs_hook=_object, parse_constant=constant)
+
+
+def catalog(value):
+    if (not isinstance(value, dict) or set(value) != {"schemaVersion", "kind", "channels"}
+            or type(value["schemaVersion"]) is not int or value["schemaVersion"] != 1
+            or value["kind"] != "amplifier-release-channels"
+            or not isinstance(value["channels"], dict) or set(value["channels"]) != set(CHANNELS)):
+        raise ValueError("The release channel listing is invalid.")
+    channels = {}
+    for name, entries in value["channels"].items():
+        if not isinstance(entries, dict) or set(entries) - TARGETS:
+            raise ValueError("The release channel lists an unknown computer type.")
+        channels[name] = {key: validate_artifact(item) for key, item in entries.items()}
+        if any(item["size"] > MAX_METADATA for item in channels[name].values()):
+            raise ValueError("The release recipe exceeds its size limit.")
+    return {**value, "channels": channels}
+
+
+def _download_url(url):
+    parts = urlsplit(url)
+    if (parts.scheme != "https" or parts.hostname not in DOWNLOAD_HOSTS or parts.port not in {None, 443}
+            or parts.username is not None or parts.password is not None or parts.fragment):
+        raise ValueError("Release downloads require the public HTTPS download service.")
+    return url
+
+
+class _Redirects(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, url):
+        _download_url(url)
+        return super().redirect_request(request, fp, code, message, headers, url)
+
+
+def _open(url):
+    _download_url(url)
+    context = ssl.create_default_context()
+    # An installed host has bundled public roots as well as its system roots.
+    # A bare interpreter still uses the platform trust store, never verify=False.
+    try:
+        import certifi
+    except ImportError:
+        pass
+    else:
+        context.load_verify_locations(certifi.where())
+    opener = build_opener(HTTPSHandler(context=context), _Redirects())
+    return opener.open(Request(url, headers={"User-Agent": "Amplifier-Unified-Setup", "Accept-Encoding": "identity"}), timeout=30)
+
+
+def read_public(url, *, limit=MAX_METADATA):
+    with _open(url) as response:
+        raw = response.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("Release metadata exceeds its size limit.")
+    return raw
+
+
+def resolve(selected_channel=DEFAULT, *, platform_target=None, read=read_public):
+    selected_channel = channel(selected_channel)
+    platform_target = platform_target or target()
+    listing = catalog(decode(read(CATALOG_URL)))
+    item = listing["channels"][selected_channel].get(platform_target)
+    if item is None:
+        raise ValueError("This channel has no published download for this computer yet.")
+    raw = read(item["url"])
+    if len(raw) != item["size"] or hashlib.sha256(raw).hexdigest() != item["sha256"]:
+        raise ValueError("The release recipe differs from the selected channel.")
+    recipe = validate_recipe(decode(raw), target=platform_target)
+    return {"channel": selected_channel, "artifact": item, "recipe": recipe}
+
+
+def delivery(selection):
+    recipe = validate_recipe(selection["recipe"])
+    return {"kind": "composed", "recipe": recipe, "target": recipe["target"],
+            "manifestSha256": recipe["manifest"]["sha256"]}
+
+
+def compare(recipe, *, version, installed_recipe=None):
+    """Do not downgrade the app or replace one sequence with different bytes."""
+    recipe = validate_recipe(recipe)
+    def number(value):
+        import re
+        if not isinstance(value, str) or not re.fullmatch(r"\d+\.\d+\.\d+", value):
+            raise ValueError("The installed application version is invalid.")
+        return tuple(map(int, value.split(".")))
+    desired, current = number(recipe["version"]), number(version)
+    if desired < current:
+        return "ahead"
+    if installed_recipe is not None:
+        installed_recipe = validate_recipe(installed_recipe, target=recipe["target"])
+        if recipe["sequence"] == installed_recipe["sequence"] and recipe != installed_recipe:
+            raise ValueError("A published release sequence changed its packages.")
+        if recipe["sequence"] < installed_recipe["sequence"]:
+            return "ahead"
+        if recipe == installed_recipe:
+            return "current"
+    return "update"
+
+
+def fetch(artifact, destination, *, open_url=_open, cancelled=None):
+    """Download one exact asset into a new private file; never overwrite input."""
+    artifact = validate_artifact(artifact)
+    destination = Path(destination)
+    temporary = destination.with_name(destination.name + ".part")
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("This download already belongs to an earlier operation.")
+    owned = False
+    def continuing():
+        if cancelled is not None and cancelled.is_set():
+            raise InterruptedError('The release download was interrupted.')
+    try:
+        continuing()
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        owned = True
+        deadline, size, checksum = time.monotonic() + 900, 0, hashlib.sha256()
+        with os.fdopen(fd, "wb") as output, open_url(artifact["url"]) as response:
+            while True:
+                continuing()
+                if time.monotonic() > deadline:
+                    raise TimeoutError("The release download timed out.")
+                chunk = response.read(1024 * 1024)
+                continuing()
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > artifact["size"]:
+                    raise ValueError("The download exceeds its selected size.")
+                checksum.update(chunk)
+                output.write(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+        if size != artifact["size"] or checksum.hexdigest() != artifact["sha256"]:
+            raise ValueError("The download differs from the selected release.")
+        # A hard link installs a name without replacing a raced destination.
+        # Remove the temporary name before any reader enforces single-link files.
+        os.link(temporary, destination)
+        temporary.unlink()
+        owned = False
+        return destination
+    finally:
+        if owned:
+            temporary.unlink(missing_ok=True)
+
+
+def download(recipe, folder, *, fetch_asset=fetch, cancelled=None):
+    recipe = validate_recipe(recipe)
+    folder = Path(folder)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=False)
+    for name, filename in FILES.items():
+        if cancelled is not None and cancelled.is_set():
+            raise InterruptedError('The release download was interrupted.')
+        fetch_asset(recipe[name], folder / filename, **({'cancelled': cancelled} if cancelled is not None else {}))
+    return folder

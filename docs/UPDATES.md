@@ -18,6 +18,24 @@ finish its turn before adopting the new one.
 
 ### Independent application and component updates
 
+**December 1 release-channel direction — accepted, implementation in progress:**
+consumer installations follow **Recommended** by default. **Preview** receives
+published packages after their declared post-publication checks pass;
+**Experimental** receives each published candidate after required publication
+checks. Promotion changes public selection metadata, never package bytes.
+The selection binds the application and its supported default runtime together.
+Default component improvements may be published independently using the same app;
+they follow the selected channel rather than resolving a newer unqualified branch
+under a recommended app. Explicit custom sources, branches and pins remain user
+choices and are not silently replaced. The moving-source rules below describe
+the existing implementation until this boundary is delivered.
+
+Setup, updates and external repair share the same anonymous public HTTPS reader.
+A missing or invalid channel is a failed check, never "up to date" or permission
+to change channels. Changing channels preserves data and does not silently
+downgrade. Repair preserves the saved channel unless the person changes it.
+See [release channels and online installation](design/release-channels.md).
+
 A settled installation keeps one complete application version. During replacement
 it keeps the running version and the qualified candidate; the old version is
 temporary rollback until the successor is healthy and old processes have exited.

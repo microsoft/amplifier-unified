@@ -131,6 +131,12 @@ def supersedes_staged(release, pending):
     """Only a newer published app may supersede an unactivated app candidate."""
     latest = version_tuple(release.get('latest'))
     staged = version_tuple(pending.get('latest') or pending.get('version'))
+    if release.get('releaseRecipe') is not None:
+        return bool(not pending.get('featureSelection') and release.get('status') == 'update'
+                    and release.get('canInstall') is not False and latest and staged and latest >= staged
+                    and type(release.get('releaseSequence')) is int
+                    and release['releaseSequence'] > pending.get('releaseSequence', 0)
+                    and re.fullmatch('[a-f0-9]{40}', str(release.get('revision', ''))))
     return bool(not pending.get('featureSelection') and release.get('status') == 'update'
                 and release.get('canInstall') is not False and latest and staged and latest > staged
                 and re.fullmatch('[a-f0-9]{40}', str(release.get('revision', '')))
@@ -149,7 +155,8 @@ async def check_staged(manager):
     pending = pending_app or manager.running_identity
     await manager.publish(applicationCheckPending=True, lastAttempt=time.time())
     try:
-        release = await check()
+        from .release_channel_settings import selected as selected_channel
+        release = await check(channel=selected_channel(manager.service))
         previous = state.get('application', {})
         if release.get('status') == 'check_failed':
             await manager.publish(applicationCheckWarning=(
@@ -210,7 +217,7 @@ def application_state():
     except (metadata.PackageNotFoundError,ValueError,TypeError):
         editable=False
     return {'id':'application','label':'Amplifier Unified','kind':'app','current':__version__,'repository':SOURCE,
-            'channel':'github-releases','canInstall':not editable,'status':'not_checked','detail':'Check for a published application release.',
+            'channel':'recommended','canInstall':not editable,'status':'not_checked','detail':'Check your selected update channel.',
             'releaseNotes':history()}
 
 async def github_read(path, *, raw=False, timeout=30):
@@ -245,79 +252,52 @@ _RELEASE_CHECK_DETAILS = {
 }
 
 
-async def check():
-    base=application_state()
-    stage='release_metadata'
+async def check(*, channel=None):
+    """Resolve a single public channel recipe, without GitHub API or Git."""
+    from . import release_channels
+    from .consumer_updates import current_delivery
+    chosen = release_channels.channel(channel or release_channels.DEFAULT)
+    base = {**application_state(), 'channel': chosen}
     try:
-        from .update_checks import cached
-        async def release_lookup():
-            return await github_read(f'repos/{REPOSITORY}/releases/latest')
-        data=json.loads(await cached(['release', REPOSITORY], release_lookup))
-        if not isinstance(data,dict) or not isinstance(data.get('tag_name'),str):
-            raise ValueError('Unsupported release metadata')
-        tag=data['tag_name'];version=version_tuple(tag)
-        if not version or data.get('draft') or data.get('prerelease'):raise ValueError('Unsupported release tag')
-        stage='release_revision'
-        from .consumer_updates import running_runtime, release_revision, release_delivery, available_release
-        packaged = running_runtime()
-        data, selected_revision, selected_delivery = await available_release(
-            github_read, data, packaged.manifest['target'] if packaged is not None else None)
-        tag = data['tag_name']; version = version_tuple(tag)
-        if packaged is not None:
-            async def consumer_tag_lookup():
-                return await release_revision(github_read, tag)
-            revision = selected_revision or await cached(['consumer-release-tag', SOURCE, tag], consumer_tag_lookup)
-            delivery = selected_delivery or await release_delivery(tag, revision, packaged.manifest['target'])
-            base['consumerBundle'] = delivery
-        elif selected_revision is not None:
-            revision = selected_revision
-        else:
-            async def tag_lookup():
-                return await process('git','ls-remote',SOURCE,'refs/tags/'+tag,'refs/tags/'+tag+'^{}',env=git_environment(),timeout=30)
-            output=await cached(['release-tag', SOURCE, tag], tag_lookup)
-            rows=[line.split() for line in output.splitlines()]
-            if any(len(row)!=2 for row in rows):raise ValueError('Invalid release tag response')
-            revision=next((row[0] for row in rows if row[1].endswith('^{}')),rows[0][0] if rows else '')
-            if not re.fullmatch('[0-9a-f]{40}',revision):raise ValueError('Release revision not found')
-        current=version_tuple(__version__)
-        ahead=version<current
-        if version>current:
-            # Read only this published, resolved commit; notes on main may describe
-            # changes that are not yet installable. Older releases lack this file.
-            from .release_notes import parse,history
+        selected = await asyncio.to_thread(release_channels.resolve, chosen)
+        recipe = selected['recipe']
+        installed = current_delivery()
+        current_recipe = installed.get('recipe') if installed else None
+        comparison = release_channels.compare(recipe, version=__version__, installed_recipe=current_recipe)
+        available = comparison == 'update'
+        if version_tuple(recipe['version']) > version_tuple(__version__):
+            from .release_notes import parse, history
             try:
-                raw=await github_read(f'repos/{REPOSITORY}/contents/amplifier_web/release-notes.json?ref={revision}',raw=True,timeout=15)
-                base['releaseNotes']=history(parse(raw,tag.removeprefix('v')),tag)
-            except (ValueError,RuntimeError,TimeoutError):
-                base['releaseNotesWarning']='Release notes for the available update could not be loaded. Installed release history is still available.'
-        # An available app replaces this graph. Do not spend time checking the
-        # old host's components against declarations about to be replaced.
-        stage='components'
-        component_updates = await components.updates(process, git_environment()) if version == current and packaged is None else []
-        # Never downgrade a development host to an older published application.
-        refresh_components = bool(component_updates) and not ahead
-        return {**base,'status':'update' if version>current or refresh_components else 'current','latest':tag,'revision':revision,
-            'componentUpdates':component_updates,
-            'url':SOURCE+'/releases/tag/'+tag,'publishedAt':data.get('published_at'),'releaseBehind':ahead,
-            'detail':('This installation is newer than the latest published release. Updates follow published releases, not the main branch.' if ahead
-                      else 'A newer application release is available; installation restarts the host when idle.' if version>current
-                      else 'Newer application components are available; installation restarts the host when idle.' if refresh_components
-                      else 'The latest published application release is installed.')}
-    except (ValueError,KeyError,RuntimeError,TimeoutError,OSError) as error:
-        # Closed facts only: subprocess/HTTP exception text can contain account,
-        # endpoint and filesystem data. Never publish it as recovery guidance.
-        reason=('timeout' if isinstance(error,TimeoutError) else
-                'git_missing' if stage=='release_revision' and isinstance(error,FileNotFoundError) else
-                'invalid_response' if isinstance(error,(ValueError,KeyError)) else 'unavailable')
-        detail=('Git is not available to this running host. Install Git or use the installer-managed launcher, then check for updates again.'
-                if reason=='git_missing' else _RELEASE_CHECK_DETAILS[stage])
-        from .update_checks import RegistryLookupFailure, lookup_guidance
-        if stage=='components' and isinstance(error,RegistryLookupFailure):
-            # The registry lookup of a component failed: say which kind, in plain words.
-            reason=error.reason
-            detail=lookup_guidance(reason,application=True)
-        return {**base,'status':'check_failed','checkStage':stage,'checkReason':reason,
-                'detail':detail+' No update was installed by this check.'}
+                url = ('https://raw.githubusercontent.com/' + REPOSITORY + '/' + recipe['revision']
+                       + '/amplifier_web/release-notes.json')
+                raw = await asyncio.to_thread(release_channels.read_public, url)
+                base['releaseNotes'] = history(parse(raw.decode(), recipe['version']), 'v' + recipe['version'])
+            except (ValueError, RuntimeError, OSError, TimeoutError):
+                base['releaseNotesWarning'] = 'Release notes could not be loaded. Installed history is still available.'
+        return {**base, 'status': 'update' if available else 'current',
+                'latest': 'v' + recipe['version'], 'revision': recipe['revision'],
+                'consumerBundle': release_channels.delivery(selected),
+                'releaseRecipe': selected['artifact'], 'releaseSequence': recipe['sequence'],
+                'componentUpdates': [], 'publishedAt': None,
+                'url': SOURCE + '/releases/tag/v' + recipe['version'],
+                'releaseBehind': comparison == 'ahead',
+                'detail': ('This installation is newer than this channel. Updates will resume when it catches up.'
+                           if comparison == 'ahead' else
+                           'An update is available. Amplifier will keep your chats and settings.' if available else
+                           'Amplifier is up to date for this channel.')}
+    except (ValueError, KeyError, RuntimeError, TimeoutError, OSError) as error:
+        return {**base, 'status': 'check_failed', 'checkStage': 'release_metadata',
+                'checkReason': ('invalid_response' if isinstance(error, (ValueError, KeyError)) else
+                                'timeout' if isinstance(error, TimeoutError) else 'unavailable'),
+                'detail': 'Could not check this update channel. Check the connection and try again. No update was installed.'}
+
+def _require_channel(manager, release):
+    from .release_channel_settings import selected
+    # A prepared historical receipt keeps its original protocol. New recipe
+    # candidates bind the captured preference across every qualification await.
+    if release.get('releaseRecipe') is not None and release.get('channel') != selected(manager.service):
+        raise ValueError('The update channel changed. Check for updates again.')
+
 
 async def stage(manager, *, feature=None, request_id=None):
     from .app_features import selection
@@ -344,6 +324,7 @@ async def _stage(manager, *, selected=None, extras):
     if release.get('canInstall') is False:
         raise ValueError('This development preview is managed by its owner. Update its checkout and restart it to install a new app version.')
     if release.get('status')!='update':raise ValueError('Check for an application release first')
+    _require_channel(manager, release)
     revision=release['revision']
     if not re.fullmatch('[0-9a-f]{40}',revision):raise ValueError('Invalid release revision')
     from .consumer_updates import running_runtime
@@ -454,6 +435,7 @@ async def _stage_consumer(manager, release, extras):
                   hostGraph=host_graph, hostDigest=components.digest(host_graph),
                   retainedWorker=worker, retainedWorkerResult=readiness)
     manager.diagnostics.sync('candidate-record', write_private, folder/'validated.json', json.dumps(record))
+    _require_channel(manager, release)
     manager.diagnostics.clear_failure()
     manager.diagnostics.record('stage', 'succeeded', observedVersion=version)
     intent = manager.service.state['updates'].get('applicationIntent')
@@ -618,6 +600,7 @@ async def _activate(manager, *, force=None, holds=None):
     release=manager.service.state['updates'].get('pendingApp')
     if not release:return
     release = copy.deepcopy(release)
+    _require_channel(manager, release)
     intent = copy.deepcopy(manager.service.state['updates'].get('applicationIntent'))
     from .update_readiness import valid_update_intent
     if not valid_update_intent(intent):
@@ -825,6 +808,7 @@ async def _activate(manager, *, force=None, holds=None):
         state = manager.service.state['updates']
         if state.get('pendingApp') != release or state.get('applicationIntent') != intent:
             return  # External validation did not qualify a replacement target/intent.
+        _require_channel(manager, release)
         if force is None:
             from .update_blockers import retain_operation_holds
             try:
