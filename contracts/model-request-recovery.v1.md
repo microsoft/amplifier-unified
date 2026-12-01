@@ -433,8 +433,20 @@ explicit selection. This admission
 rule does not claim portable transfer of the recovery journal or its paid ledger.
 Historical explicit-recovery dispositions are not fresh recovery commands, and
 must not skip a separate model-transition check. An effect-free failed or refused
-generic recovery may coexist with an eligible new transition; unresolved paid or
-installation ownership still fences that transition. An unreadable journal may
+generic recovery may coexist with an eligible new transition. A new ordinary
+human Send with an explicitly chosen different model may also supersede an
+recognized manual recovery in a failed, refused or unknown terminal state when
+its accepted source checkpoint and the earlier attempt's canonical source prefix
+still validate, and it has no candidate or installation receipt. The new transition durably
+binds that decision to the exact retained attempt, source, selected connection,
+input and current Stop/configuration boundaries before preparing the target.
+The earlier attempt, partial progress and unknown paid outcomes remain unchanged
+as evidence; none is replayed, declared successful or installed by this decision.
+The new target preparation has its own ordinary bounded allowance, which retries
+and restarts cannot renew. This does not authorize bypassing another unresolved
+model transition, an active recovery, an uncertain checkpoint installation or an
+invalid source. Users need no recovery copy or extra confirmation for this
+eligible model change. An unreadable journal may
 allow ordinary fitting from canonical history, never derived-state activation,
 journal replacement or renewed transition spending. A selected model alone does
 not make that ordinary fallback an explicit recovery or a successful transition.

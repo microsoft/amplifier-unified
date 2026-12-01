@@ -239,6 +239,18 @@ the candidate identity and requires reconciliation; neither a missing response
 nor a new input proves that repeating a prior provider call is safe. Canonical
 instructions, results and operation identities remain available unchanged.
 
+A separate explicit model choice followed by a new ordinary human Send can
+leave an interrupted manual recovery behind without replaying it. The host
+first validates the accepted checkpoint and the earlier attempt's canonical
+source prefix. Only recognized manual attempts in failed, refused or unknown
+terminal states with no candidate or installation receipt can be superseded. The new transition records
+which exact manual attempt it supersedes before any target work; the old attempt
+and its progress remain intact with their original outcomes. Normal execution,
+selection, configuration, Stop and cumulative target-call guards still apply.
+This handles older interrupted manual journals within the ordinary chat flow;
+it is not a general reset of recovery history or permission to repeat an
+uncertain request.
+
 Validation includes real boundary-module compactions plus host serialization and
 restart, corruption/prefix/model rejection, task CAS and idempotency across
 restart, a real base-loop evaluator/pause race, and a browser fixture exercising
