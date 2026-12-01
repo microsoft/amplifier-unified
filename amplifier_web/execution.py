@@ -4,7 +4,7 @@ import time
 from .token_usage import with_gross_tokens
 from .execution_working_set import current as current_execution, exact as execution_record, refresh_usage as refresh_session_usage, turns_for_inputs
 
-LIVE_PHASES={'running','working','starting','queued','pending','retrying','idle'}
+LIVE_PHASES={'running','working','starting','queued','pending','retrying','idle','pausing','paused','resuming'}
 
 def voice_usage_node(node):
     return node.get('lifecycle') == 'voice' or (node.get('kind') == 'llm'
@@ -94,6 +94,70 @@ def bind_runtime_turn(session, payload):
                 and at >= turn.get('retriedAt', turn.get('startedAt', 0))):
             turn['runtimeOwnerId'] = owner
             turn['generationId'] = gen
+
+
+def suspension_event(session, payload, *, current_owner=None):
+    """Project the native suspension boundary without inventing turn completion."""
+    stages = {'session.pause_requested': 'pausing', 'session.suspended': 'paused',
+              'session.resuming': 'resuming', 'session.execution_resumed': 'working'}
+    stage = stages.get(payload.get('event'))
+    owner, epoch = payload.get('runtimeOwnerId'), payload.get('epoch')
+    if (stage is None or not owner or not epoch
+            or payload.get('interruptionRevision', 0) != session.get('interruptionRevision', 0)
+            or session.get('status') in {'stopped', 'stopping'}):
+        return False
+    tree = current_execution(session)
+    turn = next((row for row in tree.get('turns', []) if row['id'] == tree.get('currentTurnId')), None)
+    if (not turn or turn.get('endedAt') or not turn.get('generationId')
+            or payload.get('generation_id') and turn['generationId'] != payload['generation_id']):
+        return False
+    prior = session.get('executionSuspension') or {}
+    if stage == 'pausing':
+        if owner != turn.get('runtimeOwnerId') or turn.get('phase') not in LIVE_PHASES:
+            return False
+    elif (prior.get('epoch') != epoch or prior.get('generationId') != turn['generationId']
+          or owner not in {turn.get('runtimeOwnerId'), current_owner}):
+        return False
+    session['status'] = stage
+    if turn:
+        turn['phase'] = 'paused' if stage != 'working' else 'running'
+        if stage == 'working' and payload.get('runtimeOwnerId'):
+            turn['runtimeOwnerId'] = payload['runtimeOwnerId']
+    if stage == 'paused':
+        for worker in session.get('workers', []):
+            if worker.get('runtimeOwnerId') == owner and worker.get('status') in LIVE_PHASES:
+                worker['status'] = 'paused'
+    session['executionSuspension'] = {'state': stage, 'epoch': epoch,
+        'generationId': turn['generationId'], 'runtimeOwnerId': owner,
+        'interruptionRevision': session.get('interruptionRevision', 0)}
+    return True
+
+
+def restore_suspension(session, home):
+    """Preserve a proved native pause on reload; never schedule its execution."""
+    marker = session.get('executionSuspension') or {}
+    if marker.get('state') not in {'pausing', 'paused', 'resuming'}:
+        return False
+    from .execution_suspension import read
+    identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+    try:
+        record = read(home, identity)
+    except (ValueError, OSError):
+        return False  # Keep the corrupt private record; it authorizes no resume.
+    if (not record or record['state'] != 'paused' or record.get('kind') == 'child'
+            or record['epoch'] != marker.get('epoch')
+            or record['interruptionRevision'] != session.get('interruptionRevision', 0)
+            or record['envelope']['generation']['id'] != marker.get('generationId')
+            or session.get('status') in {'stopped', 'stopping'}):
+        return False
+    tree = current_execution(session)
+    turn = next((row for row in tree.get('turns', []) if row['id'] == tree.get('currentTurnId')), None)
+    if not turn or turn.get('generationId') != marker['generationId'] or turn.get('endedAt'):
+        return False
+    session['status'] = 'paused'
+    session['executionSuspension'] = {**marker, 'state': 'paused'}
+    turn['phase'] = 'paused'
+    return True
 
 
 def interrupt_runtime_execution(session, runtime_owner):

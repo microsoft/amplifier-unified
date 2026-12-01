@@ -202,12 +202,17 @@ def definitions(schema, string):
     }
 
 
-def restore_owner(session, host_instance):
+def restore_owner(session, host_instance, *, native_paused=False):
     """Retire prior-host authority and native waits without replaying work."""
     if session.get('_collaborationHostInstanceId') == host_instance:
         return
     active = session.get('collaborationGeneration')
-    if active and not active.get('terminal'):
+    marker = session.get('executionSuspension') or {}
+    retained_pause = (native_paused and marker.get('state') == 'paused' and active
+        and marker.get('generationId') == active.get('id')
+        and marker.get('interruptionRevision') == active.get('interruptionRevision', 0)
+        == session.get('interruptionRevision', 0))
+    if active and not active.get('terminal') and not retained_pause:
         active.update(terminal=True, detail='Host restarted; no live generation authority.')
     for approval in session.get('approvals', []):
         if approval.get('status', 'pending') not in {None, 'pending'}:
@@ -231,7 +236,7 @@ def restore_owner(session, host_instance):
 
 
 class Collaboration:
-    def __init__(self, service):
+    def __init__(self, service, *, native_paused=()):
         self.service = service
         self.draining = set()
         self.redrain = set()
@@ -242,7 +247,7 @@ class Collaboration:
         service.db.execute('''CREATE TABLE IF NOT EXISTS collaboration_preparations(
             request_id TEXT PRIMARY KEY, configuration TEXT NOT NULL)''')
         for session in service.state["sessions"]:
-            restore_owner(session, service.instance_id)
+            restore_owner(session, service.instance_id, native_paused=session['id'] in native_paused)
         # Index receipts, not conversations or transcripts.
         service.db.execute("""CREATE INDEX IF NOT EXISTS coordination_target ON commands(
             json_extract(receipt,'$.commandAction'), json_extract(receipt,'$.target.sessionId'))""")

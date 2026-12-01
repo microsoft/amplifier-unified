@@ -189,6 +189,66 @@ async def test_check_is_read_only_and_failures_are_not_current(app,repo,monkeypa
     assert git(root,'rev-parse','HEAD')==repo[1]
     assert 'url' not in app.state['updates']['items'][0]
 
+async def test_confirmed_safe_replacement_does_not_turn_an_app_check_into_component_install(app, monkeypatch):
+    from amplifier_web import app_updates, update_drain
+    manager = app.update_manager
+    target = {'revision': 'a' * 40, 'attemptId': 'b' * 32}
+    manager.running_identity.update(revision=target['revision'], version='99.0.0')
+    state = app.state['updates']
+    state.update(phase='installed',
+        applicationResult={**target, 'phase': 'restart-ack', 'version': '99.0.0'},
+        drain={'safeUpdate': True, 'phase': 'replacing', 'target': target,
+               'hostInstanceId': 'old-host', 'workers': {}, 'messages': []})
+    assert update_drain.verified_target(manager, state['drain'])
+    calls = []
+    async def application():
+        calls.append('application')
+        return {'id': 'application', 'status': 'update', 'revision': 'c' * 40, 'latest': 'v100.0.0'}
+    async def inventory(**kwargs):
+        pytest.fail('An available app release keeps ordinary app-first checking')
+    monkeypatch.setattr(app_updates, 'check', application)
+    monkeypatch.setattr(manager, 'inventory_sources', inventory)
+    await manager.check(tier='application', install=False)
+    assert calls == ['application']
+    assert state['sequence']['stage'] == 'application'
+    assert state['sequence']['install'] is False
+    assert state['phase'] == 'available'
+
+
+@pytest.mark.parametrize('component_fails', [False, True])
+async def test_safe_pause_finishes_before_the_ordinary_component_check(app, repo, monkeypatch, component_fails):
+    from amplifier_web import updates
+    manager, _ = await prepare(app, repo)
+    included = {**manager.inventory[0], 'updateTier': 'included'}
+    target = {'revision': 'a' * 40, 'attemptId': 'b' * 32}
+    manager.running_identity.update(revision=target['revision'], version='99.0.0')
+    manager._update_health_initial = False
+    app.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
+    state = app.state['updates']
+    state.update(phase='installed',
+        sequence={'stage': 'application', 'nextStage': 'included', 'install': False},
+        applicationResult={**target, 'phase': 'restart-ack', 'version': '99.0.0'},
+        drain={'safeUpdate': True, 'phase': 'replacing', 'target': target,
+               'hostInstanceId': 'old-host', 'workers': {}, 'messages': []})
+    checks = []
+    async def inventory(**kwargs):
+        checks.append(state['drain']['phase'])
+        return [included.copy()]
+    async def remote(*args, **kwargs):
+        if component_fails:
+            raise RuntimeError('Component check unavailable')
+        return repo[2] + ' refs/heads/main'
+    monkeypatch.setattr(manager, 'inventory_sources', inventory)
+    monkeypatch.setattr(updates, 'process', remote)
+    await manager.tick()
+    assert checks == ['released']
+    assert state['drain']['phase'] == 'released'
+    assert state['drain']['result'] == 'installed'
+    assert state['phase'] == ('error' if component_fails else 'available')
+    assert state['sequence']['install'] is False
+    assert not active_release(app.data_dir)
+
+
 async def test_default_and_update_settings_preserve_existing_conversation(app):
     assert app.state['settings']['bundle']=='work'
     assert app.state['settings']['updates']['intervalHours']==4

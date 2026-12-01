@@ -291,6 +291,186 @@ def _check_retained_image_selection(plan, retained_plan):
         raise ValueError("Saved child image provider binding has changed; review the image configuration before resuming.")
 
 
+def _dispatch(coordinator):
+    return (getattr(coordinator, "_tool_dispatch_contexts", {}).get(asyncio.current_task())
+            or getattr(coordinator, "_tool_dispatch_context", {}) or {})
+
+
+from ..execution_suspension import child_workspace as _child_workspace, cancel_saved_children
+
+
+class _ChildPaused(BaseException):
+    """A per-run receipt created only after native child teardown completed."""
+    def __init__(self, owner):
+        self.owner = owner
+
+
+class _ChildExecution:
+    """Keep a proved native pause with its child owner across Core's string return.
+
+    Core still owns session.execute and its prompt/start/cancellation lifecycle.
+    Only this invocation's acknowledged checkpoint may cross that boundary as
+    a private return; Children consumes it before publishing any completion.
+    """
+    def __init__(self, orchestrator, owner):
+        self.orchestrator, self.owner = orchestrator, owner
+        self.suspended = None
+
+    def __getattr__(self, name):
+        return getattr(self.orchestrator, name)
+
+    def check(self, frame):
+        record = self.owner.current()
+        if (not self.owner.requested() or not record or record["state"] != "checkpointed"
+                or record["epoch"] != self.owner.runtime.pause_epoch
+                or self.owner.acknowledged != frame or record["frame"] != frame):
+            raise ValueError("Child did not acknowledge this invocation's native pause")
+
+    async def execute(self, *args, **kwargs):
+        from amplifier_module_loop_streaming.suspension import ExecutionSuspended
+        from ..execution_suspension import exact
+        try:
+            return await self.orchestrator.execute(*args, **kwargs)
+        except ExecutionSuspended as suspended:
+            self.check(suspended.continuation)
+            self.suspended = exact(suspended.continuation)
+            return ""  # Private Core return; never a delegate result or model message.
+
+
+class _ChildSuspension:
+    def __init__(self, parent_owner, identity, binding, workspace, held, guard, checkpoint, options):
+        from ..execution_suspension import exact, read
+        self.parent_owner, self.identity = parent_owner, identity
+        self.home, self.binding = parent_owner.home, parent_owner.binding
+        self.runtime = parent_owner.runtime
+        self.stop_revision = parent_owner.stop_revision
+        self.interruption_revision = parent_owner.interruption_revision
+        self.delegation, self.workspace = exact(binding), str(workspace)
+        self.options = exact(options)
+        self.held, self.guard, self.history_checkpoint = held, guard, checkpoint
+        self.record = read(self.home, identity)
+        self.acknowledged = None
+        self.torn_down = False
+
+    def check_writer(self):
+        self.parent_owner.check_writer()
+        self.held.check()
+        self.guard.check()
+
+    def check(self):
+        self.parent_owner.check()
+        self.check_writer()
+
+    def current(self):
+        from ..execution_suspension import read, retained
+        self.check()
+        record = read(self.home, self.identity)
+        if record != self.record:
+            raise ValueError("Saved child execution changed")
+        if retained(record) and (record.get("kind") != "child" or record["runtime"] != self.binding
+                or record["delegation"] != self.delegation or record["workspace"] != self.workspace
+                or record["interruptionRevision"] != self.stop_revision):
+            raise ValueError("Saved child execution authority changed")
+        return record
+
+    def store(self, record, *, cancelling=False):
+        from ..execution_suspension import exact, save
+        save(self.home, self.identity, record, self.check_writer if cancelling else self.check)
+        self.record = exact(record)
+
+    def requested(self):
+        return self.parent_owner.requested()
+
+    def _pause_record(self):
+        from ..execution_suspension import child_references, retained
+        previous = self.current()
+        epoch = self.runtime.pause_epoch
+        if not epoch or not self.requested():
+            raise ValueError("The child checkpoint has no current parent pause")
+        if previous and previous["epoch"] != epoch and retained(previous) and previous["state"] != "claimed":
+            raise ValueError("The child's earlier pause has not been consumed")
+        # Anchor the entire chain before a descendant publishes its frame.
+        self.parent_owner.register_child({"sessionId": self.identity, "workspace": self.workspace,
+                                          "delegation": self.delegation})
+        if previous and previous["epoch"] == epoch:
+            child_references(previous)
+            return previous
+        self.store({"version": 1, "kind": "child", "state": "requested",
+                    "sessionId": self.identity, "epoch": epoch,
+                    "revision": (previous or {}).get("revision", 0) + 1,
+                    "interruptionRevision": self.stop_revision, "runtime": self.binding,
+                    "delegation": self.delegation, "workspace": self.workspace,
+                    "options": self.options, "children": []})
+        return self.record
+
+    def register_child(self, reference):
+        from ..execution_suspension import with_child
+        record = self._pause_record()
+        updated = with_child(record, reference)
+        if updated is not record:
+            self.store(updated)
+
+    async def checkpoint(self, frame):
+        from ..execution_suspension import exact
+        from amplifier_module_loop_streaming.suspension import fingerprint
+        self._pause_record()
+        frame = exact(frame)
+        messages = await self.history_checkpoint("paused")
+        current = self.current()
+        if messages is None or frame.get("history") != fingerprint(messages):
+            raise ValueError("Saved child history does not match its continuation")
+        self.store({**current, "state": "checkpointed", "frame": frame,
+                    "revision": current["revision"] + 1})
+        self.acknowledged = exact(frame)
+        return True
+
+    async def claim(self, frame):
+        record = self.current()
+        if not record or record["state"] != "paused" or record["frame"] != frame:
+            raise ValueError("The child continuation was consumed or changed")
+        self.store({**record, "state": "claimed", "revision": record["revision"] + 1})
+        return True
+
+    def paused(self, frame):
+        record = self.current()
+        if not self.torn_down or self.acknowledged != frame or not record or record["frame"] != frame:
+            raise ValueError("Child teardown or checkpoint was not acknowledged")
+        self.store({**record, "state": "paused", "revision": record["revision"] + 1})
+
+    def finish(self, state):
+        from ..execution_suspension import read, retained
+        self.check_writer()
+        record = read(self.home, self.identity)
+        if record != self.record:
+            raise ValueError("Saved child execution changed before settlement")
+        if retained(record):
+            self.store({**record, "state": state, "resumeAfterHandoff": False,
+                        "revision": record["revision"] + 1}, cancelling=True)
+
+
+class _ChildCapture:
+    def __init__(self, children, parent):
+        self.children, self.parent = children, parent
+
+    def capture(self, error, delegation):
+        from ..execution_suspension import read, exact
+        from amplifier_module_loop_streaming.suspension import ToolExecutionSuspended
+        if not isinstance(error, _ChildPaused):
+            return None
+        owner = error.owner
+        parent_owner = self.parent.coordinator.get_capability("web.execution.suspension")
+        if owner.parent_owner is not parent_owner or not owner.torn_down:
+            raise ValueError("Child suspension belongs to another native owner")
+        parent_owner.check()
+        record = read(owner.home, owner.identity)
+        if (record != owner.record or record["state"] != "paused"
+                or any(delegation.get(key) != value for key, value in owner.delegation.items())
+                or _dispatch(self.parent.coordinator).get("tool_call_id") != owner.delegation["tool_call_id"]):
+            raise ValueError("Child suspension does not belong to this original call")
+        return ToolExecutionSuspended({"version": 1, "kind": "delegate", "delegation": exact(delegation),
+            "child": {"sessionId": owner.identity, "frameId": record["frame"]["id"], "epoch": record["epoch"]}})
+
+
 class StandaloneHostAdapter(HostAdapter):
     def __init__(self, registry=None):
         self.registry = registry
@@ -327,6 +507,18 @@ class Children:
 
     def snapshot(self):
         return [self._public(row) for row in self.rows.values()]
+
+    def assert_settled(self, parent_session_id):
+        descendants = {parent_session_id}
+        for _ in range(len(self.rows) + 1):
+            found = {identity for identity, row in self.rows.items() if row["parentSessionId"] in descendants}
+            if found <= descendants:
+                break
+            descendants.update(found)
+        if (any(row["parentSessionId"] in descendants for row in self.admissions.values())
+                or any((row.get("task") and not row["task"].done()) or row.get("_teardownUnconfirmed")
+                       for identity, row in self.rows.items() if identity in descendants)):
+            raise ValueError("An owned child has not confirmed teardown")
 
     def _emit(self, row, event=None):
         payload = self._public(row)
@@ -380,6 +572,9 @@ class Children:
         async def resume(sub_session_id, instruction, parent_session=None, provider_preferences=None, model_role=None):
             return await self.resume(sub_session_id, instruction, parent_session or session, provider_preferences, model_role)
         coordinator.register_capability("session.resume", resume)
+        coordinator.register_capability("session.suspension", _ChildCapture(self, session))
+        coordinator.register_capability("session.execution_resume", partial(self.resume_execution, parent_session=session))
+        coordinator.register_capability("session.cancel", partial(self.cancel_execution, parent_session=session))
         coordinator.register_capability("live.children", self)
         coordinator.register_capability("live.host", self.host_adapter)
         delegate = (coordinator.get("tools") or {}).get("delegate")
@@ -467,29 +662,146 @@ class Children:
             metadata.get("agent_name", "resumed"), overlay, provider_preferences=provider_preferences or retained_preferences,
             parent_messages=messages, resumed=True, session_metadata=metadata)
 
+    async def resume_execution(self, continuation, *, parent_session):
+        from ..execution_suspension import read
+        parent_owner = parent_session.coordinator.get_capability("web.execution.suspension")
+        if parent_owner is None:
+            raise ValueError("The original child suspension owner is unavailable")
+        parent_owner.check()
+        delegation, reference = continuation.get("delegation", {}), continuation.get("child", {})
+        identity = delegation.get("child_session_id")
+        if (continuation.get("version") != 1 or continuation.get("kind") != "delegate"
+                or delegation.get("parent_session_id") != parent_session.session_id
+                or delegation.get("tool_call_id") != _dispatch(parent_session.coordinator).get("tool_call_id")
+                or not identity or reference.get("sessionId") != identity):
+            raise ValueError("Child continuation does not belong to this original call")
+        record = read(parent_owner.home, identity)
+        if (not record or record.get("kind") != "child" or record["state"] != "paused"
+                or record["runtime"] != parent_owner.binding
+                or record["interruptionRevision"] != parent_owner.stop_revision
+                or record["epoch"] != reference.get("epoch")
+                or record["frame"].get("id") != reference.get("frameId")
+                or any(delegation.get(key) != value for key, value in record["delegation"].items())):
+            raise ValueError("Saved child continuation was changed or consumed")
+        saved = self.store.load(identity)
+        if not saved:
+            raise ValueError("Saved native child history is unavailable")
+        messages, metadata = saved
+        agent = metadata.get("agent_name")
+        ceiling = parent_session.coordinator.config.get("_unified_agent_ceiling")
+        if (metadata.get("parent_id") != parent_session.session_id
+                or metadata.get("tool_call_id") != delegation["tool_call_id"]
+                or metadata.get("persistent") or not agent
+                or agent != "self" and ceiling is not None and agent not in ceiling):
+            raise ValueError("Saved child access or original call changed")
+        options = record.get("options")
+        if not isinstance(options, dict) or set(options) != {
+                "tool_inheritance", "hook_inheritance", "orchestrator_config", "self_delegation_depth"}:
+            raise ValueError("Saved child preparation options are unavailable")
+        return await self._execute(identity, None, parent_session, agent,
+            copy.deepcopy(metadata.get("agent_overlay", {})), resumed=True,
+            session_metadata=metadata, parent_messages=messages,
+            provider_preferences=metadata.get("provider_preferences"), native_record=record, **options)
+
+    async def cancel_execution(self, *, session_id, parent_session):
+        from ..execution_suspension import read, retained, save
+        from amplifier_foundation.session.shared_state import SharedSessionStore
+        parent_owner = parent_session.coordinator.get_capability("web.execution.suspension")
+        if parent_owner is None:
+            return False
+        parent_owner.check_writer()  # Stop may already have invalidated the parent frame.
+        call_id = _dispatch(parent_session.coordinator).get("tool_call_id")
+        row = self.rows.get(session_id)
+        was_active = False
+        if row and row.get("task") and not row["task"].done():
+            if (row["parentSessionId"] != parent_session.session_id or row["callId"] != call_id
+                    or row["task"] is asyncio.current_task()):
+                return False
+            was_active = True
+            row["task"].cancel()
+            await asyncio.gather(row["task"], return_exceptions=True)
+            parent_owner.check_writer()
+            if row.get("_teardownUnconfirmed") or row.get("task"):
+                return False
+        if row and row.get("_teardownUnconfirmed"):
+            return False
+        record = read(parent_owner.home, session_id)
+        if record is None:
+            return was_active and row["status"] == "cancelled"
+        if (not record or record.get("kind") != "child" or record["runtime"] != parent_owner.binding
+                or record["delegation"]["parent_session_id"] != parent_session.session_id
+                or record["delegation"]["tool_call_id"] != call_id):
+            return False
+        held = await SharedSessionStore(_child_workspace(record), session_id).acquire_async(app="amplifier-unified")
+        try:
+            def check():
+                parent_owner.check_writer()
+                held.check()
+            check()
+            if read(parent_owner.home, session_id) != record:
+                return False
+            await cancel_saved_children(parent_owner.home, session_id, check)
+            if retained(record):
+                save(parent_owner.home, session_id, {**record, "state": "cancelled", "resumeAfterHandoff": False,
+                     "revision": record["revision"] + 1}, check)
+            elif record["state"] != "cancelled":
+                return False
+        finally:
+            held.release()
+        if row:
+            self.finished(session_id, "cancelled")
+        return True
+
     async def _execute(self, identity, instruction, parent, agent, overlay, **kwargs):
         # Capture before preparation's first await. A checkout move must retain
         # existing preparation too, not just children that already have UI rows.
-        dispatch = (getattr(parent.coordinator, "_tool_dispatch_contexts", {}).get(asyncio.current_task())
-                    or getattr(parent.coordinator, "_tool_dispatch_context", {}) or {})
+        dispatch = _dispatch(parent.coordinator)
         call_id = JOB_CALL.get() or dispatch.get("tool_call_id") or (
             (kwargs.get("session_metadata") or {}).get("tool_call_id") if not kwargs.get("resumed") else None)
         entry = {"sessionId": identity, "parentSessionId": parent.session_id,
-                 "callId": call_id, "runId": str(uuid.uuid4()), "task": asyncio.current_task()}
+                 "callId": call_id, "parallelGroupId": dispatch.get("parallel_group_id"),
+                 "runId": str(uuid.uuid4()), "task": asyncio.current_task()}
         if self.admission_gate:
             self.admission_gate(entry)
         self.admissions[entry["runId"]] = entry
         token = _CHILD_ADMISSION.set((self, entry))
+        held = None
         try:
+            owner = parent.coordinator.get_capability("web.execution.suspension")
+            native_record = kwargs.get("native_record")
+            if owner is not None and not _PERSISTENT.get() and call_id:
+                from ..execution_suspension import read, retained
+                from amplifier_foundation.session.shared_state import SharedSessionStore
+                from amplifier_foundation.session.transcript_guard import NativeTranscriptGuard
+                owner.check()
+                workspace = Path(parent.coordinator.get_capability("web.history_workspace")
+                                 or parent.coordinator.get_capability("session.working_dir") or Path.cwd()).resolve(strict=True)
+                held = await SharedSessionStore(workspace, identity).acquire_async(app="amplifier-unified")
+                owner.check()
+                saved = read(owner.home, identity)
+                guard = NativeTranscriptGuard(self.store.directory(identity) / "transcript.jsonl")
+                if native_record is not None:
+                    if (saved != native_record or _child_workspace(saved) != workspace
+                            or self.store.load(identity) != (kwargs.get("parent_messages"), kwargs.get("session_metadata"))):
+                        raise ValueError("Saved child changed while acquiring native ownership")
+                elif retained(saved):
+                    raise ValueError("A saved child execution requires its original continuation")
+                guard.check()
+                kwargs["native_owner"] = (owner, held, guard, workspace)
+            elif native_record is not None:
+                raise ValueError("The native child continuation has no current owner")
             return await self._execute_admitted(identity, instruction, parent, agent, overlay,
                                                 admission=entry, **kwargs)
         finally:
+            if held is not None:
+                held.release()
             self.admissions.pop(entry["runId"], None)
             _CHILD_ADMISSION.reset(token)
 
     async def _execute_admitted(self, identity, instruction, parent, agent, overlay, *, admission, tool_inheritance=None,
                        hook_inheritance=None, orchestrator_config=None, parent_messages=None,
-                       provider_preferences=None, self_delegation_depth=0, session_metadata=None, resumed=False):
+                       provider_preferences=None, self_delegation_depth=0, session_metadata=None, resumed=False,
+                       native_record=None, native_owner=None):
         # Capture the invoking assignment before any provider/session setup can
         # await newer parent work. The bound installer never recaptures it.
         capture_access = parent.coordinator.get_capability("web.app_access.install")
@@ -650,6 +962,9 @@ class Children:
             # fallback snapshot after an explicit/role selection replaced it.
             metadata["effective_selection"] = None
         continuity = None
+        child_suspension = None
+        suspended_frame = None
+        terminal_state = None
         checkpoint_ready = False
         async def checkpoint(status=None):
             # Setup callbacks and failure handling can run before saved history
@@ -658,13 +973,22 @@ class Children:
                 return
             context = child.coordinator.get("context")
             messages = await context.get_messages() if context else []
-            self.store.save(identity, messages, {**metadata, "status": status or row["status"]})
+            if native_owner:
+                native_owner[0].check_writer()
+                native_owner[1].check()
+                native_owner[2].check()
+            saved_rows = self.store.save(identity, messages, {**metadata, "status": status or row["status"]},
+                                         preserve_system=status == "paused")
+            if native_owner:
+                native_owner[2].saved()
             if continuity:
                 continuity.save()
+            return saved_rows
         completion = {}
         async def completed(event, data):
             completion.update(data)
             return HookResult()
+        from amplifier_module_loop_streaming.suspension import ExecutionSuspended
         try:
             from .initialization import initialization_hooks
             routing = (partial(prepare_default_routing, automatic=metadata["automatic_default_routing"])
@@ -762,6 +1086,20 @@ class Children:
                 coordinator.register_capability("live.runtime", row["runtime"])
             else:
                 coordinator.register_capability("live.runtime", None)
+            if native_owner:
+                owner, held, guard, workspace = native_owner
+                # A foreground engine may admit the remaining calls as a new
+                # batch. Child completion retains the original delegation's
+                # group, already checked with its exact private reference.
+                binding = native_record["delegation"] if native_record is not None else {
+                    "parent_session_id": parent.session_id, "child_session_id": identity,
+                    "tool_call_id": call_id, "parallel_group_id": admission["parallelGroupId"]}
+                options = {"tool_inheritance": tool_inheritance, "hook_inheritance": hook_inheritance,
+                           "orchestrator_config": orchestrator_config, "self_delegation_depth": self_delegation_depth}
+                child_suspension = _ChildSuspension(owner, identity, binding, workspace, held, guard, checkpoint, options)
+                coordinator.register_capability("web.execution.suspension", child_suspension)
+                coordinator.register_capability("execution.suspension", child_suspension)
+                coordinator.register_capability("execution.resume", child_suspension.claim)
             if parent_messages is not None:
                 await coordinator.get("context").set_messages(copy.deepcopy(parent_messages))
             await self.install(child, child_prepared)
@@ -771,14 +1109,8 @@ class Children:
             # also propagates itself for nested and resumed children.
             if install_access:
                 await install_access(coordinator)
-            # A previously admitted child may finish preparing after the
-            # parent's safe-update boundary was enrolled. Bind the same
-            # maintenance hint before its first model request.
-            maintenance_ready = getattr(self, 'maintenance_ready', None)
-            if maintenance_ready:
-                maintenance_ready(child)
             unregister = coordinator.hooks.register("orchestrator:complete", completed, name="unified-child-completion", priority=999)
-            if ledger and parent_messages is not None:
+            if ledger and parent_messages is not None and native_record is None:
                 # Recover evidence only after original history and admission
                 # setup succeed. A pending dispatch becomes interrupted, never
                 # replayed; failed recovered-context restoration still must not
@@ -790,11 +1122,18 @@ class Children:
             checkpoint_ready = True
             row["status"] = "running"
             self._emit(row)
-            await checkpoint()
-            from .mentions import expand_input
-            instruction = await expand_input(coordinator, instruction,
-                max_chars=row['runtime'].max_input_chars if persistent else None)
-            if persistent:
+            if native_record is not None:
+                # Use ordinary child preparation/access above, then enter only
+                # the native resume entry. Validation owns admission before claim.
+                output = await coordinator.get("orchestrator").resume(native_record["frame"],
+                    coordinator.get("context"), coordinator.get("providers"), coordinator.get("tools"),
+                    coordinator.hooks, coordinator)
+            else:
+                await checkpoint()
+                from .mentions import expand_input
+                instruction = await expand_input(coordinator, instruction,
+                    max_chars=row['runtime'].max_input_chars if persistent else None)
+            if native_record is None and persistent:
                 owner = asyncio.create_task(child.execute(""))
                 row["_owner"] = owner
                 await row["runtime"].submit(Input("user", instruction))
@@ -804,22 +1143,39 @@ class Children:
                     if not owner.done():
                         owner.cancel()
                         await asyncio.gather(owner, return_exceptions=True)
-            else:
+            elif native_record is None:
+                execution = None
+                if child_suspension is not None:
+                    original = coordinator.get("orchestrator")
+                    execution = _ChildExecution(original, child_suspension)
+                    await coordinator.mount("orchestrator", execution)
                 output = await child.execute(instruction)
+                if execution is not None and execution.suspended is not None:
+                    execution.check(execution.suspended)
+                    raise ExecutionSuspended(execution.suspended)
             terminal = row["status"] if persistent and row["status"] in {"cancelled", "interrupted", "error"} else "completed"
+            terminal_state = "cancelled" if terminal == "cancelled" else "completed"
             self.finished(identity, terminal, output)
             await checkpoint(terminal)
             return {"output": output, "session_id": identity, "status": completion.get("status", "success"),
                     "turn_count": completion.get("turn_count", 1), "metadata": completion.get("metadata", {})}
+        except ExecutionSuspended as exc:
+            if child_suspension is None or child_suspension.acknowledged != exc.continuation:
+                raise ValueError("Child did not acknowledge this native checkpoint") from exc
+            suspended_frame = exc.continuation
         except BaseException as exc:
             status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
+            terminal_state = "cancelled"
             self.finished(identity, status)
-            await checkpoint(status)
+            # An admission refusal must not rewrite a paused native witness.
+            if native_record is None or child_suspension and child_suspension.record["state"] == "claimed":
+                await checkpoint(status)
             raise
         finally:
             if unregister:
                 unregister()
             async def release_child():
+                row["_teardownUnconfirmed"] = True
                 if child:
                     await child.cleanup()
                 if ledger:
@@ -832,8 +1188,30 @@ class Children:
                 row.pop("runtime", None)
                 row.pop('_input_sources', None)
                 row.pop("_computerCleanup", None)
+                row.pop("_teardownUnconfirmed", None)
 
-            await release_child()
+            cleanup = asyncio.create_task(release_child())
+            cancelled = False
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cancelled = True
+            cleanup.result()
+            if child_suspension:
+                child_suspension.torn_down = True
+                if cancelled or (terminal_state == "cancelled" and (
+                        native_record is None or child_suspension.record["state"] == "claimed")):
+                    child_suspension.finish("cancelled")
+                elif terminal_state == "completed":
+                    child_suspension.finish("completed")
+            if cancelled:
+                raise asyncio.CancelledError
+        if suspended_frame is not None:
+            child_suspension.paused(suspended_frame)
+            row["status"] = "paused"
+            self._emit(row, "execution.paused")
+            raise _ChildPaused(child_suspension)
 
     async def control(self, identity, action, text="", input_id=None, attachments=()):
         row = self.rows.get(identity)
@@ -841,6 +1219,8 @@ class Children:
             raise ValueError("Worker is no longer active")
         if action not in {"message", "steer", "finish", "cancel"}:
             raise ValueError("Unknown worker action")
+        if row["status"] == "paused":
+            raise ValueError("This worker is paused; cancel its original job or stop its parent")
         if action == "finish" and (not row["persistent"] or row["status"] != "idle"):
             raise ValueError("Wait for a persistent worker's idle report before finishing")
         if not row["persistent"]:

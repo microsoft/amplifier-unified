@@ -82,9 +82,10 @@ def test_accessible_ux_composition_preserves_every_prior_owner():
     host = json.loads((ROOT / 'tests/web/browser-checks.json').read_text())
     plan = current_plan()
     additions = accessible_ux_browser_additions(plan['scenarios'])
-    assert len(additions) == 32 and len(plan['scenarios']) == 215
+    later = sidebar_preferences_browser_addition(plan['scenarios'])
+    assert len(additions) == 32 and len(plan['scenarios']) == 215 + len(later)
     assert host['scenarioOrder'][-32:] == [row['id'] for row in accessible_ux_owners()]
-    previous = [row['id'] for row in plan['scenarios'] if row['id'] not in additions]
+    previous = [row['id'] for row in plan['scenarios'] if row['id'] not in additions | later]
     assert len(previous) == 183
     assert hashlib.sha256(json.dumps(previous).encode()).hexdigest() == (
         '289d5ad07022c0cc177fa29d9a17de61864f6f8cbccd439abb0800935d4ab701')
@@ -129,12 +130,20 @@ def queued_messages_browser_addition(rows, readiness_scripts=()):
         rows, readiness_scripts, 'queued-messages', current=True)
 
 
+def sidebar_preferences_browser_addition(rows, readiness_scripts=()):
+    return selected_client_browser_addition(
+        rows, readiness_scripts, 'sidebar-preferences', current=True)
+
+
+@pytest.mark.parametrize('identity', ['queued-messages', 'sidebar-preferences'])
 @pytest.mark.parametrize('fault', ['missing', 'duplicate', 'renamed-duplicate',
                                   'command', 'cwd', 'environment', 'readiness'])
-def test_queued_messages_requires_exact_selected_client_owner(fault):
+def test_selected_additive_client_journey_requires_exact_owner(identity, fault):
     rows = current_plan()['scenarios']
-    assert queued_messages_browser_addition(rows) == {'queued-messages'}
-    owner = next(row for row in rows if row['id'] == 'queued-messages')
+    validate = lambda rows, readiness=(): selected_client_browser_addition(
+        rows, readiness, identity, current=True)
+    assert validate(rows) == {identity}
+    owner = next(row for row in rows if row['id'] == identity)
     readiness = ()
     if fault == 'missing':
         rows.remove(owner)
@@ -149,9 +158,9 @@ def test_queued_messages_requires_exact_selected_client_owner(fault):
     elif fault == 'environment':
         owner['env']['UNEXPECTED'] = '1'
     else:
-        readiness = ('tests/queued-messages-browser.mjs',)
-    with pytest.raises(AssertionError, match='queued-messages'):
-        queued_messages_browser_addition(rows, readiness)
+        readiness = (f'tests/{identity}-browser.mjs',)
+    with pytest.raises(AssertionError, match=identity):
+        validate(rows, readiness)
 
 
 def suggestion_readiness_browser_addition(rows, readiness_scripts=()):
@@ -312,7 +321,7 @@ def test_owned_orphan_is_reaped_and_reported_before_next_check(tmp_path, detache
     source = ('import subprocess,sys;from pathlib import Path;'
               f'p=subprocess.Popen([sys.executable,"-c","import time;time.sleep(60)"],start_new_session={detached!r});Path({str(pid)!r}).write_text(str(p.pid))')
     code, report, _ = execute(tmp_path, [scenario('leaks', source), scenario('next', 'pass')])
-    assert code == 1 and report['scenarios'][0]['cleanup']['terminated'] == 1
+    assert code == 1 and report['scenarios'][0]['cleanup']['terminated'] == 1, report['scenarios'][0]['cleanup']
     observed = report['scenarios'][0]['cleanup']['observedBeforeTermination']
     assert len(observed) == 1 and observed[0]['pid'] == int(pid.read_text())
     assert observed[0]['startTime'].isdigit()
@@ -904,7 +913,7 @@ def test_sidebar_responsive_is_composed_once_without_replacing_ordinary_controls
     assert host['scenarioOrder'].count(name) == 1
     index = host['scenarioOrder'].index(name)
     assert host['scenarioOrder'][index - 1:index + 2] == [
-        'sidebar-controls', name, 'new-chat-recovery']
+        'sidebar-controls', name, 'sidebar-preferences']
     plan = current_plan()
     assert sidebar_responsive_browser_addition(plan['scenarios']) == {name}
     for identity in ('sidebar-controls', name):
@@ -1306,6 +1315,7 @@ def test_linked_instances_has_one_client_owner_and_preserves_prior_order():
         'device-pairing', 'linked-instances', 'standard-ux-keyboard-reflow']
     additions = (suggestion_readiness_browser_addition(plan['scenarios'])
                  | queued_messages_browser_addition(plan['scenarios'])
+                 | sidebar_preferences_browser_addition(plan['scenarios'])
                  | accessible_ux_browser_additions(plan['scenarios']))
     previous = [name for name in host['scenarioOrder']
                 if name not in {'linked-instances', 'session-health-retry-preparation', 'peer-rollup'} | additions]
@@ -1407,6 +1417,7 @@ def browser_additions_after_update_configuration_hold(rows, readiness_scripts=()
             | linked_instances_browser_addition(rows, readiness_scripts)
             | suggestion_readiness_browser_addition(rows, readiness_scripts)
             | queued_messages_browser_addition(rows, readiness_scripts)
+            | sidebar_preferences_browser_addition(rows, readiness_scripts)
             | accessible_ux_browser_additions(rows, readiness_scripts))
 
 
@@ -4343,7 +4354,8 @@ def test_current_composed_registry_owns_every_executable_and_both_mixed_suites()
     suggestion_ids = transcript_suggestion_browser_addition(plan['scenarios'])
     linked_ids = linked_instances_browser_addition(plan['scenarios'])
     ux_client_ids = accessible_ux_browser_additions(plan['scenarios']) - {'question-answer-host', 'external-question-text-host'}
-    assert sum(row.get('cwd') == '.build/web-client' for row in plan['scenarios']) == 17 + len(preview_ids) + len(appearance_ids) + len(responsive_ids) + len(notices_ids) + len(shared_room_ids) + len(repair_ids) + len(layout_ids) + len(pass2_ids) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(suggestion_ids) + len(linked_ids) + len(queued_messages_browser_addition(plan['scenarios'])) + len(ux_client_ids)
+    sidebar_ids = sidebar_preferences_browser_addition(plan['scenarios'])
+    assert sum(row.get('cwd') == '.build/web-client' for row in plan['scenarios']) == 17 + len(preview_ids) + len(appearance_ids) + len(responsive_ids) + len(notices_ids) + len(shared_room_ids) + len(repair_ids) + len(layout_ids) + len(pass2_ids) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(suggestion_ids) + len(linked_ids) + len(queued_messages_browser_addition(plan['scenarios'])) + len(ux_client_ids) + len(sidebar_ids)
     client_path = source_test('tests/input-status-browser.mjs').with_name('browser-checks.json')
     assert proof['registrySha256'] == {'unified': runner.digest(host_path), 'client': runner.digest(client_path)}
     assert proof['clientSelectionSha256'] == runner.digest(ROOT / 'components/web-client.source.json')
@@ -4582,7 +4594,8 @@ def test_layout_pass2_assembly_retains_prior_order_and_binds_all_four_selected_o
     linked_ids = linked_instances_browser_addition(plan['scenarios'])
     queued_ids = queued_messages_browser_addition(plan['scenarios'])
     ux_ids = accessible_ux_browser_additions(plan['scenarios']) - {'question-answer-host', 'external-question-text-host'}
-    preceding_client_ids = [row['id'] for row in client['scenarios'] if row['id'] not in identities | changelog_ids | activity_ids | context_ids | suggestion_ids | linked_ids | queued_ids | ux_ids | {'attachment-preview'}]
+    sidebar_ids = sidebar_preferences_browser_addition(plan['scenarios'])
+    preceding_client_ids = [row['id'] for row in client['scenarios'] if row['id'] not in identities | changelog_ids | activity_ids | context_ids | suggestion_ids | linked_ids | queued_ids | ux_ids | sidebar_ids | {'attachment-preview'}]
     assert preceding_client_ids == [
         'shared-controls', 'composer-return-mounted', 'composer-return', 'conversation-error',
         'installation-repair', 'shared-room', 'shared-notices-motion', 'input-status',
@@ -4593,7 +4606,7 @@ def test_layout_pass2_assembly_retains_prior_order_and_binds_all_four_selected_o
         'history-refresh', 'appearance-lifecycle',
     ]
     assert len(preceding_client_ids) == 25
-    assert len(client['scenarios']) == 26 + len(identities) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(suggestion_ids) + len(linked_ids) + len(queued_ids) + len(ux_ids)
+    assert len(client['scenarios']) == 26 + len(identities) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(suggestion_ids) + len(linked_ids) + len(queued_ids) + len(ux_ids) + len(sidebar_ids)
     # Accepted f544781 host order includes worktree-move after assignment-adoption.
     # The other three guarded owners are additive to these exact 165 identities.
     new_ids = identities - {'worktree-move'}

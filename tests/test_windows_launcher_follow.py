@@ -662,7 +662,7 @@ async def test_button_not_for_launcher_is_not_consumed(rig, condition):
     assert not saved(rig).get('requested')
 
 
-def test_restart_hold_retains_only_same_unreleased_launcher_messages(rig):
+def test_restart_hold_retains_messages_without_reenrolling_old_task_waiters(rig):
     service = rig.m.service
     for launcher, phase, expected in [('launcher-id', 'replacing', [['chat', 'input']]),
             ('other', 'replacing', []), ('launcher-id', 'released', [])]:
@@ -671,7 +671,9 @@ def test_restart_hold_retains_only_same_unreleased_launcher_messages(rig):
         update_drain.hold_for_restart(service, 'launcher-id', {'generation': 'g'})
         drain = rig.m.state['drain']
         assert drain['messages'] == expected
-        assert drain['workers'] == {'old': {'withdrawn': True}}
+        # A launcher restart retains its own unsent messages, not the old
+        # updater-owned task-continuation records. Native Pause owns execution.
+        assert drain['workers'] == {}
         assert drain['attemptId'] == drain['launcher'] == 'launcher-id'
         assert drain['phase'] == 'replacing' and drain['hostInstanceId'] == 'host'
 

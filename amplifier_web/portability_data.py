@@ -22,12 +22,17 @@ SESSION_FIELDS = {'id', 'title', 'titleSource', 'autoName', 'description', 'crea
                   'sharedHistoryUserTurnOffset', 'sharedHistoryTotal', 'executionRevision'}
 
 
-def file_data(path, *, prepare=None):
+def _read_file(path):
     before = path.stat()
     data, _ = _regular_bytes(path, MAX_BYTES)
     after = path.stat()
     if (before.st_ino, before.st_mtime_ns, before.st_size) != (after.st_ino, after.st_mtime_ns, after.st_size):
         raise ValueError('Task history changed during export')
+    return data
+
+
+def file_data(path, *, prepare=None):
+    data = _read_file(path)
     validate_bytes(data)
     source = data
     if prepare is not None:
@@ -114,7 +119,11 @@ def capture(app, session):
         raise ValueError('A canonical saved transcript is required before transferring a task')
     directory = app.data_dir / 'sessions' / identity
     controls_path = directory / 'control-state.json'
-    controls = json.loads(decode_file(file_data(controls_path))) if controls_path.is_file() else {}
+    # Select portable intent before public validation. The same private file
+    # also holds execution frames whose tool arguments must stay with its owner.
+    controls = json.loads(_read_file(controls_path), object_pairs_hook=_unique) if controls_path.is_file() else {}
+    if not isinstance(controls, dict):
+        raise ValueError('Saved task controls must be an object')
     controls = {key: value for key, value in controls.items() if key in CONTROL_FIELDS}
     selection = session.get('selection') or controls.get('selection')
     if not selection or not selection.get('model') or not (selection.get('instance') or selection.get('provider')):

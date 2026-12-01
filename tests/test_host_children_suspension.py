@@ -1,0 +1,581 @@
+"""Actual Core/Foundation/Live children and Unified private native ownership.
+
+Synthetic model replies make effects and teardown observable; no network calls.
+"""
+import asyncio
+import copy
+from dataclasses import dataclass
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("amplifier_core")
+pytest.importorskip("amplifier_module_loop_streaming.suspension")
+from amplifier_core import HookResult, ToolResult
+from amplifier_core.message_models import ChatResponse, TextBlock, ToolCall
+from amplifier_foundation.bundle import Bundle, BundleModuleResolver, PreparedBundle
+from amplifier_foundation.session.shared_state import SharedSessionStore, SessionBusyError
+from amplifier_module_loop_live.runtime import Input, Runtime
+from amplifier_module_loop_streaming.suspension import ToolExecutionSuspended
+from amplifier_module_tool_delegate import DelegateTool
+from amplifier_web.execution_suspension import Suspension, read, save
+from amplifier_web.host.children import install_children, cancel_saved_children
+from amplifier_web.host.storage import SessionStore
+
+pytestmark = pytest.mark.asyncio
+
+
+class Provider:
+    name = "fixture"
+    config = {}
+
+    def __init__(self):
+        self.requests, self.responses = asyncio.Queue(), asyncio.Queue()
+
+    def get_info(self):
+        return SimpleNamespace(default_model="fixture")
+
+    async def complete(self, request, **kwargs):
+        await self.requests.put(request)
+        return await self.responses.get()
+
+    def parse_tool_calls(self, response):
+        return response.tool_calls or []
+
+    async def request(self):
+        return await asyncio.wait_for(self.requests.get(), 3)
+
+    async def reply(self, text="", calls=None):
+        await self.responses.put(ChatResponse(content=[TextBlock(text=text)], tool_calls=calls))
+
+
+class Effect:
+    name = "effect"
+    description = "Count one effect"
+    input_schema = {"type": "object", "properties": {"authorization": {"type": "string"}}}
+
+    def __init__(self):
+        self.arguments = []
+
+    async def execute(self, arguments):
+        self.arguments.append(arguments)
+        return ToolResult(success=True, output="effect completed")
+
+
+@pytest.fixture
+def fixture(tmp_path, monkeypatch):
+    monkeypatch.setenv("AMPLIFIER_HOME", str(tmp_path / "amplifier"))
+    monkeypatch.setenv("AMPLIFIER_SESSION_STATE_HOME", str(tmp_path / "ownership"))
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
+    state = SimpleNamespace(home=tmp_path / "app", workspace=tmp_path,
+        provider=Provider(), effect=Effect(), creations=[], completions=[], cleanups=[],
+        teardown_entered=asyncio.Event(), teardown_release=asyncio.Event(), fail_cleanup=False)
+    state.teardown_release.set()
+    plan = {"session": {"orchestrator": {"module": "loop-live", "config": {"min_delay_between_calls_ms": 0}},
+                        "context": {"module": "context-simple"}},
+            "agents": {"worker": {"instruction": "Keep the worker's original instruction."}}}
+    paths = {name: Path(importlib.util.find_spec("amplifier_module_" + name.replace("-", "_")).origin).parent
+             for name in ("loop-live", "context-simple")}
+    @dataclass
+    class Prepared(PreparedBundle):
+        async def create_session(self, **kwargs):
+            session = await super().create_session(**kwargs)
+            state.creations.append((session.session_id, kwargs.get("is_resumed", False)))
+            await session.coordinator.mount("providers", state.provider, name="fixture")
+            await session.coordinator.mount("tools", state.effect, name="effect")
+            if kwargs.get("parent_id"):
+                if getattr(state, "nested", False):
+                    await session.coordinator.mount("tools", DelegateTool(session.coordinator,
+                        {"features": {}, "settings": {"timeout": None}}), name="delegate")
+                async def system_message(event, data):
+                    await session.coordinator.get("context").add_message({
+                        "role": "system", "content": "Native system history must survive the checkpoint."})
+                    return HookResult()
+                session.coordinator.hooks.register("prompt:submit", system_message)
+                async def cleanup():
+                    state.teardown_entered.set()
+                    await state.teardown_release.wait()
+                    if state.fail_cleanup:
+                        raise RuntimeError("fixture teardown unconfirmed")
+                    state.cleanups.append(session.session_id)
+                session.coordinator.register_cleanup(cleanup)
+            return session
+    state.prepared = Prepared(copy.deepcopy(plan), BundleModuleResolver(paths),
+                             Bundle(name="child-suspension-fixture", session=plan["session"], agents=plan["agents"]))
+    state.store = SessionStore(tmp_path / "native-sessions")
+    return state
+
+
+async def start(state):
+    parent = await state.prepared.create_session(session_id="original-parent")
+    held = await SharedSessionStore(state.workspace, parent.session_id).acquire_async(app="amplifier-unified")
+    runtime = Runtime(parent.session_id)
+    owner = Suspension(state.home, parent, runtime, binding={"kind": "fixture", "revision": "immutable"},
+                       interruption_revision=lambda: 0, check_writer=held.check, checkpoint=None)
+    coordinator = parent.coordinator
+    coordinator.register_capability("web.execution.suspension", owner)
+    coordinator.register_capability("session.working_dir", str(state.workspace))
+    coordinator.register_capability("web.history_workspace", str(state.workspace))
+    delegate = DelegateTool(coordinator, {"features": {"return_contract": {"enabled": False}},
+                                         "settings": {"timeout": None}})
+    await coordinator.mount("tools", delegate, name="delegate")
+    async def completed(event, data):
+        state.completions.append(data)
+        return HookResult()
+    coordinator.hooks.register("delegate:agent_completed", completed)
+    registry = await install_children(parent, state.prepared, runtime, state.store, None)
+    return SimpleNamespace(parent=parent, runtime=runtime, owner=owner, held=held, children=registry,
+                           delegate=coordinator.get("tools")["delegate"])
+
+
+async def close(current):
+    await current.parent.cleanup()
+    current.held.release()
+
+
+async def invoked(current, operation, *, call_id="original-call"):
+    coordinator = current.parent.coordinator
+    contexts = getattr(coordinator, "_tool_dispatch_contexts", None)
+    if contexts is None:
+        contexts = coordinator._tool_dispatch_contexts = {}
+    task = asyncio.current_task()
+    contexts[task] = {"tool_call_id": call_id, "parallel_group_id": getattr(current, "group_id", None)}
+    try:
+        return await operation()
+    finally:
+        contexts.pop(task, None)
+
+
+async def begin_pause(state, current):
+    task = asyncio.create_task(invoked(current, lambda: current.delegate.execute({
+        "agent": "worker", "instruction": "Original child task", "context_depth": "none"})))
+    request = asyncio.create_task(state.provider.request())
+    done, _ = await asyncio.wait((task, request), return_when=asyncio.FIRST_COMPLETED)
+    if task in done:
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        raise AssertionError(f"Child ended before requesting a model: {await task}")
+    await request
+    request_pause(current)
+    await state.provider.reply(calls=[ToolCall(id="effect-call", name="effect",
+        arguments={"authorization": "legitimate tool argument, not a configuration credential"})])
+    return task
+
+
+def request_pause(current):
+    current.runtime.pause_epoch = "parent-pause"
+    if current.owner.record is None:
+        current.owner.store({"version": 1, "state": "requested", "epoch": "parent-pause",
+            "sessionId": current.parent.session_id, "revision": 1, "interruptionRevision": 0,
+            "runtime": current.owner.binding, "children": []})
+
+
+async def paused(state, current):
+    task = await begin_pause(state, current)
+    with pytest.raises(ToolExecutionSuspended) as result:
+        await asyncio.wait_for(task, 3)
+    continuation = result.value.continuation
+    identity = continuation["child"]["sessionId"]
+    assert current.children.rows[identity]["status"] == "paused"
+    assert identity not in current.children.sessions
+    assert state.cleanups == [identity]
+    assert not state.effect.arguments and not state.completions
+    current.children.assert_settled(current.parent.session_id)
+    return continuation
+
+
+async def test_actual_child_remount_preserves_original_call_frame_history_and_completion(fixture):
+    state = fixture
+    current = await start(state)
+    current.group_id = "original-batch"
+    continuation = await paused(state, current)
+    identity = continuation["child"]["sessionId"]
+    record = read(state.home, identity)
+    assert record["state"] == "paused"
+    assert record["frame"]["tool_calls"][0]["arguments"]["authorization"].startswith("legitimate")
+    messages, metadata = state.store.load(identity)
+    assert any(row["role"] == "system" for row in messages)
+    assert metadata["tool_call_id"] == "original-call"
+    await close(current)
+    current = await start(state)
+    current.group_id = "remaining-call-batch"
+    try:
+        task = asyncio.create_task(invoked(current, lambda: current.delegate.resume_execution(continuation)))
+        await state.provider.request()
+        assert len(state.effect.arguments) == 1
+        assert read(state.home, identity)["state"] == "claimed"
+        await state.provider.reply("Child finished its original task")
+        result = await asyncio.wait_for(task, 3)
+        assert result.success and result.output["session_id"] == identity
+        assert read(state.home, identity)["state"] == "completed"
+        assert state.completions[0]["parallel_group_id"] == "original-batch"
+        assert len(state.completions) == 1
+        assert state.creations[-1] == (identity, True)
+        with pytest.raises(ValueError, match="changed or consumed"):
+            await invoked(current, lambda: current.delegate.resume_execution(continuation))
+        assert len(state.effect.arguments) == 1
+    finally:
+        await close(current)
+
+
+async def test_native_child_adapter_preserves_ordinary_success(fixture):
+    state = fixture
+    current = await start(state)
+    try:
+        task = asyncio.create_task(invoked(current, lambda: current.delegate.execute({
+            "agent": "worker", "instruction": "Complete normally", "context_depth": "none"})))
+        await state.provider.request()
+        await state.provider.reply("Ordinary child completion")
+        result = await asyncio.wait_for(task, 3)
+        identity = result.output["session_id"]
+        assert result.success and result.output["response"] == "Ordinary child completion"
+        assert current.children.rows[identity]["status"] == "completed"
+        assert read(state.home, identity) is None
+        assert len(state.completions) == 1 and state.cleanups == [identity]
+    finally:
+        await close(current)
+
+
+async def test_error_after_captured_pause_remains_error_not_a_pause_receipt(fixture, monkeypatch):
+    from amplifier_web.host.children import _ChildExecution
+    original = _ChildExecution.execute
+
+    async def fail_after_capture(self, *args, **kwargs):
+        result = await original(self, *args, **kwargs)
+        if self.suspended is not None:
+            raise RuntimeError("Ordinary failure after checkpoint")
+        return result
+
+    monkeypatch.setattr(_ChildExecution, "execute", fail_after_capture)
+    state = fixture
+    current = await start(state)
+    try:
+        task = await begin_pause(state, current)
+        result = await asyncio.wait_for(task, 3)
+        identity = next(iter(current.children.rows))
+        assert not result.success
+        assert current.children.rows[identity]["status"] == "error"
+        assert read(state.home, identity)["state"] == "cancelled"
+        assert not state.effect.arguments and not state.completions
+        assert state.cleanups == [identity]
+    finally:
+        await close(current)
+
+
+async def test_unacknowledged_native_exception_never_becomes_a_paused_child(fixture, monkeypatch):
+    from amplifier_module_loop_live.orchestrator import BundleLiveOrchestrator
+    from amplifier_module_loop_streaming.suspension import ExecutionSuspended
+
+    async def unacknowledged(*args, **kwargs):
+        raise ExecutionSuspended({"id": "not-a-saved-frame"})
+
+    monkeypatch.setattr(BundleLiveOrchestrator, "_execute_guarded_goal", unacknowledged)
+    state = fixture
+    current = await start(state)
+    try:
+        result = await invoked(current, lambda: current.delegate.execute({
+            "agent": "worker", "instruction": "Original task", "context_depth": "none"}))
+        identity = next(iter(current.children.rows))
+        assert not result.success and current.children.rows[identity]["status"] == "error"
+        assert read(state.home, identity) is None
+        assert not state.effect.arguments and not state.completions
+        assert state.cleanups == [identity]
+    finally:
+        await close(current)
+
+
+async def test_cancel_during_native_child_execution_stays_cancelled(fixture):
+    state = fixture
+    current = await start(state)
+    task = asyncio.create_task(invoked(current, lambda: current.delegate.execute({
+        "agent": "worker", "instruction": "Original task", "context_depth": "none"})))
+    try:
+        await state.provider.request()
+        identity = next(iter(current.children.rows))
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert current.children.rows[identity]["status"] == "cancelled"
+        assert read(state.home, identity) is None
+        assert not state.effect.arguments and not state.completions
+        assert state.cleanups == [identity]
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await close(current)
+
+
+async def test_parent_cannot_confirm_pause_until_child_teardown_finishes(fixture):
+    state = fixture
+    current = await start(state)
+    state.teardown_release.clear()
+    task = await begin_pause(state, current)
+    try:
+        await asyncio.wait_for(state.teardown_entered.wait(), 3)
+        identity = next(iter(current.children.rows))
+        assert read(state.home, identity)["state"] == "checkpointed" and not task.done()
+        with pytest.raises(ValueError, match="teardown"):
+            current.children.assert_settled(current.parent.session_id)
+        state.teardown_release.set()
+        with pytest.raises(ToolExecutionSuspended):
+            await asyncio.wait_for(task, 3)
+        current.children.assert_settled(current.parent.session_id)
+    finally:
+        state.teardown_release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await close(current)
+
+
+@pytest.mark.parametrize("interruption", ["stop", "task_cancel"])
+async def test_stop_or_cancel_during_teardown_never_acknowledges_paused_child(fixture, interruption):
+    state = fixture
+    current = await start(state)
+    state.teardown_release.clear()
+    task = await begin_pause(state, current)
+    try:
+        await asyncio.wait_for(state.teardown_entered.wait(), 3)
+        identity = next(iter(current.children.rows))
+        if interruption == "stop":
+            current.runtime.stop_requested = True
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        state.teardown_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        assert read(state.home, identity)["state"] == "cancelled"
+        assert state.cleanups == [identity] and not state.completions
+    finally:
+        state.teardown_release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await close(current)
+
+
+async def test_original_call_and_existing_native_writer_control_cancel_and_resume(fixture):
+    state = fixture
+    current = await start(state)
+    try:
+        continuation = await paused(state, current)
+        identity = continuation["child"]["sessionId"]
+        before = read(state.home, identity)
+        with pytest.raises(ValueError, match="original job"):
+            await current.children.control(identity, "cancel")
+        current.runtime.pause_epoch = None
+        with pytest.raises(ValueError):
+            await invoked(current, lambda: current.delegate.resume_execution(continuation), call_id="other-call")
+        assert not await invoked(current, lambda: current.children.cancel_execution(
+            session_id=identity, parent_session=current.parent), call_id="other-call")
+        with pytest.raises(ValueError, match="original continuation"):
+            await invoked(current, lambda: current.children.resume(identity, "new instruction", current.parent))
+        held = await SharedSessionStore(state.workspace, identity).acquire_async(app="other-owner")
+        try:
+            with pytest.raises(SessionBusyError):
+                await invoked(current, lambda: current.delegate.cancel_execution(continuation))
+        finally:
+            held.release()
+        assert read(state.home, identity) == before
+        current.runtime.stop_requested = True
+        assert await invoked(current, lambda: current.delegate.cancel_execution(continuation)) is True
+        assert read(state.home, identity)["state"] == "cancelled"
+        assert not state.effect.arguments
+    finally:
+        await close(current)
+
+
+async def test_active_finite_child_cancel_waits_for_original_task_and_writer(fixture):
+    state = fixture
+    current = await start(state)
+    task = asyncio.create_task(invoked(current, lambda: current.delegate.execute({
+        "agent": "worker", "instruction": "Original child task", "context_depth": "none"})))
+    try:
+        await state.provider.request()
+        identity = next(iter(current.children.rows))
+        current.runtime.stop_requested = True
+        assert await invoked(current, lambda: current.children.cancel_execution(
+            session_id=identity, parent_session=current.parent)) is True
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert state.cleanups == [identity] and identity not in current.children.sessions
+        held = await SharedSessionStore(state.workspace, identity).acquire_async(app="after-cancel")
+        held.release()
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await close(current)
+
+
+async def test_cold_stop_invalidates_descendants_and_retains_busy_child(fixture):
+    state = fixture
+    current = await start(state)
+    try:
+        continuation = await paused(state, current)
+        identity = continuation["child"]["sessionId"]
+        record = read(state.home, identity)
+        nested = {**record, "sessionId": "grandchild", "delegation": {
+            **record["delegation"], "parent_session_id": identity, "child_session_id": "grandchild"}}
+        record = {**record, "children": [{key: nested[key] for key in ("sessionId", "workspace", "delegation")}]}
+        save(state.home, identity, record, current.held.check)
+        save(state.home, "grandchild", nested, current.held.check)
+        held = await SharedSessionStore(state.workspace, "grandchild").acquire_async(app="other-owner")
+        try:
+            with pytest.raises(SessionBusyError):
+                await cancel_saved_children(state.home, current.parent.session_id, current.held.check)
+            assert read(state.home, identity)["state"] == "paused"
+            assert read(state.home, "grandchild")["state"] == "paused"
+        finally:
+            held.release()
+        assert await cancel_saved_children(state.home, current.parent.session_id, current.held.check)
+        assert read(state.home, identity)["state"] == "cancelled"
+        assert read(state.home, "grandchild")["state"] == "cancelled"
+        assert not state.effect.arguments
+    finally:
+        await close(current)
+
+
+@pytest.mark.parametrize("complete_parent", [False, True])
+async def test_nested_checkpoint_anchors_ancestors_before_their_frames(fixture, monkeypatch, complete_parent):
+    from amplifier_web.host.children import _ChildSuspension
+    state = fixture
+    state.nested = True
+    current = await start(state)
+    reached, release = asyncio.Event(), asyncio.Event()
+    checkpoint = _ChildSuspension.checkpoint
+
+    async def hold_parent(self, frame):
+        if self.delegation["parent_session_id"] == current.parent.session_id:
+            reached.set()
+            await release.wait()
+        return await checkpoint(self, frame)
+
+    monkeypatch.setattr(_ChildSuspension, "checkpoint", hold_parent)
+    task = asyncio.create_task(invoked(current, lambda: current.delegate.execute({
+        "agent": "worker", "instruction": "Delegate once", "context_depth": "none"})))
+    try:
+        await state.provider.request()
+        await state.provider.reply(calls=[ToolCall(id="nested-call", name="delegate", arguments={
+            "agent": "worker", "instruction": "One nested effect", "context_depth": "none"})])
+        await state.provider.request()
+        request_pause(current)
+        await state.provider.reply(calls=[ToolCall(id="nested-effect", name="effect", arguments={})])
+        await asyncio.wait_for(reached.wait(), 3)
+        root = read(state.home, current.parent.session_id)
+        child = read(state.home, root["children"][0]["sessionId"])
+        grandchild = read(state.home, child["children"][0]["sessionId"])
+        assert root["state"] == child["state"] == "requested"
+        assert "frame" not in root and "frame" not in child
+        assert grandchild["state"] == "paused"
+        assert grandchild["delegation"]["parent_session_id"] == child["sessionId"]
+        with pytest.raises(SessionBusyError):
+            await cancel_saved_children(state.home, current.parent.session_id, current.held.check)
+        if complete_parent:
+            release.set()
+            with pytest.raises(ToolExecutionSuspended):
+                await asyncio.wait_for(task, 3)
+            checkpointed = read(state.home, child["sessionId"])
+            assert checkpointed["state"] == "paused"
+            assert checkpointed["children"] == child["children"]
+        else:
+            task.cancel()  # Lose the parent execution before it can checkpoint.
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert await cancel_saved_children(state.home, current.parent.session_id, current.held.check)
+        assert read(state.home, child["sessionId"])["state"] == "cancelled"
+        assert read(state.home, grandchild["sessionId"])["state"] == "cancelled"
+        assert not state.effect.arguments and not state.completions
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await close(current)
+
+
+async def test_real_live_parent_job_and_unified_child_release_and_resume_together(fixture):
+    from amplifier_module_loop_live.job_store import JobStore
+    state, root_provider = fixture, Provider()
+
+    async def live_start(restored=False):
+        current = await start(state)
+        coordinator = current.parent.coordinator
+        await coordinator.mount("providers", root_provider, name="fixture")
+        ledger = JobStore(state.store.directory(current.parent.session_id) / "live-jobs")
+        async def checkpoint(status="in_progress"):
+            current.held.check()
+            messages = await coordinator.get("context").get_messages()
+            return state.store.save(current.parent.session_id, messages, {"status": status},
+                                    preserve_system=status == "paused")
+        current.owner.history_checkpoint = checkpoint
+        for key, value in {"live.runtime": current.runtime, "live.jobs": ledger,
+                "live.checkpoint": checkpoint, "execution.suspension": current.owner,
+                "execution.resume": current.owner.claim, "live.suspend": current.owner.suspend}.items():
+            coordinator.register_capability(key, value)
+        if restored:
+            await coordinator.get("context").set_messages(state.store.load(current.parent.session_id)[0])
+            coordinator.register_capability("live.suspended_execution", current.owner.record["envelope"])
+        current.task = asyncio.create_task(current.parent.execute(""))
+        current.ledger = ledger
+        await current.runtime.wait_for(lambda e: e["type"] == "session.ready", 3)
+        return current
+
+    async def live_close(current):
+        if not current.task.done():
+            await current.runtime.submit(Input("stop"))
+        await asyncio.wait_for(current.task, 3)
+        current.ledger.close()
+        await close(current)
+
+    current = await live_start()
+    try:
+        await current.runtime.submit(Input("user", "Original parent assignment", id="original-input"))
+        await root_provider.request()
+        await root_provider.reply(calls=[ToolCall(id="original-call", name="delegate", arguments={
+            "agent": "worker", "instruction": "Original child task", "context_depth": "none", "async": True})])
+        await root_provider.request()
+        await state.provider.request()
+        loop = current.parent.coordinator.get("orchestrator")
+        job_id = next(iter(loop.jobs))
+        waiting = asyncio.Event()
+        maintain = loop.schedule_waiting_context_maintenance
+        def entered_wait():
+            waiting.set()
+            return maintain()
+        loop.schedule_waiting_context_maintenance = entered_wait
+        await root_provider.reply(calls=[ToolCall(id="wait-call", name="live_job", arguments={
+            "action": "wait", "job_id": job_id})])
+        await asyncio.wait_for(waiting.wait(), 3)
+        await current.owner.request("whole-parent-pause")
+        await current.runtime.wait_for(lambda e: e["type"] == "session.pause_waiting", 3)
+        assert not current.runtime.pause_ready
+        await state.provider.reply(calls=[ToolCall(id="effect-call", name="effect", arguments={})])
+        await current.runtime.wait_for(lambda e: e["type"] == "session.suspended", 3)
+        child_id = next(iter(current.children.rows))
+        assert read(state.home, child_id)["state"] == "paused"
+        assert read(state.home, current.parent.session_id)["state"] == "paused"
+        assert current.ledger.rows["original-call"]["status"] == "paused"
+        assert not state.effect.arguments
+        await current.runtime.release_paused("whole-parent-pause")
+        await asyncio.wait_for(current.task, 3)
+    finally:
+        await live_close(current)
+    current = await live_start(restored=True)
+    try:
+        await current.runtime.resume_paused("whole-parent-pause")
+        await root_provider.request()
+        try:
+            await state.provider.request()
+        except TimeoutError as exc:
+            raise AssertionError(current.ledger.rows) from exc
+        assert state.effect.arguments == [{}]
+        assert current.ledger.rows["original-call"]["job_id"] == job_id
+        await root_provider.reply(calls=[ToolCall(id="wait-again", name="live_job", arguments={
+            "action": "wait", "job_id": job_id})])
+        await state.provider.reply("Original child finished")
+        await current.runtime.wait_for(lambda e: e["type"] == "job.returned" and e.get("job_id") == job_id, 3)
+        assert read(state.home, child_id)["state"] == "completed"
+        assert len(state.completions) == 1 and state.effect.arguments == [{}]
+    finally:
+        await live_close(current)

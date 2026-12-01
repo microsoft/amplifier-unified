@@ -95,8 +95,6 @@ on:
       - 'amplifier_web/worktrees.py'
       - 'amplifier_web/handoff_admission.py'
       - 'amplifier_web/handoff_boundary.py'
-      - 'amplifier_web/handoff_maintenance.py'
-      - 'tests/test_handoff_maintenance.py'
       - 'amplifier_web/update_drain.py'
       - 'tests/test_update_boundary_native.py'
       - 'tests/test_update_drain.py'
@@ -257,7 +255,6 @@ jobs:
           tests/test_state_write_scopes.py tests/test_host_storage.py
           tests/test_workspace_repair_outcomes.py tests/test_worktrees.py
           tests/test_handoff_model_admission.py
-          tests/test_handoff_maintenance.py
           tests/test_peer_creation_operation.py
           tests/test_resource_reservations.py
           tests/test_workspace_awareness.py

@@ -74,6 +74,46 @@ def test_valid_payload_preserves_configurator_intent_and_exact_native_bytes(payl
     assert data.decode_file(payload['native']['transcript.jsonl']) == b'{"role": "user", "content": "Saved fixture history"}'
 
 
+@pytest.mark.parametrize('public_secret', [False, True])
+async def test_capture_projects_intent_before_validating_private_controls(tmp_path, public_secret):
+    from amplifier_web.host.storage import SessionStore
+    from amplifier_web.service import AppService
+    from test_service import Runtime
+
+    host = AppService(tmp_path / 'app', Runtime(), workspace=tmp_path)
+    try:
+        await host.dispatch('session.create', {})
+        session = host._session()
+        session['selection'] = {'provider': 'fixture', 'model': 'fixture-model'}
+        SessionStore.for_app(host.data_dir, tmp_path).save(session['id'], [
+            {'role': 'user', 'content': 'Keep this exact saved history'}], {})
+        directory = host.data_dir / 'sessions' / session['id']
+        directory.mkdir(parents=True, exist_ok=True)
+        private = directory / 'control-state.json'
+        controls = {'selection': session['selection'], 'budget': {'maxIterations': 12},
+            'executionSuspension': {'state': 'paused', 'frame': {
+                'calls': [{'arguments': {'api_key': 'private-fixture',
+                                        'opaque': ['executionSuspension', {'raw': '\\u0000'}]}}]}}}
+        if public_secret:
+            controls['budget']['api_key'] = 'must-still-be-refused'
+        private.write_text(json.dumps(controls))
+        before = private.read_bytes()
+
+        if public_secret:
+            with pytest.raises(ValueError):
+                data.capture(host, session)
+        else:
+            captured = data.capture(host, session)
+            assert captured['intent']['controls'] == {
+                'selection': session['selection'], 'budget': {'maxIterations': 12}}
+            assert 'private-fixture' not in json.dumps(captured)
+            assert 'executionSuspension' not in json.dumps(captured)
+            assert b'Keep this exact saved history' in data.decode_file(captured['native']['transcript.jsonl'])
+        assert private.read_bytes() == before
+    finally:
+        await host.close()
+
+
 @pytest.mark.parametrize('alteration', [None, 'public-hash', 'resource-hash', 'missing-body', 'missing-nested'])
 def test_shared_canvas_body_validation_and_exact_receipt_install(app, payload, alteration):
     body = {'content': '<p>Résumé 🌳</p>', 'surface': {'nested': [1, {'label': 'é'}]}}

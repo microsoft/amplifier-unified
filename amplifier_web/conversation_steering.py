@@ -98,7 +98,7 @@ def record(service, session, input_id, disposition, reason=None, *, preserve_pen
 
 
 def observe(service, session, kind, payload):
-    exited = (kind == 'runtime.ended' and not payload.get('backgroundOnly')
+    exited = (kind == 'runtime.ended' and payload.get('status') != 'paused' and not payload.get('backgroundOnly')
         and payload.get('sessionId') is not None
         and payload.get('sessionId') in {session['id'], session.get('runtimeSessionId')}
         and payload.get('rootSessionId', session['id']) == session['id'])

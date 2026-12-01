@@ -1,6 +1,7 @@
 # Agent-owned continuation with a thin maintenance caller
 
-Status: direction accepted December 1, 2026; native integration remains pending.
+Status: direction accepted December 1, 2026; the native implementation and its
+qualification limits are described below.
 The observable promises live in [AP4](../../contracts/agent-protocol.v1.md) and
 [CX3](../../contracts/client-experience.v1.md). This note is the implementation
 plan, not another lifecycle authority or a claim that Pause is already shipped.
@@ -79,3 +80,70 @@ does not guarantee suspended execution. Use existing instance controls or an
 [advertised extension](https://agentclientprotocol.com/protocol/v1/extensibility)
 for optional durable pause. Keep the shared clarification small; no mandatory
 new wire method, store or coordinator is proposed.
+
+## Unified native adapter
+
+The adapter stores the exact native frame and live-loop envelope in the existing
+private `sessions/<native-id>/control-state.json` owner. The field binds one native
+session, pause epoch, Stop revision and qualified runtime. It is not a prompt or
+portable conversation data. Fork/export omits it; deletion refuses retained
+execution until ordinary Cancel has settled it. Opaque tool arguments remain
+unchanged in this private record.
+
+Checkpoint acknowledgement follows the ordinary native transcript save and an
+exact history fingerprint comparison. A suspended mount preserves that transcript
+and its paused job records; normal interrupted-job recovery does not run over a
+continuation. The root acknowledges pause only after owned children confirm their
+teardown. Root and child native writers remain the existing Foundation owners.
+
+Published Core 2.0.2 stays unchanged. The child adapter captures an acknowledged
+native pause inside the mounted orchestrator, lets the ordinary Core execution
+call return, then consumes that private outcome before publishing completion.
+It does not encode a checkpoint in an error message or reinterpret ordinary
+failures. The saved frame remains with the exact child owner.
+
+Each pause record names only its direct children. Registration anchors the
+ancestor chain before a descendant saves its frame, so Cancel can settle a
+partially checkpointed tree without searching unrelated conversations. The same
+record and native writers own this relationship; there is no separate index.
+
+Resume consumes the saved frame before native dispatch. Losing that acknowledgement
+leaves a claimed, unconfirmed execution, never permission to dispatch it again.
+The same live owner may accept a new pause epoch only after confirmed resume of
+the exact generation. That confirmation is not reconstructed from a claimed file;
+repeating the old Pause command remains inert.
+Runtime release waits for the original process and its owned cleanup; a display
+label or PID lease cannot substitute for release proof. Processless continuations
+retain their exact component generation independently of live process leases.
+Cancel invalidates the root and settles retained descendants under their original
+writers, including when an earlier hot Stop already invalidated the root. A changed
+Stop, writer, history or runtime binding refuses further continuation.
+
+Ordinary host shutdown releases an already confirmed Pause through the same
+native owner; it does not reinterpret it as Cancel. Missing terminal release
+proof stays non-resumable, and explicit Cancel still wins during shutdown.
+
+The maintenance caller records only its named epoch and resume disposition. A
+plain host start does not resume a saved execution. The caller must explicitly
+request planned resume after proving the exact healthy replacement or its own
+pre-effect withdrawal. An ordinary manual pause has no such automatic plan.
+
+Current adapter qualification covers immutable qualified component generations.
+Mutable first-start environments and sealed package baselines without that
+generation are explicitly unsupported for cross-process native pause. They must
+settle naturally with steering available; this limitation never authorizes a
+kill, prompt replay or an invented runtime transfer. Packaged native retention
+requires its own authoritative lifetime binding before this support can expand.
+The optional native-provider transport also remains unsupported; it cannot
+claim this capability from the ordinary streaming path's qualification.
+
+Focused checks exercise real Core/native loops with synthetic model replies and a
+counted tool, original process exit and a new process, same input/generation,
+steering, native writer conflicts, descendant cancellation, exact history, runtime
+receipt changes, and actual AppService startup and dormant admission. The maintained
+`smoke_runtime_controls.py --pause-resume` route also exercises real provider
+responses and a real delegated child across process exit and cold Resume in an
+owned isolated environment. It preserves the original input, call and child
+identities, steering and one counted effect. Its synthetic runtime receipts
+qualify the native/provider path; they do not qualify an installed generation.
+Published-package smoke and live installed adoption remain separate evidence.

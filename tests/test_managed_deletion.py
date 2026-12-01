@@ -103,6 +103,47 @@ async def test_confirmation_expiry_changes_and_active_work_refuse(app):
     assert (files/'new.txt').read_text()=='Changed after review'
 
 
+@pytest.mark.parametrize('state', ['requested', 'checkpointed', 'paused', 'claimed'])
+async def test_idle_view_cannot_delete_retained_execution_before_owner_cancels(app, state):
+    from amplifier_web.execution_suspension import Suspension, read
+    from amplifier_web.host.config import write_private
+
+    row = await create(app)
+    sid = row['id']
+    frame = {'id': 'frame-1', 'tool': {'arguments': {'api_key': 'private-fixture'}}}
+    binding = {'kind': 'generation', 'generation': 'a' * 32,
+               'sourceGeneration': 'a' * 32, 'receipts': {}}
+    record = {'version': 1, 'state': state, 'epoch': 'pause-1', 'sessionId': sid,
+              'revision': 1, 'interruptionRevision': 0, 'runtime': binding,
+              'frame': frame, 'children': [],
+              'envelope': {'session_id': sid, 'epoch': 'pause-1',
+                           'turn': {'continuation': frame}}}
+    directory = app.data_dir / 'sessions' / sid
+    directory.mkdir(parents=True, exist_ok=True)
+    private = directory / 'control-state.json'
+    write_private(private, json.dumps({'executionSuspension': record}))
+    before = private.read_bytes()
+    row['status'] = 'idle'  # A closed worker or restored view is not cancellation.
+
+    with pytest.raises(AppError, match='Cancel.*paused response'):
+        await preview(app, sid)
+    with pytest.raises(ValueError, match='Cancel.*paused response'):
+        managed_deletion._idle(app, [], {sid})  # Native history need not have an open view.
+    assert private.read_bytes() == before and Path(row['workspace']).is_dir()
+
+    checks = []
+    owner = Suspension(app.data_dir, SimpleNamespace(session_id=sid), SimpleNamespace(),
+                       binding=binding, interruption_revision=lambda: 0,
+                       check_writer=lambda: checks.append('held-native-writer'), checkpoint=None)
+    owner.finish('cancelled')
+    assert checks and read(app.data_dir, sid)['state'] == 'cancelled'
+    assert read(app.data_dir, sid)['frame'] == frame
+    value = await preview(app, sid)
+    result = await delete(app, value)
+    assert result['result'] == {'id': sid, 'deleted': True, 'cleanupPending': False}
+    assert not private.exists()
+
+
 def test_startup_preview_expiry_preserves_unknown_and_current_records(tmp_path, monkeypatch):
     monkeypatch.setattr(managed_deletion.time, 'time', lambda: 1000)
     values = {

@@ -563,6 +563,27 @@ async def test_native_only_resume_keeps_complete_history_and_repairs_receipt_wit
     h.session.execute.assert_not_called()
 
 
+async def test_suspended_mount_keeps_exact_history_and_does_not_recover_paused_jobs(mounted_host, monkeypatch):
+    h = mounted_host
+    rows = [
+        {'role': 'system', 'content': 'Exact native context'},
+        {'role': 'user', 'content': 'Continue the original work'},
+        {'role': 'assistant', 'content': '', 'tool_calls': [
+            {'id': 'call', 'type': 'function', 'function': {'name': 'delegate', 'arguments': '{}'}}]},
+        {'role': 'tool', 'tool_call_id': 'call', 'content': json.dumps(
+            {'status': 'queued', 'job_id': 'job-1', 'call_id': 'call'})},
+    ]
+    h.store.save('native-root', rows, {'bundle': 'anchors'}, preserve_system=True)
+    jobs = SimpleNamespace(rows=[{'job_id': 'job-1', 'status': 'paused'}], close=Mock(),
+                           recover=Mock(side_effect=AssertionError('Paused jobs must not be relabeled interrupted')))
+    monkeypatch.setitem(sys.modules, 'amplifier_module_loop_live.job_store', SimpleNamespace(JobStore=lambda _: jobs))
+    _, _, report = await h.prepare(suspended_execution={'session_id': 'native-root', 'epoch': 'pause'})
+    assert report['resumed'] and report['history_source'] == 'native'
+    assert h.context.messages == rows
+    assert h.store.load('native-root')[0] == rows
+    assert not jobs.recover.called and not h.session.execute.called
+
+
 async def test_resume_prepares_index_after_legacy_migration(mounted_host, monkeypatch):
     h = mounted_host
     private = SessionStore(h.home / 'sessions')

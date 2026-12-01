@@ -194,7 +194,7 @@ async def test_old_pre_replacement_hold_is_withdrawn_without_same_tick_activatio
     sid = app._session()['id']
     app.state['updates']['drain']['workers'][sid] = {
         'sessionId': sid, 'owner': 'original', 'boundaryId': 'boundary',
-        'binding': drain.binding(app._session()), 'ready': False}
+        'binding': {'workspace': '/earlier/workspace', 'interruptionRevision': 0}, 'ready': False}
     app.runtime.workers = {sid: {'runtimeOwnerId': 'original'}}
     app.runtime.handoff_boundary = AsyncMock(return_value={'cancelled': True})
     await send(app, 'retained-before-withdrawal')
@@ -209,7 +209,7 @@ async def test_unconfirmed_old_boundary_withdrawal_preserves_held_input(app):
     sid = app._session()['id']
     app.state['updates']['drain']['workers'][sid] = {
         'sessionId': sid, 'owner': 'original', 'boundaryId': 'boundary',
-        'binding': drain.binding(app._session()), 'ready': False}
+        'binding': {'workspace': '/earlier/workspace', 'interruptionRevision': 0}, 'ready': False}
     app.runtime.workers = {sid: {'runtimeOwnerId': 'original'}}
     app.runtime.handoff_boundary = AsyncMock(side_effect=TimeoutError('not confirmed'))
     await send(app, 'still-retained')
@@ -242,42 +242,6 @@ async def test_new_message_during_release_cannot_overtake_saved_inputs(app):
     assert [row[2] for row in app.runtime.sent] == ['first', 'second', 'third-during-release']
 
 
-@pytest.mark.parametrize('changed', ['none', 'stop', 'paused', 'objective', 'exhausted', 'not-yielded'])
-async def test_only_exact_yielded_active_goal_gets_one_retained_continuation(app, changed):
-    session = app._session()
-    sid = session['id']
-    task = {'id': 'task', 'revision': 1, 'continuationEpoch': 1, 'status': 'active',
-        'objective': 'Finish the existing work', 'questionIds': [], 'operationIds': []}
-    session['task'] = copy.deepcopy(task)
-    goal = {'task_id': 'task', 'task_revision': 1, 'condition': task['objective'],
-            'cap': 5, 'turns_used': 3, 'continuations': 2}
-    row = {'sessionId': sid, 'owner': 'original', 'boundaryId': 'boundary', 'ready': True,
-           'binding': drain.binding(session), 'task': task, 'yieldedGoal': goal}
-    app.state['updates']['drain']['workers'][sid] = row
-    if changed == 'stop': session['interruptionRevision'] = 1
-    if changed == 'paused': session['task']['status'] = 'paused'
-    if changed == 'objective': session['task'].update(continuationEpoch=2, objective='Different work')
-    if changed == 'exhausted': goal['turns_used'] = 5
-    if changed == 'not-yielded': row.pop('yieldedGoal')
-    async def admit(session, args, guard, emit):
-        assert guard() is None
-        return {'accepted': True}
-    app.runtime.collaboration_input = AsyncMock(side_effect=admit)
-    healthy(app)
-    await drain.finish(app.update_manager, 'installed')
-    for _ in range(20):
-        if app.runtime.collaboration_input.await_count or changed != 'none': break
-        await asyncio.sleep(.01)
-    await drain.finish(app.update_manager, 'installed')
-    assert app.runtime.collaboration_input.await_count == (1 if changed == 'none' else 0)
-    assert goal['turns_used'] == (5 if changed == 'exhausted' else 3)
-    if changed == 'none':
-        receipt = app.db.execute("SELECT receipt FROM commands WHERE json_extract(receipt,'$.commandAction')='updates.app'").fetchone()
-        value = json.loads(receipt[0])
-        assert value['subscription']['lastClaimedRevision'] == 1
-        assert value['updateYield']['taskBinding']['taskContinuationEpoch'] == 1
-
-
 async def test_restart_recovers_remaining_unattempted_messages_without_replaying_claim(app):
     await send(app, 'uncertain-first')
     await send(app, 'saved-second')
@@ -300,38 +264,11 @@ async def test_restart_recovers_remaining_unattempted_messages_without_replaying
         await restored.close()
 
 
-async def test_new_native_generation_supersedes_update_only_continuation(app):
-    session = app._session()
-    session['task'] = {'id': 't', 'revision': 2, 'continuationEpoch': 1, 'status': 'active'}
-    session['collaborationGeneration'] = {'id': 'fresh-input-generation', 'terminal': False}
-    proof = {'sessionId': session['id'], 'binding': drain.binding(session),
-        'generationId': 'saved-update-generation',
-        'taskBinding': {'taskId': 't', 'taskRevision': 1, 'taskContinuationEpoch': 1}}
-    assert 'New input' in drain.continuation_guard(app, {'updateYield': proof})
-
-
-@pytest.mark.parametrize('delivery', ['sending', 'accepted', 'unknown'])
-async def test_fresh_saved_input_before_native_event_suppresses_update_continuation(app, delivery):
-    session = app._session()
-    task = {'id': 'task', 'revision': 1, 'continuationEpoch': 1, 'status': 'active'}
-    session['task'] = task
-    session['collaborationGeneration'] = {'id': 'old-generation', 'terminal': True}
-    app._message(session, 'user', 'original', inputId='original', delivery={'status': 'accepted'})
-    row = {'sessionId': session['id'], 'owner': 'original', 'boundaryId': 'boundary', 'ready': True,
-        'binding': drain.binding(session), 'task': task, 'generationId': 'old-generation',
-        'lastInputId': 'original', 'yieldedGoal': {'task_id': 'task', 'cap': 5, 'turns_used': 2}}
-    current = app.state['updates']['drain']; current['result'] = 'installed'
-    drain.enqueue_goal(app, current, row)
-    request = json.loads(app.db.execute("SELECT receipt FROM commands WHERE json_extract(receipt,'$.commandAction')='updates.app'").fetchone()[0])
-    assert drain.continuation_guard(app, request) is None  # Its own peer message is not fresh input.
-    app._message(session, 'user', 'fresh instruction', inputId='fresh', delivery={'status': delivery})
-    assert session['collaborationGeneration']['id'] == 'old-generation'
-    assert 'New input' in drain.continuation_guard(app, request)
-    current['phase'] = 'released'
-    await app.collaboration.drain(session['id'])
+async def test_legacy_goal_receipt_cannot_become_a_new_turn(app):
+    original = {'updateYield': {'task': {'status': 'active'}, 'yieldedGoal': {'turns_used': 2}}}
+    assert drain.continuation_guard(app, original)
+    assert original['updateYield']['yieldedGoal']['turns_used'] == 2
     assert not app.runtime.sent
-    saved = app.db.execute("SELECT receipt FROM commands WHERE json_extract(receipt,'$.dependencyRequestId')=?", (request['requestId'],)).fetchone()
-    assert json.loads(saved[0])['delivery'] == 'suppressed'
 
 
 @pytest.mark.parametrize('after_spawn', [False, True])

@@ -4,7 +4,9 @@ from contextlib import AsyncExitStack
 
 
 async def inspect(worker, request_id, cancel=False, *, update=False, configuration=False, expected=None, arm_only=False):
-    continuing = update or configuration
+    if update:
+        raise ValueError('App updates use the native execution suspension owner')
+    continuing = configuration
     # Registration/removal is synchronous on the worker loop. In particular a
     # tool requesting its own move may already own command_lock. Never wait for
     # that tool in order to give it the pending receipt it needs to finish.
@@ -111,27 +113,7 @@ async def inspect(worker, request_id, cancel=False, *, update=False, configurati
             unregister = coordinator.hooks.register('orchestrator:goal_progress', finish_turn,
                 name='unified-checkout-boundary', priority=0)
             worker._handoff_boundary = {'id': request_id, 'unregister': unregister, 'update': continuing,
-                'hadGoal': bool(coordinator.session_state.get('goal')),
-                'saveAndYield': bool(update and (expected or {}).get('saveAndYield'))}
-            if update and (expected or {}).get('saveAndYield'):
-                maintenance_marker = worker._handoff_boundary
-                async def request_yield(event, data):
-                    current = maintenance_marker.get('maintenanceCurrent')
-                    if (not current or not current() or not worker.runtime.generation
-                            or worker.runtime.generation.get('id') != requested_generation):
-                        return HookResult()
-                    # A request may only choose a tool. Keep emitting this
-                    # reminder while the same maintenance intent is current.
-                    return HookResult(action='inject_context', ephemeral=True, context_injection_role='system',
-                        context_injection='A safe app update is waiting. Finish the current operation, '
-                            'save your progress and remaining steps, then end this turn. '
-                            'Keep the unfinished task active so it can resume after the update.')
-                remove_prompt = coordinator.hooks.register('provider:request', request_yield,
-                    name='unified-safe-update-yield', priority=6)
-                def remove_boundary_hooks():
-                    remove_prompt()
-                    unregister()
-                worker._handoff_boundary['unregister'] = remove_boundary_hooks
+                'hadGoal': bool(coordinator.session_state.get('goal'))}
             if configuration:
                 worker._handoff_boundary.update(configuration=True, intent=copy.deepcopy(expected))
             if continuing:
@@ -140,10 +122,6 @@ async def inspect(worker, request_id, cancel=False, *, update=False, configurati
             from .handoff_drain import _freeze
             _freeze(worker)
         marker = worker._handoff_boundary
-        if marker.get('saveAndYield'):
-            from .handoff_maintenance import install, wake
-            install(worker, marker)
-            await wake(worker, marker)
         if arm_only:
             return {'ready': False, 'waitingFor': ['generation']}
         waiting = worker.waiting_for()

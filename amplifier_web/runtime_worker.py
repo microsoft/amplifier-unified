@@ -87,6 +87,8 @@ class Worker:
         self.shutdown = asyncio.Event()
         self.telemetry = None
         self.controls = None
+        self.suspension = None
+        self.paused_release = False
         self.control_invocations = {}
         self.naming = None
         self.workspace = None
@@ -653,6 +655,16 @@ class Worker:
             # This is lifecycle evidence, not optimistic host send admission.
             event['observedAt'] = time.time()
         root_generation = event_session_id == root_session_id and event_root_id == root_session_id
+        if root_generation and event.get('type') == 'session.ready':
+            event['executionSuspensionSupported'] = bool(self.suspension and self.suspension.status()['supported'])
+        if root_generation and event.get('type') in {
+                'session.pause_requested', 'session.suspended', 'session.resuming', 'session.execution_resumed'}:
+            event['generation_id'] = (self.runtime.generation or {}).get('id')
+            event['interruptionRevision'] = (self.start_config or {}).get('interruptionRevision', 0) + self.stop_revision
+        if root_generation and event.get('type') == 'session.closed' and event.get('status') == 'paused':
+            self.paused_release = True
+        if root_generation and self.suspension and event.get('type') == 'generation.finished':
+            self.suspension.finish('completed')
         if root_generation and event.get('input_id') and (
                 event.get('type', '').startswith(('input.', 'steering.'))
                 or event.get('type') == 'native.outcome_unknown'):
@@ -1103,6 +1115,10 @@ class Worker:
                 if 'selection' in saved_controls:
                     selection = saved_controls['selection']
             with startup_timing.phase('manager.prepare'):
+                from amplifier_web.execution_suspension import read as read_suspension, retained
+                suspended = read_suspension(self.home, config['id'])
+                if retained(suspended) and suspended['state'] != 'paused':
+                    raise ValueError('The saved execution is unconfirmed; no continuation was started')
                 self.session, self.runtime, report = await prepare_manager(workspace,
                     runtime=self.runtime, bundle=config.get("bundle") or None, ask=self.ask,
                     resume=True, application_host="Amplifier Web", selection=selection or None,
@@ -1112,6 +1128,7 @@ class Worker:
                     execution_workspace=config.get("workingDirectory"), install_overrides=install_overrides,
                     owner_session_id=config.get("ownerSessionId"),
                     ephemeral_mcp_servers=config.get("ephemeralMcpServers"),
+                    suspended_execution=suspended['envelope'] if retained(suspended) else None,
                     startup_timing=startup_timing)
             if qualified_overrides is not None:
                 with startup_timing.phase('worker.runtime.verify.after_prepare'):
@@ -1139,6 +1156,21 @@ class Worker:
                 self.start_config.pop('bundleReplacement', None)
                 self.start_config.pop('_preserveConfiguration', None)
                 self.controls.persist()
+            if config.get('_executionRuntime') is not None:
+                from amplifier_web.execution_suspension import Suspension
+                held, gate, activation = self.shared_handle, self.activation_gate, self.activation
+                def check_suspension_writer():
+                    if self.shared_handle is not held or held is None or self.ownership.yielding:
+                        raise RuntimeError('The native suspension writer changed')
+                    held.check()
+                    gate.check(activation)
+                self.suspension = Suspension(self.home, self.session, self.runtime,
+                    binding=config['_executionRuntime'],
+                    interruption_revision=lambda: config.get('interruptionRevision', 0) + self.stop_revision,
+                    check_writer=check_suspension_writer,
+                    checkpoint=self.session.coordinator.get_capability('live.checkpoint')).install()
+            elif retained(suspended):
+                raise ValueError('The exact saved execution runtime was not selected')
             if config.get("forkContext") and not report.get("resumed"):
                 # Fork conversational context without tool receipts or runtime
                 # ownership. Source operations must never be replayed.
@@ -1206,6 +1238,8 @@ class Worker:
             # gets a compact capability report, not credentials or config blobs.
             public = {key: report.get(key) for key in ("bundle", "root_bundle", "workspace", "session_id", "resumed", "providers",
                 "tools", "agents", "provider_choices", "selection", "effective_selection", "delegationRouting", "steering", "capabilities", "fork_context_messages", "standalone", "settings_file")}
+            public['capabilities'] = {**(public.get('capabilities') or {}),
+                                      'execution.suspension': bool(self.suspension and self.suspension.status()['supported'])}
             if os.name == "nt":
                 public["capabilities"] = {**(public.get("capabilities") or {}),
                     "session.handoff": False, "session.transfer_fence": False,
@@ -1539,6 +1573,8 @@ class Worker:
             return
         if op == "stop":
             self.stop_revision += 1
+            if self.suspension:
+                self.suspension.finish('cancelled')
             if self.session:
                 cancel = getattr(self.session.coordinator.get('context'), 'cancel_settled_compaction', None)
                 if callable(cancel):
@@ -2113,7 +2149,8 @@ class Worker:
                     await self.ownership.registration.close()
                 if self.controls:
                     from amplifier_web.observation_input import finish
-                    finish(self.controls, {'type': 'generation.detached'})
+                    if not self.paused_release:
+                        finish(self.controls, {'type': 'generation.detached'})
                     await self.controls.close()
                 if self.session:
                     await self.session.cleanup()

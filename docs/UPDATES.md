@@ -427,8 +427,8 @@ find **Force restart…**. Its confirmation explains that running chats, workers
 tools and calls will be interrupted, saved history and drafts are retained, and
 interrupted work is not replayed automatically. An unresolved checkout handoff
 is labeled separately: restarting does not reconcile it or clear its chat fence.
-Ordinary automatic updates wait for idle work. An owner can explicitly yield its
-active objective at a supported native turn boundary as described below.
+Ordinary automatic updates wait for idle work. An owner can explicitly request Pause
+for supported execution as described below.
 
 `updates.activation` describes the prepared app: `waiting` while work blocks it,
 or `starting` when it can continue by itself. When no work runs, the update starts
@@ -1317,142 +1317,58 @@ pins for future update checks. The Core source-build prohibition remains enabled
 
 ### Work continues while an application update is pending
 
-Checking, staging and validating an application update do not pause conversations,
-block new messages or freeze delegation. A qualified update waits for the normal
-idle readiness check. Active tools, children, calls and unresolved operations
-can keep an update waiting. On a busy host, choose
-[Update safely and resume](#update-safely-and-resume) to queue incoming work
-while current turns settle. **Interrupt work and restart** is the separate
-explicit choice to interrupt running work.
-
-An agent with an active saved objective can instead use `task.waitForUpdate` with
-its own `sessionId`, exact task `expectedRevision`, and `target` copied from
-`updates.forceRestartTarget` (the existing qualified target identity, not restart
-consent). Use a stable dispatch ID. This action does **not** install, force
-restart, pause the objective or stop unrelated work. Finish the current safe turn;
-do not call `task.block` or `task.pause` merely to yield for the update.
-
-The owner-local wait uses the existing native goal boundary. It preserves the
-task ID, continuation epoch, objective, limits and used turns. Existing tools
-and children finish before positive checkpoint evidence permits replacement.
-Unsubmitted returns wait only for that owner; independent admitted work can
-still report on its original request. Other conversations remain usable.
-
-Routine idle configuration refresh retains that exact enrolled worker while its
-authorized update wait remains current, including after its checkpoint is ready.
-The updater may then use the ordinary acknowledged idle-retirement handshake
-for that exact owner when only saved configuration freshness is pending, before
-requiring writer absence at the application gate. A refused or unknown retirement
-does not prove release; active resources and unresolved configuration operations
-remain held. Retirement is not configuration adoption or a continuation input.
-Routine refresh must not destroy the checkpoint owner or manufacture a settings failure. New
-settings, Stop or task changes still supersede the wait; an absent or replacement
-worker is not retained by an older owner's boundary.
-
-After exact healthy `restart-ack`, matching running revision, and released
-replacement drain, the host admits one guarded continuation. An already queued
-eligible result takes precedence over a redundant update notification. Duplicate
-callbacks and reconnects do not replay inputs. A newer Stop, user pause, task
-revision/replacement, changed authority/settings or fresh input suppresses that
-saved continuation. Failed, unknown, withdrawn or different updates do not
-establish successful adoption. Inspect `updates.drain` for the current target
-and owner boundary. The returned `task.receipt` reference retains this exact
-wait after later updates replace that view, including unknown/suppressed outcomes
-and the continuation's `coordination.result` reference when queued. Adoption is
-not proof that the continuation was admitted or completed. Do not submit another
-wait to recover an uncertain one. No blocked tasks are resumed in bulk.
-
-If the staged target changes or is withdrawn before replacement, the host waits
-for the enrolled owner's positive native checkpoint, then cancels that exact
-boundary. Confirmed cancellation releases one continuation of the same active
-objective, with its used allowance intact. An eligible queued result still takes
-precedence. This is recorded as `update-withdrawn`, not successful adoption; it
-does not follow the replacement target or require a human nudge. Missing
-cancellation acknowledgement and unresolved replacement remain retained. The
-same Stop, task, authority and fresh-input checks apply again at admission.
-The confirmed checkpoint and cancellation remain saved until the continuation
-is durably queued. A storage failure or full inbox retries from that checkpoint,
-including after restart, without repeating native cancellation or minting another
-continuation.
-
-Another update may proceed while that withdrawn continuation waits for inbox
-space. Its release must preserve the original recovery receipt and retry it after
-replacement settles, including across restart or another update. That recovery
-remains a withdrawal, not adoption of the newer target, and does not cancel the
-already cancelled native boundary again.
-
-When fresh input supersedes a wait, confirmation from the exact original worker
-that its boundary is cancelled frees that owner's active wait slot. The original
-command receipt remains suppressed, including any earlier unknown admission. A
-new explicit wait can then use the current task and staged target, even while
-other owners are waiting. Missing or uncertain cancellation does not free the
-slot; a late observation cannot replace a newer wait or rewrite the old receipt.
-
-Under the ordinary idle-update policy, activation rechecks readiness after final
-candidate validation under the same host lock that commits replacement. Work arriving during validation takes priority
-and postpones that replacement. Only the actual replacement/restart window holds
-ordinary new human messages. They are saved under their original input IDs,
-acknowledged as saved, and sent in order after the exact restarted installation
-is healthy. Stop after saving holds the message without starting work.
-Native-accepted or uncertain inputs are never automatically replayed.
-
-Older pre-replacement cooperative holds are withdrawn through their existing
-boundary and message receipts. A successful withdrawal releases known unsubmitted
-messages and any exact yielded ongoing objective with its original task and used
-allowance. An unconfirmed boundary cancellation remains unresolved; it is not
-assumed successful. Replacement uncertainty remains fenced and is never treated
-as a pre-replacement withdrawal. No new automatic worker-yield boundary is created
-merely because an update is staged.
+Checking and preparing an application update leave conversations usable. The
+ordinary automatic policy waits for idle work. Component generations already let
+running workers finish on their original version while new starts use the current
+one; an application replacement still needs a brief process handoff.
 
 ### Update safely and resume
 
-This section describes the existing cooperative implementation, whose prompts
-and continuation bookkeeping are to be replaced by the accepted
-[agent-owned pause direction](design/agent-continuation.md). Do not extend this
-maintenance-specific protocol or interpret its current controls as qualified
-durable Pause/Resume.
+**Update safely and resume** requests one exact prepared application replacement.
+The updater asks each supported active agent instance to Pause. No saved task,
+objective, model hint or generated continuation message is required. The instance
+owns its between-step checkpoint, children, original input, runtime and budget.
+A pending provider/tool effect must settle or have its own acknowledged native
+continuation; elapsed time never makes it replayable.
 
-For a staged application update, a person can choose **Update safely and resume**
-in Settings → Updates. The client sends the staged host, revision, generation and
-attempt identities to `updates.safeResume`.
-The host saves the admission hold before acknowledging the request. New ordinary
-messages keep their input IDs. Queued coordination and due schedules remain with
-their existing owners. Active native tasks receive one save-and-yield instruction
-on their next model request in the current turn. They yield through their guarded checkpoint
-at a supported continuation boundary. Other turns, calls, and tools may finish.
-Stop and changes of task, input, placement, or access retain their usual precedence.
+Steering and ordinary conversation controls stay available while Pause is pending
+and while the agent retains its checkpoint. Cancel ends that execution and wins
+over planned Resume. Unsupported agents finish naturally; the updater does not
+kill them or claim they paused. Saved settings remain saved for their normal
+adoption boundary rather than invalidating the execution's original runtime.
 
-The same maintenance boundary asks already-admitted children to save progress and
-return control at their next model request, including a child still preparing
-when the boundary was saved. A child must distinguish completed work from remaining
-work in its return; returning for maintenance does not complete its assignment.
-With loop-live's maintenance-wake capability, a parent parked in `live_job.wait`
-wakes once in its existing generation so it can receive the save-and-yield hint.
-This admits no new user input and neither cancels nor redispatches a delegate.
-Removing the boundary or Stop invalidates that wake and its hints. This remains
-cooperative: an already-running provider request or tool must settle, and a worker
-must return its progress. It is not a durable suspension/replay protocol or a
-fixed restart deadline. Older loop-live installations keep waiting normally until
-their existing work wakes them.
+Once an instance confirms its checkpoint, the updater asks it to release its
+process and waits for confirmation of native-writer teardown. Only the actual
+replacement window holds new admission. Never-dispatched messages retain their
+input IDs and their current Cancel/Stop boundary. Already accepted or uncertain
+inputs are never replayed.
 
-A manual Install can retry the same prepared safe update after a recorded failure
-at the runtime-lifecycle admission guard, before activation began. It retains the
-original target and failure receipt, claims that occurrence once, and repeats the
-normal qualification and idle checks. Active or unknown replacement effects, a
-changed target, and unclassified failures remain held; availability checks never
-retry effects. This retry neither clears Stop nor independently resumes work.
+After the exact replacement reports healthy startup, the updater calls the
+instance's planned Resume once for the original pause epoch. The instance validates
+and consumes its own plan, remounts its retained runtime and continues the same
+execution. A positively pre-effect withdrawal on the original host can use that
+same Resume. A lost reply remains inspectable and never authorizes another call.
+Neither path scans for arbitrary paused conversations at startup.
 
-After the first healthy restart the host checks its installed app dependencies.
-If any need updating, the same release is qualified again and restarted while
-the original work stays queued. Its selected package revisions must match both
-the candidate and the running host. The included worker components are checked next.
-This includes the module source roots already qualified for the currently offered
-app profiles, not just the app behavior overlays. For example, Work's context
-manager must be ready before Work resumes. That evidence is bound to the offered
-profiles and effective configuration; unrelated cache entries, custom per-chat
-preparations and same-name alternative sources do not establish an app dependency.
-Explicit pins and local choices retain their existing update protection.
-A failed or unverified required component keeps the work waiting through retry.
-Once included revisions are verified current or promoted for new workers, the
-host admits saved messages and eligible continuations through their original
-receipts. Optional sources may continue updating independently.
+Resume does not wait for a second dependency refresh or a same-release rebuild.
+The chosen candidate was qualified before handoff; ordinary subsequent component
+updates continue independently. The resumed execution keeps the runtime it needs
+until completion, and existing retention protects that runtime. A cache miss does
+not change the execution's meaning.
+
+The public `task.waitForUpdate` action keeps its exact task/target/command admission
+contract and read-only `task.receipt`. New calls translate to the same agent-owned
+Pause. Its historical goal-yield receipts remain evidence, not authority to
+manufacture another input or to reinterpret an old checkpoint as a native pause.
+An old wait ends when its original hook confirms withdrawal or the existing
+native ownership boundary proves that writer absent. Neither case recreates a
+turn. Unknown effects remain with their original owner.
+
+An explicitly requested Install may retry a proven pre-effect lifecycle refusal
+against the same prepared target. It does not clear Cancel/Stop, repeat uncertain
+replacement effects or create a continuation. **Interrupt work and restart**
+remains a separate, explicitly confirmed choice.
+
+The shared meaning of Cancel/Pause/Resume belongs to
+[Constellation work continuity](https://github.com/microsoft/amplifier-constellation/blob/main/contracts/work-continuity.md).
+The Amplifier adapter implements that meaning; the updater is a caller.

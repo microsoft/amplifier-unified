@@ -169,6 +169,7 @@ def _scope(app, sid):
 
 
 def _idle(app, sessions, ids):
+    from .execution_suspension import read, retained
     publishing = getattr(app, 'publishing', None)
     if publishing and any(publishing.owns_records(sid) for sid in ids):
         raise ValueError('This chat owns retained publishing releases and receipts. Archive it to preserve their ownership.')
@@ -185,6 +186,10 @@ def _idle(app, sessions, ids):
             raise ValueError(BUSY)
         if row.get('worktrees') or row.get('worktreeHandoffs') or row.get('workingDirectory') not in {None, row.get('workspace')}:
             raise ValueError('This chat has a separate worktree. Archive it instead; external worktree files are preserved.')
+    # Include the exact native IDs in this deletion, even without an open view.
+    for identity in ids:
+        if retained(read(app.data_dir, identity)):
+            raise ValueError('Cancel this chat’s paused response before deleting it.')
     # Scheduling can create new conversations. Until its ownership is explicitly
     # detached, refuse instead of deleting an independent destination or replaying.
     for record in app.schedules.store.list():
