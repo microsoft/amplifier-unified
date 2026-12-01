@@ -64,6 +64,9 @@ async def waiting(tmp_path):
     app.update_manager = UpdateManager(app)
     app.state['updates'].update(phase='app-staged', pendingApp={
         'revision': 'b'*40, 'generation': 'c'*32, 'attemptId': 'a'*32})
+    # An editable installation, which `uv sync` makes, reports that it cannot
+    # install an application update. There is then no update target to start.
+    app.state['updates']['application']['canInstall'] = True
     session = app._session()
     session['status'] = 'working'
     app.runtime.workers[session['id']] = {'runtimeOwnerId': 'original'}
