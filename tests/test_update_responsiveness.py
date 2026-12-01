@@ -545,15 +545,22 @@ async def test_drain_retention_protects_only_exact_unobserved_owner(manager):
     runtime.workers={sid: {'runtimeOwnerId':'current'}}
     runtime.retention=SimpleNamespace(protected=lambda identity: identity=='voice')
     update_drain.bind(service,runtime)
-    service.state['updates']['drain']={'phase':'draining','workers':{sid:{'owner':'current','ready':False}}}
+    # Since 0.140.0 a worker is kept only while the update waits for the pause
+    # that it requested from that worker (the row's epoch).
+    row={'owner':'current','epoch':'pause-epoch','ready':False}
+    service.state['updates']['drain']={'phase':'waiting','workers':{sid:row}}
     assert runtime.retention.protected(sid) and runtime.retention.protected('voice')
     runtime.workers[sid]['runtimeOwnerId']='replacement'
     assert not runtime.retention.protected(sid)
     runtime.workers[sid]['runtimeOwnerId']='current'
-    service.state['updates']['drain']['workers'][sid]['ready']=True
+    row['ready']=True
     assert not runtime.retention.protected(sid)
-    service.state['updates']['drain']['workers'][sid]['ready']=False
-    for phase in ('replacing','releasing','released'):
+    row['ready']=False
+    del row['epoch']
+    assert not runtime.retention.protected(sid)
+    row['epoch']='pause-epoch'
+    assert runtime.retention.protected(sid)
+    for phase in ('draining','replacing','releasing','released'):
         service.state['updates']['drain']['phase']=phase
         assert not runtime.retention.protected(sid)
         assert runtime.retention.protected('voice')

@@ -293,7 +293,9 @@ async def test_due_monitor_waits_through_safe_update_and_runs_once(tmp_path, mon
         state['application']['canInstall'] = True
         await app.dispatch('updates.safeResume', target(manager), origin='ui', include_state=False)
         now[0] += 61
-        for phase in ('waiting', 'replacing', 'releasing'):
+        # Since 0.140.0 a waiting safe update admits new work; the replacement
+        # itself, from its drain to the release, holds a due monitor.
+        for phase in ('draining', 'replacing', 'releasing'):
             state['drain']['phase'] = phase
             await app.schedules.tick()
             assert update_drain.held(app) and not app.schedules.store.runs(sid) and not runtime.inputs
