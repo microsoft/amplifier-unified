@@ -15,18 +15,30 @@ from tests.test_application_generations import qualified
 
 def test_windows_process_observer_keeps_complete_private_observation():
     values = [r'C:\\Program Files\\App\\python.exe', 'python.exe --owned-work']
-    assert applications._windows_process_text(json.dumps(values)) == '\n'.join(values)
-    assert applications._windows_process_text('[]') == ''
+    assert applications._windows_process_text(json.dumps({'values': values, 'missing': [], 'seen': [42]}),
+                                               pids=[42]) == '\n'.join(values)
+    assert applications._windows_process_text('{"values":[],"missing":[],"seen":[]}', pids=[]) == ''
 
 
 @pytest.mark.parametrize('missing', ['missingImage', 'missingCommand'])
-def test_windows_process_observer_keeps_incomplete_visibility_closed_with_safe_reason(missing):
-    value = {'error': 'incomplete', 'pid': 42, 'name': 'owned.exe',
+def test_windows_process_observer_keeps_incomplete_visibility_closed_with_safe_reason(missing, monkeypatch):
+    from contextlib import contextmanager
+    from amplifier_web import windows_task_runtime
+    @contextmanager
+    def denied(pid, **options):
+        assert pid == 42 and options == {'query_only': True, 'command_line': True}
+        error = PermissionError('private arguments must not surface')
+        error.native_operation, error.winerror = 'OpenProcess', 5
+        raise error
+        yield
+    monkeypatch.setattr(windows_task_runtime, 'process', denied)
+    value = {'pid': 42, 'name': 'owned.exe',
              'missingImage': False, 'missingCommand': False, missing: True,
              'commandLine': 'private arguments must not surface'}
     with pytest.raises(ValueError, match=f'pid=42 name=owned.exe .*{missing}=True') as error:
-        applications._windows_process_text(json.dumps(value))
+        applications._windows_process_text(json.dumps({'values': [], 'missing': [value], 'seen': [42]}), pids=[42])
     assert 'private arguments' not in str(error.value)
+    assert 'nativeOperation=OpenProcess winerror=5' in str(error.value)
 
 
 @pytest.mark.parametrize('value', [
@@ -38,12 +50,44 @@ def test_windows_process_observer_keeps_incomplete_visibility_closed_with_safe_r
 ])
 def test_windows_process_observer_does_not_surface_unrecognized_private_errors(value):
     with pytest.raises(ValueError, match='^Process inspection is incomplete$'):
-        applications._windows_process_text(json.dumps(value))
+        applications._windows_process_text(json.dumps(value), pids=[42])
+
+
+@pytest.mark.parametrize('exited', [False, True])
+@pytest.mark.parametrize('omitted', [False, True])
+def test_windows_process_observer_resolves_cim_gap_with_exact_native_handle(monkeypatch, exited, omitted):
+    from contextlib import contextmanager
+    from amplifier_web import windows_task_runtime
+    calls = []
+    @contextmanager
+    def observed(pid, **options):
+        calls.append((pid, options))
+        yield None if exited else {'pid': pid, 'image': 'native-image', 'commandLine': 'native-arguments'}
+        calls.append('closed')
+    monkeypatch.setattr(windows_task_runtime, 'process', observed)
+    value = {'values': ['complete-cim-image', 'complete-cim-arguments'], 'missing': [] if omitted else [
+        {'pid': 42, 'name': 'owned.exe', 'missingImage': True, 'missingCommand': True}],
+        'seen': [41] if omitted else [41, 42]}
+    result = applications._windows_process_text(json.dumps(value), pids=[41, 42])
+    assert result.splitlines() == value['values'] + ([] if exited else ['native-image', 'native-arguments'])
+    assert calls == [(42, {'query_only': True, 'command_line': True}), 'closed']
+
+
+@pytest.mark.parametrize('change', [
+    {'pid': True}, {'pid': 0}, {'name': 'private\ncontents'}, {'missingImage': 'true'},
+    {'missingImage': False, 'missingCommand': False},
+])
+def test_windows_process_observer_rejects_malformed_gap_before_native_read(monkeypatch, change):
+    from amplifier_web import windows_task_runtime
+    monkeypatch.setattr(windows_task_runtime, 'process', lambda *a, **k: pytest.fail('Invalid query'))
+    row = {'pid': 42, 'name': 'owned.exe', 'missingImage': True, 'missingCommand': True, **change}
+    with pytest.raises(ValueError, match='^Process inspection is incomplete$'):
+        applications._windows_process_text(json.dumps({'values': [], 'missing': [row], 'seen': [42]}), pids=[42])
 
 
 def test_windows_process_observer_reports_only_numeric_cim_failure():
     with pytest.raises(ValueError, match='^Windows CIM process inspection failed: code=-2146233087$'):
-        applications._windows_process_text('{"error":"cim","code":-2146233087,"message":"private"}')
+        applications._windows_process_text('{"error":"cim","code":-2146233087,"message":"private"}', pids=[42])
 
 
 def test_binding_raw_compare_replace_never_interprets_corrupt_original(tmp_path):

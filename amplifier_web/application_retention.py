@@ -168,6 +168,8 @@ _WINDOWS_PROCESSES = r"""
 $ErrorActionPreference = 'Stop'
 $wanted = @(__PIDS__)
 $answer = @()
+$missing = @()
+$seen = @()
 try { $rows = @(Get-CimInstance Win32_Process) }
 catch {
     ConvertTo-Json -InputObject @{error='cim';code=$_.Exception.HResult} -Compress
@@ -175,39 +177,79 @@ catch {
 }
 foreach ($p in $rows) {
     if ($wanted -contains $p.ProcessId) {
+        $seen += [int]$p.ProcessId
         if (-not $p.ExecutablePath -or -not $p.CommandLine) {
-            ConvertTo-Json -InputObject @{error='incomplete';pid=$p.ProcessId;name=$p.Name;
-                missingImage=(-not $p.ExecutablePath);missingCommand=(-not $p.CommandLine)} -Compress
-            return
+            $missing += @{pid=$p.ProcessId;name=$p.Name;
+                missingImage=(-not $p.ExecutablePath);missingCommand=(-not $p.CommandLine)}
+            continue
         }
         $answer += $p.ExecutablePath
         $answer += $p.CommandLine
     }
 }
-ConvertTo-Json -InputObject $answer -Compress
+ConvertTo-Json -InputObject @{values=$answer;missing=$missing;seen=$seen} -Depth 3 -Compress
 """
 
 
-def _windows_process_text(output):
+def _windows_process_missing(value):
+    from .windows_task_runtime import process
+    if (not isinstance(value, dict) or type(value.get('pid')) is not int
+            or not 0 < value['pid'] <= 0xffffffff or not isinstance(value.get('name'), str)
+            or not re.fullmatch(r'[A-Za-z0-9_. -]{1,128}', value['name'])
+            or any(type(value.get(key)) is not bool for key in ('missingImage', 'missingCommand'))
+            or not (value['missingImage'] or value['missingCommand'])):
+        raise ValueError('Process inspection is incomplete')
+    try:
+        with process(value['pid'], query_only=True, command_line=True) as actual:
+            if actual is None:  # The native owner proved that this PID is gone.
+                return []
+            return [actual['image'], actual['commandLine']]
+    except (OSError, ValueError) as error:
+        detail = ''
+        operation = getattr(error, 'native_operation', None)
+        if operation in {'OpenProcess', 'GetProcessTimes', 'QueryFullProcessImageNameW',
+                         'NtQueryInformationProcess', 'CloseHandle'}:
+            detail = f' nativeOperation={operation}'
+            for key in ('winerror', 'native_status'):
+                code = getattr(error, key, None)
+                if type(code) is int:
+                    detail += f' {key}={code}'
+        raise ValueError('Owned Windows process inspection incomplete: '
+            f"pid={value['pid']} name={value['name']} "
+            f"missingImage={value['missingImage']} missingCommand={value['missingCommand']}{detail}") from None
+
+
+def _windows_process_text(output, *, pids):
     if len(output) > 4 * 1024 * 1024:
         raise ValueError('Process inspection exceeds its bound')
-    values = json.loads(output)
-    if isinstance(values, dict):
+    result = json.loads(output)
+    if isinstance(result, dict):
         # Failed observation reports only bounded OS identity and missing-field
         # facts. Never surface command lines, environment or raw CIM messages.
-        if (values.get('error') == 'incomplete' and type(values.get('pid')) is int
-                and 0 < values['pid'] <= 0xffffffff
-                and isinstance(values.get('name'), str)
-                and re.fullmatch(r'[A-Za-z0-9_. -]{1,128}', values['name'])
-                and all(type(values.get(key)) is bool for key in ('missingImage', 'missingCommand'))):
-            raise ValueError('Owned Windows process inspection incomplete: '
-                f"pid={values['pid']} name={values['name']} "
-                f"missingImage={values['missingImage']} missingCommand={values['missingCommand']}")
-        if (values.get('error') == 'cim' and type(values.get('code')) is int
-                and -(2**31) <= values['code'] < 2**31):
-            raise ValueError(f"Windows CIM process inspection failed: code={values['code']}")
+        if (result.get('error') == 'cim' and type(result.get('code')) is int
+                and -(2**31) <= result['code'] < 2**31):
+            raise ValueError(f"Windows CIM process inspection failed: code={result['code']}")
+    if not isinstance(result, dict) or set(result) != {'values', 'missing', 'seen'}:
+        raise ValueError('Process inspection is incomplete')
+    values, missing = result['values'], result['missing']
     if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
         raise ValueError('Process inspection is incomplete')
+    if not isinstance(missing, list) or len(missing) > 65536:
+        raise ValueError('Process inspection is incomplete')
+    seen = result['seen']
+    if (not isinstance(seen, list) or len(seen) > 65536
+            or any(type(pid) is not int or not 0 < pid <= 0xffffffff for pid in seen)
+            or len(seen) != len(set(seen)) or not set(seen).issubset(pids)
+            or any(not isinstance(row, dict) or row.get('pid') not in seen for row in missing)
+            or len({row['pid'] for row in missing}) != len(missing)
+            or len(values) != 2 * (len(seen) - len(missing))):
+        raise ValueError('Process inspection is incomplete')
+    # A missing CIM row is not exit proof. The native owner must observe that
+    # selected PID too; only its own nonexistent-process result can omit it.
+    missing.extend({'pid': pid, 'name': 'unreported', 'missingImage': True, 'missingCommand': True}
+                   for pid in pids if pid not in seen)
+    for value in missing:
+        values.extend(_windows_process_missing(value))
     return '\n'.join(values)
 
 
@@ -222,7 +264,7 @@ def process_text():
                base64.b64encode(script.encode('utf-16-le')).decode('ascii')]
     result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=True,
                             creationflags=subprocess.CREATE_NO_WINDOW)
-    return _windows_process_text(result.stdout)
+    return _windows_process_text(result.stdout, pids=pids)
 
 
 def process_references(paths):

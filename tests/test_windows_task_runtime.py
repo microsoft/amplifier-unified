@@ -258,6 +258,83 @@ def test_live_process_identity_and_caller_error_remain_exact(process_kernel, que
     kernel.CloseHandle.assert_called_once_with(91)
 
 
+def test_private_command_line_uses_same_retained_limited_query_handle(process_kernel, monkeypatch):
+    kernel, _ = process_kernel
+    calls = []
+    def arguments(handle):
+        calls.append(handle)
+        return 'python.exe owned-marker'
+    monkeypatch.setattr(runtime, '_process_command_line', arguments)
+    with runtime.process(20, query_only=True, command_line=True) as actual:
+        assert actual['commandLine'] == 'python.exe owned-marker'
+        assert actual['image'] == r'C:\Private\python.exe'
+    assert calls == [91]
+    kernel.OpenProcess.assert_called_once_with(0x1000, False, 20)
+    kernel.WaitForSingleObject.assert_not_called()
+    kernel.CloseHandle.assert_called_once_with(91)
+
+
+def test_private_command_line_denial_stays_unknown_and_closes_handle(process_kernel, monkeypatch):
+    kernel, _ = process_kernel
+    denied = PermissionError('private native error')
+    def arguments(handle):
+        assert handle == 91
+        raise denied
+    monkeypatch.setattr(runtime, '_process_command_line', arguments)
+    with pytest.raises(PermissionError) as error:
+        with runtime.process(20, query_only=True, command_line=True):
+            pytest.fail('Missing arguments are not known process absence')
+    assert error.value is denied
+    kernel.OpenProcess.assert_called_once_with(0x1000, False, 20)
+    kernel.WaitForSingleObject.assert_not_called()
+    kernel.CloseHandle.assert_called_once_with(91)
+
+
+@pytest.mark.parametrize('case', ['valid', 'empty', 'denied', 'second-denied', 'small', 'large',
+                                 'outside', 'odd', 'short-maximum', 'invalid-utf16'])
+def test_native_process_command_line_validates_returned_buffer(monkeypatch, case):
+    from unittest.mock import Mock
+    class NativeString(runtime.C.Structure):
+        _fields_ = [('length', runtime.C.c_uint16), ('maximum', runtime.C.c_uint16),
+                    ('buffer', runtime.C.c_void_p)]
+    text = '' if case == 'empty' else 'python.exe 私有-marker'
+    encoded = b'\x00\xd8' if case == 'invalid-utf16' else text.encode('utf-16-le')
+    needed = runtime.C.sizeof(NativeString) + len(encoded) + 2
+    calls = []
+    def query(handle, kind, buffer, capacity, returned):
+        assert handle == 91 and kind == 60
+        calls.append(capacity)
+        if not capacity:
+            returned._obj.value = 1 if case == 'small' else 128 * 1024 + 1 if case == 'large' else needed
+            return 0xc0000022 if case == 'denied' else 0xc0000004
+        if case == 'second-denied':
+            return 0xc0000022
+        assert capacity == needed
+        value = NativeString.from_buffer(buffer)
+        value.length, value.maximum = len(encoded), len(encoded) + 2
+        value.buffer = runtime.C.addressof(buffer) + runtime.C.sizeof(NativeString)
+        runtime.C.memmove(value.buffer, encoded, len(encoded))
+        if case == 'outside': value.buffer = runtime.C.addressof(buffer) + needed
+        if case == 'odd': value.length = 1
+        if case == 'short-maximum': value.maximum = 0
+        returned._obj.value = needed
+        return 0
+    monkeypatch.setattr(runtime.C, 'WinDLL', lambda *a, **k: SimpleNamespace(
+        NtQueryInformationProcess=Mock(side_effect=query)), raising=False)
+    if case in {'valid', 'empty'}:
+        assert runtime._process_command_line(91) == text
+        assert len(calls) == 2
+    elif case in {'denied', 'second-denied'}:
+        with pytest.raises(OSError) as error:
+            runtime._process_command_line(91)
+        assert error.value.native_operation == 'NtQueryInformationProcess'
+        assert error.value.native_status == 0xc0000022
+        assert '0xc0000022' in str(error.value)
+    else:
+        with pytest.raises(ValueError):
+            runtime._process_command_line(91)
+
+
 def test_synchronized_process_failed_initial_wait_keeps_handle_unknown(process_kernel):
     kernel, state = process_kernel
     state.waits = [0xFFFFFFFF]
