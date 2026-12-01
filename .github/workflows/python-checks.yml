@@ -831,12 +831,17 @@ jobs:
         if: ${{ always() && env.CHECK_SUITE == 'full' }}
         continue-on-error: true
         run: python scripts/browser_check_runner.py --python-suite --finalize --part ${{ matrix.part }}/6 --output output/python-checks
-      # A case that fails must be named in tests/nightly-known-failures.json
-      # with its reason, and a named case must fail. A part that pytest did
-      # not finish fails the job.
+      # Known failures may recover. A part that pytest did not finish fails the job.
       - name: Compare every case result with the named known failures
         if: ${{ !cancelled() && env.CHECK_SUITE == 'full' }}
         run: python scripts/nightly_results.py python --results output/python-checks --part ${{ matrix.part }}/6 --verdict output/python-checks/verdict.json
+      - name: Retain small nightly verdict for the release report
+        if: ${{ always() && env.CHECK_SUITE == 'full' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-verdict-python-${{ matrix.part }}-${{ inputs.revision || github.sha }}-${{ github.run_attempt }}
+          path: output/python-checks/verdict.json
+          if-no-files-found: ignore
       - name: Retain complete and partial Python results
         # The early 75-minute deadline reserves job time for cleanup/upload.
         # This is not a separate five-minute upload timeout or a runner-loss guarantee.

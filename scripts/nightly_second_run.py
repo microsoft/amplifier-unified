@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Diagnose at most 20 unexpected nightly failures once, retaining both results.
 
-Recovered named failures do not run again. A diagnostic pass never replaces
-an unexpected first failure. Unsafe cleanup stops all further scenarios on
+Recovered named failures do not run again. A diagnostic pass records instability
+without replacing the first failure. Unsafe cleanup stops all further scenarios on
 this host and returns failure so later readiness phases do not start either.
 Otherwise the comparison decides the lane, including missing results.
 """
