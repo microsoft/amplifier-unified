@@ -39,7 +39,6 @@
 /bundle.yaml source-context=guidance
 /assets/** source-context=assets
 /plans/** source-context=documentation
-/compat/** source-context=source
 /packaging/** source-context=tooling
 /packaging/consumer/python-source.json source-context=configuration
 /packaging/consumer/python/** source-context=generated linguist-vendored=true -text

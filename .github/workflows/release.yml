@@ -65,7 +65,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/release-tools"
           cp scripts/release.py scripts/release_qualification.py scripts/frontend_release_proof.py scripts/historical_web_layout.py amplifier_web/worker_startup_probe.py "$RUNNER_TEMP/release-tools/"
-          cp scripts/upgrade_probe_checks.py tests/fixtures/update_probe_01363.py "$RUNNER_TEMP/release-tools/"
+          cp scripts/upgrade_probe_checks.py tests/fixtures/update_probe_01375.py "$RUNNER_TEMP/release-tools/"
           python "$RUNNER_TEMP/release-tools/release.py" plan --revision "$SELECTED_RELEASE_REVISION" --fetch-tag --output "$GITHUB_OUTPUT"
       - name: Pin the verified selected commit
         env:

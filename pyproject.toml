@@ -31,10 +31,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Admission compatibility for published updaters before 0.137.0. These names
-# are not current features and do not install the retired control libraries.
-native-desktop = []
-managed-browser = ["playwright>=1.58,<2"]
 tui = ["amplifier-app-tui @ git+https://github.com/microsoft/amplifier-app-tui@main"]
 decisions-openai = ["amplifier-module-provider-openai[decisions] @ git+https://github.com/microsoft/amplifier-module-provider-openai@main"]
 decisions-azure = ["amplifier-module-provider-azure-openai[decisions] @ git+https://github.com/microsoft/amplifier-module-provider-azure-openai@main"]
@@ -74,12 +70,6 @@ exclude = [
 ]
 
 [tool.hatch.build.targets.wheel.force-include]
-# Older published updaters import this retired name while checking a candidate.
-# Keep only its explicit unavailable API, never the former control stack.
-"compat/update-probe/amplifier_ui_use/__init__.py" = "amplifier_ui_use/__init__.py"
-"compat/update-probe/amplifier_ui_use/browser.py" = "amplifier_ui_use/browser.py"
-"compat/update-probe/amplifier_module_tool_computer_use/__init__.py" = "amplifier_module_tool_computer_use/__init__.py"
-"compat/update-probe/amplifier_module_tool_computer_use/foreground.py" = "amplifier_module_tool_computer_use/foreground.py"
 "components/reach.source.json" = "amplifier_web/component_delivery/reach.json"
 "components/shell-sdk.source.json" = "amplifier_web/component_delivery/shell-sdk.json"
 "components/status-emitter.source.json" = "amplifier_web/component_delivery/status-emitter.json"

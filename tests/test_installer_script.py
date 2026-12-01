@@ -41,6 +41,16 @@ fi
 '''
 
 
+def test_a_pull_request_check_runs_this_file():
+    # Pull-request checks name their test files one by one. The script's name
+    # below `paths:` only starts a workflow; only a pytest command runs a file.
+    import yaml
+    workflow = yaml.load((SCRIPT.parents[1]/'.github/workflows/work-workflows.yml').read_text(), Loader=yaml.BaseLoader)
+    assert workflow['on']['pull_request'] == ''
+    assert any('pytest' in step.get('run', '') and 'tests/test_installer_script.py' in step['run']
+               for step in workflow['jobs']['python']['steps'])
+
+
 def test_installer_version_message_separates_shell_expansion_from_unicode():
     installer = SCRIPT.read_text(encoding='utf-8')
     assert 'echo "Installing Amplifier $version…"' not in installer

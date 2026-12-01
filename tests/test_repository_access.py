@@ -14,36 +14,26 @@ import pytest
 from amplifier_web import app_updates, reset, updates, bundles, smart_tools
 
 
-def test_reset_reads_public_release_before_restricted_cli(monkeypatch):
-    monkeypatch.setattr(reset.shutil, 'which', lambda _: '/fixture/gh')
-    monkeypatch.setattr(reset, 'command', lambda *a, **kw: pytest.fail('Must not invoke signed-in gh'))
-    requests = []
-    def public(request, **kwargs):
-        requests.append(request)
-        return io.BytesIO(b'{"tag_name":"v1.2.3"}')
-    monkeypatch.setattr(reset.urllib.request, 'urlopen', public)
-    assert reset.release_metadata({})['tag_name'] == 'v1.2.3'
-    assert not requests[0].has_header('Authorization')
-
-
 @pytest.mark.parametrize('anonymous', [False, True])
-def test_reset_auth_fallback_is_optional(monkeypatch, anonymous):
+def test_reset_finds_the_public_release_without_an_account_or_the_cli(monkeypatch, anonymous):
     monkeypatch.setattr(reset.shutil, 'which', lambda _: '/fixture/gh')
-    def unavailable(*a, **kw):
-        raise urllib.error.HTTPError('https://api.github.com', 403, 'rate limit', {}, None)
-    monkeypatch.setattr(reset.urllib.request, 'urlopen', unavailable)
-    calls = []
-    def command(*a, **kw):
-        calls.append(a)
-        return subprocess.CompletedProcess(a, 0, '{"tag_name":"v1.2.3"}')
+    def command(*args, **kwargs):
+        if args[0] != 'git':
+            pytest.fail('Must not invoke signed-in gh')
+        return subprocess.CompletedProcess(args, 0, 'a'*40+'\trefs/tags/v1.2.3\n')
     monkeypatch.setattr(reset, 'command', command)
-    if anonymous:
-        with pytest.raises(RuntimeError, match='public release'):
-            reset.release_metadata({'AMPLIFIER_GITHUB_ACCESS': 'anonymous'})
-        assert not calls
-    else:
-        assert reset.release_metadata({})['tag_name'] == 'v1.2.3'
-        assert calls[0][:2] == ('gh', 'api')
+    requests = []
+    class Opener:
+        def open(self, request, timeout):
+            requests.append(request)
+            # GitHub answers a public release file with a redirect to its file host.
+            raise urllib.error.HTTPError(request.full_url, 302, 'Found', {}, None)
+    monkeypatch.setattr(reset.urllib.request, 'build_opener', lambda *handlers: Opener())
+    env = {'AMPLIFIER_GITHUB_ACCESS': 'anonymous'} if anonymous else {}
+    assert reset.release_source(env).endswith('@'+'a'*40)
+    assert [request.full_url for request in requests] == [
+        f'https://github.com/{reset.REPOSITORY}/releases/download/v1.2.3/SHA256SUMS']
+    assert not requests[0].has_header('Authorization')
 
 
 @pytest.mark.parametrize('status,anonymous', [(200, False), (403, False), (404, True)])
@@ -215,7 +205,7 @@ def test_automatic_retry_is_read_only_and_scoped():
 
 
 def test_reset_tag_lookup_retries_without_account(monkeypatch):
-    monkeypatch.setattr(reset, 'release_metadata', lambda _: {'tag_name': 'v1.2.3'})
+    monkeypatch.setattr(reset, 'release_published', lambda tag: True)
     environments = []
     def command(*args, **kwargs):
         environments.append(dict(kwargs['env']))

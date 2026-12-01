@@ -6,10 +6,8 @@ installation, busy admission, replacement and restart remain in app_updates.
 import copy
 from functools import lru_cache
 from importlib import metadata
-import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -20,40 +18,6 @@ FEATURES = {
     'decisions-jev': 'Jev decisions',
     'decisions-local': 'Local decision service connection',
 }
-async def qualify_managed_browser():
-    """Qualify a real blank browser for an older updater's admission check.
-
-    Published hosts before 0.137.0 call this candidate-owned entrypoint after
-    installing their managed-browser extra. It is not a current control route
-    or feature: never reuse a profile, navigate to a site, or claim Reach access.
-    """
-    from playwright.async_api import async_playwright
-
-    async with async_playwright() as driver:
-        owned = Path(driver.chromium.executable_path).resolve()
-        if not owned.is_file() or not os.access(owned, os.X_OK):
-            raise RuntimeError('The downloaded managed browser binary is unavailable.')
-        configured = os.environ.get('AMPLIFIER_UI_BROWSER')
-        selected = shutil.which(configured) if configured else str(owned)
-        if not selected or not Path(selected).is_file() or not os.access(selected, os.X_OK):
-            raise RuntimeError('The explicitly configured browser executable is unavailable.')
-        selected = str(Path(selected).resolve())
-        if os.environ.get('DTU_CHROMIUM_SINGLE_PROCESS') == '1':
-            args = ['--no-sandbox', '--single-process', '--no-zygote', '--disable-gpu']
-        else:
-            args = ['--no-sandbox'] if os.environ.get('AMPLIFIER_UI_BROWSER_NO_SANDBOX') == '1' else []
-        browser = await driver.chromium.launch(
-            executable_path=selected, headless=True, args=args, timeout=10000)
-        try:
-            context = await browser.new_context(viewport={'width': 1280, 'height': 900})
-            page = await context.new_page()
-            if page.url != 'about:blank':
-                raise RuntimeError('Browser qualification did not open an empty page.')
-        finally:
-            await browser.close()
-        return {'ownedExecutable': str(owned), 'selectedExecutable': selected,
-                'selection': 'configured' if configured else 'owned',
-                'launchArgs': args, 'blankLaunchVerified': True}
 
 
 def running_application(manager):
