@@ -4683,7 +4683,8 @@ class AppService:
             from .history_revision import edit_source
             result = await self.runtime.control(source['id'], 'history.edit', {
                 'source':edit_source(source),'messageId':edit['messageId'],'operationId':edit['operationId'],
-                'text':edit['text'],'reply_context':edit.get('replyTo'),'attachments':edit['attachments']})
+                'text':edit['text'],'reply_context':edit.get('replyTo'),'attachments':edit['attachments'],
+                'inputOrigin':edit.get('inputOrigin')})
             async with self.lock:
                 current = self._session(source['id'])
                 apply_revision(self, current, result)

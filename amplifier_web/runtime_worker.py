@@ -1527,6 +1527,7 @@ class Worker:
         """Serialize admission with retirement and bind a per-work write token."""
 
         op = data.get("op")
+        edit_input = op == 'control' and data.get('operation') == 'history.edit'
         # Capture before waiting for admission/preparation. Stop bypasses this
         # lock and invalidates all already waiting ordinary inputs.
         stop_revision = self.stop_revision
@@ -1569,7 +1570,7 @@ class Worker:
             return
         try:
             async with self.command_lock:
-                if op in {'send', 'retry'} and self.stop_revision != stop_revision:
+                if (op in {'send', 'retry'} or edit_input) and self.stop_revision != stop_revision:
                     publish({'op': 'reply', 'id': data.get('id'), 'result': {
                         'accepted': False, 'delivery': 'failed', 'effect': 'none',
                         'reason': 'This input was stopped before admission. Nothing was sent.'}})
@@ -1716,7 +1717,7 @@ class Worker:
         generation = self.runtime.generation or {}
         identity = generation.get('initial_input_id')
         binding = self.context_bindings.get(identity, {})
-        if (binding.get('operation') != 'send'
+        if (binding.get('operation') not in {'send', 'message.edit'}
                 or binding.get('localStopRevision') != self.stop_revision):
             return None
         return {'inputId': identity, 'selectionRevision': binding.get('selectionRevision'),
@@ -1977,9 +1978,34 @@ class Worker:
                         raise ValueError('Finish pending interactions before editing history.')
                     from amplifier_web.history_revision import rewind
                     from amplifier_web.message_interactions import prepare_input
+                    binding = self.context_bindings.get(arguments['operationId'], {})
+                    selection = copy.deepcopy(getattr(self.controls, 'selection', None))
+                    connection = getattr(self.controls, 'selection_binding', None)
+                    transition_edit = (arguments.get('inputOrigin') in {'ui', 'user'}
+                        and selection and connection and binding.get('selectionRevision'))
+                    def current_edit():
+                        if (binding.get('localStopRevision') != self.stop_revision
+                                or self.runtime.closed or self.runtime.stop_requested
+                                or self.shutdown.is_set() or self.ownership.yielding):
+                            raise ValueError('This edit was stopped before its new response. Nothing was sent.')
+                        if (getattr(self.controls, 'selection', None) != selection
+                                or getattr(self.controls, 'selection_binding', None) != connection
+                                or getattr(self.controls, 'selection_revision', None) != binding.get('selectionRevision')):
+                            raise ValueError('The selected model or connection changed during this edit. Nothing was sent.')
+                        if transition_edit:
+                            from amplifier_web.provider_catalog import require_mounted_binding
+                            require_mounted_binding(self.session.coordinator, selection['instance'], connection)
+                    current_edit()
                     text = await prepare_input(self.session.coordinator, arguments['text'], arguments.get('reply_context'), max_chars=self.runtime.max_input_chars)
+                    current_edit()
                     result = await rewind(self.controls, arguments)
                     publish({'type': 'history.revised', **result})
+                    current_edit()
+                    # Only the committed, host-authorized human edit is a new
+                    # foreground input. Reading/replaying an edit receipt and
+                    # arbitrary user-shaped controls never receive this mark.
+                    if transition_edit:
+                        binding['operation'] = 'message.edit'
                     from amplifier_module_loop_live.runtime import Input
                     await self.runtime.submit(Input('user', text, id=arguments['operationId'],
                         attachments=tuple(arguments.get('attachments', [])), activation=self.activation))
