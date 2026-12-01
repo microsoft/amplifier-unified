@@ -91,6 +91,7 @@ on:
       - tests/test_windows_bootstrap_native.py
       - tests/test_windows_bootstrap_prototype.py
       - tests/test_windows_consumer.py
+      - tests/test_windows_consumer_adoption.py
       - tests/test_windows_consumer_upgrade.py
       - tests/test_windows_retained_worker_qualification.py
       - tests/test_windows_packaged_host.py
@@ -190,6 +191,7 @@ jobs:
           tests/test_windows_bootstrap_native.py
           tests/test_windows_bootstrap_prototype.py
           tests/test_windows_consumer.py
+          tests/test_windows_consumer_adoption.py
           tests/test_windows_consumer_upgrade.py
           tests/test_windows_retained_worker_qualification.py
           tests/test_windows_packaged_host.py
@@ -210,6 +212,15 @@ jobs:
           CASES = ["tests/test_windows_installation.py::test_captured_cli_children_never_need_a_windows_console"]
 
           windows = sys.platform == "win32"
+          if windows:
+              # Portable migration cases replace Scheduler/private I/O. These
+              # eight cases instead exercise the real SQLite and NTFS owners.
+              CASES.extend("tests/test_windows_consumer_adoption.py::" + name for name in (
+                  "test_native_live_database_snapshot_reads_without_stopping_writer",
+                  "test_native_database_pins_prevent_replacement_and_release_after_close",
+                  "test_native_database_refuses_unsafe_named_file_without_mutation",
+                  "test_native_database_refuses_junction_home",
+                  "test_native_database_connection_failure_releases_named_file_pins"))
           # What the Windows job leaves out, each with its reason. Linux runs it.
           # These files ran on a Windows runner for the first time with this
           # workflow. The reasons say what the failed cases and the code show;
@@ -230,6 +241,8 @@ jobs:
                   "portable transaction fixture replaces the Windows private-file transport; native packaged acceptance owns actual Windows writes",
               "tests/test_windows_consumer_upgrade.py":
                   "portable legacy transaction fixture uses POSIX paths and replaces Scheduler/private-file transport; native legacy acceptance is separate",
+              "tests/test_windows_consumer_adoption.py":
+                  "portable migration cases replace Scheduler/private-file transport; the real native database cases are selected individually above",
               "tests/test_updates_cache.py::test_real_edits_and_unproven_links_stay_protected[bytecode-mode]": NO_FILE_MODE,
               "tests/test_updates_cache.py::test_real_edits_and_unproven_links_stay_protected[link-mode]": NO_FILE_MODE,
               "tests/test_updates_cache.py::test_unproven_wiki_versions_stay_protected[version-mode]": NO_FILE_MODE,
@@ -265,6 +278,7 @@ jobs:
               "Native Windows TLS listener-confusion controls": not windows,
               "native prototype PowerShell model pending": not windows,
               "Requires Windows TokenUser/NTFS/private DACL": not windows,
+              "Real Windows SQLite sharing and private-file authority": not windows,
               # These cases need what Windows does not have.
               "could not import 'pwd': No module named 'pwd'": windows,
               "getifaddrs enumeration is qualified only on Linux/macOS": windows,

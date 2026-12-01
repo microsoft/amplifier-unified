@@ -1,9 +1,12 @@
 """Task-owned native migration keeps original data and fences newer intent."""
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
 import json
+import os
+import sqlite3
+import subprocess
 from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
@@ -15,6 +18,155 @@ from amplifier_web import windows_service as service, application_generations as
 from amplifier_web import app_worker_qualification, consumer_updates, reset, deployment, tls
 from tests.test_windows_consumer_upgrade import old_installation, unchanged
 from tests.test_windows_packaged_host import payload as make_payload
+
+
+@pytest.fixture
+def native_database_home(tmp_path):
+    if os.name != 'nt':
+        pytest.skip('Real Windows SQLite sharing and private-file authority')
+    from amplifier_web.windows_files import directory
+    from tests.fixtures.manual_app_handoff_native import token_user_default_owner
+    # Hosted administrators otherwise create SQLite files owned by the group.
+    # Use the person's ordinary TokenUser ownership for these new fixtures only.
+    with token_user_default_owner():
+        home = tmp_path.resolve() / 'owned-data'
+        with directory(home, owned_root=home, create=True):
+            pass
+        yield home
+
+
+def test_native_live_database_snapshot_reads_without_stopping_writer(native_database_home):
+    """Actual writable WAL handles must coexist with the migration read.
+
+    SQLite owns transaction consistency; file pins own identity, not a promise
+    that a running host has stopped writing. The old private byte reader fails
+    at _Database construction with WinError 32 while this writer is still open.
+    """
+    home = native_database_home
+    database = home / 'app.sqlite3'
+    with closing(sqlite3.connect(database, isolation_level=None)) as writer:
+        assert writer.execute('PRAGMA journal_mode=WAL').fetchone() == ('wal',)
+        writer.execute('CREATE TABLE saved_intent (id INTEGER PRIMARY KEY, revision INTEGER)')
+        writer.execute('INSERT INTO saved_intent VALUES (1, 7)')
+        assert all((home / name).is_file() for name in ('app.sqlite3', 'app.sqlite3-wal', 'app.sqlite3-shm'))
+        with closing(adoption._Database(home)) as reader:
+            assert reader.execute('SELECT revision FROM saved_intent').fetchone() == (7,)
+            writer.execute('UPDATE saved_intent SET revision=8 WHERE id=1')
+            assert writer.execute('SELECT revision FROM saved_intent').fetchone() == (8,)
+            assert reader.execute('SELECT revision FROM saved_intent').fetchone() == (7,)
+            with pytest.raises(sqlite3.OperationalError, match='readonly'):
+                reader.execute('UPDATE saved_intent SET revision=9 WHERE id=1')
+        with closing(adoption._Database(home)) as later:
+            assert later.execute('SELECT revision FROM saved_intent').fetchone() == (8,)
+
+
+def test_native_database_pins_prevent_replacement_and_release_after_close(native_database_home):
+    home = native_database_home
+    database = home / 'app.sqlite3'
+    writer = sqlite3.connect(database, isolation_level=None)
+    try:
+        writer.execute('PRAGMA journal_mode=WAL')
+        writer.execute('CREATE TABLE saved_intent (revision INTEGER)')
+        writer.execute('INSERT INTO saved_intent VALUES (7)')
+        reader = adoption._Database(home)
+        try:
+            assert reader.execute('SELECT revision FROM saved_intent').fetchone() == (7,)
+            writer.close()  # Only the migration reader remains open below.
+            writer = None
+            for name in ('app.sqlite3', 'app.sqlite3-wal', 'app.sqlite3-shm'):
+                path = home / name
+                assert path.is_file(), name
+                replacement = home / (name + '.replacement')
+                replacement.write_bytes(b'not this database')
+                for mutate in (lambda: path.rename(home / (name + '.moved')),
+                               path.unlink, lambda: os.replace(replacement, path)):
+                    with pytest.raises(OSError) as refused:
+                        mutate()
+                    assert refused.value.winerror in {5, 32}
+                assert path.is_file() and not (home / (name + '.moved')).exists()
+                assert replacement.read_bytes() == b'not this database'
+                replacement.unlink()
+            assert reader.execute('SELECT revision FROM saved_intent').fetchone() == (7,)
+        finally:
+            reader.close()
+        for name in ('app.sqlite3', 'app.sqlite3-wal', 'app.sqlite3-shm'):
+            path = home / name
+            if path.exists():
+                moved = home / (name + '.moved')
+                path.rename(moved)
+                moved.rename(path)
+        with closing(sqlite3.connect(database)) as after:
+            assert after.execute('SELECT revision FROM saved_intent').fetchone() == (7,)
+    finally:
+        if writer is not None:
+            writer.close()
+
+
+@pytest.mark.parametrize('unsafe', ['missing', 'directory', 'hardlink', 'public-read'])
+def test_native_database_refuses_unsafe_named_file_without_mutation(native_database_home, unsafe):
+    home = native_database_home
+    path = home / 'app.sqlite3'
+    if unsafe == 'missing':
+        with pytest.raises(FileNotFoundError):
+            adoption._Database(home)
+        assert not path.exists()
+        return
+    if unsafe == 'directory':
+        path.mkdir()
+        with pytest.raises((OSError, ValueError)):
+            adoption._Database(home)
+        assert path.is_dir() and list(path.iterdir()) == []
+        return
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute('CREATE TABLE saved_intent (revision INTEGER)')
+        writer.execute('INSERT INTO saved_intent VALUES (7)')
+        writer.commit()
+    before = path.read_bytes()
+    if unsafe == 'hardlink':
+        os.link(path, home / 'alias.sqlite3')
+    else:
+        result = subprocess.run(['icacls', str(path), '/grant', '*S-1-1-0:R'],
+                                capture_output=True, timeout=10)
+        assert result.returncode == 0, result.stderr.decode(errors='replace')
+    with pytest.raises(PermissionError):
+        adoption._Database(home)
+    assert path.read_bytes() == before
+    assert not (home / 'app.sqlite3-wal').exists() and not (home / 'app.sqlite3-shm').exists()
+
+
+def test_native_database_refuses_junction_home(native_database_home):
+    home = native_database_home
+    path = home / 'app.sqlite3'
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute('CREATE TABLE saved_intent (revision INTEGER)')
+    before = path.read_bytes()
+    alias = home.parent / 'redirected-data'
+    result = subprocess.run(['cmd', '/d', '/c', 'mklink', '/J', str(alias), str(home)],
+                            capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stderr.decode(errors='replace')
+    try:
+        with pytest.raises((OSError, ValueError)):
+            adoption._Database(alias)
+        assert path.read_bytes() == before
+    finally:
+        alias.rmdir()  # Remove this test's junction only, never its target.
+
+
+def test_native_database_connection_failure_releases_named_file_pins(native_database_home, monkeypatch):
+    home = native_database_home
+    path = home / 'app.sqlite3'
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute('CREATE TABLE saved_intent (revision INTEGER)')
+    before = path.read_bytes()
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError('injected read-only connection failure')
+    monkeypatch.setattr(adoption.sqlite3, 'connect', fail)
+    with pytest.raises(sqlite3.OperationalError, match='injected'):
+        adoption._Database(home)
+    moved = home / 'released.sqlite3'
+    path.rename(moved)
+    assert moved.read_bytes() == before
+    assert not path.exists()
 
 
 @pytest.fixture

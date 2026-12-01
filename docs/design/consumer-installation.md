@@ -28,6 +28,27 @@ roots, changed launchers and unavailable service managers remain visible refusal
 Neither a plausible folder name nor an executable found on Setup's PATH proves
 ownership. Discovery alone never claims a healthy server or starts one.
 
+For a recognized Linux script installation, an account-owned `~/.amplifier`
+folder writable by another account is a recoverable permission choice, not an
+ownership failure. Discovery remains read-only and binds the folder's device,
+inode, owner, group and mode to its opaque selection. Setup offers **Make this
+Amplifier folder private and continue**, naming the folder and preserving its
+contents and ownership. Noninteractive use requires both `--adopt-existing` and
+`--make-shared-private`; the public prepare request carries `makeSharedPrivate:
+true`. Ordinary adoption consent alone never authorizes a permission change.
+
+The existing setup journal records that intent before one descriptor-bound
+`0700` mode change. A no-follow traversal validates the unchanged account-owned
+folder and its enclosing directories, then repeats the canonical service,
+launcher and app selection immediately before and after the change. This narrow
+recovery supports ordinary local Linux filesystems only and refuses additional
+ACLs, foreign/ambiguous ownership, special permission bits and writable enclosing
+paths (apart from root-owned sticky traversal). It never walks contents, changes
+ownership, edits an ACL, stops a service or rewrites files. macOS and Windows keep
+their existing rules. Unconfirmed effects remain unknown in the same operation;
+observation never repeats the change or restores broader permissions. Normal
+strict preparation and adoption follow only a confirmed permission change.
+
 For a recognized script installation, software goes into a separate private
 folder. The existing app, shared configuration, session-ownership and workspace
 roots remain in place. Saved chats, native identities, credentials, TLS/sign-in
@@ -79,6 +100,12 @@ Native Windows Setup performs this pause only after the person accepts Install
 for a recognized script installation. It uses the original Task Scheduler XML
 and private runner identity with the existing normal stop owner, then repeats
 discovery and acquires the stopped host's normal repair and ownership locks.
+Its initial database snapshot runs while that host is still writing: dedicated
+metadata handles retain the privately checked SQLite, WAL and shared-memory
+files without denying those writes, while refusing file or ancestor replacement.
+A read-only SQLite transaction owns the consistent view of saved work. The
+generic private-file byte reader keeps its stricter sharing rule; the installer
+does not copy the history database or stop the host to make discovery succeed.
 These checks are not an atomic idle fence: work or intent that changes during
 shutdown refuses replacement. An early phase in the existing
 `consumer-adoption-operation.json` records the stop before its effect. Setup

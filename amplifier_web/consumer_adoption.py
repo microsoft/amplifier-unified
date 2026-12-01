@@ -36,8 +36,10 @@ class PauseRefused(ValueError):
 def _directory(value):
     path = setup._root(value)
     info = path.stat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         raise ValueError("Existing installation folders must belong to this account.")
+    if info.st_mode & 0o022:
+        raise ValueError(f"The folder {path} allows other accounts to make changes. Setup kept its permissions and files.")
     return path
 
 
