@@ -827,7 +827,11 @@ boundaries when a change affects them.
 GitHub's required **Fast release checks** runs on every PR in one runner allocation.
 It shares checkout and tool/dependency preparation, then runs Python and frontend
 tests concurrently through `integration_checks.py fast-check`. Either lane failing
-fails the required check. Both lanes must settle before the asset build rewrites
+fails the required check. Each lane has its own output pipe, drained in bounded
+chunks by the parent: Node's nonblocking pipe mode must not affect Python's
+output. A lane's exit ends its output after the queued bytes are drained;
+background descendants cannot keep the required check waiting for pipe closure.
+Both lanes must settle before the asset build rewrites
 the shared static output. Successful frontend output may be retained for diagnosis
 when Python fails, but cannot qualify publication. There is no separately queued
 summary job. Only superseded runs of the same PR are cancelled; manual runs remain
@@ -981,9 +985,15 @@ plan/runner hashes and build-metadata digest are retained with the run/attempt.
 These are observations for that exact source, not reusable release receipts.
 Fixtures must continue owning their synthetic state and cleaning resources;
 runner process cleanup does not authorize access to real/shared installations.
-Each scenario records existing PID/start-time pairs before launch. Unchanged
-pre-existing processes are outside its inherited-token ownership; unreadable
-new or reused identities still stop cleanup rather than being assumed unrelated.
+Each scenario records existing PID/start-time pairs and starts in a new process
+session. Unchanged pre-existing processes are outside its inherited-token
+ownership. An unreadable process is also outside that ownership only when fresh
+identity checks prove it remains in a session led by a still-live, exact
+prelaunch process; a scenario's descendants cannot join that session. A transient
+environment-read denial may be observed again for the same PID, birth and account
+within the existing cleanup deadline. Only ordinary ownership or exit evidence
+settles it; persistent denial or a changed identity still stops cleanup. Neither
+permission denial nor elapsed time proves that a process is safe to ignore.
 
 Identical source-mode browser journeys have one background owner: extended
 browser checks runs interim replies, draft reload, draft switch, activity feedback

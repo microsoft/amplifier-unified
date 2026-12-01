@@ -131,6 +131,31 @@ def observe_payload_refresh(owner, evidence, fixture):
         owner._refresh_payload = original
 
 
+def candidate_health(root, evidence, fixture):
+    """Retain immediate readiness before the installed owner's bounded wait."""
+    observations = []
+    command = root / 'bin/amplifier-unified.exe'
+    for kind, options in (('immediate', []), ('bounded-wait', ['--wait', '60'])):
+        row = {'kind': kind}
+        observations.append(row)
+        started = time.monotonic()
+        try:
+            value = json.loads(fixture.call([command, 'service', 'status', *options, '--json'], cwd=root))
+            row['result'] = value
+            assert all(value.get(key) is True for key in ('ok', 'processVerified', 'responding')), value
+            return value
+        except RuntimeError as error:
+            row['error'] = str(error)[:4000]
+            if kind == 'bounded-wait':
+                raise
+        finally:
+            row['seconds'] = time.monotonic() - started
+            try:
+                fixture.save(evidence / 'candidate-health-observations.json', observations)
+            except Exception:
+                pass  # Observation storage cannot replace the real health result.
+
+
 async def stage(root, candidate, group, evidence, fixture):
     from amplifier_web import application_generations as generations, consumer_updates
     from amplifier_web import windows_consumer as consumer, windows_consumer_payload as native, windows_service
@@ -166,8 +191,7 @@ async def stage(root, candidate, group, evidence, fixture):
     selected = generations.promote(home, qualified, root / 'host/python')
     generations.verify_candidate(selected)
     fixture.call([command, 'service', 'start'], cwd=root)
-    observed = json.loads(fixture.call([command, 'service', 'status', '--json'], cwd=root))
-    assert all(observed.get(key) is True for key in ('ok', 'processVerified', 'responding'))
+    observed = candidate_health(root, evidence, fixture)
     assert windows_service.task_state(home)['instances'] == 1
     result = {'stage': 'candidate-active', 'baseline': baseline, 'candidate': candidate,
               'generation': generation, 'python': str(generations.executable(selected)),
