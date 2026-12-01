@@ -335,7 +335,55 @@ def verify_downloads(destination, version):
     return report
 
 
-def build_report(results, repository, run_id, publication_id, scope='broad'):
+def nightly_verdicts(directory, revision):
+    """Read only small verdicts of this run's selected release, latest attempt per part."""
+    expected = [('readiness', None), *[('browser', f'{n}/4') for n in range(1, 5)],
+                *[('python', f'{n}/6') for n in range(1, 7)]]
+    selected = {}
+    pattern = re.compile(r'nightly-verdict-(readiness|browser|python)(?:-(\d+))?-'
+                         + re.escape(revision) + r'-(\d+)')
+    for path in Path(directory).glob('*/verdict.json'):
+        match = pattern.fullmatch(path.parent.name)
+        if not match:
+            continue
+        lane, part, attempt = match.groups()
+        key = (lane, None if part is None else f'{part}/{4 if lane == "browser" else 6}')
+        if key in expected and int(attempt) > selected.get(key, (0, None))[0]:
+            selected[key] = int(attempt), path
+    rows = []
+    for lane, part in expected:
+        try:
+            _, path = selected[(lane, part)]
+            if path.stat().st_size > 1024 * 1024:
+                raise ValueError('verdict exceeds one MiB')
+            row = json.loads(path.read_text())
+            if (row['schemaVersion'] != 1 or row['lane'] != lane or row['part'] != part
+                    or type(row['complete']) is not bool
+                    or not isinstance(row['problems'], list)
+                    or not isinstance(row['recovered'], list)
+                    or not isinstance(row['changedOnSecondRun'], dict)
+                    or not isinstance(row['failedAsNamed'], list) or not isinstance(row['unstable'], dict)
+                    or not all(isinstance(pair, list) and len(pair) == 2
+                               and all(isinstance(value, str) for value in pair) for pair in row['problems'])
+                    or not all(isinstance(name, str) for name in row['recovered'])
+                    or not all(isinstance(name, str) and isinstance(pair, list) and len(pair) == 2
+                               and all(isinstance(value, str) for value in pair)
+                               for name, pair in row['changedOnSecondRun'].items())):
+                raise ValueError('verdict identity or result fields do not match')
+            # Older checked-out releases already retain these original pairs.
+            # A red job or verdict remains red regardless of this diagnosis.
+            row['newlyUnstable'] = [name for name, pair in row['changedOnSecondRun'].items()
+                                    if pair == ['failed', 'passed']
+                                    and name not in row['failedAsNamed'] and name not in row['unstable']]
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            row = {'lane': lane, 'part': part, 'complete': False,
+                   'problems': [['verdict', f'Missing or unusable item detail ({type(exc).__name__})']],
+                   'newlyUnstable': [], 'recovered': []}
+        rows.append(row)
+    return rows
+
+
+def build_report(results, repository, run_id, publication_id, scope='broad', verdicts=None):
     if scope not in {'smoke', 'broad'}:
         raise ValueError('Unknown verification scope')
     expected = SMOKE_CHECKS if scope == 'smoke' else CHECKS
@@ -364,36 +412,62 @@ def build_report(results, repository, run_id, publication_id, scope='broad'):
     publication = (f'[Publication run](https://github.com/{repository}/actions/runs/{publication_id}{attempt})'
                    if publication_id else 'Publication run: unverified (resolution failed)')
     failed = [name for name in expected if results.get(name, {}).get('result') != 'success']
+    unstable, recovered, details = [], [], []
+    for row in verdicts or []:
+        if scope != 'broad' or row['lane'] not in expected:
+            continue
+        lane = row['lane']
+        label = lane + (' ' + row['part'] if row['part'] else '')
+        if (not row['complete'] or row['problems']) and lane not in failed:
+            failed.append(lane)
+        for name, problem in row['problems']:
+            details.append(f'- {label} / `{name}`: {problem}')
+        for name in row['newlyUnstable']:
+            unstable.append(f'{lane} / {name}')
+            details.append(f'- {label} / `{name}`: **unstable — failed, then passed**. Both original results remain evidence.')
+        for name in row['recovered']:
+            recovered.append(f'{lane} / {name}')
+            details.append(f'- {label} / `{name}`: recovered; review and remove its stale known-failure entry.')
+    outcome = 'failed' if failed else 'unstable' if unstable else 'passed'
+    unstable_lanes = {name.split(' / ', 1)[0] for name in unstable}
     marker = f'<!-- amplifier-post-release{"-smoke" if scope == "smoke" else ""}:{tag} -->'
     title = f'{"Release smoke" if scope == "smoke" else "Post-release verification"}: {tag}'
     body = '\n'.join([
-        marker, f'{"Release smoke" if scope == "smoke" else "Broad verification"} **{"failed" if failed else "passed"}** for `{tag}`.',
+        marker, f'{"Release smoke" if scope == "smoke" else "Broad verification"} **{outcome}** for `{tag}`.',
         f'Release tag: `{outputs["tag"]}`.' if outputs.get('tag') else 'Release tag: unresolved.',
         f'Published revision: `{revision}`.', '',
         f'[Verification run](https://github.com/{repository}/actions/runs/{run_id}) · {publication}', '',
-        *[f'- {name}: {results.get(name, {}).get("result", "missing")}' for name in expected], '',
+        *[f'- {name}: ' + ('unstable (job completed)' if name in unstable_lanes
+                           and results.get(name, {}).get('result') == 'success'
+                           else str(results.get(name, {}).get('result', 'missing'))) for name in expected], '',
         ('Broad suites were not run in this smoke check; their failures remain separately tracked.'
          if scope == 'smoke' else 'Full configured broad coverage was requested.'), '',
+        *(['### Item outcomes', '', *details, '',
+           'Original logs and first/second result artifacts are retained in the verification run linked above.', '']
+          if details else []),
         'These checks run after publication. This report does not withdraw the release, '
         'move a tag, replace assets, or change installed applications.',
     ])
-    return {'failed': failed, 'marker': marker, 'title': title, 'body': body}
+    return {'failed': failed, 'unstable': unstable, 'recovered': recovered, 'outcome': outcome,
+            'marker': marker, 'title': title, 'body': body}
 
 
 def track_report(repository, report):
     if report.get('outcome') == 'not-published':
         return
     # Read all pages so reruns update the existing per-release issue, including
-    # a previously closed issue. No issue is created for an all-green release.
+    # a previously closed issue. Instability remains open without being a failed
+    # lane; recovered-only debt is visible but creates no new issue.
+    needs_attention = bool(report['failed'] or report.get('unstable'))
     pages = gh('api', '--paginate', '--slurp', f'repos/{repository}/issues?state=all&per_page=100')
     issue = next((row for page in pages for row in page
                   if 'pull_request' not in row and report['marker'] in (row.get('body') or '')), None)
     if issue:
         gh('api', '--method', 'PATCH', f'repos/{repository}/issues/{issue["number"]}', payload={
-            'body': report['body'], 'state': 'open' if report['failed'] else 'closed',
-            'state_reason': 'reopened' if report['failed'] else 'completed',
+            'body': report['body'], 'state': 'open' if needs_attention else 'closed',
+            'state_reason': 'reopened' if needs_attention else 'completed',
         })
-    elif report['failed']:
+    elif needs_attention:
         gh('api', '--method', 'POST', f'repos/{repository}/issues', payload={
             'title': report['title'], 'body': report['body'],
         })
@@ -413,6 +487,8 @@ def main():
     report = commands.add_parser('report')
     report.add_argument('--summary-only', action='store_true',
                         help='Write the run summary without issue-write API calls')
+    report.add_argument('--verdict-directory', type=Path,
+                        help='Downloaded small nightly verdict artifacts from this verification run')
     args = parser.parse_args()
     if args.command == 'status':
         print(json.dumps(run_status(args.run_id, args.attempt), indent=2))
@@ -453,9 +529,12 @@ def main():
                         '--dir', str(args.destination)], check=True)
         verify_downloads(args.destination, version)
     else:
-        report = build_report(json.loads(os.environ['RELEASE_RESULTS']), repository,
+        results = json.loads(os.environ['RELEASE_RESULTS'])
+        verdicts = (nightly_verdicts(args.verdict_directory, results.get('resolve', {}).get('outputs', {}).get('revision', ''))
+                    if args.verdict_directory and os.environ.get('VERIFICATION_SCOPE', 'broad') == 'broad' else None)
+        report = build_report(results, repository,
                               os.environ['GITHUB_RUN_ID'], os.environ['RELEASE_RUN_ID'],
-                              os.environ.get('VERIFICATION_SCOPE', 'broad'))
+                              os.environ.get('VERIFICATION_SCOPE', 'broad'), verdicts)
         with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as stream:
             stream.write(report['body'] + '\n')
         if not args.summary_only:

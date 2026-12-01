@@ -718,12 +718,16 @@ def test_workflow_keeps_independent_artifacts_and_one_full_python_owner():
     steps = browser['jobs']['browser']['steps']
     assert any('browser_check_runner.py' in step.get('run', '') for step in steps)
     uploads = [step for step in steps if step.get('uses') == 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02']
-    assert len(uploads) == 3
+    assert len(uploads) == 4
     by_name = {step['with']['name']: step for step in uploads}
     diagnostics_name = 'extended-browser-evidence-${{ matrix.part }}-${{ github.run_attempt }}'
     static_name = 'browser-static-${{ steps.build-source.outputs.revision }}-${{ github.run_attempt }}'
     captured_name = 'captured-frontend-build-${{ github.sha }}-${{ github.run_attempt }}'
-    assert set(by_name) == {diagnostics_name, static_name, captured_name}
+    verdict_name = 'nightly-verdict-browser-${{ matrix.part }}-${{ inputs.revision || github.sha }}-${{ github.run_attempt }}'
+    assert set(by_name) == {diagnostics_name, static_name, captured_name, verdict_name}
+    assert by_name[verdict_name]['if'] == 'always()'
+    assert by_name[verdict_name]['with'] == {
+        'name': verdict_name, 'path': 'output/browser-checks/verdict.json', 'if-no-files-found': 'ignore'}
     assert by_name[captured_name]['if'] == "${{ inputs.captured_message_delivery && steps.frontend-build.outcome == 'success' }}"
     assert by_name[captured_name]['with']['path'] == '${{ runner.temp }}/captured-frontend-build/'
     assert by_name[captured_name]['with']['if-no-files-found'] == 'error'
@@ -741,7 +745,7 @@ def test_workflow_keeps_independent_artifacts_and_one_full_python_owner():
     }
     assert set(diagnostics['with']['path'].splitlines()).isdisjoint({static['with']['path']})
     # Never replace failed-run diagnostics with a successful-build-only upload.
-    # Exact names, count and paths also reject additional or overlapping uploads.
+    # Exact names, count and paths allow the small verdict without another full archive.
     build = next(step for step in steps if step.get('id') == 'frontend-build')
     assert 'if test -f tests/web/package.json; then' in build['run']
     assert current_layout_commands(build['run']).strip() == 'python scripts/web_client_build.py build'

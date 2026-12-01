@@ -382,7 +382,7 @@ def test_broad_checks_are_nightly_or_explicit_and_keep_distinct_package_boundari
     assert setup_uv['if'] == install['if']
     assert 'installed-package' not in post['jobs']
     assert release['jobs']['prepare']['steps'][-1]['with']['name'] == 'host-source-resolution'
-    assert post['jobs']['report']['permissions'] == {'contents': 'read', 'issues': 'write'}
+    assert post['jobs']['report']['permissions'] == {'contents': 'read', 'issues': 'write', 'actions': 'read'}
     assert 'always()' in post['jobs']['report']['if']
     assert set(post['jobs']['report']['needs']) == {'resolve', 'readiness', 'python', 'browser', 'integrations'}
     frontend = '\n'.join(step.get('run', '') for step in release['jobs']['prepare']['steps'])
@@ -398,7 +398,7 @@ def test_broad_checks_are_nightly_or_explicit_and_keep_distinct_package_boundari
     assert 'git diff --exit-code -- amplifier_web/static' in frontend
 
 
-def test_post_release_python_caller_covers_callee_permissions_without_widening_other_jobs():
+def test_post_release_call_and_artifact_readers_keep_explicit_permissions():
     workflows = ROOT / '.github/workflows'
     post = yaml.load((workflows / 'post-release.yml').read_text(), Loader=yaml.BaseLoader)
     python = yaml.load((workflows / 'python-checks.yml').read_text(), Loader=yaml.BaseLoader)
@@ -406,7 +406,7 @@ def test_post_release_python_caller_covers_callee_permissions_without_widening_o
     assert {name: job['permissions'] for name, job in post['jobs'].items() if 'permissions' in job} == {
         'resolve': {'contents': 'read', 'actions': 'read'},
         'python': {'contents': 'read', 'actions': 'read'},
-        'report': {'contents': 'read', 'issues': 'write'}}
+        'report': {'contents': 'read', 'issues': 'write', 'actions': 'read'}}
     caller = post['jobs']['python']
     assert caller['uses'] == './.github/workflows/python-checks.yml'
     assert caller['with'] == {'revision': '${{ needs.resolve.outputs.revision }}'}
@@ -449,7 +449,8 @@ def test_post_release_manual_guard_and_report_share_verified_identity():
         "${{ (github.event_name == 'schedule' || inputs.broad) && 'broad' || 'smoke' }}")
     assert report['steps'][-1]['env']['RELEASE_RUN_ID'] == '${{ needs.resolve.outputs.publication_run_id }}'
     assert report['steps'][-1]['env']['RELEASE_RESULTS'] == '${{ toJSON(needs) }}'
-    assert report['steps'][-1]['run'] == 'python scripts/post_release_checks.py report'
+    assert report['steps'][-1]['run'] == (
+        'python scripts/post_release_checks.py report --verdict-directory "$RUNNER_TEMP/nightly-verdicts"')
     for job in post['jobs'].values():
         for step in job.get('steps', []):
             assert '${{' not in step.get('run', '')
@@ -868,7 +869,9 @@ def test_full_python_suite_is_post_release_or_manual_but_fast_proofs_remain():
     assert "'--junitxml=output/python-checks/junit.pending.xml']" in runner
     assert 'tee ' not in complete['run']
     assert '--maxfail' not in complete['run'] and ' tests/' not in complete['run']
-    upload = next(step for step in python['steps'] if step.get('uses') == 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02')
+    upload = next(step for step in python['steps']
+                  if step.get('name') == 'Retain complete and partial Python results')
+    assert upload['uses'] == 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02'
     assert upload['if'] == 'always()'
     assert upload['with']['path'].splitlines() == ['output/python-checks/', '!output/python-checks/junit.pending.xml']
     for filename in ('release.yml', 'work-workflows.yml'):
@@ -901,7 +904,9 @@ def test_full_python_evidence_budget_precedes_setup_and_always_finalizes_before_
     setup = next(i for i, row in enumerate(steps) if row.get('uses', '').startswith('actions/setup-python@'))
     execute = next(i for i, row in enumerate(steps) if row.get('name') == 'Run the complete Python suite')
     finalize = next(i for i, row in enumerate(steps) if row.get('name') == 'Finalize available full Python evidence without replay')
-    upload = next(i for i, row in enumerate(steps) if row.get('uses', '').startswith('actions/upload-artifact@'))
+    upload = next(i for i, row in enumerate(steps)
+                  if row.get('name') == 'Retain complete and partial Python results')
+    assert steps[upload]['uses'].startswith('actions/upload-artifact@')
     assert initialize < setup < execute < finalize < upload
     assert '--initialize' in steps[initialize]['run']
     assert steps[finalize]['if'] == "${{ always() && env.CHECK_SUITE == 'full' }}"
