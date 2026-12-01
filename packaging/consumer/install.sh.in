@@ -1,0 +1,73 @@
+#!/bin/sh
+# New release template. The existing raw scripts/install.sh stays usable until
+# this bootstrap is published and its public entry can select real pins.
+# The shared zipapp owns channels, installation, migration and repair.
+set -eu
+umask 077
+case "${1:-}" in
+  --help|-h)
+    echo 'Amplifier setup: [--channel recommended|preview|experimental] [--repair] [--destination FOLDER] [--adopt-existing] [--no-open] [--no-start]'
+    echo 'Existing installations keep their channel when --channel is omitted.'
+    exit 0 ;;
+esac
+if [ "$(id -u)" = 0 ]; then
+  echo 'Run Amplifier setup as your regular account, without sudo.' >&2
+  exit 1
+fi
+bootstrap_url=@BOOTSTRAP_URL@
+bootstrap_sha256=@BOOTSTRAP_SHA256@
+case "$bootstrap_url" in @*)
+  echo 'Use the published Amplifier setup script. This source template has no release selected.' >&2
+  exit 1 ;;
+esac
+case "$(uname -s)" in Linux) system=linux ;; Darwin) system=darwin ;; *)
+  echo 'Use the Windows setup download, or run this script inside Ubuntu in WSL.' >&2; exit 1 ;;
+esac
+case "$(uname -m)" in aarch64|arm64) architecture=aarch64 ;; x86_64|amd64) architecture=x86_64 ;; *)
+  echo 'This computer architecture is not supported by this setup script.' >&2; exit 1 ;;
+esac
+for utility in curl tar mktemp; do
+  command -v "$utility" >/dev/null 2>&1 || {
+    echo "Amplifier setup needs the standard $utility utility." >&2; exit 1;
+  }
+done
+if command -v sha256sum >/dev/null 2>&1; then
+  checksum() { sha256sum "$1" | cut -d ' ' -f 1; }
+elif command -v shasum >/dev/null 2>&1; then
+  checksum() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+else
+  echo 'Amplifier setup needs sha256sum or shasum to check its download.' >&2; exit 1
+fi
+download() {
+  # Ignore personal curl configuration; HTTPS, normal proxy/CA trust, no tokens.
+  curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --location \
+    --silent --show-error --url "$1" --output "$2"
+  if [ "$(checksum "$2")" != "$3" ]; then
+    echo 'The Amplifier setup download did not match its checksum.' >&2; exit 1
+  fi
+}
+setup_work="$(mktemp -d "${TMPDIR:-/tmp}/amplifier-setup.XXXXXXXX")"
+trap 'rm -rf -- "$setup_work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' HUP TERM
+download "$bootstrap_url" "$setup_work/bootstrap.pyz" "$bootstrap_sha256"
+setup_python=
+for executable in python3.13 python3; do
+  if command -v "$executable" >/dev/null 2>&1 && "$executable" -I -B -c \
+      'import sys; raise SystemExit(0 if sys.version_info >= (3, 13) else 1)' 2>/dev/null; then
+    setup_python="$(command -v "$executable")"
+    break
+  fi
+done
+if [ -z "$setup_python" ]; then
+  case "$system-$architecture" in
+  # @PYTHON_TARGETS@
+  *) echo 'This setup script has no Python download for this computer.' >&2; exit 1 ;;
+  esac
+  download "$python_url" "$setup_work/python.tar.gz" "$python_sha256"
+  # This exact distributor archive is pinned at build time, not selected by
+  # an installed app, a package index or a mutable remote script.
+  tar -xzf "$setup_work/python.tar.gz" -C "$setup_work"
+  setup_python="$setup_work/$python_executable"
+fi
+"$setup_python" -I -B "$setup_work/bootstrap.pyz" "$@"

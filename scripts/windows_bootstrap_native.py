@@ -105,11 +105,9 @@ def packaged_plan(value):
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def sources(script_dir: Path, *, consumer=None, command=None) -> dict[str, bytes]:
+def helper_inputs(script_dir: Path) -> dict:
+    """Read the existing exact helper pins for both maintained producers."""
     installer = (script_dir / "install.ps1").read_text(encoding="utf-8")
-    matches = re.findall(r"Add-Type -TypeDefinition @'\n(.*?)\n'@", installer, re.S)
-    if len(matches) != 1 or "public sealed class InstallStorage" not in matches[0]:
-        raise ValueError("Expected the one canonical bootstrap InstallStorage source.")
     helper = installer.split("function Install-VerifiedHelper", 1)[1].split("$helper = $helpers[$Name]", 1)[0]
     def field(name: str) -> list[str]:
         found = re.findall(rf"^\s*{re.escape(name)} = '([^']+)'$", helper, re.M)
@@ -126,6 +124,18 @@ def sources(script_dir: Path, *, consumer=None, command=None) -> dict[str, bytes
             raise ValueError("Bootstrap helper is not an exact official GitHub asset.")
     if not all(re.fullmatch("[0-9a-f]{64}", value) for value in hashes):
         raise ValueError("Canonical helper digests are malformed.")
+    return {"urls": urls, "hashes": hashes, "versions": versions,
+            "licenses": licenses, "licenseSource": license_source[0]}
+
+
+def sources(script_dir: Path, *, consumer=None, command=None) -> dict[str, bytes]:
+    installer = (script_dir / "install.ps1").read_text(encoding="utf-8")
+    matches = re.findall(r"Add-Type -TypeDefinition @'\n(.*?)\n'@", installer, re.S)
+    if len(matches) != 1 or "public sealed class InstallStorage" not in matches[0]:
+        raise ValueError("Expected the one canonical bootstrap InstallStorage source.")
+    helpers = helper_inputs(script_dir)
+    urls, hashes, versions = helpers["urls"], helpers["hashes"], helpers["versions"]
+    licenses, license_source = helpers["licenses"], [helpers["licenseSource"]]
     spec = importlib.util.spec_from_file_location("capsule_build_identity", script_dir / "windows_bootstrap_capsule.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

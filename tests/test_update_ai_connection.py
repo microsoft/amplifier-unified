@@ -309,7 +309,8 @@ async def manager(tmp_path, monkeypatch):
     monkeypatch.setattr(session_files, 'amplifier_home', lambda: shared)
     manager.save = lambda settings: host_config.write_private(shared / 'settings.yaml', yaml.safe_dump(settings))
 
-    async def application():
+    async def application(*, channel):
+        assert channel == 'recommended'
         return {'id': 'application', 'kind': 'app', 'status': 'current'}
 
     manager.installed = 'a' * 40

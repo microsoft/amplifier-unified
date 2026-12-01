@@ -351,12 +351,22 @@ def application(value, *, dist, work, github, evidence=None):
     proof = github.artifact(UNIFIED, value['application'], workflows=['consumer-host-candidates.yml', 'release.yml'],
                             name='release-distributions', destination=original)
     version = value['version']
-    names = [f'amplifier_unified-{version}-py3-none-any.whl', f'amplifier_unified-{version}.tar.gz', 'SHA256SUMS']
+    payloads = [f'amplifier_unified-{version}-py3-none-any.whl', f'amplifier_unified-{version}.tar.gz']
+    common = f'amplifier-application-{version}.zip'
+    # Historical originals predate the common application. Reuse either exact
+    # inventory without rebuilding their bytes or changing captured wheel origins.
+    if (original / common).exists():
+        payloads.append(common)
+    names = [*payloads, 'SHA256SUMS']
     if sorted(p.name for p in original.iterdir()) != sorted(names):
-        raise ValueError('Expected only the original application wheel, sdist and checksums')
+        raise ValueError('Expected only the original application distributions and checksums')
     sums = (original / 'SHA256SUMS').read_text().splitlines()
-    if sorted(sums) != sorted(f'{sha(original / name)}  {name}' for name in names[:2]):
+    if sorted(sums) != sorted(f'{sha(original / name)}  {name}' for name in payloads):
         raise ValueError('Original application distribution checksums changed')
+    if common in payloads:
+        from amplifier_web.consumer_composition import verify_application
+        verify_application(original / payloads[0], original / common,
+                           version=version, revision=value['source'])
     dist.mkdir(exist_ok=True)
     if list(dist.iterdir()):
         raise ValueError('Original application distributions require an empty destination')
@@ -555,6 +565,9 @@ def verify_delivery(dist, receipt, *, root):
     app = delivery.get('application', {})
     version, source = receipt['version'], receipt['source']
     names = [f'amplifier_unified-{version}-py3-none-any.whl', f'amplifier_unified-{version}.tar.gz']
+    common = f'amplifier-application-{version}.zip'
+    if (dist / common).exists() or common in app.get('distributions', {}):
+        names.append(common)
     if (app.get('repository') != UNIFIED or app.get('source') != source
             or app.get('version') != version or app.get('artifact') != 'release-distributions'
             or any(app.get('distributions', {}).get(name) != sha(dist / name) for name in names)

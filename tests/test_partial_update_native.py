@@ -491,7 +491,8 @@ async def test_settled_fetch_retains_qualified_a_holds_c_and_advances_moving_b(m
                    "no busy-worker handoff", "no public artifact or Windows qualification"],
     })
 
-    async def application_current():
+    async def application_current(*, channel):
+        assert channel == 'recommended'
         return {"id": "application", "label": "Synthetic current host", "status": "current"}
 
     monkeypatch.setattr(app_updates, "check", application_current)

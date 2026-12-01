@@ -22,7 +22,8 @@ async def manager(tmp_path, monkeypatch):
     service.state['settings']['updates'].update(autoCheck=False, autoInstall=True)
     service.state['updates'].update(phase='checked', available=0, lastCheck=time.time(),
                                    sequence={'stage': 'complete', 'install': False})
-    async def application():
+    async def application(*, channel):
+        assert channel == 'recommended'
         return {'id': 'application', 'kind': 'app', 'status': 'current'}
     async def inventory(**kwargs):
         return [{'id': 'fixture', 'kind': 'smart tool', 'updateTier': 'other', 'label': 'Fixture',
@@ -550,6 +551,9 @@ async def test_drain_retention_protects_only_exact_unobserved_owner(manager):
     row={'owner':'current','epoch':'pause-epoch','ready':False}
     service.state['updates']['drain']={'phase':'waiting','workers':{sid:row}}
     assert runtime.retention.protected(sid) and runtime.retention.protected('voice')
+    service.state['updates']['drain']['workers'][sid]['epoch']=None
+    assert not runtime.retention.protected(sid)
+    service.state['updates']['drain']['workers'][sid]['epoch']='pause-epoch'
     runtime.workers[sid]['runtimeOwnerId']='replacement'
     assert not runtime.retention.protected(sid)
     runtime.workers[sid]['runtimeOwnerId']='current'

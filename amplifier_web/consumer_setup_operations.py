@@ -83,12 +83,14 @@ def _finished(saved):
         saved.get("kind") == "consumer" and saved.get("phase") == "failed" and not saved.get("repair"))
 
 
-async def _settled_thread(function, *args, **kwargs):
+async def _settled_thread(function, *args, on_cancel=None, **kwargs):
     """A cancelled maintenance owner waits for its filesystem work to end."""
     task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
+        if on_cancel is not None:
+            on_cancel()
         while not task.done():
             try:
                 await asyncio.shield(task)
@@ -306,13 +308,16 @@ async def prepare(value):
     from . import consumer_adoption as adoption, consumer_setup_discovery as discovery
     from .consumer_setup import request as payload_request
     allowed = {"schemaVersion", "action", "archive", "destination", "delivery", "revision",
-               "version", "target", "selection", "startup", "port", "makeSharedPrivate"}
+               "version", "target", "selection", "startup", "port", "makeSharedPrivate", "releaseChannel"}
     if set(value) - allowed or "selection" not in value:
         raise ValueError("Choose the installation that Setup found before continuing.")
+    if "releaseChannel" in value:
+        from .release_channels import channel
+        channel(value["releaseChannel"])
     if "makeSharedPrivate" in value and type(value["makeSharedPrivate"]) is not bool:
         raise ValueError("The folder privacy choice must be true or false.")
     payload = payload_request({k: v for k, v in value.items()
-                               if k not in {"action", "selection", "makeSharedPrivate"}})
+                               if k not in {"action", "selection", "makeSharedPrivate", "releaseChannel"}})
     root = installation._root(payload["destination"])
     fingerprint = _fingerprint(value)
     if os.path.lexists(root / RECORD):
@@ -341,7 +346,8 @@ async def prepare(value):
                      "requestSha256": fingerprint, "kind": "consumer", "phase": "preparing",
                      "startup": value.get("startup", found.get("service", {}).get("state") == "running"),
                      "version": payload["version"], "revision": payload["revision"],
-                     "home": found["home"], "launcher": found["launcher"]}
+                     "home": found["home"], "launcher": found["launcher"],
+                     **({"releaseChannel": value["releaseChannel"]} if "releaseChannel" in value else {})}
             folder = installation.repair_folder(root, saved["id"])
             folder.mkdir(mode=0o700)
             if prior:
@@ -363,6 +369,13 @@ async def prepare(value):
         raise ValueError("The folder privacy choice no longer matches this installation. Check it again.")
     locations, selected_ownership = (discovery.resolve(value["selection"], root,
         allow_private_folder=bool(privacy), with_ownership=True) if found["kind"] == "script" else (None, None))
+    if locations:
+        from . import application_generations as generations
+        from .app_updates import version_tuple
+        selected = generations.active(locations['home'])
+        current = selected['version'] if selected else discovery.legacy_version(locations['bootstrap'])
+        if version_tuple(payload['version']) < version_tuple(current):
+            raise ValueError('This channel has an older release. The existing installation was kept.')
     if locations and "port" in value:
         raise ValueError("Keep the existing installation's address and port when updating it.")
     # Reserve the software folder with the same identity prepare validates.
@@ -376,7 +389,8 @@ async def prepare(value):
     saved = {"schemaVersion": 1, "id": uuid.uuid4().hex, "root": str(root),
              "requestSha256": fingerprint, "kind": found["kind"], "phase": "preparing",
              "startup": startup, "version": payload["version"],
-             "revision": payload["revision"]}
+             "revision": payload["revision"],
+             **({"releaseChannel": value["releaseChannel"]} if "releaseChannel" in value else {})}
     _save(root, saved)
     identity = installation._identity(root, payload["delivery"], payload["version"],
         payload["revision"], payload["target"],

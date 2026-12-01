@@ -193,6 +193,33 @@ async def main(home):
   service.state['updates']['application']={'current':'0.21.0','latest':'0.21.0','status':'current','releaseNotes':[
    {'version':'0.21.0','title':'Fixture release','changes':['Settings are simpler.'],'notices':[{'id':key,'title':title,'detail':'Fixture change details.','action':'Review your preferences.'} for key,title in [('settings','Settings scope updated'),('permissions','File access updated')]]},
    {'version':'0.11.0','title':'Earlier fixture release','changes':['Earlier settings release.'],'notices':[{'id':'old-settings','title':'Settings now apply across Amplifier apps','detail':'Earlier change details.','action':'Review earlier guidance.'}]}]}
+ if os.environ.get('SETTINGS_UPDATE_CHANNEL_FIXTURE'):
+  # Real settings persistence and Stop admission, with the existing synthetic
+  # runtime and owned data home. No update effect or external lookup may run.
+  await service.dispatch('settings.update',{'patch':{'updates':{
+   'channel':'recommended','autoCheck':False,'autoInstall':False,'intervalHours':8}}})
+  session=service._session()
+  session['messages']=[{'id':'channel-retained-message','role':'assistant',
+   'text':'Keep this conversation while choosing updates.','createdAt':1}]
+  await service.dispatch('conversation.stop',{'sessionId':session['id']},command_id='channel-fixture-stop')
+  calls=[]
+  async def forbidden_update(*args,**kwargs):
+   calls.append('update-effect')
+   raise RuntimeError('Channel preference fixture forbids update effects')
+  for operation in ('check','install','rollback'):
+   setattr(service.update_manager,operation,forbidden_update)
+  async def channel_observations(request):
+   if request.headers.get('Authorization')!='Bearer fixture-browser-control-token':
+    raise web.HTTPForbidden()
+   async with service.lock:
+    saved=service.db.execute("SELECT value FROM state_records WHERE kind='global' AND id='settings'").fetchone()
+    current=service._session(session['id'])
+    return web.json_response({'preferences':service.state['settings']['updates'],
+     'savedPreferences':json.loads(saved[0])['value']['updates'], 'calls':calls,
+     'selectedSessionId':service.state['selectedSessionId'],
+     'session':{key:copy.deepcopy(current.get(key)) for key in (
+      'id','title','status','messages','interruptionRevision','lastInterruption','executionRevision','queuedInputs')}})
+  app.router.add_get('/fixture/update-channel-observations',channel_observations)
  return app
 async def serve():
  with tempfile.TemporaryDirectory(prefix='amplifier-settings-ui-') as tmp:

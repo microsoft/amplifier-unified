@@ -1,0 +1,99 @@
+# Release channels and online installation
+
+Status: accepted direction, December 1, 2026; implementation and native acceptance
+are tracked separately. This note refines the [update policy](../UPDATES.md) and
+[consumer installation design](consumer-installation.md).
+
+## One choice for the installation
+
+| Channel | Selected packages |
+| --- | --- |
+| Recommended | Manually selected for ordinary use after validation and experience |
+| Preview | Exact public packages whose declared post-publication checks passed |
+| Experimental | New releases after required publication checks; later checks may be pending |
+
+Recommended is the default. Setup offers an optional choice; Settings → Updates
+can change it later. Repair retains the choice. The setting belongs to the host
+installation, including when a browser connects remotely. A version may be current
+in several channels. Switching to an older selection waits for that channel to
+catch up; it does not downgrade software against newer personal data.
+
+## Publish once, promote the selection
+
+A small public `channels.json` maps each channel and OS/architecture to an immutable
+release recipe. That recipe selects exact application, runtime and verification
+inputs by HTTPS URL, size and digest. Publish and check public downloads before
+moving a pointer. Promotion changes one listing and reuses the same packages.
+Platforms advance independently. A failed lookup is explicit; neither GitHub's
+Latest marker nor another channel is a fallback. End users need no GitHub account,
+CLI, API access or package-registry connection.
+
+The recipe binds the supported default runtime as well as the application. A new
+runtime can retain the same application. Custom sources and authored pins keep
+their existing owners. A newer app, runtime or installer is never selected
+independently in the middle of an operation. Withdrawal stops new selections;
+installed users still need a corrective release or compatible repair.
+
+## Reuse packages without another runtime loader
+
+The common application package contains the server, paired built web client and
+application content. A platform runtime contains private Python, native libraries,
+dependencies and captured sources. Reuse requires the same compatibility inputs,
+including host and worker dependencies. Native signed files remain unchanged.
+
+Compose both into the existing complete payload layout, verify its full selected
+inventory, then use the ordinary preparation, activation and recovery owners.
+There is no overlay loader, live package resolution or second update service.
+Keep one settled application; candidates and rollback copies are temporary as
+already specified by the update policy.
+
+## Familiar installation, shared behavior
+
+Windows uses Inno Setup for generic setup presentation and bootstrap files. Mac
+uses Apple's signed, notarized `.pkg`. Ubuntu and Ubuntu in WSL use a small `.deb`;
+bash remains a supported entry. Each enters the same installation/repair logic.
+Native package managers own bootstrap files; Amplifier owns downloaded runtime
+and application files. The two never update the same files.
+
+An installer can download current packages without being rebuilt. Rebuild it when
+its own behavior or bootstrap requirements change. Setup must remain useful when
+the installed application is broken. Discovery, safe pause, personal-data
+preservation, service registration and authenticated readiness retain their
+existing owners. Package scripts do not guess a person's account or run their
+host as administrator.
+
+## Certificate trust
+
+Mac setup uses machine-wide trust for the exact installation's local HTTPS CA,
+using the normal Installer authorization. This changes trust scope, not sign-in
+permission. Chats, credentials and private keys remain under the intended account.
+Readiness must recognize system trust as well as retained valid user trust.
+Preserve existing valid identities across updates and repair. Cleanup identifies
+the exact owned certificate; it never removes certificates by display name.
+
+Publisher signatures and browser TLS trust are separate. Ubuntu trust does not
+establish trust in Windows Edge accessing a WSL host. Setup handles the browser's
+actual trust location and reports unfinished authorization plainly.
+
+## Qualification and transition
+
+Check channel selection, promotion, withdrawal, concurrent pointer changes and
+channel switching using exact public selections. Qualify fresh install, existing
+install conversion, same-release repair and interrupted repair with preserved
+chats/settings/Stop. Exercise actual native trust and service behavior; mock
+passes do not establish it. Reuse unchanged tests and publish qualified targets
+independently through the [release guide](../validation/release-qualification.md).
+
+Keep published old assets usable by installed readers during transition. Remove
+superseded source paths when their consumers move; do not leave parallel setup
+resolvers, private registries or competing lifecycle owners.
+
+The transition release retains the complete payload understood by older
+launchers. Publishing new assets does not itself advertise that transition.
+Before advertising it, all declared targets need verified public Recommended
+recipes and the complete-payload bridge. The running app admits a composed
+update only after its current reader is installed in the verified stable
+bootstrap and the previous application pointer has been retired. Normal
+settlement or external setup establishes that state; a channel listing alone
+does not. Check, preparation and activation enforce this boundary, and the
+existing final launcher/candidate compatibility probe remains required.

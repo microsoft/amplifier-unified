@@ -1,0 +1,116 @@
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from amplifier_web import consumer_browser_setup as browser
+from amplifier_web import consumer_online as bootstrap, consumer_online_setup as backend
+from amplifier_web import consumer_setup_operations as operations, consumer_online_windows as windows
+
+
+@pytest.mark.parametrize('status,no_open,display,opens,shortcut', [
+    ('ready', False, True, True, True), ('ready', True, True, False, True),
+    ('installed', False, True, False, True), ('ready', False, False, False, False),
+    ('unknown', False, True, False, False),
+])
+def test_browser_completion_honors_ready_display_and_no_open(tmp_path, monkeypatch, status, no_open, display, opens, shortcut):
+    monkeypatch.setattr(browser.sys, 'platform', 'linux')
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'desktop'))
+    monkeypatch.delenv('WAYLAND_DISPLAY', raising=False)
+    monkeypatch.setenv('DISPLAY', ':8' if display else '')
+    calls = []
+    monkeypatch.setattr(browser, 'open_browser', lambda url: calls.append(url) or True)
+    value = {'ok': True, 'status': status, 'root': str(tmp_path / 'installed'),
+             'home': str(tmp_path / 'kept'), 'launcher': str(tmp_path / 'installed/bin/amplifier-unified'),
+             'network': {'mode': 'retained-loopback-http', 'origin': 'http://127.0.0.1:8941'},
+             'service': {'ready': status == 'ready'}}
+    result = browser.finish(value, no_open=no_open)
+    assert calls == ([value['network']['origin']] if opens else [])
+    assert (tmp_path / 'desktop/applications/amplifier-unified.desktop').exists() is shortcut
+    assert 'browserSetup' not in result and 'browserTrustVerified' not in result
+    assert 'browserLaunchRequested' not in value
+
+
+def test_https_opens_local_instructions_not_untrusted_https_entry(tmp_path, monkeypatch):
+    monkeypatch.setattr(browser.sys, 'platform', 'linux')
+    monkeypatch.setenv('DISPLAY', ':8')
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'desktop'))
+    guide = tmp_path / 'owned/index.html'; guide.parent.mkdir(); guide.write_text('fixture guide')
+    monkeypatch.setattr(browser, 'browser_guidance', lambda result: {'guide': str(guide), 'trustChanged': False})
+    calls = []
+    monkeypatch.setattr(browser, 'open_browser', lambda url: calls.append(url) or True)
+    value = {'ok': True, 'status': 'ready', 'launcher': str(tmp_path / 'bin/amplifier'),
+             'service': {'ready': True}, 'network': {'origin': 'https://localhost:8941'}}
+    result = browser.finish(value)
+    assert calls == [guide.as_uri()] and result['browserEntry'] == 'setup-guide'
+    assert result['browserTrustVerified'] is False
+
+
+@pytest.mark.parametrize('platform', ['posix', 'nt'])
+def test_shared_bootstrap_routes_exact_selected_request_to_canonical_backend(tmp_path, monkeypatch, platform):
+    """Real bootstrap request serialization + backend dispatch, fake OS effects."""
+    target = 'windows-x86_64' if platform == 'nt' else 'linux-aarch64'
+    def artifact(name):
+        return {'url': 'https://github.com/microsoft/amplifier-unified/releases/download/v1.2.3/' + name,
+                'sha256': 'f' * 64, 'size': 1}
+    recipe = {'schemaVersion': 1, 'kind': 'amplifier-release', 'version': '1.2.3',
+              'revision': 'a' * 40, 'target': target, 'sequence': 7,
+              'application': artifact('application.zip'), 'runtime': artifact('runtime.zip'),
+              'manifest': artifact('manifest.json')}
+    selection = {'channel': 'preview', 'recipe': recipe, 'artifact': artifact('recipe.json')}
+    monkeypatch.setattr(bootstrap.channels, 'resolve', lambda channel: selection)
+    def prepare(selection, folder):
+        inputs = folder / 'inputs'; inputs.mkdir(parents=True)
+        return inputs, {'directory': str(folder / 'payload'), 'python': str(folder / 'payload/python/python.exe')}
+    monkeypatch.setattr(bootstrap, '_prepare', prepare)
+    monkeypatch.setattr(backend, 'os', SimpleNamespace(name=platform))
+    destination = tmp_path / 'destination'
+    witness = {'exact': 'saved service and user paths'}
+    found = {'schemaVersion': 1, 'ok': True, 'kind': 'fresh', 'status': 'available',
+             'selection': witness, 'operation': None, 'root': str(destination), 'channel': 'preview'}
+    requests = []
+    async def discover(root):
+        return found
+    async def prepare_owner(request):
+        requests.append(request)
+        return {'status': 'prepared', 'canActivate': True, 'operation': {'id': 'b' * 32, 'root': str(destination)}}
+    outcome = {'schemaVersion': 1, 'ok': True, 'status': 'installed', 'root': str(destination),
+               'home': str(destination / 'app'), 'launcher': str(destination / 'bin/amplifier'),
+               'network': {'mode': 'retained-loopback-http', 'origin': 'http://127.0.0.1:8941'},
+               'service': {'requested': False, 'ready': False}}
+    async def activate(operation):
+        assert operation['id'] == 'b' * 32
+        return outcome
+    async def native(request):
+        if request['action'] == 'discover':
+            return found
+        requests.append(request)
+        return outcome
+    monkeypatch.setattr(operations, 'discover', discover)
+    monkeypatch.setattr(operations, 'prepare', prepare_owner)
+    monkeypatch.setattr(operations, 'activate', activate)
+    monkeypatch.setattr(windows, 'run', native)
+    monkeypatch.delenv('DISPLAY', raising=False); monkeypatch.delenv('WAYLAND_DISPLAY', raising=False)
+    calls = []
+    def process(command, **options):
+        assert command[1:5] == ['-B', '-I', '-m', 'amplifier_web.consumer_online_setup']
+        request = json.loads(Path(command[-1]).read_bytes())
+        calls.append(request)
+        response = asyncio.run(backend.run(request))
+        return SimpleNamespace(returncode=0, stdout=json.dumps(response))
+    monkeypatch.setattr(bootstrap.subprocess, 'run', process)
+    args = SimpleNamespace(destination=str(destination), channel='preview', yes=True, json=True,
+        repair=True, adopt_existing=False, make_shared_private=False, no_open=True, no_start=True)
+    result = bootstrap.install(args)
+    assert result['status'] == 'installed'
+    assert [row['action'] for row in calls] == ['discover', 'install']
+    assert calls[-1]['delivery']['recipe'] == recipe
+    assert calls[-1]['startup'] is False and calls[-1]['noOpen'] is True and calls[-1]['repair'] is True
+    assert requests[-1]['releaseChannel' if platform == 'posix' else 'channel'] == 'preview'
+    if platform == 'posix':
+        assert requests[-1]['selection'] is witness
+    assert not destination.exists()

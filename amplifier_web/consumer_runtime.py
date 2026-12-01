@@ -79,6 +79,29 @@ def configuration_references(runtime, config, profiles, *, edited=None):
     return references
 
 
+def channel_selected(runtime):
+    """A property of already verified payload bytes, never standalone authority."""
+    marker = getattr(runtime, "manifest", {}).get("composition")
+    return bool(isinstance(marker, dict) and set(marker) == {"schemaVersion", "kind", "runtimeInputSha256"}
+                and type(marker["schemaVersion"]) is int and marker["schemaVersion"] == 1
+                and marker["kind"] == "amplifier-composed-payload"
+                and isinstance(marker["runtimeInputSha256"], str)
+                and re.fullmatch(r"[a-f0-9]{64}", marker["runtimeInputSha256"]))
+
+
+def channel_configuration(runtime, config, profiles, *, edited=None):
+    """Default captured configuration only; authored source choices stay separate."""
+    from .runtime_profiles import module_source_references
+    if not channel_selected(runtime):
+        return None
+    if (any(value for value in config.settings.get("sources", {}).values())
+            or any(isinstance(row, dict) and "source" in row
+                   for row in config.settings.get("overrides", {}).values())
+            or any(module_source_references(edited))):
+        return None
+    return configuration_references(runtime, config, profiles, edited=edited)
+
+
 @dataclass
 class PackagedRuntime:
     folder: Path

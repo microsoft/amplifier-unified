@@ -1,0 +1,136 @@
+"""Small online installer shared by native packages and the bash entry.
+
+Only selected verified application code runs. The bootstrap never edits a host
+database, pauses work, registers a service or handles certificate trust itself.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from . import release_channels as channels
+from .consumer_composition import compose
+
+
+def default_destination():
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA")
+        if not base:
+            raise ValueError("Sign in to the account that will use Amplifier.")
+        return Path(base) / "Amplifier"
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/Amplifier"
+    return Path.home() / ".local/share/amplifier-unified"
+
+
+def _write_new(path, value):
+    path = Path(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        json.dump(value, output, sort_keys=True)
+        output.write("\n")
+
+
+def _backend(python, request, request_path):
+    _write_new(request_path, request)
+    # -I ignores source/Python environment injection; -B leaves sealed bytes
+    # untouched. The selected runtime's site-packages supplies all dependencies.
+    result = subprocess.run([str(python), "-B", "-I", "-m", "amplifier_web.consumer_online_setup",
+                             "--request", str(request_path)], capture_output=True, text=True,
+                            timeout=1800, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if len(result.stdout) > 128 * 1024:
+        raise ValueError("The setup response is too large.")
+    try:
+        value = channels.decode(result.stdout.encode())
+    except ValueError as error:
+        raise RuntimeError("Setup did not return a result. Check its saved operation before trying again.") from error
+    if not isinstance(value, dict) or value.get("schemaVersion") != 1 or (result.returncode and value.get("ok") is not False):
+        raise RuntimeError("Setup could not confirm its result. Check its saved operation before trying again.")
+    return value
+
+
+def _prepare(selection, folder):
+    inputs = channels.download(selection["recipe"], folder / "inputs")
+    result = compose(inputs / "application.zip", inputs / "runtime.zip", inputs / "manifest.json",
+                     folder / "payload", recipe=selection["recipe"])
+    return inputs, result
+
+
+def install(args):
+    if hasattr(os, "getuid") and os.getuid() == 0:
+        raise ValueError("Run Amplifier setup as the account that will use it, not as administrator.")
+    destination = Path(args.destination) if args.destination else default_destination()
+    if not destination.is_absolute():
+        raise ValueError("Choose an absolute installation folder.")
+    # The neutral bootstrap cannot execute an old or damaged installation to
+    # discover its choice. A verified channel package supplies that reader.
+    selection = channels.resolve(args.channel or channels.DEFAULT)
+    with tempfile.TemporaryDirectory(prefix="amplifier-setup-") as temporary:
+        folder = Path(temporary)
+        initial = folder / "initial"
+        initial.mkdir(mode=0o700)
+        inputs, prepared = _prepare(selection, initial)
+        found = _backend(prepared["python"], {"schemaVersion": 1, "action": "discover",
+                         "destination": str(destination)}, folder / "discover.json")
+        if found.get("ok") is False or found.get("status") == "unknown":
+            return found
+        chosen = channels.channel(args.channel or found.get("channel") or channels.DEFAULT)
+        if chosen != selection["channel"]:
+            selection = channels.resolve(chosen)
+            chosen_folder = folder / "selected"
+            chosen_folder.mkdir(mode=0o700)
+            inputs, prepared = _prepare(selection, chosen_folder)
+        yes = args.yes
+        if not yes and not args.json and sys.stdin.isatty():
+            yes = input("Install Amplifier and keep your chats and settings? [y/N] ").strip().lower() in {"y", "yes"}
+        recipe = selection["recipe"]
+        request = {"schemaVersion": 1, "action": "install", "destination": str(destination),
+                   "archive": str(inputs), "payload": prepared["directory"], "delivery": channels.delivery(selection),
+                   **{key: recipe[key] for key in ("version", "revision", "target")},
+                   "channel": chosen, "yes": yes, "repair": args.repair,
+                   "adoptExisting": args.adopt_existing, "makeSharedPrivate": args.make_shared_private,
+                   "noOpen": args.no_open}
+        if args.no_start:
+            request["startup"] = False
+        result = _backend(prepared["python"], request, folder / "install.json")
+        return {**result, "channel": chosen, "release": {
+            **{key: recipe[key] for key in ("version", "revision", "target", "sequence")},
+            "recipe": selection["artifact"]}}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Install or repair Amplifier. Your chats and settings are kept.")
+    parser.add_argument("--channel", choices=channels.CHANNELS)
+    parser.add_argument("--destination")
+    parser.add_argument("--repair", action="store_true")
+    parser.add_argument("--adopt-existing", action="store_true")
+    parser.add_argument("--make-shared-private", action="store_true")
+    parser.add_argument("--yes", action="store_true", help="Confirm installation with existing chats preserved.")
+    parser.add_argument("--no-open", action="store_true")
+    parser.add_argument("--no-start", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--result-file", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        if args.result_file and not args.result_file.is_absolute():
+            raise ValueError("The setup result file must be an absolute path.")
+        result = install(args)
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+        result = {"schemaVersion": 1, "ok": False, "status": "failed",
+                  "message": (str(error) if isinstance(error, ValueError) else
+                              "Setup could not finish. Check the connection and any saved installation result before trying again.")}
+    if args.result_file:
+        _write_new(args.result_file, result)
+    print(json.dumps(result, sort_keys=True) if args.json else result.get("message", result.get("status", "")))
+    if result.get("ok") is False:
+        return 1
+    return 0 if result.get("status") in {"ready", "installed"} else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import tarfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -181,3 +182,83 @@ def test_consumer_setup_unpacks_checks_and_proves_the_shell_before_the_app():
     child = source.split("static string Child(", 1)[1].split("static string Helper(", 1)[0]
     for name in ('upper.StartsWith("BASH_FUNC_")', '"BASH_ENV"'):
         assert name in child
+
+
+@pytest.mark.parametrize('placement', ['user-temp', 'runner-temp', 'existing', 'receipt-inside'])
+def test_native_shell_subject_uses_checked_user_temp_and_cleans_only_its_new_root(tmp_path, monkeypatch, placement):
+    fixture = load('private_shell_probe', SCRIPTS.parent / 'tests/fixtures/windows_private_shell_probe.py')
+    user_temp, runner_temp = tmp_path / 'user-temp', tmp_path / 'runner-temp'
+    user_temp.mkdir()
+    runner_temp.mkdir()
+    monkeypatch.setenv('TEMP', str(user_temp))
+    monkeypatch.setattr(fixture, 'sys', SimpleNamespace(platform='win32', version_info=(3, 13), maxsize=2 ** 63 - 1))
+    calls = []
+    original_load = fixture.load
+
+    def fixture_load(name, path):
+        calls.append(name)
+        if name == 'private_shell_helpers':
+            return original_load(name, path)
+        raise RuntimeError('before-download')
+
+    monkeypatch.setattr(fixture, 'load', fixture_load)
+    root = (runner_temp if placement == 'runner-temp' else user_temp) / 'probe'
+    receipt = root / 'result.json' if placement == 'receipt-inside' else runner_temp / 'result.json'
+    if placement == 'existing':
+        root.mkdir()
+        (root / 'keep').write_text('preexisting')
+    error = (RuntimeError if placement == 'user-temp' else
+             FileExistsError if placement == 'existing' else ValueError)
+    with pytest.raises(error):
+        fixture.run(root, receipt)
+    if placement == 'receipt-inside':
+        assert not root.exists() and not calls
+        return
+    report = json.loads(receipt.read_text())
+    assert report['ok'] is False and 'subjectFilesystem' not in report
+    if placement == 'user-temp':
+        assert Path(report['subjectRoot']).parent == user_temp
+        assert report['subjectRemoved'] is True and not root.exists()
+        assert calls == ['private_shell_helpers', 'private_git']
+    else:
+        assert calls == ['private_shell_helpers']
+        assert 'subjectRoot' not in report
+        if placement == 'existing':
+            assert (root / 'keep').read_text() == 'preexisting'
+        else:
+            assert not root.exists()
+    workflow = (SCRIPTS.parent / '.github/workflows/windows-private-shell.yml').read_text()
+    command = next(line for line in workflow.splitlines() if ' -I -B tests/fixtures/windows_private_shell_probe.py ' in line)
+    assert '--receipt "$env:SHELL_BASE/result.json"' in command
+    assert '--root' not in command and '$subject = Join-Path' not in workflow
+
+
+def test_native_shell_default_root_uses_canonical_temp_not_its_environment_spelling(tmp_path, monkeypatch):
+    fixture = load('private_shell_probe', SCRIPTS.parent / 'tests/fixtures/windows_private_shell_probe.py')
+    canonical = tmp_path / 'canonical-user-temp'
+    canonical.mkdir()
+    # Windows TEMP can name the same directory with a different spelling.
+    # The existing native helper validates that identity and returns this path.
+    raw = tmp_path / 'RAWTE~1'
+    monkeypatch.setenv('TEMP', str(raw))
+    receipt = tmp_path / 'result.json'
+    monkeypatch.setattr(fixture, 'sys', SimpleNamespace(
+        platform='win32', version_info=(3, 13), maxsize=2 ** 63 - 1))
+    monkeypatch.setattr('sys.argv', ['windows_private_shell_probe.py', '--receipt', str(receipt)])
+    calls = []
+
+    def fixture_load(name, path):
+        calls.append(name)
+        if name == 'private_shell_helpers':
+            return SimpleNamespace(canonical_temp=lambda: canonical)
+        raise RuntimeError('before-download')
+
+    monkeypatch.setattr(fixture, 'load', fixture_load)
+    with pytest.raises(RuntimeError, match='before-download'):
+        fixture.main()
+    report = json.loads(receipt.read_text())
+    root = Path(report['subjectRoot'])
+    assert root.parent == canonical and root.name.startswith('private-shell-')
+    assert len(root.name.removeprefix('private-shell-')) == 32
+    assert report['subjectRemoved'] is True and not root.exists() and not raw.exists()
+    assert calls == ['private_shell_helpers', 'private_git']

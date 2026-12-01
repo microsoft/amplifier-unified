@@ -61,6 +61,60 @@ Keep public-PR isolation and the separate read-only build / write-enabled publis
 boundary when selecting runners. A warm machine changes where a job executes;
 it does not replace qualification or immutable-artifact checks.
 
+### Online installers and release channels
+
+The [channel design](../design/release-channels.md) uses one common application
+archive and reusable platform runtimes. Native installers download one exact
+recipe anonymously from public HTTPS URLs. Rebuild the common application when
+its contents change, the runtime when its compatibility inputs change, and the
+installer only when its own behavior changes. Signing precedes runtime splitting;
+never substitute an unsigned native build for the signed runtime.
+
+1. Publish immutable packages and their recipe without advertising an incomplete
+   transition to installed users. Reuse the original common archive across targets.
+2. Verify public downloads, then prepare Experimental with
+   `scripts/promote_release_channel.py`. Commit its output to the
+   `release-channels` branch by normal fast-forward; never force a raced pointer.
+3. Run the native `post-release.yml` composed-package smoke for that exact recipe.
+   Use its passing result to promote the same bytes to Preview. Promote to
+   Recommended only after the release owner's explicit recommendation.
+4. Qualify actual setup and repair separately. A package smoke or compiled shell
+   does not prove certificate approval, service startup or preserved conversations.
+
+Use the maintained publisher for composition and installer assets:
+
+```sh
+python scripts/release.py publish-composition \
+  --repository microsoft/amplifier-unified --tag vX.Y.Z --revision FULL_SOURCE_SHA \
+  --dist /owned/original-assets --recipe-receipt /owned/recipe-result.json \
+  --native-original /owned/original-native-artifact
+```
+
+The recipe result comes from `package_consumer_composition.py release`. A newly
+split runtime needs its original native qualification; reuse of an older runtime
+instead verifies its existing public bytes. To append an online installer, add
+`--bootstrap-receipt` and one `--installer-receipt` per original build result.
+Keep these private build receipts in Actions or local evidence. The publisher
+uploads only the selected consumer files, checks public bytes before exposing the
+recipe, and never replaces assets or promotes a channel. For Mac, split after
+signing and notarization; the `.pkg` needs a matching Developer ID Installer
+identity as well as the existing Developer ID Application identity.
+
+During transition, keep the full-form bridge that older launchers understand.
+Advertise the new application only when every declared target has its verified
+Recommended recipe and the bridge is complete. The app waits for its new reader
+to reach the stable launcher before taking a composed update. Package assets,
+channel promotion and installer readiness remain separate receipts.
+
+Record common-app build, native runtime build, shell compilation, signing,
+public smoke and real installation times separately. The initial Windows online
+shell qualification compiled both x64 and ARM in **29 seconds** from dispatch to
+terminal result ([46753876614](https://github.com/microsoft/amplifier-unified/actions/runs/46753876614));
+it executed no Setup and proves no installation or runtime-build time.
+The initial Ubuntu ARM `.deb` build took **13.27 seconds**, followed by **1.21
+seconds** to extract it and run its real embedded Python/bootstrap. Those timings
+exclude installation, online downloads and browser trust.
+
 ### Publish platforms in parallel
 
 The application and each native platform have separate delivery records. Follow
@@ -407,6 +461,14 @@ never delete or rename released installers or immutable verification inputs to
 tidy a page. GitHub's generated source links and Assets list cannot be hidden
 by release Markdown. The install guide is the consumer download entry, not a
 second release catalogue.
+
+The original application distribution now includes
+`amplifier-application-<version>.zip` alongside its wheel, source archive and
+checksums. Native handoff reuses that exact common archive and verifies it against
+the selected wheel and source revision; it must not recreate installed metadata
+using a later machine's wheel path. The public-package smoke downloads and
+verifies the common archive when its checksum is declared. Historical releases
+with only the wheel and source archive remain valid inputs.
 
 Entries may include a calendar `date` (`YYYY-MM-DD`) for daily changelog grouping;
 unknown historical dates stay absent. Preparation stamps a new entry with the

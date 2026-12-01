@@ -58,7 +58,7 @@ async def app(tmp_path,monkeypatch,repo):
         'web_bundles': {'excluded': list(DEFAULT_BEHAVIORS)},
         'config': {'providers': [{'module': 'provider-anthropic',
                                  'config': {'default_model': 'fixture-model'}}]}}))
-    async def check():return {"id":"application","label":"Amplifier Unified","status":"current"}
+    async def check(*, channel=None):return {"id":"application","label":"Amplifier Unified","status":"current"}
     monkeypatch.setattr(app_updates,"check",check)
     original=updates.process
     async def process(*args,**kwargs):
@@ -201,7 +201,8 @@ async def test_confirmed_safe_replacement_does_not_turn_an_app_check_into_compon
                'hostInstanceId': 'old-host', 'workers': {}, 'messages': []})
     assert update_drain.verified_target(manager, state['drain'])
     calls = []
-    async def application():
+    async def application(*, channel):
+        assert channel == 'recommended'
         calls.append('application')
         return {'id': 'application', 'status': 'update', 'revision': 'c' * 40, 'latest': 'v100.0.0'}
     async def inventory(**kwargs):
@@ -283,7 +284,7 @@ async def test_saved_check_interval_survives_restart_and_unrelated_switch_change
     await service.close()
     restored = AppService(tmp_path/'app', Runtime(), workspace=tmp_path)
     try:
-        assert restored.state['settings']['updates'] == {'autoCheck': False, 'autoInstall': False, 'intervalHours': interval}
+        assert restored.state['settings']['updates'] == {'autoCheck': False, 'autoInstall': False, 'intervalHours': interval, 'channel': 'recommended'}
         await restored.dispatch('settings.update', {'patch': {'updates': {'autoCheck': True}}})
         assert restored.state['settings']['updates']['intervalHours'] == interval
         await restored.dispatch('settings.update', {'patch': {'updates': {'intervalHours': 4}}})

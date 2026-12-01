@@ -74,6 +74,7 @@ on:
       - tests/test_host_dependencies.py
       - tests/test_installation_health.py
       - tests/test_provider_selection_lifecycle.py
+      - tests/test_release_channels.py
       - tests/test_reset.py
       - tests/test_runtime_registry_updates.py
       - tests/test_tool_source_proof.py
@@ -175,6 +176,7 @@ jobs:
           tests/test_host_dependencies.py
           tests/test_installation_health.py
           tests/test_provider_selection_lifecycle.py
+          tests/test_release_channels.py
           tests/test_reset.py
           tests/test_runtime_registry_updates.py
           tests/test_tool_source_proof.py

@@ -445,7 +445,9 @@ async def test_real_check_includes_selected_source_before_other_tier(tmp_path,mo
     # The product names its data folder as the app home before it builds the service (cli.py).
     monkeypatch.setenv('AMPLIFIER_WEB_HOME',str(home))
     app=AppService(home,Runtime(),workspace=tmp_path);manager=updates.UpdateManager(app);app.update_manager=manager
-    async def application():return {'id':'application','status':'current'}
+    async def application(*, channel):
+        assert channel == 'recommended'
+        return {'id':'application','status':'current'}
     async def runtime_rows(_):return []
     monkeypatch.setattr(app_updates,'check',application)
     monkeypatch.setattr(runtime_environment,'update_inventory',runtime_rows)
@@ -481,7 +483,9 @@ async def test_selection_changed_during_remote_check_never_becomes_checked_batch
         async def close(self):pass
     app=AppService(home,Runtime(),workspace=tmp_path)
     manager=updates.UpdateManager(app);app.update_manager=manager
-    async def application():return {'id':'application','status':'current'}
+    async def application(*, channel):
+        assert channel == 'recommended'
+        return {'id':'application','status':'current'}
     async def runtime_rows(_):return []
     monkeypatch.setattr(app_updates,'check',application)
     monkeypatch.setattr(runtime_environment,'update_inventory',runtime_rows)

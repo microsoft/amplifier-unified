@@ -31,6 +31,15 @@ TARGETS = {f"{system}-{arch}" for system in ("darwin", "windows", "linux")
 
 def validate_delivery(value, *, version, target):
     """Validate channel-selected identity; never discover or infer its digests."""
+    if isinstance(value, dict) and value.get("kind") == "composed":
+        from .consumer_composition import validate_recipe
+        if set(value) != {"kind", "recipe", "target", "manifestSha256"}:
+            raise ValueError("Invalid composed consumer release selection")
+        recipe = validate_recipe(value["recipe"], target=target)
+        if (recipe["version"] != version or value["target"] != target
+                or value["manifestSha256"] != recipe["manifest"]["sha256"]):
+            raise ValueError("Composed payload differs from its selected release")
+        return {**value, "recipe": recipe}
     if (not isinstance(value, dict)
             or set(value) != {"url", "sha256", "manifestSha256", "target"}
             or not re.fullmatch(r"\d+\.\d+\.\d+", version)
@@ -43,6 +52,20 @@ def validate_delivery(value, *, version, target):
             for key in ("sha256", "manifestSha256")):
         raise ValueError("Consumer payload needs the selected release URL and digests")
     return dict(value)
+
+
+def stage_payload(source, destination, delivery):
+    """Use either immutable original delivery form, then the same lifecycle."""
+    if delivery.get("kind") == "composed":
+        from .consumer_composition import compose
+        source = Path(source).absolute()
+        if source.is_symlink() or not source.is_dir() or source.resolve() != source:
+            raise ValueError("Composition inputs must be an ordinary staged directory")
+        selected = validate_delivery(delivery, version=delivery["recipe"]["version"], target=delivery["target"])
+        return compose(source / "application.zip", source / "runtime.zip", source / "manifest.json",
+                       destination, recipe=selected["recipe"])
+    return stage_archive(source, destination, expected_archive_sha256=delivery["sha256"],
+                         expected_sha256=delivery["manifestSha256"], target=delivery["target"])
 
 
 def selected_runtime(folder, validated):
@@ -242,8 +265,7 @@ async def stage_candidate(home, archive, *, delivery, revision, version, target,
     options = {"owned_root": home} if os.name == "nt" else {}
     write_private(folder / "selection.json", json.dumps({"schema": 1, "revision": revision,
         "generation": generation, "version": version, "consumerBundle": delivery}), **options)
-    stage_archive(archive, folder / "payload", expected_archive_sha256=delivery["sha256"],
-                  expected_sha256=delivery["manifestSha256"], target=target)
+    stage_payload(archive, folder / "payload", delivery)
     validated = {"revision": revision, "generation": generation, "version": version,
                  "extras": [], "consumerBundle": delivery}
     runtime = selected_runtime(folder, validated)
@@ -444,6 +466,13 @@ async def download(folder, delivery, *, version, target):
     import hashlib
     import httpx
     delivery = validate_delivery(delivery, version=version, target=target)
+    if delivery.get("kind") == "composed":
+        from . import release_channels
+        from .consumer_setup_operations import _settled_thread
+        from threading import Event
+        cancelled = Event()
+        return await _settled_thread(release_channels.download, delivery["recipe"], Path(folder),
+                                     cancelled=cancelled, on_cancel=cancelled.set)
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     final = folder / "host.zip"

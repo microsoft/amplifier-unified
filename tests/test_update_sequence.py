@@ -25,7 +25,7 @@ async def manager(isolated_shared_session_files, tmp_path, monkeypatch):
     service = AppService(tmp_path/'app', Runtime(), workspace=tmp_path)
     manager = UpdateManager(service)
     service.update_manager = manager
-    async def application():return {'id':'application','kind':'app','status':'current'}
+    async def application(**kwargs):return {'id':'application','kind':'app','status':'current'}
     monkeypatch.setattr(app_updates, 'check', application)
     yield manager
     await service.close()
@@ -41,7 +41,7 @@ def source(manager, tier, current='a'*40):
 @pytest.mark.parametrize('status', ['update','unrecognized'])
 async def test_app_is_checked_before_any_component_inventory(manager, monkeypatch, status):
     events=[]
-    async def application():events.append('app');return {'id':'application','status':status}
+    async def application(**kwargs):events.append('app');return {'id':'application','status':status}
     async def inventory(**kwargs):pytest.fail('The old app must not inspect component declarations')
     monkeypatch.setattr(app_updates,'check',application)
     monkeypatch.setattr(manager,'inventory_sources',inventory)

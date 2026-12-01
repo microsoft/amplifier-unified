@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import urllib.request
+import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
@@ -66,14 +67,30 @@ async def tool_commands():
 
 
 def run(base, receipt, unpack_python=None):
+    base = Path(base).absolute() if base is not None else None
+    if base is not None and Path(receipt).absolute().is_relative_to(base):
+        raise ValueError("Keep the receipt outside the disposable probe root.")
     report = {"schema": 1, "ok": False, "stage": "preflight", "modelRequests": 0,
               "cleanAccountQualified": False, "setupFileQualified": False,
               # Setup unpacks with a uv-managed CPython; CI supplies the same kind.
               "unpackPython": "uv-managed" if unpack_python else "runner"}
+    owned = None
     try:
         assert sys.platform == "win32" and sys.version_info[:2] == (3, 13) and sys.maxsize > 2 ** 32
-        base = Path(base).resolve()
-        base.mkdir(parents=True)
+        helpers = load("private_shell_helpers", Path(__file__).with_name("manual_app_handoff_native.py"))
+        # RUNNER_TEMP may be ReFS. The real app's reader requires a local NTFS
+        # subject; reuse the checked ordinary-user TEMP, not the upload folder.
+        temporary = helpers.canonical_temp()
+        if base is None:
+            base = temporary / ("private-shell-" + uuid.uuid4().hex)
+            if Path(receipt).absolute().is_relative_to(base):
+                raise ValueError("Keep the receipt outside the disposable probe root.")
+        if base.parent != temporary or base.name in {".", ".."}:
+            raise ValueError("The probe root must be a new direct child of checked user TEMP.")
+        base.mkdir()
+        info = base.stat()
+        owned = (info.st_dev, info.st_ino)
+        report.update(subjectRoot=str(base), subjectParent="checked-user-TEMP", subjectRemoved=False)
         pin = load("private_git", SCRIPTS / "windows_private_git.py").PIN
 
         report["stage"] = "pinned download"
@@ -114,6 +131,7 @@ def run(base, receipt, unpack_python=None):
         # The installed app's own reader: no reparse point, hard link or alias.
         with open_file(git / "cmd/git.exe") as stream:
             assert stream.read(2) == b"MZ"
+        report["subjectFilesystem"] = "NTFS"  # Established by the real reader above.
 
         report["stage"] = "host PATH on a PC without developer tools"
         windows = Path(os.environ["SystemRoot"])
@@ -205,8 +223,20 @@ def run(base, receipt, unpack_python=None):
         report.update(ok=True, stage="complete", setupCompiled=True)
         return 0
     finally:
-        Path(receipt).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps(report), flush=True)
+        try:
+            if owned is not None:
+                info = base.lstat()
+                assert ((info.st_dev, info.st_ino) == owned
+                        and not getattr(info, "st_file_attributes", 0) & 0x400
+                        and not base.is_symlink()), "The owned probe root changed."
+                shutil.rmtree(base)
+                report["subjectRemoved"] = not base.exists()
+        except Exception as error:
+            report.update(ok=False, cleanupError=type(error).__name__)
+            raise
+        finally:
+            Path(receipt).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            print(json.dumps(report), flush=True)
 
 
 def main():
@@ -219,8 +249,8 @@ def main():
     if args.worker:
         print(json.dumps(asyncio.run(tool_commands())))
         return 0
-    if args.root is None or args.receipt is None:
-        parser.error("--root and --receipt are required")
+    if args.receipt is None:
+        parser.error("--receipt is required")
     return run(args.root, args.receipt, args.unpack_python)
 
 

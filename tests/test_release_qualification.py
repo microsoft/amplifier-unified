@@ -234,7 +234,7 @@ def test_workflow_consolidates_checks_without_sharing_publication_credentials():
         'ref': '${{ needs.prepare.outputs.revision }}', 'fetch-depth': '1'}
     assert all('pytest' not in s.get('run', '') and 'uv pip install' not in s.get('run', '') for s in steps)
     verify = next(i for i, step in enumerate(steps) if 'verify-receipts' in step.get('run', ''))
-    publish = next(i for i, step in enumerate(steps) if 'publish --tag' in step.get('run', ''))
+    publish = next(i for i, step in enumerate(steps) if '"$operation" --tag' in step.get('run', ''))
     assert verify < publish
     originals = next(step for step in steps if step.get('with', {}).get('pattern') ==
                      '{release-tools,host-source-resolution,release-distributions}')
@@ -348,7 +348,14 @@ def test_broad_checks_are_nightly_or_explicit_and_keep_distinct_package_boundari
     assert post['on']['workflow_run'] == {'workflows': ['Publish application release'], 'types': ['completed']}
     assert post['on']['workflow_dispatch']['inputs'] == {'publication_run_id': {
         'description': 'Successful main publisher run whose existing release will be verified',
-        'required': 'true', 'type': 'string'}, 'broad': {
+        'required': 'false', 'type': 'string'}, 'recipe_url': {
+        'description': 'Exact public composed recipe URL (selects native package smoke instead of wheel smoke)',
+        'required': 'false', 'type': 'string'}, 'recipe_sha256': {
+        'description': 'SHA256 of the selected public recipe', 'required': 'false', 'type': 'string'}, 'recipe_size': {
+        'description': 'Size in bytes of the selected public recipe', 'required': 'false', 'type': 'string'}, 'target': {
+        'description': 'Native target for the selected composed recipe', 'type': 'choice', 'default': 'linux-x86_64',
+        'options': ['linux-x86_64', 'linux-aarch64', 'windows-x86_64', 'windows-aarch64', 'darwin-x86_64', 'darwin-aarch64']},
+        'broad': {
         'description': 'Explicit broad investigation; ordinary releases run installed-package smoke only',
         'required': 'false', 'type': 'boolean', 'default': 'false'}}
     assert post['permissions'] == {'contents': 'read'}
@@ -429,9 +436,9 @@ def test_post_release_manual_guard_and_report_share_verified_identity():
                  "github.event.workflow_run.head_repository.full_name == github.repository")
     manual = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
     nightly = "github.event_name == 'schedule' && github.ref == 'refs/heads/main'"
-    assert ' '.join(resolve['if'].split()) == f'({nightly}) || ({manual}) || ({automatic})'
+    assert ' '.join(resolve['if'].split()) == f"({nightly}) || ({manual} && inputs.recipe_url == '') || ({automatic})"
     assert ' '.join(report['if'].split()) == (
-        "always() && needs.resolve.outputs.publication_status != 'not-published' && "
+        "always() && inputs.recipe_url == '' && needs.resolve.outputs.publication_status != 'not-published' && "
         "(needs.resolve.result != 'success' || github.event_name != 'workflow_run') && "
         f'(({nightly}) || ({manual}) || ({automatic}))')
     assert resolve['outputs'] == {
@@ -3069,7 +3076,7 @@ def test_release_job_checks_the_windows_plan_after_its_download_and_before_publi
     receipts = next(i for i, step in enumerate(steps) if 'verify-receipts' in step.get('run', ''))
     download = next(i for i, step in enumerate(steps) if step.get('with', {}).get('name') == 'windows-consumer')
     check = [i for i, step in enumerate(steps) if 'verify-consumer' in step.get('run', '')]
-    publish = next(i for i, step in enumerate(steps) if 'publish --tag' in step.get('run', ''))
+    publish = next(i for i, step in enumerate(steps) if '"$operation" --tag' in step.get('run', ''))
     assert len(check) == 1 and receipts < download < check[0] < publish
     step = steps[check[0]]
     # The legacy producer's plan is checked only when its setup is selected.
@@ -3241,6 +3248,9 @@ def test_windows_plan_native_check_keeps_no_download_with_another_digest_and_ref
 
 def test_windows_plan_native_check_requires_the_plan_of_its_release_with_a_component_in_a_subdirectory(tmp_path, monkeypatch):
     fixture = native_plan_check()
+    subject_temp = tmp_path / 'user-temp'
+    subject_temp.mkdir()
+    monkeypatch.setenv('TEMP', str(subject_temp))
     rows = component_rows()
     records = [install_record(row) for row in rows]
     version, revision = fixture.RELEASE['version'], fixture.RELEASE['revision']
@@ -3280,10 +3290,17 @@ def test_windows_plan_native_check_requires_the_plan_of_its_release_with_a_compo
             assert result['ok'] is False and result['stage'] == 'installation'
             assert result['error'] == 'RuntimeError: ' + error
             assert not copy.exists()
+        assert Path(result['subjectRoot']).parent == subject_temp
+        assert result['subjectParent'] == 'checked-user-TEMP' and result['subjectRemoved'] is True
+        assert list(subject_temp.iterdir()) == []
+        assert not (temporary / 'consumer-plan-work').exists()
 
 
 def test_windows_plan_native_check_gives_its_commands_less_time_than_the_step_and_records_a_timeout(tmp_path, monkeypatch):
     fixture = native_plan_check()
+    subject_temp = tmp_path / 'user-temp'
+    subject_temp.mkdir()
+    monkeypatch.setenv('TEMP', str(subject_temp))
     workflow = yaml.load((ROOT / '.github/workflows/windows-consumer-plan.yml').read_text(), Loader=yaml.BaseLoader)
     job = workflow['jobs']['windows-consumer-plan']
     step = next(step for step in job['steps'] if 'windows_consumer_plan_native.py' in step.get('run', ''))
@@ -3354,6 +3371,7 @@ def test_windows_plan_native_check_gives_its_commands_less_time_than_the_step_an
     result = json.loads((tmp_path / 'used-up/consumer-plan-evidence/result.json').read_text())
     assert result['ok'] is False and result['stage'] == 'installation'
     assert result['error'] == 'RuntimeError: The check did not end in 12 minutes.'
+    assert result['subjectRemoved'] is True and list(subject_temp.iterdir()) == []
     assert len(made) == 3
     # Without uv, the preparation ends with a sentence.
     Clock.now = 0.0
@@ -3369,6 +3387,7 @@ def test_windows_plan_native_check_gives_its_commands_less_time_than_the_step_an
     result = json.loads((tmp_path / 'timeout/consumer-plan-evidence/result.json').read_text())
     assert result['ok'] is False and result['stage'] == 'installation'
     assert re.fullmatch('RuntimeError: ' + cut, result['error'])
+    assert result['subjectRemoved'] is True and list(subject_temp.iterdir()) == []
     assert len(made) == 4 and made[3].returncode not in (None, 0)
 
 
@@ -3382,6 +3401,7 @@ def test_windows_plan_native_workflow_covers_the_gate_paths_and_does_not_ignore_
     assert sorted(paths) == sorted([
         '.github/workflows/windows-consumer-plan.yml', '.github/workflows/release.yml',
         'scripts/release_qualification.py', 'tests/fixtures/windows_consumer_plan_native.py',
+        'tests/fixtures/manual_app_handoff_native.py',
         'scripts/windows_consumer_release.py', 'scripts/windows_bootstrap_native.py',
         'scripts/windows_bootstrap_native.cs', 'scripts/windows_bootstrap_capsule.py',
         'scripts/windows_private_git.py', 'scripts/install.ps1'])

@@ -175,82 +175,64 @@ def test_candidate_probe_checks_worker_import_boundary(tmp_path, bootstrap_kind)
         assert str(tmp_path) not in result.stdout + result.stderr
 
 
-async def test_release_check_requires_real_tag_revision(monkeypatch):
-    monkeypatch.setattr(app_updates.shutil,'which',lambda _: '/bin/tool')
+async def test_release_check_requires_exact_recipe_revision(monkeypatch):
+    from amplifier_web import release_channels, consumer_updates
+    from test_release_channels import recipe, artifact
+    selected = recipe('99.0.0')
     calls=[]
-    async def process(*args,**kwargs):
-        calls.append(args)
-        if args[0]=='gh':return json.dumps({'tag_name':'v99.0.0','html_url':'https://github.com/example/release'})
-        return 'a'*40+'\trefs/tags/v99.0.0\n'+'b'*40+'\trefs/tags/v99.0.0^{}'
-    monkeypatch.setattr(app_updates,'process',process)
-    async def metadata(path, **kwargs):
-        if 'releases?per_page=' in path:return '[]'
-        return await app_updates.process('gh', 'api', path)
-    monkeypatch.setattr(app_updates, 'github_read', metadata)
+    def resolve(name):
+        calls.append(name)
+        return {'channel': name, 'recipe': selected, 'artifact': artifact('recipe.json')}
+    monkeypatch.setattr(release_channels, 'resolve', resolve)
+    monkeypatch.setattr(consumer_updates, 'current_delivery', lambda: None)
+    monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=True))
+    monkeypatch.setattr(release_channels, 'read_public', lambda _: (_ for _ in ()).throw(OSError('notes unavailable')))
+    monkeypatch.setattr(app_updates, 'process', AsyncMock(side_effect=AssertionError('No Git or account fallback')))
     result=await app_updates.check()
-    assert result['status']=='update' and result['revision']=='b'*40
-    assert len(calls)==3
-    assert calls[-1][-1].endswith('?ref='+'b'*40)
-    assert result['releaseNotesWarning']
-    async def fail(*args,**kwargs):raise RuntimeError('private credential detail')
-    monkeypatch.setattr(app_updates,'process',fail)
-    result=await app_updates.check()
-    assert result['status']=='check_failed' and 'credential' not in result['detail']
+    assert result['status']=='update' and result['revision']==selected['revision']
+    assert calls==['recommended'] and result['releaseNotesWarning']
 
-@pytest.mark.parametrize('stage,error,reason', [
-    ('release_metadata', RuntimeError('SECRET endpoint credential'), 'unavailable'),
-    ('release_metadata', TimeoutError('SECRET proxy'), 'timeout'),
-    ('release_revision', FileNotFoundError('SECRET executable path'), 'git_missing'),
-    ('release_revision', TimeoutError('SECRET account'), 'timeout'),
-    ('release_revision', RuntimeError('SECRET Git stderr'), 'unavailable'),
-    ('components', RuntimeError('SECRET component source'), 'unavailable'),
+@pytest.mark.parametrize('error,reason', [
+    (RuntimeError('SECRET endpoint credential'), 'unavailable'),
+    (TimeoutError('SECRET proxy'), 'timeout'),
+    (ValueError('SECRET malformed metadata'), 'invalid_response'),
 ])
-async def test_release_check_keeps_closed_failure_boundary_and_recovery(stage,error,reason,monkeypatch):
+async def test_release_check_keeps_closed_failure_boundary_and_recovery(error,reason,monkeypatch):
+    from amplifier_web import release_channels, consumer_updates
+    from test_release_channels import recipe, artifact
+    selected=recipe('1.2.3')
     monkeypatch.setattr(app_updates,'__version__','1.2.3')
-    monkeypatch.setattr(app_updates,'application_state',lambda:{'current':'1.2.3','status':'not_checked'})
-    calls=[]
+    monkeypatch.setattr(app_updates,'application_state',lambda:{'current':'1.2.3','status':'not_checked','canInstall':True})
+    monkeypatch.setattr(consumer_updates,'current_delivery',lambda:{'recipe':selected})
     failing=True
-    async def metadata(*args,**kwargs):
-        if 'releases?per_page=' in args[0]:return '[]'
-        calls.append('release_metadata')
-        if failing and stage=='release_metadata':raise error
-        return json.dumps({'tag_name':'v1.2.3'})
-    async def process(*args,**kwargs):
-        calls.append('release_revision')
-        if failing and stage=='release_revision':raise error
-        return 'a'*40+'\trefs/tags/v1.2.3'
-    async def components(*args,**kwargs):
-        calls.append('components')
-        if failing and stage=='components':raise error
-        return []
-    monkeypatch.setattr(app_updates,'github_read',metadata)
-    monkeypatch.setattr(app_updates,'process',process)
-    monkeypatch.setattr(app_updates.components,'updates',components)
+    def resolve(name):
+        if failing:raise error
+        return {'channel':name,'recipe':selected,'artifact':artifact('recipe.json')}
+    monkeypatch.setattr(release_channels,'resolve',resolve)
     result=await app_updates.check()
     assert result['status']=='check_failed'
-    assert result['checkStage']==stage and result['checkReason']==reason
-    assert 'No update was installed by this check.' in result['detail']
+    assert result['checkStage']=='release_metadata' and result['checkReason']==reason
+    assert 'No update was installed' in result['detail']
     assert 'SECRET' not in json.dumps(result)
-    assert calls==['release_metadata','release_revision','components'][:['release_metadata','release_revision','components'].index(stage)+1]
     failing=False
     result=await app_updates.check()
     assert result['status']=='current' and result['revision']=='a'*40
     assert 'checkStage' not in result and 'checkReason' not in result
 
-@pytest.mark.parametrize('metadata,output,stage',[
-    ('[]','', 'release_metadata'),
-    ('{"tag_name":null}','', 'release_metadata'),
-    ('{"tag_name":"v1.2.3"}','bad-row', 'release_revision'),
-])
-async def test_release_check_rejects_malformed_response_without_losing_failure_stage(metadata,output,stage,monkeypatch):
-    monkeypatch.setattr(app_updates,'github_read',AsyncMock(return_value=metadata))
-    monkeypatch.setattr(app_updates,'process',AsyncMock(return_value=output))
+@pytest.mark.parametrize('raw',[b'[]',b'{"tag_name":null}',b'{"schemaVersion":1}'])
+async def test_release_check_rejects_malformed_channel_response(raw,monkeypatch):
+    from amplifier_web import release_channels
+    def resolve(name):
+        return release_channels.catalog(release_channels.decode(raw))
+    monkeypatch.setattr(release_channels,'resolve',resolve)
     result=await app_updates.check()
-    assert result['status']=='check_failed' and result['checkStage']==stage
+    assert result['status']=='check_failed' and result['checkStage']=='release_metadata'
     assert result['checkReason']=='invalid_response'
 
 async def test_release_check_preserves_cancellation(monkeypatch):
-    monkeypatch.setattr(app_updates,'github_read',AsyncMock(side_effect=asyncio.CancelledError))
+    from amplifier_web import release_channels
+    def cancel(name):raise asyncio.CancelledError
+    monkeypatch.setattr(release_channels,'resolve',cancel)
     with pytest.raises(asyncio.CancelledError):await app_updates.check()
 
 async def test_candidate_isolated_validated_and_busy_host_not_replaced(tmp_path,monkeypatch):
@@ -691,7 +673,7 @@ async def test_current_version_is_visible_and_saved_before_any_check(tmp_path):
     manager=UpdateManager(service);service.update_manager=manager
     app=service.state['updates']['application']
     assert app['status']=='not_checked' and app['current']==__version__
-    assert app['channel']=='github-releases'
+    assert app['channel']=='recommended'
     saved=load_saved_state(service.db)
     assert saved['updates']['application']['current']==__version__
     await service.close()
@@ -699,31 +681,18 @@ async def test_current_version_is_visible_and_saved_before_any_check(tmp_path):
 
 @pytest.mark.parametrize('ahead', [True, False])
 async def test_installed_ahead_of_release_is_explicit_and_never_tracks_main(monkeypatch, ahead):
-    from amplifier_web import __version__
-    tag = 'v0.0.1' if ahead else 'v' + __version__
-    monkeypatch.setattr(app_updates.shutil,'which',lambda _: '/fixture/tool')
-    calls=[]
-    async def process(*args,**kwargs):
-        calls.append(args)
-        if args[0]=='gh':return json.dumps({'tag_name':tag,'published_at':'2026-01-01T00:00:00Z'})
-        return 'a'*40+'\trefs/tags/'+tag
-    monkeypatch.setattr(app_updates,'process',process)
-    async def component_updates(*args): return []
-    monkeypatch.setattr(app_updates.components,'updates',component_updates)
-    async def metadata(path, **kwargs):
-        if 'releases?per_page=' in path:return '[]'
-        return await app_updates.process('gh', 'api', path)
-    monkeypatch.setattr(app_updates, 'github_read', metadata)
+    from amplifier_web import __version__, release_channels, consumer_updates
+    from test_release_channels import recipe, artifact
+    selected=recipe('0.0.1' if ahead else __version__)
+    current=recipe(__version__)
+    monkeypatch.setattr(release_channels,'resolve',lambda name:{'channel':name,'recipe':selected,'artifact':artifact('recipe.json')})
+    monkeypatch.setattr(consumer_updates,'current_delivery',lambda:{'recipe':current})
+    monkeypatch.setattr(app_updates,'process',AsyncMock(side_effect=AssertionError('No moving branch lookup')))
     result=await app_updates.check()
     assert result['status']=='current' and result['releaseBehind'] is ahead
-    assert result['latest']==tag
-    if ahead:
-        assert 'newer than' in result['detail']
-    else:
-        # Application check cannot attest a separate ecosystem batch succeeded.
-        assert result['detail']=='The latest published application release is installed.'
-    assert result['publishedAt']=='2026-01-01T00:00:00Z'
-    assert not any('refs/heads/main' in part for call in calls for part in call)
+    assert result['latest']=='v'+selected['version']
+    assert ('newer than' in result['detail']) if ahead else ('up to date for this channel' in result['detail'])
+    assert result['publishedAt'] is None  # Recipes bind bytes; no invented publication time.
 
 
 async def test_restart_preserves_effective_server_overrides_without_saving_them(tmp_path,monkeypatch):

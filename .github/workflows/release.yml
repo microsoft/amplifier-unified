@@ -419,7 +419,8 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_REVISION: ${{ needs.prepare.outputs.revision }}
         run: python scripts/consumer_release_handoff.py assets --version "$RELEASE_VERSION" --source "$RELEASE_REVISION" --work "$RUNNER_TEMP/native-assets" --application-proof "$RUNNER_TEMP/native-application/handoff.json" --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --receipts "$RUNNER_TEMP/qualification"
-      # The package receipt owns exactly wheel/sdist/SHA256SUMS. Preserve that
+      # The package receipt owns wheel/sdist/common app/SHA256SUMS (historical
+      # sources keep their original three files). Preserve that
       # exact-file check before adding separately verified Windows assets.
       - name: Retrieve original consumer build when selected source supports it
         if: hashFiles('scripts/windows_consumer_release.py') != '' && needs.prepare.outputs.windows_complete != 'true' && needs.prepare.outputs.independent != 'true'
@@ -432,13 +433,16 @@ jobs:
       - name: Require this run's qualified Git commits in the Windows consumer plan
         if: hashFiles('scripts/windows_consumer_release.py') != '' && needs.prepare.outputs.windows_complete != 'true' && needs.prepare.outputs.independent != 'true'
         run: python "$RUNNER_TEMP/release-tools/release_qualification.py" verify-consumer --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --plan dist/windows-consumer-plan.json --receipts "$RUNNER_TEMP/qualification"
-      - name: Publish immutable tag and release
+      - name: Publish immutable files; advertise channel-aware releases separately
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_REVISION: ${{ needs.prepare.outputs.revision }}
           RELEASE_REPOSITORY: ${{ github.repository }}
-        run: python "$RUNNER_TEMP/release-tools/release.py" publish --tag "$RELEASE_TAG" --revision "$RELEASE_REVISION" --repository "$RELEASE_REPOSITORY"
+        run: |
+          operation=publish
+          if test -f amplifier_web/consumer_composition.py; then operation=publish-assets; fi
+          python "$RUNNER_TEMP/release-tools/release.py" "$operation" --tag "$RELEASE_TAG" --revision "$RELEASE_REVISION" --repository "$RELEASE_REPOSITORY"
   platform:
     if: github.ref == 'refs/heads/main' && inputs.platform_only == true && inputs.prepare_only != true
     runs-on: ubuntu-latest
@@ -503,7 +507,7 @@ jobs:
           RELEASE_REVISION: ${{ inputs.release_revision }}
           RELEASE_CANDIDATE: ${{ steps.original.outputs.candidate }}
         run: python scripts/consumer_release_handoff.py assets --version "$RELEASE_VERSION" --source "$RELEASE_REVISION" --work "$RUNNER_TEMP/platform-assets" --application-proof "$RUNNER_TEMP/platform-application/handoff.json" --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --receipts "$RUNNER_TEMP/qualification"
-      - name: Verify published application and append platform readiness last
+      - name: Verify published application and append platform files
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ steps.selected.outputs.version }}

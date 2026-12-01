@@ -10,8 +10,25 @@ on:
     inputs:
       publication_run_id:
         description: Successful main publisher run whose existing release will be verified
-        required: true
+        required: false
         type: string
+      recipe_url:
+        description: Exact public composed recipe URL (selects native package smoke instead of wheel smoke)
+        required: false
+        type: string
+      recipe_sha256:
+        description: SHA256 of the selected public recipe
+        required: false
+        type: string
+      recipe_size:
+        description: Size in bytes of the selected public recipe
+        required: false
+        type: string
+      target:
+        description: Native target for the selected composed recipe
+        type: choice
+        default: linux-x86_64
+        options: [linux-x86_64, linux-aarch64, windows-x86_64, windows-aarch64, darwin-x86_64, darwin-aarch64]
       broad:
         description: Explicit broad investigation; ordinary releases run installed-package smoke only
         required: false
@@ -24,10 +41,33 @@ concurrency:
   group: post-release-${{ github.event_name == 'schedule' && 'nightly' || github.event.workflow_run.id || github.run_id }}
   cancel-in-progress: false
 jobs:
+  composed-package:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.recipe_url != ''
+    runs-on: ${{ fromJSON('{"linux-x86_64":"ubuntu-24.04","linux-aarch64":"ubuntu-24.04-arm","windows-x86_64":"windows-2025","windows-aarch64":"windows-11-arm","darwin-x86_64":"macos-15-intel","darwin-aarch64":"macos-15"}')[inputs.target] }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Verify anonymous public downloads and the native composed package
+        shell: bash
+        env:
+          RECIPE_URL: ${{ inputs.recipe_url }}
+          RECIPE_SHA256: ${{ inputs.recipe_sha256 }}
+          RECIPE_SIZE: ${{ inputs.recipe_size }}
+        run: python -B scripts/smoke_composed_release.py --recipe-url "$RECIPE_URL" --recipe-sha256 "$RECIPE_SHA256" --recipe-size "$RECIPE_SIZE" --output "$RUNNER_TEMP/composed-smoke.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: public-composed-package-${{ inputs.target }}
+          path: ${{ runner.temp }}/composed-smoke.json
+          if-no-files-found: error
   resolve:
     if: >-
       (github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.recipe_url == '') ||
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_branch == 'main' &&
@@ -131,6 +171,7 @@ jobs:
   report:
     if: >-
       always() &&
+      inputs.recipe_url == '' &&
       needs.resolve.outputs.publication_status != 'not-published' &&
       (needs.resolve.result != 'success' || github.event_name != 'workflow_run') &&
       ((github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||

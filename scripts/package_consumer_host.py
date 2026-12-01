@@ -282,7 +282,9 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
           source_bindings: Path, source: str, target: str, cache: Path,
           output: Path, uv: str = "uv", runtime_sources: Path | None = None,
           features: list[str] | None = None, mac_signing_identity: str | None = None,
-          native_prerequisites: Path | None = None) -> dict:
+          native_prerequisites: Path | None = None,
+          composition_application: Path | None = None, runtime_output: Path | None = None,
+          windows_bootstrap: bool = False) -> dict:
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from amplifier_web.app_optional_features import OPTIONAL_EXTRAS
@@ -299,10 +301,16 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
         raise ValueError("Build and qualify each payload on its native OS and architecture")
     if mac_signing_identity is not None and not target.startswith("darwin-"):
         raise ValueError("macOS runtime signing requires a native macOS target")
+    if windows_bootstrap and target != "windows-x86_64":
+        raise ValueError("Windows setup inputs require their qualified x64 native owner")
     if not re.fullmatch(r"[0-9a-f]{40}", source):
         raise ValueError("An exact app source commit is required")
     if output.exists() or output.is_symlink():
         raise ValueError("Use a new output directory")
+    if (composition_application is None) != (runtime_output is None):
+        raise ValueError("Runtime splitting needs both the common application and a new runtime output")
+    if runtime_output is not None and (runtime_output.exists() or runtime_output.is_symlink()):
+        raise ValueError("Use a new runtime archive path")
     if wheelhouse.is_symlink() or not wheelhouse.is_dir():
         raise ValueError("Use an ordinary complete wheelhouse directory")
     runtime_roots = read_roots(runtime_requirements)
@@ -392,6 +400,12 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
         site_packages = payload / ("python/Lib/site-packages" if target.startswith("windows-")
                                    else "python/lib/python3.13/site-packages")
         record_wheel_provenance(site_packages, wheels)
+        windows_setup = None
+        if windows_bootstrap:
+            if str(ROOT / "scripts") not in sys.path:
+                sys.path.insert(0, str(ROOT / "scripts"))
+            from consumer_windows_bootstrap_inputs import prepare
+            windows_setup = prepare(payload, cache, target)
         signing = None
         native_dependencies = native_dependency_audit(payload, python, target)
         if mac_signing_identity is not None:
@@ -414,6 +428,8 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
             manifest["build_inputs"]["native_dependencies"] = native_dependencies
         if prerequisite_receipt is not None:
             manifest["build_inputs"]["native_prerequisites"] = prerequisite_receipt
+        if windows_setup is not None:
+            manifest["build_inputs"]["windows_bootstrap"] = windows_setup
         if runtime_descriptor is not None:
             runtime_descriptor["local_roots"] = ["python/Lib/site-packages" if target.startswith("windows-")
                                                  else "python/lib/python3.13/site-packages"]
@@ -424,6 +440,10 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
             from amplifier_web.consumer_runtime import load_runtime
             load_runtime(payload, expected_sha256=digest(payload / "bundle.json"))
         payload.rename(output)
+    if composition_application is not None:
+        from amplifier_web.consumer_composition import package_runtime
+        package_runtime(output, composition_application, runtime_output,
+                        expected_manifest_sha256=digest(output / "bundle.json"), target=target)
     return manifest
 
 
@@ -442,6 +462,12 @@ def main() -> None:
                         help="Sign native runtime before inventory; '-' is explicitly ad-hoc candidate signing")
     parser.add_argument("--native-prerequisites", type=Path,
                         help="Verified build-only native library receipt and redistributable notice")
+    parser.add_argument("--composition-application", type=Path,
+                        help="The once-produced common app archive for splitting this native runtime")
+    parser.add_argument("--runtime-output", type=Path,
+                        help="New reusable runtime ZIP; signing and full native validation still run first")
+    parser.add_argument("--windows-bootstrap", action="store_true",
+                        help="Capture pinned native Windows setup tools in the inventoried reusable runtime")
     from amplifier_web.app_optional_features import OPTIONAL_EXTRAS
     parser.add_argument("--feature", dest="features", action="append", choices=sorted(OPTIONAL_EXTRAS),
                         help="Explicit packaged capability; transitive packages do not select optional features")

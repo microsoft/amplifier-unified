@@ -82,7 +82,8 @@ def test_accessible_ux_composition_preserves_every_prior_owner():
     host = json.loads((ROOT / 'tests/web/browser-checks.json').read_text())
     plan = current_plan()
     additions = accessible_ux_browser_additions(plan['scenarios'])
-    later = sidebar_preferences_browser_addition(plan['scenarios'])
+    later = (sidebar_preferences_browser_addition(plan['scenarios'])
+             | update_channels_browser_addition(plan['scenarios']))
     assert len(additions) == 32 and len(plan['scenarios']) == 215 + len(later)
     assert host['scenarioOrder'][-32:] == [row['id'] for row in accessible_ux_owners()]
     previous = [row['id'] for row in plan['scenarios'] if row['id'] not in additions | later]
@@ -133,6 +134,36 @@ def queued_messages_browser_addition(rows, readiness_scripts=()):
 def sidebar_preferences_browser_addition(rows, readiness_scripts=()):
     return selected_client_browser_addition(
         rows, readiness_scripts, 'sidebar-preferences', current=True)
+
+
+def update_channels_browser_addition(rows, readiness_scripts=()):
+    """The real settings/Stop journey has one maintained host owner."""
+    name = 'update-channels'
+    script = 'tests/web/update-channels-browser.mjs'
+    expected = {'id': name, 'command': ['node', script],
+                'env': {'AMPLIFIER_TEST_ARTIFACTS': '{root}/output/browser-checks/' + name}}
+    owners = [row for row in rows if row['id'] == name
+              or any(Path(part).name == Path(script).name for part in row['command'])]
+    assert owners == [expected], 'update-channels: expected one exact host owner'
+    assert not any(Path(part).name == Path(script).name for part in readiness_scripts), (
+        'update-channels: duplicate readiness owner')
+    return {name}
+
+
+@pytest.mark.parametrize('fault', ['missing', 'duplicate', 'command', 'cwd', 'environment', 'readiness'])
+def test_update_channels_requires_exact_host_owner(fault):
+    rows = current_plan()['scenarios']
+    assert update_channels_browser_addition(rows) == {'update-channels'}
+    owner = next(row for row in rows if row['id'] == 'update-channels')
+    readiness = ()
+    if fault == 'missing': rows.remove(owner)
+    elif fault == 'duplicate': rows.append({**owner, 'id': 'renamed-copy'})
+    elif fault == 'command': owner['command'].append('--skip')
+    elif fault == 'cwd': owner['cwd'] = '.build/web-client'
+    elif fault == 'environment': owner['env']['UNEXPECTED'] = '1'
+    else: readiness = (owner['command'][1],)
+    with pytest.raises(AssertionError, match='update-channels'):
+        update_channels_browser_addition(rows, readiness)
 
 
 @pytest.mark.parametrize('identity', ['queued-messages', 'sidebar-preferences'])
@@ -1487,6 +1518,7 @@ def test_linked_instances_has_one_client_owner_and_preserves_prior_order():
     additions = (suggestion_readiness_browser_addition(plan['scenarios'])
                  | queued_messages_browser_addition(plan['scenarios'])
                  | sidebar_preferences_browser_addition(plan['scenarios'])
+                 | update_channels_browser_addition(plan['scenarios'])
                  | accessible_ux_browser_additions(plan['scenarios']))
     previous = [name for name in host['scenarioOrder']
                 if name not in {'linked-instances', 'session-health-retry-preparation', 'peer-rollup'} | additions]
@@ -1589,6 +1621,7 @@ def browser_additions_after_update_configuration_hold(rows, readiness_scripts=()
             | suggestion_readiness_browser_addition(rows, readiness_scripts)
             | queued_messages_browser_addition(rows, readiness_scripts)
             | sidebar_preferences_browser_addition(rows, readiness_scripts)
+            | update_channels_browser_addition(rows, readiness_scripts)
             | accessible_ux_browser_additions(rows, readiness_scripts))
 
 

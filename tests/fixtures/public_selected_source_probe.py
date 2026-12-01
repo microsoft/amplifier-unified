@@ -153,7 +153,9 @@ async def test_public_selected_source_manager(tmp_path, monkeypatch, case):
     manager = updates.UpdateManager(app); app.update_manager = manager
     # App publication is outside this component repair. All component discovery,
     # remote resolution, selection, preparation and activation are real owners.
-    async def application(): return {'id': 'application', 'status': 'current'}
+    async def application(*, channel):
+        assert channel == 'recommended'
+        return {'id': 'application', 'status': 'current'}
     monkeypatch.setattr(app_updates, 'check', application)
     create = asyncio.create_subprocess_exec
     probes = []

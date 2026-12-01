@@ -501,6 +501,7 @@ jobs:
           name: consumer-host-${{ matrix.target }}
           path: |
             ${{ runner.temp }}/native-consumer/archive
+            ${{ runner.temp }}/native-consumer/composition
             ${{ runner.temp }}/native-consumer/windows-setup
             ${{ runner.temp }}/native-consumer/producer-scripts
             ${{ runner.temp }}/native-consumer/producer-scripts.json

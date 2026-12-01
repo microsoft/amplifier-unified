@@ -718,6 +718,9 @@ class AppService:
                 self.state["settings"]["bundle"] = "anchors"
             self.state["defaultBundleMigration"] = True
         update_options = self.state["settings"].setdefault("updates", {})
+        from .release_channel_settings import apply_setup
+        apply_setup(self)
+        update_options.setdefault("channel", "recommended")
         update_options.setdefault("autoCheck", True)
         update_options.setdefault("autoInstall", update_options["autoCheck"])
         update_options.setdefault("intervalHours", DEFAULT_CHECK_INTERVAL_HOURS)
@@ -4311,8 +4314,19 @@ class AppService:
                     raise AppError("Enter a default bundle.")
                 if "updates" in patch:
                     options = patch["updates"]
-                    if not isinstance(options,dict) or set(options)-{"autoCheck","autoInstall","intervalHours"}:
+                    if not isinstance(options,dict) or set(options)-{"autoCheck","autoInstall","intervalHours","channel"}:
                         raise AppError("Invalid update settings.")
+                    if "channel" in options:
+                        from .release_channels import channel
+                        try:
+                            channel(options["channel"])
+                        except ValueError as error:
+                            raise AppError(str(error)) from error
+                        updates = self.state.get("updates", {})
+                        if options["channel"] != self.state["settings"].get("updates", {}).get("channel", "recommended") and (
+                                any(updates.get(key) for key in ("pendingApp", "pendingRestart", "pendingReplacement"))
+                                or updates.get("phase") in {"staging", "activating"}):
+                            raise AppError("Let the current update finish before changing channels.")
                     for key in ("autoCheck","autoInstall"):
                         if key in options and type(options[key]) is not bool: raise AppError("Update switches must be true or false.")
                     if "intervalHours" in options and (type(options["intervalHours"]) is not int or options["intervalHours"] not in CHECK_INTERVAL_HOURS):

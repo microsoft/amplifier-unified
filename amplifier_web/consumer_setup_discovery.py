@@ -95,6 +95,21 @@ def legacy_bootstrap_identity(prefix):
     return identity
 
 
+def legacy_version(prefix):
+    """Read the recognized old app's version without executing its program."""
+    from email.parser import BytesParser
+    prefix = _path(prefix)
+    entries = list(prefix.glob('lib/python*/site-packages/amplifier_unified-*.dist-info/METADATA'))
+    if len(entries) != 1:
+        raise ValueError('The existing application version could not be identified.')
+    raw, _ = _read_software(entries[0], single_link=False)
+    metadata = BytesParser().parsebytes(raw)
+    version = metadata.get('Version', '')
+    if metadata.get('Name') != 'amplifier-unified' or not re.fullmatch(r'\d+\.\d+\.\d+', version):
+        raise ValueError('The existing application version could not be identified.')
+    return version
+
+
 def _read_software(path, *, single_link):
     """Read identity data only; metadata may use uv's shared package links."""
     path = _path(path)

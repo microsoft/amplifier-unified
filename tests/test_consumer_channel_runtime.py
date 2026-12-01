@@ -1,0 +1,325 @@
+"""Channel default selection against a real composed, admitted payload.
+
+Only candidate subprocess qualification and the worker transport are synthetic;
+composition, serving proof, source admission, startup, inventory and saved
+execution binding use their ordinary owners. No model or live installation runs.
+"""
+import asyncio
+import copy
+import json
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from amplifier_web import consumer_updates, execution_suspension, update_sequence, updates
+from amplifier_web.host import config as configuration
+from amplifier_web.runtime import RuntimeManager, RuntimeStartupError
+from test_consumer_composition import downloaded_delivery, staged_rows
+from test_consumer_updates import fake_runner
+from test_runtime_retention import SCRIPT
+
+
+@pytest.fixture
+async def channel(tmp_path, monkeypatch):
+    downloads, delivery = downloaded_delivery(tmp_path)
+    preview = tmp_path / 'preview'
+    consumer_updates.stage_payload(downloads, preview, delivery)
+    run, _ = fake_runner(staged_rows(preview))
+    home = tmp_path / 'home'
+    candidate = await consumer_updates.stage_candidate(home, downloads, delivery=delivery,
+        version='1.0.0', revision='a' * 40, target='linux-x86_64', run=run)
+    runtime = consumer_updates.selected_runtime(candidate['folder'], candidate)
+    for key, value in runtime.environment().items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(home))
+    monkeypatch.setattr(consumer_updates.sys, 'prefix', str(candidate['prefix']))
+    config = configuration.read_config(home, home=home, global_only=True)
+    config.settings['config'] = {'providers': [{'module': 'provider-openai', 'config': {'model': 'fixture'}}]}
+    monkeypatch.setattr(configuration, 'read_config', lambda *args, **kwargs: config)
+    source = update_sequence.git_source(runtime.sources[0]['uri'])
+    monkeypatch.setattr(update_sequence, 'included_sources', lambda: ({'worker'}, [source.copy()]))
+    consumer_updates._observed_runtime.cache_clear()
+    # A real prior component generation remains selected for old/custom work.
+    old = 'c' * 32
+    receipt = home / 'updates/releases' / old
+    receipt.mkdir(parents=True)
+    for name in ('runtime.toml', 'runtime.lock', 'runtime-installed.json', 'validated.json'):
+        (receipt / name).write_text('{}')
+    (receipt / 'runtime-project.json').write_text(json.dumps({'project': 'q-' + old}))
+    (home / 'updates/active.json').write_text(json.dumps({'current': old}))
+    before = {path: path.read_bytes() for path in (home / 'updates').rglob('*') if path.is_file()}
+    return SimpleNamespace(home=home, candidate=candidate, runtime=runtime, config=config,
+                           source=source, old=old, before=before)
+
+
+def unchanged(channel):
+    assert all(path.read_bytes() == content for path, content in channel.before.items())
+
+
+def classify(channel, rows=None):
+    return update_sequence.classify(channel.home, rows or [], selection={
+        'sources': [channel.source.copy()], 'witness': 'f' * 64})
+
+
+async def test_default_inventory_uses_captured_graph_with_old_generation_retained(channel):
+    rows = classify(channel, [{'kind': 'runtime dependency', 'id': 'worker', 'package': 'worker',
+                              'eligible': True, 'status': 'not_checked', 'current': '1.0.0',
+                              'registryManaged': True}])
+    assert len(rows) == 2
+    assert all(row['channelManaged'] and not row['eligible'] and row['status'] == 'current' for row in rows)
+    assert rows[0]['current'] == rows[0]['latest'] == '2.0.0'
+    assert rows[1]['current'] == rows[1]['latest'] == 'f' * 40
+    assert all(row['channelManifestSha256'] == channel.runtime.sha256 for row in rows)
+    unchanged(channel)
+
+
+@pytest.mark.parametrize('kind', ['pin', 'local-change', 'override', 'smart-tool', 'custom-source'])
+async def test_channel_projection_preserves_independent_choices(channel, kind):
+    row = {**channel.source, 'id': 'choice', 'kind': 'bundle / module',
+           'current': 'e' * 40, 'eligible': True, 'status': 'not_checked'}
+    if kind == 'pin':
+        row.update(status='pinned', eligible=False)
+    elif kind == 'local-change':
+        row.update(status='local_changes', eligible=False)
+    elif kind == 'override':
+        row['override'] = True
+    elif kind == 'smart-tool':
+        row['kind'] = 'smart tool'
+    else:
+        row['url'] = 'https://example.invalid/custom'
+    expected = copy.deepcopy(row)
+    result = classify(channel, [row])[0]
+    assert all(result[key] == value for key, value in expected.items())
+    assert not result.get('channelManaged')
+    unchanged(channel)
+
+
+@pytest.mark.parametrize('choice', ['module-override', 'instance-override', 'source-pin', 'profile', 'behavior'])
+async def test_explicit_custom_configuration_retains_ordinary_generation(channel, choice):
+    uri = channel.runtime.sources[0]['uri']
+    if choice == 'module-override':
+        channel.config.settings['sources'] = {'modules': {'work': uri}}
+    elif choice == 'instance-override':
+        channel.config.settings['overrides'] = {'work': {'source': uri}}
+    elif choice == 'source-pin':
+        channel.config.settings['config']['providers'][0]['source'] = uri.rsplit('@', 1)[0] + '@' + 'e' * 40
+    elif choice == 'profile':
+        channel.config.settings['bundle'] = {'added': {'custom': uri}}
+    else:
+        channel.config.settings['bundle'] = {'app': ['/custom/behavior.yaml']}
+    manager = RuntimeManager()
+    manager.home = channel.home
+    assert manager._consumer_runtime(channel.old, home=channel.home,
+        session={'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'}) is None
+    assert not any(row.get('channelManaged') for row in classify(channel))
+    unchanged(channel)
+
+
+async def test_default_check_skips_remote_packages_and_sources_but_checks_custom(channel, monkeypatch):
+    from amplifier_web import app_updates
+    from amplifier_web.service import AppService
+    async def close(): pass
+    service = AppService(channel.home, SimpleNamespace(close=close), workspace=channel.home)
+    manager = updates.UpdateManager(service)
+    service.update_manager = manager
+    async def application(**kwargs):
+        return {'id': 'application', 'kind': 'app', 'status': 'current'}
+    async def inventory(**kwargs):
+        rows = [{'id': 'worker', 'package': 'worker', 'kind': 'runtime dependency',
+                 'current': '1.0.0', 'status': 'not_checked', 'eligible': True, 'registryManaged': True},
+                {'id': 'custom', 'kind': 'bundle / module', 'url': 'https://example.invalid/custom',
+                 'ref': 'main', 'current': '1' * 40, 'status': 'not_checked', 'eligible': True}]
+        return update_sequence.classify(channel.home, rows, selection=update_sequence.app_selection(channel.home))
+    queries = []
+    async def remote(*args, **kwargs):
+        queries.append(args)
+        assert 'https://example.invalid/custom' in args
+        return '2' * 40 + '\trefs/heads/main'
+    async def registry(*args): pytest.fail('Channel packages must not query a registry')
+    monkeypatch.setattr(app_updates, 'check', application)
+    monkeypatch.setattr(manager, 'inventory_sources', inventory)
+    monkeypatch.setattr(updates, 'process', remote)
+    monkeypatch.setattr('amplifier_web.runtime_registry_updates.check', registry)
+    try:
+        await manager.check()
+        assert queries and service.state['updates']['error'] is None, service.state['updates']
+        assert [row['id'] for row in manager.inventory if row['status'] == 'update'] == ['custom']
+        unchanged(channel)
+    finally:
+        await service.close()
+
+
+@pytest.fixture
+async def worker(channel, monkeypatch):
+    manager = RuntimeManager()
+    manager.home = channel.home
+    manager.retention.wake = lambda: None
+    commands, preparations = [], []
+    original_spawn = asyncio.create_subprocess_exec
+    async def spawn(*command, **kwargs):
+        commands.append((command, kwargs['env'].copy()))
+        return await original_spawn(sys.executable, '-c', SCRIPT, **kwargs)
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
+    monkeypatch.setattr('amplifier_web.runtime._WINDOWS', False)
+    async def ensure(home, generation, session, **kwargs):
+        preparations.append(generation)
+        return generation
+    monkeypatch.setattr('amplifier_web.runtime_profiles.ensure', ensure)
+    original_command = manager._command
+    def command(generation, **kwargs):
+        if kwargs.get('packaged') is not None:
+            return original_command(generation, **kwargs)
+        return ['custom-generation', generation]
+    monkeypatch.setattr(manager, '_command', command)
+    async def emit(*args): pass
+    session = {'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'}
+    yield SimpleNamespace(manager=manager, commands=commands, preparations=preparations,
+                          session=session, emit=emit)
+    await manager.close()
+
+
+async def test_new_default_worker_uses_channel_python_without_leasing_old_generation(channel, worker):
+    await worker.manager.start(worker.session, worker.emit)
+    row = worker.manager.workers['chat']
+    command, environment = worker.commands[0]
+    assert command[0] == str(channel.runtime.python)
+    assert environment['AMPLIFIER_CONSUMER_BUNDLE_SHA256'] == channel.runtime.sha256
+    assert not worker.preparations
+    assert row['generation'] is None and row['source_generation'] is None
+    assert json.loads(row['generation_lease'].read_bytes())['generation'] is None
+    assert row['channel_runtime'] == channel.runtime.sha256 and not row['update_pending']
+    worker.manager.promote_generation('d' * 32)
+    assert not row['update_pending']
+    worker.manager.bind_configuration_revision(lambda: 1)
+    worker.manager.promote_generation('d' * 32)
+    assert row['update_pending']  # A real configuration change still retires it normally.
+    unchanged(channel)
+
+
+async def test_saved_module_edit_prepares_old_generation_then_real_stamp_edit_recreates(channel, worker):
+    from amplifier_web.shared_state import mounted_configuration_stamp
+    await worker.manager.start(worker.session, worker.emit)
+    first = worker.manager.workers['chat']
+    folder = channel.home / 'sessions/chat'
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / 'configuration.json'
+    path.write_text('{}')
+    first['configurationInputs'] = [str(path)]
+    first['configurationStamp'] = mounted_configuration_stamp(channel.home, 'chat', channel.home, extra_paths=[path])
+    first['idle'] = True
+    path.write_text(json.dumps({'tools': [{'module': 'work', 'source': channel.runtime.sources[0]['uri']}]}))
+    await worker.manager.start(worker.session, worker.emit)
+    current = worker.manager.workers['chat']
+    assert current is not first and first['process'].returncode == 0
+    assert worker.preparations == [channel.old]
+    assert current['generation'] == current['source_generation'] == channel.old
+    assert 'channel_runtime' not in current
+    assert 'AMPLIFIER_CONSUMER_BUNDLE' not in worker.commands[-1][1]
+    unchanged(channel)
+
+
+@pytest.mark.parametrize('tamper', [False, True])
+async def test_paused_execution_uses_only_its_original_generation(channel, worker, monkeypatch, tamper):
+    binding = execution_suspension.runtime_binding(channel.home, channel.old, channel.old)
+    record = {'version': 1, 'state': 'paused', 'epoch': 'saved', 'sessionId': 'chat', 'revision': 1,
+              'interruptionRevision': 0, 'runtime': binding, 'frame': {}, 'children': [],
+              'envelope': {'session_id': 'chat', 'epoch': 'saved', 'turn': {'continuation': {}}}}
+    execution_suspension.save(channel.home, 'chat', record, lambda: None)
+    control = execution_suspension.path(channel.home, 'chat').read_bytes()
+    monkeypatch.setattr(worker.manager, '_consumer_runtime', lambda *a, **k: pytest.fail('Paused execution was reselected'))
+    if tamper:
+        (channel.home / 'updates/releases' / channel.old / 'runtime.lock').write_text('changed')
+        with pytest.raises(RuntimeStartupError):
+            await worker.manager.start(worker.session, worker.emit)
+        assert not worker.commands
+    else:
+        await worker.manager.start(worker.session, worker.emit)
+        row = worker.manager.workers['chat']
+        assert row['generation'] == row['source_generation'] == channel.old
+        assert row['execution_runtime'] == binding and 'channel_runtime' not in row
+        assert worker.commands[0][0] == ('custom-generation', channel.old)
+        assert 'AMPLIFIER_CONSUMER_BUNDLE' not in worker.commands[0][1]
+        unchanged(channel)
+    assert execution_suspension.path(channel.home, 'chat').read_bytes() == control
+    assert not worker.preparations
+
+
+async def test_same_app_new_runtime_invalidates_only_existing_inventory_signature(channel, monkeypatch):
+    from amplifier_web import update_inventory_index
+    manager = SimpleNamespace(home=channel.home, directory=channel.home / 'updates',
+                              service=SimpleNamespace(state={'settings': {}}))
+    key = update_inventory_index.signature(manager)
+    assert update_inventory_index.signature(manager) == key
+    monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256', 'b' * 64)
+    assert update_inventory_index.signature(manager) != key
+    unchanged(channel)
+
+
+async def test_repeated_channel_inventory_verifies_payload_once_but_custom_edits_take_effect(channel, monkeypatch):
+    load = consumer_updates.load_runtime
+    calls = []
+    def observe(*args, **kwargs):
+        calls.append(args[0])
+        return load(*args, **kwargs)
+    monkeypatch.setattr(consumer_updates, 'load_runtime', observe)
+    assert all(classify(channel)[0]['channelManaged'] for _ in range(4))
+    assert len(calls) == 1
+    channel.config.settings['sources'] = {'modules': {'work': channel.runtime.sources[0]['uri']}}
+    assert not any(row.get('channelManaged') for row in classify(channel))
+    assert len(calls) == 1
+    unchanged(channel)
+
+
+async def test_same_application_new_runtime_selects_new_captured_source(channel, tmp_path, monkeypatch):
+    from amplifier_web import consumer_composition as composition, consumer_bundles as bundles
+    from amplifier_web import update_inventory_index
+    from test_consumer_composition import application, complete_host, asset
+    parent = tmp_path / 'new-runtime'
+    parent.mkdir()
+    app, descriptor = application(parent)
+    host, manifest = complete_host(parent, app, descriptor, 'linux-x86_64')
+    sources_file = host / 'runtime/sources.json'
+    sources = json.loads(sources_file.read_bytes())
+    sources['sources'][0]['revision'] = 'e' * 40
+    body = composition._json(sources)
+    sources_file.write_bytes(body)
+    manifest['files'] = [composition._facts('runtime/sources.json', body)
+                         if row['path'] == 'runtime/sources.json' else row for row in manifest['files']]
+    (host / 'bundle.json').write_bytes(composition._json(manifest))
+    downloads = parent / 'downloads'
+    downloads.mkdir()
+    runtime_zip = downloads / 'runtime.zip'
+    composition.package_runtime(host, app, runtime_zip,
+        expected_manifest_sha256=bundles.manifest_digest(host), target='linux-x86_64')
+    app_zip = downloads / 'application.zip'
+    app_zip.write_bytes(app.read_bytes())
+    manifest_file = downloads / 'manifest.json'
+    composition.write_manifest(app_zip, runtime_zip, manifest_file)
+    recipe = {**channel.candidate['consumerBundle']['recipe'], 'sequence': 2,
+              'application': asset(app_zip), 'runtime': asset(runtime_zip), 'manifest': asset(manifest_file)}
+    delivery = {'kind': 'composed', 'recipe': recipe, 'target': recipe['target'],
+                'manifestSha256': recipe['manifest']['sha256']}
+    manager = SimpleNamespace(home=channel.home, directory=channel.home / 'updates',
+                              service=SimpleNamespace(state={'settings': {}}))
+    key = update_inventory_index.signature(manager)
+    assert classify(channel)[0]['current'] == 'f' * 40
+    preview = parent / 'preview'
+    consumer_updates.stage_payload(downloads, preview, delivery)
+    run, _ = fake_runner(staged_rows(preview))
+    candidate = await consumer_updates.stage_candidate(channel.home, downloads, delivery=delivery,
+        version='1.0.0', revision='a' * 40, target='linux-x86_64', run=run)
+    selected = consumer_updates.selected_runtime(candidate['folder'], candidate)
+    for name, value in selected.environment().items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(consumer_updates.sys, 'prefix', str(candidate['prefix']))
+    assert selected.manifest['version'] == channel.runtime.manifest['version']
+    assert selected.manifest['source'] == channel.runtime.manifest['source']
+    assert selected.sha256 != channel.runtime.sha256
+    assert update_inventory_index.signature(manager) != key
+    assert classify(channel)[0]['current'] == 'e' * 40
+    worker = RuntimeManager()
+    worker.home = channel.home
+    assert worker._consumer_runtime(channel.old, home=channel.home,
+        session={'id': 'new-chat', 'workspace': str(channel.home), 'bundle': 'work'}).sha256 == selected.sha256
+    unchanged(channel)

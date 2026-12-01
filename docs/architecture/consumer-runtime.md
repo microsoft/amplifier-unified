@@ -22,23 +22,30 @@ building packages or installing dependencies. Incomplete or changed payloads fai
 closed; they do not trigger a replacement download during worker preparation.
 Manifest coverage alone does not establish that a profile has passed a real chat.
 
-Independently selected component generations keep their existing preparation and
-qualification. Custom profiles, extension sources and edited session configuration
-also keep the ordinary runtime owner. Provider model settings alone do not require
-another dependency environment. Optional features come from the selected payload's
-declaration and use the current public feature names.
+Custom profiles, explicit source choices and module-source edits keep the ordinary
+runtime owner and its existing component generation. Provider model settings alone
+do not require another dependency environment. A composed channel release selects
+the verified packaged environment for new default workers even when an old
+component pointer remains. It neither changes that pointer nor switches an existing
+worker. A paused execution always remounts its recorded generation and receipts;
+missing or changed receipts refuse resumption rather than selecting another graph.
+Optional features come from the selected payload's declaration.
 
 Before the first independent component generation, update inventory recognizes
 the verified serving payload as the included profiles' existing environment.
 It uses the same profile/configuration eligibility as chat admission and the
 installation-bound, cached payload reader; a manifest's presence or the legacy
-setup health record alone is insufficient. Captured source commits remain
-ordinary branch-check inputs, so a newer commit is still an update. Unknown
-extensions, missing declared packages/sources and selected component generations
-keep their existing preparation rules. Inventory neither rewrites prior failure
-evidence nor authorizes preparation, and source admission still verifies bytes
-when a chat loads them. Cold payload verification runs outside the host event
-loop; repeated inventory reads reuse the existing bounded verification cache.
+setup health record alone is insufficient. Historical complete payloads keep their
+ordinary branch checks. For composed channel releases, default components report
+the captured package/source versions and do not independently query registries or
+moving branches. Custom sources, explicit pins, local changes and Smart Tools
+retain their own update rules. The selected payload digest invalidates the existing
+inventory index even when only the runtime changes. Inventory neither rewrites
+prior failure evidence nor authorizes preparation, and source admission still
+verifies bytes when a chat loads them. Cold payload verification runs outside the
+host event loop; repeated inventory reads reuse the bounded verification cache.
+An unrelated component promotion does not retire a channel-bound worker; normal
+configuration revision and per-chat source/configuration checks still do.
 
 [`consumer_updates`](../../amplifier_web/consumer_updates.py) qualifies a candidate's
 installed package, worker imports and exact component graph. Staging publishes no
@@ -56,6 +63,76 @@ recovery with synthetic state. They do not establish a live macOS upgrade. That
 requires the exact retained bootstrap and newly built payload, with observed
 service health, served assets, worker behavior and preserved installation identity.
 Native acceptance remains attached to the exact produced payload.
+
+## One application and reusable platform runtimes
+
+The online installer and updater may select an immutable composition recipe:
+`schemaVersion: 1`, `kind: "amplifier-release"`, application `version` and
+`revision`, `target`, positive per-target `sequence`, and `application`, `runtime`
+and `manifest` assets. Each asset has its exact official GitHub release URL,
+SHA-256 and byte size. The sequence distinguishes a newly qualified runtime for
+the same app version. Selection and promotion belong to the release-channel
+owner; a recipe or checksum alone grants no publication or installation authority.
+
+`scripts/package_consumer_composition.py application` makes the common application
+ZIP once from the original universal wheel. All platforms use those exact bytes.
+Its installed metadata retains the captured wheel identity and source stamp.
+The existing module launchers remain the entry points; generated wheel console
+shims are not another application distribution. Native code belongs to the
+platform runtime and cannot enter this pure application archive.
+
+The `runtime` command splits an already verified native payload after signing.
+It removes the app's own installed files and retains private Python, dependencies,
+source snapshots, licenses and native signatures unchanged. Its closure binds
+Python/support inputs, selected packages and sources, optional features, native
+inputs and the app's dependency declarations. A different declaration requires
+another qualified runtime. A retained dependency that refers back to the app
+additionally binds the original app version. Custom source choices keep their
+existing separate preparation owner.
+
+The `manifest` command selects a complete inventory from that app and an exact
+runtime closure. `compose` checks all selected artifacts, refuses overlapping
+paths, and creates the existing single payload layout. There is no import overlay,
+dependency resolver or running service. The normal full inventory, source graph,
+worker qualification, safe activation and rollback checks still follow. Native
+files are never rewritten by composition; their original signing evidence remains
+required. Common app changes can reuse a matching runtime without another native
+materialization or signing run.
+
+The canonical release verifier creates `amplifier-application-X.Y.Z.zip` beside
+the original wheel once. Its package qualification receipt and `SHA256SUMS` cover
+the exact archive. Repeated verification checks it against the original wheel and
+keeps its captured installation metadata; publishing never regenerates it for
+another machine. The native candidate freezes this common archive's hash and size
+with the original source inputs, passes it to the existing host packager, and
+retains `composition/inputs.json` plus the runtime ZIP in its original artifact.
+This extraction does not add a native build. An ad-hoc Mac candidate is still not a
+signed public runtime: the signing owner verifies the split against the final
+Developer ID payload and notarization receipts, preserving its exact signatures.
+
+The ordinary publisher uses `release.py publish-assets` for a composition-capable
+selected source. It publishes the immutable application files without moving
+GitHub's latest marker or advertising the app to old updaters. Calling the older
+`publish` command on that source has the same effect. `publish-platform` can append
+verified platform files but cannot bypass this separation. Historical selected
+sources retain their original publisher behavior.
+
+Explicit `release.py advertise` is the transition to old-reader discovery. The
+existing native delivery verifier must first accept complete, legacy-form payloads
+for every declared target. The public Recommended catalog must cover every target
+at this app version or later, with exact immutable source and available asset
+sizes/digests. The check captures one catalog and uses public GitHub metadata,
+reusing earlier package smoke instead of downloading unchanged large runtimes.
+It then invokes the existing advertisement owner, which verifies all public files
+before adding discovery entries. It uploads no application or runtime package.
+This does not itself replace an installed stable launcher: the app's canonical
+installation/transition checks still determine whether composed updates can run.
+
+The durable delivery is `{kind: "composed", recipe, target, manifestSha256}`;
+`manifestSha256` is the recipe's complete manifest hash, never a fabricated ZIP
+hash. `consumer_updates.stage_payload` consumes the downloaded `application.zip`,
+`runtime.zip` and `manifest.json` and feeds ordinary preparation and repair.
+Historical complete-ZIP receipts retain their original reader and meaning.
 
 Windows Setup consumes the same canonical complete ZIP and manifest. Its packaged
 path expands the selected interpreter, host and Work sources without a package
@@ -245,12 +322,15 @@ as an update. An uncertain publication is inspected before retrying; an identica
 completed upload can be reused without overwriting it. The older online Windows
 preview installer must not occupy the complete installer's asset name.
 
-After verifying the published application or platform, the same publisher appends
+For historical sources, after verifying the published application or platform,
+the same publisher appends
 its unique availability advertisement to the complete bridge release. The
 bridge's original assets and checksums remain unchanged. Advertisements identify immutable
 version-release records; they do not supply installation authority or replace the
 original package checks. A target uploaded without its advertisement is not yet
 discoverable. Retry inspects and reuses identical bytes without replacing them.
+Composition-capable sources use the explicit all-target transition above instead
+of advertising as part of each upload.
 
 An advertisement is a discovery entry, not a record. A reader selects only the
 highest advertised version for its own target, so the publisher removes

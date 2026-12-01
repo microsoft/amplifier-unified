@@ -283,7 +283,8 @@ async def test_a_component_update_completes_with_an_openai_api_connection(tmp_pa
 
     other_component_update("Another component has an update")
 
-    async def application_current():
+    async def application_current(*, channel):
+        assert channel == 'recommended'
         return {"id": "application", "label": "Synthetic current host", "status": "current"}
 
     monkeypatch.setattr(app_updates, "check", application_current)

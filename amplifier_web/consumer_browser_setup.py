@@ -1,0 +1,129 @@
+"""Canonical local browser completion after qualified Linux setup.
+
+The shared online entry and retained .run wrapper use these same functions.
+This owner exports only the existing public CA; it never changes browser trust.
+"""
+from __future__ import annotations
+
+import html
+import ipaddress
+import os
+from pathlib import Path
+import subprocess
+import sys
+from urllib.parse import urlsplit
+
+
+def desktop_entry(launcher: Path, destination: Path):
+    """Add a per-user shortcut; never replace a different existing entry."""
+    if any(ord(char) < 32 or ord(char) == 127 for char in str(launcher)):
+        raise ValueError("The installed launcher has an invalid path")
+    # Desktop Exec is not a shell command. Escape its own quoted-argument and
+    # field-code syntax rather than relying on shell quoting.
+    command = str(launcher).replace("\\", "\\\\").replace('"', '\\"')
+    command = command.replace("`", "\\`").replace("$", "\\$").replace("%", "%%")
+    content = ("[Desktop Entry]\nType=Application\nName=Amplifier\n"
+               "Comment=Open your local Amplifier host\n"
+               f'Exec="{command}" open\nTerminal=false\n'
+               "Icon=applications-development\nCategories=Development;\n")
+    if destination.exists():
+        if destination.is_symlink() or destination.read_text() != content:
+            raise ValueError("An existing Amplifier shortcut differs; it was preserved")
+        return str(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("x") as stream:
+        stream.write(content)
+    destination.chmod(0o600)
+    return str(destination)
+
+
+def browser_guidance(result):
+    """Offer the local public certificate without importing trust or private keys."""
+    network = result["network"]
+    origin = network["origin"]
+    address = urlsplit(origin)
+    if network.get("mode") == "retained-loopback-http":
+        # Only the canonical retained loopback response omits CA metadata.
+        # No certificate guide or trust-store work belongs to this address.
+        if (set(network) != {"mode", "origin"} or address.scheme != "http" or not address.hostname
+                or not ipaddress.ip_address(address.hostname).is_loopback
+                or address.username is not None or address.password is not None
+                or address.path or address.query or address.fragment
+                or address.port is None or not 1 <= address.port <= 65535):
+            raise ValueError("Setup did not return the existing local address")
+        return None
+    if "mode" in network or address.scheme != "https":
+        raise ValueError("Setup did not return a supported connection address")
+    root = Path(result["root"])
+    folder = root / "browser-setup"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    if folder.is_symlink():
+        raise ValueError("The browser setup folder must be ordinary")
+    home = Path(result["home"])
+    certificate = Path(result["network"].get("caCertificate", home / "config/tls/ca.crt"))
+    if certificate.resolve() != home / "config/tls/ca.crt":
+        raise ValueError("The public certificate does not belong to this installation")
+    selected = certificate.read_bytes()
+    exported = folder / "amplifier-ca.crt"
+    if exported.exists():
+        if exported.is_symlink() or exported.read_bytes() != selected:
+            raise ValueError("The earlier exported certificate differs; it was preserved")
+    else:
+        with exported.open("xb") as stream:
+            stream.write(selected)
+        exported.chmod(0o644)
+    # Fingerprint is the ordinary TLS owner's certificate fingerprint, not a
+    # hash of the PEM transport formatting. The guide is created on this host.
+    fingerprint = result["network"]["caFingerprint"]
+    guide = folder / "index.html"
+    text = ("<!doctype html><meta charset=utf-8><title>Amplifier browser setup</title>"
+            "<h1>Your Amplifier host uses HTTPS</h1><p>The host is installed. This installer has not changed your computer's certificate trust.</p>"
+            '<p><a href="amplifier-ca.crt">Open or save this host’s public certificate</a> and use your operating system or browser certificate settings to trust it for websites. '
+            "Your system may ask you to approve that change. Linux browsers differ in which certificate store they use.</p>"
+            "<p>Compare the certificate’s SHA-256 fingerprint with this value before adding it:</p><pre>" + html.escape(fingerprint) + "</pre>"
+            '<p><a href="' + html.escape(origin, quote=True) + '">Open Amplifier</a> after setup. Do not bypass a certificate warning. '
+            "PWA installation is available when your browser accepts the secure connection.</p>"
+            "<p>This file contains public certificate material only. It does not sign you in or establish that another device can reach this host.</p>")
+    if guide.exists() and (guide.is_symlink() or guide.read_text() != text):
+        raise ValueError("The existing browser setup guide differs; it was preserved")
+    if not guide.exists():
+        with guide.open("x") as stream:
+            stream.write(text)
+        guide.chmod(0o600)
+    return {"guide": str(guide), "publicCertificate": str(exported), "caFingerprint": fingerprint,
+            "trustChanged": False, "browserVerified": False}
+
+
+def open_browser_setup(guide):
+    """Show the existing local trust instructions before the HTTPS entry."""
+    return open_browser(Path(guide).as_uri())
+
+
+def open_browser(address):
+    opened = subprocess.run([
+        sys.executable, "-B", "-I", "-c",
+        "import sys, webbrowser; sys.exit(0 if webbrowser.open(sys.argv[1]) else 1)",
+        address], timeout=60)
+    return opened.returncode == 0
+
+
+def finish(result, *, no_open=False):
+    """Complete ordinary Linux entry; headless and stopped hosts stay quiet."""
+    if sys.platform != "linux" or result.get("ok") is not True or result.get("status") not in {"ready", "installed"}:
+        return result
+    result = dict(result)
+    guidance = browser_guidance(result)
+    if guidance is not None:
+        result["browserSetup"] = guidance
+        result["browserTrustVerified"] = False
+    display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    if display:
+        data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+        if not data.is_absolute():
+            raise ValueError("The desktop data folder must be absolute")
+        result["shortcut"] = desktop_entry(Path(result["launcher"]), data / "applications/amplifier-unified.desktop")
+    if display and not no_open and result["status"] == "ready" and result.get("service", {}).get("ready") is True:
+        result["browserLaunchRequested"] = (open_browser_setup(guidance["guide"]) if guidance is not None
+                                           else open_browser(result["network"]["origin"]))
+        result["browserEntry"] = "setup-guide" if guidance is not None else "local-address"
+    return result

@@ -880,7 +880,12 @@ print((build_sdist if sys.argv[1] == "sdist" else build_wheel)(sys.argv[2]))
         assert initial.read('amplifier_web/release-source.json') == expected_record
         assert {name: initial.read(name) for name in initial.namelist()} == {name: rebuilt.read(name) for name in rebuilt.namelist()}
     release.verify_dist(root, dist, version, 'microsoft/amplifier-unified', revision)
-    assert len((dist / 'SHA256SUMS').read_text().splitlines()) == 2
+    published = dict(line.split() for line in (dist / 'SHA256SUMS').read_text().splitlines())
+    expected = {next(dist.glob('*.whl')).name, next(dist.glob('*.tar.gz')).name,
+                f'amplifier-application-{version}.zip'}
+    assert set(published.values()) == expected and len(published) == 3
+    for digest, name in published.items():
+        assert hashlib.sha256((dist / name).read_bytes()).hexdigest() == digest
 
 
 @pytest.mark.parametrize('kind', ['wheel', 'source'])

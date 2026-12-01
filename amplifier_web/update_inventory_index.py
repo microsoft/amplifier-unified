@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
 
@@ -48,6 +49,7 @@ def signature(manager):
         json.dumps(
             [
                 __version__,
+                os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256'),
                 app_selection(home)['witness'],
                 active_release(home),
                 stamps,

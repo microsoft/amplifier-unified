@@ -299,7 +299,9 @@ async def test_actual_check_install_qualifies_selected_app_behavior(tmp_path,mon
         async def close(self):pass
         def has_pending_operations(self):return False
     app=AppService(home,Runtime(),workspace=work);manager=updates.UpdateManager(app);app.update_manager=manager
-    async def application():return {'id':'application','status':'current'}
+    async def application(*, channel):
+        assert channel == 'recommended'
+        return {'id':'application','status':'current'}
     monkeypatch.setattr(app_updates,'check',application)
     observed=[];process=updates.process
     create=asyncio.create_subprocess_exec

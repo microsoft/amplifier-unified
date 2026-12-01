@@ -304,6 +304,20 @@ def verify_source_record(names, read, expected, label):
         raise ValueError(label + ' source record does not match the selected candidate')
 
 
+def common_application(root, dist, version, revision, *, create=False):
+    """One common app from the qualified wheel; historical inputs stay unchanged."""
+    if not (root / 'amplifier_web/consumer_composition.py').is_file():
+        return []
+    sys.path.insert(0, str(root))
+    from amplifier_web.consumer_composition import package_application, verify_application
+    wheel = dist / f'amplifier_unified-{version}-py3-none-any.whl'
+    path = dist / f'amplifier-application-{version}.zip'
+    if create and not path.exists() and not path.is_symlink():
+        package_application(wheel, path, version=version, revision=revision)
+    verify_application(wheel, path, version=version, revision=revision)
+    return [path]
+
+
 def verify_dist(root, dist, expected, repository=None, revision=None):
     if version_at(root) != expected:
         raise ValueError("Checkout version changed during release")
@@ -345,8 +359,9 @@ def verify_dist(root, dist, expected, repository=None, revision=None):
             raise ValueError('Source archive does not contain validated release notes')
         verify_frontend(root, [entry.name.removeprefix(prefix) for entry in archive.getmembers() if entry.isfile()],
                         lambda name: archive.extractfile(prefix + name).read(), "Source archive")
+    common = common_application(root, dist, expected, revision, create=True)
     (dist / "SHA256SUMS").write_text("".join(
-        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in [*wheels, *sources]))
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in [*wheels, *sources, *common]))
 
 
 def reject_ci_checkouts(names):
@@ -478,13 +493,118 @@ def require_latest_promotion(root, version):
         f'See "Update floor: {UPDATE_FLOOR}" in docs/UPDATES.md. This run has changed nothing on GitHub.')
 
 
-def publish(root, repository, tag, revision, dist):
+def composition_source(root):
+    """The selected source, not the publisher's checkout, chooses delivery."""
+    return (root / 'amplifier_web/consumer_composition.py').is_file()
+
+
+def require_channel_transition(root, repository, tag, revision, dist, native):
+    """Legacy advertisements require a complete bridge and public channels.
+
+    Full-form delivery remains readable by the old stable launchers. Public
+    Recommended entries already carry their ordinary package-smoke gate; verify
+    their exact small metadata and GitHub asset digests without downloading the
+    same native runtimes again. Runtime transition admission belongs to the app.
+    """
+    from consumer_release_handoff import delivery_policy, load
+    from amplifier_web import release_channels as channels
+    from amplifier_web.consumer_bundles import MAX_MANIFEST_BYTES
+    from urllib.parse import urlsplit
+
+    targets, independent = delivery_policy(root)
+    receipt_path = dist / 'complete-hosts.json'
+    if not independent or not targets or not receipt_path.is_file():
+        raise ValueError('Legacy advertisement requires complete original native delivery for every declared target')
+    receipt = load(receipt_path)
+    if (receipt.get('version') != tag[1:] or receipt.get('source') != revision
+            or {row.get('target') for row in receipt.get('hosts', [])} != targets
+            or receipt.get('nativeDelivery', {}).get('kind') != 'runtime-update'):
+        raise ValueError('Legacy advertisement requires complete original native delivery for every declared target')
+    names = {p.name for p in native}
+    for row in receipt['hosts']:
+        if row['archive'] not in names or row['manifest'] not in names:
+            raise ValueError('The complete legacy delivery is missing original verified files')
+        if 'composition' in load(dist / row['manifest'], limit=MAX_MANIFEST_BYTES):
+            raise ValueError('Old launchers require full-form delivery, not a composed payload receipt')
+
+    # Capture the catalog once. No target may resolve against a different
+    # moving channel selection during this publication.
+    metadata = {channels.CATALOG_URL: channels.read_public(channels.CATALOG_URL)}
+    def read(url):
+        if url not in metadata:
+            metadata[url] = channels.read_public(url)
+        return metadata[url]
+
+    published, sources = {}, {}
+    for target in sorted(targets):
+        selection = channels.resolve('recommended', platform_target=target, read=read)
+        recipe = selection['recipe']
+        if tuple(map(int, recipe['version'].split('.'))) < tuple(map(int, tag[1:].split('.'))):
+            raise ValueError('Recommended does not yet cover this application on every declared target')
+        recipe_tag = 'v' + recipe['version']
+        if recipe_tag not in sources:
+            remote = run('git', 'ls-remote', 'origin', 'refs/tags/' + recipe_tag,
+                         'refs/tags/' + recipe_tag + '^{}', cwd=root)
+            rows = [line.split() for line in remote.splitlines()]
+            sources[recipe_tag] = next((r[0] for r in rows if len(r) == 2 and r[1].endswith('^{}')),
+                                      rows[0][0] if len(rows) == 1 and len(rows[0]) == 2 else None)
+        if sources[recipe_tag] != recipe['revision'] or (recipe_tag == tag and recipe['revision'] != revision):
+            raise ValueError('Recommended recipe differs from its immutable application source')
+        for artifact in [selection['artifact'], *(recipe[key] for key in channels.FILES)]:
+            parts = urlsplit(artifact['url']).path.split('/')
+            asset_tag, name = parts[-2:]
+            if asset_tag not in published:
+                release = json.loads(run('gh', 'api', f'repos/{repository}/releases/tags/{asset_tag}'))
+                if (release.get('tag_name') != asset_tag or release.get('draft') is not False
+                        or release.get('prerelease') is not False):
+                    raise ValueError('Recommended contains an unavailable public release')
+                assets = release.get('assets', [])
+                if (not isinstance(assets, list) or len(assets) > 100
+                        or any(not isinstance(a, dict) or not isinstance(a.get('name'), str) for a in assets)
+                        or len({a['name'] for a in assets}) != len(assets)):
+                    raise ValueError('Recommended contains an invalid public asset inventory')
+                published[asset_tag] = {a['name']: a for a in assets}
+            asset = published[asset_tag].get(name, {})
+            if (asset.get('size') != artifact['size'] or asset.get('digest') != 'sha256:' + artifact['sha256']
+                    or asset.get('browser_download_url') != artifact['url'] or asset.get('state') != 'uploaded'):
+                raise ValueError('Recommended public package availability or exact bytes are unconfirmed')
+
+
+def advertise(root, repository, tag, revision, dist):
+    """Offer verified public bytes to old readers; never upload package bytes."""
+    if (repository != 'microsoft/amplifier-unified' or tag != 'v' + version_at(root)
+            or not re.fullmatch(r'[0-9a-f]{40}', revision)
+            or run('git', 'rev-parse', 'HEAD', cwd=root) != revision
+            or not composition_source(root)):
+        raise ValueError('Advertisement requires the exact composition-capable release source')
+    from platform_release import advertise as advertise_public, application_asset
+    from types import SimpleNamespace
+    remote = run('git', 'ls-remote', 'origin', 'refs/tags/' + tag, 'refs/tags/' + tag + '^{}', cwd=root)
+    rows = [line.split() for line in remote.splitlines()]
+    resolved = next((r[0] for r in rows if len(r) == 2 and r[1].endswith('^{}')),
+                    rows[0][0] if len(rows) == 1 and len(rows[0]) == 2 else None)
+    if resolved != revision:
+        raise ValueError('Advertised release tag differs from the selected source')
+    common = common_application(root, dist, tag[1:], revision)
+    native = complete_host_assets(root, dist, tag[1:], revision)
+    require_channel_transition(root, repository, tag, revision, dist, native)
+    application = application_asset(root, dist, tag[1:], revision)
+    removed = advertise_public(root, repository, tag, revision, dist, owner=SimpleNamespace(run=run),
+                               paths=[*application, *common, *native])
+    return {'advertised': True, 'tag': tag, 'source': revision, 'packageAssetsUnchanged': True,
+            'supersededAdvertisementsRemoved': removed}
+
+
+def publish(root, repository, tag, revision, dist, *, assets_only=False):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("Invalid release repository")
     if tag != "v" + version_at(root) or not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Release identity does not match validated checkout")
     if run("git", "rev-parse", "HEAD", cwd=root) != revision:
         raise ValueError("Release commit changed after validation")
+    # New sources always separate package publication from old-reader discovery,
+    # even if a caller invokes the historical command by habit.
+    assets_only = assets_only or composition_source(root)
     verify_dist(root, dist, tag[1:], repository, revision)
     native = complete_host_assets(root, dist, tag[1:], revision)
     windows = consumer_assets(root, dist, tag[1:], revision)
@@ -500,9 +620,10 @@ def publish(root, repository, tag, revision, dist):
             from platform_release import require_bridge, advertisements, check_advertisements
             from types import SimpleNamespace
             publication_owner = SimpleNamespace(run=run)
-            bridge = require_bridge(root, repository, tag[1:], owner=publication_owner)
-            ads = advertisements(dist, tag[1:], revision, bridge, [*application, *native])
-            check_advertisements(repository, bridge, ads, owner=publication_owner)
+            if not assets_only:
+                bridge = require_bridge(root, repository, tag[1:], owner=publication_owner)
+                ads = advertisements(dist, tag[1:], revision, bridge, [*application, *native])
+                check_advertisements(repository, bridge, ads, owner=publication_owner)
         else:
             from platform_release import bridge_asset
             application = bridge_asset(root, dist, tag[1:], revision)
@@ -514,7 +635,7 @@ def publish(root, repository, tag, revision, dist):
         raise ValueError("Remote release tag points elsewhere; refusing to move an immutable tag")
     listing = ("gh", "release", "list", "--repo", repository, "--limit", "1000", "--json", "tagName,isDraft,isPrerelease")
     releases = None
-    if not independent:
+    if not independent and not assets_only:
         # Only a publication that is not independent can take GitHub's latest
         # marker. It reads the releases before it creates the tag, so a refusal
         # leaves nothing behind.
@@ -533,7 +654,7 @@ def publish(root, repository, tag, revision, dist):
     if release and release.get("isPrerelease"):
         raise ValueError("Existing release is a prerelease; stable publication requires explicit review")
     if release and not release["isDraft"]:
-        if independent:
+        if independent and not assets_only:
             from platform_release import advertise
             advertise(root, repository, tag, revision, dist, owner=publication_owner, paths=[*application, *native])
         print("Release already published; immutable tag and assets left unchanged.")
@@ -554,12 +675,13 @@ def publish(root, repository, tag, revision, dist):
             "Amplifier " + tag[1:], *(['--notes-file', str(notes_file)] if notes else ['--generate-notes']))
     elif notes:
         run('gh', 'release', 'edit', tag, '--repo', repository, '--notes-file', str(notes_file))
-    assets = [*sorted(dist.glob("*.whl")), *sorted(dist.glob("*.tar.gz")), dist / "SHA256SUMS", *windows, *native, *application]
+    assets = [*sorted(dist.glob("*.whl")), *sorted(dist.glob("*.tar.gz")),
+              *common_application(root, dist, tag[1:], revision), dist / "SHA256SUMS", *windows, *native, *application]
     run("gh", "release", "upload", tag, *map(str, assets), "--repo", repository, "--clobber")
     # Do not make an older repair release latest over an already published newer version.
     newer = newer_published(releases, tag)
-    run("gh", "release", "edit", tag, "--repo", repository, "--draft=false", "--latest=" + str(not newer and not independent).lower())
-    if independent:
+    run("gh", "release", "edit", tag, "--repo", repository, "--draft=false", "--latest=" + str(not newer and not independent and not assets_only).lower())
+    if independent and not assets_only:
         from platform_release import advertise
         advertise(root, repository, tag, revision, dist, owner=publication_owner, paths=[*application, *native])
     print("Published " + tag + " at " + revision)
@@ -581,7 +703,7 @@ def main():
         '--version X.Y.Z --repository OWNER/REPO --revision FULL_COMMIT_SHA. '
         'The workflow verifies its candidate receipt before staging; the record is not publication proof.'
     ))
-    parser.add_argument("command", choices=["prepare", "import-dates", "plan", "stage-source", "verify", "publish", "publish-platform"])
+    parser.add_argument("command", choices=["prepare", "import-dates", "plan", "stage-source", "verify", "publish", "publish-assets", "advertise", "publish-platform", "publish-composition"])
     parser.add_argument("--dist", type=Path, default=Path("dist"))
     parser.add_argument("--version")
     parser.add_argument("--notes-file", type=Path, help="One authored release entry as JSON (prepare only)")
@@ -592,6 +714,10 @@ def main():
     parser.add_argument("--revision", help="Full selected commit SHA (plan, stage-source, verify, publish)")
     parser.add_argument("--fetch-tag", action="store_true", help="Fetch only the exact remote version tag before planning")
     parser.add_argument("--repository", help="Selected GitHub owner/repo (stage-source, verify, publish)")
+    parser.add_argument("--recipe-receipt", type=Path, help="Original package_consumer_composition release result (publish-composition)")
+    parser.add_argument("--native-original", type=Path, help="Original qualified native artifact directory, required for a new runtime")
+    parser.add_argument("--bootstrap-receipt", type=Path, help="Original package_consumer_bootstrap build result (publish-composition)")
+    parser.add_argument("--installer-receipt", type=Path, action="append", default=[], help="Original online installer result; repeat per target (publish-composition)")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     root = Path.cwd()
@@ -632,8 +758,16 @@ def main():
         from platform_release import publish as publish_platform
         print(json.dumps(publish_platform(root, args.repository, args.tag, args.revision, args.dist,
                                          owner=sys.modules[__name__])))
+    elif args.command == 'publish-composition':
+        from platform_release import publish_composition
+        print(json.dumps(publish_composition(root, args.repository, args.tag, args.revision, args.dist,
+            owner=sys.modules[__name__], recipe_receipt=args.recipe_receipt, native_original=args.native_original,
+            bootstrap_receipt=args.bootstrap_receipt, installer_receipts=args.installer_receipt)))
+    elif args.command == 'advertise':
+        print(json.dumps(advertise(root, args.repository, args.tag, args.revision, args.dist)))
     else:
-        publish(root, args.repository, args.tag, args.revision, args.dist)
+        publish(root, args.repository, args.tag, args.revision, args.dist,
+                assets_only=args.command == 'publish-assets')
 
 
 if __name__ == "__main__":

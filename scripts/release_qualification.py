@@ -189,6 +189,15 @@ def receipt(root, evidence, expected, lane, destination, runtime=None, dist=None
         names = sorted(p.name for p in dist.iterdir() if p.suffix == '.whl' or p.name.endswith('.tar.gz') or p.name == 'SHA256SUMS')
         if len(names) != 3:
             raise ValueError('Expected the verified wheel, source archive and checksums')
+        if (root / 'amplifier_web/consumer_composition.py').is_file():
+            # The original package job creates the common archive exactly once.
+            # Qualification binds it alongside the wheel, never reconstructing it.
+            sys.path.insert(0, str(root))
+            from amplifier_web.consumer_composition import verify_application
+            common = dist / f"amplifier-application-{selected['version']}.zip"
+            verify_application(dist / f"amplifier_unified-{selected['version']}-py3-none-any.whl",
+                               common, version=selected['version'], revision=selected['revision'])
+            names.append(common.name)
         value['distributions'] = files(dist, names)
     write(destination, value)
 

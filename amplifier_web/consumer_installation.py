@@ -21,7 +21,7 @@ import sys
 
 from filelock import FileLock
 
-from .consumer_bundles import _object, stage_archive
+from .consumer_bundles import _object
 from .consumer_runtime import load_runtime
 
 RECORD = "consumer-installation.json"
@@ -186,7 +186,7 @@ def _verify_previous_payload(folder, repair):
 async def prepare_repair(archive, root, operation, *, delivery, revision, version, target, run=None):
     """Qualify new program bytes independently; preserve the existing data owner."""
     from . import consumer_adoption as adoption, deployment_service as services, installation_health
-    from .consumer_updates import qualify_runtime, validate_delivery
+    from .consumer_updates import qualify_runtime, stage_payload, validate_delivery
     from .consumer_network import existing_network
     from .app_updates import version_tuple
     root = _root(root)
@@ -196,6 +196,14 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
         raise ValueError("This download is for another kind of computer.")
     if version_tuple(version) < version_tuple(original["version"]):
         raise ValueError("Use this version or a newer installer to repair Amplifier.")
+    delivery = validate_delivery(delivery, version=version, target=target)
+    def require_channel_order(current):
+        if delivery.get("kind") == "composed":
+            from .release_channels import compare
+            previous = (current.get("delivery") or current.get("consumerBundle") or {}).get("recipe")
+            if compare(delivery["recipe"], version=current["version"], installed_recipe=previous) == "ahead":
+                raise ValueError("This channel has an older release. Keep this installation until the channel catches up.")
+    require_channel_order(original)
     locations = paths(root, original)
     service_state = installation_health.service_state(home)
     if service_state not in {"running", "stopped"}:
@@ -211,12 +219,12 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
         selected_version = version_tuple(selected.get("version")) if isinstance(selected, dict) else None
         if selected_version is not None and selected_version > version_tuple(version):
             raise ValueError("Use an installer at least as new as the selected application.")
+        if selected_version is not None:
+            require_channel_order(selected)
     folder = repair_folder(root, operation)
     folder.mkdir(mode=0o700, exist_ok=True)
     _directory_identity(folder)
-    delivery = validate_delivery(delivery, version=version, target=target)
-    stage_archive(archive, folder / "payload", expected_archive_sha256=delivery["sha256"],
-                  expected_sha256=delivery["manifestSha256"], target=target)
+    stage_payload(archive, folder / "payload", delivery)
     runtime = load_runtime(folder / "payload", expected_sha256=delivery["manifestSha256"])
     if any(runtime.manifest[key] != expected for key, expected in
            (("source", revision), ("version", version), ("target", target))):
@@ -532,7 +540,7 @@ async def prepare(archive, destination, *, delivery, revision, version, target, 
     A different delivery uses the app updater. Failures retain the setup record
     and owned files for recovery. This operation starts no host or model call.
     """
-    from .consumer_updates import qualify_runtime, validate_delivery
+    from .consumer_updates import qualify_runtime, stage_payload, validate_delivery
     from .consumer_network import prepare_consumer_network
     from .application_generations import bootstrap_identity
     if os.name == "nt" or sys.platform not in {"darwin", "linux"}:
@@ -566,8 +574,7 @@ async def prepare(archive, destination, *, delivery, revision, version, target, 
                 raise ValueError("Existing installation setup is prepared; inspect or activate that result.")
         payload = root / "bootstrap"
         if not payload.exists():
-            stage_archive(archive, payload, expected_archive_sha256=delivery["sha256"],
-                          expected_sha256=delivery["manifestSha256"], target=target)
+            stage_payload(archive, payload, delivery)
         runtime = load_runtime(payload, expected_sha256=delivery["manifestSha256"])
         if any(runtime.manifest[key] != expected for key, expected in
                (("source", revision), ("version", version), ("target", target))):

@@ -189,7 +189,8 @@ async def test_automatic_check_and_install_before_reconcile_survives_owner_reloa
     pending = copy.deepcopy(state['pendingApp'])
     failure = copy.deepcopy(manager.diagnostics.state['lastFailure'])
     identity = copy.deepcopy(manager.running_identity)
-    async def available():
+    async def available(*, channel):
+        assert channel == 'recommended'
         return {'id': 'application', 'current': '0.71.4', 'latest': 'v0.72.0',
                 'revision': 'e' * 40, 'status': 'update', 'canInstall': True}
     calls = []
@@ -390,7 +391,8 @@ async def test_cancelled_verification_is_not_replayed(manager, proof, monkeypatc
 
 async def test_new_deliberate_check_restores_app_first(manager, proof, monkeypatch):
     await handoff.reconcile(manager, target(manager), 'completed')
-    async def application():
+    async def application(*, channel):
+        assert channel == 'recommended'
         return {'id': 'application', 'status': 'update', 'latest': 'v0.72.0'}
     async def inventory(**kwargs):
         pytest.fail('A fresh cycle must check the app first')

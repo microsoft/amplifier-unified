@@ -34,6 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -239,13 +240,25 @@ def prepare(work):
     return work / "windows-consumer/windows-consumer-plan.json", load(TOOL).graph(python)
 
 
+def subject_temp():
+    # The uploaded evidence may live on ReFS. The installed release reads its
+    # payload through the native NTFS reader, so its subject must not live there.
+    return load(Path(__file__).with_name("manual_app_handoff_native.py")).canonical_temp()
+
+
 def main():
     temporary = Path(os.environ["RUNNER_TEMP"]).resolve()
-    folder, work = temporary / "consumer-plan-evidence", temporary / "consumer-plan-work"
+    folder = temporary / "consumer-plan-evidence"
     report = {"release": RELEASE, "stage": "installation", "ok": False}
+    subject = None
     try:
-        work.mkdir()
+        subject = tempfile.TemporaryDirectory(prefix="consumer-plan-", dir=subject_temp())
+        work = Path(subject.name)
+        report.update(subjectRoot=str(work), subjectParent="checked-user-TEMP", subjectRemoved=False)
         plan_path, records = prepare(work)
+        # The real installed producer's successful probe read its payload with
+        # windows_read_files.open_file, including its local NTFS volume check.
+        report["subjectFilesystem"] = "NTFS"
         raw = plan_path.read_bytes()
         plan = json.loads(raw)
         if (plan.get("version"), plan.get("source")) != (RELEASE["version"], RELEASE["revision"]):
@@ -263,6 +276,12 @@ def main():
     except Exception as error:  # the report must say where the check ended
         report.update(ok=False, error=f"{type(error).__name__}: {error}"[:4000])
     finally:
+        if subject is not None:
+            try:
+                subject.cleanup()
+                report["subjectRemoved"] = not Path(subject.name).exists()
+            except Exception as error:
+                report.update(ok=False, cleanupError=type(error).__name__)
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(report, indent=2))

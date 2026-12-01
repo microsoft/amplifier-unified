@@ -3,9 +3,18 @@ name: Windows private shell
 # real shell tool a working bash. It is not clean-account or setup-file acceptance.
 on:
   workflow_dispatch:
+    inputs:
+      online_bootstrap:
+        description: Compile only the shared online Inno shell (no installation)
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/windows-private-shell.yml
+      - packaging/consumer/windows/setup.iss
+      - scripts/package_consumer_inno.py
+      - scripts/package_consumer_bootstrap.py
+      - tests/fixtures/consumer_inno_compile.py
       - scripts/windows_private_git.py
       - scripts/windows_bootstrap_native.cs
       - scripts/windows_bootstrap_native.py
@@ -19,6 +28,7 @@ on:
       - amplifier_web/windows_removal.py
       - amplifier_web/windows_uninstall.py
       - tests/fixtures/windows_private_shell_probe.py
+      - tests/fixtures/manual_app_handoff_native.py
       - amplifier_web/shell_tool_containment.py
       - tests/test_shell_tool_real.py
       - tests/test_windows_private_git.py
@@ -29,9 +39,43 @@ on:
 permissions:
   contents: read
 jobs:
+  online-bootstrap:
+    if: github.event_name == 'pull_request' || inputs.online_bootstrap
+    runs-on: windows-latest
+    timeout-minutes: 5
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Compile both Inno sources without running Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path -LiteralPath $compiler)) { throw 'The hosted runner has no Inno Setup compiler.' }
+          python -I -S -B tests/fixtures/consumer_inno_compile.py --compiler "$compiler" --receipt "$env:RUNNER_TEMP/online-bootstrap.json" --output "$env:RUNNER_TEMP/online-bootstrap"
+          if ($LASTEXITCODE -ne 0) { throw 'Online Setup source did not compile; inspect the original compiler output.' }
+      - name: Retain the original x64 installer, shared bootstrap and compilation result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: online-bootstrap
+          path: |
+            ${{ runner.temp }}/online-bootstrap.json
+            ${{ runner.temp }}/online-bootstrap/
+          if-no-files-found: warn
+          retention-days: 7
   # Consumer setup's one folder, removal and plain stop messages, compiled from
   # the actual sources. No setup window, download or installation.
   windows-setup-folder:
+    if: ${{ !inputs.online_bootstrap }}
     runs-on: windows-latest
     timeout-minutes: 10
     env:
@@ -61,6 +105,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
   windows-private-shell:
+    if: ${{ !inputs.online_bootstrap }}
     runs-on: windows-latest
     timeout-minutes: 15
     env:
@@ -149,7 +194,7 @@ jobs:
         timeout-minutes: 10
         shell: pwsh
         run: |
-          & "$env:SHELL_BASE/env/Scripts/python.exe" -I -B tests/fixtures/windows_private_shell_probe.py --root "$env:SHELL_BASE/probe" --receipt "$env:SHELL_BASE/result.json" --unpack-python "$env:SHELL_PRIVATE_PYTHON"
+          & "$env:SHELL_BASE/env/Scripts/python.exe" -I -B tests/fixtures/windows_private_shell_probe.py --receipt "$env:SHELL_BASE/result.json" --unpack-python "$env:SHELL_PRIVATE_PYTHON"
           if ($LASTEXITCODE -ne 0) { throw 'The private shell proof failed; inspect the stage in result.json.' }
       - name: Retain the bounded result
         if: always()
