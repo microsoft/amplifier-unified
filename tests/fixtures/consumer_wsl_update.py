@@ -130,6 +130,31 @@ def acquire(output, selection):
     zipped.unlink()  # Verified inner originals and finite remote receipt remain.
 
 
+def retain_update_diagnostics(destination, linux, decoded, output):
+    """Keep a bounded original sanitized receipt before the owned distro exits."""
+    receipt = {"path": destination + "/result/installed/app/updates/diagnostics.jsonl",
+               "limitBytes": 65536, "scope": "original sanitized updater diagnostic tail"}
+    try:
+        saved = linux(["tail", "-c", "65536", receipt["path"]],
+                      "sealed-update-diagnostics", check=False, timeout=30)
+        receipt["exitCode"] = saved.returncode
+        if saved.returncode == 0:
+            raw = decoded(saved.stdout).encode("utf-8")
+            if len(raw) > receipt["limitBytes"]:
+                raise ValueError("The updater diagnostic tail exceeded its bound")
+            path = Path(output) / "sealed-update-diagnostics.jsonl"
+            with path.open("xb") as stream:
+                stream.write(raw)
+            receipt.update(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+    except Exception as error:
+        receipt["errorType"] = type(error).__name__
+    try:
+        with (Path(output) / "diagnostic-retention.json").open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps(receipt, indent=2) + "\n")
+    except OSError:
+        pass  # Diagnostic storage cannot replace the original update failure.
+
+
 def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux, decoded, output):
     older = baseline(baseline_artifact, receipt)
     newer = payload(artifact, source=receipt["revision"])
@@ -180,6 +205,9 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
     try:
         linux(["unshare", "--net", "sh", "-c", 'ip link set lo up; exec "$@"', "consumer-wsl-update", *args],
               "sealed-update-lifecycle", timeout=600)
+    except Exception:
+        retain_update_diagnostics(destination, linux, decoded, output)
+        raise
     finally:
         # A later success-stage failure must not erase the earlier rollback.
         saved = linux(["cat", destination + "/result/lifecycle-result.json"],
