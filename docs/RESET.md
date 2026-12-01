@@ -20,8 +20,14 @@ amplifier-unified reset --data-dir /path/to/unified-data
 ## What it does
 
 1. Resolves the latest published stable Unified release to an exact Git commit.
-   Public release metadata is read without authentication first; GitHub CLI is
-   optional. No model/provider requests are made.
+   That is the highest stable version tag whose checksum file is public. It is
+   not GitHub's "latest" marker, which stays on an earlier compatibility release
+   while platforms are delivered independently. Reset looks at the newest five
+   tags, because the newest publication can be unfinished. Git reads the tags,
+   and one request without authentication asks GitHub for each release's
+   checksum file; neither the GitHub CLI nor the GitHub REST API is used. A
+   failed read stops reset with its reason: reset does not go on to an older
+   release. No model/provider requests are made.
 2. Stops the generated systemd/launchd service for this data directory. Stop
    manually launched hosts and workers first; reset refuses detected running
    processes. Do not run other installers or start hosts during repair.

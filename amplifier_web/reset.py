@@ -288,24 +288,6 @@ def environment(*, anonymous=False):
     return repository_environment(env, anonymous=anonymous)
 
 
-def release_link_metadata(url):
-    """Accept only this repository's canonical, stable published release link."""
-    prefix = f"https://github.com/{REPOSITORY}/releases/tag/"
-    tag = url.removeprefix(prefix)
-    if not url.startswith(prefix) or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
-        raise ValueError("The public latest-release link did not resolve to a supported release.")
-    return {"tag_name": tag, "html_url": url, "draft": False, "prerelease": False}
-
-
-def public_release_link(timeout=30):
-    # GitHub's documented latest-release link is independent of its REST API.
-    # Read the redirect target, not HTML, and still resolve the tag to a commit.
-    request = urllib.request.Request(f"https://github.com/{REPOSITORY}/releases/latest",
-        headers={"User-Agent": "amplifier-unified-reset"}, method="HEAD")
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return release_link_metadata(response.geturl())
-
-
 def download_failure(error):
     """Useful diagnostics without echoing proxy URLs, headers or response bodies."""
     code = getattr(error, "code", None)
@@ -328,52 +310,67 @@ def download_failure(error):
     return "network connection failed"
 
 
-def release_metadata(env):
-    request = urllib.request.Request(f"https://api.github.com/repos/{REPOSITORY}/releases/latest",
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "amplifier-unified-reset"})
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def release_published(tag, timeout=30):
+    """Whether this release's checksum file is public.
+
+    A draft or an unfinished publication has none. GitHub answers a public
+    release file with a redirect to its file host and a missing one with 404.
+    The redirect is the answer: reset needs github.com only, not that host.
+    """
+    request = urllib.request.Request(f"https://github.com/{REPOSITORY}/releases/download/{tag}/SHA256SUMS",
+        headers={"User-Agent": "amplifier-unified-reset"}, method="HEAD")
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            data = response.read(2_000_001)
-        if len(data) > 2_000_000:
-            raise ValueError("Release metadata is too large")
-        result = json.loads(data)
-        if not isinstance(result, dict) or not result.get("tag_name"):
-            raise ValueError("Invalid release metadata")
-        return result
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
-        api_failure = download_failure(error)
-        if _REPORT:
-            _REPORT.write("Public release API: " + api_failure)
-        try:
-            return public_release_link()
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as link_error:
-            link_failure = download_failure(link_error)
-            if _REPORT:
-                _REPORT.write("Public latest-release link: " + link_failure)
-        if env.get("AMPLIFIER_GITHUB_ACCESS") != "anonymous" and shutil.which("gh"):
-            try:
-                return json.loads(command("gh", "api", f"repos/{REPOSITORY}/releases/latest",
-                    env=env, capture=True, timeout=30).stdout)
-            except (OSError, subprocess.SubprocessError, ValueError):
-                pass
-        raise RuntimeError(f"Could not find the latest public release. Release API: {api_failure}; "
-                           f"release link: {link_failure}. Check network/certificate settings, "
-                           "or use --source with a trusted release wheel or exact Git revision.") from error
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout):
+            return True
+    except urllib.error.HTTPError as error:
+        if error.code in {301, 302, 303, 307, 308}:
+            return True
+        if error.code == 404:
+            return False
+        raise
+
+
+# How many of the newest tags to look at. The newest one can be a release whose
+# publication has not finished; scripts/install.sh uses the same rule and count.
+RELEASE_CANDIDATES = 5
 
 
 def release_source(env):
-    release = release_metadata(env)
-    tag = release.get("tag_name", "")
-    if release.get("draft") or release.get("prerelease") or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
-        raise ValueError("No supported published release was found; use --source with a trusted release wheel.")
+    """The newest published stable release, as its exact commit.
+
+    GitHub's "latest" marker stays on an earlier compatibility release while
+    platforms are delivered independently, so it does not name the newest
+    release. Take the highest stable tag whose checksums are public.
+    """
     remote = f"https://github.com/{REPOSITORY}"
-    output = download_command("git", "ls-remote", remote, f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}",
-                     env=env, timeout=60).stdout
-    rows = dict((ref, sha) for sha, ref in (line.split() for line in output.splitlines()))
-    sha = rows.get(f"refs/tags/{tag}^{{}}", rows.get(f"refs/tags/{tag}", ""))
-    if not re.fullmatch(r"[a-f0-9]{40}", sha):
-        raise ValueError("The published release could not be resolved to an exact commit.")
-    return f"git+{remote}@{sha}"
+    output = download_command("git", "ls-remote", "--tags", remote, "v*", env=env, timeout=60).stdout
+    rows = dict((ref, sha) for sha, ref in (line.split() for line in output.splitlines() if len(line.split()) == 2))
+    stable = sorted((ref.removeprefix("refs/tags/") for ref in rows if re.fullmatch(r"refs/tags/v\d+\.\d+\.\d+", ref)),
+                    key=lambda tag: tuple(map(int, tag[1:].split("."))), reverse=True)
+    for tag in stable[:RELEASE_CANDIDATES]:
+        try:
+            published = release_published(tag)
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            # Do not go on to an older release after a failed read: that
+            # would install it as if it were the newest.
+            failure = download_failure(error)
+            if _REPORT:
+                _REPORT.write("Public release files: " + failure)
+            raise RuntimeError(f"Could not find the latest public release. Release files: {failure}. "
+                               "Check network/certificate settings, or use --source with a trusted "
+                               "release wheel or exact Git revision.") from error
+        if not published:
+            continue
+        sha = rows.get(f"refs/tags/{tag}^{{}}", rows[f"refs/tags/{tag}"])
+        if not re.fullmatch(r"[a-f0-9]{40}", sha):
+            raise ValueError("The published release could not be resolved to an exact commit.")
+        return f"git+{remote}@{sha}"
+    raise ValueError("No supported published release was found; use --source with a trusted release wheel.")
 
 
 def service_commands(home):

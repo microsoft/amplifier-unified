@@ -196,8 +196,8 @@ def public_api_denied(monkeypatch):
         transport=httpx.MockTransport(denied),**kwargs))
     def incomplete_latest(*args):
         redirects.append(args)
-        return reset.release_link_metadata(updates.artifacts.SOURCE+'/releases/tag/v1.2.3')
-    monkeypatch.setattr(reset,'public_release_link',incomplete_latest)
+        return {'tag_name':'v1.2.3','html_url':updates.artifacts.SOURCE+'/releases/tag/v1.2.3','draft':False,'prerelease':False}
+    monkeypatch.setattr(reset,'public_release_link',incomplete_latest,raising=False)  # reset has no such reader now
     return requests,redirects
 
 

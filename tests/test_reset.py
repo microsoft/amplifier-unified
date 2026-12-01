@@ -364,13 +364,11 @@ def test_latest_release_resolves_annotated_tag_to_immutable_commit(monkeypatch):
     calls = []
     def run(*args, **kwargs):
         calls.append(args)
-        if args[0] == "gh":
-            return SimpleNamespace(stdout=json.dumps({"tag_name": "v1.2.3", "draft": False, "prerelease": False}))
         return SimpleNamespace(stdout=f"{'b' * 40}\trefs/tags/v1.2.3\n{commit}\trefs/tags/v1.2.3^{{}}\n")
     monkeypatch.setattr(reset, "command", run)
-    monkeypatch.setattr(reset, "release_metadata", lambda env: {"tag_name": "v1.2.3"})
+    monkeypatch.setattr(reset, "release_published", lambda tag: True)
     assert reset.release_source({}) == f"git+https://github.com/{reset.REPOSITORY}@{commit}"
-    assert calls[0][:2] == ("git", "ls-remote")
+    assert calls == [("git", "ls-remote", "--tags", f"https://github.com/{reset.REPOSITORY}", "v*")]
 
 
 def test_launchd_service_uses_exact_owner_and_generated_marker(monkeypatch, tmp_path):
@@ -470,52 +468,108 @@ def test_repair_distinguishes_local_readiness_from_public_address(repair_tree, m
     assert 'Open:' not in output
 
 
-@pytest.mark.parametrize('code', [403, 429, 503])
-@pytest.mark.parametrize('access', ['auto', 'anonymous'])
-def test_release_lookup_uses_public_link_when_api_unavailable(monkeypatch, code, access):
-    import urllib.error
-    from contextlib import contextmanager
+def remote_tags(monkeypatch, *names):
+    """Tags as Git lists them; each tag's commit is its number written 40 digits wide."""
     calls = []
-    @contextmanager
-    def urlopen(request, **kwargs):
-        calls.append((request.full_url, request.get_method(), dict(request.header_items())))
-        if 'api.github.com' in request.full_url:
-            raise urllib.error.HTTPError(request.full_url, code, 'Unavailable', {}, None)
-        yield SimpleNamespace(geturl=lambda: f'https://github.com/{reset.REPOSITORY}/releases/tag/v1.2.3')
-    monkeypatch.setattr(reset.urllib.request, 'urlopen', urlopen)
-    monkeypatch.setattr(reset, 'command', lambda *a, **k: pytest.fail('Must not ask gh for sign-in'))
-    assert reset.release_metadata({'AMPLIFIER_GITHUB_ACCESS': access})['tag_name'] == 'v1.2.3'
-    assert len(calls) == 2 and calls[1][1] == 'HEAD'
-    assert all('Authorization' not in headers for _, _, headers in calls)
+    def run(*args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(stdout=''.join(f'{number:040d}\t{name}\n' for number, name in enumerate(names, 1)))
+    monkeypatch.setattr(reset, 'command', run)
+    return calls
 
 
-@pytest.mark.parametrize('url', [
-    'https://github.com/other/repo/releases/tag/v1.2.3',
-    'http://github.com/microsoft/amplifier-unified/releases/tag/v1.2.3',
-    'https://github.com/microsoft/amplifier-unified/releases/tag/v1.2.3-rc1',
-    'https://github.com/microsoft/amplifier-unified/releases/tag/main',
-    'https://github.com/microsoft/amplifier-unified/releases/tag/v1.2.3?next=bad',
-    'https://github.com/login',
-])
-def test_release_link_requires_canonical_stable_release(url):
-    with pytest.raises(ValueError, match='supported release'):
-        reset.release_link_metadata(url)
+def test_latest_release_is_the_highest_published_stable_tag_not_the_marker(monkeypatch):
+    # GitHub's "latest" marker stays on an earlier compatibility release (1.2.3 here).
+    # Git lists tags out of version order, with names that are not stable releases.
+    commands = remote_tags(monkeypatch, 'refs/tags/v1.2.3', 'refs/tags/v1.10.0', 'refs/tags/v1.9.9', 'refs/tags/nightly',
+                           'refs/tags/v2.0.0-rc1', 'refs/tags/v1.10.1', 'refs/tags/v1.10.0^{}', 'refs/tags/v1.10.10x')
+    asked = []
+    def published(tag):
+        asked.append(tag)
+        return tag != 'v1.10.1'                                     # the newest publication has not finished
+    monkeypatch.setattr(reset, 'release_published', published)
+    assert reset.release_source({}) == f'git+https://github.com/{reset.REPOSITORY}@{7:040d}'   # v1.10.0, peeled
+    assert asked == ['v1.10.1', 'v1.10.0']
+    assert [args[:3] for args in commands] == [('git', 'ls-remote', '--tags')]
 
 
-def test_release_failure_explains_rate_limit_and_tls_without_private_details(monkeypatch):
+def test_latest_release_looks_at_five_tags_at_most(monkeypatch):
+    remote_tags(monkeypatch, *[f'refs/tags/v1.0.{patch}' for patch in range(1, 10)])
+    asked = []
+    monkeypatch.setattr(reset, 'release_published', lambda tag: asked.append(tag))
+    with pytest.raises(ValueError, match='No supported published release'):
+        reset.release_source({})
+    assert asked == ['v1.0.9', 'v1.0.8', 'v1.0.7', 'v1.0.6', 'v1.0.5'] and reset.RELEASE_CANDIDATES == 5
+    # No stable tag at all gives the same answer, with nothing asked.
+    remote_tags(monkeypatch, 'refs/tags/nightly', 'refs/tags/v2.0.0-rc1')
+    del asked[:]
+    with pytest.raises(ValueError, match='No supported published release'):
+        reset.release_source({})
+    assert not asked
+
+
+class Answer:
+    """What the release file request gives: a status, or an error to raise."""
+    def __init__(self, monkeypatch, answers):
+        self.requests, self.answers = [], answers
+        monkeypatch.setattr(reset.urllib.request, 'build_opener', self.opener)
+
+    def opener(self, *handlers):
+        import urllib.error
+        from contextlib import contextmanager
+        # The redirect must not be followed: reset needs github.com only.
+        assert [type(handler) for handler in handlers] == [type] and handlers[0] is reset._NoRedirect
+        assert handlers[0]().redirect_request(None, None, 302, 'Found', {}, 'https://files.invalid/x') is None
+        @contextmanager
+        def open(request, timeout):
+            self.requests.append((request.full_url, request.get_method(), dict(request.header_items())))
+            answer = self.answers[request.full_url.split('/download/')[1].split('/')[0]]
+            if isinstance(answer, BaseException):
+                raise answer
+            if answer != 200:
+                raise urllib.error.HTTPError(request.full_url, answer, 'fixture', {}, None)
+            yield SimpleNamespace()
+        return SimpleNamespace(open=open)
+
+
+@pytest.mark.parametrize('status,expected', [(200, True), (301, True), (302, True), (303, True), (307, True),
+                                             (308, True), (404, False)])
+def test_release_is_published_when_its_checksum_file_is_public(monkeypatch, status, expected):
+    answer = Answer(monkeypatch, {'v1.2.3': status})
+    assert reset.release_published('v1.2.3') is expected
+    [(url, method, headers)] = answer.requests
+    assert url == f'https://github.com/{reset.REPOSITORY}/releases/download/v1.2.3/SHA256SUMS'
+    assert method == 'HEAD' and 'Authorization' not in headers
+
+
+@pytest.mark.parametrize('status', [403, 429, 500, 503])
+@pytest.mark.parametrize('access', ['auto', 'anonymous'])
+def test_failed_release_read_does_not_fall_back_to_an_older_release(monkeypatch, status, access):
+    commands = remote_tags(monkeypatch, 'refs/tags/v1.2.3', 'refs/tags/v1.2.4')
+    answer = Answer(monkeypatch, {'v1.2.4': status, 'v1.2.3': 302})
+    monkeypatch.setattr(reset.shutil, 'which', lambda _: '/fixture/gh')
+    with pytest.raises(RuntimeError, match='Could not find the latest public release') as raised:
+        reset.release_source({'AMPLIFIER_GITHUB_ACCESS': access})
+    assert f'HTTP {status}' in str(raised.value) and '--source' in str(raised.value)
+    # Only the newest tag was asked, without an account, and neither gh nor the REST API was used.
+    assert [url.rsplit('/', 2)[1] for url, _, _ in answer.requests] == ['v1.2.4']
+    assert all('api.github.com' not in url and 'Authorization' not in headers for url, _, headers in answer.requests)
+    assert [args[0] for args in commands] == ['git']
+
+
+@pytest.mark.parametrize('failure', ['rate-limit', 'certificate'])
+def test_release_failure_explains_rate_limit_and_tls_without_private_details(monkeypatch, failure):
     import urllib.error
     import ssl
-    def fail_api(*args, **kwargs):
-        raise urllib.error.HTTPError('https://user:secret@proxy.invalid', 403, 'private detail',
-                                     {'X-RateLimit-Remaining': '0'}, None)
-    def fail_link(*args, **kwargs):
-        raise urllib.error.URLError(ssl.SSLCertVerificationError('private certificate detail'))
-    monkeypatch.setattr(reset.urllib.request, 'urlopen', fail_api)
-    monkeypatch.setattr(reset, 'public_release_link', fail_link)
+    remote_tags(monkeypatch, 'refs/tags/v1.2.3')
+    error = (urllib.error.HTTPError('https://user:secret@proxy.invalid', 403, 'private detail',
+                                    {'X-RateLimit-Remaining': '0'}, None) if failure == 'rate-limit' else
+             urllib.error.URLError(ssl.SSLCertVerificationError('private certificate detail')))
+    Answer(monkeypatch, {'v1.2.3': error})
     with pytest.raises(RuntimeError) as raised:
-        reset.release_metadata({'AMPLIFIER_GITHUB_ACCESS': 'anonymous'})
+        reset.release_source({'AMPLIFIER_GITHUB_ACCESS': 'anonymous'})
     message = str(raised.value)
-    assert 'rate limit' in message and 'TLS certificate verification failed' in message
+    assert ('rate limit' if failure == 'rate-limit' else 'TLS certificate verification failed') in message
     assert 'secret' not in message and 'private' not in message and 'proxy.invalid' not in message
 
 
