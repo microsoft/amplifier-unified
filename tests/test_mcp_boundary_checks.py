@@ -259,6 +259,24 @@ def test_negative_gate_requires_exact_failure_witness_and_keeps_raw_receipt(tmp_
     assert receipt.read_bytes() == before
 
 
+def condition_terms(job):
+    """The terms of a job condition that is one chain of `&&`."""
+    text = job['if']
+    assert text.startswith('${{ ') and text.endswith(' }}') and '||' not in text and '(' not in text
+    return text[4:-3].split(' && ')
+
+
+def only_for(job, selection):
+    """Manual, for its own selection only; every other term leaves another selection out.
+
+    The exact text is not compared: each new selection adds a term to every job.
+    """
+    terms = condition_terms(job)
+    wanted = {"github.event_name == 'workflow_dispatch'", 'inputs.' + selection}
+    assert wanted <= set(terms)
+    assert all(term.startswith('!inputs.') for term in terms if term not in wanted)
+
+
 def test_mcp_workflow_is_fixed_default_off_with_separate_bounded_job():
     workflow = yaml.load((ROOT / '.github/workflows/browser-checks.yml').read_text(), Loader=yaml.BaseLoader)
     assert workflow['permissions'] == {'contents': 'read'}
@@ -266,12 +284,13 @@ def test_mcp_workflow_is_fixed_default_off_with_separate_bounded_job():
     assert inputs['mcp_boundary']['type'] == 'boolean' and inputs['mcp_boundary']['default'] == 'false'
     assert workflow['on']['workflow_call']['inputs'] == {'revision': {'type': 'string', 'required': 'true'}}
     normal = workflow['jobs']['browser']
-    assert normal['if'] == '${{ !inputs.permissions_history && !inputs.readiness_trio && !inputs.canvas_qualification && !inputs.peer_messages && !inputs.mcp_boundary && !inputs.compact_composer && !inputs.destination_history && !inputs.settings_close_diagnostic && !inputs.attachment_experience }}'
-    assert normal['timeout-minutes'] == '45'
+    # The ordinary job runs only when no fixed selection is chosen, this one included.
+    ordinary = condition_terms(normal)
+    assert '!inputs.mcp_boundary' in ordinary and all(term.startswith('!inputs.') for term in ordinary)
     normal_runs = '\n'.join(step.get('run', '') for step in normal['steps'])
-    assert '--budget-seconds 1500' in normal_runs and 'mcp_boundary_checks' not in normal_runs
+    assert 'browser_check_runner.py --plan' in normal_runs and 'mcp_boundary_checks' not in normal_runs
     job = workflow['jobs']['mcp-boundary']
-    assert job['if'] == "${{ !inputs.permissions_history && !inputs.readiness_trio && github.event_name == 'workflow_dispatch' && !inputs.canvas_qualification && !inputs.peer_messages && inputs.mcp_boundary && !inputs.compact_composer && !inputs.destination_history && !inputs.settings_close_diagnostic }}"
+    only_for(job, 'mcp_boundary')
     assert job['timeout-minutes'] == '30' and job['runs-on'] == 'ubuntu-latest'
     steps = job['steps']
     [checkout] = [step for step in steps

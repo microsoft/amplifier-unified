@@ -255,6 +255,9 @@ for line in sys.stdin:
     with open(sys.argv[1], 'a') as stream: stream.write(line)
     if row['op']=='start':
         print(json.dumps({'type':'runtime.ready','report':{'session_id':row['session']['id']}}),flush=True)
+    elif row['op']=='send' and row.get('configuration_if_idle'):
+        # Like the real worker: this idle owner declines, so that the host prepares first.
+        print(json.dumps({'op':'reply','id':row['id'],'result':{'accepted':False,'effect':'none','configurationRequired':True}}),flush=True)
     elif row['op']=='send':
         print(json.dumps({'type':'input.delivered','input_id':row['input_id']}),flush=True)
         print(json.dumps({'op':'reply','id':row['id'],'result':{'accepted':True}}),flush=True)
@@ -294,6 +297,10 @@ for line in sys.stdin:
         assert retained['delivery'] == ('failed' if revoke else 'accepted'), retained
         writes = [json.loads(line) for line in log.read_text().splitlines()]
         sends = [value for value in writes if value['op'] == 'send']
+        # A warm owner is asked once before preparation and declines; that write submits nothing.
+        asked = [value for value in sends if value.get('configuration_if_idle')]
+        assert len(asked) == int(warm)
+        sends = [value for value in sends if not value.get('configuration_if_idle')]
         assert len(sends) == (0 if revoke else 1)
         if sends:
             assert sends[0]['input_id'] == row['inputId'] and sends[0]['text'] == args['text']

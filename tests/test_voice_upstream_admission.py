@@ -15,7 +15,7 @@ async def test_open_call_cannot_admit_work_after_assignment_stop(app):
     await start(app)
     await stop(app, source)
     before = copy.deepcopy(source)
-    with pytest.raises(AppError, match='Resume assignment') as error:
+    with pytest.raises(AppError, match='This assignment is stopped') as error:
         await app.voice_delegate('Continue the task', 'voice:open-call:blocked', source['id'])
     assert error.value.status == 409 and error.value.code == 'assignment_stopped'
     assert source == before and not app.runtime.inputs

@@ -354,6 +354,9 @@ async def test_new_stop_during_manual_history_check_keeps_already_held_queue(act
     try:
         await asyncio.wait_for(entered.wait(), 3)
         await app.dispatch('conversation.stop', {'sessionId': session['id']})
+        # Stop interrupts computer work beside the worker stop. Until this new
+        # Stop ends, the answer is to wait for it; the queue is compared after.
+        await settle(app)
     finally:
         release.set()
     with pytest.raises(AppError, match='waiting messages changed') as refused:

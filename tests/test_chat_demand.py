@@ -1,6 +1,5 @@
 """Behavioral contracts for derived catalog and browser worker retention."""
 from copy import deepcopy
-import json
 import pytest
 
 from amplifier_web.browser_demand import project
@@ -25,21 +24,19 @@ def catalog_state():
                   'metadata': {'old': {'description': 'x' * 5000}}}}
 
 
-def test_closed_composer_does_not_receive_options_or_other_accounts():
+def test_closed_and_open_composer_receive_the_same_shared_catalogs():
     state = catalog_state()
     before = deepcopy(state)
     result = project(dict(state))
     assert state == before
-    assert set(result['modelCatalogs']) == {'current'}
-    assert 'models' not in result['modelCatalogs']['current']
-    assert result['modelCatalogs']['current']['modelsDeferred'] is True
-    assert result['modelCatalogs']['current']['metadata']['configSchema']['fields'] == [
-        {'id': 'reasoning_effort', 'default': 'high'}]
+    # The inventory is service state. It does not depend on an open picker.
+    assert result['modelCatalogs'] == state['modelCatalogs']
+    assert result['modelCatalogs']['current']['models'] == [{'id': 'chosen'}]
+    assert 'modelsDeferred' not in result['modelCatalogs']['current']
     assert 'providerCatalogs' not in result['setup']
     opened = project({**state, 'view': {'composerModel': {'open': True, 'sessionId': 'chat'}}})
-    assert opened['modelCatalogs']['current']['models'] == [{'id': 'chosen'}]
-    assert 'old-account' not in opened['modelCatalogs']
-    assert len(json.dumps(result)) < len(json.dumps(state)) / 5
+    assert opened['modelCatalogs'] == result['modelCatalogs']
+    assert 'providerCatalogs' not in opened['setup']
 
 
 async def test_private_cache_bounds_direct_put_restart_and_age(tmp_path):
@@ -148,7 +145,7 @@ def test_filter_precedes_report_hashing_and_keeps_unknown_groups(monkeypatch):
     assert result['workerSummary']['recentFinished'][-1]['id'] == 'new-state'
 
 
-async def test_catalog_pruning_conserves_connected_running_and_incoming(tmp_path, monkeypatch):
+async def test_catalog_pruning_conserves_configured_running_and_incoming(tmp_path, monkeypatch):
     from amplifier_web.service import AppService
     from amplifier_web.management import Management
     from amplifier_web.conversation_models import publish_catalogs, browse
@@ -171,12 +168,14 @@ async def test_catalog_pruning_conserves_connected_running_and_incoming(tmp_path
                 service.state['selectedSessionId'] = sid
                 queues.append(service.subscribe())
         service._state['selectedSessionId'] = ids[0]
-        service._state['setup'] = {'providerCatalogs': {'setup': {'sharedCatalogKey': 'setup'}}}
+        service._state['setup'] = {'providers': [{'id': 'setup', 'sharedCatalogKey': 'setup'}]}
         service._save_full(reason='Synthetic catalog reference test')
         service._state['modelCatalogs'] = {k: {'models': [k]} for k in
                                          ['viewed-a', 'viewed-b', 'running', 'dormant', 'setup', 'obsolete']}
         assert publish_catalogs(service.management, {'incoming': {'models': ['new']}})
-        assert set(service._state['modelCatalogs']) == {'viewed-a', 'viewed-b', 'running', 'setup', 'incoming'}
+        # A configured connection and running work keep their lists. A chat that a
+        # browser only shows does not keep the list of a connection that is gone.
+        assert set(service._state['modelCatalogs']) == {'running', 'setup', 'incoming'}
         assert not publish_catalogs(service.management, {'incoming': {'models': ['new']}})
         # Full-state readers also see derived eviction, never lost worker evidence.
         assert 'obsolete' not in service.get_state()['modelCatalogs']

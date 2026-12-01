@@ -22,6 +22,12 @@ dist/
 /output/shell-components-proof/
 /output/shell-sdk-proof/
 
+# Results that the nightly lanes write into the checkout they test.
+/output/python-checks/
+/output/browser-checks/
+/output/readiness-checks/
+/output/readiness-after-install-checks/
+
 
 
 # Selected client preparation and separately owned web integration dependencies.

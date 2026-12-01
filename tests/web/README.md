@@ -36,6 +36,17 @@ selects its working directory. Use the runner's help for modes, time budgets and
 it retains both registry identities in evidence.
 Named host journeys are also available through this directory's package scripts.
 
+[readiness-checks.json](readiness-checks.json) and
+[readiness-after-install-checks.json](readiness-after-install-checks.json) are the
+readiness lane's two plans for the same runner. They are read as they are, with no
+client registry added. Each row gives its script its own evidence folder. A new
+readiness script is a new row in one of them.
+
+The nightly lanes compare each result with
+[../nightly-known-failures.json](../nightly-known-failures.json). When you repair a
+script that is named there, remove its name in the same change. The rule is in the
+[release guide](../../docs/validation/release-qualification.md).
+
 The opt-in `--app004-qualification` appends the fixed chat-reference units and
 deliberate reload check. [The feature validator](chat_reference_qualification.py)
 defines the expected cases and reads evidence from the browser journey.

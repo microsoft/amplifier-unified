@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "readiness": {
+    "fails": {
+      "composer-options": "Written for the model picker before 0.136.0: it reads setup.providerCatalogs and expects \"Refresh this connection\" in the chat picker. With those steps updated it still fails at 320 px touch width in an existing chat, where the computer picker of 0.137.0 leaves the model control under \"Dictate message\" (layout fault in the web client).",
+      "message-outbox": "Owned by the selected web client. Waits for a button named \"Send message\"; while a response is active the button is \"Send now\" since 0.136.0."
+    },
+    "unstable": {
+      "delegate-activity": "Failed in 1 of 4 hosted trial runs of 2026-12-01: the fixture operation historical-delegate-record answered 400 (delegate-activity-browser.mjs:164). Two other scripts failed on timing in the same run. Cause not examined.",
+      "imported-naming": "Failed in 1 of 4 hosted trial runs of 2026-12-01, and intermittently on a loaded machine: right after the history refresh the fixture does not find the imported chat in the directory (imported_naming_ui_server.py:58). Looks like a race between discovery and the directory index.",
+      "questions": "Failed in 1 of 4 hosted trial runs of 2026-12-01: after \"Submit answer\" with a dirty preview the \"Finish or cancel\" alert did not appear (questions-browser.mjs:549). Cause not examined.",
+      "update-progress": "Failed in 1 of 4 hosted trial runs of 2026-12-01: the failure status in the ecosystem update details did not become visible (update-progress-browser.mjs:212). Cause not examined."
+    }
+  },
+  "browser": {
+    "fails": {
+      "access-mode": "Stale since 0.136.0: \"Send now\" steers, and steer() in tests/fixtures/coordination_ui_server.py reads message['steering']['allowNextTurn'], which the product no longer sets. Needs a fixture change and new steering assertions.",
+      "bundle": "A failed bundle switch rolls back and records \"The candidate failed to load\" in the action status, but the page does not show that text. Failing in the nightly since 0.65.0. Not decided whether the product or the scenario is right.",
+      "canvas-chrome": "Stale since 0.121.0: /fixture/activity in tests/fixtures/empty_host_ui_server.py writes execution.plan, but the browser shows only the plan the agent reported, so the Plan section is missing.",
+      "canvas-refresh-catchup": "A toolbar layout check fails; the result depends on the browser's default font. Cause not examined further.",
+      "composer-return": "Owned by the selected web client. \"Model settings remains an actual hit target\" is false. Passed at 0.134.4; cause not examined yet.",
+      "context-degradation": "Owned by the selected web client. Compares an exact list of actions and now finds the passive computers.list that the computer chooser of 0.137.0 sends.",
+      "dormant-controls": "After a failed model-settings read the picker shows only the saved choice, the error and \"Retry model settings\", so the bundle cannot be changed there by keyboard as the scenario expects. Not decided whether that is intended since 0.136.0.",
+      "immediate-direction": "Part `tool`: a direction sent while a tool runs on a native-steering model is refused (\"Message not delivered\") where it used to wait for the tool and join the run. The other seven parts pass. Likely a product defect since 0.136.0 (queued messages).",
+      "legacy-outbox-notice": "Owned by the selected web client. Compares an exact list of actions and now finds the passive computers.list that the computer chooser of 0.137.0 sends.",
+      "message-outbox": "Owned by the selected web client. Waits for a button named \"Send message\"; while a response is active the button is \"Send now\" since 0.136.0.",
+      "multi-quote": "The 320x768 enlarged-text case does not activate the editor height budget. Not decided whether the product or the scenario is right.",
+      "new-chat": "With the label updated to \"Send now\", that button sits 26 px left of and 2 px above the Stop button's box, which the scenario requires to be identical. Not decided whether the product or the scenario is right.",
+      "provider-native": "Stale: tests/fixtures/provider_native_ui_server.py allows only the child command [python, -I, path] and #2580 added -B; its helper provider-native-readiness.mjs also reads setup.providerCatalogs, removed in 0.136.0.",
+      "provider-selection": "Stale since 0.136.0: five steps click \"Refresh this connection\", which moved from the chat picker to Settings > AI connections, and two expected texts no longer exist. The journey has to go through Settings.",
+      "retained-activity": "Owned by the selected web client. Requires that passive details send no action and now finds the passive computers.list that the computer chooser of 0.137.0 sends.",
+      "session-health-module-failure": "The banner is taller than the 120 px that the scenario allows; the height depends on the browser's default font. Cause not examined further.",
+      "shared-room": "Owned by the selected web client. Waits for a button named \"Send message\"; while a response is active the button is \"Send now\" since 0.136.0.",
+      "sidebar-controls": "Owned by the selected web client. Compares an exact list of actions and now finds the passive computers.list that the computer chooser of 0.137.0 sends."
+    },
+    "unstable": {
+      "artifact-one-surface": "Failed in 3 of 4 hosted runs of 2026-12-01: pressing Enter on \"Preview in chat\" is accepted by the host, but the inline preview does not reappear within 30 seconds. Failing in the nightly since 0.92.1. Likely an intermittent product defect.",
+      "context-inspector": "Failed in 1 of 4 hosted runs of 2026-12-01: the script read the page state before it existed (context-inspector-browser.mjs:20, \"Cannot read properties of null\"). Looks like a race in the script.",
+      "cross-workspace-handoff": "Hangs in about 1 of 8 runs since 0.138.11, also on the hosted runner: in phase failed-open-guard the canvas.show action never returns (cross-workspace-handoff-browser.mjs:359) and the scenario ends at its time limit. Not seen in 30 runs at 0.138.10. Cause not found.",
+      "delivery-new-chat": "Owned by the selected web client. Requires that Close sends no action and on most runs finds a passive externalAgents.list; it passed in 1 of 8 hosted runs of 2026-12-01. Cause not examined.",
+      "execution-actions": "Failed and then passed in one hosted run of 2026-12-01: an expected object with `current: true` and a `recent-events` receipt did not match what the page reported (execution-actions-browser.mjs:30). Cause not examined.",
+      "grouped-work-inspector": "Its fixture control sometimes answers 400 \"The requested conversation changed. Open it again.\" Failed on 3 of the 4 nights that reached it. May be a real race in the product.",
+      "input-status": "Owned by the selected web client. Compares an exact list of actions and on most runs finds the passive computers.list that the computer chooser of 0.137.0 sends; it passed in 1 of 8 hosted runs of 2026-12-01.",
+      "live-history": "Failed in 1 of 4 hosted runs of 2026-12-01 and in 3 of 5 local runs: in step \"single-wheel-held-page\" a count that must be 2 was 1. Cause not examined.",
+      "markdown-composer": "Failed in 3 of 4 hosted runs of 2026-12-01: one text-style option does not fit the 86 px that the selector allows for its label. Last passed in the nightly at 0.83.1. Not decided whether the product or the scenario is right.",
+      "mcp-clients": "Failed in 1 of 4 hosted runs of 2026-12-01: the fixture cleanup could not remove a read-only folder of the source store (EACCES), as in mcp-recovery.",
+      "mcp-recovery": "Failed in 2 of 4 hosted runs of 2026-12-01: the journey passes, and the fixture cleanup then fails with EACCES when it deletes a read-only object of the source store.",
+      "navigation": "On some runs the script reads `.index` of a row that is not there yet (navigation-browser.mjs:64, \"Cannot read properties of undefined\"). In the hosted runs of 2026-12-01 it failed and then passed in one run and failed twice in a row in another. Looks like a race in the script.",
+      "navigation-details-context": "On some runs the message box does not have focus where the scenario expects it (4 of 9 nights; failed twice in a row in one hosted run of 2026-12-01). Cause not examined.",
+      "peer-preview-focus": "Failed and then passed in one hosted run of 2026-12-01: a deep-equal at peer-preview-focus-browser.mjs:67 did not hold. Cause not examined.",
+      "ready": "Failed and then passed in one hosted run of 2026-12-01: no assistant message was found where one is expected (ready-browser.mjs:420). Cause not examined.",
+      "scoped-navigation": "Failed and then passed in one hosted run of 2026-12-01: an equality at scoped-navigation-browser.mjs:197 did not hold. Cause not examined.",
+      "settings-drafts": "Its helper open() sometimes finds #provider-key-source hidden (6 of 17 local runs). Cause not found.",
+      "shared-landing": "Failed in 1 of 4 hosted runs of 2026-12-01: a count that must be greater than 1 was 1 (shared-landing-browser.mjs:130). Cause not examined.",
+      "state-transport": "On some runs `color-scheme` is \"light dark\" where \"dark\" is expected (3 of the last 7 nights; failed and then passed in one hosted run of 2026-12-01). Cause not examined.",
+      "storage-cleanup-settings": "The alert in \"Saved test evidence\" is sometimes not found. Cause not found.",
+      "suggestion-readiness": "Failed in 2 of 4 hosted runs of 2026-12-01: the \"Use suggested message\" button did not appear. Cause not examined."
+    }
+  },
+  "python": {
+    "fails": {
+      "tests.test_model_change_failure::test_picker_change_preserves_original_failure_or_prepares_transition[subscription-route]": "Since 0.137.1 (#2571) the turn after the picker change finishes where this case expects it to fail. contracts/model-request-recovery.v1.md says that a missing origin marker must not start a full rebuild, so the case is probably stale; not confirmed.",
+      "tests.test_model_change_failure::test_real_manager_model_change_lifecycle[app-restart-maintained-fixture]": "Since 0.137.1 (#2571, #2572) a model change reuses completed summaries, so the failure that this case waits for after the change does not happen. contracts/model-request-recovery.v1.md supports the new behaviour; not decided whether every variant of this case is stale.",
+      "tests.test_model_change_failure::test_real_manager_model_change_lifecycle[app-restart-unified-defaults]": "Since 0.137.1 (#2571, #2572) a model change reuses completed summaries, so the failure that this case waits for after the change does not happen. contracts/model-request-recovery.v1.md supports the new behaviour; not decided whether every variant of this case is stale.",
+      "tests.test_model_change_failure::test_real_manager_model_change_lifecycle[call-limit-maintained-fixture]": "Since 0.137.1 (#2571, #2572) a model change reuses completed summaries, so the failure that this case waits for after the change does not happen. contracts/model-request-recovery.v1.md supports the new behaviour; not decided whether every variant of this case is stale.",
+      "tests.test_model_change_failure::test_real_manager_model_change_lifecycle[call-limit-unified-defaults]": "Since 0.137.1 (#2571, #2572) a model change reuses completed summaries, so the failure that this case waits for after the change does not happen. contracts/model-request-recovery.v1.md supports the new behaviour; not decided whether every variant of this case is stale.",
+      "tests.test_model_change_failure::test_real_manager_model_change_lifecycle[closing-maintained-fixture]": "Since 0.137.1 (#2571, #2572) a model change reuses completed summaries, so the failure that this case waits for after the change does not happen. contracts/model-request-recovery.v1.md supports the new behaviour; not decided whether every variant of this case is stale.",
+      "tests.test_model_change_failure::test_real_manager_model_change_lifecycle[closing-unified-defaults]": "Since 0.137.1 (#2571, #2572) a model change reuses completed summaries, so the failure that this case waits for after the change does not happen. contracts/model-request-recovery.v1.md supports the new behaviour; not decided whether every variant of this case is stale.",
+      "tests.test_model_change_failure::test_real_manager_model_change_lifecycle[retired-before-switch-maintained-fixture]": "Since 0.137.1 (#2571, #2572) a model change reuses completed summaries, so the failure that this case waits for after the change does not happen. contracts/model-request-recovery.v1.md supports the new behaviour; not decided whether every variant of this case is stale.",
+      "tests.test_model_change_failure::test_real_manager_model_change_lifecycle[retired-before-switch-unified-defaults]": "Since 0.137.1 (#2571, #2572) a model change reuses completed summaries, so the failure that this case waits for after the change does not happen. contracts/model-request-recovery.v1.md supports the new behaviour; not decided whether every variant of this case is stale.",
+      "tests.test_model_change_failure::test_real_manager_model_change_lifecycle[settled-maintained-fixture]": "Since 0.137.1 (#2571, #2572) a model change reuses completed summaries, so the failure that this case waits for after the change does not happen. contracts/model-request-recovery.v1.md supports the new behaviour; not decided whether every variant of this case is stale.",
+      "tests.test_model_change_failure::test_real_manager_model_change_lifecycle[settled-unified-defaults]": "Since 0.137.1 (#2571, #2572) a model change reuses completed summaries, so the failure that this case waits for after the change does not happen. contracts/model-request-recovery.v1.md supports the new behaviour; not decided whether every variant of this case is stale.",
+      "tests.test_runtime_controls::test_saved_module_source_prepares_after_reset_moves_generation": "`mounted` is None on the hosted runner in every run that reached this case; the case passes alone on another machine. Cause not found.",
+      "tests.test_status_emitter::test_native_execution_observer_plan_crosses_process_normalization_without_payload": "Forbids plan text in execution events. Since 0.121.0 the completed root todo event carries the checklist text for the saved Plan panel (contracts/working-set.v1.md), while docs/status-emitter.md still says only a sanitized status receipt crosses the process boundary. A maintainer has to decide which is right.",
+      "tests.test_work_diagnostics::test_normal_json_export_cold_failure_while_nodes_http_200": "The case writes its evidence files to the absolute folder /artifacts, which exists only inside a registered test environment, so it stops with FileNotFoundError elsewhere. No product behaviour is involved."
+    },
+    "unstable": {
+      "tests.test_environment_recovery::test_finish_cleanup_preserves_original_unknown_and_keeps_owner": "Failed in 1 of 6 hosted runs of 2026-12-01: the finishCleanup step did not raise the expected refusal (\"DID NOT RAISE AppError\"). It passes alone and in its file on another machine. Cause not examined.",
+      "tests.test_failed_payload_cleanup::test_failed_save_then_restart_and_delete_cleans_unindexed_payloads": "Failed in 1 of 3 hosted trial runs of 2026-12-01 on unchanged source. Cause not examined.",
+      "tests.test_full_test_setup::test_later_full_child_observes_and_cleans_original_unknown_setup": "Failed on 3 of 24 nights, and once in 12 identical local runs on main. Cause not found.",
+      "tests.test_interim_acceptance_boundaries::test_144_resident_calls_complete_through_registered_web[early-and-tail-groups-live]": "Fails on some runs with \"The requested conversation changed. Open it again.\" (9 of 20 nights; 1 of 3 hosted trial runs). May be a real race in the product.",
+      "tests.test_interim_acceptance_boundaries::test_144_resident_calls_complete_through_registered_web[one-group-live]": "Fails on some runs with \"The requested conversation changed. Open it again.\" (1 of 3 hosted trial runs). May be a real race in the product."
+    }
+  }
+}

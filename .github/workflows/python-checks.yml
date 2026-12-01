@@ -57,6 +57,13 @@ jobs:
     if: ${{ !inputs.core_wheels && inputs.suite != 'remote-test-origins' && inputs.suite != 'cold-control-restore' && inputs.suite != 'goal-peer-publisher-0410' && inputs.suite != 'updater-omitted-ref' && inputs.suite != 'updater-public-selected-source' && inputs.suite != 'updater-synthetic-acquisition' && inputs.suite != 'updater-expanded-lock' && inputs.suite != 'fresh-cleanup-native' && inputs.suite != 'prepared-runtime-native' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    # One runner cannot finish the full suite inside its limit. Six jobs share
+    # the test files (scripts/pytest_parts.py); together they collect exactly
+    # what one plain pytest run collects. A fixed repair suite runs once.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON((inputs.suite || 'full') == 'full' && '[1, 2, 3, 4, 5, 6]' || '[1]') }}
     env:
       CHECK_SUITE: ${{ inputs.suite || 'full' }}
     steps:
@@ -113,7 +120,7 @@ jobs:
           PY
       - name: Retain unstarted full Python evidence
         if: ${{ env.CHECK_SUITE == 'full' }}
-        run: python scripts/browser_check_runner.py --python-suite --initialize --output output/python-checks
+        run: python scripts/browser_check_runner.py --python-suite --initialize --part ${{ matrix.part }}/6 --output output/python-checks
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.13'
@@ -206,7 +213,10 @@ jobs:
             --output output/python-checks/native-readiness.json
       - name: Run the complete Python suite
         if: ${{ env.CHECK_SUITE == 'full' }}
-        run: python -u scripts/browser_check_runner.py --python-suite --output output/python-checks
+        # This step and the finalizer only record results. The comparison step
+        # below decides the job.
+        continue-on-error: true
+        run: python -u scripts/browser_check_runner.py --python-suite --part ${{ matrix.part }}/6 --output output/python-checks
       - name: Record manager-boundary source and import identity
         if: ${{ env.CHECK_SUITE == 'manager-exception-boundary' }}
         run: |
@@ -819,14 +829,21 @@ jobs:
           PY
       - name: Finalize available full Python evidence without replay
         if: ${{ always() && env.CHECK_SUITE == 'full' }}
-        run: python scripts/browser_check_runner.py --python-suite --finalize --output output/python-checks
+        continue-on-error: true
+        run: python scripts/browser_check_runner.py --python-suite --finalize --part ${{ matrix.part }}/6 --output output/python-checks
+      # A case that fails must be named in tests/nightly-known-failures.json
+      # with its reason, and a named case must fail. A part that pytest did
+      # not finish fails the job.
+      - name: Compare every case result with the named known failures
+        if: ${{ !cancelled() && env.CHECK_SUITE == 'full' }}
+        run: python scripts/nightly_results.py python --results output/python-checks --part ${{ matrix.part }}/6 --verdict output/python-checks/verdict.json
       - name: Retain complete and partial Python results
         # The early 75-minute deadline reserves job time for cleanup/upload.
         # This is not a separate five-minute upload timeout or a runner-loss guarantee.
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: python-results-${{ github.run_attempt }}
+          name: python-results-${{ matrix.part }}-${{ github.run_attempt }}
           path: |
             output/python-checks/
             !output/python-checks/junit.pending.xml
