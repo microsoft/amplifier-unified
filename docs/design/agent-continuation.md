@@ -143,12 +143,16 @@ installed app also retires its matching older ordinary staged candidate, keeping
 the original candidate and diagnostics. Saved requests, checkpoints and claims
 remain unresolved until their native owner settles them.
 
-Once maintenance has released a withdrawn application attempt, its background
-failure no longer claims current attention after an ordinary successful check
-of a different running application. Withdrawal is not installation verification:
-the failed attempt stays in diagnostics, and current operation, replacement and
-component problems keep their existing precedence. Normal host shutdown ends
-the update loop; its typed closed-admission refusal is not a new update failure.
+Current attention asks whether an earlier attempt still affects today's work.
+After an ordinary check confirms the running app, a failed preparation for a
+different app revision is history: `candidate-*` and the pre-replacement
+validation phases never changed the serving installation. They need no surviving
+drain or fabricated restart receipt. A generic background failure does not prove
+that boundary; its exact maintenance owner's terminal withdrawal does. Neither
+rule calls the failed attempt successful or removes its diagnostics. Current
+targets, interrupted or uncertain replacement outcomes, and component problems
+keep their existing precedence. Normal host shutdown ends the update loop; its
+typed closed-admission refusal is not a new update failure.
 
 Current adapter qualification covers immutable qualified component generations.
 Mutable first-start environments and sealed package baselines without that

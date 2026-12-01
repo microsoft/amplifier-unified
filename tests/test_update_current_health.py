@@ -143,7 +143,7 @@ def test_withdrawn_application_attempt_is_history_not_current_install_verificati
     elif case == 'component-installed':state['phase'] = 'installed'
     elif case == 'current-error':state['error'] = 'A current operation failed.'
     elif case == 'interrupted':failure['status'] = 'interrupted'
-    elif case == 'install-failure':failure['phase'] = 'candidate-install'
+    elif case == 'install-failure':failure['phase'] = 'replacement-install'
     elif case == 'component-failure':failure['kind'] = 'ecosystem'
     elif case == 'other-failure':
         state['diagnostics']['activeFailures']['component'] = {'latest': {
@@ -167,6 +167,85 @@ def test_withdrawn_application_attempt_is_history_not_current_install_verificati
         assert value['status'] == 'unverified' and value['actionRequired']
     elif case not in {'pending-app', 'pending-restart', 'pending-replacement'}:
         assert value['actionRequired'] and value['failureAttemptId'] == failure['attemptId']
+    assert state == before
+
+
+@pytest.mark.parametrize('failed_phase', [
+    'stage', 'host-components', 'host-dependency-extras', 'host-components-record',
+    'target-discovery', 'restart-capability', 'activation-validation', 'replacement-artifact',
+    'candidate-artifact', 'candidate-install', 'candidate-probe', 'candidate-version',
+    'candidate-components', 'candidate-dependencies', 'candidate-worker-start',
+    'candidate-components-record', 'candidate-record', 'candidate-components-recheck',
+])
+def test_obsolete_candidate_failure_does_not_require_an_old_drain_or_restart_receipt(failed_phase):
+    # Captured Spark-2 shape: a manual app upgrade leaves the old updater's
+    # applicationResult, and old failed candidate probes still live in history.
+    # The current app check and selected component proof describe today's state.
+    failure = {'id': '1' * 32, 'attemptId': '2' * 32, 'revision': 'a' * 40,
+               'kind': 'application', 'phase': failed_phase, 'status': 'failed',
+               'errorType': 'CommandFailure', 'at': 10, 'applicationExtras': []}
+    state = {'phase': 'checked', 'error': None, 'available': 0, 'items': [],
+             'sequence': {'stage': 'complete', 'install': False},
+             'application': {'status': 'current', 'current': '0.140.2',
+                             'revision': 'b' * 40, 'runningRevision': 'b' * 40},
+             'applicationResult': {'phase': 'restart-ack', 'attemptId': '3' * 32,
+                                   'revision': 'c' * 40, 'version': '0.140.0'},
+             'diagnostics': {'lastFailure': failure, 'activeFailures': {'old': {'latest': failure}}}}
+    evidence = {'generation': '4' * 32, 'startedAt': 20, 'verifiedAt': 21, 'packages': set()}
+    for drain in (None, {'phase': 'released', 'result': 'withdrawn', 'attemptId': '5' * 32}):
+        if drain is not None:
+            state['drain'] = drain
+        before = copy.deepcopy(state)
+        value = health.current(state, evidence)
+        assert value['status'] == 'current' and not value['actionRequired']
+        assert 'selectedFailure' not in value
+        assert not any(item['id'] == 'updates:current' for item in snapshot({
+            'updates': {**state, 'currentStatus': value}})['items'])
+        assert state == before
+
+
+@pytest.mark.parametrize('case', [
+    'current-revision', 'missing-failed-revision', 'unchecked', 'failed-check', 'different-check',
+    'missing-check-revision', 'error', 'interrupted-state', 'interrupted-candidate',
+    'replacement-install', 'replacement-probe', 'restart-request', 'service-restart-request',
+    'background-update', 'unknown-phase', 'component', 'pending-replacement',
+    'pending-restart', 'pending-app', 'working', 'missing-components',
+])
+def test_candidate_history_does_not_hide_a_current_target_or_uncertain_outcome(case):
+    failure = {'id': '1' * 32, 'attemptId': '2' * 32, 'revision': 'a' * 40,
+               'kind': 'application', 'phase': 'candidate-probe', 'status': 'failed', 'at': 10}
+    state = {'phase': 'checked', 'error': None, 'available': 0, 'items': [],
+             'sequence': {'stage': 'complete'},
+             'application': {'status': 'current', 'revision': 'b' * 40, 'runningRevision': 'b' * 40},
+             'diagnostics': {'lastFailure': failure, 'activeFailures': {'old': {'latest': failure}}}}
+    evidence = {'generation': '3' * 32, 'verifiedAt': 21, 'packages': set()}
+    if case == 'current-revision':failure['revision'] = 'b' * 40
+    elif case == 'missing-failed-revision':failure.pop('revision')
+    elif case == 'unchecked':state['application']['status'] = 'not_checked'
+    elif case == 'failed-check':state['application']['status'] = 'check_failed'
+    elif case == 'different-check':state['application']['revision'] = 'c' * 40
+    elif case == 'missing-check-revision':state['application'].pop('revision')
+    elif case == 'error':state['error'] = 'Current operation failed.'
+    elif case == 'interrupted-state':state['phase'] = 'interrupted'
+    elif case == 'interrupted-candidate':failure['status'] = 'interrupted'
+    elif case == 'component':failure['kind'] = 'ecosystem'
+    elif case == 'pending-replacement':state['pendingReplacement'] = {'unconfirmed': True}
+    elif case == 'pending-restart':state['pendingRestart'] = {'requestStatus': 'rejected'}
+    elif case == 'pending-app':state['pendingApp'] = {'revision': 'c' * 40}
+    elif case == 'working':state['phase'] = 'validating'
+    elif case == 'missing-components':evidence = {}
+    else:failure['phase'] = case
+    before = copy.deepcopy(state)
+    value = health.current(state, evidence)
+    assert value['status'] != 'current'
+    if case in {'pending-replacement', 'missing-components'}:
+        assert value['status'] == 'unverified'
+    elif case == 'pending-app':
+        assert value['status'] == 'waiting'
+    elif case == 'working':
+        assert value['status'] == 'working'
+    else:
+        assert value['actionRequired']
     assert state == before
 
 

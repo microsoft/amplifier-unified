@@ -821,23 +821,32 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                 and (not package or package in evidence.get('packages', ()))
                 and (not component or component in evidence.get('components', ()))
                 and 0 < row.get('at', 0) < evidence.get('qualifiedAt', 0))
-    def withdrawn_application(row):
-        # Withdrawal belongs to the existing maintenance owner. Its old
-        # background failure cannot block a different, currently checked app.
-        # This says nothing about whether the withdrawn installation succeeded.
-        drain = state.get('drain') or {}
-        target = drain.get('target') or {}
-        return (not state.get('error')
+    def obsolete_application(row):
+        # A failed candidate for another revision has no current dependency.
+        # app_updates keeps candidate-* and these preparation phases before its
+        # durable pendingReplacement fence. Current/pending/unknown operations
+        # above keep precedence; no old attempt is called installed or verified.
+        if not (not state.get('error')
                 and app.get('status') == 'current' and app.get('revision')
                 and app['revision'] == app.get('runningRevision')
-                and drain.get('phase') == 'released' and drain.get('result') == 'withdrawn'
                 and row.get('kind') == 'application' and row.get('status') == 'failed'
+                and row.get('revision') and row['revision'] != app['runningRevision']):
+            return False
+        failure_phase = row.get('phase') or ''
+        if failure_phase.startswith('candidate-') or failure_phase in {
+                'stage', 'host-components', 'host-dependency-extras', 'host-components-record',
+                'target-discovery', 'restart-capability', 'activation-validation', 'replacement-artifact'}:
+            return True
+        # A catch-all background failure has no pre-effect meaning by itself.
+        # Only its exact maintenance owner's terminal withdrawal retires it.
+        drain = state.get('drain') or {}
+        target = drain.get('target') or {}
+        return (drain.get('phase') == 'released' and drain.get('result') == 'withdrawn'
                 and row.get('phase') == 'background-update' and row.get('attemptId')
                 and row['attemptId'] == drain.get('attemptId') == target.get('attemptId')
-                and row.get('revision') and row['revision'] == target.get('revision')
-                and row['revision'] != app['runningRevision'])
+                and row['revision'] == target.get('revision'))
     remaining = [row for row in failed if not currently_verified(row)
-                 and not older_preparation(row) and not withdrawn_application(row)]
+                 and not older_preparation(row) and not obsolete_application(row)]
     if state.get('error') or phase in {'error', 'interrupted'} or remaining:
         failure = max(remaining, key=lambda row: row.get('at', 0),
                       default={} if reviewed else diagnostics.get('lastFailure') or {})
