@@ -43,16 +43,18 @@ The target AHP/ACP boundary follows [HP](host-protocol.v1.md) and [AP](agent-pro
    unresolved delivery is reconciled before any resend. Retain the failed attempt.
    Broken: the submitted text lingers as a draft, disappears on failure, or appears twice. Affected: people composing work.
 
-3. **CX3 — Give controls the same meaning.** Send, queue, steer, cancel, pause, resume,
+3. **CX3 — Give controls the same meaning.** Send, queue, steer, cancel,
    answer, detach and takeover remain distinct. Clients expose only supported semantics;
    pending questions are answerable once and conflicts refresh the shared result.
    In the bundled chat client, Send now steers active work with its existing settings;
    saving future settings cannot block that steering. Send after this turn retains an
    editable, cancellable, reorderable message until a completed turn permits admission.
-   Delegate waiting is not completion. Cancel/Pause/Resume use
+   Delegate waiting is not completion. Cancel ends the response. System maintenance
+   uses pause/resume internally; the bundled chat UI offers no manual Pause/Resume
+   controls. Existing paused work remains cancellable. These operations keep
    [Constellation's execution meanings](https://github.com/microsoft/amplifier-constellation/blob/main/contracts/work-continuity.md#execution-controls)
-   through AP4. Show Pausing until the execution owner confirms Paused; an agent's
-   prose is not that confirmation. During a pending pause, steering remains
+   through AP4. Maintenance progress reflects the execution owner's acknowledgement,
+   never an agent's prose. During a pending maintenance pause, steering remains
    available until the execution owner closes admission
    for the actual handoff; a later instruction is retained with a clear status.
    Cancellation also holds queued automatic delivery until an explicit queue
@@ -61,9 +63,10 @@ The target AHP/ACP boundary follows [HP](host-protocol.v1.md) and [AP](agent-pro
    The existing `conversation.stop` method and saved Stop revisions map to
    cancellation, not durable pause; public/persisted compatibility is separate
    from the bundled control's label. Keep service Stop and other unrelated uses.
-   Expose Pause/Resume only with the agent's qualified support; do not silently
-   substitute cancellation or forced termination. Broken: Detach cancels work,
-   Cancel claims to undo effects, or Pause loses its continuation. Affected: operators and observers.
+   System pause/resume requires the agent's qualified support; do not substitute
+   cancellation or forced termination, or resume an earlier manual pause without
+   its authority. Broken: Detach cancels work, Cancel claims to undo effects, or
+   an update loses its continuation. Affected: operators and observers.
 
 4. **CX4 — Put ownership at the point of action.** A blocked composer shows its owner
    and explicit Continue here action, preserves the draft and remains blocked while

@@ -91,12 +91,12 @@ class RecoveringProvider:
                 return self._stream(method, request, kwargs)
             return stream
         if name == 'request_budget' and callable(method):
-            async def measure(request, **kwargs):
-                result = method(request, **kwargs)
-                return await result if isawaitable(result) else result
             @wraps(method)
             async def request_budget(request, **kwargs):
-                return await self._complete(measure, request, kwargs)
+                # Counting owns its short retries. Repeating a failed size
+                # check here delays Context's smaller-request preparation.
+                result = method(request, **kwargs)
+                return await result if isawaitable(result) else result
             return request_budget
         return method
 

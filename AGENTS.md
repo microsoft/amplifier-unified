@@ -71,8 +71,10 @@ Follow the
 [continuation design](docs/design/agent-continuation.md) and the existing
 [five-role mapping](docs/architecture/VISION.md#constellation-boundaries).
 
-Use **Cancel / Pause / Resume** for turn control with the meanings in CX3/AP4.
-Do not rename an unsupported cancellation into Pause, or blindly replace saved
+Use **Cancel** for the person's turn control. Pause/resume belongs to system
+maintenance, including safe updates and shutdown/restart; do not add manual
+Pause/Resume controls to the consumer chat UI. Keep the distinct execution
+meanings in CX3/AP4. Do not rename an unsupported cancellation into Pause, or blindly replace saved
 `stop` fields, public methods, service-stop commands or historical evidence.
 Change bundled code and UI together; retain explicit legacy mappings at public
 or persisted boundaries until their owning migration is qualified.
