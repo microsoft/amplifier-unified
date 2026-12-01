@@ -20,12 +20,9 @@ sacrificing accessibility, authority, meaningful feedback or recovery. Measure t
 whole journey, including entry, repeated setup and keyboard/focus behavior, rather
 than optimizing one control in isolation.
 
-Show the current outcome, not an accumulating diagnostic history. A successful
-retry clears its superseded failure from ordinary chat, banners and badges;
-retain technical evidence in logs or deliberate reporting views. An unresolved
-problem gets one concise, familiar explanation and useful next action. Do not
-make users dismiss obsolete warnings after recovery, or conceal a newer current
-problem. Keep this behavior in the existing operation/status owner.
+Follow CX6 for recovery feedback: show the current outcome and keep past
+diagnostics out of ordinary chat, banners and badges after success. Fix this in
+the existing operation/status owner rather than adding a dismissal workflow.
 
 ## Web client: public source selection
 
@@ -57,27 +54,20 @@ login check does not prove packaged browser entry.
 ### Challenge mechanisms by their outcome
 
 User direction, December 1, 2026: simplify deliberately and when encountering
-unnecessary complexity in the work at hand. For each gate, state, store, retry
-path or abstraction, name the user outcome it serves and ask whether an existing
-owner can achieve it more directly. Remove superseded code, tests and guidance
-together; do not make unrelated rewrites prerequisites. Apply this within the
-mechanisms that remain, not only between components. Fewer lines alone are not
-evidence of simplicity: fewer independent decisions and failure paths are.
+unnecessary complexity in the work at hand. For each mechanism, name its outcome
+and ask whether an existing owner can achieve it more directly. Simplify within
+necessary mechanisms too; remove superseded code, tests and guidance together.
+Judge fewer independent decisions and failure paths, not just line count. Keep
+unrelated rewrites out of the delivery path.
 
-Prefer forward progress from current valid state. Historical failures are
-evidence, not automatic vetoes: name the actual unfinished operation, reused
-result or uncertain effect that makes old state relevant to the new action.
-Rebuild disposable preparation from current inputs when it has no effects to
-reconcile. Keep the old evidence without requiring users to repair obsolete
-attempts or repeat confirmations to authorize the work already requested.
+Apply [continuity's current-dependency rule](https://github.com/microsoft/amplifier-constellation/blob/main/contracts/work-continuity.md#commitments)
+to recovery: identify why the new action depends on an earlier failure before
+letting that failure block it. Qualify forward progress and the remaining real
+dependency; do not discard evidence to make an old attempt look successful.
 
-Leave planning, tool choice, continuation and recovery with the agent instance
-and its execution owner. Frequent workflows may have one-step automations, but
-those are optional shortcuts over supported operations, not exclusive routes or
-new authority gates. Preserve actual user cancellation, permissions, ownership
-and honest effect outcomes without prescribing the agent's strategy. Keep
-Unified-specific agent features behind that agent boundary so their value can
-travel to other Constellation experiences. Follow the
+Keep agent strategy and continuation behind the Agent Instance boundary.
+Automate frequent operations without making shortcuts the only usable route.
+Follow the
 [continuation design](docs/design/agent-continuation.md) and the existing
 [five-role mapping](docs/architecture/VISION.md#constellation-boundaries).
 
