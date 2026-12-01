@@ -6,16 +6,17 @@ separately for each platform, so their current versions can differ.
 ## Downloads
 
 Use a download marked **Ready**, then follow the steps for your computer below.
-A pending row has no installer link yet.
+Mac previews are also available, with the limits described below. A pending row
+has no installer link yet.
 
 | Computer | Version | Download |
 | --- | --- | --- |
 | Windows 11, Intel or AMD | — | Pending |
-| Mac, Apple silicon | — | Pending |
-| Mac, Intel | — | Pending |
-| Linux, Intel or AMD (x86-64) | 0.138.2 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.2/amplifier-unified-0.138.2-linux-x86_64.run) |
-| Linux, ARM64 | 0.138.2 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.2/amplifier-unified-0.138.2-linux-aarch64.run) |
-| WSL 2, Intel or AMD (x86-64) | 0.138.2 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.2/amplifier-unified-0.138.2-linux-x86_64.run) |
+| Mac, Apple silicon | 0.138.8 | **Preview:** [Download disk image](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.8/amplifier-unified-setup-0.138.8-darwin-aarch64.dmg) |
+| Mac, Intel | 0.138.8 | **Preview:** [Download disk image](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.8/amplifier-unified-setup-0.138.8-darwin-x86_64.dmg) |
+| Linux, Intel or AMD (x86-64) | 0.138.8 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.8/amplifier-unified-0.138.8-linux-x86_64.run) |
+| Linux, ARM64 | 0.138.8 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.8/amplifier-unified-0.138.8-linux-aarch64.run) |
+| WSL 2, Intel or AMD (x86-64) | 0.138.8 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.8/amplifier-unified-0.138.8-linux-x86_64.run) |
 
 Already using Amplifier? Use **Settings → Updates** for routine updates. To move
 an earlier script installation to the full installer, follow
@@ -42,6 +43,13 @@ to keep them. Deleting that data requires a separate confirmation. For the compl
 file locations, and setup limits, see [Windows installation details](INSTALL-WINDOWS.md).
 
 ### Mac
+
+Both downloads are signed and notarized. Fresh setup and an update that preserves
+existing chats have passed on an Apple-silicon Mac. The Intel package has passed
+package checks; testing on a physical Intel Mac is still pending.
+
+Moving an earlier Mac script installation to Setup is still being verified.
+Keep using that installation and **Settings → Updates** in the meantime.
 
 Open the downloaded disk image, then open the Amplifier Setup app inside and
 follow its instructions. Connect an AI account when Amplifier opens.
@@ -124,8 +132,8 @@ for the included Work configuration. Installing that included package does not
 require PyPI or `files.pythonhosted.org`.
 
 Downloads and update checks still need GitHub and its download servers. An AI
-connection needs access to its provider. Custom bundles or separately selected
-components may need their own download services. If your organization blocks a
+connection needs access to its provider. Component refreshes and custom bundles
+may need their own download services. If your organization blocks a
 required connection or certificate, share the address and Setup's message with IT.
 
 For manual package installation or a custom service, see
