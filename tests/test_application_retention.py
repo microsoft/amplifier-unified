@@ -376,6 +376,33 @@ async def test_many_copies_scan_each_saved_configuration_once_per_batch(app_mana
     assert calls.count('application-processes') == 4
 
 
+async def test_five_unused_copies_take_two_batches_and_preserve_current_and_saved_sources(app_manager):
+    manager, current, calls = app_manager
+    unused = [packaged(manager, letter) for letter in '12345']
+    serving, referenced = packaged(manager, 'e'), packaged(manager, 'f')
+    current.update(runtime=str(serving / 'payload'), bootstrap=str(serving / 'payload/python'))
+    session = manager.home / 'sessions/owned'
+    session.mkdir(parents=True)
+    (session / 'configuration.json').write_text(json.dumps({
+        'bundle': {'modules': [str(referenced / 'payload/module')]}}))
+    receipts = {folder: (folder / 'validated.json').read_bytes()
+                for folder in [*unused, serving, referenced]}
+
+    assert await applications.reclaim(manager) == {'removed': 4, 'retained': 0}
+    assert all(not (folder / 'payload').exists() for folder in unused[:4])
+    assert (unused[4] / 'payload').exists()
+    assert all((folder / 'payload/python/bin/python3.13').exists() for folder in (serving, referenced))
+    assert calls.count('application-payload') == 4
+
+    assert await applications.reclaim(manager) == {'removed': 1, 'retained': 1}
+    assert all(not (folder / 'payload').exists() for folder in unused)
+    assert all((folder / 'payload/python/bin/python3.13').exists() for folder in (serving, referenced))
+    assert all((folder / 'validated.json').read_bytes() == raw for folder, raw in receipts.items())
+    assert not list((manager.directory / 'retired').iterdir())
+    assert calls.count('application-references') == 2
+    assert calls.count('application-payload') == 5
+
+
 async def test_failed_cold_qualification_can_reclaim_only_selected_original_bytes(app_manager, tmp_path):
     from tests.test_consumer_updates import payload, fake_runner, TARGET, SOURCE, VERSION
     from amplifier_web import consumer_updates
