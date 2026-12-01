@@ -80,6 +80,16 @@ matrix. Its default is `true`. Selecting `false` is not an installation pass:
 assign the affected real Setup journey separately before advertising that installer
 as ready. Preserve skipped and failed cases in the result.
 
+For a Setup-only correction, run source/native checks and the Setup-only build in
+parallel when neither needs the other's output. Bind both to the same immutable
+producer and reuse the unchanged application and native package. Before
+publication, retain the exact source/artifact comparison. Reuse actual repair,
+preservation and model-response evidence only where the relevant runtime, repair
+code, fixtures and dependencies are unchanged; qualify the changed Setup behavior
+separately. Identify which installer each result exercised, and preserve earlier
+failures and their timings. Do not present reused evidence as a new device run or
+a shorter build time.
+
 Exercise live Windows Setup acceptance through a normal launch from the signed-in
 desktop. A short-lived remote harness can leave process ancestry that Setup cannot
 verify and cause a refusal before Stop. Preserve the original error and record
@@ -220,6 +230,21 @@ at **06:06:56 UTC** was followed by **33s** to
 [package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/46587979262).
 These are application-release timings only; Windows native packaging and actual
 repair acceptance remained pending separately.
+
+The [0.138.10 Setup-only correction](https://github.com/microsoft/amplifier-unified/actions/runs/46601297110)
+started at **07:47:40 UTC**, **1m45s** before source acceptance at **07:49:25 UTC**.
+That overlap did not make the run successful: it ended after **10m18s** with an
+inconclusive Defender receipt because definitions changed during the **177.892s**
+scan. All **4,627 native assertions** and the three individual file scans passed.
+The [unchanged-source retry](https://github.com/microsoft/amplifier-unified/actions/runs/46603165267)
+reuses the original application and host package; the first failed run and the
+diagnosis interval remain part of the delivery clock. Neither overlap nor reused
+device evidence is counted as a shorter successful build.
+The retry passed in **11m21s**, with stable Defender definitions. Its single owner
+acquired only the **291,540-byte** new Setup artifact and reused the original host
+and application inputs: canonical assembly took **20.098s**, and the verified
+publisher handoff was ready **41.179s** after the run ended. These timings exclude
+the earlier failed attempt, which remains recorded above.
 
 For the [0.138.9 Windows original](https://github.com/microsoft/amplifier-unified/actions/runs/46573465053),
 the same owner acquired the artifacts and completed canonical assembly in

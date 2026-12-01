@@ -11,7 +11,7 @@ has no installer link yet.
 
 | Computer | Version | Download |
 | --- | --- | --- |
-| Windows 11, Intel or AMD | 0.138.9 | **Preview:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/AmplifierUnifiedSetup-0.138.9-windows-x64.exe) |
+| Windows 11, Intel or AMD | 0.138.10 | **Preview:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.10/AmplifierUnifiedSetup-0.138.10-windows-x64.exe) |
 | Mac, Apple silicon | 0.138.9 | **Preview:** [Download disk image](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-setup-0.138.9-darwin-aarch64.dmg) |
 | Mac, Intel | 0.138.9 | **Preview:** [Download disk image](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-setup-0.138.9-darwin-x86_64.dmg) |
 | Linux, Intel or AMD (x86-64) | 0.138.9 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-0.138.9-linux-x86_64.run) |
@@ -29,9 +29,8 @@ Do not use **Run as administrator**. When Amplifier opens, connect an AI account
 Later, open **Amplifier Unified** from the Start menu.
 
 If an older Windows installation times out while checking an update's files,
-it needs the new Windows Setup repair. The **0.138.10 repair installer is still
-pending**; the app and its Windows installer become available separately. See
-[Repair an update that times out](INSTALL-WINDOWS.md#repair-an-update-that-times-out).
+use the **0.138.10 Windows installer** above to repair it and keep your chats.
+See [Repair an update that times out](INSTALL-WINDOWS.md#repair-an-update-that-times-out).
 
 The Windows preview is unsigned. Microsoft Edge may mark it as an uncommon
 download. If your computer permits it, open Downloads, choose the file's
