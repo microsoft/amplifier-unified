@@ -129,13 +129,13 @@ async def test_real_ack_persists_observed_binding_before_pending_receipts_retire
 async def test_same_app_feature_keeps_exact_delivery_in_full_row_equality(installation):
     service, manager = manager_for(installation, {'phase': 'activating', 'pendingRestart': installation.target})
     try:
-        selected = app_features.selection(manager, 'native-desktop', 'feature-request')
+        selected = app_features.selection(manager, 'decisions-openai', 'feature-request')
         assert selected['hostApp'] == installation.app
-        assert app_features.validate_selection(manager, selected, ['native-desktop']) == ['native-desktop']
+        assert app_features.validate_selection(manager, selected, ['decisions-openai']) == ['decisions-openai']
         altered = deepcopy(selected)
         altered['hostApp']['delivery']['sha256'] = 'e' * 64
         with pytest.raises(ValueError, match='serving app'):
-            app_features.validate_selection(manager, altered, ['native-desktop'])
+            app_features.validate_selection(manager, altered, ['decisions-openai'])
     finally:
         await service.close()
 
