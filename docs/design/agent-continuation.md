@@ -119,6 +119,10 @@ Cancel invalidates the root and settles retained descendants under their origina
 writers, including when an earlier hot Stop already invalidated the root. A changed
 Stop, writer, history or runtime binding refuses further continuation.
 
+Ordinary host shutdown releases an already confirmed Pause through the same
+native owner; it does not reinterpret it as Cancel. Missing terminal release
+proof stays non-resumable, and explicit Cancel still wins during shutdown.
+
 The maintenance caller records only its named epoch and resume disposition. A
 plain host start does not resume a saved execution. The caller must explicitly
 request planned resume after proving the exact healthy replacement or its own
