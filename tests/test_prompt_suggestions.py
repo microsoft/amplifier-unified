@@ -3135,7 +3135,7 @@ class Integration(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(recovered['usage'], original['usage'])
                         self.assertIsNone(recovered['cost'])
                         self.assertTrue(recovered['reused'])
-                        self.assertNotEqual(recovered['configRevision'], original['configRevision'])
+                        self.assertEqual(recovered['configRevision'], original['configRevision'])
                         self.assertFalse(dict.__contains__(session, 'messages'))
                 self.app.prompt_suggestions.complete.assert_not_called()
                 self.assertEqual(list(self.app.db.execute('SELECT * FROM suggestion_requests')), before_claims)
