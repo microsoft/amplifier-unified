@@ -5,7 +5,9 @@ here. Process qualification uses the existing synthetic candidate runner; this
 is source regression evidence, not a native installation or model acceptance.
 """
 import copy
+import asyncio
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -179,3 +181,53 @@ async def test_repeated_inventory_reuses_payload_proof_but_observes_configuratio
     packaged.config.settings['sources'] = {'modules': {'new': 'git+https://example.invalid/custom@main'}}
     assert classify(packaged)[0]['id'] == 'runtime:environment'
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize('indexed', [False, True])
+@pytest.mark.parametrize('change', ['unchanged', 'source', 'active-profile'])
+async def test_inventory_fences_changes_while_payload_classification_yields(packaged, monkeypatch, indexed, change):
+    from amplifier_web import runtime_environment, update_sources
+    from amplifier_web.service import AppService
+
+    async def close():
+        pass
+    service = AppService(packaged.home, SimpleNamespace(close=close), workspace=packaged.home)
+    manager = updates.UpdateManager(service)
+    service.update_manager = manager
+    # Only the preceding cache enumeration is empty; the real classifier,
+    # serving proof and configuration witness execute in the worker thread.
+    monkeypatch.setattr(updates, 'configured_sources', lambda snapshot: ({}, False))
+    async def empty(*args):
+        return []
+    monkeypatch.setattr(update_sources, 'bindings', empty)
+    monkeypatch.setattr(runtime_environment, 'update_inventory', empty)
+    started, release = threading.Event(), threading.Event()
+    original = update_sequence.classify
+    def held(*args, **kwargs):
+        result = original(*args, **kwargs)
+        started.set()
+        if not release.wait(5):
+            raise AssertionError('Test did not release classification')
+        return result
+    monkeypatch.setattr(update_sequence, 'classify', held)
+    pending = asyncio.create_task(manager.inventory_sources(indexed=indexed))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        if change == 'source':
+            packaged.config.settings['sources'] = {'modules': {'provider-openai': 'git+https://example.invalid/custom@main'}}
+        elif change == 'active-profile':
+            packaged.config.settings['bundle'] = {'active': 'anchors'}
+        release.set()
+        if change == 'unchanged':
+            assert await pending
+            assert (manager.directory / 'inventory-index.json').exists() is indexed
+        else:
+            with pytest.raises(ValueError, match='selection changed during inventory'):
+                await pending
+            assert not (manager.directory / 'inventory-index.json').exists()
+        assert not (manager.directory / 'inventory.json').exists()
+        assert manager.inventory == []
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+        await service.close()

@@ -178,6 +178,18 @@ def app_selection(home, *, config=None, original_home=None):
     return {'sources': list(sources.values()), 'witness': hashlib.sha256(text.encode()).hexdigest()}
 
 
+def inventory_selection(home):
+    """One transient inventory fence, without changing saved selection hashes.
+
+    The default profile now also decides whether the sealed baseline applies;
+    the source witness alone deliberately does not encode that picker choice.
+    Read both from the same configuration observation.
+    """
+    from .host.config import read_config
+    config = read_config(home, home=home, global_only=True)
+    return app_selection(home, config=config), config.active_bundle
+
+
 def verify_app_selection(manager, rows, *, stage=None):
     """Require the checked selection, including the copied candidate settings."""
     expected = {row.get('appSelection') for row in rows if row.get('kind') != 'smart tool'}

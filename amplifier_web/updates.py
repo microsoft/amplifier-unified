@@ -804,8 +804,9 @@ class UpdateManager:
         return await inventory(self, lambda: self._scan_inventory(app_only=True))
 
     async def _scan_inventory(self, *, app_only=False):
-        from .update_sequence import app_selection
-        selection = await asyncio.to_thread(app_selection, self.home)
+        from .update_sequence import inventory_selection
+        selected = await asyncio.to_thread(inventory_selection, self.home)
+        selection, _ = selected
         base = foundation_home(self.home)
         # Capture only selection metadata before yielding. The history catalog
         # can change while filesystem/settings reads run outside the event loop.
@@ -875,9 +876,14 @@ class UpdateManager:
         from .update_sequence import classify
         smart = getattr(self.service, 'smart_tools', None)
         if smart: rows.extend(smart.update_sources())
-        if (await asyncio.to_thread(app_selection, self.home)) != selection:
+        if (await asyncio.to_thread(inventory_selection, self.home)) != selected:
             raise ValueError('App behavior selection changed during inventory')
-        return await asyncio.to_thread(classify, self.home, rows, selection=selection)
+        classified = await asyncio.to_thread(classify, self.home, rows, selection=selection)
+        # Cold sealed-payload verification yields to normal settings writes.
+        # Neither direct callers nor the index may receive a mixed selection.
+        if (await asyncio.to_thread(inventory_selection, self.home)) != selected:
+            raise ValueError('App behavior selection changed during inventory')
+        return classified
 
     async def command(self, action, args=None, command_id=None, safe_update_retry=None):
         if getattr(self, '_manual_handoff_commit_unknown', False):
