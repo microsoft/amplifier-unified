@@ -851,23 +851,21 @@ and one failing item does not stop the items after it. After a lane's run,
 `tests/nightly-known-failures.json`:
 
 - A failing item that the file does not name fails the lane.
-- An item named under `fails` must fail. When it passes, the lane fails until
-  the name is removed, so the list cannot fall behind a repair.
+- An item named under `fails` that passes is reported as recovered. Review and
+  remove its stale debt entry; recovery never fails the lane or triggers a rerun.
 - An item named under `unstable` may pass or fail.
-- An item without a result, and a name that matches no item, fail the lane.
+- Setup/teardown errors, an item without a result, and a name that matches no
+  item fail the lane, even when the item has a named debt.
 
-A browser check can fail once for a reason outside the product: a slow runner, a
-race in the script, a leftover of its own cleanup. So a readiness script or
-browser scenario whose first result is not the one on record runs once more on
-its own, with a fresh evidence folder (`scripts/nightly_second_run.py`). Only a
-result that repeats counts. When the two results differ, the lane does not fail
-for that item; the job summary and a warning list it, so that somebody names it
-as unstable with a reason or repairs it. The first run's receipt is kept as it
-is. When more than 20 results differ from the record, those do not run again:
-that is a broken change and not an unstable check. The runner stops a plan when
-it cannot prove that a scenario left no process behind; the items after that
-point run in the second run too, and that run is their one result. The full
-Python lane has no second run.
+An unnamed readiness or browser failure can run once more for diagnosis, with
+a fresh evidence folder (`scripts/nightly_second_run.py`). Both results remain
+visible. A later pass does not clear the unexpected failure: classify it with
+its evidence or repair it. More than 20 unexpected failures do not run again.
+The runner stops when cleanup is unresolved. No diagnostic rerun, later
+readiness phase or remaining scenario starts on that same host; missing results
+stay red. An error on a diagnostic run also stays red. The full Python lane has
+no second run. These rules distinguish a named assertion debt from a usable
+test environment; a debt never excuses setup, teardown or unresolved cleanup.
 
 Each name has a reason. A name is a debt and not an acceptance: repair the test
 or the product, and remove the name in the same change. The file is beside the

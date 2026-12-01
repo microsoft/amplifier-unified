@@ -281,15 +281,13 @@ jobs:
             # Historical selected checkout keeps its authored web layout.
             uv run --no-sync python scripts/browser_check_runner.py --plan frontend/tests/browser-checks.json --output output/browser-checks --budget-seconds 4500 ${{ inputs.app004_qualification && '--app004-qualification' || '' }} ${{ inputs.attachment_consumption && '--attachment-consumption' || '' }}
           fi
-      # A scenario whose result is not the one on record runs once more on its
-      # own. Only a result that repeats counts; a result that changes is listed
-      # as unstable.
+      # Diagnose an unexpected failure once without replacing its first result.
+      # Uncertain cleanup stops further scenarios on this host.
       - name: Run a scenario again when its result is not the one on record
         if: ${{ !cancelled() && !inputs.multi_quote && !inputs.app004_qualification && !inputs.attachment_consumption && !inputs.captured_message_delivery }}
         run: uv run --no-sync python scripts/nightly_second_run.py browser --plan tests/web/browser-checks.json --results output/browser-checks/results.json
-      # A scenario that fails must be named in tests/nightly-known-failures.json
-      # with its reason, and a named scenario must fail. A scenario without a
-      # result fails the job.
+      # Named debts may recover. Unexpected failures, errors and missing results
+      # still fail the job, including a failure followed by a diagnostic pass.
       - name: Compare every scenario result with the named known failures
         if: ${{ !cancelled() && !inputs.multi_quote && !inputs.app004_qualification && !inputs.attachment_consumption && !inputs.captured_message_delivery }}
         run: python scripts/nightly_results.py browser --results output/browser-checks/results.json --second output/browser-checks/second-run/results.json --verdict output/browser-checks/verdict.json

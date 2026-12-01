@@ -1,26 +1,10 @@
 #!/usr/bin/env python3
-"""Run again the items of a nightly plan whose result is not the one on record.
+"""Diagnose at most 20 unexpected nightly failures once, retaining both results.
 
-A browser check can fail once for a reason that has nothing to do with the
-product: a slow runner, a race in the script, a leftover of its own cleanup.
-One such result must not decide a lane, and it must not be hidden either.
-
-After a plan's first run this script finds the items whose result is not the
-one on record in ``tests/nightly-known-failures.json``: a failure that is not
-named, or a pass of a named failure. Each of them runs once more, on its own,
-through the same runner and with a fresh evidence folder. The first run's
-receipt stays as it is. ``nightly_results.py --second`` then compares both:
-a result that repeats counts, and an item whose two results differ is listed
-as unstable.
-
-When more than 20 results differ from the record, those do not run again: that
-is a broken change and not an unstable check.
-
-The runner stops a plan when it cannot prove that a scenario left no process
-behind. The items after that point have no result. They run here too, and that
-run is their one result.
-
-This script always ends with status 0. The comparison decides the lane.
+Recovered named failures do not run again. A diagnostic pass never replaces
+an unexpected first failure. Unsafe cleanup stops all further scenarios on
+this host and returns failure so later readiness phases do not start either.
+Otherwise the comparison decides the lane, including missing results.
 """
 import argparse
 import shutil
@@ -47,13 +31,15 @@ def main(argv=None, root=ROOT, run=subprocess.run):
         return 0
     fails, unstable = results.named(root, args.lane)
     outcomes = results.plan_outcomes([args.results])[0]
+    if results.UNSAFE_CLEANUP.intersection(outcomes.values()):
+        print('Cleanup is unresolved; no further scenario may start on this host.')
+        return 1
     names = results.unexpected(outcomes, fails, unstable)
     if len(names) > MOST:
         print(f'{len(names)} results are not the ones on record. More than {MOST} is not an unstable check; they do not run again.')
         names = []
-    names = sorted({*names, *results.left_out(outcomes)})
     if not names:
-        print('Every result is the one on record and no item was left out; nothing runs again.')
+        print('No unexpected assertion failure needs diagnosis; nothing runs again.')
         return 0
     folder = args.results.parent
     for name in names:
@@ -69,6 +55,10 @@ def main(argv=None, root=ROOT, run=subprocess.run):
                 '--only', str(listed), '--output', str(folder / 'second-run'),
                 '--budget-seconds', str(max(args.budget_seconds, 30 * len(names)))], cwd=root)
     print(f'The second run ended with status {done.returncode}; the comparison step decides the lane.')
+    second = folder / 'second-run/results.json'
+    if second.is_file() and results.UNSAFE_CLEANUP.intersection(results.plan_outcomes([second])[0].values()):
+        print('Diagnostic cleanup is unresolved; no further scenario may start on this host.')
+        return 1
     return 0
 
 

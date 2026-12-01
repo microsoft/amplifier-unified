@@ -67,14 +67,13 @@ FAILURE, SKIPPED = '<failure message="no"/>', '<skipped/>'
 
 # The comparison rule.
 
-def test_an_unnamed_failure_a_named_pass_and_a_missing_result_are_problems():
+def test_unnamed_failures_and_missing_results_are_problems_but_recovery_is_not():
     outcomes = {'new-failure': 'failed', 'known': 'failed', 'repaired': 'passed', 'varies': 'failed',
                 'steady': 'passed', 'cut-off': 'no result (budget_exhausted)'}
     problems = results.judge(outcomes, {'known': 'r', 'repaired': 'r', 'gone': 'r'}, {'varies': 'r', 'left': 'r'})
     assert problems == [
         ('cut-off', 'no result (budget_exhausted)'),
         ('new-failure', 'failed'),
-        ('repaired', 'passed, but named as a known failure: remove the name'),
         ('gone', 'named, but this run has no such item: remove the name'),
         ('left', 'named, but this run has no such item: remove the name')]
 
@@ -97,48 +96,45 @@ def test_a_name_of_another_part_is_not_this_part_s_problem():
 
 # A second run of an item whose result is not the one on record.
 
-def test_only_a_result_that_repeats_counts_and_a_changed_one_is_listed():
+def test_a_diagnostic_pass_keeps_the_first_unexpected_failure_and_both_results():
     outcomes = {'flaky-failure': 'failed', 'real-failure': 'failed', 'not-run-again': 'failed',
                 'flaky-pass': 'passed', 'repaired': 'passed', 'known': 'failed', 'steady': 'passed'}
     named_failures = {'flaky-pass': 'r', 'repaired': 'r', 'known': 'r'}
     assert results.unexpected(outcomes, named_failures, {}) == [
-        'flaky-failure', 'flaky-pass', 'not-run-again', 'real-failure', 'repaired']
+        'flaky-failure', 'not-run-again', 'real-failure']
     second = {'flaky-failure': 'passed', 'real-failure': 'failed', 'flaky-pass': 'failed', 'repaired': 'passed',
               'steady': 'failed'}
     changed = {}
     assert results.judge(outcomes, named_failures, {}, second=second, changed=changed) == [
+        ('flaky-failure', 'failed, then passed: classify or repair the unexpected failure'),
         ('not-run-again', 'failed'),
         ('real-failure', 'failed twice'),
-        ('repaired', 'passed twice, but named as a known failure: remove the name')]
-    assert changed == {'flaky-failure': ('failed', 'passed'), 'flaky-pass': ('passed', 'failed')}
+        ('steady', 'failed on the second run')]
+    assert changed == {'flaky-failure': ('failed', 'passed'), 'flaky-pass': ('passed', 'failed'),
+                       'steady': ('passed', 'failed')}
 
 
 def test_a_second_result_never_excuses_a_missing_result_or_a_name_without_an_item():
     second = {'cut-off': 'passed', 'gone': 'failed'}
     assert results.judge({'cut-off': 'no result (budget_exhausted)'}, {'gone': 'r'}, {}, second=second) == [
         ('cut-off', 'no result (budget_exhausted)'),
+        ('gone', 'second run has no original result'),
         ('gone', 'named, but this run has no such item: remove the name')]
 
 
-def test_an_item_that_a_stopped_first_run_left_out_takes_its_result_from_the_second_run():
-    outcomes = {'leaked': 'failed', 'next': results.LEFT_OUT, 'next-known': results.LEFT_OUT,
-                'next-broken': results.LEFT_OUT, 'next-repaired': results.LEFT_OUT, 'never-ran': results.LEFT_OUT,
-                'cut-off': 'no result (budget_exhausted)'}
-    assert results.left_out(outcomes) == ['never-ran', 'next', 'next-broken', 'next-known', 'next-repaired']
-    second = {'leaked': 'passed', 'next': 'passed', 'next-known': 'failed', 'next-broken': 'failed',
-              'next-repaired': 'passed', 'cut-off': 'passed'}
+def test_unsafe_cleanup_and_unrun_items_stay_red_despite_later_results_and_named_debt():
+    outcomes = {'leaked': 'error (unsafe_cleanup)', 'next': 'no result (unsafe_cleanup)',
+                'next-known': 'no result (unsafe_cleanup)'}
+    second = {'leaked': 'passed', 'next': 'passed', 'next-known': 'failed'}
     changed = {}
-    assert results.judge(outcomes, {'next-known': 'r', 'next-repaired': 'r'}, {}, second=second, changed=changed) == [
-        ('cut-off', 'no result (budget_exhausted)'),
-        ('never-ran', 'no result (unsafe_cleanup)'),
-        ('next-broken', 'failed'),
-        ('next-repaired', 'passed, but named as a known failure: remove the name')]
-    assert changed == {'leaked': ('failed', 'passed'), 'next': ('left out', 'passed'),
-                       'next-known': ('left out', 'failed'), 'next-broken': ('left out', 'failed'),
-                       'next-repaired': ('left out', 'passed')}
+    assert results.judge(outcomes, {'next-known': 'r', 'leaked': 'r'}, {}, second=second, changed=changed) == [
+        ('leaked', 'error (unsafe_cleanup)'),
+        ('next', 'no result (unsafe_cleanup)'),
+        ('next-known', 'no result (unsafe_cleanup)')]
+    assert changed == {name: (first, second[name]) for name, first in outcomes.items()}
 
 
-def test_a_changed_result_passes_the_lane_and_is_reported(tmp_path, monkeypatch, capsys):
+def test_a_changed_result_is_reported_without_clearing_the_unexpected_failure(tmp_path, monkeypatch, capsys):
     summary = tmp_path / 'summary.md'
     monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(summary))
     names(tmp_path, browser={'fails': {'stale': 'Reason.'}})
@@ -148,14 +144,30 @@ def test_a_changed_result_passes_the_lane_and_is_reported(tmp_path, monkeypatch,
     verdict = tmp_path / 'verdict.json'
     command = ['browser', '--results', str(first), '--verdict', str(verdict)]
     assert results.main(command, root=tmp_path) == 1
-    assert results.main([*command, '--second', str(again), str(tmp_path / 'missing/results.json')], root=tmp_path) == 0
+    assert results.main([*command, '--second', str(again), str(tmp_path / 'missing/results.json')], root=tmp_path) == 1
     assert json.loads(verdict.read_text())['changedOnSecondRun'] == {'flaky': ['failed', 'passed']}
+    assert json.loads(verdict.read_text())['problems'] == [
+        ['flaky', 'failed, then passed: classify or repair the unexpected failure']]
     assert '::warning title=Changed result on a second run::flaky: failed, then passed.' in capsys.readouterr().out
     text = summary.read_text()
     assert '### Changed result on a second run' in text and '| `flaky` | failed | passed |' in text
     receipt(again, [('flaky', 'failed', None)])
     assert results.main([*command, '--second', str(again)], root=tmp_path) == 1
     assert json.loads(verdict.read_text())['problems'] == [['flaky', 'failed twice']]
+
+
+def test_recovered_named_failure_is_a_pass_with_visible_stale_debt(tmp_path, monkeypatch, capsys):
+    summary = tmp_path / 'summary.md'
+    monkeypatch.setenv('GITHUB_STEP_SUMMARY', str(summary))
+    names(tmp_path, browser={'fails': {'repaired': 'Original failure.'}})
+    path = receipt(tmp_path / 'out/results.json', [('repaired', 'passed', None)])
+    verdict = tmp_path / 'verdict.json'
+    assert results.main(['browser', '--results', str(path), '--verdict', str(verdict)], root=tmp_path) == 0
+    assert json.loads(verdict.read_text())['recovered'] == ['repaired']
+    assert json.loads(verdict.read_text())['problems'] == []
+    assert 'RECOVERED  repaired: review and remove the stale debt entry' in capsys.readouterr().out
+    assert '### Recovered named failures' in summary.read_text()
+    assert '| `repaired` | Original failure. |' in summary.read_text()
 
 
 def second_run_fixture(tmp_path, rows, lane=None):
@@ -186,11 +198,11 @@ def test_the_second_run_starts_the_runner_for_the_unexpected_items_only(tmp_path
         sys.executable, str(tmp_path / 'scripts/browser_check_runner.py'), '--plan', 'tests/web/plan.json',
         '--only', str(first.parent / 'second-run-items.txt'), '--output', str(first.parent / 'second-run'),
         '--budget-seconds', '900']
-    assert (first.parent / 'second-run-items.txt').read_text() == 'new\nrepaired\n'
+    assert (first.parent / 'second-run-items.txt').read_text() == 'new\n'
     # The item gets an empty evidence folder; what its first run left is kept, and other items keep theirs.
     assert not (first.parent / 'new').exists() and (first.parent / 'good').is_dir()
     assert (first.parent / 'first-run/new/screenshot.png').read_text() == 'first'
-    assert 'Running again: new, repaired' in capsys.readouterr().out
+    assert 'Running again: new' in capsys.readouterr().out
 
 
 def test_nothing_runs_again_without_an_unexpected_result_a_first_run_or_with_too_many(tmp_path, capsys):
@@ -213,24 +225,41 @@ def test_nothing_runs_again_without_an_unexpected_result_a_first_run_or_with_too
     assert not (many.parent / 'second-run-items.txt').exists()
 
 
-def test_the_second_run_includes_the_items_that_a_stopped_first_run_left_out(tmp_path):
+def test_unsafe_first_cleanup_starts_no_second_run_even_with_many_unrun_items(tmp_path):
     rows = [(f'broken-{index}', 'failed', None) for index in range(second_run.MOST + 1)]
     rows += [('leaked', 'failed', None)] + [(f'after-{index}', 'unrun', 'unsafe_cleanup') for index in range(40)]
     rows += [('late', 'unrun', 'budget_exhausted')]
     first = second_run_fixture(tmp_path, rows)
+    def run(command, cwd):
+        raise AssertionError('The unsafe host started another scenario')
+
+    assert second_run.main(['browser', '--plan', 'tests/web/plan.json', '--results', str(first)],
+                           root=tmp_path, run=run) == 1
+    assert not (first.parent / 'second-run-items.txt').exists()
+
+
+@pytest.mark.parametrize('diagnostic', [False, True])
+def test_unsafe_cleanup_of_the_last_scenario_blocks_later_phases(tmp_path, diagnostic):
+    first = second_run_fixture(tmp_path, [('new', 'failed', None)])
+
+    def unsafe(path):
+        data = json.loads(first.read_text())
+        data['scenarios'][0]['cleanup'] = {'remaining': ['unknown'], 'terminated': None}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data))
+
+    if not diagnostic:
+        unsafe(first)
     calls = []
 
     def run(command, cwd):
         calls.append(command)
-        return subprocess.CompletedProcess(command, 0)
+        unsafe(first.parent / 'second-run/results.json')
+        return subprocess.CompletedProcess(command, 1)
 
     assert second_run.main(['browser', '--plan', 'tests/web/plan.json', '--results', str(first)],
-                           root=tmp_path, run=run) == 0
-    # Too many unexpected results do not run again; the left-out items still do, with time for all of them.
-    listed = (first.parent / 'second-run-items.txt').read_text().split()
-    assert listed == sorted(f'after-{index}' for index in range(40))
-    command, = calls
-    assert command[command.index('--budget-seconds') + 1] == '1200'
+                           root=tmp_path, run=run) == 1
+    assert len(calls) == int(diagnostic)
 
 
 def test_the_runner_runs_only_the_named_scenarios_of_the_plan(tmp_path):
@@ -302,12 +331,12 @@ def test_a_plan_lane_passes_only_when_results_match_the_names(tmp_path, monkeypa
     assert results.main(['readiness', '--results', str(path), '--verdict', str(verdict)], root=tmp_path) == 0
     assert json.loads(verdict.read_text()) == {
         'schemaVersion': 1, 'lane': 'readiness', 'part': None, 'results': 3, 'complete': True, 'problems': [],
-        'failedAsNamed': ['stale'], 'unstable': {'varies': 'passed'}, 'changedOnSecondRun': {}}
+        'failedAsNamed': ['stale'], 'recovered': [], 'unstable': {'varies': 'passed'}, 'changedOnSecondRun': {}}
     assert 'FAILED AS NAMED  stale' in capsys.readouterr().out
     receipt(path, [('good', 'failed', None), ('stale', 'passed', None), ('varies', 'failed', None)])
     assert results.main(['readiness', '--results', str(path), '--verdict', str(verdict)], root=tmp_path) == 1
-    assert json.loads(verdict.read_text())['problems'] == [
-        ['good', 'failed'], ['stale', 'passed, but named as a known failure: remove the name']]
+    assert json.loads(verdict.read_text())['problems'] == [['good', 'failed']]
+    assert json.loads(verdict.read_text())['recovered'] == ['stale']
 
 
 def test_missing_results_fail_the_lane_and_say_so(tmp_path, monkeypatch, capsys):
@@ -342,16 +371,41 @@ def test_python_keeps_failing_and_named_cases_only(tmp_path):
     outcomes, total, incomplete = results.python_outcomes(
         folder, {'tests.test_a::test_named_pass', 'tests.test_a::test_named_skip'})
     assert (total, incomplete) == (6, None)
-    assert outcomes == {'tests.test_a::test_fail': 'failed', 'tests.test_a::test_error': 'failed',
+    assert outcomes == {'tests.test_a::test_fail': 'failed', 'tests.test_a::test_error': 'error',
                         'tests.test_a::test_named_pass': 'passed', 'tests.test_a::test_named_skip': 'skipped',
-                        'tests.test_broken': 'failed'}
+                        'tests.test_broken': 'error'}
 
 
-def test_a_case_that_passes_and_then_fails_in_teardown_is_a_failure(tmp_path):
+def test_a_case_with_teardown_error_stays_error_after_pass_failure_or_skip(tmp_path):
     folder = python_folder(tmp_path, [('tests.test_a', 'test_x', ''), ('tests.test_a', 'test_x', '<error message="teardown"/>'),
+                                      ('tests.test_a', 'test_x', FAILURE), ('tests.test_a', 'test_x', SKIPPED),
                                       ('tests.test_a', 'test_y', FAILURE), ('tests.test_a', 'test_y', '')])
     outcomes, _, _ = results.python_outcomes(folder, {'tests.test_a::test_x', 'tests.test_a::test_y'})
-    assert outcomes == {'tests.test_a::test_x': 'failed', 'tests.test_a::test_y': 'failed'}
+    assert outcomes == {'tests.test_a::test_x': 'error', 'tests.test_a::test_y': 'failed'}
+
+
+@pytest.mark.parametrize('debt', ['fails', 'unstable'])
+@pytest.mark.parametrize('phase', ['setup', 'teardown'])
+def test_named_debt_cannot_excuse_a_python_setup_or_teardown_error(tmp_path, debt, phase):
+    identity = 'tests.test_a::test_x'
+    names(tmp_path, python={debt: {identity: 'An earlier assertion failure.'}})
+    folder = python_folder(tmp_path / 'out', [('tests.test_a', 'test_x', f'<error message="{phase}"/>')])
+    verdict = tmp_path / 'verdict.json'
+    assert results.main(['python', '--results', str(folder), '--verdict', str(verdict)], root=tmp_path) == 1
+    assert json.loads(verdict.read_text())['problems'] == [[identity, 'error']]
+
+
+def test_named_debt_cannot_excuse_execution_errors_or_missing_test_coverage(tmp_path):
+    first = receipt(tmp_path / 'out/results.json', [('known', 'failed', 'FileNotFoundError')])
+    data = json.loads(first.read_text())
+    data['scenarios'][0]['executionError'] = 'FileNotFoundError'
+    first.write_text(json.dumps(data))
+    outcomes, _ = results.plan_outcomes([first])
+    assert outcomes == {'known': 'error (execution)'}
+    assert results.judge(outcomes, {'known': 'r'}, {}) == [('known', 'error (execution)')]
+    assert results.judge({'known': 'skipped'}, {}, {'known': 'r'}) == [('known', 'skipped')]
+    assert results.judge({'known': 'failed'}, {'known': 'r'}, {}, second={'known': 'error'}) == [
+        ('known', 'second run: error')]
 
 
 def test_python_reads_the_compressed_record_too(tmp_path):
@@ -589,9 +643,11 @@ def test_readiness_runs_both_plans_then_compares_and_keeps_every_result():
         '--output output/readiness-checks --budget-seconds 2400',
         'python scripts/browser_check_runner.py --plan tests/web/readiness-after-install-checks.json '
         '--output output/readiness-after-install-checks --budget-seconds 1200']
+    safe = "${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}"
+    later = "${{ !cancelled() && steps.browser_runtime.outcome == 'success' && steps.readiness_diagnostic.outcome == 'success' }}"
     for row in runs:
         assert row['continue-on-error'] == 'true'
-        assert row['if'] == "${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}"
+    assert [row['if'] for row in runs] == [safe, later]
     # Each plan's unexpected results run again right after that plan, on the same side of the reinstall.
     again = [row for row in rows if 'nightly_second_run.py' in row.get('run', '')]
     assert [row['run'] for row in again] == [
@@ -599,8 +655,9 @@ def test_readiness_runs_both_plans_then_compares_and_keeps_every_result():
         '--results output/readiness-checks/results.json',
         'python scripts/nightly_second_run.py readiness --plan tests/web/readiness-after-install-checks.json '
         '--results output/readiness-after-install-checks/results.json']
+    assert again[0]['id'] == 'readiness_diagnostic'
+    assert [row['if'] for row in again] == [safe, later]
     for row in again:
-        assert row['if'] == "${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}"
         assert 'continue-on-error' not in row
     compare, = [row for row in rows if 'nightly_results.py' in row.get('run', '')]
     assert compare['if'] == '${{ !cancelled() }}' and 'continue-on-error' not in compare
@@ -609,6 +666,7 @@ def test_readiness_runs_both_plans_then_compares_and_keeps_every_result():
         'output/readiness-after-install-checks/results.json --second output/readiness-checks/second-run/results.json '
         'output/readiness-after-install-checks/second-run/results.json --verdict output/readiness-checks/verdict.json')
     reinstall = next(row for row in rows if 'uv pip install --python .venv/bin/python --no-deps --reinstall .' in row.get('run', ''))
+    assert reinstall['if'] == later
     order = [rows.index(row) for row in (runs[0], again[0], reinstall, runs[1], again[1], compare)]
     assert order == sorted(order)
     # No script runs outside the plans, so none can stop the scripts after it.

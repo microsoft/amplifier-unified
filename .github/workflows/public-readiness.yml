@@ -96,16 +96,16 @@ jobs:
         if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}
         continue-on-error: true
         run: python scripts/browser_check_runner.py --plan tests/web/readiness-checks.json --output output/readiness-checks --budget-seconds 2400
-      # A script whose result is not the one on record runs once more on its
-      # own, before the package reinstall as its first run did. Only a result
-      # that repeats counts; a result that changes is listed as unstable.
+      # Diagnose an unexpected failure once without replacing its first result.
+      # Unsafe cleanup blocks the later phases on this same host.
       - name: Run a script again when its result is not the one on record
+        id: readiness_diagnostic
         if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}
         run: python scripts/nightly_second_run.py readiness --plan tests/web/readiness-checks.json --results output/readiness-checks/results.json
       - name: Check retained inline media in installed package
-        # A required backend failure must not conceal independent phase and
-        # physical evidence. It still fails the job and source recording gate.
-        if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}
+        # Ordinary assertion failures retain independent coverage, but unresolved
+        # process cleanup cannot be bypassed by starting a new runner invocation.
+        if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' && steps.readiness_diagnostic.outcome == 'success' }}
         env:
           INLINE_MEDIA_EVIDENCE_DIR: ${{ runner.temp }}/inline-media-proof
           INLINE_MEDIA_MP4: ${{ runner.temp }}/inline-media-proof/synthetic.mp4
@@ -166,15 +166,14 @@ jobs:
           if-no-files-found: error
       # These scripts run after the step above reinstalled the package.
       - name: Run each script that follows the package reinstall on its own
-        if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' && steps.readiness_diagnostic.outcome == 'success' }}
         continue-on-error: true
         run: python scripts/browser_check_runner.py --plan tests/web/readiness-after-install-checks.json --output output/readiness-after-install-checks --budget-seconds 1200
       - name: Run a script that follows the reinstall again when its result is not the one on record
-        if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.browser_runtime.outcome == 'success' && steps.readiness_diagnostic.outcome == 'success' }}
         run: python scripts/nightly_second_run.py readiness --plan tests/web/readiness-after-install-checks.json --results output/readiness-after-install-checks/results.json
-      # A script that fails must be named in tests/nightly-known-failures.json
-      # with its reason, and a named script must fail. A script without a
-      # result fails the job.
+      # Named debts may recover. Unexpected failures, errors and missing results
+      # still fail the job, including a failure followed by a diagnostic pass.
       - name: Compare every script result with the named known failures
         if: ${{ !cancelled() }}
         run: python scripts/nightly_results.py readiness --results output/readiness-checks/results.json output/readiness-after-install-checks/results.json --second output/readiness-checks/second-run/results.json output/readiness-after-install-checks/second-run/results.json --verdict output/readiness-checks/verdict.json

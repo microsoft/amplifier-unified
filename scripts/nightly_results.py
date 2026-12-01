@@ -7,17 +7,14 @@ gets its own result. This script reads those results and compares them with
 the names in ``tests/nightly-known-failures.json``:
 
 - an item that fails and is not named fails the lane;
-- an item named under ``fails`` must fail. When it passes, the lane fails until
-  the name is removed, so the list cannot fall behind a repair;
+- a passing item named under ``fails`` is reported as recovered, not failed;
 - an item named under ``unstable`` may pass or fail;
-- an item that has no result (not started, cut off) fails the lane;
+- setup/teardown errors and items with no result fail the lane even when named;
 - a name that matches no item of the run fails the lane.
 
-A readiness script or browser scenario whose first result is not the one on
-record runs once more on its own (``nightly_second_run.py``). When the second
-result differs from the first, the item is unstable: the lane does not fail for
-it, and the summary lists it so that somebody names it or repairs it. Only a
-result that repeats counts.
+An unnamed readiness or browser failure can run once more for diagnosis
+(``nightly_second_run.py``). Both results are retained. A later pass does not
+excuse the original unexpected failure; it needs classification or repair.
 
 The list is a file beside the tests and not a part of a workflow: the nightly
 checks out a release, and a release is compared with the names of its own
@@ -76,14 +73,21 @@ def plan_outcomes(paths):
             if name in outcomes:
                 raise ValueError('Two results for ' + name)
             status = row['status']
-            outcomes[name] = (status if status in ('passed', 'failed')
-                              else 'no result (%s)' % (row.get('reason') or status))
+            if (row.get('cleanup') or {}).get('remaining'):
+                outcomes[name] = 'error (unsafe_cleanup)'
+            elif row.get('executionError'):
+                outcomes[name] = 'error (execution)'
+            else:
+                outcomes[name] = (status if status in ('passed', 'failed')
+                                  else 'no result (%s)' % (row.get('reason') or status))
             seconds[name] = row.get('durationSeconds')
     return outcomes, seconds
 
 
 class Cases:
     """The result of each failing or named case of one JUnit file, read as a stream."""
+
+    severity = {'passed': 0, 'skipped': 1, 'failed': 2, 'error': 3}
 
     def __init__(self, wanted):
         self.wanted, self.outcomes, self.case, self.total = wanted, {}, None, 0
@@ -93,7 +97,9 @@ class Cases:
             classname, name = attributes.get('classname', ''), attributes.get('name', '')
             self.case = [classname + '::' + name if classname else name, 'passed']
             self.total += 1
-        elif self.case and tag in ('failure', 'error'):
+        elif self.case and tag == 'error':
+            self.case[1] = 'error'
+        elif self.case and tag == 'failure' and self.case[1] != 'error':
             self.case[1] = 'failed'
         elif self.case and tag == 'skipped' and self.case[1] == 'passed':
             self.case[1] = 'skipped'
@@ -103,7 +109,8 @@ class Cases:
             return
         (name, outcome), self.case = self.case, None
         # Pytest writes a second entry for a case that also fails in teardown.
-        if outcome == 'failed' or name in self.wanted and self.outcomes.get(name) != 'failed':
+        if ((outcome in ('failed', 'error') or name in self.wanted)
+                and self.severity[outcome] >= self.severity[self.outcomes.get(name, 'passed')]):
             self.outcomes[name] = outcome
             if len(self.outcomes) > MOST_CASES:
                 raise ValueError(f'More than {MOST_CASES} failing or named cases')
@@ -145,52 +152,39 @@ def source_file(root, name):
     return None
 
 
-# The runner stops a plan when it cannot prove that a scenario left no process
-# behind, for example when it meets a process that it may not inspect.
-LEFT_OUT = 'no result (unsafe_cleanup)'
-
-
-def left_out(outcomes):
-    """The items that did not start because the runner stopped its first run after an unsafe cleanup."""
-    return [name for name, outcome in sorted(outcomes.items()) if outcome == LEFT_OUT]
+UNSAFE_CLEANUP = {'no result (unsafe_cleanup)', 'error (unsafe_cleanup)'}
 
 
 def unexpected(outcomes, fails, unstable):
-    """The items whose result is not the one on record: an unnamed failure, or a pass of a named failure."""
+    """Unnamed assertion failures eligible for one diagnostic run."""
     return [name for name, outcome in sorted(outcomes.items())
-            if outcome == 'failed' and name not in fails and name not in unstable
-            or outcome == 'passed' and name in fails]
+            if outcome == 'failed' and name not in fails and name not in unstable]
 
 
 def judge(outcomes, fails, unstable, owned=lambda name: True, second=None, changed=None):
-    """Every reason this run does not match the names, as ``(item, problem)`` rows.
+    """Report debt separately from errors, missing coverage and unexpected failures.
 
-    ``second`` holds the results of the single items that ran again. An item
-    whose two results differ is no problem; it goes into ``changed`` as
-    ``(first, second)``. An item that the stopped first run left out has its
-    result of the second run as its one result.
+    A second run supplies diagnosis, never replacement evidence for the first.
     """
     problems, second = [], second or {}
     changed = {} if changed is None else changed
     for name, outcome in sorted(outcomes.items()):
         again = second.get(name)
-        if outcome == LEFT_OUT and again in ('passed', 'failed'):
-            changed[name] = ('left out', again)
-            outcome, again = again, None
+        if again is not None and again != outcome:
+            changed[name] = (outcome, again)
         if outcome == 'failed':
             if name not in fails and name not in unstable:
-                if again == 'passed':
-                    changed[name] = (outcome, again)
-                else:
-                    problems.append((name, 'failed twice' if again == 'failed' else 'failed'))
-        elif outcome.startswith('no result'):
+                problem = ('failed, then passed: classify or repair the unexpected failure'
+                           if again == 'passed' else 'failed twice' if again == 'failed' else 'failed')
+                problems.append((name, problem))
+        elif outcome != 'passed':
             problems.append((name, outcome))
-        elif name in fails:
-            if outcome == 'passed' and again == 'failed':
-                changed[name] = (outcome, again)
-            else:
-                problems.append((name, outcome + (' twice' if again == outcome else '')
-                                 + ', but named as a known failure: remove the name'))
+        if again is not None and again not in ('passed', 'failed'):
+            problems.append((name, 'second run: ' + again))
+        elif again == 'failed' and outcome != 'failed' and name not in fails and name not in unstable:
+            problems.append((name, 'failed on the second run'))
+    for name in sorted(set(second) - set(outcomes)):
+        problems.append((name, 'second run has no original result'))
     for name in sorted({*fails, *unstable} - set(outcomes)):
         if owned(name):
             problems.append((name, 'named, but this run has no such item: remove the name'))
@@ -201,7 +195,7 @@ def cell(text):
     return str(text).replace('|', '\\|').replace('\n', ' ')
 
 
-def summary(lane, title, total, outcomes, seconds, fails, unstable, problems, incomplete, changed=None):
+def summary(lane, title, total, outcomes, seconds, fails, unstable, problems, incomplete, changed=None, recovered=()):
     known = [name for name in sorted(outcomes) if outcomes[name] == 'failed' and name in fails]
     varied = [name for name in sorted(outcomes) if name in unstable]
     changed = changed or {}
@@ -210,6 +204,7 @@ def summary(lane, title, total, outcomes, seconds, fails, unstable, problems, in
         lines += [f'**No complete result: {incomplete}.**', '']
     lines += [f'- Items with a result: {total}',
               f'- Failed as named in `{NAMES}`: {len(known)}',
+              f'- Recovered named failures: {len(recovered)}',
               f'- Named as unstable: {len(varied)}',
               f'- Changed result on a second run: {len(changed)}',
               f'- Problems: {len(problems)}', '']
@@ -218,15 +213,20 @@ def summary(lane, title, total, outcomes, seconds, fails, unstable, problems, in
         lines += [f'| `{cell(name)}` | {cell(problem)} |' for name, problem in problems] + ['']
     if changed:
         lines += ['### Changed result on a second run', '',
-                  'These do not fail the lane. Name each one as unstable with a reason, or repair it. '
-                  '"left out" means that the first run stopped before the item; its second run is its result.', '',
+                  'Both results remain evidence. A later pass does not excuse an unexpected failure '
+                  'or supply a missing first result.', '',
                   '| Item | First run | Second run |', '| --- | --- | --- |']
         lines += [f'| `{cell(name)}` | {first} | {again} |' for name, (first, again) in sorted(changed.items())] + ['']
+    if recovered:
+        lines += ['### Recovered named failures', '',
+                  'These passed. Review and remove their stale debt entries; recovery does not fail the lane.', '',
+                  '| Item | Reason on record |', '| --- | --- |']
+        lines += [f'| `{cell(name)}` | {cell(fails[name])} |' for name in recovered] + ['']
     if known:
         lines += ['### Failed as named', '', '| Item | Reason on record |', '| --- | --- |']
         lines += [f'| `{cell(name)}` | {cell(fails[name])} |' for name in known] + ['']
     if varied:
-        lines += ['### Unstable: either result is accepted', '', '| Item | This run | Reason on record |',
+        lines += ['### Named as unstable', '', '| Item | This run | Reason on record |',
                   '| --- | --- | --- |']
         lines += [f'| `{cell(name)}` | {outcomes[name]} | {cell(unstable[name])} |' for name in varied] + ['']
     if seconds:
@@ -271,16 +271,19 @@ def main(argv=None, root=ROOT):
     problems = ([('the whole lane', incomplete)] if outcomes is None
                 else judge(outcomes, fails, unstable, owned, second, changed))
     outcomes = outcomes or {}
-    text = summary(args.lane, title, total, outcomes, seconds, fails, unstable, problems, incomplete, changed)
+    recovered = [name for name in sorted(outcomes) if name in fails and outcomes[name] == 'passed'
+                 and second.get(name, 'passed') == 'passed']
+    text = summary(args.lane, title, total, outcomes, seconds, fails, unstable, problems, incomplete, changed, recovered)
     for name in outcomes if seconds else ():
         print(f'{outcomes[name]:<8} {seconds[name] if seconds[name] is not None else "":>8} {name}')
     for name in outcomes:
         if outcomes[name] == 'failed' and name in fails:
             print('FAILED AS NAMED  ' + name)
     for name, (first, again) in sorted(changed.items()):
-        if first != 'left out':
-            print(f'::warning title=Changed result on a second run::{name}: {first}, then {again}. '
-                  'Name it as unstable with a reason, or repair it.')
+        print(f'::warning title=Changed result on a second run::{name}: {first}, then {again}. '
+              'Both results are retained; classify or repair any unexpected failure.')
+    for name in recovered:
+        print('RECOVERED  ' + name + ': review and remove the stale debt entry')
     for name, problem in problems:
         print(f'PROBLEM  {name}: {problem}')
     print(f'{title}: {total} results, {len(problems)} problems')
@@ -289,6 +292,7 @@ def main(argv=None, root=ROOT):
             'schemaVersion': 1, 'lane': args.lane, 'part': args.part, 'results': total,
             'complete': incomplete is None, 'problems': [list(row) for row in problems],
             'failedAsNamed': [name for name in sorted(outcomes) if outcomes[name] == 'failed' and name in fails],
+            'recovered': recovered,
             'unstable': {name: outcomes[name] for name in sorted(outcomes) if name in unstable},
             'changedOnSecondRun': {name: list(pair) for name, pair in sorted(changed.items())},
         }, indent=2) + '\n')
