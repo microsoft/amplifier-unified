@@ -155,7 +155,7 @@ def application_fixture(tmp_path):
     wheel = tmp_path/'selected.whl'
     with zipfile.ZipFile(wheel, 'w') as z:
         z.writestr('amplifier_web/runtime_deps/pyproject.toml', raw)
-    return checkout, source, SimpleNamespace(path=wheel, sha256=candidate.digest(wheel)), raw
+    return checkout, source, SimpleNamespace(path=wheel, version='1.0.0', sha256=candidate.digest(wheel)), raw
 
 
 @pytest.mark.parametrize('change', ['none', 'source', 'dirty', 'wheel'])

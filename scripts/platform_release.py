@@ -70,7 +70,12 @@ def publish(root, repository, tag, revision, dist, *, owner):
                     rows[0][0] if len(rows) == 1 and len(rows[0]) == 2 else None)
     if resolved != revision:
         raise ValueError('Published platform tag differs from the selected source')
-    bridge = require_bridge(root, repository, tag[1:], owner=owner)
+    # Channel-aware sources publish immutable files independently. The explicit
+    # release.py advertise owner checks every legacy target and Recommended
+    # recipe before exposing them to old readers.
+    assets_only = (root / 'amplifier_web/consumer_composition.py').is_file()
+    if not assets_only:
+        bridge = require_bridge(root, repository, tag[1:], owner=owner)
     owner.verify_dist(root, dist, tag[1:], repository, revision)
     application = application_asset(root, dist, tag[1:], revision)[0]
     paths = owner.complete_host_assets(root, dist, tag[1:], revision)
@@ -79,8 +84,9 @@ def publish(root, repository, tag, revision, dist, *, owner):
     # complete_host_assets must use the source-owned independent branch.
     if any(p.name in {'complete-hosts.json', 'SHA256SUMS'} for p in paths):
         raise ValueError('Platform publication cannot replace global release metadata')
-    ads = advertisements(dist, tag[1:], revision, bridge, [application, *paths])
-    check_advertisements(repository, bridge, ads, owner=owner)
+    if not assets_only:
+        ads = advertisements(dist, tag[1:], revision, bridge, [application, *paths])
+        check_advertisements(repository, bridge, ads, owner=owner)
     endpoint = f'repos/{repository}/releases/tags/{tag}'
 
     def inventory():
@@ -129,10 +135,11 @@ def publish(root, repository, tag, revision, dist, *, owner):
             if path.name not in existing:
                 raise ValueError('Platform upload outcome is not confirmed; inspect before retry')
             matches(path, existing[path.name])
-    removed = advertise(root, repository, tag, revision, dist, owner=owner, paths=[application, *paths])
+    removed = [] if assets_only else advertise(
+        root, repository, tag, revision, dist, owner=owner, paths=[application, *paths])
     return {'published': True, 'tag': tag, 'source': revision,
             'readiness': [p.name for p in markers], 'existingAssetsUnchanged': True,
-            'supersededAdvertisementsRemoved': removed}
+            'supersededAdvertisementsRemoved': removed, 'advertised': not assets_only}
 
 
 BRIDGE = availability.BRIDGE

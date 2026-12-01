@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -127,6 +128,18 @@ def application_wheel(distributions, source):
     return wheel
 
 
+def common_application(distributions, wheel, source):
+    """Bind the original release archive, with no per-platform app rebuild."""
+    from amplifier_web.consumer_composition import verify_application
+    with zipfile.ZipFile(wheel.path) as archive:
+        supports = 'amplifier_web/consumer_composition.py' in archive.namelist()
+    path = Path(distributions) / f'amplifier-application-{wheel.version}.zip'
+    if not supports and not path.exists() and not path.is_symlink():
+        return None  # Explicit historical application, before shared delivery.
+    verify_application(wheel.path, path, version=str(wheel.version), revision=source)
+    return path
+
+
 def run(command, *, cwd, env):
     subprocess.run([str(value) for value in command], check=True, cwd=cwd, env=env, stdout=sys.stderr)
 
@@ -150,7 +163,8 @@ def application_manifest(wheel, source, checkout=None):
     return text
 
 
-def verify_frozen_inputs(frozen_sources, runtime_lock, *, wheel, source, worker_manifest, producer, host_graph_sha256):
+def verify_frozen_inputs(frozen_sources, runtime_lock, *, wheel, source, worker_manifest, producer, host_graph_sha256,
+                         common=None):
     receipt = json.loads((Path(runtime_lock).parent / 'producer-inputs.json').read_bytes())
     expected = {'source': source, 'applicationSource': source, 'producerSource': producer,
                 'appWheelSha256': wheel.sha256,
@@ -158,6 +172,8 @@ def verify_frozen_inputs(frozen_sources, runtime_lock, *, wheel, source, worker_
                 'workerDeclarationSha256': hashlib.sha256(worker_manifest.encode('utf-8')).hexdigest(),
                 'runtimeLockSha256': digest(runtime_lock),
                 'collectedFrozenSourcesSha256': digest(frozen_sources)}
+    if common is not None:
+        expected['commonApplication'] = {'name': common.name, 'sha256': digest(common), 'size': common.stat().st_size}
     if any(receipt.get(key) != value for key, value in expected.items()):
         raise ValueError('Frozen producer inputs differ from the selected application and tooling')
 
@@ -170,6 +186,7 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
     if output.exists():
         raise ValueError('Use a new candidate build directory')
     wheel = application_wheel(distributions, source)
+    common = common_application(distributions, wheel, source)
     runtime_manifest = application_manifest(wheel, source, application_checkout)
     producer = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
     graph = qualified_host_inputs(host_resolution)
@@ -178,7 +195,8 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
         if runtime_lock is None:
             raise ValueError('Separated application builds require the original frozen runtime lock')
         verify_frozen_inputs(frozen_sources, runtime_lock, wheel=wheel, source=source,
-                             worker_manifest=runtime_manifest, producer=producer, host_graph_sha256=graph_sha256)
+                             worker_manifest=runtime_manifest, producer=producer, host_graph_sha256=graph_sha256,
+                             common=common)
     uv = shutil.which(uv)
     if uv is None:
         raise ValueError('Native candidate preparation requires uv')
@@ -210,6 +228,8 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
                'runtimeLockSha256': digest(collector / 'uv.lock'),
                'sharedRuntimeLockSha256': digest(Path(runtime_lock)) if runtime_lock else None,
                'frozenSourcesSha256': digest(Path(frozen_sources)) if frozen_sources else None}
+    if common is not None:
+        receipt['commonApplication'] = {'name': common.name, 'sha256': digest(common), 'size': common.stat().st_size}
     (output / 'producer-inputs.json').write_text(json.dumps(receipt, indent=2) + '\n')
     return wheel, output, python, uv
 
@@ -238,19 +258,36 @@ def candidate(*, distributions, host_resolution, source, output, frozen_sources=
                     output=project, bootstrap=['pip==26.3'])
     materialize(project=project, output=inputs, uv=uv, wheel_cache=wheel_cache, resolve=True)
     target = native_target()
+    common = common_application(distributions, wheel, source)
+    composition = {}
+    if common is not None:
+        output.joinpath('composition').mkdir()
+        composition = {'composition_application': common,
+                       'runtime_output': output / 'composition' / f'amplifier-runtime-{wheel.version}-{target}.zip',
+                       'windows_bootstrap': target == 'windows-x86_64'}
     if target.startswith('darwin-') and mac_signing_identity is None:
         raise ValueError('macOS payloads require an explicit signing identity; use - for ad-hoc candidate builds')
     manifest = build(app_wheel=wheel.path, wheelhouse=inputs / 'wheelhouse',
                      runtime_requirements=inputs / 'runtime-roots.txt', source_bindings=inputs / 'source-bindings.json',
                      runtime_sources=inputs / 'runtime-sources.json', source=source, target=target,
                      cache=output / 'python-cache', output=host, uv=uv, mac_signing_identity=mac_signing_identity,
-                     native_prerequisites=native_prerequisites)
+                     native_prerequisites=native_prerequisites, **composition)
     sealed = seal(host, archive, expected_sha256=digest(host / 'bundle.json'), target=target)
     result = {**sealed, 'schema_version': 1, 'candidate': True, 'published': False,
               'qualification': qualify(host, inputs=inputs),
               'firstChatQualified': False, 'nativeInstallQualified': False,
               'distributions': len(manifest['build_inputs']['wheels']),
               'runtimeSources': len(manifest.get('runtime', {}).get('sources', []))}
+    if common is not None:
+        from amplifier_web.consumer_composition import _read_runtime_manifest
+        runtime = composition['runtime_output']
+        _, selected_runtime = _read_runtime_manifest(runtime)
+        result['composition'] = {
+            'application': {'name': common.name, 'sha256': digest(common), 'size': common.stat().st_size},
+            'runtime': {'name': runtime.name, 'sha256': digest(runtime), 'size': runtime.stat().st_size,
+                        'inputSha256': selected_runtime['composition']['inputSha256']},
+            'completeManifestSha256': sealed['manifestSha256']}
+        (output / 'composition/inputs.json').write_text(json.dumps(result['composition'], indent=2) + '\n')
     (output / 'candidate.json').write_text(json.dumps(result, indent=2) + '\n')
     if target.startswith('linux-'):
         from package_consumer_linux import compose

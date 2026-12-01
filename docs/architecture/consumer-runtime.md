@@ -99,6 +99,35 @@ files are never rewritten by composition; their original signing evidence remain
 required. Common app changes can reuse a matching runtime without another native
 materialization or signing run.
 
+The canonical release verifier creates `amplifier-application-X.Y.Z.zip` beside
+the original wheel once. Its package qualification receipt and `SHA256SUMS` cover
+the exact archive. Repeated verification checks it against the original wheel and
+keeps its captured installation metadata; publishing never regenerates it for
+another machine. The native candidate freezes this common archive's hash and size
+with the original source inputs, passes it to the existing host packager, and
+retains `composition/inputs.json` plus the runtime ZIP in its original artifact.
+This extraction does not add a native build. An ad-hoc Mac candidate is still not a
+signed public runtime: the signing owner verifies the split against the final
+Developer ID payload and notarization receipts, preserving its exact signatures.
+
+The ordinary publisher uses `release.py publish-assets` for a composition-capable
+selected source. It publishes the immutable application files without moving
+GitHub's latest marker or advertising the app to old updaters. Calling the older
+`publish` command on that source has the same effect. `publish-platform` can append
+verified platform files but cannot bypass this separation. Historical selected
+sources retain their original publisher behavior.
+
+Explicit `release.py advertise` is the transition to old-reader discovery. The
+existing native delivery verifier must first accept complete, legacy-form payloads
+for every declared target. The public Recommended catalog must cover every target
+at this app version or later, with exact immutable source and available asset
+sizes/digests. The check captures one catalog and uses public GitHub metadata,
+reusing earlier package smoke instead of downloading unchanged large runtimes.
+It then invokes the existing advertisement owner, which verifies all public files
+before adding discovery entries. It uploads no application or runtime package.
+This does not itself replace an installed stable launcher: the app's canonical
+installation/transition checks still determine whether composed updates can run.
+
 The durable delivery is `{kind: "composed", recipe, target, manifestSha256}`;
 `manifestSha256` is the recipe's complete manifest hash, never a fabricated ZIP
 hash. `consumer_updates.stage_payload` consumes the downloaded `application.zip`,
@@ -293,12 +322,15 @@ as an update. An uncertain publication is inspected before retrying; an identica
 completed upload can be reused without overwriting it. The older online Windows
 preview installer must not occupy the complete installer's asset name.
 
-After verifying the published application or platform, the same publisher appends
+For historical sources, after verifying the published application or platform,
+the same publisher appends
 its unique availability advertisement to the complete bridge release. The
 bridge's original assets and checksums remain unchanged. Advertisements identify immutable
 version-release records; they do not supply installation authority or replace the
 original package checks. A target uploaded without its advertisement is not yet
 discoverable. Retry inspects and reuses identical bytes without replacing them.
+Composition-capable sources use the explicit all-target transition above instead
+of advertising as part of each upload.
 
 An advertisement is a discovery entry, not a record. A reader selects only the
 highest advertised version for its own target, so the publisher removes
