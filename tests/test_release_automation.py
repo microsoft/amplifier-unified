@@ -49,6 +49,12 @@ def distributions(root):
     return dist
 
 
+def promote(root):
+    """Record in the fixture source that its version may take GitHub's latest marker."""
+    project=root/'pyproject.toml'
+    project.write_text(project.read_text()+'[tool.amplifier.release]\nlatest_promotion = { "1.2.3" = "pre-floor-updaters-retired" }\n')
+
+
 @pytest.fixture
 def preparation(repository, monkeypatch):
     class Clock(datetime):
@@ -968,6 +974,7 @@ def test_release_never_moves_a_remote_tag(repository,monkeypatch):
 
 
 def test_new_release_publishes_only_after_draft_assets_are_uploaded(repository,monkeypatch):
+    promote(repository)
     dist=distributions(repository);revision=git(repository,'rev-parse','HEAD');calls=[]
     def run(*args,**kwargs):
         if args[:2] == ('git', 'show'): return git(repository, 'show', args[2])
@@ -989,6 +996,7 @@ def test_new_release_publishes_only_after_draft_assets_are_uploaded(repository,m
 @pytest.mark.parametrize('remote_tag', ['absent', 'matching', 'different'])
 def test_shallow_publication_preserves_remote_tag_identity(repository, monkeypatch, remote_tag):
     earlier = git(repository, 'rev-parse', 'HEAD')
+    promote(repository)
     (repository / 'README.md').write_text('The already-qualified release commit')
     git(repository, 'add', '.'); git(repository, 'commit', '-m', 'candidate')
     revision = git(repository, 'rev-parse', 'HEAD')

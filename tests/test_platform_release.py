@@ -3,6 +3,7 @@ import copy
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
+import re
 import sys
 from types import SimpleNamespace
 
@@ -12,6 +13,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
 import platform_release as platform
 import consumer_release_handoff as handoff
+import upgrade_probe_checks as probe
 from test_release_automation import distributions, git, repository, release
 
 NOW = datetime(2026, 3, 10, 12)  # When the fixture's publication uploads its advertisements.
@@ -216,6 +218,105 @@ def test_independent_base_keeps_latest_bridge_and_does_not_build_preview_setup(r
     assert str(dist/platform.availability.APPLICATION) in upload
     assert not any('Setup' in str(arg) for call in calls for arg in call)
     assert channel.old==original_bridge
+
+
+COMPLETE=('\n[tool.amplifier.release]\nnative_delivery=true\n'
+          'native_targets=["darwin-aarch64","windows-x86_64"]\nindependent_platforms=false\n')
+INDEPENDENT=COMPLETE.replace('independent_platforms=false','independent_platforms=true')
+RETIRED='latest_promotion = { "1.2.3" = "pre-floor-updaters-retired" }\n'
+
+
+def publication(root,monkeypatch,policy,channel=None,public=('v1.0.0',)):
+    """The real publisher on a source with this release policy. GitHub has only the older bridge, v1.0.0."""
+    project=root/'pyproject.toml';project.write_text(project.read_text()+policy)
+    (root/'scripts').mkdir()
+    for name in ('consumer_release_handoff.py','platform_release.py'):(root/'scripts'/name).write_text('# selected source owner')
+    git(root,'add','.');git(root,'commit','-m','release policy')
+    source=git(root,'rev-parse','HEAD');dist=distributions(root);calls=[]
+    (dist/'complete-hosts.json').write_text(json.dumps({'hosts':[{'target':t} for t in ('darwin-aarch64','windows-x86_64')]}))
+    monkeypatch.setattr(release,'complete_host_assets',lambda *a:[])
+    monkeypatch.setattr(platform,'advertise',lambda *a,**k:None)
+    def run(*args,**kwargs):
+        if args[:2]==('git','show'):return git(root,'show',args[2])
+        if channel and (args[:2]==('gh','api') or args[:3]==('gh','release','download') or 'refs/tags/v1.0.0' in args):
+            return channel.owner.run(*args,**kwargs)  # An independent release reads the bridge before it publishes.
+        calls.append(args)
+        if args[:3]==('git','rev-parse','HEAD'):return source
+        if args[:3]==('gh','release','list'):return json.dumps([{'tagName':tag,'isDraft':False,'isPrerelease':False} for tag in public])
+        return ''  # The tag v1.2.3 does not exist yet, here or on the remote.
+    monkeypatch.setattr(release,'run',run)
+    return (lambda:release.publish(root,'example/app','v1.2.3',source,dist)),calls,dist
+
+
+def steps(calls):
+    """The tag commands and the release commands of a publication, in their order."""
+    return [call[1] if call[0]=='git' else call[2] for call in calls
+            if call[:2] in {('git','tag'),('git','push'),('gh','release')}]
+
+
+@pytest.mark.parametrize('policy',[COMPLETE,'','\n[tool.amplifier.release]\nlatest_promotion = {}\n'],
+                         ids=['complete','no-policy','empty-record'])
+def test_a_publication_that_would_take_the_latest_marker_is_refused_by_default_before_any_effect(repository,monkeypatch,policy):
+    publish_source,calls,_=publication(repository,monkeypatch,policy)
+    with pytest.raises(ValueError) as refusal:publish_source()
+    text=str(refusal.value)
+    assert text.startswith('Refusing to publish v1.2.3: it would move GitHub\'s "latest" marker to this release, '
+                           'and pyproject.toml records no decision for 1.2.3.\n')
+    assert 'Restore and qualify in this release what updaters before 0.137.5 need. Record "pre-floor-updaters-restored".' in text
+    assert 'Retire support for updaters before 0.137.5. Record "pre-floor-updaters-retired".' in text
+    assert '[tool.amplifier.release] table of pyproject.toml:\n  latest_promotion = { "1.2.3" = "<decision>" }\n' in text
+    assert text.endswith('See "Update floor: 0.137.5" in docs/UPDATES.md. This run has changed nothing on GitHub.')
+    # The section that the message names exists, for the version whose probe the release checks run.
+    assert release.UPDATE_FLOOR=='.'.join(map(str,probe.FLOOR))=='0.137.5'
+    assert f'\n### Update floor: {release.UPDATE_FLOOR}\n' in (Path(__file__).parents[1]/'docs/UPDATES.md').read_text()
+    # It read the releases and stopped: no tag, no push, no draft, no upload, no change of the marker.
+    assert steps(calls)==['list']
+
+
+@pytest.mark.parametrize('decision',['pre-floor-updaters-restored','pre-floor-updaters-retired'])
+def test_a_recorded_decision_lets_a_complete_publication_take_the_latest_marker(repository,monkeypatch,decision):
+    publish_source,calls,dist=publication(repository,monkeypatch,COMPLETE+RETIRED.replace('pre-floor-updaters-retired',decision))
+    publish_source()
+    # The decision is read with the releases, before the tag exists. Nothing reads the releases again.
+    assert steps(calls)==['list','tag','tag','push','create','upload','edit']
+    assert calls[-1][-2:]==('--draft=false','--latest=true')
+    assert str(dist/platform.BRIDGE) in next(call for call in calls if call[:3]==('gh','release','upload'))
+
+
+def test_a_complete_publication_below_a_newer_public_release_leaves_the_marker_and_needs_no_decision(repository,monkeypatch):
+    publish_source,calls,_=publication(repository,monkeypatch,COMPLETE,public=('v1.0.0','v2.0.0'))
+    publish_source()
+    assert calls[-1][-2:]==('--draft=false','--latest=false')
+
+
+@pytest.mark.parametrize('record',['','latest_promotion = "not a decision"\n',RETIRED],ids=['none','unknown','recorded'])
+def test_an_independent_release_keeps_its_commands_and_never_takes_the_marker(repository,monkeypatch,channel,record):
+    publish_source,calls,dist=publication(repository,monkeypatch,INDEPENDENT+record,channel)
+    original_bridge=dict(channel.old)
+    publish_source()
+    # The commands and their order from before the guard: the tag first, then one read of the releases.
+    assert steps(calls)==['tag','tag','push','list','create','upload','edit']
+    assert calls[-1][-2:]==('--draft=false','--latest=false')
+    assert str(dist/platform.availability.APPLICATION) in next(call for call in calls if call[:3]==('gh','release','upload'))
+    assert channel.old==original_bridge
+
+
+@pytest.mark.parametrize('record,problem',[
+    ('latest_promotion = { "1.2.3" = "retired" }','the decision that pyproject.toml records for 1.2.3 is not one of the two below'),
+    ('latest_promotion = { "1.2.3" = true }','the decision that pyproject.toml records for 1.2.3 is not one of the two below'),
+    ('latest_promotion = { "1.2.3" = ["pre-floor-updaters-retired"] }',
+     'the decision that pyproject.toml records for 1.2.3 is not one of the two below'),
+    ('latest_promotion = "pre-floor-updaters-retired"','latest_promotion in pyproject.toml is not a table of versions and decisions'),
+    ('latest_promotion = true','latest_promotion in pyproject.toml is not a table of versions and decisions'),
+    # A decision belongs to one release. The one of an earlier bridge does not let a later release through.
+    ('latest_promotion = { "1.2.2" = "pre-floor-updaters-retired" }','pyproject.toml records no decision for 1.2.3'),
+    ('latest_promotion = { "v1.2.3" = "pre-floor-updaters-retired" }','pyproject.toml records no decision for 1.2.3'),
+],ids=['unknown-word','not-text','list','no-version','switch','other-release','tag-name'])
+def test_an_unknown_decision_or_one_for_another_release_is_refused_before_any_effect(repository,monkeypatch,record,problem):
+    publish_source,calls,_=publication(repository,monkeypatch,COMPLETE+record+'\n')
+    with pytest.raises(ValueError,match=re.escape('to this release, and '+problem+'.\n')) as refusal:publish_source()
+    assert 'Record "pre-floor-updaters-restored".' in str(refusal.value) and 'docs/UPDATES.md' in str(refusal.value)
+    assert steps(calls)==['list']
 
 
 @pytest.mark.parametrize('target',['linux-aarch64','linux-x86_64','darwin-x86_64'])

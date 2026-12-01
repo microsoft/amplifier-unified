@@ -7,7 +7,7 @@ import zipfile
 
 import pytest
 
-from test_release_automation import repository, distributions, git  # noqa: F401
+from test_release_automation import repository, distributions, git, promote  # noqa: F401
 
 ROOT = Path(__file__).parents[1]
 spec = importlib.util.spec_from_file_location('consumer_release_assets', ROOT / 'scripts/consumer_release_assets.py')
@@ -141,6 +141,7 @@ def publisher(monkeypatch, repository):
 
 def test_publication_verifies_packages_before_adding_native_checksums(repository, monkeypatch):
     release, revision, calls = publisher(monkeypatch, repository)
+    promote(repository)
     dist = distributions(repository)
     inputs = repository / 'host-inputs'; inputs.mkdir()
     _, archive, selected, _ = candidate(inputs, dist=dist, source=revision)

@@ -279,8 +279,45 @@ The floor has two limits:
   older installation directly. They run no published updater's probe, so the
   floor does not apply to them.
 
+The publisher guards the first limit. An ordinary release has
+`independent_platforms = true` in the `[tool.amplifier.release]` table of
+`pyproject.toml`. It is published with `latest=false` and never moves the
+marker. Every other publication takes the marker when no newer stable release
+is public. That is a complete release, which has every declared platform and
+becomes the new bridge, and also a source that declares no native delivery.
+`scripts/release.py publish` refuses such a publication unless the released
+source records the decision for its own version in the same table:
+
+```toml
+latest_promotion = { "X.Y.Z" = "pre-floor-updaters-restored" }
+```
+
+There are two decisions:
+
+- `pre-floor-updaters-restored`: the release has the three items again, and an
+  unchanged probe of an updater before 0.137.5 passes against its wheel. Before
+  the floor, the release checks ran the probe of 0.136.3 for that.
+- `pre-floor-updaters-retired`: support for updaters before 0.137.5 has ended.
+  An installation of 0.136.3 or earlier can then no longer update and has to
+  be installed again; the notes of that release should say so.
+
+The default is `latest_promotion = {}`, and a missing key means the same: no
+release takes the marker. A decision is for one version. The decision of an
+earlier bridge does not let a later release through, and an unknown value is
+refused like a missing one. Record the decision in the reviewed change that
+prepares the release. The refusal comes before the publisher creates the tag,
+so nothing is published, and a later commit that records the decision can keep
+the version.
+
+The guard reads the record. It does not test that the items are back or that a
+probe passed: the review of the change that records the decision does that. It
+also does not act when a person moves the marker on GitHub by hand, or when a
+tool other than `scripts/release.py publish` does.
+
 Raising the floor needs the same proof for the new version: every older updater
-reaches it first. It also needs that version's probe as the new frozen fixture.
+reaches it first. It also needs that version's probe as the new frozen fixture,
+and the new version in `UPDATE_FLOOR` of `scripts/release.py`, which the refusal
+names.
 
 Available updates are listed immediately at the top of Settings. The application has its own card showing the installed version even before the first check, plus the latest published release after a successful check. The complete source inventory is behind **Show all sources**; failed checks are called out separately. Successfully installed application releases are removed from the pending count on restart. An installation newer than the published release is identified explicitly; application updates follow stable GitHub Releases, not every commit on main.
 
