@@ -36,14 +36,20 @@ def selected():
                        'signedHost': {'runId': '102', 'source': 'b' * 40, 'attempt': 1}}]}
 
 
-def original_application(tmp_path):
+def original_application(tmp_path, *, common=False):
     from amplifier_web.app_component_graph import digest, requirements
     original = tmp_path / 'original-application'; original.mkdir()
     wheel = original / f'amplifier_unified-{VERSION}-py3-none-any.whl'
-    wheel.write_bytes(b'original qualified application wheel')
+    if common:
+        from test_consumer_composition import application as make_application
+        archive, _ = make_application(original, VERSION, SOURCE)
+        archive.rename(original / f'amplifier-application-{VERSION}.zip')
+    else:
+        wheel.write_bytes(b'original qualified application wheel')
     sdist = original / f'amplifier_unified-{VERSION}.tar.gz'
     sdist.write_bytes(b'original application source distribution')
-    (original / 'SHA256SUMS').write_text(''.join(f'{handoff.sha(path)}  {path.name}\n' for path in (wheel, sdist)))
+    payloads = [wheel, sdist, *([original / f'amplifier-application-{VERSION}.zip'] if common else [])]
+    (original / 'SHA256SUMS').write_text(''.join(f'{handoff.sha(path)}  {path.name}\n' for path in payloads))
     evidence = tmp_path / 'original-host-resolution'; evidence.mkdir()
     graph = [
         {'name': 'amplifier-core', 'version': '1.6.1'},
@@ -56,8 +62,8 @@ def original_application(tmp_path):
     return original, evidence, Github({'release-distributions': original, 'host-source-resolution': evidence})
 
 
-def application(tmp_path):
-    _, _, github = original_application(tmp_path)
+def application(tmp_path, *, common=False):
+    _, _, github = original_application(tmp_path, common=common)
     work = tmp_path / 'app-work'; work.mkdir()
     dist = tmp_path / 'dist'
     proof = handoff.application(selected(), dist=dist, work=work, github=github)
@@ -222,8 +228,9 @@ def test_required_runtime_update_is_checked_before_publication_effects(tmp_path,
     assert calls == [('git', 'rev-parse', 'HEAD')]
 
 
-def test_application_reuses_original_wheel_source_checksums_and_qualified_host_graph(tmp_path, monkeypatch):
-    original, host, github = original_application(tmp_path)
+@pytest.mark.parametrize('common', [False, True])
+def test_application_reuses_original_wheel_source_checksums_and_qualified_host_graph(tmp_path, monkeypatch, common):
+    original, host, github = original_application(tmp_path, common=common)
     before = {path.name: path.read_bytes() for path in original.iterdir()}
     before_host = {path.name: path.read_bytes() for path in host.iterdir()}
     work = tmp_path / 'work'; work.mkdir()
@@ -243,6 +250,45 @@ def test_application_reuses_original_wheel_source_checksums_and_qualified_host_g
     assert all(request[:2] == (handoff.UNIFIED, value['application']) for request in github.reads)
     assert {path.name: path.read_bytes() for path in original.iterdir()} == before
     assert {path.name: path.read_bytes() for path in host.iterdir()} == before_host
+
+
+@pytest.mark.parametrize('change', ['checksum', 'source', 'wheel', 'member', 'missing', 'extra'])
+def test_common_application_handoff_binds_archive_to_original_wheel_and_source(tmp_path, change):
+    from test_consumer_composition import application as make_application
+    original, _, github = original_application(tmp_path, common=True)
+    archive = original / f'amplifier-application-{VERSION}.zip'
+    if change == 'source':
+        alternate = tmp_path / 'alternate'; alternate.mkdir()
+        replacement, _ = make_application(alternate, VERSION, 'b' * 40)
+        shutil.copyfile(replacement, archive)
+        shutil.copyfile(alternate / f'amplifier_unified-{VERSION}-py3-none-any.whl',
+                        original / f'amplifier_unified-{VERSION}-py3-none-any.whl')
+    elif change == 'wheel':
+        alternate = tmp_path / 'alternate'; alternate.mkdir()
+        replacement, _ = make_application(alternate, VERSION, SOURCE, requires=('different==1.0.0',))
+        shutil.copyfile(replacement, archive)
+    elif change == 'member':
+        with zipfile.ZipFile(archive) as package:
+            entries = [(entry, package.read(entry)) for entry in package.infolist()]
+        with zipfile.ZipFile(archive, 'w') as package:
+            for entry, body in entries:
+                package.writestr(entry, b'changed application' if entry.filename == 'amplifier_web/cli.py' else body)
+    elif change == 'missing':
+        archive.unlink()
+    elif change == 'extra':
+        (original / 'unselected.zip').write_bytes(archive.read_bytes())
+    if change not in {'checksum', 'missing'}:
+        (original / 'SHA256SUMS').write_text(''.join(
+            f'{handoff.sha(path)}  {path.name}\n' for path in sorted(original.iterdir()) if path.name != 'SHA256SUMS'))
+    elif change == 'checksum':
+        (original / 'SHA256SUMS').write_text('unbound checksums\n')
+    before = {path.name: path.read_bytes() for path in original.iterdir()}
+    work = tmp_path / 'work'; work.mkdir()
+    dist = tmp_path / 'dist'
+    with pytest.raises(ValueError):
+        handoff.application(selected(), dist=dist, work=work, github=github)
+    assert not dist.exists()
+    assert {path.name: path.read_bytes() for path in original.iterdir()} == before
 
 
 @pytest.mark.parametrize('change', ['wheel', 'source-archive', 'checksums', 'extra-file',
@@ -373,9 +419,10 @@ def linux_setup_original(folder, archive, manifest, *, embedded_host=None, embed
 
 
 @pytest.mark.parametrize('target', ['linux-x86_64', 'linux-aarch64'])
-def test_linux_original_archive_and_frozen_graph_reach_platform_handoff(tmp_path, target, monkeypatch):
+@pytest.mark.parametrize('common', [False, True])
+def test_linux_original_archive_and_frozen_graph_reach_platform_handoff(tmp_path, target, monkeypatch, common):
     from test_consumer_release_assets import candidate
-    dist, app, github = application(tmp_path)
+    dist, app, github = application(tmp_path, common=common)
     root = policy(tmp_path / 'source', [target])
     worker = root / 'amplifier_web/runtime_deps/pyproject.toml'
     worker.parent.mkdir(parents=True); worker.write_text('original worker declaration')
@@ -420,6 +467,13 @@ def test_linux_original_archive_and_frozen_graph_reach_platform_handoff(tmp_path
     assert set(handoff.verify_delivery(dist,result,root=root)) == {dist/name for name in names.values()}
     assert result['nativeDelivery']['producers'][0]['host']['source']=='b'*40
     assert not any(item[0]==handoff.MAC for item in github.reads)
+    if common:
+        common_path = dist / f'amplifier-application-{VERSION}.zip'
+        original_common = common_path.read_bytes()
+        common_path.write_bytes(b'changed after original handoff')
+        with pytest.raises(ValueError, match='original application/host-resolution binding'):
+            handoff.verify_delivery(dist, result, root=root)
+        common_path.write_bytes(original_common)
     proof=copy.deepcopy(result);proof['nativeDelivery']['producers'][0]['inputs']['frozenSourcesSha256']='e'*64
     with pytest.raises(ValueError,match='frozen inputs changed'):handoff.verify_delivery(dist,proof,root=root)
     (dist / handoff.NATIVE_QUALIFICATION_DIR / target / 'uv.lock').write_text('changed')

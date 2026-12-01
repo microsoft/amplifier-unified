@@ -462,6 +462,14 @@ tidy a page. GitHub's generated source links and Assets list cannot be hidden
 by release Markdown. The install guide is the consumer download entry, not a
 second release catalogue.
 
+The original application distribution now includes
+`amplifier-application-<version>.zip` alongside its wheel, source archive and
+checksums. Native handoff reuses that exact common archive and verifies it against
+the selected wheel and source revision; it must not recreate installed metadata
+using a later machine's wheel path. The public-package smoke downloads and
+verifies the common archive when its checksum is declared. Historical releases
+with only the wheel and source archive remain valid inputs.
+
 Entries may include a calendar `date` (`YYYY-MM-DD`) for daily changelog grouping;
 unknown historical dates stay absent. Preparation stamps a new entry with the
 current UTC cut day unless an explicit date was authored, and preserves it on
