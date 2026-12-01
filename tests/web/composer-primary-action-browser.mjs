@@ -35,6 +35,10 @@ try{
  await matches('Start voice call','call.start','audio-lines');await expect(primary).toBeEnabled();await expect(page.locator('.a-call-button')).toHaveCount(0);
  // Exercise the real default/catalog UI instead of avoiding discovery to get
  // clean shutdown. The synthetic metadata matches the fixture's seeded connection.
+ // The picker only observes the service's shared model catalog. The service
+ // fills it at startup; this fixture starts without that step, so ask for the
+ // connection's model list once, with the same action that Settings uses.
+ assert.equal((await action('providers.models',{id:'fixture'})).accepted,true);
  await page.getByRole('button',{name:'Model and reasoning settings',exact:true}).click();
  const options=page.getByRole('dialog',{name:'Model for this chat',exact:true});
  await expect(options.locator('#chat-provider')).toHaveValue('fixture');
