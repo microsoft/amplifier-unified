@@ -127,7 +127,7 @@ async def dispatch(service, action, args, origin, command_id, caller, *, include
         if _source(session) != target or service.portability.write_context(sid) != placement:
             raise AppError("The conversation moved before this request was accepted.", 409)
         if type(args["interruptionRevision"]) is not int or session.get("interruptionRevision", 0) != args["interruptionRevision"]:
-            raise AppError("Stop superseded this request. Read the current conversation before continuing.", 409)
+            raise AppError("This response was canceled. Read the current conversation before continuing.", 409)
         runtime = service.runtime
         if runtime is None:
             raise AppError("The execution runtime is unavailable.", 409)

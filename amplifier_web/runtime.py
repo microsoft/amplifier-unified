@@ -819,7 +819,7 @@ class RuntimeManager:
                 if retained(suspended):
                     if (suspended.get('kind') == 'child' or suspended['state'] != 'paused'
                             or suspended['interruptionRevision'] != session.get('interruptionRevision', 0)):
-                        raise RuntimeStartupError('The saved execution is unconfirmed or was stopped; no work was resumed.')
+                        raise RuntimeStartupError('The saved execution is unconfirmed or was canceled; no work was resumed.')
                     generation, source_generation = verify_runtime(home, suspended['runtime'])
                     execution_runtime = suspended['runtime']
                 else:
@@ -2438,7 +2438,7 @@ class RuntimeManager:
         if (saved['state'] != 'paused' or saved['epoch'] != epoch
                 or saved.get('resumeAfterHandoff') is not True
                 or saved['interruptionRevision'] != session.get('interruptionRevision', 0)):
-            raise RuntimeError('The planned execution resume is unconfirmed or was stopped')
+            raise RuntimeError('The planned execution resume is unconfirmed or was canceled')
         if guard is not None:
             guard()
         await self.start(session, emit, guard=guard, preserve_configuration=True)
