@@ -298,9 +298,9 @@ def advertise(root, repository, tag, revision, dist, *, owner, paths):
 # missing entry fails every automatic check until the saved listing expires.
 # So a replaced entry stays for that interval, and for the same time again as
 # a margin: a reader whose clock was set back keeps a saved listing for longer.
-# More than twenty releases in one day have happened, so a count alone is not
-# enough.
-RETAINED_ADVERTISEMENTS = 20
+# Keep the newest entry of each target regardless of age. Older entries stay
+# for the time window above, however many releases occur within it.
+RETAINED_ADVERTISEMENTS = 1
 LISTING_REUSE_HOURS = 24
 REPLACEMENT_MARGIN_HOURS = 24
 

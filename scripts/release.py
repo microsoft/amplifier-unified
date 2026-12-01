@@ -541,10 +541,17 @@ def publish(root, repository, tag, revision, dist):
     notes = release_notes(root, tag[1:])
     notes_file = dist / 'RELEASE_NOTES.md'
     if notes:
-        notes_file.write_text(notes)
+        # Installer versions advance independently. The maintained download
+        # guide names only available installers; neither this tag nor GitHub's
+        # latest marker necessarily has the installer for the person's device.
+        guides = f'https://github.com/{repository}/blob/main/docs'
+        notes_file.write_text(
+            f'**[Download Amplifier]({guides}/INSTALL.md)** · '
+            f'[Help repairing Amplifier]({guides}/RESET.md)\n\n'
+            'Already installed? Open **Settings → Updates**.\n\n' + notes)
     if release is None:
         run("gh", "release", "create", tag, "--repo", repository, "--verify-tag", "--draft", "--title",
-            "Amplifier Unified " + tag[1:], *(['--notes-file', str(notes_file)] if notes else ['--generate-notes']))
+            "Amplifier " + tag[1:], *(['--notes-file', str(notes_file)] if notes else ['--generate-notes']))
     elif notes:
         run('gh', 'release', 'edit', tag, '--repo', repository, '--notes-file', str(notes_file))
     assets = [*sorted(dist.glob("*.whl")), *sorted(dist.glob("*.tar.gz")), dist / "SHA256SUMS", *windows, *native, *application]

@@ -83,7 +83,8 @@ class InstallationGuidanceTests(unittest.TestCase):
             with self.subTest(limit=limit):
                 self.assertIn(limit, plain)
         # Folder: one statement for each AI connection that the app offers, and no more than is known.
-        folder = " ".join(section.split("\n- **Folder:**", 1)[1].split("\n- **Uninstall:**", 1)[0].split())
+        reference = source("docs/design/native-windows-installation.md").split("\n## Windows preview reference\n", 1)[1]
+        folder = " ".join(reference.split("\n- **Folder:**", 1)[1].split("\n- **Uninstall:**", 1)[0].split())
         self.assertTrue(folder.startswith(
             "Amplifier installs into `%LOCALAPPDATA%\\Amplifier` and keeps your chats, settings and accounts there. "
             "What a chat writes outside that folder depends on the AI connection:"), folder)
@@ -151,7 +152,7 @@ class InstallationGuidanceTests(unittest.TestCase):
         # tests/test_windows_uninstall.py, test_guide_uninstall_item_is_sentence_for_sentence_what_the_product_shows.
         self.assertNotIn("Native Windows is not yet supported", readme)
         # The design stays a record of what is tested, not a support claim.
-        self.assertIn("(design/native-windows-installation.md)", section)
+        self.assertIn("(design/native-windows-installation.md#windows-preview-reference)", section)
         design = source("docs/design/native-windows-installation.md")
         self.assertIn("**not a native Windows support claim**", design)
         self.assertIn("Qualified native Windows support is not claimed.", " ".join(design.split()))
