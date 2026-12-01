@@ -104,6 +104,14 @@ saved work/configuration and original service identity, acquires the existing
 repair/native writer/pointer locks, and replaces only the software binding and
 service registration. An uncertain manager result is observed, never repeated.
 
+Historical chats retain their original canonical workspace/session addresses even
+when a workspace folder has been removed. After revalidating the private saved
+snapshot, migration acquires Foundation's normal leases through `from_identity`
+with the original ownership and shared-home roots. It never recreates a workspace,
+skips a chat's lease or redirects its transfer fence to Setup's temporary home.
+An invalid/redirected address, live lease or transfer fence still refuses the
+change; rollback uses the same rule and never rewrites history.
+
 For a recognized idle script host, the explicit Update action records its pause
 intent and asks the original service's normal stop owner to shut it down. That
 owner fences host admission and preserves durable work. Setup checks the exact
@@ -129,7 +137,9 @@ These checks are not an atomic idle fence: work or intent that changes during
 shutdown refuses replacement. An early phase in the existing
 `consumer-adoption-operation.json` records the stop before its effect. Setup
 retains that program folder on failure, and reopening it observes the same
-operation before offering recovery. Recovery releases an early pause only after
+operation before offering recovery. A failure with a retained pause/adoption
+operation says Amplifier may be paused and points to recovery; it must not claim
+that nothing changed. Recovery releases an early pause only after
 the unchanged original is confirmed stopped; it never repeats stop or starts
 either host. Installation leaves the host stopped until the person chooses Start.
 

@@ -139,6 +139,26 @@ async def test_detached_native_writer_refuses_activation(legacy,delivery):
     assert not legacy['state']['installs']
 
 
+async def test_removed_historical_workspace_preserves_chat_during_adoption_and_rollback(legacy, delivery):
+    retired = legacy['workspace'].parent / 'retired-project'
+    retired.mkdir(mode=0o700)
+    session = {**legacy['session'], 'workspace': str(retired), 'runtimeSessionId': 'original-native-session'}
+    with sqlite3.connect(legacy['home'] / 'app.sqlite3') as db:
+        db.execute("update state_records set value=? where kind='session'", (json.dumps(session),))
+    retired.rmdir()
+    database = (legacy['home'] / 'app.sqlite3').read_bytes()
+    await prepare(legacy, delivery)
+    await adoption.activate_existing(legacy['root'])
+    assert not retired.exists()
+    assert (legacy['home'] / 'app.sqlite3').read_bytes() == database
+    legacy['state']['phase'] = 'stopped'
+    result = adoption.rollback_existing(legacy['root'])
+    assert result['status'] == 'rolled-back' and not result['serviceStarted']
+    assert (legacy['home'] / 'app.sqlite3').read_bytes() == database
+    assert legacy['service'].read_bytes() == legacy['original']
+    assert not retired.exists()
+
+
 async def test_new_stop_refuses_activation_and_is_never_cleared(legacy,delivery):
     await prepare(legacy,delivery);change_stop(legacy)
     with pytest.raises(ValueError,match='Stop or settings changed'):await adoption.activate_existing(legacy['root'])

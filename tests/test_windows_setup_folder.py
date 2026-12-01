@@ -1180,6 +1180,10 @@ def test_stop_text_is_plain_and_never_the_old_generic_sentence():
         assert retired not in between("static void ShowStop(", "static void Install(")
     shown = between("static void ShowStop(", "static ProcessStartInfo AppStart(")
     assert "What happened:" in shown and "What to do:" in shown
+    failed = between("bool recorded=!created || RecordFailure(root,error);", "// Storage has released its pins. The verified archive")
+    pending = failed[failed.index('else if(!Installed && File.Exists(Path.Combine(root,"consumer-adoption-operation.json")))'):]
+    assert 'Amplifier may now be paused.' in pending and 'choose recovery before trying to install again' in pending
+    assert 'Setup changed nothing' not in pending and 'RemoveUnfinished' not in pending
     explain = between("internal static string[] Explain(", "static string SaveDiagnostics(")
     # Private exception text, child output and network values are never shown.
     assert "error.Message+" not in explain and "ToString()" not in explain
