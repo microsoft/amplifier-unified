@@ -341,6 +341,62 @@ raise SystemExit(''' + repr({'python': python_code, 'frontend': frontend_code}) 
                                   '\nfrontend=' + ('failure' if frontend_code else 'success') + '\n')
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='Fast checks use POSIX pipes and process groups')
+@pytest.mark.parametrize('bytes_per_stream,frontend_code', [(1, 0), (1048576, 9)])
+def test_fast_isolates_nonblocking_lane_output_and_streams_all_bytes(tmp_path, bytes_per_stream, frontend_code):
+    child = tmp_path / 'lane.py'
+    child.write_text('''import json, os, pathlib, sys, time
+name = sys.argv[sys.argv.index('--lane') + 1]
+def wait_for(filename):
+    deadline = time.monotonic() + 5
+    while not pathlib.Path(filename).exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit(97)
+        time.sleep(.01)
+if name == 'frontend':
+    # Node changes these inherited open-file descriptions while it runs.
+    # Isolate the test itself from pytest's stdout with the driver pipe below.
+    os.set_blocking(1, False)
+    os.set_blocking(2, False)
+    pathlib.Path('frontend.started').touch()
+    wait_for('python.finished')
+    os.set_blocking(1, True)
+    os.set_blocking(2, True)
+else:
+    wait_for('frontend.started')
+    pathlib.Path('python-flags.json').write_text(json.dumps([
+        os.get_blocking(1), os.get_blocking(2)]))
+try:
+    sys.stdout.buffer.write((b'P' if name == 'python' else b'F') * ''' + str(bytes_per_stream) + ''')
+    sys.stdout.buffer.flush()
+    sys.stderr.buffer.write((b'p' if name == 'python' else b'f') * ''' + str(bytes_per_stream) + ''')
+    sys.stderr.buffer.flush()
+finally:
+    pathlib.Path(name + '.finished').touch()
+raise SystemExit(''' + repr({'python': 0, 'frontend': frontend_code}) + '''[name])
+''')
+    driver = tmp_path / 'driver.py'
+    driver.write_text('''import importlib.util, json
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('checks', ''' + repr(str(ROOT / 'scripts/integration_checks.py')) + ''')
+checks = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(checks)
+checks.__file__ = ''' + repr(str(child)) + '''
+checks.ROOT = Path(''' + repr(str(tmp_path)) + ''')
+result = checks.parallel_fast_checks('full')
+(checks.ROOT / 'result.json').write_text(json.dumps(result))
+''')
+    completed = subprocess.run([sys.executable, str(driver)], cwd=tmp_path,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+    assert completed.returncode == 0, completed.stdout[-2000:]
+    assert json.loads((tmp_path / 'python-flags.json').read_text()) == [True, True]
+    assert json.loads((tmp_path / 'result.json').read_text()) == {'python': 0, 'frontend': frontend_code}
+    # Large writes without newlines must drain while both lanes are alive.
+    assert len(completed.stdout) == 4 * bytes_per_stream
+    for marker in (b'P', b'p', b'F', b'f'):
+        assert completed.stdout.count(marker) == bytes_per_stream
+
+
 def test_failed_lane_command_stops_its_remaining_checks(monkeypatch, tmp_path):
     monkeypatch.setattr(checks, 'python_commands', lambda scope: [
         ([sys.executable, '-c', 'raise SystemExit(7)'], tmp_path),

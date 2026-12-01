@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import signal
 import subprocess
 import sys
@@ -173,18 +174,33 @@ def run_fast_lane(name, scope):
 
 
 def parallel_fast_checks(scope):
-    """Wait for both lanes; cancellation cleans only their owned process groups."""
+    """Stream isolated lane pipes; cancellation cleans only their owned groups."""
     if os.name != 'posix':
         raise ValueError('Fast checks require the configured POSIX runner')
     processes = {}
     def interrupt(signum, frame):
         raise KeyboardInterrupt
     previous = signal.signal(signal.SIGTERM, interrupt)
+    output = selectors.DefaultSelector()
     try:
         for name in ('python', 'frontend'):
             processes[name] = subprocess.Popen(
                 [sys.executable, str(Path(__file__).resolve()), 'fast-lane',
-                 '--lane', name, '--scope', scope], cwd=ROOT, start_new_session=True)
+                 '--lane', name, '--scope', scope], cwd=ROOT, start_new_session=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            output.register(processes[name].stdout, selectors.EVENT_READ)
+        # Node makes its inherited pipe nonblocking while it runs. Separate
+        # pipes keep that flag out of Python's stdout and this sole log writer.
+        # Drain both while they run, in bounded chunks without line buffering.
+        while output.get_map():
+            for key, _ in output.select():
+                chunk = os.read(key.fd, 65536)
+                if chunk:
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+                else:
+                    output.unregister(key.fileobj)
+                    key.fileobj.close()
         return {name: process.wait() for name, process in processes.items()}
     finally:
         # Stop interrupted lanes before reaping their leaders. A completed and
@@ -208,6 +224,9 @@ def parallel_fast_checks(scope):
                 pass
             process.wait()
         signal.signal(signal.SIGTERM, previous)
+        output.close()
+        for process in processes.values():
+            process.stdout.close()
 
 
 def fast_checks(base, head, output=None):
