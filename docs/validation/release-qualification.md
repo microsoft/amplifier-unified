@@ -199,6 +199,18 @@ at **04:06:07 UTC** was followed by **38s** to
 Native packaging and actual installation checks remained separate; the failed
 0.138.8 Windows migration was retained as failed, not covered by this smoke pass.
 
+For the [0.138.9 Windows original](https://github.com/microsoft/amplifier-unified/actions/runs/46573465053),
+the same owner acquired the artifacts and completed canonical assembly in
+**43.4s**, from **04:19:44 UTC**. The earlier 0.138.6 path took **6m14s** for
+acquisition and handoff plus **14s** for assembly. Reusing the prepared application
+inputs and removing that extra handoff saved about **5m45s** at this stage; this
+is not a native-build timing. Actual Arcade Setup ran separately: it launched at
+**04:22:47 UTC**, completed installation at **04:28:20 UTC**, and its retained-chat
+response was confirmed at **04:31:26 UTC**. All 95 original chats and protected
+settings were preserved. The response transport timed out, so the original saved
+completion was inspected without resubmitting the input. Managed-device update
+and Mac migration acceptance remained separate.
+
 The first [parallel Fast run](https://github.com/microsoft/amplifier-unified/actions/runs/46541456157)
 took **2m24s (144 seconds)** from workflow creation to required-check completion,
 including queues, versus **3m45s (225 seconds)** for the
