@@ -1,10 +1,12 @@
 """One common application, exact native runtimes and complete-stage admission."""
+import copy
 import hashlib
 import importlib.metadata
 import json
 from pathlib import Path
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -145,6 +147,60 @@ def test_one_exact_application_archive_is_shared_by_all_six_targets(tmp_path):
         split = composition.package_runtime(host, app, runtime, expected_manifest_sha256=bundles.manifest_digest(host), target=target)
         assert split["composition"]["applicationContract"] == descriptor["contract"]
     assert app.read_bytes() == original
+
+
+@pytest.mark.parametrize("target", ["darwin-aarch64", "darwin-x86_64"])
+def test_final_runtime_verification_reuses_original_signed_bytes_read_only(tmp_path, target):
+    app, runtime, _, _, host, original = selected(tmp_path, target=target)
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    verified = composition.verify_runtime(host, app, runtime,
+        expected_manifest_sha256=bundles.manifest_digest(host), target=target)
+    assert verified["build_inputs"]["signing"] == original["build_inputs"]["signing"]
+    assert before == {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+
+def test_final_runtime_verification_refuses_stale_split_after_signed_host_changed(tmp_path):
+    app, runtime, _, _, host, original = selected(tmp_path, target="darwin-aarch64")
+    python = host / original["python"]
+    python.write_bytes(b"a changed signed interpreter")
+    original["files"] = [composition._facts(row["path"], python.read_bytes(), row["mode"])
+                         if row["path"] == original["python"] else row for row in original["files"]]
+    original["build_inputs"]["signing"]["files"][0]["sha256"] = bundles._digest(python)
+    (host / bundles.MANIFEST).write_bytes(composition._json(original))
+    before = runtime.read_bytes()
+    with pytest.raises(ValueError, match="final complete host"):
+        composition.verify_runtime(host, app, runtime,
+            expected_manifest_sha256=bundles.manifest_digest(host), target="darwin-aarch64")
+    assert runtime.read_bytes() == before
+
+
+@pytest.mark.parametrize("change", ["bytes", "size", "mode", "symlink", "extra", "missing", "duplicate"])
+def test_final_runtime_verification_checks_actual_archived_members(tmp_path, change):
+    app, runtime, _, _, host, original = selected(tmp_path, target="darwin-aarch64")
+    with zipfile.ZipFile(runtime) as archive:
+        rows = [(copy.copy(info), archive.read(info)) for info in archive.infolist()]
+    replacement = tmp_path / "changed-runtime.zip"
+    with zipfile.ZipFile(replacement, "x") as archive:
+        for info, body in rows:
+            if info.filename == original["python"]:
+                if change == "missing":
+                    continue
+                if change == "bytes":
+                    body = b"x" * len(body)
+                elif change == "size":
+                    body += b"extra"
+                elif change in {"mode", "symlink"}:
+                    info.external_attr = ((stat.S_IFLNK if change == "symlink" else stat.S_IFREG) | 0o644) << 16
+            archive.writestr(info, body)
+        if change == "extra":
+            archive.writestr("unlisted", b"extra")
+        if change == "duplicate":
+            repeated = next(row for row in rows if row[0].filename == original["python"])
+            with pytest.warns(UserWarning, match="Duplicate name"):
+                archive.writestr(copy.copy(repeated[0]), repeated[1])
+    with pytest.raises(ValueError, match="runtime member"):
+        composition.verify_runtime(host, app, replacement,
+            expected_manifest_sha256=bundles.manifest_digest(host), target="darwin-aarch64")
 
 
 def test_new_app_reuses_old_runtime_without_changing_its_files_or_signatures(tmp_path):

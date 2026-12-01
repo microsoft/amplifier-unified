@@ -396,6 +396,49 @@ def package_application(wheel, output, *, version, revision):
     return descriptor
 
 
+def verify_application(wheel, archive, *, version, revision):
+    """Verify the one retained application against its original qualified wheel.
+
+    Publication and native producers reuse these bytes instead of regenerating
+    installed metadata with a different build machine's local wheel address.
+    """
+    wheel = Path(wheel)
+    bundles._regular(archive)
+    package, value = _application_archive(archive)
+    with package, zipfile.ZipFile(wheel) as original:
+        if (value['version'] != version or value['revision'] != revision
+                or value['wheel']['filename'] != wheel.name
+                or value['wheel']['size'] != bundles._regular(wheel).st_size
+                or value['wheel']['sha256'] != bundles._digest(wheel)):
+            raise ValueError('Common application differs from its original qualified wheel')
+        metadata = f'amplifier_unified-{version}.dist-info/'
+        generated = {metadata + name for name in ('RECORD', 'INSTALLER', 'REQUESTED', 'direct_url.json')}
+        wanted = {row['path']: row for row in value['files']}
+        original_names = original.namelist()
+        if (len(original_names) != len(set(original_names))
+                or set(wanted) != (set(original_names) - generated) | generated):
+            raise ValueError('Common application members differ from the original wheel')
+        for name, row in wanted.items():
+            body = package.read(name)
+            if len(body) != row['size'] or hashlib.sha256(body).hexdigest() != row['sha256']:
+                raise ValueError('Common application member bytes changed')
+            if name not in generated and body != original.read(name):
+                raise ValueError('Common application source differs from the original wheel')
+        if (package.read(metadata + 'INSTALLER') != b'amplifier-consumer-composition\n'
+                or package.read(metadata + 'REQUESTED') != b''):
+            raise ValueError('Common application installation metadata changed')
+        # RECORD belongs to this exact installed layout, not the wheel's RECORD.
+        record = io.StringIO(newline='')
+        writer = csv.writer(record, lineterminator='\n')
+        for name, row in sorted(wanted.items()):
+            if name != metadata + 'RECORD':
+                writer.writerow([name, 'sha256=' + base64.urlsafe_b64encode(bytes.fromhex(row['sha256'])).decode().rstrip('='), row['size']])
+        writer.writerow([metadata + 'RECORD', '', ''])
+        if package.read(metadata + 'RECORD') != record.getvalue().encode():
+            raise ValueError('Common application RECORD differs from its installed files')
+    return value
+
+
 def _record_paths(content, prefix):
     result = set()
     for row in csv.reader(content.decode().splitlines()):
@@ -426,9 +469,9 @@ def write_manifest(application_archive, runtime_archive, output, *, expected_run
     return value
 
 
-def package_runtime(host, application_archive, output, *, expected_manifest_sha256, target):
-    """Split an already qualified native host; never modify its signed bytes."""
-    host, output = Path(host), Path(output)
+def _runtime_from_host(host, application_archive, *, expected_manifest_sha256, target):
+    """Derive the exact reusable inventory from the final complete host."""
+    host = Path(host)
     original = bundles.validate_bundle(host, expected_sha256=expected_manifest_sha256, target=target)
     package, application = _application_archive(application_archive)
     with package:
@@ -473,7 +516,48 @@ def package_runtime(host, application_archive, output, *, expected_manifest_sha2
                                  "applicationVersion": app_version,
                                  "inputSha256": runtime_input_digest(result, application["contract"], application_version=app_version)}
         runtime_descriptor(result)
-        _write_zip(output, {row["path"]: host / row["path"] for row in result["files"]}, bundles.MANIFEST, result)
+    return result
+
+
+def verify_runtime(host, application_archive, runtime_archive, *, expected_manifest_sha256, target):
+    """Verify an existing split against final signed bytes, without rebuilding it.
+
+    Signing/notary owners call this after their last operation. The same
+    extraction rules as package_runtime bind every retained file and signing
+    fact to the full host; streaming the ZIP avoids another large stage.
+    """
+    expected = _runtime_from_host(host, application_archive,
+                                  expected_manifest_sha256=expected_manifest_sha256, target=target)
+    runtime_archive = Path(runtime_archive)
+    bundles._regular(runtime_archive)
+    raw, value = _read_runtime_manifest(runtime_archive)
+    if raw != _json(expected):
+        raise ValueError("Reusable runtime differs from the final complete host")
+    wanted = {row["path"]: row for row in expected["files"]}
+    wanted[bundles.MANIFEST] = _facts(bundles.MANIFEST, raw)
+    with zipfile.ZipFile(runtime_archive) as package:
+        entries = package.infolist()
+        names = [str(bundles._path(info.filename)) for info in entries]
+        if len(names) != len(set(names)) or set(names) != wanted.keys():
+            raise ValueError("Reusable runtime members differ from the final host inventory")
+        for info in entries:
+            row = wanted[info.filename]
+            if (info.is_dir() or stat.S_IFMT(info.external_attr >> 16) not in {0, stat.S_IFREG}
+                    or stat.S_IMODE(info.external_attr >> 16) != row["mode"]
+                    or info.file_size != row["size"]):
+                raise ValueError("Reusable runtime member size, type or mode changed")
+            with package.open(info) as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != row["sha256"]:
+                    raise ValueError("Reusable runtime member bytes differ from the final host")
+    return value
+
+
+def package_runtime(host, application_archive, output, *, expected_manifest_sha256, target):
+    """Split an already qualified native host; never modify its signed bytes."""
+    host, output = Path(host), Path(output)
+    result = _runtime_from_host(host, application_archive,
+                                expected_manifest_sha256=expected_manifest_sha256, target=target)
+    _write_zip(output, {row["path"]: host / row["path"] for row in result["files"]}, bundles.MANIFEST, result)
     # Reuse the normal safe archive reader and its full byte/mode checks. This
     # checks copied bytes, not merely the earlier source inventory.
     with tempfile.TemporaryDirectory(prefix=".runtime-check-", dir=output.parent) as temporary:
