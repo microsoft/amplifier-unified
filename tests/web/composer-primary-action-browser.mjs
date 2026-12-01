@@ -73,7 +73,7 @@ try{
  await page.getByLabel('Attach files',{exact:true}).setInputFiles({name:'note.txt',mimeType:'text/plain',buffer:Buffer.from('Attachment-only message')});await page.getByRole('button',{name:'Remove note.txt'}).waitFor();await matches('Send message','conversation.send','arrow-up');await expect(primary).toBeEnabled();
  await page.getByRole('button',{name:'Remove note.txt'}).click();await matches('End voice call','call.end','x');
  await activity('working');await matches('End voice call','call.end','x');await primary.click();await matches('Stop response','conversation.stop','x');assert.deepEqual((await inspect()).stopped,[],'Ending voice does not cancel background work');
- await composer.fill('A correction');await matches('Send message','conversation.send','arrow-up');
+ await composer.fill('A correction');await matches('Send now','conversation.send','arrow-up');
  const draftStop=page.getByRole('button',{name:'Stop response',exact:true});await expect(draftStop).toBeVisible();await expect(draftStop).toBeEnabled();
  await draftStop.click();await expect(composer).toHaveDraft('A correction');await expect.poll(async()=>(await inspect()).stopped).toEqual([sid]);
  await activity('working');await clearComposer(composer);await matches('Stop response','conversation.stop','x');
