@@ -86,7 +86,18 @@ try{
  await expect.poll(()=>page.getByRole('dialog').evaluate(el=>el.contains(document.activeElement))).toBe(true);
  await page.keyboard.press('Escape');await expect(page.getByRole('dialog')).toHaveCount(0);
  await expect(page.getByRole('textbox',{name:'Message Amplifier'})).toHaveDraft(savedDraft);
- await expect.poll(()=>page.getByRole('textbox',{name:'Message Amplifier'}).evaluate(el=>el.getBoundingClientRect().height)).toBeGreaterThanOrEqual(170);
+ // The editor's room comes from the conversation panel, not from a fixed 180 px:
+ // the composer may use a quarter of the panel, which keeps three quarters for
+ // reading. The restored draft is longer than that room, so it must fill it.
+ const composerRoom=()=>page.getByRole('textbox',{name:'Message Amplifier'}).evaluate(el=>{
+  const px=value=>Number.parseFloat(value)||0,style=getComputedStyle(el),form=el.closest('.a-composer'),panel=el.closest('.a-conversation');
+  const formStyle=getComputedStyle(form),panelStyle=getComputedStyle(panel);
+  const composer=form.getBoundingClientRect().height+px(formStyle.marginTop)+px(formStyle.marginBottom);
+  const available=panel.clientHeight-px(panelStyle.paddingTop)-px(panelStyle.paddingBottom);
+  const lines=(el.clientHeight-px(style.paddingTop)-px(style.paddingBottom))/px(style.lineHeight);
+  return {threeLinesOrMore:lines>=3,draftLongerThanRoom:el.scrollHeight>el.clientHeight,percentOfPanel:Math.round(100*composer/available)};
+ });
+ await expect.poll(composerRoom).toEqual({threeLinesOrMore:true,draftLongerThanRoom:true,percentOfPanel:25});
  assert.deepEqual(await css(),preview);
  await presentation({scheme:'system'});await expect(page.locator('#amp-one')).toHaveAttribute('data-theme-scheme','dark');
  await expect.poll(async()=>(await css()).color).toBe('rgb(16, 44, 40)');
