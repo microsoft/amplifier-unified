@@ -25,7 +25,8 @@ class InstallationGuidanceTests(unittest.TestCase):
             for line in (readme + "\n" + guide).splitlines()
             if line.startswith("uv tool install ")
         ]
-        self.assertGreaterEqual(len(commands), 4)
+        # The three manual platform examples remain; repair now uses reset.
+        self.assertGreaterEqual(len(commands), 3)
         for command in commands:
             with self.subTest(command=command):
                 self.assertIn("--python", command)

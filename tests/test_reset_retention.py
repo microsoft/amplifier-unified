@@ -313,9 +313,9 @@ def test_retention_and_repair_locks_reject_substitutions(tmp_path, kind):
 
 
 def emergency_commands():
-    """The commands that docs/RESET.md gives a person whose launcher is broken."""
-    guide = (Path(__file__).parents[1] / "docs/RESET.md").read_text(encoding="utf-8")
-    section = guide.split("\n## If the launcher itself is broken\n", 1)[1]
+    """The documented script-recovery commands for a broken launcher."""
+    guide = (Path(__file__).parents[1] / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    section = guide.split("\n### If the launcher itself is broken\n", 1)[1]
     return section.split("\n```sh\n", 1)[1].split("\n```\n", 1)[0]
 
 
