@@ -215,6 +215,21 @@ def _validate_bundle(folder, *, expected_sha256=None, target=None, extra_files=(
     return value
 
 
+def _stage_directory(path, root):
+    """Create each ancestor privately, only inside the newly owned stage."""
+    if path == root:
+        return
+    try:
+        path.mkdir(mode=0o700)
+    except FileNotFoundError:
+        # mkdir(parents=True) does not apply its mode to intermediate parents.
+        _stage_directory(path.parent, root)
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        if not path.is_dir() or path.is_symlink():
+            raise
+
+
 def stage_bundle(source, destination, *, expected_sha256, target):
     """Copy a verified payload into a new owned stage; never touch a live host."""
     if expected_sha256 is None:
@@ -230,7 +245,7 @@ def stage_bundle(source, destination, *, expected_sha256, target):
         for entry in value["files"]:
             relative = _path(entry["path"])
             output = destination / relative
-            output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _stage_directory(output.parent, destination)
             with (source / relative).open("rb") as incoming, output.open("xb") as outgoing:
                 shutil.copyfileobj(incoming, outgoing, length=1024 * 1024)
             output.chmod(entry["mode"])
@@ -295,7 +310,7 @@ def stage_archive(archive, destination, *, expected_archive_sha256, expected_sha
         try:
             for info in entries:
                 path = destination / _path(info.filename)
-                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                _stage_directory(path.parent, destination)
                 count = 0
                 with package.open(info) as incoming, path.open("xb") as outgoing:
                     while chunk := incoming.read(1024 * 1024):

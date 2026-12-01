@@ -158,6 +158,43 @@ def test_sealed_archive_stages_identical_payload_without_executing(tmp_path):
     assert bundles.validate_bundle(tmp_path / "stage", expected_sha256=digest) == value
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory permissions")
+@pytest.mark.parametrize("mask", [0o002, 0o000])
+@pytest.mark.parametrize("source_kind", ["bundle", "archive"])
+def test_staged_parents_stay_private_with_permissive_umask(tmp_path, mask, source_kind):
+    source, value, _ = fixture_bundle(tmp_path)
+    module = source / "python/lib/python3.13/site-packages/example.py"
+    module.parent.mkdir(parents=True)
+    module.write_bytes(b"# retained package bytes\n")
+    module.chmod(0o644)
+    value["files"].append({"path": module.relative_to(source).as_posix(),
+                           "sha256": hashlib.sha256(module.read_bytes()).hexdigest(),
+                           "size": module.stat().st_size, "mode": 0o644})
+    (source / "bundle.json").write_text(json.dumps(value))
+    digest = bundles.manifest_digest(source)
+    source_modes = {path: stat.S_IMODE(path.stat().st_mode)
+                    for path in (source, *source.rglob("*"))}
+    archive = tmp_path / "host.zip"
+    archive_hash = archive_bundle(source, archive)
+    destination = tmp_path / "stage"
+    previous = os.umask(mask)
+    try:
+        if source_kind == "bundle":
+            bundles.stage_bundle(source, destination, expected_sha256=digest, target=value["target"])
+        else:
+            bundles.stage_archive(archive, destination, expected_archive_sha256=archive_hash,
+                                  expected_sha256=digest, target=value["target"])
+    finally:
+        os.umask(previous)
+    # Both the stable bootstrap's python/ and deeper intermediate folders must
+    # remain eligible for the existing repair owner's private-directory check.
+    for path in (destination, *destination.rglob("*")):
+        if path.is_dir():
+            assert stat.S_IMODE(path.stat().st_mode) == 0o700, path
+    assert bundles.validate_bundle(destination, expected_sha256=digest) == value
+    assert {path: stat.S_IMODE(path.stat().st_mode) for path in source_modes} == source_modes
+
+
 @pytest.mark.parametrize("name", ["../escape", "/outside", "unlisted", "bundle.json"])
 def test_archive_extra_or_escaping_entries_leave_no_stage(tmp_path, name):
     source, value, digest = fixture_bundle(tmp_path)
