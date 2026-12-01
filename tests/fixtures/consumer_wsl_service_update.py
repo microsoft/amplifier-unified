@@ -8,6 +8,7 @@ one missing program file. No provider call, public selection or replay is made.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import importlib.util
 import json
@@ -25,19 +26,28 @@ from consumer_script_migration import guarded
 
 
 async def seed_baseline_state(service, root):
-    """Use the selected .134.2 owners; waiting messages did not exist there."""
+    """Keep real Stop and queue state from the selected baseline's owners."""
     from amplifier_web.host.storage import SessionStore
     from amplifier_foundation.session import SharedSessionStore
-    if importlib.util.find_spec("amplifier_web.message_queue") is not None:
-        raise ValueError("This retained-state case requires the audited pre-queue baseline")
+    queue_available = importlib.util.find_spec("amplifier_web.message_queue") is not None
     home, workspace = root / "app", root / "workspace"
     await service.dispatch("session.create", {"title": "WSL update retained state", "bundle": "work"})
     session = service._session(hydrate=False)
     sid = session["id"]
     service._message(session, "user", "Keep this earlier WSL update message")
+    if queue_available:
+        from amplifier_web import message_queue
+        # enqueue records waiting intent without starting a worker. The normal
+        # Stop action below must hold it; never manufacture a saved queue row.
+        message_queue.enqueue(service, session, {"text": "Keep this waiting WSL update message"},
+                              "wsl-update-held-message", "ui")
     await service.dispatch("conversation.stop", {"sessionId": sid})
-    if session.get("interruptionRevision", 0) <= 0 or "queuedMessages" in session:
-        raise ValueError("The baseline did not preserve Stop and waiting-queue absence")
+    waiting = ({"support": "available-in-baseline", "preservation": "held",
+                "queuedMessages": copy.deepcopy(session.get("queuedMessages"))}
+               if queue_available else {"support": "absent-in-baseline", "preservation": "absence"})
+    if (not retained_baseline(session, {"waitingQueue": waiting})
+            or queue_available and "wsl-update-held-message" not in session.get("_queuedMessageInputs", {})):
+        raise ValueError("The baseline did not preserve its original Stop and waiting-message state")
     service._save_changes(sessions={sid})
     store = SessionStore.for_app(home, workspace)
     held = SharedSessionStore(workspace, sid, root=root / "ownership").acquire(app="consumer-wsl-update")
@@ -48,13 +58,27 @@ async def seed_baseline_state(service, root):
     finally:
         held.release()
     return {"sessionId": sid, "nativeHistory": str(store.directory(sid)),
-            "waitingQueue": {"support": "absent-in-baseline", "preservation": "absence"}}
+            "waitingQueue": waiting}
 
 
 def retained_baseline(saved, stage):
-    """Do not report a held queue for a baseline that never supported one."""
-    return (stage.get("waitingQueue") == {"support": "absent-in-baseline", "preservation": "absence"}
-            and saved.get("interruptionRevision", 0) > 0 and saved.get("queuedMessages") is None)
+    """Preserve either real held intent or the older baseline's queue absence."""
+    if saved.get("interruptionRevision", 0) <= 0:
+        return False
+    waiting = stage.get("waitingQueue")
+    if waiting == {"support": "absent-in-baseline", "preservation": "absence"}:
+        return saved.get("queuedMessages") is None
+    if (not isinstance(waiting, dict)
+            or set(waiting) != {"support", "preservation", "queuedMessages"}
+            or waiting["support"] != "available-in-baseline" or waiting["preservation"] != "held"):
+        return False
+    queue = waiting["queuedMessages"]
+    return (isinstance(queue, dict) and queue.get("status") == "held"
+            and type(queue.get("revision")) is int and queue["revision"] > 0
+            and isinstance(queue.get("items"), list) and len(queue["items"]) == 1
+            and isinstance(queue["items"][0], dict)
+            and queue["items"][0].get("id") == "wsl-update-held-message"
+            and saved.get("queuedMessages") == queue)
 
 
 def completed(health, updates, stage):
@@ -236,7 +260,7 @@ def main(args):
     before = snapshot(host, stage)
     saved = before["session"]
     if not retained_baseline(saved, stage):
-        raise ValueError("The update case has no retained Stop and baseline queue-absence witness")
+        raise ValueError("The update case has no retained Stop and original waiting-message witness")
     write(args.output / "before.json", before)
     report = {"ok": False, "selection": "exact local original; no public discovery",
               "baselineVersion": stage["baselineVersion"], "version": stage["version"],

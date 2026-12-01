@@ -107,18 +107,16 @@ Costs of this coverage: a request that was cut after it was sent and before
 any answer arrived can be processed twice by a paid service. A name that does
 not resolve now ends after about eleven minutes, not after about half a minute
 (a reviewer measured 647 seconds against 31 seconds with a faked name
-failure); a wrong port or scheme at a custom address can cost the same. At
-`api.openai.com` a size check that cannot connect is tried for the same
-window: a proxy that refuses the connection, or a firewall that immediately
-refuses the connection, shows its error after about ten minutes, not after
-about 3 seconds.
+failure); a wrong port or scheme at a custom address can cost the same. An OpenAI `complete` call can still spend that window retrying its internal
+pre-dispatch size check. A standalone `request_budget` check does not: it uses
+only the provider’s finite counting retries, as described below.
 
 | Connection | Does the host retry? | Source behavior |
 | --- | --- | --- |
 | ChatGPT subscription | Yes | Metadata-only error response. A time-out is `LLMTimeoutError`; a transport error is `ProviderUnavailableError`. |
 | Anthropic | Yes: after an unavailable answer (HTTP 5xx or 529, or a Cloudflare challenge page with HTTP 403), or after the module's own request time limit, which is off by default. For a request without an image, also after a connection failure or the SDK's connect time-out before any response (measured). A connection failure of a request that holds an image is not sent again | Same allowed error fields. A connection failure that the HTTP transport reported for a step before any response is `NetworkError`; a time-out before any response is `LLMTimeoutError`. Every other SDK connection or time-out error stays the base class `LLMError` with `retryable=True`, which the host does not retry: after a response head or body data, with an untrusted certificate, a proxy error, an invalid URL, an HTTP/2 connection, or an image in the request. The module's own request time limit is apart from this rule: when it is set, it raises `LLMTimeoutError`, also after response headers. |
 | Gemini | With module revision `1dba4d5e` (this repository's locks do not hold this module; an installation takes it from the module's `main`). For a streamed request without images, which is the default for a turn's requests: after an unavailable answer before the first received chunk (HTTP 5xx, or a Cloudflare challenge page with HTTP 403; measured with local servers). For a request that does not stream: after an unavailable answer. In both paths: after the module's own request time limit, which is off by default. Host output guards still apply. Not after a lost connection: for a streamed request a Wi-Fi drop still ends the turn. Not after an unavailable answer that follows any received chunk, also a heartbeat; not for a streamed request with images | Same allowed error fields. Before the first chunk, and for a request without images, the streaming path uses the status mapping of the non-streaming path: an unavailable answer becomes `ProviderUnavailableError`. After any received chunk, and for a streamed request with images, SDK status errors keep their earlier class. No connection error is promoted: when streaming it stays the HTTP library's own error (aiohttp or HTTPX), which is not a kernel class; when not streaming it becomes base `LLMError(retryable=True)`, which the host does not retry. |
-| OpenAI API (`api.openai.com`) | Yes, with the locked module `59ac0592` and with no returned/billed response: after a lost connection or a time-out of the size check before generation starts (measured with local sockets and simulated waits: after a loss of 60 seconds the size check answers and one model request is sent); after a connection failure or the SDK's connect time-out of the model request before any response, as in the row below; after an unavailable answer (HTTP 5xx, or a Cloudflare challenge page with HTTP 403); or after the module's own request time limit, which is off by default. Not after a size check that fails when a model request of the same call was already sent | At this address the module asks the service for the size of each request first. With the locked module `59ac0592` a failure of that size check is `NetworkError` or `LLMTimeoutError` only when the HTTP transport itself reported the failure for a step before any response (also when the size check's own time limit ended that step); the section "A size check before generation" then applies. Its class name stays `TokenCountError` for released readers. A fault of a caller's hook (it raises or it hangs), an untrusted certificate, an invalid URL, an HTTP error answer to the size check and a malformed answer get no host recovery, as before. When the size check answers, the model request follows the row below. Allowed error fields when no billing evidence exists. Error responses with `usage`, `known_cost_usd` or `response_details` block host retry. |
+| OpenAI API (`api.openai.com`) | Yes, with the locked module `59ac0592` and with no returned/billed response: after a lost connection or a time-out of the size check inside `complete` before generation starts (measured with local sockets and simulated waits: after a loss of 60 seconds the size check answers and one model request is sent); after a connection failure or the SDK's connect time-out of the model request before any response, as in the row below; after an unavailable answer (HTTP 5xx, or a Cloudflare challenge page with HTTP 403); or after the module's own request time limit, which is off by default. Not after a size check that fails when a model request of the same call was already sent | At this address the module asks the service for the size of each request first. With the locked module `59ac0592` a failure of that size check is `NetworkError` or `LLMTimeoutError` only when the HTTP transport itself reported the failure for a step before any response (also when the size check's own time limit ended that step); the host may retry that `complete` call under the generation rules above. Standalone `request_budget` calls follow the separate counting boundary below. Its class name stays `TokenCountError` for released readers. A fault of a caller's hook (it raises or it hangs), an untrusted certificate, an invalid URL, an HTTP error answer to the size check and a malformed answer get no host recovery, as before. When the size check answers, the model request follows the row below. Allowed error fields when no billing evidence exists. Error responses with `usage`, `known_cost_usd` or `response_details` block host retry. |
 | OpenAI API with a custom base URL | Yes, with no returned/billed response: after an unavailable answer, or after the module's own request time limit, which is off by default. For a request without media and without the image generation tool, also after a connection failure or the SDK's connect time-out before any response (measured). A connection failure of a request with media or the image generation tool is not sent again | The size check of the standard address is not used. A connection failure that the HTTP transport reported for a step before any response is `NetworkError`; a time-out before any response is `LLMTimeoutError`. Every other `openai.APIConnectionError` or `openai.APITimeoutError` stays the base class `LLMError` with `retryable=True`, which the host does not retry: after a response head or body data, with an untrusted certificate, a proxy error, an invalid URL, an HTTP/2 connection, media in the request, or the image generation tool. The module's own request time limit is apart from this rule: when it is set, it raises `LLMTimeoutError`, also after response headers. The same extra fields block host retry. |
 | Azure OpenAI | By reading, not run: as OpenAI API with a custom base URL | Inherits the OpenAI completion/error path and does not use the standard address's size check. The same extra fields block host retry. |
 | GitHub Copilot | By reading, not run: after a recognized connection failure or time-out, including the module's own time limit (off by default). Not for every closed connection or HTTP 5xx; not for HTTP 429 | The error response's `error_type` and `error_message` are allowed diagnostic fields. Ordered type-name/message matching maps connection refused to `ProviderUnavailableError(retryable=True)` and time-outs to `LLMTimeoutError(retryable=True)`. A process exit maps to `NetworkError(retryable=True)`. A reset/broken pipe maps to `StreamError(retryable=True)`; an unmatched closed connection or HTTP 5xx falls back to `ProviderUnavailableError(retryable=False)`. An actual SDK `CAPIError` with no earlier match becomes `InvalidRequestError(retryable=False)`, even for HTTP 5xx. A session error loses its original exception type and matches by message. HTTP 429 maps to `RateLimitError(retryable=True)`, which the host does not retry. |
@@ -147,19 +145,16 @@ the goal. Physical Wi-Fi loss, sleep and paid inference need separate evidence.
 
 ## A size check before generation
 
-The optional `request_budget` call uses the same host recovery policy, waits,
-600-second window, status text, Stop cancellation and unchanged-request/runtime
-guards as `complete`. Recovery repeats only that size check. A successful check
-keeps the loop's measured path; it does not send an unmeasured generation.
+The optional `request_budget` call keeps the counting provider's own bounded
+retries and cancellation. The host does not repeat it through the generation
+recovery window: an oversized source must reach Context's smaller-request
+preparation without minutes of repeated size checks. Failure remains available
+to that caller; it does not authorize an unmeasured generation or replay a turn.
 
-The locked OpenAI module `59ac0592` reports count connection failures and
-time-outs as `NetworkError` or `LLMTimeoutError` when the HTTP transport itself
-reported the failure. They enter this policy before generation starts.
-HTTP count errors and malformed answers keep their existing
-count-only retries and terminal failure. If a count refresh fails after any
-generation attempt was sent, the module makes that count error non-retryable.
-Neither the module nor the host may replay generation to recover that count.
-The generation request's separate transport-evidence rules do not change.
+This replaces the earlier shared 600-second policy for size checks. The selected
+OpenAI provider retains its count-only retries and exact error. A count refresh
+after a generation attempt still cannot authorize replay of that generation.
+Generation recovery and its separate transport-evidence rules are unchanged.
 
 ## A changed fitted request before transport
 
@@ -241,6 +236,28 @@ from successful requests that discarded incompatible reasoning.
 
 ## A deliberate model change in an existing conversation
 
+The ordinary measured, after-turn Context policy owns continuation across model
+changes. A saved checkpoint for another model stays inactive; it does not make
+rebuilding or counting the entire archive a prerequisite for answering. Context
+selects complete bounded exchanges from the preserved originals and measures the
+actual target request. When exchanges are omitted, the agent receives explicit
+incomplete-history guidance and must inspect saved history before relying on
+missing evidence or repeating an action. An estimate chooses what to measure;
+only the exact request's measured fit permits dispatch.
+
+Ordinary Send does not rearm an earlier failed or uncertain recovery, spend its
+remaining allowance, or activate its candidate. Its journal remains unchanged.
+A fresh explicit recovery command or the existing one-Send recovery allowance
+still uses the recovery protocol below. An uncertain installation still prevents
+restoring or replacing its candidate; it does not erase canonical history.
+
+Normal later Context maintenance may save a complete checkpoint for the current
+model through the existing writer. The target export must validate against the
+current originals, model and configuration, and the retained source file must
+still match. Until then the old checkpoint stays intact. No historical recovery
+is relabeled successful, and reopening the chat uses the newly saved target
+checkpoint without repeating the old transition.
+
 The picker records only the final saved intent. Browsing a conversation's models
 uses the local catalog. Explicit Refresh can query that connection's model list.
 Neither browsing nor changing a choice admits a turn or prepares history.
@@ -249,7 +266,7 @@ before a change takes effect. The hint uses completed foreground usage, cached
 or mounted provider capabilities and, when available, a verified native-only
 history size. Saving requires no extra confirmation. Hints grant no authority.
 
-On a genuinely admitted foreground turn the same preparation path applies to
+On a genuinely admitted foreground turn the same ordinary fitting path applies to
 an already active or newly started worker. Opening the chat, steering and
 automatic job or scheduled continuation do not create a fresh recovery grant.
 Saving and resubmitting an edited human message also admits a new foreground
@@ -259,8 +276,8 @@ worker binds that human edit to its original operation, selection revision and
 Stop boundary; the actual delivered generation must still match. Merely opening
 an editor, changing history through another control, or observing an interrupted
 edit grants no transition and never resubmits the earlier input.
-Identity includes the mounted connection, model and applicable options. The
-target provider can locally qualify a complete native checkpoint for reuse.
+Identity includes the mounted connection, model and applicable options. During
+explicit recovery the target provider can locally qualify a complete native checkpoint for reuse.
 The standalone OpenAI Responses window stays intact across qualified Astra
 and Sol switches; the direct Anthropic adapter preserves the signed block
 across qualified Claude switches. The source boundary, scope and target fit
@@ -290,9 +307,9 @@ only then may the writer bind it to the target for later continuation.
 Partial notes, opaque provider state and present but invalid or mismatched
 origin proofs retain their existing recovery paths.
 
-When native reuse is unavailable, Managed Context uses original messages that
+When native reuse is unavailable, ordinary Context uses original messages that
 fit, or a validated readable checkpoint and its recent suffix that fit. If
-summarization is needed, it budgets for the target's instructions, tools, output
+explicit recovery requests summarization, it budgets for the target's instructions, tools, output
 and intact recent exchanges. The resulting ordinary history summary identifies
 older context; original messages remain available. An opaque vendor carrier
 never substitutes for readable history on a different provider. A legacy
@@ -301,7 +318,8 @@ a native method. The existing call allowance bounds work when a very large
 prefix needs more than one request. Target preparation never falls back to a
 different model or a larger cost tier.
 
-The existing recovery journal binds the source checkpoint, canonical prefix,
+For explicit recovery and hosts using foreground reconstruction, the existing
+recovery journal binds the source checkpoint, canonical prefix,
 selection revision, target options, execution input and Stop/configuration
 boundaries. Target work is detached from the accepted source state. Native and
 supported portable compaction share the configured `summary_max_calls` allowance
