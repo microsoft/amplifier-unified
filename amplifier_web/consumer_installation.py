@@ -21,7 +21,7 @@ import sys
 
 from filelock import FileLock
 
-from .consumer_bundles import _object, stage_archive
+from .consumer_bundles import _object
 from .consumer_runtime import load_runtime
 
 RECORD = "consumer-installation.json"
@@ -186,7 +186,7 @@ def _verify_previous_payload(folder, repair):
 async def prepare_repair(archive, root, operation, *, delivery, revision, version, target, run=None):
     """Qualify new program bytes independently; preserve the existing data owner."""
     from . import consumer_adoption as adoption, deployment_service as services, installation_health
-    from .consumer_updates import qualify_runtime, validate_delivery
+    from .consumer_updates import qualify_runtime, stage_payload, validate_delivery
     from .consumer_network import existing_network
     from .app_updates import version_tuple
     root = _root(root)
@@ -215,8 +215,7 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
     folder.mkdir(mode=0o700, exist_ok=True)
     _directory_identity(folder)
     delivery = validate_delivery(delivery, version=version, target=target)
-    stage_archive(archive, folder / "payload", expected_archive_sha256=delivery["sha256"],
-                  expected_sha256=delivery["manifestSha256"], target=target)
+    stage_payload(archive, folder / "payload", delivery)
     runtime = load_runtime(folder / "payload", expected_sha256=delivery["manifestSha256"])
     if any(runtime.manifest[key] != expected for key, expected in
            (("source", revision), ("version", version), ("target", target))):
@@ -532,7 +531,7 @@ async def prepare(archive, destination, *, delivery, revision, version, target, 
     A different delivery uses the app updater. Failures retain the setup record
     and owned files for recovery. This operation starts no host or model call.
     """
-    from .consumer_updates import qualify_runtime, validate_delivery
+    from .consumer_updates import qualify_runtime, stage_payload, validate_delivery
     from .consumer_network import prepare_consumer_network
     from .application_generations import bootstrap_identity
     if os.name == "nt" or sys.platform not in {"darwin", "linux"}:
@@ -566,8 +565,7 @@ async def prepare(archive, destination, *, delivery, revision, version, target, 
                 raise ValueError("Existing installation setup is prepared; inspect or activate that result.")
         payload = root / "bootstrap"
         if not payload.exists():
-            stage_archive(archive, payload, expected_archive_sha256=delivery["sha256"],
-                          expected_sha256=delivery["manifestSha256"], target=target)
+            stage_payload(archive, payload, delivery)
         runtime = load_runtime(payload, expected_sha256=delivery["manifestSha256"])
         if any(runtime.manifest[key] != expected for key, expected in
                (("source", revision), ("version", version), ("target", target))):

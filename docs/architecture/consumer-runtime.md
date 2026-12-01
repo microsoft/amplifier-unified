@@ -57,6 +57,47 @@ requires the exact retained bootstrap and newly built payload, with observed
 service health, served assets, worker behavior and preserved installation identity.
 Native acceptance remains attached to the exact produced payload.
 
+## One application and reusable platform runtimes
+
+The online installer and updater may select an immutable composition recipe:
+`schemaVersion: 1`, `kind: "amplifier-release"`, application `version` and
+`revision`, `target`, positive per-target `sequence`, and `application`, `runtime`
+and `manifest` assets. Each asset has its exact official GitHub release URL,
+SHA-256 and byte size. The sequence distinguishes a newly qualified runtime for
+the same app version. Selection and promotion belong to the release-channel
+owner; a recipe or checksum alone grants no publication or installation authority.
+
+`scripts/package_consumer_composition.py application` makes the common application
+ZIP once from the original universal wheel. All platforms use those exact bytes.
+Its installed metadata retains the captured wheel identity and source stamp.
+The existing module launchers remain the entry points; generated wheel console
+shims are not another application distribution. Native code belongs to the
+platform runtime and cannot enter this pure application archive.
+
+The `runtime` command splits an already verified native payload after signing.
+It removes the app's own installed files and retains private Python, dependencies,
+source snapshots, licenses and native signatures unchanged. Its closure binds
+Python/support inputs, selected packages and sources, optional features, native
+inputs and the app's dependency declarations. A different declaration requires
+another qualified runtime. A retained dependency that refers back to the app
+additionally binds the original app version. Custom source choices keep their
+existing separate preparation owner.
+
+The `manifest` command selects a complete inventory from that app and an exact
+runtime closure. `compose` checks all selected artifacts, refuses overlapping
+paths, and creates the existing single payload layout. There is no import overlay,
+dependency resolver or running service. The normal full inventory, source graph,
+worker qualification, safe activation and rollback checks still follow. Native
+files are never rewritten by composition; their original signing evidence remains
+required. Common app changes can reuse a matching runtime without another native
+materialization or signing run.
+
+The durable delivery is `{kind: "composed", recipe, target, manifestSha256}`;
+`manifestSha256` is the recipe's complete manifest hash, never a fabricated ZIP
+hash. `consumer_updates.stage_payload` consumes the downloaded `application.zip`,
+`runtime.zip` and `manifest.json` and feeds ordinary preparation and repair.
+Historical complete-ZIP receipts retain their original reader and meaning.
+
 Windows Setup consumes the same canonical complete ZIP and manifest. Its packaged
 path expands the selected interpreter, host and Work sources without a package
 registry resolver. The existing private uv/Git helpers, service owner, shortcuts,
