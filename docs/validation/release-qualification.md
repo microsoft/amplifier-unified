@@ -211,6 +211,16 @@ settings were preserved. The response transport timed out, so the original saved
 completion was inspected without resubmitting the input. Managed-device update
 and Mac migration acceptance remained separate.
 
+On a real Apple-silicon Mac, the [0.138.9 Setup](https://github.com/microsoft/amplifier-client-macos/actions/runs/46575463693)
+recovered a partially completed script installation: **37.9s** from Update to
+ready, then **17.5s** for one new real-model reply in the retained chat. Fresh
+preflight through cleanup took **6m36s**, including **2m19s** between the pre-model
+preservation check and model start for credential coordination. These actual-host
+timings are separate from application publication, smoke, native packaging and
+signing. Next, arrange temporary credential delivery as soon as the verified
+installation preflight is ready, keeping its private lifetime and cleanup bounded.
+That improvement has not yet been measured.
+
 The first [parallel Fast run](https://github.com/microsoft/amplifier-unified/actions/runs/46541456157)
 took **2m24s (144 seconds)** from workflow creation to required-check completion,
 including queues, versus **3m45s (225 seconds)** for the
