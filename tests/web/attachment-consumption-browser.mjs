@@ -485,7 +485,8 @@ async function responseFirst(page,owner){
    'Accepted receipt retains attachment protection until consumption state arrives');
   // Queue a normal second send while the first receipt awaits its state frame.
   // Its optimistic outbox must already exclude the first consumed upload.
-  await composer.fill('Adjacent cycle');await page.getByRole('button',{name:'Send message',exact:true}).click();
+  // The held state frame leaves this browser's chat working: the primary action is Send now.
+  await composer.fill('Adjacent cycle');await page.getByRole('button',{name:'Send now',exact:true}).click();
   const next=await page.evaluate(()=>JSON.parse(sessionStorage.getItem('amplifier.messageOutbox.v1')||'[]').find(row=>row.text==='Adjacent cycle'));
   assert.ok(next);assert.deepEqual(next.attachmentIds,[],'Adjacent send never reuses the first attachment');
   assert.ok((await state(page)).revision<receipt.stateRevision,'Adjacent send was checked before consumption state');
