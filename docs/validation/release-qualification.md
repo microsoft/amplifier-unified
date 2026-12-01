@@ -133,6 +133,16 @@ and [package smoke 46537357575](https://github.com/microsoft/amplifier-unified/a
 Windows qualification and Mac fresh-setup checks proceeded independently;
 neither was reported as passed by the application smoke.
 
+The [0.138.5 Fast run](https://github.com/microsoft/amplifier-unified/actions/runs/46536271653)
+took **220 seconds** serially: release/handoff tests took 82 seconds, access tests
+25 seconds, frontend dependencies 10 seconds, frontend tests 58 seconds and the
+build 17 seconds. Running Python and frontend checks on separate runners is
+estimated to reduce this required-check path to **135–150 seconds**, including
+the aggregate job's setup. This is an **estimate**, not a measured improvement or
+a five-minute release result. Record the first parallel run's original ID, each
+job's queue/setup/execution time and the aggregate completion before reporting
+the saving; do not subtract overlapping job durations from total release time.
+
 ## Version choice and release notes
 
 The release owner chooses the version from the combined changes since the last
@@ -598,7 +608,12 @@ It does not qualify live accounts, provider transport, real host desktop input,
 browser consent or all desktop platforms. Do not substitute this suite for those
 boundaries when a change affects them.
 
-GitHub's required **Fast release checks** runs on every PR. Only the existing
+GitHub's required **Fast release checks** runs on every PR. Its **Python release
+checks** and **Frontend release checks** jobs run concurrently in separate
+checkouts on the same CI image. The required aggregate runs after both and fails
+unless both succeeded, including when a dependency was skipped or cancelled.
+The Python job keeps the release/handoff and access checks; the frontend job
+keeps both unit suites, a fresh build and committed-asset verification. Only the existing
 release-only comparison can select the small identity/notes and asset/build smoke:
 it must prove all three application versions agree and no dependency, build
 metadata or executable source changed. It then avoids repeating unchanged
@@ -782,7 +797,10 @@ artifact archive digest are independently checked; the qualifying workflow and
 proof helper and release-only classifier must match the release checkout. A green
 check name or a JSON claim
 of success alone is insufficient. The proof is emitted only after tests, build
-and committed-assets verification, then retained seven days. It records `full` or
+and committed-assets verification in the frontend job, then retained seven days.
+Reuse also requires the Python job and required aggregate to have succeeded in
+that exact attempt; an uploaded frontend proof cannot qualify a failed or still
+running workflow. It records `full` or
 `release-smoke` explicitly; publisher reuse preserves that scope and never claims
 full units ran for a version-only preparation.
 

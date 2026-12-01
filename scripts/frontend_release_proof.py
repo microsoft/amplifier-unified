@@ -29,6 +29,8 @@ QUALIFIERS = (WORKFLOW, 'scripts/frontend_release_proof.py', 'scripts/integratio
 ARTIFACT = 'frontend-proof-'
 STEPS = ('Install frontend dependencies', 'Test frontend', 'Build frontend',
          'Verify committed frontend assets', 'Record frontend proof', 'Upload frontend proof')
+FRONTEND_JOB = 'Frontend release checks'
+JOBS = (FRONTEND_JOB, 'Python release checks', 'Fast release checks')
 REJECTIONS = {
     'Proof inputs or provenance changed': 'proof_identity',
     'Qualifying workflow/helper differs from trusted release inputs': 'qualifying_source',
@@ -36,7 +38,7 @@ REJECTIONS = {
     'Not a trusted successful repository PR run': 'run_identity',
     'Workflow run is not associated with the merged PR': 'pr_association',
     'Tested PR merge tree is not the release tree': 'tested_merge',
-    'Missing exact successful frontend job attempt': 'job_attempt',
+    'Missing exact successful verification job attempt': 'job_attempt',
     'Frontend proof steps did not all succeed': 'job_steps',
 }
 
@@ -199,12 +201,18 @@ def verify(proof, *, inputs, run, pr, jobs, commit, qualifiers, repository,
     if (commit.get('sha') != proof.get('tested') or commit.get('tree', {}).get('sha') != inputs['tree']
             or parents != [proof.get('base'), pr['head']['sha']]):
         raise ValueError('Tested PR merge tree is not the release tree')
-    matching = [job for job in jobs if job.get('name') == 'Fast release checks'
-                and job.get('run_id') == run['id'] and job.get('run_attempt') == run['run_attempt']
-                and job.get('conclusion') == 'success']
-    if len(matching) != 1:
-        raise ValueError('Missing exact successful frontend job attempt')
-    completed = {step['name'] for step in matching[0].get('steps', [])
+    # Frontend and Python run in separate checkouts. Only the exact successful
+    # attempt of both jobs and their required aggregate can qualify this proof.
+    verified = {}
+    for name in JOBS:
+        matching = [job for job in jobs if job.get('name') == name]
+        if (len(matching) != 1 or matching[0].get('run_id') != run['id']
+                or matching[0].get('run_attempt') != run['run_attempt']
+                or matching[0].get('status') != 'completed'
+                or matching[0].get('conclusion') != 'success'):
+            raise ValueError('Missing exact successful verification job attempt')
+        verified[name] = matching[0]
+    completed = {step['name'] for step in verified[FRONTEND_JOB].get('steps', [])
                  if step.get('status') == 'completed' and step.get('conclusion') == 'success'}
     if not set(STEPS) <= completed:
         raise ValueError('Frontend proof steps did not all succeed')

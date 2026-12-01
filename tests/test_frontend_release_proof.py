@@ -33,8 +33,10 @@ def facts():
     pr = {'number': 15, 'merged_at': '2026-10-14T00:00:00Z', 'merge_commit_sha': selected,
           'head': {'sha': head, 'repo': {'full_name': repository}},
           'base': {'sha': base, 'ref': 'main', 'repo': {'full_name': repository}}}
-    jobs = [{'name': 'Fast release checks', 'run_id': 101, 'run_attempt': 2, 'conclusion': 'success',
-             'steps': [{'name': name, 'status': 'completed', 'conclusion': 'success'} for name in module.STEPS]}]
+    jobs = [{'name': name, 'run_id': 101, 'run_attempt': 2, 'status': 'completed', 'conclusion': 'success',
+             'steps': ([{'name': step, 'status': 'completed', 'conclusion': 'success'} for step in module.STEPS]
+                       if name == 'Frontend release checks' else [])}
+            for name in ('Frontend release checks', 'Python release checks', 'Fast release checks')]
     commit = {'sha': tested, 'tree': {'sha': inputs['tree']}, 'parents': [{'sha': base}, {'sha': head}]}
     return dict(proof=proof, inputs=inputs, run=run, pr=pr, jobs=jobs, commit=commit,
                 qualifiers=qualifiers.copy(), repository=repository)
@@ -42,6 +44,36 @@ def facts():
 
 def test_success_requires_exact_external_facts(facts):
     module.verify(**facts)
+
+
+@pytest.mark.parametrize('name', ['Frontend release checks', 'Python release checks', 'Fast release checks'])
+@pytest.mark.parametrize('change', ['missing', 'duplicate', 'attempt', 'run', 'running',
+                                   'failure', 'cancelled', 'skipped', 'unknown'])
+def test_each_parallel_job_requires_one_exact_successful_attempt(facts, name, change):
+    job = next(job for job in facts['jobs'] if job['name'] == name)
+    if change == 'missing': facts['jobs'].remove(job)
+    elif change == 'duplicate': facts['jobs'].append(copy.deepcopy(job))
+    elif change == 'attempt': job['run_attempt'] -= 1
+    elif change == 'run': job['run_id'] += 1
+    elif change == 'running': job['status'] = 'in_progress'
+    else: job['conclusion'] = None if change == 'unknown' else change
+    with pytest.raises(ValueError, match='verification job attempt'):
+        module.verify(**facts)
+
+
+def test_aggregate_steps_cannot_substitute_for_frontend_execution(facts):
+    frontend, _, aggregate = facts['jobs']
+    aggregate['steps'], frontend['steps'] = frontend['steps'], []
+    with pytest.raises(ValueError, match='steps did not all succeed'):
+        module.verify(**facts)
+
+
+def test_old_single_job_does_not_qualify_the_parallel_workflow(facts):
+    frontend = facts['jobs'][0]
+    frontend['name'] = 'Fast release checks'
+    facts['jobs'] = [frontend]
+    with pytest.raises(ValueError, match='verification job attempt'):
+        module.verify(**facts)
 
 
 @pytest.mark.parametrize('change', [
@@ -305,7 +337,7 @@ def test_lookup_network_budget_is_shared_between_requests(monkeypatch):
 def test_workflows_keep_full_fallback_and_fresh_package_runtime():
     load = lambda name: yaml.load((ROOT / '.github/workflows' / name).read_text(), Loader=yaml.BaseLoader)
     fast, release = load('work-workflows.yml'), load('release.yml')
-    steps = fast['jobs']['integration']['steps']
+    steps = fast['jobs']['frontend']['steps']
     names = [s.get('name') for s in steps]
     assert [name for name in names if name in module.STEPS] == list(module.STEPS)
     frontend = release['jobs']['prepare']['steps']
@@ -331,7 +363,8 @@ def test_workflows_keep_full_fallback_and_fresh_package_runtime():
 def test_workflow_retains_successful_build_before_committed_asset_failure():
     workflow = yaml.load((ROOT / '.github/workflows/work-workflows.yml').read_text(), Loader=yaml.BaseLoader)
     assert workflow['permissions'] == {'contents': 'read'}
-    job = workflow['jobs']['integration']
+    job = workflow['jobs']['frontend']
+    assert job['name'] == module.FRONTEND_JOB
     assert job['runs-on'] == 'ubuntu-latest' and job['timeout-minutes'] == '30'
     steps = job['steps']
     source = next(step for step in steps if step.get('id') == 'build-source')
@@ -399,7 +432,7 @@ def test_lookup_preserves_smoke_scope_without_claiming_full_tests(lookup):
 
 def test_fast_scope_selection_and_single_full_nightly_owner():
     load = lambda name: yaml.load((ROOT / '.github/workflows' / name).read_text(), Loader=yaml.BaseLoader)
-    fast = load('work-workflows.yml')['jobs']['integration']['steps']
+    fast = load('work-workflows.yml')['jobs']['frontend']['steps']
     checkout = next(step for step in fast if step.get('uses', '').startswith('actions/checkout@'))
     assert checkout['with']['fetch-depth'] == '2'
     test = next(step for step in fast if step.get('name') == 'Test frontend')

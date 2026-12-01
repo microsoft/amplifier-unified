@@ -3,7 +3,9 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import zipfile
 
@@ -628,14 +630,45 @@ def test_fast_required_check_runs_on_every_pr_without_exhaustive_suites():
     assert workflow['on']['pull_request'] == ''
     job = workflow['jobs']['integration']
     assert job['name'] == 'Fast release checks'
-    commands = '\n'.join(step.get('run', '') for step in job['steps'])
+    assert job['needs'] == ['python', 'frontend']
+    assert job['if'] == '${{ always() }}'
+    assert 'continue-on-error' not in job
+    python, frontend = (workflow['jobs'][name] for name in ('python', 'frontend'))
+    assert python['name'] == 'Python release checks'
+    assert frontend['name'] == 'Frontend release checks'
+    for owner in (python, frontend):
+        assert 'if' not in owner and 'needs' not in owner and 'continue-on-error' not in owner
+        assert all('continue-on-error' not in step for step in owner['steps'])
+    python_commands = '\n'.join(step.get('run', '') for step in python['steps'])
+    frontend_commands = '\n'.join(step.get('run', '') for step in frontend['steps'])
     for name in ('test_post_release_checks.py', 'test_browser_check_runner.py',
                  'test_active_client_diagnostics.py'):
-        assert name in commands
-    assert 'scripts/integration_checks.py frontend-test' in commands
-    assets = next(step for step in job['steps'] if step.get('name') == 'Verify committed frontend assets')
+        assert name in python_commands
+    assert 'scripts/integration_checks.py frontend-test' in frontend_commands
+    assets = next(step for step in frontend['steps'] if step.get('name') == 'Verify committed frontend assets')
     assert 'git diff --exit-code' in assets['run'] and 'if' not in assets
+    commands = python_commands + '\n' + frontend_commands
     assert 'playwright' not in commands and 'node tests/' not in commands
+
+
+@pytest.mark.parametrize('python_result', ['success', 'failure', 'cancelled', 'skipped', ''])
+@pytest.mark.parametrize('frontend_result', ['success', 'failure', 'cancelled', 'skipped', ''])
+def test_fast_aggregate_succeeds_only_when_both_jobs_succeed(python_result, frontend_result):
+    workflow = yaml.load((ROOT / '.github/workflows/work-workflows.yml').read_text(), Loader=yaml.BaseLoader)
+    step, = workflow['jobs']['integration']['steps']
+    assert step['name'] == 'Require both verification jobs'
+    assert step['shell'] == 'bash'
+    assert step['env'] == {'PYTHON_RESULT': '${{ needs.python.result }}',
+                           'FRONTEND_RESULT': '${{ needs.frontend.result }}'}
+    assert 'if' not in step and 'continue-on-error' not in step
+    # Use the explicit Bash runner's error handling, including failure of the
+    # first dependency while the second one succeeds.
+    result = subprocess.run(
+        ['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', step['run']],
+        env={**os.environ, 'PYTHON_RESULT': python_result, 'FRONTEND_RESULT': frontend_result},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert (result.returncode == 0) == (python_result == frontend_result == 'success')
 
 
 def test_nightly_freezes_latest_published_release_and_verifies_its_publisher(publication, monkeypatch):

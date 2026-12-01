@@ -5,8 +5,8 @@ on:
 permissions:
   contents: read
 jobs:
-  integration:
-    name: Fast release checks
+  python:
+    name: Python release checks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -52,6 +52,32 @@ jobs:
           python scripts/release.py plan
           uv run --no-sync pytest -q tests/test_release_notes.py::test_packaged_history_has_current_release_and_retains_initial_changes
       # Full Python and browser coverage runs nightly or by explicit investigation.
+  frontend:
+    name: Frontend release checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+      - name: Record the checked-out build source
+        id: build-source
+        run: |
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse HEAD^{tree})" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            tests/web/package-lock.json
+            components/web-client.source.json
+      - name: Prepare selected client source for host checks
+        run: |
+          python scripts/web_client_build.py prepare
       - name: Install frontend dependencies
         run: |
           npm ci --prefix .build/web-client
@@ -91,3 +117,18 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       # Full frontend/browser coverage also runs in the existing nightly/manual owner.
+  integration:
+    name: Fast release checks
+    needs: [python, frontend]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require both verification jobs
+        env:
+          PYTHON_RESULT: ${{ needs.python.result }}
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+        shell: bash
+        run: |
+          test "$PYTHON_RESULT" = success
+          test "$FRONTEND_RESULT" = success

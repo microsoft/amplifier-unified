@@ -158,7 +158,7 @@ def test_bundle_capture_does_not_overwrite_previous_output(source, tmp_path):
 
 def test_workflow_retains_build_before_parity_without_weakening_proof():
     workflow = yaml.load((ROOT / '.github/workflows/work-workflows.yml').read_text(), Loader=yaml.BaseLoader)
-    steps = workflow['jobs']['integration']['steps']
+    steps = workflow['jobs']['frontend']['steps']
     names = [step.get('name') for step in steps]
     build = next(step for step in steps if step.get('name') == 'Build frontend')
     assert build['id'] == 'frontend-build'
