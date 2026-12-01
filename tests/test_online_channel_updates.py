@@ -50,6 +50,7 @@ async def test_channel_keeps_update_visible_until_launcher_is_ready(monkeypatch)
     monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=False))
     value = await app_updates.check()
     assert value['status'] == 'update' and value['canInstall'] is False
+    assert value['waitingForSettlement'] is True
     assert value['consumerBundle']['recipe'] == chosen
     assert value['detail'] == app_updates.COMPOSED_BOOTSTRAP_WAIT
 

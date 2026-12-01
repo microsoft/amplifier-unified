@@ -277,6 +277,7 @@ async def check(*, channel=None):
                 base['releaseNotesWarning'] = 'Release notes could not be loaded. Installed history is still available.'
         return {**base, 'status': 'update' if available else 'current',
                 'canInstall': base['canInstall'] and launcher_ready,
+                'waitingForSettlement': not launcher_ready,
                 'latest': 'v' + recipe['version'], 'revision': recipe['revision'],
                 'consumerBundle': release_channels.delivery(selected),
                 'releaseRecipe': selected['artifact'], 'releaseSequence': recipe['sequence'],
@@ -364,6 +365,8 @@ async def _stage(manager, *, selected=None, extras):
               'latest':selected['hostApp']['version'],'featureSelection':selected}
              if selected else manager.service.state['updates'].get('application',{}))
     if release.get('canInstall') is False:
+        if release.get('waitingForSettlement'):
+            raise ValueError(COMPOSED_BOOTSTRAP_WAIT)
         raise ValueError('This development preview is managed by its owner. Update its checkout and restart it to install a new app version.')
     if release.get('status')!='update':raise ValueError('Check for an application release first')
     _require_channel(manager, release)
