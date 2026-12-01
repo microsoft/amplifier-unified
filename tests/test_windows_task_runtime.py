@@ -139,6 +139,183 @@ def test_process_failure_names_exact_native_call_without_exposing_error_text(mon
     assert kernel.CloseHandle.call_count == (0 if operation == "OpenProcess" else 1)
 
 
+@pytest.fixture
+def process_kernel(monkeypatch):
+    from unittest.mock import Mock
+    state = SimpleNamespace(error=0, waits=[258], failed=None, identity_error=31)
+
+    def times(handle, created, *rest):
+        assert handle == 91
+        if state.failed == "GetProcessTimes":
+            state.error = state.identity_error
+            return 0
+        created._obj.dwHighDateTime, created._obj.dwLowDateTime = 3, 17
+        return 1
+
+    def image(handle, flags, buffer, size):
+        assert handle == 91 and flags == 0
+        if state.failed == "QueryFullProcessImageNameW":
+            state.error = state.identity_error
+            return 0
+        buffer.value = r"C:\Private\python.exe"
+        return 1
+
+    def wait(handle, timeout):
+        assert handle == 91 and timeout == 0
+        state.error = 6
+        return state.waits.pop(0) if len(state.waits) > 1 else state.waits[0]
+
+    def winerror(code):
+        error = PermissionError(13, "synthetic native failure")
+        error.winerror = code
+        return error
+
+    kernel = SimpleNamespace(OpenProcess=Mock(return_value=91), GetProcessTimes=Mock(side_effect=times),
+        QueryFullProcessImageNameW=Mock(side_effect=image), WaitForSingleObject=Mock(side_effect=wait),
+        CloseHandle=Mock(return_value=1))
+    monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(runtime.C, "WinDLL", lambda *args, **kwargs: kernel, raising=False)
+    monkeypatch.setattr(runtime.C, "get_last_error", lambda: state.error, raising=False)
+    monkeypatch.setattr(runtime.C, "WinError", winerror, raising=False)
+    return kernel, state
+
+
+def test_synchronized_process_observes_exit_before_identity(process_kernel):
+    kernel, state = process_kernel
+    state.waits = [0]
+    with runtime.process(20) as actual:
+        assert actual is None
+    kernel.OpenProcess.assert_called_once_with(0x1000 | 0x100000, False, 20)
+    kernel.WaitForSingleObject.assert_called_once_with(91, 0)
+    kernel.GetProcessTimes.assert_not_called()
+    kernel.QueryFullProcessImageNameW.assert_not_called()
+    kernel.CloseHandle.assert_called_once_with(91)
+
+
+@pytest.mark.parametrize("operation", ["GetProcessTimes", "QueryFullProcessImageNameW"])
+@pytest.mark.parametrize("code", [31, 5])
+@pytest.mark.parametrize("terminal", [True, False])
+def test_synchronized_process_metadata_failure_needs_same_handle_exit(process_kernel, operation, code, terminal):
+    kernel, state = process_kernel
+    state.failed, state.identity_error = operation, code
+    state.waits = [258, 0 if terminal else 258]
+    if terminal:
+        with runtime.process(20) as actual:
+            assert actual is None
+    else:
+        with pytest.raises(PermissionError) as raised:
+            with runtime.process(20):
+                pytest.fail("A live identity refusal must not become absence")
+        assert raised.value.native_operation == operation and raised.value.winerror == code
+    assert kernel.WaitForSingleObject.call_count == 2
+    assert all(call.args == (91, 0) for call in kernel.WaitForSingleObject.call_args_list)
+    kernel.OpenProcess.assert_called_once_with(0x1000 | 0x100000, False, 20)
+    kernel.CloseHandle.assert_called_once_with(91)
+
+
+@pytest.mark.parametrize("wait_result", [0xFFFFFFFF, 17])
+def test_synchronized_process_metadata_error_survives_failed_exit_check(process_kernel, wait_result):
+    kernel, state = process_kernel
+    state.failed, state.waits = "QueryFullProcessImageNameW", [258, wait_result]
+    with pytest.raises(PermissionError) as raised:
+        with runtime.process(20):
+            pytest.fail("An unconfirmed wait must not yield an identity or absence")
+    assert raised.value.native_operation == "QueryFullProcessImageNameW" and raised.value.winerror == 31
+    assert raised.value.__cause__.native_operation == "WaitForSingleObject"
+    assert raised.value.__cause__.winerror == 6
+    kernel.CloseHandle.assert_called_once_with(91)
+
+
+@pytest.mark.parametrize("operation", ["GetProcessTimes", "QueryFullProcessImageNameW"])
+@pytest.mark.parametrize("code", [31, 5])
+def test_query_only_process_cannot_infer_exit_from_metadata_failure(process_kernel, operation, code):
+    kernel, state = process_kernel
+    state.failed, state.identity_error, state.waits = operation, code, [0]
+    with pytest.raises(PermissionError) as raised:
+        with runtime.process(20, query_only=True):
+            pytest.fail("Query-only handles have no exit proof")
+    assert raised.value.native_operation == operation and raised.value.winerror == code
+    kernel.OpenProcess.assert_called_once_with(0x1000, False, 20)
+    kernel.WaitForSingleObject.assert_not_called()
+    kernel.CloseHandle.assert_called_once_with(91)
+
+
+@pytest.mark.parametrize("query_only", [True, False])
+def test_live_process_identity_and_caller_error_remain_exact(process_kernel, query_only):
+    kernel, state = process_kernel
+    original = OSError("caller failed after identity was read")
+    with pytest.raises(OSError) as raised:
+        with runtime.process(20, query_only=query_only) as actual:
+            assert actual["pid"] == 20 and actual["created"] == str((3 << 32) | 17)
+            assert actual["image"] == r"C:\Private\python.exe"
+            if query_only:
+                assert "exited" not in actual
+            else:
+                assert actual["exited"]() is False
+            raise original
+    assert raised.value is original
+    assert kernel.WaitForSingleObject.call_count == (0 if query_only else 2)
+    kernel.CloseHandle.assert_called_once_with(91)
+
+
+def test_synchronized_process_failed_initial_wait_keeps_handle_unknown(process_kernel):
+    kernel, state = process_kernel
+    state.waits = [0xFFFFFFFF]
+    with pytest.raises(PermissionError) as raised:
+        with runtime.process(20):
+            pytest.fail("A failed native wait is not process absence")
+    assert raised.value.native_operation == "WaitForSingleObject"
+    kernel.GetProcessTimes.assert_not_called()
+    kernel.QueryFullProcessImageNameW.assert_not_called()
+    kernel.CloseHandle.assert_called_once_with(91)
+
+
+def test_synchronized_process_open_denial_never_retries_with_weaker_rights(process_kernel):
+    kernel, state = process_kernel
+    kernel.OpenProcess.return_value, state.error = 0, 5
+    with pytest.raises(PermissionError) as raised:
+        with runtime.process(20):
+            pytest.fail("No handle means no exit proof")
+    assert raised.value.native_operation == "OpenProcess" and raised.value.winerror == 5
+    kernel.OpenProcess.assert_called_once_with(0x1000 | 0x100000, False, 20)
+    kernel.WaitForSingleObject.assert_not_called()
+    kernel.CloseHandle.assert_not_called()
+
+
+def test_terminal_process_close_failure_is_not_silently_discarded(process_kernel):
+    kernel, state = process_kernel
+    state.waits, kernel.CloseHandle.return_value = [0], 0
+    with pytest.raises(PermissionError) as raised:
+        with runtime.process(20) as actual:
+            assert actual is None
+    assert raised.value.native_operation == "CloseHandle"
+    kernel.CloseHandle.assert_called_once_with(91)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires a real retained Windows process handle")
+def test_native_exited_child_remains_observable_while_its_handle_is_retained():
+    # The original handle keeps the process object/PID alive after normal exit.
+    # An exited object need not retain readable image metadata; no error number
+    # substitutes for the synchronized native handle's terminal signal.
+    child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", "import sys; sys.stdin.buffer.read(1)"],
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        with runtime.process(child.pid) as original:
+            assert original is not None and original["pid"] == child.pid and not original["exited"]()
+            child.stdin.write(b"x")
+            child.stdin.flush()
+            child.stdin.close()
+            assert child.wait(timeout=15) == 0 and original["exited"]()
+            with runtime.process(child.pid) as current:
+                assert current is None
+    finally:
+        if child.poll() is None:
+            child.kill()  # Only this test's exact owned child; never an installed host.
+            child.wait(timeout=10)
+        child.stdin.close()
+
+
 @pytest.mark.parametrize("changes", [
     {"schema": True}, {"pid": True}, {"pid": -1}, {"pid": 2**32},
     {"created": 134000000000000001}, {"created": "0"}, {"created": str(2**64)},
