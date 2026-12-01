@@ -568,6 +568,8 @@ def listed_step(tmp_path, body, windows, *, local_config=True):
              ('FILES = ["tests/test_one.py"]', "CASES = []"))
     for pattern, replacement in ((r'FILES = """.*?"""\.split\(\)', given[0]),
                                  (r"CASES = \[[^\]]*\]", given[1]),
+                                 # Replace appended selections too: this repository has only test_one.py.
+                                 (r'CASES\.extend\("tests/test_windows_consumer_adoption\.py::" \+ name for name in \(.*?\)\)', "pass"),
                                  (r"NOT_ON_WINDOWS = \{.*?\n\}", leave),
                                  (r"EXPECTED_FAILURES = \{.*?\n\}", 'EXPECTED_FAILURES = {"tests/test_one.py::test_one": windows}'),
                                  (r'windows = sys\.platform == "win32"', f"windows = {windows}"),
