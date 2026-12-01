@@ -217,6 +217,12 @@ def active_evidence(manager, *, explain_configuration=False, allow_additions=Fal
         # Compare with the record that was read and validated above: a record
         # that disappears after that read must not skip the comparison.
         verify_recorded(project, stage, expected=graph, allow_additions=allow_additions)
+        terminal = None
+        if activation is None:
+            # App updates can age the selected activation out of eight summaries.
+            # Its original terminal event proves completion, not batch start/scope.
+            terminal = manager.diagnostics.retained_activation(generation,
+                selected_at=pointer['at'], qualified_at=marker['createdAt'])
         # An observation that raced a new pointer/configuration is not evidence
         # for whichever installation won that race.
         if active_release(manager.home) != pointer:
@@ -231,12 +237,17 @@ def active_evidence(manager, *, explain_configuration=False, allow_additions=Fal
             source = (row.get('cacheSource') or {}).get('url') or (row.get('directUrl') or {}).get('url')
             if isinstance(source, str):
                 components.add(urlsplit(source).path.rstrip('/').rsplit('/', 1)[-1].removesuffix('.git'))
-        if activation is None:
+        if activation is None and terminal is None:
             # The durable pointer precedes runtime promotion. It proves which
             # graph is selected, not that promotion completed. Losing bounded
             # history therefore yields a neutral limitation, never healthy proof.
             return {'generation': generation, 'activationUnknown': True,
                     'qualifiedAt': marker['createdAt'], 'configuration': profiles['configuration'],
+                    'packages': {row['name'] for row in graph}, 'components': components, **limitation}
+        if activation is None:
+            return {'generation': generation, 'verifiedAt': terminal['at'],
+                    'configuration': profiles['configuration'], 'attemptId': terminal['attemptId'],
+                    'activationReceipt': terminal, 'activationSelection': pointer,
                     'packages': {row['name'] for row in graph}, 'components': components, **limitation}
         return {'generation': generation, 'verifiedAt': activation['completedAt'],
                 'startedAt': activation['startedAt'],
@@ -987,6 +998,9 @@ async def refresh(manager):
     retry_available = await asyncio.to_thread(retry_action)
     waiting = await asyncio.to_thread(read_connection, manager)
     if revision == manager.service.state.get('configurationRevision'):
+        if evidence.get('activationReceipt'):
+            if not manager.diagnostics.retain_selected_activation(evidence):
+                evidence = {}  # The selection changed during the other awaited reads.
         manager._active_update_evidence = evidence
         manager._update_health_configuration_revision = revision
         manager._retained_retry_available = retry_available

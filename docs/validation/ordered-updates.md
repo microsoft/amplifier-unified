@@ -101,6 +101,18 @@ alongside its existing progress/preferences/no-install-effects checks. Readiness
 tests cover actual result creation and service reload after diagnostic retention
 has advanced beyond the app batch.
 
+`tests/test_update_activation_journal.py` covers an ordinary app completion aging
+the selected component's batch out of eight summaries, while the original
+activation event still authenticates that selection. It also covers an older
+installation recovering the exact event from its existing bounded journal and
+retaining that event inside the unchanged fifty-event overview through further
+app updates and journal rotation. No completion batch or start time is invented,
+and no original journal is rewritten. Wrong identities, missing or contradictory
+outcomes, changed pointers/graphs/configuration, and pending operations remain
+unqualified. Bounded-read/cache and publication tests keep journal I/O at the
+installed-proof boundary. Both journals genuinely losing the original event
+still yields unknown activation, not a successful update or automatic retry.
+
 `tests/test_update_dependency_recovery.py` covers component source failures whose
 package is a transitive dependency of an updated bundle. It checks activation
 and reload against the existing active pointer, qualified worker generation,

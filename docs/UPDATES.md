@@ -757,9 +757,21 @@ No installation or model call runs just to clear old attention.
 An exact verified app restart also supersedes older candidate failures only when
 their requested feature scope is known and present. Intentional local source
 changes remain protected, informational customization rather than repair debt.
-If bounded activation history has aged out, a matching selected graph can be
-reported as retained with activation verification unavailable, not falsely healthy
-or a request to reinstall. Newer failures, failed activation and unrelated source
+Unrelated application updates must not age the selected component activation out
+of its proof. The existing fifty-event overview keeps that selection's original
+successful activation event within the same bound. If an older overview already
+lost it, the installed-proof reader may consume that exact original outcome from
+the update owner's current or previous private journal. The owner writes that
+event only after runtime promotion and installed-state publication. The reader
+requires exact generation and attempt identities, qualification/selection/completion
+ordering, and unchanged installed graph, lock, selection and configuration. It
+refuses conflicting, incomplete or raced evidence. This proves completion, not
+the missing batch's start or scope; no failure is reclassified as recovered.
+A verified original event can reappear in the bounded overview, without writing
+or reconstructing an original receipt. A selection change releases that retention.
+If neither overview nor bounded journals retain valid original completion,
+a matching selected graph is reported with activation verification unavailable,
+not falsely healthy or a request to reinstall. Newer failures, failed activation and unrelated source
 scope remain actionable. Settings revalidation uses a neutral pending state.
 When a verified application restart is newer than unresolved component attention,
 the headline names the successful application update and the earlier component
@@ -942,6 +954,12 @@ Rendering performs no source scans or installation checks. The update owner
 revalidates retained activation evidence on startup and relevant check/activation
 boundaries; an unavailable proof is labeled rather than inferred. Application
 readiness and pending replacement fences keep their existing exact-identity rules.
+The missing-summary journal read is limited to two existing files, each at most
+1,065,536 bytes and each event at most 65,536 bytes. Results, including absence,
+are cached by selected generation/times, file identity/size/modification time and
+relevant overview events. Reads verify stable file identities before and after;
+unchanged observations do not rescan the journals. Browser publication and polling
+use the held installed proof and never perform this read.
 
 Release-note presentation distinguishes absent details from an empty history or a
 failed refresh. A compact initial view has a five-second arrival grace, then says
