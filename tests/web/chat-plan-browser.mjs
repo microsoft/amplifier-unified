@@ -41,8 +41,16 @@ try{
   await page.getByRole('button',{name:'Close panel',exact:true}).click();
  };
  const plan=page.getByRole('region',{name:'Plan',exact:true});
+ // The checklist shows what the agent last reported. It names the reported
+ // in-progress item by its content, never by a runtime activity phrase.
+ const reported='Reported in progress · Draft the team update';
+ const status=async value=>{
+  await control({op:'patch',sessions:{[alpha]:{status:value}}});
+  await page.waitForFunction(([id,value])=>window.amplifier.getState().sessions.find(row=>row.id===id)?.status===value,[alpha,value]);
+ };
  await expect(plan).toHaveCount(1);await expect(plan).toHaveClass(/a-chat-plan-composer/);
- await expect(plan).toContainText('1 of 3 done');await expect(plan).toContainText('Drafting the team update');
+ await expect(plan).toContainText('1 of 3 done');await expect(plan.getByRole('status')).toHaveText(reported);
+ await expect(plan).not.toContainText('Drafting the team update');
  assert.equal(await plan.evaluate(el=>!!el.closest('.a-messages')),false);
  // Expansion renders optimistically. Reload only after its durable save responds.
  const expandedSaved=page.waitForResponse(response=>{if(response.request().method()!=='POST'||!response.url().includes('/api/actions'))return false;const raw=response.request().postDataJSON(),body=raw.action==='shell.command'?raw.args:raw;return body.action==='view.update'&&body.args?.patch?.planExpanded?.[alpha]===true&&response.ok()});
@@ -57,12 +65,14 @@ try{
  await expect(plan).toHaveClass(/a-chat-plan-inline/);
  assert.equal(await plan.evaluate(el=>!!el.closest('.a-messages')),true);
  await page.reload();await expect(plan).toHaveClass(/a-chat-plan-inline/);await expect(plan).toContainText('1 of 3 done');
- await control({op:'patch',sessions:{[alpha]:{status:'interrupted'}}});
- await expect(plan).toContainText('Outcome unknown · Draft the team update');
- await expect(plan).not.toContainText('Drafting the team update');
+ // An interrupted or paused chat does not rewrite the reported checklist.
+ await status('interrupted');
+ await expect(plan.getByRole('status')).toHaveText(reported);await expect(plan).toContainText('1 of 3 done');
+ await expect(plan).not.toContainText('Outcome unknown');
  await placement('composer');
- await control({op:'patch',sessions:{[alpha]:{status:'paused'}}});
- await expect(plan).toContainText('Paused · Draft the team update');
+ await status('paused');
+ await expect(plan.getByRole('status')).toHaveText(reported);await expect(plan).toContainText('1 of 3 done');
+ await expect(plan).not.toContainText('Paused');
  await placement('active');
  await expect(plan).toHaveCount(0);
  await control({op:'chat-plan',status:'working'});await expect(plan).toHaveClass(/a-chat-plan-composer/);
