@@ -228,6 +228,37 @@ def test_native_shell_subject_uses_checked_user_temp_and_cleans_only_its_new_roo
         else:
             assert not root.exists()
     workflow = (SCRIPTS.parent / '.github/workflows/windows-private-shell.yml').read_text()
-    assert "$subject = Join-Path $env:TEMP (" in workflow
-    assert '--root "$subject" --receipt "$env:SHELL_BASE/result.json"' in workflow
-    assert '--root "$env:SHELL_BASE/probe"' not in workflow
+    command = next(line for line in workflow.splitlines() if ' -I -B tests/fixtures/windows_private_shell_probe.py ' in line)
+    assert '--receipt "$env:SHELL_BASE/result.json"' in command
+    assert '--root' not in command and '$subject = Join-Path' not in workflow
+
+
+def test_native_shell_default_root_uses_canonical_temp_not_its_environment_spelling(tmp_path, monkeypatch):
+    fixture = load('private_shell_probe', SCRIPTS.parent / 'tests/fixtures/windows_private_shell_probe.py')
+    canonical = tmp_path / 'canonical-user-temp'
+    canonical.mkdir()
+    # Windows TEMP can name the same directory with a different spelling.
+    # The existing native helper validates that identity and returns this path.
+    raw = tmp_path / 'RAWTE~1'
+    monkeypatch.setenv('TEMP', str(raw))
+    receipt = tmp_path / 'result.json'
+    monkeypatch.setattr(fixture, 'sys', SimpleNamespace(
+        platform='win32', version_info=(3, 13), maxsize=2 ** 63 - 1))
+    monkeypatch.setattr('sys.argv', ['windows_private_shell_probe.py', '--receipt', str(receipt)])
+    calls = []
+
+    def fixture_load(name, path):
+        calls.append(name)
+        if name == 'private_shell_helpers':
+            return SimpleNamespace(canonical_temp=lambda: canonical)
+        raise RuntimeError('before-download')
+
+    monkeypatch.setattr(fixture, 'load', fixture_load)
+    with pytest.raises(RuntimeError, match='before-download'):
+        fixture.main()
+    report = json.loads(receipt.read_text())
+    root = Path(report['subjectRoot'])
+    assert root.parent == canonical and root.name.startswith('private-shell-')
+    assert len(root.name.removeprefix('private-shell-')) == 32
+    assert report['subjectRemoved'] is True and not root.exists() and not raw.exists()
+    assert calls == ['private_shell_helpers', 'private_git']

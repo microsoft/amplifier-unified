@@ -194,8 +194,7 @@ jobs:
         timeout-minutes: 10
         shell: pwsh
         run: |
-          $subject = Join-Path $env:TEMP ('private-shell-' + [guid]::NewGuid().ToString('N'))
-          & "$env:SHELL_BASE/env/Scripts/python.exe" -I -B tests/fixtures/windows_private_shell_probe.py --root "$subject" --receipt "$env:SHELL_BASE/result.json" --unpack-python "$env:SHELL_PRIVATE_PYTHON"
+          & "$env:SHELL_BASE/env/Scripts/python.exe" -I -B tests/fixtures/windows_private_shell_probe.py --receipt "$env:SHELL_BASE/result.json" --unpack-python "$env:SHELL_PRIVATE_PYTHON"
           if ($LASTEXITCODE -ne 0) { throw 'The private shell proof failed; inspect the stage in result.json.' }
       - name: Retain the bounded result
         if: always()

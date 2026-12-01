@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import urllib.request
+import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
@@ -66,8 +67,8 @@ async def tool_commands():
 
 
 def run(base, receipt, unpack_python=None):
-    base = Path(base).absolute()
-    if Path(receipt).absolute().is_relative_to(base):
+    base = Path(base).absolute() if base is not None else None
+    if base is not None and Path(receipt).absolute().is_relative_to(base):
         raise ValueError("Keep the receipt outside the disposable probe root.")
     report = {"schema": 1, "ok": False, "stage": "preflight", "modelRequests": 0,
               "cleanAccountQualified": False, "setupFileQualified": False,
@@ -80,6 +81,10 @@ def run(base, receipt, unpack_python=None):
         # RUNNER_TEMP may be ReFS. The real app's reader requires a local NTFS
         # subject; reuse the checked ordinary-user TEMP, not the upload folder.
         temporary = helpers.canonical_temp()
+        if base is None:
+            base = temporary / ("private-shell-" + uuid.uuid4().hex)
+            if Path(receipt).absolute().is_relative_to(base):
+                raise ValueError("Keep the receipt outside the disposable probe root.")
         if base.parent != temporary or base.name in {".", ".."}:
             raise ValueError("The probe root must be a new direct child of checked user TEMP.")
         base.mkdir()
@@ -244,8 +249,8 @@ def main():
     if args.worker:
         print(json.dumps(asyncio.run(tool_commands())))
         return 0
-    if args.root is None or args.receipt is None:
-        parser.error("--root and --receipt are required")
+    if args.receipt is None:
+        parser.error("--receipt is required")
     return run(args.root, args.receipt, args.unpack_python)
 
 
