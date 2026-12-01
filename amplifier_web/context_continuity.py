@@ -796,6 +796,12 @@ class ContextContinuity:
         if digest(current) != expected:
             raise ContextRecoveryError("recovery_source_changed")
 
+    @staticmethod
+    def _unspent_preparation(record):
+        return (record["state"] in {"failed", "refused"} and not record["calls"]
+                and record.get("progress") is None and record.get("completedParts") == 0
+                and "candidateSha256" not in record and "installedCandidate" not in record)
+
     async def _rebind_transition(self, record, foreground, contract, guard, *, progress=None):
         """A new admitted input owns its current epoch, never an old Stop token."""
         prior = record["foreground"]
@@ -811,9 +817,16 @@ class ContextContinuity:
         epoch = await _guarded(current_guard, self._interruption_revision)
         messages = await _guarded(current_guard, self.coordinator.get_capability("context.history"))
         source = record["sourceRevision"]
+        replacement_source = None
         if (len(messages) < source["messages"]
                 or _source_digest(messages[:source["messages"]]) != source["sha256"]):
-            raise ContextRecoveryError("recovery_source_changed")
+            # A known unused preparation has no derived work to carry across
+            # the person's edit. Revalidate the accepted checkpoint against the
+            # current originals before rebinding this same bounded attempt.
+            if (not self._unspent_preparation(record) or not record.get("sourceCheckpoint")
+                    or self._classify_foreign(record["sourceCheckpoint"]).get("status") != "transition_required"):
+                raise ContextRecoveryError("recovery_source_changed")
+            replacement_source = {"messages": len(messages), "sha256": _source_digest(messages)}
         self._check_transition_file(record)
         request = foreground.get("recoveryAllowance")
         if request is not None:
@@ -831,9 +844,11 @@ class ContextContinuity:
             if move:
                 record["additionalAllowance"]["cacheMove"] = move
         record.setdefault("preparations", []).append({key: copy.deepcopy(record.get(key)) for key in (
-            "state", "code", "foreground", "contract", "interruptionRevision", "completedParts")})
+            "state", "code", "foreground", "contract", "interruptionRevision", "completedParts", "sourceRevision")})
         record.update(state="pending", code=None, foreground=copy.deepcopy(foreground),
                       contract=contract, interruptionRevision=epoch)
+        if replacement_source is not None:
+            record["sourceRevision"] = replacement_source
         if progress is not None:
             record["progress"] = progress
         self._journal["current"] = record["commandId"]
@@ -975,10 +990,9 @@ class ContextContinuity:
                     return existing
                 if self._allowance_offer(existing):
                     raise ContextRecoveryError("summary_work_paused")
-            # Only acknowledged completed progress can continue on another
-            # legitimate foreground input. Never repeat a reserved/unknown call.
-            effect_free = (not existing["calls"] and existing.get("progress") is None
-                           and not existing.get("candidateSha256") and not existing.get("installedCandidate"))
+            # A fresh input can continue confirmed progress or replace unused
+            # preparation. Never repeat a reserved/unknown call.
+            effect_free = self._unspent_preparation(existing)
             if existing["state"] not in {"failed", "refused"}:
                 reason = "attempt_not_terminal"
             elif existing["calls"] and not existing.get("progress"):
@@ -996,9 +1010,6 @@ class ContextContinuity:
                 reason = None
             if reason:
                 raise ContextRecoveryError("recovery_unreconciled", reason=reason)
-            source = existing["sourceRevision"]
-            if digest(messages[:source["messages"]]) != source["sha256"]:
-                raise ContextRecoveryError("recovery_source_changed")
             await self._rebind_transition(existing, foreground, contract, guard)
             return existing
         if foreground.get("recoveryAllowance"):
