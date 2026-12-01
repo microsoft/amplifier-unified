@@ -707,6 +707,20 @@ def test_retired_controller_removed_from_composed_root_children_and_saved_plan()
     assert bundle.agents['custom']['tools'] == [{'module':'tool-image'}]
 
 
+@pytest.mark.parametrize('selector', ['none', 'all', ['custom'], []])
+def test_retired_controller_removal_keeps_an_agent_selector_of_sub_agents(selector):
+    """An agent definition can limit its sub-agents: `agents: none`, `all` or a list of names."""
+    from amplifier_web.builtin_behaviors import retire_control_modules
+    from amplifier_web.host.session import _retire_control_plan
+    assert retire_control_modules({'agents': copy.deepcopy(selector)}) == {'agents': selector}
+    bundle = Bundle(name='ordinary', agents={
+        'computer-use:computer-operator': {'description':'retired'},
+        'custom': {'agents': copy.deepcopy(selector),
+                   'tools':[{'module':'tool-computer-use'}, {'module':'tool-image'}]}})
+    _retire_control_plan(bundle)
+    assert bundle.agents == {'custom': {'agents': selector, 'tools':[{'module':'tool-image'}]}}
+
+
 def test_explicit_retired_module_setting_has_migration_error():
     from amplifier_web.host.session import _apply_settings
     with pytest.raises(ValueError, match='Amplifier Reach'):

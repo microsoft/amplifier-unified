@@ -94,10 +94,13 @@ def retire_control_modules(node):
             node[kind] = [row for row in node[kind] if row.get('module') not in RETIRED_CONTROL_MODULES]
     if 'context' in node:
         node['context'] = retire_control_context(node['context'])
-    agents = node.get('agents', {})
-    for name in list(agents):
-        if name == 'computer-use:computer-operator':
-            del agents[name]
-        elif isinstance(agents[name], dict):
-            retire_control_modules(agents[name])
+    # In an agent definition `agents` can be a selector that limits its
+    # sub-agents ("none", "all" or a list of names). Only a roster declares modules.
+    agents = node.get('agents')
+    if isinstance(agents, dict):
+        for name in list(agents):
+            if name == 'computer-use:computer-operator':
+                del agents[name]
+            elif isinstance(agents[name], dict):
+                retire_control_modules(agents[name])
     return node
