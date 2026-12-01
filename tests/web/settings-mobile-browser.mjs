@@ -38,7 +38,9 @@ try{
  await providers.getByRole('button',{name:'Preference order',exact:true}).click();await page.getByLabel('Position of one',{exact:true}).selectOption({value:'2'});await footer.getByRole('button',{name:'Save order',exact:true}).click();await route('providers');assert.deepEqual((await state()).setup.providers.map(p=>p.id),['two','three','one']);
 
  // Touch drag has a lifted preview and insertion line; Back retains the unfinished order.
- await providers.getByRole('button',{name:'Preference order',exact:true}).click();
+ // The editor opens below the list at once and gets its own page when the host
+ // confirms the view; measure the rows only on that page.
+ await providers.getByRole('button',{name:'Preference order',exact:true}).click();await route('providers/order');
  const order=providers.locator('.a-order-editor'),ids=()=>order.locator('[data-order-id]').evaluateAll(rows=>rows.map(row=>row.dataset.orderId));
  const cdp=await page.context().newCDPSession(page),from=await order.getByRole('button',{name:'Reorder two',exact:true}).boundingBox(),to=await order.locator('[data-order-id=one]').boundingBox();
  const touch=async(type,x,y)=>cdp.send('Input.dispatchTouchEvent',{type,touchPoints:type==='touchEnd'?[]:[{x,y,id:1}]});
@@ -113,11 +115,15 @@ try{
   select:async()=>{await providers.locator('[data-collection-id=two]>button').click();assert.equal(await page.locator('#provider-key').inputValue(),'mobile-private-never-share')},
  });
  await route('providers/detail');
- // An optimistic detail is not a saved route. Keep immediate-reload coverage
+ // An unconfirmed detail is not a saved route. Keep immediate-reload coverage
  // with a real request held before HTTP forwarding, then retire it by abort only.
+ // The editor shows the selected connection at once, before the host confirms.
  await reloadObservation.pending({
   back:async()=>{await back();await route('providers')},
-  select:()=>providers.locator('[data-collection-id=two]>button').click(),
+  select:async()=>{
+   const name=page.getByLabel('Provider instance name',{exact:true});await expect(name).toBeHidden();
+   await providers.locator('[data-collection-id=two]>button').click();await expect(name).toBeVisible();await expect(name).toHaveValue('two');
+  },
  });
  await reloadObservation.save();reloadObservation.dispose();
  await route('providers');await back();await route('advanced');await back();await route('index');
