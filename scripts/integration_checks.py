@@ -159,7 +159,12 @@ def python_commands(scope):
             pytest + ['tests/test_host_agent_definitions.py', 'tests/test_default_capability_policy.py',
                       'tests/test_reset_retention.py'],
             # The nightly lanes run on no pull request; the code that decides them does.
-            pytest + ['tests/test_nightly_results.py']]
+            # The last item compares the case counts that qualify_default_installed.py
+            # states for the two helper files above with those files: a new case
+            # there needs the new count in the same pull request.
+            pytest + ['tests/test_nightly_results.py',
+                      'tests/test_default_installed_adapter.py'
+                      '::test_residual_helper_expected_counts_match_the_two_current_modules']]
     return [(command, ROOT) for command in commands]
 
 
