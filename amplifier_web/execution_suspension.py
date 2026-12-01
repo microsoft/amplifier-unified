@@ -1,0 +1,386 @@
+"""Native execution suspension in the existing private control-state owner.
+
+History remains Foundation's transcript. The exact native frame is private
+execution state, not portable configuration, a prompt, or a second input queue.
+Only a held native writer may change this field; callers retain ordinary Stop
+and command admission. Readers never mount a runtime or execute a continuation.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import re
+import stat
+
+FIELD = "executionSuspension"
+STATES = {"requested", "checkpointed", "paused", "claimed", "cancelled", "completed"}
+RETAINED = {"requested", "checkpointed", "paused", "claimed"}
+MAX_BYTES = 32 * 1024 * 1024  # The existing private control-state read bound.
+
+
+def exact(value):
+    """JSON round-trip, never credential redaction or string coercion."""
+    return json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False))
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                    separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def path(home, identity):
+    from .session_files import validate_id
+    return Path(home) / "sessions" / validate_id(identity) / "control-state.json"
+
+
+def controls(home, identity):
+    target = path(home, identity)
+    raw = stable_bytes(target, missing=True)
+    if raw is None:
+        return {}
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Saved execution controls contain duplicate fields")
+            result[key] = value
+        return result
+    value = json.loads(raw, object_pairs_hook=unique)
+    if not isinstance(value, dict):
+        raise ValueError("Saved execution controls are malformed")
+    return value
+
+
+def stable_bytes(target, *, missing=False):
+    """A bounded, stable existing file; never follow a final symlink."""
+    try:
+        before = target.lstat()
+    except FileNotFoundError:
+        if missing:
+            return None
+        raise
+    if not stat.S_ISREG(before.st_mode) or target.parent.is_symlink() or before.st_size > MAX_BYTES:
+        raise ValueError("Saved execution controls are not a bounded private regular file")
+    import os
+    descriptor = os.open(target, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    with os.fdopen(descriptor, "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise ValueError("Saved execution file changed while being opened")
+        raw = stream.read(MAX_BYTES + 1)
+    after = target.lstat()
+    if (len(raw) > MAX_BYTES or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
+        raise ValueError("Saved execution controls changed while being read")
+    return raw
+
+
+def validate(value, identity):
+    if value is None:
+        return None
+    if (not isinstance(value, dict) or type(value.get('version')) is not int or value.get("version") != 1
+            or value.get("state") not in STATES or value.get("sessionId") != identity
+            or not isinstance(value.get("epoch"), str) or not 1 <= len(value["epoch"]) <= 128
+            or type(value.get("revision")) is not int or value["revision"] < 1
+            or type(value.get("interruptionRevision")) is not int or value["interruptionRevision"] < 0
+            or not isinstance(value.get("runtime"), dict) or not value["runtime"]):
+        raise ValueError("Saved execution suspension is malformed")
+    if 'resumeAfterHandoff' in value and type(value['resumeAfterHandoff']) is not bool:
+        raise ValueError("Saved execution resume disposition is malformed")
+    if value["state"] in {"checkpointed", "paused", "claimed"} and not isinstance(value.get("frame"), dict):
+        raise ValueError("Saved execution suspension has no native frame")
+    if value.get('kind') == 'child':
+        binding = value.get('delegation')
+        if (not isinstance(binding, dict)
+                or binding.get('child_session_id') != identity
+                or any(not isinstance(binding.get(key), str) or not binding[key]
+                       for key in ('parent_session_id', 'tool_call_id'))
+                or not set(binding) <= {'parent_session_id', 'child_session_id', 'tool_call_id', 'parallel_group_id'}):
+            raise ValueError('Saved child execution binding is malformed')
+    elif value.get('kind', 'root') != 'root':
+        raise ValueError('Unknown saved execution kind')
+    if value["state"] in {"paused", "claimed"} and value.get('kind') != 'child':
+        envelope = value.get("envelope")
+        if (not isinstance(envelope, dict) or envelope.get("session_id") != identity
+                or envelope.get("epoch") != value["epoch"]
+                or envelope.get("turn", {}).get("continuation") != value["frame"]):
+            raise ValueError("Saved execution envelope does not match its native frame")
+    return value
+
+
+def read(home, identity):
+    return validate(controls(home, identity).get(FIELD), identity)
+
+
+def retained(record):
+    return bool(record and record["state"] in RETAINED)
+
+
+def runtime_binding(home, generation, source_generation):
+    """Identify the already-qualified immutable runtime, without preparing it."""
+    if not source_generation:
+        return None  # Mutable first-start environments cannot promise exact remount.
+    if any(not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{32}", value)
+           for value in (generation, source_generation)):
+        return None  # Only canonical immutable generations support remount.
+    folder = Path(home) / "updates" / "releases" / source_generation
+    if not (folder / "profiles-qualified.json").exists() and not (folder / "validated.json").exists():
+        return None  # Pre-immutability runtimes retain ordinary startup behavior.
+    if folder.is_symlink():
+        raise ValueError("Saved execution runtime is not an owned generation")
+    names = ("runtime.toml", "runtime.lock", "runtime-installed.json", "runtime-project.json")
+    receipts = {}
+    for name in names:
+        target = folder / name
+        if not target.is_file() or target.is_symlink():
+            raise ValueError("Saved execution runtime qualification is incomplete")
+        receipts[name] = hashlib.sha256(stable_bytes(target)).hexdigest()
+    qualification = 'profiles-qualified.json' if (folder / 'profiles-qualified.json').exists() else 'validated.json'
+    receipts[qualification] = hashlib.sha256(stable_bytes(folder / qualification)).hexdigest()
+    from .runtime_environment import project_path
+    project_path(home, source_generation)
+    return {"kind": "generation", "generation": generation, "sourceGeneration": source_generation,
+            "receipts": receipts}
+
+
+def verify_runtime(home, binding):
+    if (not isinstance(binding, dict) or binding.get("kind") != "generation"
+            or runtime_binding(home, binding.get("generation"), binding.get("sourceGeneration")) != binding):
+        raise ValueError("The paused execution's exact runtime is unavailable; nothing was resumed")
+    return binding["generation"], binding["sourceGeneration"]
+
+
+def generation_references(home):
+    """Cleanup-only read of durable owner references; PID exit cannot discard them."""
+    result = set()
+    for target in (Path(home) / "sessions").glob("*/control-state.json"):
+        saved = read(home, target.parent.name)
+        if retained(saved):
+            binding = saved["runtime"]
+            if binding.get("kind") != "generation":
+                raise ValueError("Unrecognized suspended runtime; storage retained")
+            for key in ("generation", "sourceGeneration"):
+                value = binding.get(key)
+                if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{32}", value):
+                    raise ValueError("Unrecognized suspended runtime; storage retained")
+                result.add(value)
+    return result
+
+
+def save(home, identity, record, check):
+    """One synchronous private-file replacement under the native writer."""
+    from .host.config import write_private
+    validate(record, identity)
+    check()
+    saved = controls(home, identity)
+    saved[FIELD] = exact(record)
+    encoded = json.dumps(saved, ensure_ascii=False, allow_nan=False)
+    if len(encoded.encode()) > MAX_BYTES:
+        raise ValueError("Saved execution exceeds the private control-state bound")
+    check()
+    write_private(path(home, identity), encoded)
+
+
+def child_workspace(record):
+    value = record.get("workspace")
+    if not isinstance(value, str):
+        raise ValueError("Saved child ownership has no workspace")
+    path = Path(value)
+    if not path.is_absolute() or str(path.resolve(strict=True)) != value or not path.is_dir():
+        raise ValueError("Saved child ownership workspace changed")
+    return path
+
+
+async def cancel_saved_children(home, parent_session_id, check_parent):
+    """Revoke retained descendants under their existing native session writers.
+
+    This is cancellation only: no runtime is mounted and no native frame runs.
+    The caller holds the original parent writer and has already settled its process.
+    """
+    from amplifier_foundation.session.shared_state import SharedSessionStore
+    records = {}
+    check_parent()
+    for target in (Path(home) / "sessions").glob("*/control-state.json"):
+        record = read(home, target.parent.name)
+        if record and record.get("kind") == "child":
+            records[record["sessionId"]] = record
+    seen = {parent_session_id}
+    async def cancel_children(parent):
+        for identity, record in records.items():
+            if record["delegation"]["parent_session_id"] != parent:
+                continue
+            if identity in seen:
+                raise ValueError("Saved child ownership contains a cycle")
+            seen.add(identity)
+            check_parent()
+            held = await SharedSessionStore(child_workspace(record), identity).acquire_async(app="amplifier-unified")
+            try:
+                def check():
+                    check_parent()
+                    held.check()
+                check()
+                if read(home, identity) != record:
+                    raise ValueError("Saved child ownership changed during cancellation")
+                await cancel_children(identity)
+                check()
+                if retained(record):
+                    save(home, identity, {**record, "state": "cancelled", "resumeAfterHandoff": False,
+                         "revision": record["revision"] + 1}, check)
+            finally:
+                held.release()
+    await cancel_children(parent_session_id)
+    return True
+
+
+class Suspension:
+    """Adapt the native checkpoint/claim capabilities to one existing owner."""
+
+    def __init__(self, home, session, runtime, *, binding, interruption_revision,
+                 check_writer, checkpoint):
+        self.home, self.session, self.runtime = Path(home), session, runtime
+        self.identity = session.session_id
+        self.binding = exact(binding)
+        self.interruption_revision = interruption_revision
+        self.check_writer, self.history_checkpoint = check_writer, checkpoint
+        self.record = read(home, self.identity)
+        self.requested_epoch = None
+        self.resumed_claim = None  # Live confirmation only; never recovered from a claimed file.
+        self.stop_revision = interruption_revision()
+
+    def check(self):
+        self.check_writer()
+        if self.runtime.stop_requested or self.interruption_revision() != self.stop_revision:
+            raise ValueError("Stop superseded the saved execution")
+
+    def current(self):
+        self.check()
+        saved = read(self.home, self.identity)
+        if saved != self.record:
+            raise ValueError("Saved execution changed; inspect its current owner")
+        if saved and (saved.get('kind') == 'child' or saved["runtime"] != self.binding
+                      or saved["interruptionRevision"] != self.stop_revision):
+            raise ValueError("Saved execution runtime or Stop authority changed")
+        return saved
+
+    def store(self, record):
+        save(self.home, self.identity, record, self.check)
+        self.record = exact(record)
+
+    def requested(self):
+        return bool(getattr(self.runtime, 'pause_epoch', None))
+
+    async def request(self, epoch, *, resume_after_handoff=False):
+        if type(resume_after_handoff) is not bool:
+            raise ValueError('Resume disposition must be a boolean')
+        saved = self.current()
+        resumed = bool(saved and saved['state'] == 'claimed'
+            and self.resumed_claim == (saved['epoch'], saved['revision'],
+                                       (self.runtime.generation or {}).get('id'))
+            and (self.runtime.generation or {}).get('id') == saved['envelope']['generation']['id']
+            and not self.runtime.pause_epoch and self.runtime.suspended is None)
+        if retained(saved) and not resumed:
+            if saved["epoch"] != epoch or saved.get('resumeAfterHandoff', False) != resume_after_handoff:
+                raise ValueError("Another pause owns this execution")
+            return self.status()
+        if resumed and saved['epoch'] == epoch:
+            return self.status()  # An old Pause receipt cannot pause the resumed turn again.
+        if (not isinstance(epoch, str) or not 1 <= len(epoch) <= 128
+                or self.runtime.closed or not self.runtime.generation
+                or not callable(getattr(self.runtime, 'pause_supported', None)) or not self.runtime.pause_supported()):
+            raise ValueError("This execution does not support native suspension")
+        self.check()
+        self.store({"version": 1, "state": "requested", "epoch": epoch,
+                    "sessionId": self.identity, "revision": (saved or {}).get('revision', 0) + 1,
+                    "resumeAfterHandoff": resume_after_handoff,
+                    "interruptionRevision": self.stop_revision, "runtime": self.binding})
+        self.resumed_claim = None
+        # Save intent before native notification yields to the execution task.
+        await self.runtime.request_pause(epoch)
+        return self.status()
+
+    async def checkpoint(self, frame):
+        self.current()
+        frame = exact(frame)
+        epoch = self.runtime.pause_epoch
+        if (not epoch or not self.record or self.record["epoch"] != epoch
+                or self.record["state"] not in {"requested", "checkpointed"}):
+            raise ValueError("The native checkpoint has no current pause request")
+        messages = await self.history_checkpoint("paused")
+        self.current()
+        from amplifier_module_loop_streaming.suspension import fingerprint
+        if messages is None or frame.get('history') != fingerprint(messages):
+            raise ValueError('The saved native history does not match its continuation')
+        self.store({**self.record, "state": "checkpointed", "frame": frame,
+                    "revision": self.record["revision"] + 1})
+        return True
+
+    async def suspend(self, envelope):
+        saved = self.current()
+        envelope = exact(envelope)
+        if (not saved or saved["state"] not in {"checkpointed", "paused"}
+                or envelope.get("session_id") != self.identity
+                or envelope.get("epoch") != saved["epoch"]
+                or envelope.get("turn", {}).get("continuation") != saved["frame"]):
+            raise ValueError("The live envelope does not belong to this saved boundary")
+        children = self.session.coordinator.get_capability('live.children')
+        if children is not None:
+            children.assert_settled(self.identity)
+        # Attribution can advance while paused, but the native frame/history may not.
+        self.store({**saved, "state": "paused", "envelope": envelope,
+                    "revision": saved["revision"] + 1})
+        return True
+
+    async def claim(self, frame):
+        saved = self.current()
+        if (not saved or saved["state"] != "paused" or saved.get("frame") != frame
+                or self.runtime.pause_epoch or self.runtime.suspended is not None):
+            return False
+        # Persist before native dispatch. A lost reply is claimed/unknown, never retry authority.
+        self.store({**saved, "state": "claimed", "resumeAfterHandoff": False,
+                    "revision": saved["revision"] + 1})
+        await self.runtime.emit('session.execution_resumed', epoch=saved['epoch'],
+                                generation_id=saved['envelope']['generation']['id'])
+        current = self.current()
+        self.resumed_claim = (current['epoch'], current['revision'], saved['envelope']['generation']['id'])
+        return True
+
+    def restore(self):
+        saved = self.current()
+        if saved and saved["state"] in RETAINED:
+            if saved["state"] != "paused":
+                raise ValueError("Execution suspension is unconfirmed; no work was resumed")
+            self.session.coordinator.register_capability("live.suspended_execution", exact(saved["envelope"]))
+
+    def finish(self, state):
+        if state not in {"cancelled", "completed"}:
+            raise ValueError("Unknown execution disposition")
+        saved = read(self.home, self.identity)
+        if not retained(saved):
+            return
+        if saved != self.record or saved['runtime'] != self.binding:
+            raise ValueError('The saved execution belongs to another owner')
+        # Cancellation is allowed after Stop changes the epoch; writer identity is still mandatory.
+        save(self.home, self.identity, {**saved, "state": state, "resumeAfterHandoff": False,
+                                      "revision": saved["revision"] + 1},
+             self.check_writer)
+        self.record = read(self.home, self.identity)
+
+    def status(self):
+        saved = self.record
+        supported = callable(getattr(self.runtime, 'pause_supported', None)) and self.runtime.pause_supported()
+        return {"supported": supported, "state": saved["state"] if saved else "running",
+                'resumeAfterHandoff': bool(saved and saved.get('resumeAfterHandoff')),
+                'interruptionRevision': saved['interruptionRevision'] if saved else self.stop_revision,
+                **({'generationId': saved['envelope']['generation']['id']}
+                   if saved and saved.get('envelope', {}).get('generation', {}).get('id') else {}),
+                **({"epoch": saved["epoch"], "revision": saved["revision"]} if saved else {})}
+
+    def install(self):
+        self.restore()
+        coordinator = self.session.coordinator
+        coordinator.register_capability("execution.suspension", self)
+        coordinator.register_capability("execution.resume", self.claim)
+        coordinator.register_capability("live.suspend", self.suspend)
+        coordinator.register_capability("web.execution.suspension", self)
+        return self

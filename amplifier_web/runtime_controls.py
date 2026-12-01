@@ -326,6 +326,8 @@ class RuntimeControls:
             "selection":None if self.selection_cleared else self.selection or previous.get("selection"),"budget":budget,
             "selectionRevision":self.selection_revision,"selectionBinding":self.selection_binding,
             "selectionBindingPending":self._selection_unbound_override,
+            **({"executionSuspension": previous["executionSuspension"]}
+               if "executionSuspension" in previous else {}),
             "configurationCheckpoint": self.coordinator.session_state.get("configurationCheckpoint")},default=str))
         if task_only:
             return
@@ -472,7 +474,9 @@ class RuntimeControls:
             "provenance": provenance, "capabilities": self.capabilities()}
 
     def capabilities(self):
+        suspension = self.coordinator.get_capability("web.execution.suspension")
         return {"configuration": True, "configurationApplyRequiresRestart": True,
+            "executionSuspension": suspension is not None and suspension.status().get('supported') is True,
             "modes": bool(self.coordinator.session_state.get("mode_discovery")),
             "goals": hasattr(self.coordinator.get("orchestrator"), "goal_stall_threshold"),
             "skills": bool(self.coordinator.get_capability("skills_discovery")),
@@ -488,6 +492,33 @@ class RuntimeControls:
         args = args or {}
         if not isinstance(args, dict):
             raise ValueError("Control arguments must be an object")
+        if operation.startswith("execution."):
+            owner = self.coordinator.get_capability("web.execution.suspension")
+            if owner is None:
+                if operation == 'execution.status':
+                    return {'supported': False, 'state': 'unsupported', 'resumeAfterHandoff': False}
+                raise ValueError("This runtime does not support execution suspension")
+            if operation == "execution.status":
+                return owner.status()
+            allowed = {'epoch'} | ({'resumeAfterHandoff'} if operation == 'execution.pause'
+                                  else {'planned'} if operation == 'execution.resume' else set())
+            if 'epoch' not in args or not set(args) <= allowed:
+                raise ValueError("The exact pause identity is required")
+            if operation == "execution.pause":
+                return await owner.request(args["epoch"],
+                    resume_after_handoff=args.get('resumeAfterHandoff', False))
+            if operation not in {"execution.resume", "execution.release"}:
+                raise ValueError("Unsupported execution suspension control")
+            saved = owner.current()
+            if not saved or saved["state"] != "paused" or saved["epoch"] != args["epoch"]:
+                raise ValueError("The paused execution changed")
+            if 'planned' in args and args['planned'] is not True:
+                raise ValueError('The planned resume must be explicit')
+            if args.get('planned') and saved.get('resumeAfterHandoff') is not True:
+                raise ValueError('This execution has no planned resume')
+            await (self.runtime.resume_paused(args["epoch"]) if operation == "execution.resume"
+                   else self.runtime.release_paused(args["epoch"]))
+            return {**owner.status(), "requested": operation.removeprefix("execution.")}
         if operation.startswith("kernels."):
             if self.kernels is None:
                 from .computation import install

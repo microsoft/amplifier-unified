@@ -109,6 +109,36 @@ def test_fork_keeps_full_system_tool_context_and_configuration_without_job_owner
     assert store.load('fork-session')[0][0]['role']=='system'
 
 
+@pytest.mark.parametrize('recovery,bundle', [(False, None), (True, None), (False, 'work')])
+def test_independent_copy_keeps_history_but_not_private_execution(tmp_path, recovery, bundle):
+    src = source()
+    store = SessionStore.for_app(tmp_path, src['workspace'])
+    original = transcript()
+    store.save(src['id'], original, {}, preserve_system=True)
+    directory = tmp_path / 'sessions' / src['id']
+    directory.mkdir(parents=True)
+    private = directory / 'control-state.json'
+    private.write_text(json.dumps({
+        'selection': src['selection'], 'budget': {'maxOutputTokens': 50},
+        'executionSuspension': {'state': 'paused', 'epoch': 'original-execution',
+            'frame': {'calls': [{'arguments': {'api_key': 'private-fixture',
+                                            'nested': ['verbatim', {'value': '\\u0000'}]}}]}}}))
+    before = private.read_bytes()
+
+    result = fork_session(tmp_path, src, 'independent-copy', recovery=recovery, bundle=bundle)
+
+    copied = json.loads((tmp_path / 'sessions/independent-copy/control-state.json').read_text())
+    assert 'executionSuspension' not in copied
+    if bundle:
+        assert 'budget' not in copied  # Existing bundle reset still owns its policy.
+    else:
+        assert copied['budget'] == {'maxOutputTokens': 50}
+    assert copied['selection'] == src['selection']
+    assert private.read_bytes() == before
+    assert store.load(src['id'])[0] == original
+    assert result['forkTranscript']['jobsReplayed'] is False
+
+
 @pytest.mark.parametrize('bundle,reset_model', [(None, False), ('work', False), ('work', True)])
 async def test_converted_fork_inherited_pin_never_inherits_transition_admission(
         tmp_path, monkeypatch, bundle, reset_model):

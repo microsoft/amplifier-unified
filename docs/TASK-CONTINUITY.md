@@ -17,15 +17,13 @@ rather than replaced. Task actions return authoritative state, unlike a queued
 management acknowledgement. Linked operation IDs are observations; unknown
 outcomes remain unknown until their actual evidence is reconciled.
 
-`task.waitForUpdate` is the narrow host-owned exception to lifecycle-only edits:
-an owner explicitly yields its active goal for the exact staged app target and
-requests one guarded continuation after verified adoption. It never rewrites
-task status, revision, continuation epoch or budgets, and therefore preserves
-the original return bindings of admitted peer work. Its host command receipt is
-readable through `task.receipt`; checkpoint, adoption and input admission remain
-distinct. Use the [owner-local update flow](UPDATES.md#work-continues-while-an-application-update-is-pending),
-not generic pause/block plus an external resume. Stop and authority changes
-still supersede the wait.
+`task.waitForUpdate` retains its public task/target/command admission checks and
+`task.receipt` readback. New calls ask the agent instance to Pause for that exact
+update; they do not rewrite the task, synthesize another input or restore a goal.
+The instance owns its continuation and original budget. Historical goal-yield
+receipts stay inspectable and cannot authorize native Resume. See the
+[update flow](UPDATES.md#update-safely-and-resume) and shared
+[work-continuity contract](https://github.com/microsoft/amplifier-constellation/blob/main/contracts/work-continuity.md).
 
 ## Planning and required limits
 

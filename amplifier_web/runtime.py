@@ -362,10 +362,15 @@ def normalize_event(event: dict, session_id: str, input_id: str | None = None):
         # Native loop closure is availability evidence, not a human Stop.
         # The owning reader can add that fact only from its retained stop reason.
         return "runtime.warmth", {**base, "status": "cold"}
+    if kind in {'session.pause_requested', 'session.suspended', 'session.resuming', 'session.execution_resumed'}:
+        return 'runtime.suspension', {**base, 'event': kind,
+            **{key: event[key] for key in ('epoch', 'generation_id', 'interruptionRevision') if key in event}}
     statuses = {"session.ready": "ready", "session.idle": "idle",
                 "input.delivered": "working"}
     if kind in statuses:
         return "runtime.status", {**base, "status": statuses[kind], "event": kind,
+            **({'executionSuspensionSupported': event['executionSuspensionSupported']}
+               if kind == 'session.ready' and type(event.get('executionSuspensionSupported')) is bool else {}),
             **({"inputId": event["input_id"]} if "input_id" in event else {}),
             **({key: event[key] for key in ('input_id', 'generation_id', 'target_generation_id',
                 'delivery', 'interruptionRevision') if key in event} if kind == 'input.delivered' else {})}
@@ -808,16 +813,27 @@ class RuntimeManager:
                     session.get('workspace'), chat_files_identity(session))
                 if too_long:
                     raise RuntimeStartupError(too_long + ' This attempt did not send your message.')
-                generation = active_release(home).get('current')
+                from .execution_suspension import read as read_suspension, retained, verify_runtime, runtime_binding
+                runtime_id = session.get('runtimeSessionId') or session.get('nativeIdentity') or sid
+                suspended = read_suspension(home, runtime_id)
+                if retained(suspended):
+                    if (suspended.get('kind') == 'child' or suspended['state'] != 'paused'
+                            or suspended['interruptionRevision'] != session.get('interruptionRevision', 0)):
+                        raise RuntimeStartupError('The saved execution is unconfirmed or was stopped; no work was resumed.')
+                    generation, source_generation = verify_runtime(home, suspended['runtime'])
+                    execution_runtime = suspended['runtime']
+                else:
+                    generation = active_release(home).get('current')
+                    source_generation = generation
+                    execution_runtime = None
                 reservation = acquire(home, generation, os.getpid())
-                source_generation = generation
                 packaged_runtime = None
                 if (not self.command and not generation
                         and (os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
                              or os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256'))):
                     packaged_runtime = await asyncio.to_thread(
                         self._consumer_runtime, generation, home=home, session=session)
-                if not self.command and packaged_runtime is None:
+                if not self.command and packaged_runtime is None and not retained(suspended):
                     from .runtime_profiles import ensure
                     setup_started = time.monotonic()
                     async def preparation_progress(detail):
@@ -838,6 +854,8 @@ class RuntimeManager:
                 if preparation["stopped"]:
                     raise RuntimeStartupError("Runtime preparation was stopped before worker spawn.")
                 source_reservation = acquire(home, source_generation, os.getpid())
+                if execution_runtime is None and not self.command:
+                    execution_runtime = runtime_binding(home, generation, source_generation)
                 environment = {**worker_environment(), 'AMPLIFIER_WEB_HOME': str(home),
                                'AMPLIFIER_UNIFIED_RELEASE': source_generation or ''}
                 for name in ('AMPLIFIER_CONSUMER_BUNDLE', 'AMPLIFIER_CONSUMER_BUNDLE_SHA256',
@@ -995,6 +1013,7 @@ class RuntimeManager:
         if session.get('bundleReplacement', {}).get('deferred'):
             row['configuration_guard'] = guard
         row['generation_lease'] = lease
+        row['execution_runtime'] = execution_runtime
         if mcp_attachment is not None:
             row["ephemeral_mcp_binding"] = mcp_attachment[0]
         row["reader"] = asyncio.create_task(self._read(sid, row))
@@ -1005,6 +1024,8 @@ class RuntimeManager:
         config = {key:session[key] for key in ('id','workspace','workingDirectory','executionRevision','interruptionRevision','bundle','selection','forkContext','replaceSavedSelection','bundleReplacement','composerImageReferences') if key in session}
         config['id'] = session.get('runtimeSessionId') or session.get('nativeIdentity') or sid
         config['configurationPendingRevision'] = session.get('configurationPendingRevision', 0)
+        if execution_runtime is not None:
+            config['_executionRuntime'] = execution_runtime
         config['ownerSessionId'] = sid  # Identity only; workers read current standing policy themselves.
         if preserve_configuration:
             config['_preserveConfiguration'] = True
@@ -1525,6 +1546,9 @@ class RuntimeManager:
                     emitter = data.get("sessionId") or data.get("session_id") or row["runtime_id"]
                     root_emitter = data.get("rootSessionId") or data.get("root_session_id") or row["runtime_id"]
                     if emitter == row["runtime_id"] and root_emitter == row["runtime_id"]:
+                        if data.get('type') == 'session.closed' and data.get('status') == 'paused':
+                            row['paused_release'] = True
+                            row['closing'] = True
                         if data.get("type") == "session.idle":
                             row["idle"] = True
                             row["idle_at"] = self.retention.clock()
@@ -1549,8 +1573,11 @@ class RuntimeManager:
                         normalized = ('runtime.status', {'sessionId': sid,
                             'status': 'stopped', 'event': 'session.closed'})
                     if normalized:
-                        if row.get('runtimeOwnerId') and (normalized[0] in {'execution.event', 'runtime.generation'}
-                                or normalized[0] == 'runtime.status' and normalized[1].get('event') == 'input.delivered'):
+                        if row.get('runtimeOwnerId') and (normalized[0] in {'execution.event', 'runtime.generation', 'runtime.suspension'}
+                                or normalized[0] == 'runtime.status' and (
+                                    normalized[1].get('event') == 'input.delivered'
+                                    or normalized[1].get('event') == 'session.ready'
+                                    and emitter == row['runtime_id'] and root_emitter == row['runtime_id'])):
                             normalized[1]['runtimeOwnerId'] = row['runtimeOwnerId']
                         if normalized[0] == 'worker.updated' and not normalized[1].get('activityOnly'):
                             # Only lifecycle receipts on this process's pipe
@@ -1654,8 +1681,21 @@ class RuntimeManager:
     async def _execution_ended(self, sid, row, status):
         """Only confirmed process exit settles its native children/background calls."""
         if row.get("executionEnded"): return
+        pause_proof = None
+        if row.get('paused_release') and row.get('stop_reason') != 'stopped':
+            from .execution_suspension import read
+            saved = read(self.home or os.environ.get('AMPLIFIER_WEB_HOME', Path.home()/'.amplifier-unified'),
+                         row.get('runtime_id') or sid)
+            if (saved and saved['state'] == 'paused' and saved['runtime'] == row.get('execution_runtime')
+                    and saved['interruptionRevision'] == row.get('start_session', {}).get('interruptionRevision', 0)):
+                status = 'paused'
+                pause_proof = saved
+        if status == 'paused' and pause_proof is None:
+            status = 'interrupted'
         shutdown = row.get('stop_reason') == 'shutdown'
-        await row["emit"]("runtime.ended", {"sessionId": sid, "status": 'interrupted' if shutdown else status,
+        await row["emit"]("runtime.ended", {"sessionId": sid, "status": 'interrupted' if shutdown and status != 'paused' else status,
+            **({'epoch': saved['epoch'], 'generation_id': saved['envelope']['generation']['id'],
+                'interruptionRevision': saved['interruptionRevision']} if status == 'paused' else {}),
             **({'runtimeOwnerId': row['runtimeOwnerId']} if row.get('runtimeOwnerId') else {}),
             **({'reason': row['stop_reason']} if row.get('stop_reason') else {}),
             "backgroundCallIds": sorted(row.get("backgroundCalls", ()))})
@@ -2348,8 +2388,143 @@ class RuntimeManager:
         return await self._reply(*pending, op="control", args=args)
 
     async def control(self, session_id, operation, arguments=None, *, guard=None):
-        return await self._request(session_id, "control", operation=operation, arguments=arguments or {},
+        if operation == 'execution.status' and session_id not in self.workers and session_id in self._retired:
+            return self.execution_status(self._retired[session_id][0])
+        result = await self._request(session_id, "control", operation=operation, arguments=arguments or {},
             **({'guard': guard} if guard is not None else {}))
+        if operation == 'execution.release':
+            row = self.workers.get(session_id)
+            if row:
+                await asyncio.shield(row['reader'])
+                if (not row.get('paused_release') or row['process'].returncode != 0
+                        or row.get('stop_reason') == 'stopped'):
+                    raise RuntimeError('The paused process release was not confirmed')
+                owner = row.get('windows_owner')
+                if owner is not None:
+                    await owner.wait()
+                await asyncio.gather(row['stderr_task'], return_exceptions=True)
+                await asyncio.gather(*row.get('bridge_tasks', ()), return_exceptions=False)
+                row['heartbeat'].cancel()
+                await asyncio.gather(row['heartbeat'], return_exceptions=True)
+                if self.workers.get(session_id) is row:
+                    from .execution_suspension import read
+                    saved = read(self.home or os.environ.get('AMPLIFIER_WEB_HOME', Path.home()/'.amplifier-unified'),
+                                 row['runtime_id'])
+                    if (row.get('stop_reason') == 'stopped' or not saved or saved['state'] != 'paused'
+                            or saved['epoch'] != (arguments or {}).get('epoch')
+                            or saved['runtime'] != row.get('execution_runtime')):
+                        raise RuntimeError('The saved execution changed during process release')
+                    self.workers.pop(session_id)
+                    if row.get('generation_lease'):
+                        row['generation_lease'].unlink(missing_ok=True)
+                    self._retired[session_id] = (row['start_session'], row['emit'])
+                    result = {**result, 'released': True}
+                else:
+                    raise RuntimeError('The paused process owner changed during release')
+        return result
+
+    async def resume_planned(self, session, emit, epoch, *, guard=None):
+        """Explicit healthy-handoff admission by this instance's existing owner.
+
+        No timer or ordinary host start calls this. The handoff owner supplies
+        its exact epoch only after replacement or pre-effect withdrawal proof.
+        """
+        from .execution_suspension import read
+        from .host.config import app_home
+        identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+        saved = read(self.home or app_home(), identity)
+        if not saved or saved['state'] in {'completed', 'cancelled'}:
+            return {'resumed': False, 'state': saved['state'] if saved else 'absent'}
+        if (saved['state'] != 'paused' or saved['epoch'] != epoch
+                or saved.get('resumeAfterHandoff') is not True
+                or saved['interruptionRevision'] != session.get('interruptionRevision', 0)):
+            raise RuntimeError('The planned execution resume is unconfirmed or was stopped')
+        if guard is not None:
+            guard()
+        await self.start(session, emit, guard=guard, preserve_configuration=True)
+        return await self.control(session['id'], 'execution.resume', {'epoch': epoch, 'planned': True}, guard=guard)
+
+    def execution_status(self, session):
+        """Read this instance's durable disposition without remount or input."""
+        from .execution_suspension import read
+        from .host.config import app_home
+        identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+        self._check_execution(session['id'], session)
+        record = read(self.home or app_home(), identity)
+        if record is None:
+            return {'supported': False, 'state': 'absent', 'resumeAfterHandoff': False, 'released': False}
+        if record.get('kind') == 'child':
+            raise ValueError('A delegated execution cannot be controlled as a root')
+        result = {'supported': True, 'state': record['state'], 'epoch': record['epoch'],
+                  'revision': record['revision'], 'resumeAfterHandoff': record.get('resumeAfterHandoff', False),
+                  'interruptionRevision': record['interruptionRevision'],
+                  **({'generationId': record['envelope']['generation']['id']}
+                     if record.get('envelope', {}).get('generation', {}).get('id') else {}),
+                  'released': False}
+        if record['interruptionRevision'] != session.get('interruptionRevision', 0):
+            return {**result, 'state': 'cancel-pending', 'resumeAfterHandoff': False}
+        if record['state'] != 'paused' or session['id'] in self.workers or session['id'] in self._preparations:
+            return result
+        from amplifier_foundation.session import SessionBusyError
+        try:
+            with self.stopped_boundary(session):
+                result['released'] = read(self.home or app_home(), identity) == record
+        except SessionBusyError:
+            pass
+        return result
+
+    async def cancel_suspended(self, session, *, current=None):
+        """Settle saved descendants before revoking the original root continuation.
+
+        Admission and native ownership remain held across descendant settlement.
+        A later Stop, move or writer change refuses the remaining writes; it never
+        authorizes mounting an execution to discover whether cancellation worked.
+        """
+        from .execution_suspension import read, retained, save
+        from .host.config import app_home
+        from .execution_suspension import cancel_saved_children
+        from amplifier_foundation.session import SharedSessionStore
+        home = self.home or app_home()
+        sid = session['id']
+        identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+        revision = session.get('interruptionRevision', 0)
+        directory = session['workspace']
+        execution_revision = session.get('executionRevision', 0)
+        async with self._admission(sid):
+            saved = read(home, identity)
+            if not saved or not retained(saved) and saved['state'] != 'cancelled':
+                return False
+            if saved.get('kind') == 'child':
+                raise ValueError('A delegated execution cannot be cancelled as a root')
+            def check():
+                self._check_execution(sid, session)
+                if (session.get('interruptionRevision', 0) != revision or session['workspace'] != directory
+                        or session.get('executionRevision', 0) != execution_revision
+                        or (session.get('runtimeSessionId') or session.get('nativeIdentity') or sid) != identity
+                        or (current is not None and not current())):
+                    raise RuntimeError('The Stop owner changed before saved execution cancellation settled')
+                row = self.workers.get(sid)
+                if (sid in self._preparations or row and (
+                        row['process'].returncode is None or not row.get('executionEnded')
+                        or any(not task.done() for task in row.get('bridge_tasks', ()))
+                        or row.get('stop_task') and not row['stop_task'].done())):
+                    raise RuntimeError('Wait for this chat and its workers to settle before continuing.')
+                if read(home, identity) != saved:
+                    raise RuntimeError('The saved execution changed during cancellation')
+            check()
+            held = await SharedSessionStore(directory, identity).acquire_async(app='amplifier-unified-stop-recovery')
+            try:
+                def check_writer():
+                    held.check()
+                    check()
+                check_writer()
+                await cancel_saved_children(home, identity, check_writer)
+                if retained(saved):
+                    save(home, identity, {**saved, 'state': 'cancelled', 'resumeAfterHandoff': False,
+                                         'revision': saved['revision'] + 1}, check_writer)
+            finally:
+                held.release()
+        return True
 
     async def integration_validation_supported(self, session_id):
         """Require a positive current-worker capability; older adapters refuse."""

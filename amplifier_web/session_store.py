@@ -600,6 +600,7 @@ def fork_session(home, source, target_id, *, turn=None, after_message_id=None, b
             data = json.loads(path.read_text())
             if name == "control-state.json":
                 data["goal"] = None
+                data.pop("executionSuspension", None)
                 if bundle:
                     from .bundle_selection import reset_controls
                     data = reset_controls(data, reset_model=reset_model)

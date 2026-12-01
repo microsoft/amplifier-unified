@@ -74,8 +74,10 @@ def _configuration_activity(service, runtime_observation):
 
 def _settings_hold(service, session, *, activity=None):
     """Recovery is local to the conversation; only actual work holds an update."""
-    if session.get('status') not in {'idle', 'stopped', 'interrupted', 'error'}:
+    if session.get('status') not in {'idle', 'stopped', 'interrupted', 'error', 'paused'}:
         return _hold('session-not-quiescent', 'Conversation has not reached a quiescent state')
+    if session.get('status') == 'paused' and _conversation_working(session, service.runtime):
+        return _hold('paused-execution-pending', 'Paused conversation has not released its runtime')
     if any(row.get('phase') == 'pending' for row in session.get('worktreeHandoffs', [])):
         return _hold('checkout-handoff-pending', 'Checkout handoff has not settled')
     if any(turn.get('phase') == 'running' for turn in current_execution(session).get('turns', [])):
@@ -93,15 +95,31 @@ def _settings_hold(service, session, *, activity=None):
                  'Configuration recovery remains held; no configuration work is executing', quiescent=True)
 
 
-def _conversation_working(session):
+def _conversation_working(session, runtime=None):
     from .message_delivery import sending_input
-    return session.get('status') in {'working', 'starting', 'stopping'} or (session.get('status') == 'ready' and
+    if session.get('status') == 'paused':
+        # Display state alone never proves process release. Inspect only this
+        # exact paused owner; ordinary status/publication performs no such read.
+        if (session['id'] in getattr(runtime, 'workers', {})
+                or session['id'] in getattr(runtime, '_preparations', {})):
+            return True
+        inspect = getattr(runtime, 'execution_status', None)
+        if not callable(inspect):
+            return True
+        try:
+            status = inspect(session)
+        except (ValueError, OSError, RuntimeError):
+            return True
+        marker = session.get('executionSuspension') or {}
+        return not (status.get('supported') is True and status.get('state') == 'paused'
+                    and status.get('released') is True and status.get('epoch') == marker.get('epoch'))
+    return session.get('status') in {'working', 'starting', 'stopping', 'pausing', 'resuming'} or (session.get('status') == 'ready' and
         (sending_input(session) or
          any(turn.get('phase') == 'running' for turn in current_execution(session).get('turns', []))))
 
 
 def _worker_working(worker):
-    return worker.get('status') in {'starting', 'running', 'stopping', 'queued'}
+    return worker.get('status') in {'starting', 'running', 'stopping', 'queued', 'pausing', 'resuming'}
 
 
 def working_sessions(service):
@@ -111,7 +129,7 @@ def working_sessions(service):
     current execution and resident input are read only when status is `ready`.
     The owner's uninstall asks this before a normal stop would interrupt work.
     """
-    return sum(_conversation_working(row) or any(_worker_working(worker) for worker in row.get('workers', []))
+    return sum(_conversation_working(row, getattr(service, 'runtime', None)) or any(_worker_working(worker) for worker in row.get('workers', []))
                for row in service.state.get('sessions', []))
 
 
@@ -200,7 +218,7 @@ def assess(service, *, session_id=None):
                 # Support reports never include chat names, IDs, paths or values.
                 holds.append({'sessionRef': hashlib.sha256(sid.encode()).hexdigest()[:16],
                               **{key: hold[key] for key in ('quiescent', 'reasonCode', 'scope')}})
-        if _conversation_working(session):
+        if _conversation_working(session, runtime):
             add('conversation', 'Conversation work is running or finishing', sid)
         for worker in session.get('workers', []):
             if _worker_working(worker):

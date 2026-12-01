@@ -1,12 +1,12 @@
-"""Cooperative app replacement using the existing update and input receipts.
+"""Thin caller of the agent's pause/release/resume boundary.
 
-The ordinary staged update stays open to work. An explicit safe update also
-holds new input while current work saves and yields. Older pre-replacement holds can be withdrawn
-through their existing receipts. No input or uncertain effect is replayed.
+Steering remains open while waiting. Actual replacement holds new admission;
+the agent owns its execution and this caller never recreates a turn.
 """
 import copy
 import json
 import uuid
+from contextlib import ExitStack
 
 
 class UpdateDeferred(Exception):
@@ -17,9 +17,9 @@ class UpdateDeferred(Exception):
 
 
 def held(service):
-    from .safe_update import waiting
-    state = service.state.get('updates', {})
-    return bool(waiting(state)) or (state.get('drain') or {}).get('phase') in {'draining', 'replacing', 'releasing'}
+    """Pause leaves steering open; only actual replacement holds admission."""
+    return (service.state.get('updates', {}).get('drain') or {}).get('phase') in {
+        'draining', 'replacing', 'releasing'}
 
 
 def new_work(action, args):
@@ -42,11 +42,11 @@ def input_gate(service, sid=None, identity=None):
 
 
 def retains_worker(service, runtime, sid):
-    drain = service.state.get('updates', {}).get('drain') or {}
-    boundary = drain.get('workers', {}).get(sid) or {}
+    current = service.state.get('updates', {}).get('drain') or {}
+    row = current.get('workers', {}).get(sid) or {}
     worker = getattr(runtime, 'workers', {}).get(sid) or {}
-    return (drain.get('phase') in {'waiting', 'draining'} and boundary and not boundary.get('ready')
-            and worker.get('runtimeOwnerId') == boundary.get('owner'))
+    return bool(current.get('phase') == 'waiting' and row.get('epoch') and not row.get('ready')
+                and worker.get('runtimeOwnerId') == row.get('owner'))
 
 
 def bind(service, runtime):
@@ -62,12 +62,6 @@ def bind(service, runtime):
     if retention := getattr(runtime, 'retention', None):
         existing = retention.protected
         retention.protected = lambda sid: existing(sid) or retains_worker(service, runtime, sid)
-
-
-def binding(session):
-    return {key: copy.deepcopy(session.get(key, default)) for key, default in (
-        ('interruptionRevision', 0), ('executionRevision', 0), ('workspace', None),
-        ('workingDirectory', None), ('configurationPendingRevision', 0))}
 
 
 def wait_receipt(service, sid, identity):
@@ -105,16 +99,81 @@ def save_wait(service, row, status):
 
 
 def pending_waiters(current):
-    workers = current.get('workers', {})
-    if current.get('phase') == 'waiting':
-        return workers
-    # A different update may finish before a withdrawn wait can queue its
-    # continuation. Carry that durable recovery through the next boundary.
-    return {sid: row for sid, row in workers.items() if row.get('withdrawn')}
+    return current.get('workers', {}) if current.get('phase') == 'waiting' else {}
+
+
+def _guard(service, current, row, *, resume=False):
+    """Update identity only; execution/settings authority belongs to the agent."""
+    from .errors import AppError
+    session = service._session(row['sessionId'])
+    if (service.state['updates'].get('drain') is not current
+            or current['workers'].get(row['sessionId']) is not row
+            or current.get('phase') != ('releasing' if resume else 'waiting')
+            or session.get('interruptionRevision', 0) != row['interruptionRevision']
+            or service.assignments.blocked(session)):
+        raise AppError('This update pause was cancelled or its owner changed.', 409)
+    if resume and current.get('result') == 'installed' and not verified_target(service.update_manager, current):
+        raise AppError('The requested replacement is not confirmed.', 409)
+
+
+async def _status(service, session):
+    if session['id'] in getattr(service.runtime, 'workers', {}):
+        return await service.runtime.control(session['id'], 'execution.status', {})
+    return service.runtime.execution_status(session)
+
+
+async def request_pause(manager, sid, *, command_id=None):
+    service = manager.service
+    async with service.lock:
+        current = service.state['updates'].get('drain') or {}
+        if current.get('phase') != 'waiting' or sid in current.get('workers', {}):
+            return
+        session = service._session(sid)
+        worker = getattr(service.runtime, 'workers', {}).get(sid) or {}
+        if not worker.get('runtimeOwnerId'):
+            return
+        epoch = str(uuid.uuid5(uuid.NAMESPACE_URL,
+            f"update-pause:{current['attemptId']}:{sid}:{worker['runtimeOwnerId']}"))
+        row = {'sessionId': sid, 'owner': worker['runtimeOwnerId'], 'epoch': epoch,
+               'interruptionRevision': session.get('interruptionRevision', 0),
+               'ready': False, 'waitingFor': ['agent-pause'], 'initializing': True}
+        if command_id:
+            row.update(commandId=command_id, explicit=True)
+        current['workers'][sid] = row
+        service._publish_changes(globals={'updates'})
+    try:
+        # Observation has no pause effect. Unsupported owners finish naturally.
+        status = await _status(service, session)
+        _guard(service, current, row)
+        if not status.get('supported'):
+            row.update(ready=True, naturalFinish=True, waitingFor=[])
+        else:
+            row['pauseRequested'] = True
+            async with service.lock:
+                _guard(service, current, row)
+                service._publish_changes(globals={'updates'})
+            status = await service.runtime.control(sid, 'execution.pause',
+                {'epoch': epoch, 'resumeAfterHandoff': True},
+                guard=lambda: _guard(service, current, row))
+            row['state'] = status.get('state')
+    except Exception:
+        if row.get('pauseRequested'):
+            # After admission inspect this epoch; never reissue Pause.
+            row.update(unknown=True, waitingFor=['pause-outcome-unknown'])
+        else:
+            # A failed read-only query has no pause effect. Actual work still
+            # blocks replacement through ordinary readiness.
+            row.update(ready=True, naturalFinish=True, waitingFor=[], capabilityUnavailable=True)
+    finally:
+        async with service.lock:
+            row['initializing'] = False
+            save_wait(service, row, 'unknown' if row.get('unknown') else 'waiting')
+            service._publish_changes(globals={'updates'})
+    manager.wakeup.set()
 
 
 async def wait_for_update(service, args, command_id, *, origin, guard=None):
-    """Enroll one caller, not all active work, in the existing native boundary."""
+    """Translate the existing public action; never recreate a goal or input."""
     from .errors import AppError
     from .update_restart import target
     if not isinstance(command_id, str) or not command_id:
@@ -132,222 +191,115 @@ async def wait_for_update(service, args, command_id, *, origin, guard=None):
         if not manager or target(manager) != args['target']:
             raise AppError('The staged update or host changed. Inspect its current target.', 409)
         session = service._session(args['sessionId'])
-        lineage = {}
-        if origin not in {'ui', 'user'}:
-            transport, active = service.collaboration.active_binding(session)
-            worker_owner = (getattr(service.runtime, 'workers', {}).get(session['id']) or {}).get('runtimeOwnerId')
-            if transport.get('_runtimeOwnerId') != worker_owner:
-                raise AppError('The requesting runtime owner changed.', 409)
-            inputs = transport.get('_inputBindings')
-            if (isinstance(inputs, list) and 0 < len(inputs) <= 128
-                    and all(isinstance(item, dict) and isinstance(item.get('inputId'), str)
-                            and item['inputId'] and item['inputId'] in active.get('inputIds', [])
-                            for item in inputs)):
-                # Capture only the admitted transport assignment, before yield.
-                # Missing proof can still wait, but cannot later supply authority.
-                lineage = service.collaboration.lineage(session, origin)
         task = session.get('task') or service.coordination.task(session['id'])
-        if args.get('expectedTaskId') is not None and (task or {}).get('id') != args['expectedTaskId']:
-            raise AppError('The saved task was replaced; inspect its identity before waiting for an update.', 409)
-        worker = getattr(service.runtime, 'workers', {}).get(session['id'])
+        worker = getattr(service.runtime, 'workers', {}).get(session['id']) or {}
+        if origin not in {'ui', 'user'}:
+            transport, _ = service.collaboration.active_binding(session)
+            if transport.get('_runtimeOwnerId') != worker.get('runtimeOwnerId'):
+                raise AppError('The requesting runtime owner changed.', 409)
         if (not task or task.get('status') != 'active' or task.get('revision') != args['expectedRevision']
-                or session.get('status') != 'working' or not worker or not worker.get('runtimeOwnerId')
+                or args.get('expectedTaskId', task['id']) != task['id']
+                or session.get('status') != 'working' or not worker.get('runtimeOwnerId')
                 or session.get('configurationBusy') or service.assignments.blocked(session)):
             raise AppError('An exact active task and its running owner are required.', 409)
         current = service.state['updates'].get('drain') or {}
         expected = {key: args['target'][key] for key in ('attemptId', 'revision', 'generation')}
         if current.get('phase') not in {None, 'released', 'waiting'} or (
                 current.get('phase') == 'waiting' and current['target'] != expected):
-            raise AppError('Another update boundary is still retained; inspect it before proceeding.', 409)
+            raise AppError('Another update is still settling.', 409)
         if current.get('phase') != 'waiting':
             current = {'attemptId': expected['attemptId'], 'target': expected, 'phase': 'waiting',
-                       'hostInstanceId': service.instance_id, 'workers': pending_waiters(current), 'messages': []}
+                       'hostInstanceId': service.instance_id, 'workers': {}, 'messages': []}
+            service.state['updates']['drain'] = current
         if session['id'] in current['workers']:
-            raise AppError('This owner already has a saved update wait. Inspect updates.drain.', 409)
-        from .task_binding import continuation_epoch
-        row = {'sessionId': session['id'], 'owner': worker['runtimeOwnerId'],
-            'boundaryId': str(uuid.uuid5(uuid.NAMESPACE_URL, 'update-wait:' + command_id)),
-            'commandId': command_id, 'explicit': True, 'binding': binding(session),
-            'updateTarget': expected, 'accessRevision': service.access_mode.snapshot(session)['revision'],
-            'taskBinding': {'taskId': task['id'], 'taskRevision': task['revision'],
-                            'taskContinuationEpoch': continuation_epoch(task)},
-            'generationId': (session.get('collaborationGeneration') or {}).get('id'),
-            'lastInputId': latest_input(session, service=service), 'ready': False,
-            'initializing': True, 'waitingFor': ['native-boundary']}
-        current['workers'][session['id']] = row
-        service.state['updates']['drain'] = current
+            raise AppError('This owner already has a saved update wait.', 409)
         receipt = {'commandAction': 'task.waitForUpdate', 'requestId': command_id,
-                   'origin': origin, **copy.deepcopy(lineage),
-                   'arguments': copy.deepcopy(args), 'status': 'waiting', 'admissionStatus': 'pending',
-                   'boundaryId': row['boundaryId'],
+                   'origin': origin, 'arguments': copy.deepcopy(args), 'status': 'waiting',
                    'readRef': {'action': 'task.receipt', 'args': {'sessionId': session['id'], 'commandId': command_id}}}
         service.collaboration.insert(command_id, command_id, receipt)
         service._publish_changes(globals={'updates'})
-    # The intent is durable before the native effect. Unknown admission is kept
-    # as unknown, never retried as another boundary.
-    try:
-        result = await service.runtime.handoff_boundary(row['sessionId'], row['boundaryId'], update=True,
-            receipt={'updateWait': {'owner': row['owner'], 'generationId': row['generationId'],
-                                    **({'saveAndYield': True} if current.get('safeUpdate') else {}),
-                                    **row['taskBinding']}})
-    except BaseException:
+    await request_pause(manager, session['id'], command_id=command_id)
+    return {'accepted': True, 'result': wait_receipt(service, session['id'], command_id)['receipt']}
+
+
+async def _close_legacy_wait(service, row):
+    """End an old hook or prove its writer absent; never recreate its input."""
+    worker = getattr(service.runtime, 'workers', {}).get(row['sessionId']) or {}
+    if worker.get('runtimeOwnerId') != row.get('owner'):
+        boundary = getattr(service.runtime, 'stopped_boundary', None)
+        if not callable(boundary):
+            return False
+        # A restarted host cannot ask an ended process to remove its hook.
+        # Use the existing native writer boundary, including its preparation
+        # and ownership checks, and commit withdrawal while that lease is held.
         async with service.lock:
-            row.update(waitingFor=['boundary-outcome-unknown'], unknown=True, initializing=False)
-            receipt.update(status='unknown', admissionStatus='unknown', boundary=copy.deepcopy(row))
-            service.collaboration.save(command_id, receipt)
-            service._publish_changes(globals={'updates'})
-        raise
-    async with service.lock:
-        row.update(result, initializing=False)
-        receipt['admissionStatus'] = 'acknowledged'
-        receipt['boundary'] = copy.deepcopy(result)
-        service.collaboration.save(command_id, receipt)
-        service._publish_changes(globals={'updates'})
-    manager.wakeup.set()
-    return {'accepted': True, 'result': {**receipt, 'boundary': copy.deepcopy(result)}}
+            with ExitStack() as held:
+                try:
+                    held.enter_context(boundary(service._session(row['sessionId'])))
+                except (OSError, ValueError, RuntimeError):
+                    return False
+                row.update(ready=True, waitingFor=[],
+                           suppressed='The earlier update wait ended; no input was replayed.')
+                save_wait(service, row, 'withdrawn')
+                service._publish_changes(globals={'updates'})
+        return True
+    result = await service.runtime.handoff_boundary(row['sessionId'], row['boundaryId'], cancel=True)
+    if result.get('cancelled') is not True:
+        return False
+    row.update(ready=True, waitingFor=[], suppressed='The earlier update wait ended; no input was replayed.')
+    save_wait(service, row, 'withdrawn')
+    return True
 
 
 async def observe_waiters(manager):
-    """Inspect enrolled owners; return False while exact cancellation is pending."""
     service = manager.service
-    current = service.state['updates'].get('drain') or {}
-    phase = current.get('phase')
-    if phase not in {'waiting', 'released'} or any(
-            service.state['updates'].get(key) for key in ('pendingRestart', 'pendingReplacement')):
+    state = service.state['updates']
+    current = state.get('drain') or {}
+    if current.get('phase') != 'waiting' or any(state.get(k) for k in ('pendingRestart', 'pendingReplacement')):
         return
-    def retained(row):
-        return (service.state['updates'].get('drain') is current
-                and current.get('phase') == phase
-                and current['workers'].get(row['sessionId']) is row)
-
-    async def observe_checkpoint(sid, row, worker):
-        if worker.get('runtimeOwnerId') != row['owner']:
-            result = {'unknown': True, 'waitingFor': ['original-owner-unavailable']}
-        else:
-            try:
-                result = await service.runtime.handoff_boundary(sid, row['boundaryId'], update=True,
-                    receipt={'updateWait': {'owner': row['owner'], 'observeOnly': True}})
-            except Exception:
-                result = {'unknown': True, 'waitingFor': ['boundary-outcome-unknown']}
-        async with service.lock:
-            if retained(row):
-                row.update(result)
-                save_wait(service, row, 'unknown' if row.get('unknown') else
-                          'checkpoint_ready' if row.get('ready') else 'waiting')
-                service._publish_changes(globals={'updates'})
-
-    pending_cancellations = []
     for sid, row in list(current['workers'].items()):
-        if not retained(row) or phase == 'released' and not row.get('withdrawn'):
-            continue
-        if row.get('initializing') and current.get('hostInstanceId') != service.instance_id:
-            async with service.lock:
-                if not retained(row):
-                    continue
-                row.update(initializing=False, unknown=True, waitingFor=['boundary-outcome-unknown'])
-                save_wait(service, row, 'unknown')
-                service._publish_changes(globals={'updates'})
-        if row.get('initializing'):
-            continue
-        worker = getattr(service.runtime, 'workers', {}).get(sid) or {}
-        if row.get('naturalFinish'):
-            continue
-        if row.get('suppressed') and worker.get('runtimeOwnerId') != row['owner']:
-            continue
-        reason = row.get('suppressed') or continuation_guard(service, {'updateYield': row}, authority_only=True)
-        pending = service.state['updates'].get('pendingApp') or {}
-        changed = current.get('restartRefused') or any(
-            pending.get(key) != current['target'].get(key) for key in ('attemptId', 'revision', 'generation'))
-        withdrawn = (changed or row.get('withdrawn')) and not reason and not row.get('unknown')
-        if withdrawn and not row.get('ready'):
-            # Keep the hook until the current turn has actually yielded. Merely
-            # cancelling it can race that yield and strand an active objective.
-            await observe_checkpoint(sid, row, worker)
-            if not retained(row) or not row.get('ready') or row.get('unknown'):
-                continue
-        if (changed or row.get('withdrawn')) and not reason:
-            reason = 'The staged update changed; this wait cannot follow a different target.'
-        if reason:
-            # A saved withdrawn row proves this exact native cancellation. A
-            # storage retry (including after restart) must not repeat it.
-            cancelled = row.get('withdrawn') is True
-            if not cancelled and worker.get('runtimeOwnerId') == row['owner']:
-                try:
-                    result = await service.runtime.handoff_boundary(sid, row['boundaryId'], cancel=True,
-                        receipt={'updateWait': {'owner': row['owner']}})
-                    if result == {'ready': False, 'waitingFor': ['boundary-reply'], 'requestPending': True}:
-                        # The runtime still owns this exact shielded reply. Keep
-                        # its receipt and checkpoint, but do not release the wait
-                        # or permit replacement before cancellation is confirmed.
-                        pending_cancellations.append(row)
-                        continue
-                    if result.get('cancelled') is not True:
-                        raise RuntimeError('The original worker did not confirm cancellation of its update wait.')
-                except Exception:
-                    async with service.lock:
-                        if not retained(row):
-                            continue
-                        raise
-                cancelled = True
-            async with service.lock:
-                if not retained(row):
-                    continue
-                resume = (withdrawn and cancelled and not row.get('unknown')
-                          and not continuation_guard(service, {'updateYield': row}, authority_only=True))
-                if resume:
-                    row['withdrawn'] = True
-                else:
-                    row['suppressed'] = reason
-                save_wait(service, row, 'withdrawn' if resume else 'suppressed')
-                if resume:
-                    # Commit the confirmed checkpoint/cancellation first. Keep
-                    # its slot if source creation or continuation publication
-                    # fails, so an ordinary tick can finish the durable queue.
-                    service._publish_changes(globals={'updates'})
-                    queued = enqueue_goal(service, current, row)
-                    save_wait(service, row, 'withdrawn')
-                    if queued is False:
-                        service._publish_changes(globals={'updates'})
-                        continue
-                if cancelled:
-                    # Retain the old command receipt, not an active slot that
-                    # prevents this owner from making a fresh explicit wait.
-                    del current['workers'][sid]
-                service._publish_changes(globals={'updates'})
-            service._task(service.collaboration.drain(sid))
-            continue
-        if row.get('unknown'):
-            continue
+        if service.state['updates'].get('drain') is not current:
+            return
         if row.get('ready'):
             continue
-        await observe_checkpoint(sid, row, worker)
-    async with service.lock:
-        if any(retained(row) for row in pending_cancellations):
-            return False
-        if (service.state['updates'].get('drain') is not current or current.get('phase') != 'waiting'
-                or not all(row.get('suppressed') for row in current['workers'].values())):
-            return
-        if not current.get('safeUpdate'):
-            current.update(phase='released', result='superseded')
+        if row.get('initializing'):
+            if current.get('hostInstanceId') == service.instance_id:
+                continue
+            row.update(initializing=False, unknown=True)
+        session = service._session(sid)
+        if row.get('epoch'):
+            status = ({'state': 'cancelled'} if session.get('interruptionRevision', 0) != row['interruptionRevision']
+                      else await _status(service, session))
+            if service.state['updates'].get('drain') is not current or current['workers'].get(sid) is not row:
+                return
+            if status.get('state') in {'cancelled', 'completed'}:
+                row.update(ready=True, state=status.get('state'), waitingFor=[], resumeRequested=True)
+            elif status.get('epoch') == row['epoch'] and status.get('state') == 'paused':
+                if not status.get('released'):
+                    status = await service.runtime.control(sid, 'execution.release', {'epoch': row['epoch']},
+                        guard=lambda: _guard(service, current, row))
+                _guard(service, current, row)
+                if status.get('released') is True:
+                    row.update(ready=True, state='paused', unknown=False, waitingFor=[])
+            else:
+                row['state'] = status.get('state')
+        elif not row.get('suppressed'):
+            await _close_legacy_wait(service, row)
+        async with service.lock:
+            save_wait(service, row, 'paused' if row.get('state') == 'paused' and row.get('ready') else 'waiting')
             service._publish_changes(globals={'updates'})
-            return
-        # Before replacement starts, loss of the chosen candidate withdraws
-        # this wait on the original host. Preserve admission until saved input
-        # has actually been released. An uncertain replacement never enters here.
-        state = service.state['updates']
-        pending = state.get('pendingApp') or {}
-        if (current['hostInstanceId'] != service.instance_id
-                or (not current.get('restartRefused') and all(pending.get(k) == v for k, v in current['target'].items()))):
-            return
-        current.update(phase='releasing', result='withdrawn')
-        service._publish_changes(globals={'updates'})
-    await finish(manager, 'withdrawn')
+    if state.get('drain') is not current:
+        return
+    pending = state.get('pendingApp') or {}
+    changed = current.get('restartRefused') or any(pending.get(k) != v for k, v in current['target'].items())
+    # Only the original host can prove this pre-effect withdrawal.
+    if changed and current.get('hostInstanceId') == service.instance_id and all(
+            row.get('ready') for row in current['workers'].values()):
+        async with service.lock:
+            current.update(phase='releasing', result='withdrawn')
+            service._publish_changes(globals={'updates'})
+        await finish(manager, 'withdrawn')
 
-
-def same_owner(service, row):
-    session = service._session(row['sessionId'])
-    return (binding(session) == row['binding']
-            and not service.assignments.blocked(session))
 
 
 def hold_message(service, session, message):
@@ -376,73 +328,36 @@ def hold_message(service, session, message):
 
 
 async def prepare(manager, release):
-    """Check staged readiness against the retained admission and worker state."""
     service = manager.service
     prior = service.state['updates'].get('drain') or {}
     if prior.get('phase') == 'draining':
-        # Older hosts could freeze all work before a restart was possible.
-        # Withdraw only that pre-replacement boundary using its saved receipts.
-        # A released continuation may not have reached admission yet: do not
-        # replace the host in the same observation that releases its work.
         await finish(manager, 'withdrawn')
         return False
     if prior.get('phase') == 'waiting':
-        if await observe_waiters(manager) is False:
+        await observe_waiters(manager)
+        if prior.get('phase') != 'waiting' or any(not row.get('ready') for row in prior['workers'].values()):
             return False
-        if any(not row.get('ready') and not row.get('suppressed') for row in prior['workers'].values()):
-            return False
-        # Saved settings freshness waits for the enrolled writer's checkpoint.
-        # Once positively ready, retire that exact idle owner rather than
-        # weakening the application gate's real writer-absence requirement.
-        for sid, row in list(prior['workers'].items()):
-            session = service._session(sid)
-            if (row.get('ready') and not row.get('suppressed') and session.get('configurationPending')
-                    and not session.get('configurationBusy') and not session.get('pendingConfiguration')
-                    and not session.get('configurationOperationFence')):
-                if (service.state['updates'].get('drain') is not prior
-                        or continuation_guard(service, {'updateYield': row}, authority_only=True)):
-                    return False
-                if sid in service.runtime.workers:
-                    if not await service.runtime.retire_idle(sid, row['owner'], guard=lambda:
-                            service.state['updates'].get('drain') is not prior
-                            or continuation_guard(service, {'updateYield': row}, authority_only=True)):
-                        return False
-                if (service.state['updates'].get('drain') is not prior
-                        or continuation_guard(service, {'updateYield': row}, authority_only=True)):
-                    return False
-    if prior.get('safeUpdate') and prior.get('phase') == 'waiting':
         return all(release.get(k) == v for k, v in prior['target'].items()) and not manager.app_busy()
-    from .safe_update import component_restart
-    if component_restart(prior, release):
-        return not manager.app_busy()
     return not held(service) and not manager.app_busy()
 
 
 def begin_replacement(manager, release):
-    """Commit this replacement under the final lock, preserving any earlier safe hold."""
+    """Close admission at the actual process handoff, under its final lock."""
     service = manager.service
     identity = manager.diagnostics.state['attemptId']
     prior = service.state['updates'].get('drain') or {}
-    from .safe_update import component_restart
-    if component_restart(prior, release):
-        if release['attemptId'] != identity:
-            raise ValueError('The prepared component restart changed.')
-        prior['componentRestart'] = {key: release[key] for key in ('attemptId', 'generation', 'revision')}
-        prior['componentsReady'] = False
-        return
-    if prior.get('safeUpdate') and prior.get('phase') == 'waiting':
-        expected = {key: release.get(key) for key in ('attemptId', 'generation', 'revision')}
-        if prior['target'] != expected or identity != expected['attemptId']:
-            raise ValueError('The prepared safe update changed before replacement.')
+    if prior.get('phase') == 'waiting':
+        if prior['target'] != {k: release.get(k) for k in ('attemptId', 'generation', 'revision')} or identity != prior['attemptId']:
+            raise ValueError('The prepared update changed before replacement.')
+        if any(not row.get('ready') for row in prior['workers'].values()):
+            raise ValueError('An agent has not confirmed its update pause.')
         prior['phase'] = 'replacing'
         return
-    workers = pending_waiters(prior)
     service.state['updates']['drain'] = {
-        'attemptId': identity,
-        'target': {'attemptId': identity, 'revision': release['revision'],
-                   'generation': release.get('generation')},
-        'phase': 'replacing', 'hostInstanceId': service.instance_id,
-        'workers': workers, 'messages': []}
+        'attemptId': identity, 'target': {'attemptId': identity, 'revision': release['revision'],
+        'generation': release.get('generation')}, 'phase': 'replacing',
+        'hostInstanceId': service.instance_id, 'workers': {}, 'messages': []}
+
 
 
 def hold_for_restart(service, identity, target):
@@ -473,158 +388,75 @@ def latest_input(session, excluding_request=None, *, service=None):
 
 
 def owner_waiting(service, sid):
+    # New steering reaches the paused agent. Old waits retain their exclusion
+    # until their original hook acknowledges withdrawal.
     current = service.state.get('updates', {}).get('drain') or {}
     row = current.get('workers', {}).get(sid) or {}
-    return (row.get('explicit') and not row.get('suppressed')
-        and not continuation_guard(service, {'updateYield': row}, authority_only=True)
-        and (current.get('phase') != 'released' or row['updateTarget'] != current.get('target')
-             or not verified_target(service.update_manager, current)))
+    return bool(row.get('explicit') and not row.get('epoch') and not row.get('suppressed')
+                and current.get('phase') in {'waiting', 'draining'})
 
 
 def continuation_guard(service, request, *, authority_only=False):
-    row = request['updateYield']
-    if not same_owner(service, row):
-        return 'Stop, assignment or execution placement changed after the update boundary.'
-    session = service._session(row['sessionId'])
-    if 'generationId' in row and (session.get('collaborationGeneration') or {}).get('id') != row['generationId']:
-        return 'New input has already continued this conversation after its saved update boundary.'
-    if 'lastInputId' in row and latest_input(session, request.get('requestId'),
-            service=service if row.get('explicit') else None) != row['lastInputId']:
-        return 'New input has already been saved after this conversation’s update boundary.'
-    task = session.get('task') or service.coordination.task(row['sessionId'])
-    from .task_binding import matches
-    if not matches(task, row['taskBinding']) or task.get('status') != 'active':
-        return 'The saved task changed or is no longer active.'
-    if session.get('configurationBusy'):
-        return 'Conversation settings are still being applied.'
-    if row.get('explicit'):
-        if service.access_mode.snapshot(session)['revision'] != row.get('accessRevision'):
-            return 'Access authority changed after the update wait.'
-        if task.get('revision') != row['taskBinding']['taskRevision']:
-            return 'The task was revised after the update wait.'
-        if not authority_only and (row.get('suppressed') or row.get('unknown')):
-            return row.get('suppressed') or 'The saved native boundary has an unknown outcome.'
-        if request.get('terminalOutcome'):
-            if row.get('withdrawn'):
-                if not row.get('ready') or held(service) or any(
-                        service.state['updates'].get(key) for key in ('pendingRestart', 'pendingReplacement')):
-                    return 'The withdrawn wait has no checkpoint or replacement is still underway.'
-                return
-            manager = service.update_manager
-            current = service.state['updates'].get('drain') or {}
-            if (current.get('phase') != 'released' or row['updateTarget'] != current.get('target')
-                    or not verified_target(manager, current)):
-                return 'The exact healthy update and released drain are not confirmed.'
+    return 'This earlier update continuation is retained for inspection. No new turn was sent.'
 
 
 def verified_target(manager, drain):
     state = manager.service.state['updates']
-    from .safe_update import adoption_target
     result = state.get('applicationResult') or {}
     return (result.get('phase') == 'restart-ack'
-        and all(result.get(key) == adoption_target(drain).get(key) for key in ('attemptId', 'revision'))
+        and all(result.get(key) == drain.get('target', {}).get(key) for key in ('attemptId', 'revision'))
         and manager.running_identity.get('revision') == result.get('revision')
         and manager.running_identity.get('version') == result.get('version')
         and manager.service.instance_id != drain.get('hostInstanceId')
         and not any(state.get(key) for key in ('pendingApp', 'pendingRestart', 'pendingReplacement')))
 
 
-def enqueue_goal(service, drain, row):
-    goal, task = row.get('yieldedGoal'), row.get('task')
-    if row.get('explicit') and (not row.get('ready') or not row.get('withdrawn') and (
-            row['updateTarget'] != drain.get('target') or drain.get('result') != 'installed'
-            or not verified_target(service.update_manager, drain))):
-        return
-    if not goal or not task or task.get('status') != 'active':
-        return
-    if goal.get('cap') is not None and goal.get('turns_used', 0) >= goal['cap']:
-        return
-    sid = row['sessionId']
-    session = service._session(sid)
-    from .task_binding import continuation_epoch
-    proof = {**row, 'taskBinding': row.get('taskBinding') or {
-        'taskId': task['id'], 'taskRevision': task['revision'],
-        'taskContinuationEpoch': continuation_epoch(task)}}
-    if continuation_guard(service, {'updateYield': proof}):
-        return
-    # Existing messages take precedence, without minting another wakeup.
-    from .message_delivery import find_message
-    if any(owner == sid and (find_message(session, identity) or {}).get('delivery', {}).get('status')
-           in {'accepted', 'sending', 'unknown', 'queued_for_update'} for owner, identity in drain['messages']):
-        return
-    for identity, encoded in service.collaboration.fair_rows(sid):
-        receipt = json.loads(encoded)
-        if not service.collaboration.guard(receipt):
-            if row.get('explicit'):
-                row['continuationRequestId'] = receipt['requestId']
-            return
-    identity = ('update-wait-withdrawn:' + row['boundaryId'] if row.get('withdrawn') else
-                'update-wait:' + drain['attemptId'] + ':' + sid)
-    owner = service.collaboration
-    saved = service.db.execute('SELECT receipt FROM commands WHERE id=?', (identity,)).fetchone()
-    if saved:
-        request = json.loads(saved[0])
-    else:
-        from .collaboration import PROTOCOL
-        wait = owner.saved_wait(session, identity)
-        wait.update(proof['taskBinding'])
-        request = {'accepted': True, 'commandAction': 'updates.app', 'requestId': identity,
-            'senderSessionId': sid, 'target': {'sessionId': sid}, 'workspace': session['workspace'],
-            'origin': 'system', 'protocol': PROTOCOL, 'subscription': wait, 'updateYield': proof,
-            'terminalOutcome': {'status': 'observed', 'kind': 'observation',
-                'outcome': 'update-withdrawn' if row.get('withdrawn') else 'update-ready',
-                'qualified': False, 'outcomeRevision': 1,
-                'text': ('The requested update wait was withdrawn. ' if row.get('withdrawn') else
-                         'The updated app is ready. ' if drain.get('result') == 'installed' else
-                         'The app update was withdrawn before replacement. ') +
-                        'Continue the existing task from its saved progress. '
-                        'Keep its used budget and current instructions. Do not repeat previous inputs or completed or uncertain effects.'}}
-        owner.insert(identity, identity, request)
-        service.db.commit()
-    owner.enqueue_continuation(request)
-    if row.get('explicit'):
-        row['continuationSourceRequestId'] = request['requestId']
-        if request['subscription'].get('lastClaimedRevision'):
-            row['continuationRequestId'] = owner.continuation_identity(
-                request['subscription'], request['subscription']['lastClaimedRevision'])
-    # A temporary inbox limit retains the waiter for a later ordinary tick.
-    return request['subscription'].get('status') != 'backpressured'
-
-
 async def finish(manager, reason):
-    """Release known unattempted inputs, serially, after this attempt settles."""
+    """Resume exact saved executions, then release never-dispatched inputs."""
     service = manager.service
     drain = service.state['updates'].get('drain')
     if (not drain or drain.get('phase') not in {'draining', 'replacing', 'releasing'}
             or getattr(manager, '_releasing_update_inputs', False)):
         return
-    if (drain.get('safeUpdate') and reason != 'installed'
-            and not (drain.get('phase') == 'releasing' and drain.get('result') == 'withdrawn')):
-        return
     if reason == 'installed':
-        from .safe_update import adoption_target, ready_to_release
         result = service.state['updates'].get('applicationResult') or {}
-        if any(result.get(key) != adoption_target(drain).get(key) for key in ('attemptId', 'revision')):
+        if any(result.get(k) != drain.get('target', {}).get(k) for k in ('attemptId', 'revision')):
             return
-        if drain.get('safeUpdate') and (not verified_target(manager, drain) or not ready_to_release(manager, drain)):
-            return
-        if any(row.get('explicit') for row in drain['workers'].values()) and not verified_target(manager, drain):
+        if any(row.get('epoch') for row in drain['workers'].values()) and not verified_target(manager, drain):
             return
     else:
         from .updates import work_paused
-        if work_paused(service.state):
-            return  # Replacement uncertainty is not a presumed withdrawal.
+        if work_paused(service.state) or (drain.get('safeUpdate') and not (
+                drain.get('phase') == 'releasing' and drain.get('result') == 'withdrawn')):
+            return
     manager._releasing_update_inputs = True
     try:
-        for sid, row in drain['workers'].items():
-            if row.get('withdrawn'):
-                continue  # This exact cancellation is already durably confirmed.
-            worker = getattr(service.runtime, 'workers', {}).get(sid)
-            if worker and worker.get('runtimeOwnerId') == row['owner']:
-                await service.runtime.handoff_boundary(sid, row['boundaryId'], cancel=True)
+        for row in drain['workers'].values():
+            if not row.get('epoch') and not row.get('suppressed'):
+                if not await _close_legacy_wait(service, row):
+                    return
         async with service.lock:
             drain.update(phase='releasing', result=reason)
             service._publish_changes(globals={'updates'})
+        for sid, row in drain['workers'].items():
+            if not row.get('epoch') or row.get('resumeRequested') or row.get('naturalFinish'):
+                continue
+            async with service.lock:
+                # The instance consumes the plan before dispatch. This owner
+                # also records its one call before awaiting a potentially lost reply.
+                row['resumeRequested'] = True
+                service._publish_changes(globals={'updates'})
+            try:
+                _guard(service, drain, row, resume=True)
+                result = await service.runtime.resume_planned(service._session(sid), service.on_runtime_event,
+                    row['epoch'], guard=lambda: _guard(service, drain, row, resume=True))
+                row['resumeResult'] = result
+                save_wait(service, row, 'resumed' if result.get('resumed') else result.get('state', 'observed'))
+            except Exception:
+                row['resumeResult'] = {'state': 'unconfirmed'}
+                save_wait(service, row, 'unconfirmed')
+            async with service.lock:
+                service._publish_changes(globals={'updates'})
         from .message_delivery import find_message
         from .execution import ensure_turn
         from .external_conversation import is_shared
@@ -659,16 +491,6 @@ async def finish(manager, reason):
                 # retry that input or prevent other saved messages from settling.
                 pass
         async with service.lock:
-            for row in drain['workers'].values():
-                if row.get('withdrawn'):
-                    continue  # Ordinary observation retains/retries its original continuation.
-                eligible = (reason == 'installed' and row.get('updateTarget') == drain['target']
-                    and not continuation_guard(service, {'updateYield': row}))
-                if row.get('explicit') and not eligible:
-                    row['suppressed'] = (continuation_guard(service, {'updateYield': row})
-                        or 'The exact requested update was not confirmed; no update continuation was authorized.')
-                enqueue_goal(service, drain, row)
-                save_wait(service, row, 'adopted' if eligible else 'suppressed')
             drain.pop('releasingInput', None)
             drain['phase'] = 'released'
             service._publish_changes(globals={'updates'})

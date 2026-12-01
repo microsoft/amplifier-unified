@@ -274,36 +274,37 @@ async def test_candidate_isolated_validated_and_busy_host_not_replaced(tmp_path,
     assert service.state['updates']['phase']=='app-staged'
     await service.close()
 
-@pytest.mark.parametrize('observed', ['2.0.0', '2.0.1'])
-async def test_safe_update_second_candidate_pins_and_verifies_required_host_versions(tmp_path, monkeypatch, observed):
+@pytest.mark.parametrize('scope', [None, 'app', 'whole'])
+async def test_safe_update_activates_its_prepared_candidate_without_chasing_a_new_release(tmp_path, monkeypatch, scope):
     service = AppService(tmp_path, Runtime(), workspace=tmp_path)
     manager = UpdateManager(service)
     service.update_manager = manager
     state = service.state['updates']
-    revision = 'a' * 40
-    state['drain'] = {'safeUpdate': True, 'phase': 'replacing', 'attemptId': 'first',
-                      'target': {'revision': revision}, 'requiredHost': {'amplifier-core': {'version': '2.0.0'}},
-                      'workers': {}, 'messages': []}
-    state['application'] = {'status': 'update', 'revision': revision, 'latest': 'v99.0.0',
-                            'safeUpdateAttempt': 'first'}
-    async def process(*args, **kwargs):
-        if 'install' in args:
-            assert Path(args[args.index('--overrides') + 1]).read_text() == 'amplifier-core==2.0.0\n'
-        synthetic_tool_install(args, kwargs)
-        return '99.0.0' if '-c' in args else ''
-    previous = app_updates.components.read_graph
-    async def graph(*args, **kwargs):
-        return await previous(*args, **kwargs) + [{'name': 'amplifier-core', 'version': observed}]
-    monkeypatch.setattr(app_updates, 'process', process)
-    monkeypatch.setattr(app_updates.components, 'read_graph', graph)
+    candidate = {'revision': 'a' * 40, 'latest': 'v99.0.0',
+                 'generation': 'b' * 32, 'attemptId': 'c' * 32}
+    state.update(phase='app-staged', pendingApp=candidate,
+        application={'status': 'update', 'revision': 'd' * 40, 'latest': 'v100.0.0'},
+        drain={'safeUpdate': True, 'phase': 'waiting', 'attemptId': 'pause',
+               'target': {key: candidate[key] for key in ('revision', 'generation', 'attemptId')},
+               'workers': {}, 'messages': []})
+    if scope:
+        state['applicationIntent'] = {'id': 'selected-update', 'scope': scope}
+    from amplifier_web.updates import new_work_paused
+    assert not new_work_paused(service.state)
+    manager._update_health_initial = False
+    monkeypatch.setattr(manager, 'check_due', lambda: 'start')
+    activated = []
+    async def forbidden(*args, **kwargs):
+        pytest.fail('An explicit safe wait must keep the already prepared candidate')
+    async def activate(*args, **kwargs):
+        activated.append(dict(state['pendingApp']))
+    monkeypatch.setattr(manager, 'check', forbidden)
+    monkeypatch.setattr(app_updates, 'stage', forbidden)
+    monkeypatch.setattr(app_updates, '_activate', activate)
     try:
-        if observed == '2.0.0':
-            await app_updates.stage(manager)
-            assert state['pendingApp']['safeUpdateAttempt'] == 'first'
-        else:
-            with pytest.raises(ValueError, match='requested component revision'):
-                await app_updates.stage(manager)
-            assert not state.get('pendingApp')
+        await manager.tick()
+        assert activated == [candidate]
+        assert state['pendingApp'] == candidate
     finally:
         await service.close()
 

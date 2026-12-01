@@ -156,6 +156,8 @@ ACTION_DEFINITIONS = {
     "attachment.add": ("Attach a file or image up to 32 MB to a conversation draft. Provider-specific image limits still apply. expectedDraftId binds an upload admitted from an unnamed browser draft, including its exact creation handoff.", schema({"sessionId":{"type":["string","null"],"maxLength":200},"expectedDraftId":{"type":"string","pattern":"^[a-f0-9]{32}$"},"name":string(200),"base64":string(MAX_ENCODED_BYTES),"source":{"type":"string","enum":["clipboard-text"]}},["name","base64"])),
     "attachment.remove": ("Remove an attachment from a conversation draft", schema({"sessionId":{"type":["string","null"],"maxLength":200},"id":string(32)},["id"])),
     "conversation.delivery": ("Check a saved input's delivery without sending or starting work. Missing evidence remains uncertain.", schema({"sessionId": string(200), "inputId": string(200)}, ["sessionId", "inputId"])),
+    "conversation.pause": ("Pause this exact active run at its native boundary. The request does not claim completion; repeat the same command ID to inspect its outcome without sending it again.", schema({"sessionId": {**string(200), "minLength": 1}, "generationId": {**string(128), "minLength": 1}, "interruptionRevision": {"type": "integer", "minimum": 0}}, ["sessionId", "generationId", "interruptionRevision"])),
+    "conversation.resume": ("Resume the exact saved pause in this conversation. Preserve its original turn and input; Stop or changed ownership refuses admission. Repeat the same command ID to observe an uncertain request without replay.", schema({"sessionId": {**string(200), "minLength": 1}, "epoch": {**string(128), "minLength": 1}, "interruptionRevision": {"type": "integer", "minimum": 0}}, ["sessionId", "epoch", "interruptionRevision"])),
     "conversation.retry": ("Explicitly resend an unconfirmed latest message, preserving its input identity and attachments. Unknown delivery requires confirmUncertain after the user accepts that prior effects might repeat. Never call as a passive check.", schema({"sessionId": string(200), "inputId": string(200), "confirmUncertain": {"type": "boolean"}}, ["sessionId", "inputId"])),
     "conversation.stop": ("Stop session execution. Optional expectedExecution fences the original Stop intent against newer input or another interruption.", schema({"sessionId": string(200), "expectedExecution": schema({
         "interruptionRevision": {"type": "integer", "minimum": 0},
@@ -429,6 +431,7 @@ ACTION_POLICIES = {}
 for _access, _actions in {
     "caller_controlled": {
         "conversation.send", "conversation.stop", "conversation.retry", "conversation.configure", "worker.spawn",
+        "conversation.pause", "conversation.resume",
         "worker.message", "worker.steer", "worker.stop", "runtime.control", "message.edit",
         "session.warm", "session.takeover", "session.fork", "configuration.apply",
         "configuration.cancel", "bundle.switch", "bundle.fork", "bundle.save", "bundle.export",
@@ -685,8 +688,10 @@ class AppService:
         self.state["voice"] = {"status": "disconnected"}
         self.state["runtime"] = {"available": runtime is not None, "description": "Isolated Amplifier sessions; runtime is prepared on first use."}
         from .session_ownership import restore
+        paused_on_restore = set()
         for session in self.state["sessions"]:
             from .capacity import restore_observation
+            session['executionSuspensionSupported'] = False  # Live capability is not restart authority.
             restore_observation(session)
             restore(session)
             self.external_conversations.restore(session)
@@ -696,12 +701,17 @@ class AppService:
                 session["bundleChange"] = {"phase":"error", "error":"The app restarted during a bundle change. Load the conversation and preview again; work was not replayed."}
             session.pop("bundlePreview", None)
             restore_voice_usage(session)
-            interrupt_unfinished(session)
-            if session["status"] in {"working", "starting", "ready", "stopping"}:
+            from .execution import restore_suspension
+            native_paused = restore_suspension(session, self.data_dir)
+            if native_paused:
+                paused_on_restore.add(session['id'])
+            if not native_paused:
+                interrupt_unfinished(session)
+            if not native_paused and session["status"] in {"working", "starting", "ready", "stopping", "paused", "pausing", "resuming"}:
                 session["status"] = "interrupted"
                 session["activity"] = {"phase": "interrupted", "label": "Previous work was interrupted; it has not been replayed.", "activeTools": [], "updatedAt": time.time()}
             for worker in session.get("workers", []):
-                if worker.get("status") in {"working", "running", "starting", "queued", "pending", "stopping"} or worker.get("persistent") and worker.get("status") == "idle":
+                if not native_paused and (worker.get("status") in {"working", "running", "starting", "queued", "pending", "stopping", "paused"} or worker.get("persistent") and worker.get("status") == "idle"):
                     worker["status"] = "interrupted"
         if not self.state.get("defaultBundleMigration"):
             if self.state["settings"].get("bundle") == "foundation":
@@ -750,6 +760,8 @@ class AppService:
         from .diagnostics import Diagnostics
         self.diagnostics = Diagnostics(self)
         for session in self.state['sessions']:
+            if session['id'] in paused_on_restore:
+                continue  # The acknowledged native envelope still owns these inputs.
             for message in session.get('messages', []):
                 if (message.get('steering') or {}).get('disposition') in {'sending', 'queued'}:
                     from .conversation_steering import record as record_steering
@@ -793,7 +805,7 @@ class AppService:
         from .coordination import Coordination
         self.coordination = Coordination(self)
         from .collaboration import Collaboration
-        self.collaboration = Collaboration(self)
+        self.collaboration = Collaboration(self, native_paused=paused_on_restore)
         from .configuration_authority import ConfigurationAuthority
         self.configuration_authority = ConfigurationAuthority(self)
         from .access_mode import AccessMode
@@ -1598,6 +1610,7 @@ class AppService:
         from .state_records import load_owner
         saved, control = load_owner(self.db, identity)
         compacted = False
+        native_paused = False
         try:
             if saved is not None:
                 from .session_projection import hydrate
@@ -1625,15 +1638,19 @@ class AppService:
                 # gain permission to replay a command when it is first selected.
                 from .session_ownership import restore
                 from .capacity import restore_observation
+                session['executionSuspensionSupported'] = False
                 restore_observation(session)
                 restore(session)
                 self.external_conversations.restore(session)
                 settle_stream(session)
                 restore_voice_usage(session)
-                interrupt_unfinished(session)
+                from .execution import restore_suspension
+                native_paused = restore_suspension(session, self.data_dir)
+                if not native_paused:
+                    interrupt_unfinished(session)
                 from .management import Management
                 session['configurationBusy'] = Management.unresolved_configuration(session)
-                if session.get('status') in {'working', 'starting', 'ready', 'stopping'}:
+                if not native_paused and session.get('status') in {'working', 'starting', 'ready', 'stopping', 'paused', 'pausing', 'resuming'}:
                     session['status'] = 'interrupted'
                     session['activity'] = {'phase': 'interrupted', 'label': 'Previous work was interrupted; it has not been replayed.',
                                            'activeTools': [], 'updatedAt': time.time()}
@@ -1643,14 +1660,14 @@ class AppService:
                     session['bundleChange'] = {'phase': 'error', 'error': 'The app restarted during a bundle change. Load the conversation and preview again; work was not replayed.'}
                 session.pop('bundlePreview', None)
                 for message in session.get('messages', []):
-                    if (message.get('steering') or {}).get('disposition') in {'sending', 'queued'}:
+                    if not native_paused and (message.get('steering') or {}).get('disposition') in {'sending', 'queued'}:
                         from .conversation_steering import record as record_steering
                         record_steering(self, session, message.get('inputId'), 'unknown',
                             'The app restarted before steering application was confirmed. Nothing was resent.', preserve_pending_post=True)
-                    if message.get('delivery', {}).get('status') == 'sending':
+                    if not native_paused and message.get('delivery', {}).get('status') == 'sending':
                         self._delivery(session, message.get('inputId'), 'unknown')
                 for worker in session.get('workers', []):
-                    if worker.get('status') in {'working', 'running', 'starting', 'queued', 'pending', 'stopping'} or worker.get('persistent') and worker.get('status') == 'idle':
+                    if not native_paused and (worker.get('status') in {'working', 'running', 'starting', 'queued', 'pending', 'stopping', 'paused'} or worker.get('persistent') and worker.get('status') == 'idle'):
                         worker['status'] = 'interrupted'
             else:
                 if self.db.execute('SELECT 1 FROM history_local_rows WHERE id=?', (identity,)).fetchone():
@@ -1658,7 +1675,7 @@ class AppService:
                 session = self.cold_display.record({**metadata, 'historyLoaded': False, 'historyLoading': False,
                                                     'messages': [], 'workers': [], 'approvals': []})
             from .collaboration import restore_owner
-            restore_owner(session, self.instance_id)
+            restore_owner(session, self.instance_id, native_paused=native_paused)
             authority = getattr(self, 'configuration_authority', None)
             if authority is not None:
                 compacted = authority.reconcile(session) or compacted
@@ -2069,7 +2086,7 @@ class AppService:
         passive_task = action in {'task.get', 'task.history', 'task.detail', 'task.receipt'} or (
             action == 'runtime.control' and isinstance(args.get('operation'), str) and args['operation'] in
             {'task.get', 'task.history', 'task.detail', 'task.receipt'})
-        passive_metadata = passive_task or action.startswith('session.suggestion.') or action in {'assignment.brief', 'coordination.list', 'conversation.configuration', 'context.maintenance.status'}
+        passive_metadata = passive_task or action.startswith('session.suggestion.') or action in {'assignment.brief', 'coordination.list', 'conversation.configuration', 'context.maintenance.status', 'conversation.pause', 'conversation.resume'}
         if action in {'workspace.environments.removal.read', 'workspace.environments.removal.list'}:
             # Exact retained IDs only. General alias resolution can refresh
             # history and admit a dormant owner before the passive read runs.
@@ -2160,6 +2177,8 @@ class AppService:
             raise AppError('Use the operation-bound configuration recovery actions.', 403)
         if action == 'runtime.control' and args.get('operation', '').startswith('memory.'):
             raise AppError('Use the shared memory controls; model consolidation is internal.', 403)
+        if action == 'runtime.control' and args.get('operation', '').startswith('execution.'):
+            raise AppError('Use Pause or Resume for this conversation; native execution controls are private.', 403)
         if action == 'runtime.control' and args.get('operation', '').startswith(('task.', 'capacity.')):
             action, args = args['operation'], {**args.get('args', {}), 'sessionId': args.get('sessionId')}
         defer_publish = action == 'smartTools.appCall' and not include_state
@@ -2246,6 +2265,10 @@ class AppService:
         routed = await self.collaboration.route(action, args, origin, command_id, caller_session_id)
         if routed is not None:
             return routed
+        if action in {'conversation.pause', 'conversation.resume'}:
+            from .conversation_execution import dispatch as execution_dispatch
+            return await execution_dispatch(self, action, args, origin, command_id, caller_session_id,
+                include_state=include_state, admission_check=admission_check)
         if action == 'conversation.delivery':
             # A check is not another send command. Skip ordinary history refresh and
             # per-check receipt/publication; exact new acceptance still reconciles
@@ -5368,6 +5391,9 @@ class AppService:
             return
         if self.runtime:
             await asyncio.gather(self.computers.interrupt(sid), self.runtime.stop(sid))
+            cancel_suspended = getattr(self.runtime, 'cancel_suspended', None)
+            if callable(cancel_suspended) and (current is None or current()):
+                await cancel_suspended(self._session(sid, hydrate=False), current=current)
         else:
             await self.computers.interrupt(sid)
         await self._observe_stop("runtime.status", {"sessionId": sid, "status": "stopped",
@@ -5647,6 +5673,16 @@ class AppService:
                 self._ingest_runtime_execution(session, payload)
             elif kind == 'runtime.delivery' and 'peerAdmission' not in payload:
                 self._delivery(session, payload['inputId'], 'failed' if payload.get('delivery') == 'failed' else 'accepted')
+            elif kind == 'runtime.suspension':
+                from .execution import suspension_event
+                current = getattr(self.runtime, 'workers', {}).get(session['id'], {})
+                suspension_event(session, payload, current_owner=current.get('runtimeOwnerId'))
+            elif kind == 'runtime.ended' and payload.get('status') == 'paused':
+                # This is a confirmed saved native release, not loss of a turn.
+                # Keep accepted inputs, steering, children and their attribution.
+                ended_foreground = False
+                from .execution import suspension_event
+                suspension_event(session, {**payload, 'event': 'session.suspended'})
             elif kind == "runtime.ended":
                 # A turn may finish before naming does; only the runtime host
                 # can confirm that no independent call can still be running.
@@ -5684,6 +5720,11 @@ class AppService:
             elif kind == "runtime.warmth":
                 session['preparation'] = {'status': payload['status']}
             elif kind == "runtime.status":
+                if type(payload.get('executionSuspensionSupported')) is bool:
+                    current = getattr(self.runtime, 'workers', {}).get(session['id'], {})
+                    if (payload.get('runtimeOwnerId') and
+                            current.get('runtimeOwnerId') == payload['runtimeOwnerId']):
+                        session['executionSuspensionSupported'] = payload['executionSuspensionSupported']
                 if 'stopBoundary' in payload:
                     from .message_delivery import execution_boundary
                     if stop_guard is None and payload['stopBoundary'] != execution_boundary(session):
@@ -5703,7 +5744,7 @@ class AppService:
                         # Preparation and cleanup of an unadmitted worker belong to its attempt.
                         return
                 if (payload.get('event') in {'session.ready', 'session.idle'}
-                        and session.get('status') in {'stopped', 'interrupted', 'error'}):
+                        and session.get('status') in {'stopped', 'interrupted', 'error', 'paused', 'pausing', 'resuming'}):
                     # A new worker emits both events when it boots an old session.
                     # Only an admitted input or generation can start another turn.
                     return
@@ -5917,6 +5958,11 @@ class AppService:
                     from .input_status import record_failure
                     record_failure(session, session.get('failure') or {})
                 if root_generation and current_generation and payload.get("event") == "generation.finished":
+                    suspended = session.get('executionSuspension') or {}
+                    if (not payload.get('active_job_ids') and suspended.get('generationId') == payload.get('generation_id')
+                            and suspended.get('runtimeOwnerId') == payload.get('runtimeOwnerId')
+                            and suspended.get('interruptionRevision') == session.get('interruptionRevision', 0)):
+                        session.pop('executionSuspension', None)
                     if not payload.get('active_job_ids'):
                         for turn in turns_for_inputs(session, set(payload.get('input_ids', []))):
                             if (turn.get('inputId', turn['id']) in payload.get('input_ids', [])
@@ -6169,6 +6215,14 @@ class AppService:
         if session.get('configurationBusy') and not self._unmounted_held_refresh(session):return
         if session.get('ownership', {}).get('status') in {'blocked', 'yielding', 'yielded', 'yield-failed', 'taking-over'}:return
         workers=getattr(self.runtime,'workers',None)
+        if session.get('executionSuspension', {}).get('state') in {'pausing', 'paused', 'resuming'}:
+            inspect_suspension = getattr(self.runtime, 'execution_status', None)
+            try:
+                disposition = inspect_suspension(session) if callable(inspect_suspension) else None
+            except Exception:
+                return  # Unreadable private state cannot authorize configuration replacement.
+            if not isinstance(disposition, dict) or disposition.get('state') not in {'completed', 'cancelled'}:
+                return  # Keep the new configuration intent for the next ordinary turn.
         if self.runtime is None or isinstance(workers,dict) and session['id'] not in workers:
             # There is no mounted configuration to retire. The next start reads
             # the committed settings; no busy cycle or per-chat save is needed.
@@ -6176,13 +6230,10 @@ class AppService:
             session.pop('fileAccessPending', None)
             session.pop('configurationRefresh',None)
             return
-        from .update_drain import owner_waiting
-        boundary=((self.state.get('updates',{}).get('drain') or {}).get('workers',{}).get(session['id']) or {})
+        from .update_drain import retains_worker
         # Passive freshness must not retire the enrolled owner before the update
         # settles. New settings, Stop and task changes still supersede that wait.
-        if (isinstance(workers,dict) and boundary.get('owner')
-                and (workers.get(session['id']) or {}).get('runtimeOwnerId')==boundary['owner']
-                and owner_waiting(self,session['id'])):return
+        if retains_worker(self, self.runtime, session['id']):return
         if any(w.get('persistent') and w.get('status') in {'idle','running','starting'} for w in session.get('workers',[])):return
         session['configurationBusy']=True
         revision=session.get('configurationPendingRevision',0)

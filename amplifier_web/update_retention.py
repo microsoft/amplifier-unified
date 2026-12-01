@@ -300,6 +300,8 @@ def protected_generations(manager):
         state.get("pendingRollback"),
     }
     protected.update(worker_references(manager.home))
+    from .execution_suspension import generation_references
+    protected.update(generation_references(manager.home))
     for path in (Path(manager.home)/'updates/profiles').glob('*.json'):
         entry = json.loads(path.read_text())
         if entry.get('parentGeneration') in protected:

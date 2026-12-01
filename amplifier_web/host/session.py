@@ -1225,7 +1225,7 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
                           application_host="Amplifier Unified", shared_handle=None,
                           shared_handle_getter=None, shared_snapshot=None,
                           write_guard=None, resolved_root=None, execution_workspace=None, owner_session_id=None,
-                          refresh_dependencies=False, install_overrides=None, qualification_readonly=False, global_only=False, runtime_plan=None, startup_timing=None, ephemeral_mcp_servers=None, **kwargs):
+                          refresh_dependencies=False, install_overrides=None, qualification_readonly=False, global_only=False, runtime_plan=None, startup_timing=None, ephemeral_mcp_servers=None, suspended_execution=None, **kwargs):
     from ..worker_diagnostics import StartupTimings
     startup_timing = startup_timing or StartupTimings()
     if refresh_dependencies and resume:
@@ -1385,8 +1385,9 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
             if not resume:
                 jobs.close()
                 raise RuntimeError("Existing job evidence requires explicit resume")
-            messages, recovered = jobs.recover(messages or [])
-        if messages is not None:
+            if suspended_execution is None:
+                messages, recovered = jobs.recover(messages or [])
+        if messages is not None and suspended_execution is None:
             messages = repair_interrupted_receipts(messages)
     session = None
     approvals = Approvals(runtime, ask, coordinator=lambda: session.coordinator if session else None)
@@ -1568,7 +1569,8 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
                 if timing:timing.mark('store.start')
                 saved_rows = store.save(runtime.session_id, transcript, {**metadata, "status": status,
                     "last_updated": datetime.now(UTC).isoformat(),
-                    "turn_count": sum(row.get("role") == "user" for row in transcript)})
+                    "turn_count": sum(row.get("role") == "user" for row in transcript)},
+                    preserve_system=status == 'paused' or getattr(runtime, 'suspended', None) is not None)
                 from .media import acknowledge_media
                 acknowledge_media(coordinator, store, runtime.session_id, saved_rows)
                 if timing:timing.mark('store.end')
@@ -1618,7 +1620,7 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
             jobs.close()
         coordinator.register_cleanup(cleanup_jobs)
         with startup_timing.phase('manager.checkpoint'):
-            await checkpoint(capture_messages=False)
+            await checkpoint('paused' if suspended_execution is not None else 'in_progress', capture_messages=False)
         from ..module_failures import clear_failures
         clear_failures(directory)
         # Stamp only explicit, local bundle resources actually consumed by this
