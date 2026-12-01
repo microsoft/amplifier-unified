@@ -1,4 +1,5 @@
 """Independent delivery within the canonical publisher, without replacing assets."""
+from datetime import datetime, timedelta
 import json
 import re
 from pathlib import Path
@@ -291,16 +292,39 @@ def advertise(root, repository, tag, revision, dist, *, owner, paths):
 
 
 # A reader selects only the highest advertised version for its own target
-# (consumer_updates.available_release), from a listing up to four hours old.
-# Twenty versions is far more than that window has ever held.
+# (consumer_updates.available_release). An automatic check can take that entry
+# from a listing that it saved a whole check interval ago, 24 hours at most
+# (updates.CHECK_INTERVAL_HOURS), and then downloads the entry by its name. A
+# missing entry fails every automatic check until the saved listing expires.
+# So a replaced entry stays for that interval, and for the same time again as
+# a margin: a reader whose clock was set back keeps a saved listing for longer.
+# More than twenty releases in one day have happened, so a count alone is not
+# enough.
 RETAINED_ADVERTISEMENTS = 20
+LISTING_REUSE_HOURS = 24
+REPLACEMENT_MARGIN_HOURS = 24
+
+
+def upload_time(asset):
+    """GitHub's time of the complete upload, or None when the listing has none."""
+    try:
+        return datetime.strptime(asset['updated_at'], '%Y-%m-%dT%H:%M:%SZ')
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def superseded_advertisements(assets, keep=RETAINED_ADVERTISEMENTS):
-    """Advertisement names that no reader selects any more, for each target.
+    """Advertisement names that no reader can still select, for each target.
 
     The newest `keep` versions of every target stay, also a target whose newest
-    version is old. A name that is not an advertisement is never returned.
+    version is old. An older entry stays while a saved listing can still name
+    it as the newest: for LISTING_REUSE_HOURS plus REPLACEMENT_MARGIN_HOURS
+    after the first upload of any newer version of its target. Uploads can
+    arrive out of version order, so that is the earliest newer upload, not the
+    next version's. All times are GitHub's: the upload times in this listing,
+    measured against its newest advertisement, which the publisher has just
+    confirmed. A target with an entry that has no usable time keeps everything.
+    A name that is not an advertisement is never returned.
     """
     if type(keep) is not int or keep < 1:
         raise ValueError('At least the newest advertisement of each target stays')
@@ -308,18 +332,36 @@ def superseded_advertisements(assets, keep=RETAINED_ADVERTISEMENTS):
     for asset in assets:
         match = availability.ADVERTISEMENT.fullmatch(asset['name'])
         if match:
-            targets.setdefault(match[2], []).append((tuple(map(int, match[1].split('.'))), asset['name']))
-    return sorted(name for rows in targets.values() for _, name in sorted(rows)[:-keep])
+            targets.setdefault(match[2], []).append(
+                (tuple(map(int, match[1].split('.'))), asset['name'], upload_time(asset)))
+    times = [time for rows in targets.values() for _, _, time in rows if time is not None]
+    if not times:
+        return []
+    limit = max(times) - timedelta(hours=LISTING_REUSE_HOURS + REPLACEMENT_MARGIN_HOURS)
+    result = []
+    for rows in targets.values():
+        if any(time is None for _, _, time in rows):
+            continue
+        rows.sort()
+        replaced = None  # The earliest upload of a newer version of this target.
+        for index in range(len(rows) - 1, -1, -1):
+            _, name, time = rows[index]
+            if index < len(rows) - keep and replaced <= limit:
+                result.append(name)
+            replaced = time if replaced is None else min(replaced, time)
+    return sorted(result)
 
 
 def prune_advertisements(repository, bridge, assets, *, owner, keep=RETAINED_ADVERTISEMENTS):
     """Remove superseded advertisements so the bounded catalogue does not fill.
 
-    An advertisement is a discovery entry. The immutable records are the
-    delivery files on each version release, and this never touches them or an
-    original bridge asset. A removal that fails leaves a harmless extra entry:
-    report it and go on, because the release is already public and advertised.
-    The capacity check before publication still stops a catalogue that fills.
+    Only entries that no saved listing can still name as the newest go: see
+    superseded_advertisements. An advertisement is a discovery entry. The
+    immutable records are the delivery files on each version release, and this
+    never touches them or an original bridge asset. A removal that fails leaves
+    a harmless extra entry: report it and go on, because the release is already
+    public and advertised. The capacity check before publication still stops a
+    catalogue that fills.
     """
     removed = []
     for name in superseded_advertisements(assets, keep):

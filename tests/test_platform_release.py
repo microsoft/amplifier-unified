@@ -1,5 +1,6 @@
 """Canonical publisher migration and append-only failure/retry semantics."""
 import copy
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import sys
@@ -12,6 +13,14 @@ sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
 import platform_release as platform
 import consumer_release_handoff as handoff
 from test_release_automation import distributions, git, repository, release
+
+NOW = datetime(2026, 3, 10, 12)  # When the fixture's publication uploads its advertisements.
+HOUR = timedelta(hours=1)
+
+
+def stamp(age):
+    """GitHub's form of the time `age` before that publication."""
+    return (NOW - age).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 @pytest.fixture
@@ -34,12 +43,12 @@ def channel(tmp_path):
     for target in bridge['targets']:
         for suffix in ('zip', 'manifest.json'):
             old[f'amplifier-unified-1.0.0-{target}.{suffix}'] = b'complete original'
-    calls=[]; fail=[None]; paths=[]
+    calls=[]; fail=[None]; paths=[]; times={}
     def metadata(tag, files):
         import hashlib
         return {'id': 123 if tag == 'v1.0.0' else 456, 'tag_name': tag, 'draft': False, 'prerelease': False,
-                'assets': [{'name': n, 'size': len(b), 'digest': 'sha256:' + hashlib.sha256(b).hexdigest()}
-                           for n,b in files.items()]}
+                'assets': [{'name': n, 'size': len(b), 'digest': 'sha256:' + hashlib.sha256(b).hexdigest(),
+                            'updated_at': times.get(n, stamp(5000*HOUR))} for n,b in files.items()]}
     def run(*args, **kwargs):
         calls.append(args)
         if args[:3] == ('git','rev-parse','HEAD'):return source
@@ -58,6 +67,7 @@ def channel(tmp_path):
             destination=old if args[3]=='v1.0.0' else public
             path=Path(args[4]);assert path.name not in destination
             destination[path.name]=path.read_bytes()
+            if destination is old:times[path.name]=stamp(0*HOUR)
             if fail[0]==path.name:raise RuntimeError('Unknown transport outcome after saved upload')
             return ''
         if args[:3] == ('gh','release','delete-asset'):
@@ -80,7 +90,7 @@ def channel(tmp_path):
         marker=platform.write_record(dist/platform.availability.platform_name(version,name),value);paths.append(marker)
         return marker
     return SimpleNamespace(root=root,dist=dist,source=source,public=public,old=old,bridge=bridge,
-                           owner=owner,calls=calls,fail=fail,paths=paths,target=target,app=app)
+                           owner=owner,calls=calls,fail=fail,paths=paths,target=target,app=app,times=times)
 
 
 def publish(c):
@@ -313,25 +323,34 @@ def test_github_immutable_release_refuses_before_any_upload(channel,locked):
     assert not any(call[:3]==('gh','release','upload') for call in c.calls)
 
 
-def advertised(c,target,versions):
+def advertised(c,target,versions,every):
+    """Earlier advertisements, oldest first: one upload each `every`, the last one `every` before this publication."""
     names=[platform.availability.advertisement_name(version,target) for version in versions]
-    for name in names:c.old[name]=b'earlier advertisement'
+    for position,name in enumerate(names):
+        c.old[name]=b'earlier advertisement';c.times[name]=stamp((len(names)-position)*every)
     return names
+
+
+def listed(version,target,age):
+    """A listed advertisement whose upload was `age` before the newest upload."""
+    return {'name':platform.availability.advertisement_name(version,target),'updated_at':stamp(age)}
 
 
 def test_superseded_advertisements_leave_the_bridge_only_after_the_new_one_is_confirmed(channel):
     c=channel;c.target('darwin-aarch64')
     originals=dict(c.old)
-    app=advertised(c,'application',[f'1.0.{n}' for n in range(1,31)])      # 30 earlier and this release
-    mac=advertised(c,'darwin-aarch64',[f'1.{n}.0' for n in range(1,26)])   # 25 earlier and this release
-    win=advertised(c,'windows-x86_64',['1.0.1','1.0.2','1.0.3'])           # a target that is behind keeps all
+    app=advertised(c,'application',[f'1.0.{n}' for n in range(1,31)],5*HOUR)      # 30 earlier, one each 5 hours
+    mac=advertised(c,'darwin-aarch64',[f'1.{n}.0' for n in range(1,26)],HOUR)     # 25 earlier, all in the last 25 hours
+    win=advertised(c,'windows-x86_64',['1.0.1','1.0.2','1.0.3'],500*HOUR)         # a target that is behind keeps all
     result=publish(c)
-    assert platform.RETAINED_ADVERTISEMENTS==20
-    # Versions are numbers: 1.0.9 is older than 1.0.10, so the oldest eleven and six go.
-    gone=sorted(app[:11]+mac[:6])
+    assert (platform.RETAINED_ADVERTISEMENTS,platform.LISTING_REUSE_HOURS,platform.REPLACEMENT_MARGIN_HOURS)==(20,24,24)
+    # Versions are numbers: 1.0.9 is older than 1.0.10, so the oldest eleven application entries go.
+    # Each was replaced at least 95 hours ago. The Mac's oldest six are also outside its newest 20,
+    # but a newer version replaced each of them 19 to 24 hours ago: a saved listing can still name one.
+    gone=sorted(app[:11])
     assert result['supersededAdvertisementsRemoved']==gone and not set(gone)&set(c.old)
     current=[platform.availability.advertisement_name('2.0.0',target) for target in ('application','darwin-aarch64')]
-    assert set(app[11:]+mac[6:]+win+current)<=set(c.old)
+    assert set(app[11:]+mac+win+current)<=set(c.old)
     # No original bridge asset is removed or changed, and nothing leaves the version release.
     assert all(c.old[name]==raw for name,raw in originals.items())
     removals=[call for call in c.calls if call[:3]==('gh','release','delete-asset')]
@@ -344,7 +363,7 @@ def test_superseded_advertisements_leave_the_bridge_only_after_the_new_one_is_co
 
 def test_a_removal_that_fails_is_reported_and_does_not_fail_the_confirmed_publication(channel,capsys):
     c=channel;c.target('darwin-aarch64')
-    app=advertised(c,'application',[f'1.0.{n}' for n in range(1,22)])      # with this release, two are superseded
+    app=advertised(c,'application',[f'1.0.{n}' for n in range(1,22)],30*HOUR)  # with this release, two are superseded
     c.fail[0]=app[0]
     result=publish(c)
     assert result['published'] is True and result['supersededAdvertisementsRemoved']==[app[1]]
@@ -356,9 +375,9 @@ def test_a_removal_that_fails_is_reported_and_does_not_fail_the_confirmed_public
     assert not any(call[:3]==('gh','release','upload') for call in c.calls)
 
 
-def test_a_catalogue_within_the_retained_window_is_left_alone(channel):
+def test_a_catalogue_within_the_retained_count_is_left_alone(channel):
     c=channel;c.target('darwin-aarch64')
-    advertised(c,'application',[f'1.0.{n}' for n in range(1,20)])          # 19 earlier and this release: all stay
+    advertised(c,'application',[f'1.0.{n}' for n in range(1,20)],100*HOUR)     # 19 earlier and this release: all stay
     saved=set(c.old)
     assert publish(c)['supersededAdvertisementsRemoved']==[]
     assert saved<set(c.old)
@@ -368,12 +387,14 @@ def test_a_catalogue_within_the_retained_window_is_left_alone(channel):
 @pytest.mark.parametrize('keep',[1,2,20])
 def test_the_newest_advertisement_of_every_target_always_stays(keep):
     name=platform.availability.advertisement_name
-    # Oldest first for each target, in number order (lexical order would differ).
+    # Oldest first for each target, in number order (lexical order would differ). All were replaced long ago.
     rows={'application':['1.0.9','1.0.10','1.2.0','1.10.0'],'linux-x86_64':['1.0.2'],'windows-x86_64':['1.0.3','1.0.4']}
     other=['platform-bridge.json','SHA256SUMS','availability-v1.0.0.json','availability-v2-application.json',
            'amplifier-unified-1.0.0-linux-x86_64.zip','availability-v1.0.0-application.json.txt']
-    assets=[{'name':name(version,target)} for target,versions in rows.items() for version in reversed(versions)]
-    gone=platform.superseded_advertisements(assets+[{'name':value} for value in other],keep)
+    assets=[listed(version,target,1000*HOUR) for target,versions in rows.items() for version in reversed(versions)]
+    assets+=[listed('9.9.9','darwin-x86_64',0*HOUR)]                 # the upload that this publication confirmed
+    assets+=[{'name':value,'updated_at':stamp(5000*HOUR)} for value in other]
+    gone=platform.superseded_advertisements(assets,keep)
     assert gone==sorted(name(version,target) for target,versions in rows.items() for version in versions[:-keep])
     assert not any(name(versions[-1],target) in gone for target,versions in rows.items())
     assert not set(gone)&set(other)
@@ -383,3 +404,57 @@ def test_the_newest_advertisement_of_every_target_always_stays(keep):
 def test_retention_cannot_be_set_to_remove_the_newest_advertisement(keep):
     with pytest.raises(ValueError,match='newest advertisement'):
         platform.superseded_advertisements([],keep)
+
+
+SECOND=timedelta(seconds=1)
+
+
+@pytest.mark.parametrize('replaced,gone',[(48*HOUR,['1.0.1','1.0.2']),(48*HOUR-SECOND,['1.0.1']),
+                                          (38*HOUR,['1.0.1']),(38*HOUR-SECOND,[]),(HOUR,[])])
+def test_a_replaced_entry_stays_for_the_longest_check_interval_and_a_margin(replaced,gone):
+    # 22 versions: 1.0.1 and 1.0.2 are outside the newest 20. 1.0.3 replaced 1.0.2 `replaced` before the
+    # newest upload, and 1.0.2 replaced 1.0.1 ten hours before that.
+    assets=[listed('1.0.1','application',replaced+20*HOUR),listed('1.0.2','application',replaced+10*HOUR),
+            listed('1.0.3','application',replaced)]
+    assets+=[listed(f'1.0.{n}','application',replaced*(22-n)/19) for n in range(4,23)]
+    name=platform.availability.advertisement_name
+    assert platform.superseded_advertisements(assets)==[name(version,'application') for version in gone]
+
+
+def test_a_long_standing_newest_entry_stays_after_many_releases_in_one_hour():
+    # A quiet target: 1.0.1 was its newest entry for 40 days. Then 21 versions came within an hour.
+    # A listing saved two hours ago names 1.0.1, although 20 newer entries exist and it is 40 days old.
+    assets=[listed('1.0.1','linux-aarch64',960*HOUR)]
+    assets+=[listed(f'1.0.{n}','linux-aarch64',(22-n)*HOUR/21) for n in range(2,23)]
+    assert platform.superseded_advertisements(assets)==[]
+    # Two days after that hour, the next publication removes the three entries outside the newest 20.
+    later=[listed(version,'linux-aarch64',age) for version,age in
+           [('1.0.1',1008*HOUR),*[(f'1.0.{n}',48*HOUR+(22-n)*HOUR/21) for n in range(2,23)],('1.0.23',0*HOUR)]]
+    name=platform.availability.advertisement_name
+    assert platform.superseded_advertisements(later)==[name(f'1.0.{n}','linux-aarch64') for n in (1,2,3)]
+
+
+def test_a_version_uploaded_late_counts_from_the_earliest_newer_upload():
+    # The platform file of 1.0.4 was published only now; every other version is 12 days old. The next
+    # version above 1.0.3 is one moment old, but 1.0.5 already replaced 1.0.3 then: 1.0.1 to 1.0.3 go.
+    assets=[listed(f'1.0.{n}','windows-x86_64',0*HOUR if n==4 else (300-n)*HOUR) for n in range(1,24)]
+    name=platform.availability.advertisement_name
+    assert platform.superseded_advertisements(assets)==[name(f'1.0.{n}','windows-x86_64') for n in (1,2,3)]
+    # The reverse: 1.0.2 is 900 hours old, and its replacement came 19 hours ago, so it stays.
+    # 1.0.1 is 10 hours old but was never the newest: 1.0.2 was there first, so it goes.
+    assets=[listed('1.0.1','windows-x86_64',10*HOUR),listed('1.0.2','windows-x86_64',900*HOUR)]
+    assets+=[listed(f'1.0.{n}','windows-x86_64',(22-n)*HOUR) for n in range(3,23)]
+    assert platform.superseded_advertisements(assets)==[name('1.0.1','windows-x86_64')]
+
+
+@pytest.mark.parametrize('time',['absent',None,'',123,'yesterday','2026-03-10T12:00:00+00:00','2026-03-10 12:00:00'])
+def test_a_target_with_an_entry_that_has_no_usable_time_keeps_everything(time):
+    name=platform.availability.advertisement_name
+    doubt=[listed(f'1.0.{n}','application',(1000-n)*HOUR) for n in range(1,31)]
+    if time=='absent':del doubt[25]['updated_at']
+    else:doubt[25]['updated_at']=time
+    clear=[listed(f'1.0.{n}','darwin-aarch64',(1000-n)*HOUR) for n in range(1,23)]
+    clear+=[listed('1.0.23','darwin-aarch64',0*HOUR)]
+    assert platform.superseded_advertisements(doubt+clear)==[name(f'1.0.{n}','darwin-aarch64') for n in (1,2,3)]
+    # With no usable time at all there is nothing to measure against.
+    assert platform.superseded_advertisements([{'name':asset['name']} for asset in doubt+clear])==[]

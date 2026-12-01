@@ -237,12 +237,19 @@ discoverable. Retry inspects and reuses identical bytes without replacing them.
 
 An advertisement is a discovery entry, not a record. A reader selects only the
 highest advertised version for its own target, so the publisher removes
-superseded advertisements after it confirms the new one. It keeps the newest 20
-versions of each target, also for a target whose newest version is old. It never
-removes an original bridge asset or a file of a version release: the delivery
-records there stay the immutable evidence. A removal that fails leaves a
-harmless extra entry; the publisher reports it, and the next publication tries
-again.
+superseded advertisements after it confirms the new one. An automatic check can
+reuse a saved listing for its whole check interval, 24 hours at most, and then
+downloads the entry that the listing names. A missing entry would fail every
+automatic check until that listing expires. So a replaced entry stays for 48
+hours after the first upload of a newer version of its target: the longest
+interval and an equal margin. The publisher measures this with the upload times
+that GitHub lists, and a target with an entry that has no usable time keeps
+everything. A change that allows a longer check interval must lengthen this
+retention too. The publisher also keeps the newest 20 versions of each target,
+also for a target whose newest version is old. It never removes an original
+bridge asset or a file of a version release: the delivery records there stay
+the immutable evidence. A removal that fails leaves a harmless extra entry; the
+publisher reports it, and the next publication tries again.
 
 Discovery pages only these bridge assets, within a fixed metadata budget, and
 checks the advertised asset inventory as well as each readiness record. It does
