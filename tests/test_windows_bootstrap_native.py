@@ -306,12 +306,31 @@ def test_packaged_maintenance_recovery_does_not_replay_and_start_requires_a_sepa
     assert body.count('MaintainPackaged(root,offered)') == 1
     recovery = body[body.index('if(!(bool)outcome["committed"])'):body.index('Start Amplifier now?')]
     assert 'return 0;' in recovery and 'SecondRun(' not in recovery
-    assert body.index('Start Amplifier now?') < body.index('return SecondRun(root,false,true,true)')
+    assert body.index('Start Amplifier now?') < body.index('return SecondRun(root,Listed(root),true,true)')
     assert body.count('DialogResult.Yes') == 2
+    assert 'OpenInstalled(' not in body
     native = (ROOT / 'tests/windows/native_setup.Tests.cs').read_text()
     assert 'MaintenanceChecks(work);' in native
     assert 'same version cannot change sealed archive' in native
     assert 'older setup does not downgrade a newer bootstrap' in native
+
+
+def test_maintenance_start_reuses_the_installed_entry_observation():
+    source = (SCRIPTS / 'windows_bootstrap_native.cs').read_text()
+    listed = source[source.index('internal static bool Listed('):source.index('static int OpenInstalled(')]
+    assert 'return receipt!=null && Text(receipt,"status")=="installed" &&' in listed
+    assert 'File.Exists(Path.Combine(Text(receipt,"folder"),"Amplifier Unified.lnk"));' in listed
+    assert 'catch(Exception) { return false; }' in listed
+    assert source.count('Listed(root)') == 2
+    native = (ROOT / 'tests/windows/native_setup.Tests.cs').read_text()
+    for assertion in ('maintenance start keeps installed entries and succeeds',
+                      'maintenance start preserves a launcher failure',
+                      'maintenance missing link adds entries before starting',
+                      'maintenance absent receipt adds entries before starting',
+                      'maintenance unlisted receipt adds entries before starting',
+                      'maintenance entry read and start preserve the recorded entries',
+                      'maintenance failed entries remain a failure without a start'):
+        assert assertion in native
 
 
 def test_maintenance_stage_length_is_refused_before_payload_creation():

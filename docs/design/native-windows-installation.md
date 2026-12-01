@@ -488,6 +488,16 @@ available until that operation is settled. Chats, settings, credentials, TLS,
 component selections and adopted data-folder bindings are preserved. A committed
 offline maintenance result is not a claim of healthy startup or live acceptance.
 
+After a committed replacement, Setup asks separately whether to start Amplifier.
+On Yes it uses the same entry observation as an ordinary second Setup run: the
+shell receipt says `installed` and its recorded launch shortcut exists. With
+those entries present it starts the launcher without trying to add them again;
+otherwise it retains the ordinary entries step before Start. The shell owner's
+refusal to overwrite an existing installed receipt is unchanged. Setup returns
+success only when the entries are present and it observes the launcher finish
+successfully; that result does not establish authenticated app health. Ordinary
+second-run observation and consent timing are unchanged.
+
 For Setup, the same journal stays as `done: true` after a committed replacement
 or exact restored-and-stopped recovery. It remains the authority for removing
 the stage after the staged child exits; the best-effort support record grants
