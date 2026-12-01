@@ -63,7 +63,16 @@ try{
  await page.getByRole('button',{name:/Anthropic API Connect with/}).click();
  await page.getByLabel('API key',{exact:true}).fill('everyday-private-fixture-key');
  await openSettingsPage(page,'appearance');await openSettingsPage(page,'ai-connections');
- await expect(page.getByRole('button',{name:'Connect another service',exact:true})).toBeVisible();
+ // Returning to an unfinished connection shows that connection again, with
+ // the key that Settings kept privately, and not the list in front of it.
+ await expect(page.getByLabel('API key',{exact:true})).toHaveValue('everyday-private-fixture-key');
+ await expect(page.getByRole('button',{name:'Connect another service',exact:true})).toHaveCount(0);
+ assert.ok(!JSON.stringify(await state()).includes('everyday-private-fixture-key'));
+ // Back is the way to the list, one step at a time, and a connection can be
+ // started again from the list.
+ const back=page.locator('.a-settings-page-content:not([hidden])').getByRole('button',{name:'Back',exact:true});
+ await back.click();await expect(page.getByRole('heading',{name:'Which service would you like to use?',exact:true})).toBeVisible();
+ await back.click();await expect(page.getByRole('button',{name:'Connect another service',exact:true})).toBeVisible();
  await page.getByRole('button',{name:'Connect another service',exact:true}).click();await page.getByRole('button',{name:/Anthropic API Connect with/}).click();await page.getByLabel('API key',{exact:true}).fill('everyday-private-fixture-key');
  assert.ok(!JSON.stringify(await state()).includes('everyday-private-fixture-key'));
  await page.getByRole('button',{name:'Save and check connection',exact:true}).click();
