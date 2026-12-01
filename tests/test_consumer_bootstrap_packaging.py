@@ -30,6 +30,26 @@ def test_bootstrap_is_reproducible_runnable_and_hash_bound(tmp_path):
         shared.bootstrap(archive, shared.digest(archive))
 
 
+def test_bootstrap_bytes_match_between_utf8_lf_and_crlf_checkouts(tmp_path):
+    archives = []
+    for label, ending in [('lf', b'\n'), ('crlf', b'\r\n')]:
+        root = tmp_path / label
+        (root / 'amplifier_web').mkdir(parents=True)
+        source = '# Amplifier — same source\nvalue = "café"\n'.encode('utf-8')
+        files = {f'amplifier_web/{name}.py': source for name in shared.MODULES}
+        files['LICENSE'] = 'License — unchanged\nSecond line\n'.encode('utf-8')
+        for name, raw in files.items():
+            (root / name).write_bytes(raw.replace(b'\n', ending))
+        before = {name: (root / name).read_bytes() for name in files}
+        archive = tmp_path / (label + '.pyz')
+        shared.build(archive, version='1.2.3', source='a' * 40, root=root)
+        assert {name: (root / name).read_bytes() for name in files} == before
+        with zipfile.ZipFile(archive) as package:
+            assert {name: package.read(name) for name in files} == files
+        archives.append(archive.read_bytes())
+    assert archives[0] == archives[1]
+
+
 @pytest.mark.parametrize('url', [
     'http://github.com/microsoft/amplifier-unified/releases/download/v1.2.3/bootstrap.pyz',
     'https://token@github.com/microsoft/amplifier-unified/releases/download/v1.2.3/bootstrap.pyz',

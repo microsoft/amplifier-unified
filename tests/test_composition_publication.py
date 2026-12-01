@@ -213,11 +213,22 @@ def original_bootstrap(c, tmp_path):
     return path, selected
 
 
-def test_bootstrap_original_is_source_bound_and_no_generic_upload_escape(publication, tmp_path):
+@pytest.mark.parametrize('producer_ending,publisher_ending', [(b'\n', b'\r\n'), (b'\r\n', b'\n')])
+def test_bootstrap_original_is_source_bound_and_no_generic_upload_escape(
+    publication, tmp_path, producer_ending, publisher_ending,
+):
     c = publication
+    inputs = [c.root / 'LICENSE', *(c.root / 'amplifier_web' / (name + '.py') for name in bootstrap.MODULES)]
+    original_text = {path: path.read_bytes().replace(b'\r\n', b'\n') + b'\n' for path in inputs}
+    for path, text in original_text.items():
+        path.write_bytes(text.replace(b'\n', producer_ending))
     path, receipt = original_bootstrap(c, tmp_path)
+    original_bytes = path.read_bytes()
+    for source, text in original_text.items():
+        source.write_bytes(text.replace(b'\n', publisher_ending))
     result = publish(c, recipe_receipt=None, bootstrap_receipt=receipt)
     assert result['uploaded'] == [path.name]
+    assert path.read_bytes() == original_bytes
     (c.root / 'amplifier_web/consumer_online.py').write_text('# changed source')
     with pytest.raises(ValueError, match='selected source'):
         publish(c, recipe_receipt=None, bootstrap_receipt=receipt)

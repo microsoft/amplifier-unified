@@ -64,14 +64,16 @@ def build(output, *, version, source, root=ROOT):
     if not re.fullmatch(r"\d+\.\d+\.\d+", version) or not re.fullmatch(r"[a-f0-9]{40}", source):
         raise ValueError("Select the bootstrap version and exact source revision")
     output = Path(output)
-    contents = {f"amplifier_web/{name}.py": (root / f"amplifier_web/{name}.py").read_bytes()
+    # Git checkouts may use CRLF on Windows. Package the same UTF-8 text with
+    # LF endings on every producer so another platform can verify its bytes.
+    contents = {f"amplifier_web/{name}.py": (root / f"amplifier_web/{name}.py").read_text(encoding="utf-8").encode("utf-8")
                 for name in MODULES}
     contents.update({
         "amplifier_web/__init__.py": b"",
         "__main__.py": ("import sys\nif sys.version_info < (3, 13):\n"
                         "    raise SystemExit('Amplifier setup requires its Python 3.13 bootstrap.')\n"
                         "from amplifier_web.consumer_online import main\nraise SystemExit(main())\n").encode(),
-        "LICENSE": (root / "LICENSE").read_bytes(),
+        "LICENSE": (root / "LICENSE").read_text(encoding="utf-8").encode("utf-8"),
         "bootstrap.json": (json.dumps({"schemaVersion": 1, "version": version, "source": source,
                                        "pythonMinimum": "3.13"}, sort_keys=True) + "\n").encode(),
     })
