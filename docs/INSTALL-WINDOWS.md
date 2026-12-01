@@ -44,9 +44,9 @@ An older Windows installation made with Setup can time out while checking an
 update's program files. Repairing it requires the new Windows Setup; publishing
 a newer app alone does not replace the installed updater.
 
-**The 0.138.10 Windows repair installer is still pending.** The current 0.138.9
-preview is not this repair. Use these steps only after the
-[download table](INSTALL.md#downloads) offers the repair installer:
+Use the **0.138.10 Windows installer** in the
+[download table](INSTALL.md#downloads). You do not need to uninstall Amplifier
+or delete any data:
 
 1. Let running work finish. Open the repair Setup file under the same Windows
    account. Do not use **Run as administrator**.

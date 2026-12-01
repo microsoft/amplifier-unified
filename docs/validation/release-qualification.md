@@ -80,6 +80,16 @@ matrix. Its default is `true`. Selecting `false` is not an installation pass:
 assign the affected real Setup journey separately before advertising that installer
 as ready. Preserve skipped and failed cases in the result.
 
+For a Setup-only correction, run source/native checks and the Setup-only build in
+parallel when neither needs the other's output. Bind both to the same immutable
+producer and reuse the unchanged application and native package. Before
+publication, retain the exact source/artifact comparison. Reuse actual repair,
+preservation and model-response evidence only where the relevant runtime, repair
+code, fixtures and dependencies are unchanged; qualify the changed Setup behavior
+separately. Identify which installer each result exercised, and preserve earlier
+failures and their timings. Do not present reused evidence as a new device run or
+a shorter build time.
+
 Exercise live Windows Setup acceptance through a normal launch from the signed-in
 desktop. A short-lived remote harness can leave process ancestry that Setup cannot
 verify and cause a refusal before Stop. Preserve the original error and record
