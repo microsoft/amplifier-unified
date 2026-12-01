@@ -199,6 +199,20 @@ at **04:06:07 UTC** was followed by **38s** to
 Native packaging and actual installation checks remained separate; the failed
 0.138.8 Windows migration was retained as failed, not covered by this smoke pass.
 
+Application 0.138.10 took **11m5.5s** (665.544 seconds), from **05:56:23.456 UTC**
+preparation through **06:07:29 UTC** terminal package smoke on December 1, 2026,
+missing the five-minute total target. The clock includes both original fixture
+failures (the guide-heading assertion and Windows path fixture), their corrections,
+and the corrected [Fast](https://github.com/microsoft/amplifier-unified/actions/runs/46587242449)
+and [native CI checks](https://github.com/microsoft/amplifier-unified/actions/runs/46587242385),
+including queues; it was not reset after a correction. The local build took
+**9.116s**. Source acceptance at **06:03:57 UTC** through terminal smoke took
+**3m32s (212s)**; [publication](https://github.com/microsoft/amplifier-unified/actions/runs/46587587161)
+at **06:06:56 UTC** was followed by **33s** to
+[package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/46587979262).
+These are application-release timings only; Windows native packaging and actual
+repair acceptance remained pending separately.
+
 For the [0.138.9 Windows original](https://github.com/microsoft/amplifier-unified/actions/runs/46573465053),
 the same owner acquired the artifacts and completed canonical assembly in
 **43.4s**, from **04:19:44 UTC**. The earlier 0.138.6 path took **6m14s** for
