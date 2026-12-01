@@ -89,6 +89,12 @@ Download each original artifact once and share its verified location. Keep it
 until the publisher releases its dependency; never recreate an original transport
 from extracted files.
 
+Have that same download owner immediately run the maintained canonical assembler
+against the already-staged application inputs. Hand the sole publisher the ready
+distribution and verification receipts, avoiding another owner handoff between
+download and assembly. This changes coordination, not verification or publication
+authority.
+
 Use the maintained release assembler and publisher. If real Setup needs its
 canonical download URL, stage only its verified runtime inputs first and withhold
 installer readiness until that journey passes. Do not replace public bytes or
@@ -151,6 +157,13 @@ including queues, versus **3m45s (225 seconds)** for the
 This saved **1m21s (36%)** with every existing check retained. The earlier
 220-second serial figure excluded its initial queue. This is one measured
 required-CI result, not a whole-release timing or a guarantee for later runs.
+
+The 0.138.6 Windows native run took **11m22s**; acquiring, verifying and staging
+its public runtime inputs added **6m14s**, although canonical assembly itself took
+only **13.68s**. Both actual Setup attempts subsequently failed during unpacking,
+so these are package-path measurements, not completed installer delivery. Keep
+that failure and the remaining installation work explicit while reducing handoff
+delays.
 
 ## Version choice and release notes
 

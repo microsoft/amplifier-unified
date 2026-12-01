@@ -172,11 +172,12 @@ def test_unfinished_attempts_are_removed_and_installations_never_are():
     assert "FileAttributes.ReparsePoint)!=0) Directory.Delete(entry,false)" in contents  # never enters a link
     assert contents.index("RemoveContents(entry,null)") < contents.index("File.Delete(marker)")  # marker last
     consumer = between("static string InstallConsumer(", "static DialogResult Say(")
-    cleanup = between("} catch(Exception) {\n                // Storage has released its pins.", "throw;", consumer)
+    cleanup = between("} catch(Exception error) {\n                // Storage has released its pins.", "throw;", consumer)
     assert ('if(created && !Installed && !File.Exists(Path.Combine(root,"consumer-adoption-operation.json"))) {'
             in cleanup and "RemoveUnfinished(root)" in cleanup)
     # A folder that this run did not create is never deleted on failure.
-    assert "Directory.Delete" not in cleanup and "!created" not in cleanup
+    assert "Directory.Delete" not in cleanup
+    assert cleanup.index("RecordFailure(root,error)") < cleanup.index("Need(recorded,") < cleanup.index("RemoveUnfinished(root)")
     assert consumer.index('if(state=="unfinished" || state=="adopt-unfinished") {') < consumer.index("new InstallStorage(")
     opened = between("static int OpenInstalled(", "static int ConsumerWindow()")
     assert "RemoveUnfinished" not in opened and "RemoveContents" not in opened
@@ -189,6 +190,9 @@ def test_unfinished_attempts_are_removed_and_installations_never_are():
     # A new private folder, created exclusively; never a predictable or adopted one.
     assert "new InstallStorage(parent,name)" in saved and "storage.CreateFile(" in saved
     assert "Directory.CreateDirectory" not in saved and "File.Copy" not in saved
+    assert "string parent=Path.GetDirectoryName(root);" in saved
+    assert saved.index("source.HoldFile(file,false)") < saved.index("new FileStream(file,")
+    assert removal.index("Setup diagnostics could not be preserved.") < removal.index("RemoveContents(")
 
 
 EMPTIED = ("Setup cannot install Amplifier yet. Setup found an installation record in this folder:\n{root}\n\n"

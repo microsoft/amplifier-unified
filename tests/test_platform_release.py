@@ -108,6 +108,23 @@ def test_uncertain_original_upload_is_observed_and_never_replaced_on_resume(chan
     assert not any(call[:3]==('gh','release','upload') for call in c.calls)
 
 
+def test_setup_can_follow_identical_previously_staged_runtime_without_reupload(channel):
+    c = channel
+    marker = c.target('windows-x86_64')
+    runtime = {path.name: path.read_bytes() for path in c.paths if path != marker}
+    c.public.update(runtime)  # Runtime URLs were required for the real Setup trial.
+    setup = c.dist / 'AmplifierUnifiedSetup-2.0.0-windows-x64.exe'
+    setup.write_bytes(b'MZ separately qualified Setup')
+    c.paths.insert(-1, setup)
+    result = publish(c)
+    uploads = [Path(call[4]).name for call in c.calls if call[:3] == ('gh', 'release', 'upload')]
+    assert uploads == [setup.name, marker.name,
+                       platform.availability.advertisement_name('2.0.0', 'application'),
+                       platform.availability.advertisement_name('2.0.0', 'windows-x86_64')]
+    assert all(c.public[name] == raw for name, raw in runtime.items())
+    assert result['existingAssetsUnchanged'] is True
+
+
 @pytest.mark.parametrize('changed',['app','payload','marker'])
 def test_changed_existing_bytes_refuse_before_any_upload(channel,changed):
     c=channel;marker=c.target('darwin-aarch64')

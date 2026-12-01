@@ -126,6 +126,19 @@ update path. A fixture-shaped old folder is not evidence of script migration.
 Actual installer UI and real-provider checks remain distinct from synthetic
 native fixtures. Preserve failed attempts and cleanup outcomes.
 
+A Windows Setup compiler correction can use `consumer-windows-setup.yml` with
+the exact successful original host run, attempt, producer source and transport
+digest. It verifies that original package, then uses `build-packaged` to compile
+only the command and Setup around the unchanged archive. The new Setup has its
+own compiler-source receipt and fresh Defender scan; the original host, frozen
+dependencies, graph and worker evidence remain unchanged. Select that separate
+run as `hosts[].setup` alongside the original `hosts[].host` in the maintained
+release handoff. Their sources may differ; the application revision and runtime
+ZIP/manifest must not. This does not create another application version or
+qualify actual installation. Publish Setup and readiness only after the affected
+real installation journey passes. Already staged runtime assets must match;
+the publisher never replaces them.
+
 The manual `consumer-windows-acceptance.yml` sealed-worker-only route diagnoses
 an original package-only worker failure without rebuilding its payload. This is
 a narrow adaptation of that retained-artifact workflow at `dc714c470`; unrelated

@@ -1597,8 +1597,14 @@ guard, a folder whose app data folders hold anything is never "unfinished".
 
 Removal has one path. It pins the folder and the folders above it, classifies
 the folder again at that moment, copies the small private log files to a new
-private folder that the storage owner creates exclusively in the person's
-temporary folder, and removes the contents while the pins hold. It uses
+private sibling folder that the storage owner creates exclusively under the
+already-validated parent, and removes the contents while the pins hold. A failure
+records only a bounded stage, exception type, HRESULT and fixed reason code;
+raw exception text, network values and child output are not copied into that
+summary. The failure handler opens a new checked storage context after the
+installation context has closed. If the summary cannot be saved or existing
+diagnostics cannot be retained, the unfinished folder remains and setup says so.
+It uses
 extended-length paths, clears read-only attributes, removes a link without
 entering its target, and deletes the marker last, so a removal that stops
 part-way leaves a folder that the next run still recognizes. A failed run
@@ -1606,6 +1612,18 @@ removes the folder that it created unless the completion record exists; it
 deletes nothing that it did not create. Opening an installation pins the
 folder, the folders above it and the program file while Windows starts it.
 One setup runs per Windows account at a time.
+
+Complete host extraction counts every file and every unique directory, including
+parents omitted from the ZIP, before creating its destination. The ordinary
+bootstrap keeps its 4,096-pin budget. Only the complete host path reserves its
+exact additional file and directory counts once: at most 200,001 files (the
+bundle's 200,000 inventory members and its manifest) and 200,001 directories.
+The combined ceiling is therefore 404,098 pins, including 4,096 slots for the
+other setup work. The entry and expanded-byte bounds also apply before writes.
+All owner, ACL, path, file-identity and sharing checks remain, and every pin
+stays held until its storage context closes. This fixes a complete package with
+more than 4,096 files failing during unpacking; it does not release pins early
+or treat a successful extraction as installation or model-use acceptance.
 
 Setup reads the sign-in task and changes no task. Only "not found" counts as
 absence.

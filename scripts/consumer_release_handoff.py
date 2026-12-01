@@ -42,11 +42,57 @@ WINDOWS_SOURCES = ('install.ps1', 'windows_bootstrap_native.cs', 'windows_consum
 WINDOWS_SOURCE_DIR = '.windows-producer-scripts'
 NATIVE_QUALIFICATION_DIR = '.native-qualification'
 MAC_SETUP_WORKFLOWS = ('host-setup-candidate.yml', 'full-candidate.yml')
+WINDOWS_SETUP_WORKFLOW = 'consumer-windows-setup.yml'
+WINDOWS_SETUP_ARTIFACT = 'consumer-windows-setup'
+WINDOWS_SETUP_RECEIPT = 'windows-setup-candidate.json'
 
 
 def windows_names(version):
     return (f'AmplifierUnifiedSetup-{version}-windows-x64.exe', 'AmplifierUnifiedSetup-windows-x64.exe',
             'windows-consumer-plan.json', 'windows-consumer-release.json', 'WINDOWS_SHA256SUMS')
+
+
+def windows_setup_files(version):
+    """The corrected Setup's own bytes; the original host remains separate."""
+    from windows_consumer_release import COMMAND_SOURCE
+    from scan_windows_consumer import REPORT
+    return (*windows_names(version), 'amplifier-unified.exe', COMMAND_SOURCE, REPORT)
+
+
+def verify_windows_setup_receipt(path, directory, *, setup, original_host, host, source, version):
+    value = load(path)
+    producer = {key: setup[key] for key in ('repository', 'source', 'runId', 'attempt')}
+    if (value.get('schemaVersion') != 1 or value.get('kind') != 'windows-setup-candidate'
+            or value.get('target') != 'windows-x86_64'
+            or value.get('source') != source or value.get('version') != version
+            or value.get('producer') != producer or value.get('originalHost') != original_host
+            or value.get('archiveUnchanged') is not True
+            or value.get('archive') != {'name': Path(host['archive']).name, 'sha256': host['sha256'],
+                                       'manifestSha256': host['manifestSha256']}
+            or value.get('setupFiles') != {name: sha(directory / name) for name in windows_setup_files(version)}):
+        raise ValueError('Windows Setup differs from its separate producer or original host')
+    return value
+
+
+def verify_windows_compiler_receipt(folder, chosen, selected):
+    """Bind retained compiler bytes to the selected producer's Git objects."""
+    original = folder / 'producer-scripts'
+    retained = load(folder / 'producer-scripts.json')
+    rows = retained.get('files', [])
+    if (selected.get('repository') != UNIFIED or selected.get('source') != chosen['source']
+            or set(selected.get('files', {})) != set(WINDOWS_SOURCES)
+            or retained.get('schema') != 1 or retained.get('source') != chosen['source']
+            or retained.get('directory') != 'producer-scripts' or not isinstance(rows, list)
+            or len(rows) != len(WINDOWS_SOURCES)
+            or {item.get('file') for item in rows} != set(WINDOWS_SOURCES)):
+        raise ValueError('Artifact compiler receipt differs from the selected producer')
+    for name in WINDOWS_SOURCES:
+        item = next(item for item in rows if item['file'] == name)
+        bound = selected['files'][name]
+        if (item.get('path') != 'scripts/' + name or item.get('gitBlob') != bound['gitSha']
+                or item.get('sha256') != bound['sha256'] or item.get('bytes') != (original / name).stat().st_size
+                or sha(original / name) != bound['sha256']):
+            raise ValueError('Artifact compiler sources differ from the selected producer')
 
 
 def mac_setup_names(version, target):
@@ -207,8 +253,11 @@ def selection(text, *, root, version, source):
             run_selection(row.get('signedHost'))
             if 'setup' in row:
                 setup_selection(row['setup'])
+        elif row['target'] == 'windows-x86_64' and 'signedHost' not in row:
+            if 'setup' in row:
+                run_selection(row['setup'])
         elif 'signedHost' in row or 'setup' in row:
-            raise ValueError('Only the Mac signing owner produces separate signed host/setup runs')
+            raise ValueError('This target has no separate signing/setup producer')
     if not required.issubset(seen):
         raise ValueError('Native selection is missing required release targets: ' + ', '.join(sorted(required - seen)))
     if independent_platforms(root) and not seen.issubset(delivery_policy(root)[0]):
@@ -523,6 +572,8 @@ def verify_delivery(dist, receipt, *, root):
         proof = next(p for p in producers if p['target'] == row['target'])
         if row['target'] == 'windows-x86_64':
             expected.update({name: (row['target'], 'windows-setup') for name in windows_names(version)})
+            if 'setup' in proof:
+                expected[WINDOWS_SETUP_RECEIPT] = (row['target'], 'windows-setup-producer')
         elif row['target'].startswith('linux-') and 'linuxSetup' in proof:
             expected.update({name: (row['target'], 'linux-setup-' + key)
                              for key, name in linux_setup_names(version, row['target']).items()})
@@ -559,6 +610,9 @@ def verify_delivery(dist, receipt, *, root):
                         or setup.get('artifact') != 'amplifier-unified-host-setup-' + row['target']
                         or setup.get('workflow') not in {'.github/workflows/' + name for name in MAC_SETUP_WORKFLOWS}):
                     raise ValueError('Mac setup original producer identity changed')
+        elif row['target'] == 'windows-x86_64' and 'signedHost' not in proof:
+            if 'setup' in proof:
+                owners.append(('setup', UNIFIED, WINDOWS_SETUP_ARTIFACT, WINDOWS_SETUP_WORKFLOW))
         elif 'signedHost' in proof or 'setup' in proof:
             raise ValueError('Only Mac delivery can use separate signing/setup evidence')
         for key, repo, artifact, workflow in owners:
@@ -630,9 +684,10 @@ def verify_delivery(dist, receipt, *, root):
 
 def verify_windows(dist, host, proof, *, version, source):
     import windows_consumer_release
+    compiler_owner = proof.get('setup', proof['host'])
     selected = proof.get('compilerSources', {})
     files = selected.get('files', {})
-    if (selected.get('repository') != UNIFIED or selected.get('source') != proof['host']['source']
+    if (selected.get('repository') != UNIFIED or selected.get('source') != compiler_owner['source']
             or not isinstance(files, dict) or set(files) != set(WINDOWS_SOURCES)):
         raise ValueError('Windows compiler inputs lost their original producer identity')
     scripts = dist / WINDOWS_SOURCE_DIR
@@ -649,6 +704,9 @@ def verify_windows(dist, host, proof, *, version, source):
         archive_sha256=host['sha256'], manifest_sha256=host['manifestSha256'], script_dir=scripts)
     if [path.name for path in result] != list(windows_names(version)):
         raise ValueError('Windows verifier returned an unexpected public asset set')
+    if 'setup' in proof:
+        verify_windows_setup_receipt(dist / WINDOWS_SETUP_RECEIPT, dist,
+            setup=proof['setup'], original_host=proof['host'], host=host, source=source, version=version)
     return result
 
 
@@ -750,25 +808,20 @@ def assemble(value, *, root, dist, work, github, application_proof, evidence=Non
                 raise ValueError('Windows candidate differs from the original selected application')
             archive = folder / 'archive' / f'amplifier-unified-{value["version"]}-{target}.zip'
             host['archive'] = str(archive)
-            setup = folder / 'windows-setup'
-            proof['compilerSources'] = github.source_files(row['host'], staged / WINDOWS_SOURCE_DIR)
-            original = folder / 'producer-scripts'
-            retained = load(folder / 'producer-scripts.json')
-            rows = retained.get('files', [])
-            if (retained.get('schema') != 1 or retained.get('source') != row['host']['source']
-                    or retained.get('directory') != 'producer-scripts' or not isinstance(rows, list)
-                    or len(rows) != len(WINDOWS_SOURCES)
-                    or {item.get('file') for item in rows} != set(WINDOWS_SOURCES)):
-                raise ValueError('Artifact compiler receipt differs from the selected producer')
+            setup_root, compiler_owner = folder, row['host']
+            if 'setup' in row:
+                setup_root = work / (target + '-setup')
+                proof['setup'] = github.artifact(UNIFIED, row['setup'],
+                    workflows=[WINDOWS_SETUP_WORKFLOW], name=WINDOWS_SETUP_ARTIFACT, destination=setup_root)
+                compiler_owner = row['setup']
+                verify_windows_setup_receipt(setup_root / WINDOWS_SETUP_RECEIPT, setup_root / 'windows-setup',
+                    setup=proof['setup'], original_host=proof['host'], host=host,
+                    source=value['source'], version=value['version'])
+            setup = setup_root / 'windows-setup'
+            proof['compilerSources'] = github.source_files(compiler_owner, staged / WINDOWS_SOURCE_DIR)
             # The artifact retains committed bytes; Git independently binds them
             # to the selected producer rather than the publisher's newer scripts.
-            for name in WINDOWS_SOURCES:
-                item = next(item for item in rows if item['file'] == name)
-                bound = proof['compilerSources']['files'][name]
-                if (item.get('path') != 'scripts/' + name or item.get('gitBlob') != bound['gitSha']
-                        or item.get('sha256') != bound['sha256'] or item.get('bytes') != (original / name).stat().st_size
-                        or sha(original / name) != bound['sha256']):
-                    raise ValueError('Artifact compiler sources differ from the selected producer')
+            verify_windows_compiler_receipt(setup_root, compiler_owner, proof['compilerSources'])
             paths = windows_consumer_release.verify_packaged(setup, archive, value['source'], value['version'],
                 archive_sha256=host['sha256'], manifest_sha256=host['manifestSha256'],
                 script_dir=staged / WINDOWS_SOURCE_DIR)
@@ -779,6 +832,11 @@ def assemble(value, *, root, dist, work, github, application_proof, evidence=Non
             for path in paths:
                 shutil.copyfile(path, staged / path.name)
                 extras.append({'name': path.name, 'sha256': sha(path), 'target': target, 'kind': 'windows-setup'})
+            if 'setup' in row:
+                original_receipt = setup_root / WINDOWS_SETUP_RECEIPT
+                shutil.copyfile(original_receipt, staged / WINDOWS_SETUP_RECEIPT)
+                extras.append({'name': WINDOWS_SETUP_RECEIPT, 'sha256': sha(original_receipt),
+                               'target': target, 'kind': 'windows-setup-producer'})
             for name in ('amplifier-unified.exe', windows_consumer_release.COMMAND_SOURCE, scan_report):
                 destination = staged / name
                 destination.parent.mkdir(parents=True, exist_ok=True)

@@ -1,19 +1,23 @@
 // Compile beside the actual consumer setup sources with this explicit entry.
 // Native checks of the installation folder, its ownership checks, removal and
-// plain stop messages. Everything stays inside two new folders below the
-// caller's own temporary folder, and both are removed. No download, task
+// plain stop messages. Synthetic cases use owned temporary folders; an optional
+// original archive uses a short owned LocalAppData folder. All are removed.
+// No download, task
 // change, registry, trust or policy effect. The one window is the second
 // setup run's progress window, with this program in place of the
 // installation's Python; it closes by itself and no message is shown.
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Reflection;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Threading;
+using System.Web.Script.Serialization;
 
 namespace UnifiedBootstrap {
     internal static class NativeSetupTests {
@@ -29,6 +33,201 @@ namespace UnifiedBootstrap {
         // A folder as setup creates it: this person is the owner, no other access.
         static string Make(string parent, string name) {
             using(var storage=new InstallStorage(parent,name)) return storage.Root;
+        }
+        static void PrivateText(InstallStorage storage, string name, string value) {
+            byte[] bytes=System.Text.Encoding.UTF8.GetBytes(value);
+            using(var stream=storage.CreateFile(Path.Combine(storage.Root,name))) {
+                stream.Write(bytes,0,bytes.Length); stream.Flush(true);
+            }
+        }
+        static void PrivateText(string root, string name, string value) {
+            using(var storage=new InstallStorage(Path.GetDirectoryName(root),Path.GetFileName(root),true))
+                PrivateText(storage,name,value);
+        }
+        static void Archive(string path, int count, Func<int,string> name, int bytes) {
+            using(var zip=ZipFile.Open(path,ZipArchiveMode.Create))
+                for(int index=0;index<count;index++)
+                    using(var stream=zip.CreateEntry(name(index),CompressionLevel.NoCompression).Open())
+                        for(int item=0;item<bytes;item++) stream.WriteByte((byte)(index%251));
+        }
+        static void Extract(InstallStorage storage, string archive, string destination,
+                            int entries=4096, long bytes=536870912, bool complete=false) {
+            // Invoke the actual private extractor; no test copy of its algorithm.
+            var field=typeof(NativeInstaller).GetField("Storage",BindingFlags.Static|BindingFlags.NonPublic);
+            var method=typeof(NativeInstaller).GetMethod("Extract",BindingFlags.Static|BindingFlags.NonPublic);
+            object previous=field.GetValue(null);
+            try {
+                field.SetValue(null,storage);
+                try { method.Invoke(null,new object[]{archive,destination,entries,bytes,complete}); }
+                catch(TargetInvocationException error) { throw error.InnerException; }
+            } finally { field.SetValue(null,previous); }
+        }
+        static void ArchiveRefusal(string work, string name, string archive, string reason,
+                                   int entries, long bytes, bool complete) {
+            string root;
+            using(var storage=new InstallStorage(work,name)) {
+                root=storage.Root;
+                PrivateText(storage,NativeInstaller.Started,"{}");
+                string destination=Path.Combine(root,"host");
+                Exception refusal=null;
+                try { Extract(storage,archive,destination,entries,bytes,complete); }
+                catch(Exception error) { refusal=error; }
+                Need(refusal!=null && (string)NativeInstaller.FailureSummary(refusal,"Unpacking Amplifier")["reason"]==reason,
+                    name+": the expected archive boundary refused it");
+                Need(!Directory.Exists(destination) && Directory.GetFileSystemEntries(root).Length==1,
+                    name+": refusal precedes every destination write");
+                storage.Validate();
+            }
+            NativeInstaller.RemoveUnfinished(root);
+            Need(!Directory.Exists(root),name+": original unfinished cleanup completed");
+        }
+        static Dictionary<string,object> ArchiveChecks(string work, string original) {
+            var report=new Dictionary<string,object>();
+            string archive=Path.Combine(work,"many-files.zip");
+            Archive(archive,4200,index=>"packages/p"+(index%8)+"/f"+index.ToString("D5"),1);
+            string root, destination, first;
+            using(var storage=new InstallStorage(work,"LargeArchive")) {
+                root=storage.Root; destination=Path.Combine(root,"host");
+                PrivateText(storage,NativeInstaller.Started,"{}");
+                storage.HoldFile(Path.Combine(root,NativeInstaller.Started),false);
+                Extract(storage,archive,destination,200001,8589934592L,true);
+                Need(Directory.GetFiles(destination,"*",SearchOption.AllDirectories).Length==4200,
+                    "all 4200 files extracted through the real native owner");
+                Need(Directory.GetDirectories(destination,"*",SearchOption.AllDirectories).Length==9,
+                    "implicit archive parent directories were created");
+                for(int index=0;index<4200;index++) {
+                    byte[] value=File.ReadAllBytes(Path.Combine(destination,"packages","p"+(index%8),"f"+index.ToString("D5")));
+                    Need(value.Length==1 && value[0]==(byte)(index%251),"extracted file content "+index);
+                }
+                first=Path.Combine(destination,"packages","p0","f00000");
+                Need(Refused(()=>File.Move(first,first+"-moved")),"extracted file stays pinned against replacement");
+                Need(Refused(()=>{ using(var stream=new FileStream(first,FileMode.Open,FileAccess.Write,FileShare.ReadWrite|FileShare.Delete)) {} }),
+                    "extracted file still refuses another writer");
+                Need(Refused(()=>Directory.Move(destination,destination+"-moved")),"archive directory stays pinned");
+                Need(Refused(()=>Directory.Move(root,root+"-moved")),"installation root stays pinned");
+                Need(Refused(()=>File.Delete(Path.Combine(root,NativeInstaller.Started))),"reservation retains preexisting pins");
+                Need(Refused(()=>storage.ReserveArchive(1,1)),"complete archive reservation is one-shot");
+                storage.Validate();
+            }
+            File.Move(first,first+"-moved"); File.Move(first+"-moved",first);
+            Need(File.Exists(first),"file replacement becomes possible only after the owning pins close");
+            NativeInstaller.RemoveUnfinished(root);
+            Need(!Directory.Exists(root),"large extracted unfinished tree removed by the original owner");
+            report["filesExtracted"]=4200; report["implicitDirectories"]=9;
+            report["sharingPreserved"]=true; report["unfinishedRemoved"]=true;
+
+            ArchiveRefusal(work,"DefaultBound",archive,"archive-entry-limit",4096,536870912,false);
+            string ordinaryArchive=Path.Combine(work,"ordinary-helper.zip");
+            // Fewer than 4096 ZIP entries, but more than 4096 total native pins.
+            // The complete-host allowance must not leak into ordinary helpers.
+            Archive(ordinaryArchive,1400,index=>"p"+index.ToString("D4")+"/d/f",0);
+            using(var storage=new InstallStorage(work,"OrdinaryBudget")) {
+                root=storage.Root; PrivateText(storage,NativeInstaller.Started,"{}");
+                Exception refusal=null;
+                try { Extract(storage,ordinaryArchive,Path.Combine(root,"helper")); }
+                catch(Exception error) { refusal=error; }
+                Need(refusal!=null && (string)NativeInstaller.FailureSummary(refusal,"Unpacking helper")["reason"]=="pin-capacity",
+                    "ordinary helpers retain their 4096 native-pin bound");
+            }
+            NativeInstaller.RemoveUnfinished(root);
+            Need(!Directory.Exists(root),"partial ordinary-helper extraction is cleaned by the original owner");
+            report["ordinaryPinBudgetPreserved"]=true;
+            string bytesArchive=Path.Combine(work,"expanded.zip");
+            Archive(bytesArchive,1,index=>"implicit/large",17);
+            ArchiveRefusal(work,"ExpandedBound",bytesArchive,"archive-expanded-limit",4096,16,true);
+            string filesArchive=Path.Combine(work,"file-limit.zip");
+            Archive(filesArchive,200002,index=>"f"+index.ToString("D6"),0);
+            ArchiveRefusal(work,"FileBound",filesArchive,"archive-file-limit",200002,8589934592L,true);
+            File.Delete(filesArchive);
+            string dirsArchive=Path.Combine(work,"directory-limit.zip");
+            // 4001 disjoint chains of 50 implicit directories exceed 200001
+            // directory pins with only 4001 ZIP entries and short native paths.
+            string chain=String.Concat(Enumerable.Repeat("d/",49));
+            Archive(dirsArchive,4001,index=>"p"+index.ToString("D4")+"/"+chain+"f",0);
+            ArchiveRefusal(work,"DirectoryBound",dirsArchive,"archive-directory-limit",4096,8589934592L,true);
+            File.Delete(dirsArchive);
+            using(var storage=new InstallStorage(work,"Reservation")) {
+                root=storage.Root; PrivateText(storage,NativeInstaller.Started,"{}");
+                foreach(var counts in new[]{new[]{0,1},new[]{1,0},new[]{200002,1},new[]{1,200002}})
+                    Need(Refused(()=>storage.ReserveArchive(counts[0],counts[1])),"out-of-budget reservation refused");
+                Need(Directory.GetFileSystemEntries(root).Length==1,"invalid reservation writes no destination");
+                storage.ReserveArchive(1,1);
+                Need(Refused(()=>storage.ReserveArchive(1,1)),"a second reservation cannot expand the allowance");
+            }
+            NativeInstaller.RemoveUnfinished(root);
+            Need(!Directory.Exists(root),"reservation fixture removed");
+            report["prewriteRefusals"]=new[]{"default-entry","expanded-bytes","files","implicit-directories","reservation"};
+            if(original!=null) report["original"]=OriginalArchiveCheck(original);
+            return report;
+        }
+        static Dictionary<string,object> OriginalArchiveCheck(string archive) {
+            int entries, files; long expanded;
+            using(var zip=ZipFile.OpenRead(archive)) {
+                entries=zip.Entries.Count; files=zip.Entries.Count(entry=>!entry.FullName.EndsWith("/",StringComparison.Ordinal));
+                expanded=zip.Entries.Sum(entry=>entry.Length);
+            }
+            Need(files>4096,"selected original is a complete host above the old pin budget");
+            // Preserve the product's 240-character path bound. An original host
+            // has longer paths than the small fixtures, so use a short owned root
+            // directly under LocalAppData, never an existing installation.
+            string local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string name="AX6-"+Guid.NewGuid().ToString("N").Substring(0,6);
+            string root=null;
+            var clock=Stopwatch.StartNew();
+            try {
+                using(var storage=new InstallStorage(local,name)) {
+                    root=storage.Root; PrivateText(storage,NativeInstaller.Started,"{}");
+                    string destination=Path.Combine(root,"host");
+                    Extract(storage,archive,destination,200001,8589934592L,true);
+                    Need(Directory.GetFiles(destination,"*",SearchOption.AllDirectories).Length==files,"original host file count preserved");
+                    string first=Directory.EnumerateFiles(destination,"*",SearchOption.AllDirectories).First();
+                    Need(Refused(()=>File.Move(first,first+"-moved")),"original host files remain pinned");
+                    storage.Validate();
+                }
+                NativeInstaller.RemoveUnfinished(root);
+                Need(!Directory.Exists(root),"original payload extraction cleaned without running its programs");
+                return new Dictionary<string,object>{{"entries",entries},{"files",files},{"expandedBytes",expanded},
+                    {"elapsedMilliseconds",clock.ElapsedMilliseconds},{"executed",false},{"cleanup",true}};
+            } finally {
+                // Only this invocation's exclusively created fixture root. A
+                // failed assertion must not leave a second extracted host behind.
+                if(root!=null && Directory.Exists(root)) Clean(Long(root));
+            }
+        }
+        static void FailureChecks(string work) {
+            var json=new JavaScriptSerializer();
+            var error=new IOException("Bootstrap pin budget exceeded.");
+            var summary=NativeInstaller.FailureSummary(error,"Unpacking Amplifier");
+            Need(String.Join(",",summary.Keys.OrderBy(key=>key,StringComparer.Ordinal))=="hresult,reason,schema,stage,type",
+                "failure summary has only the finite public diagnostic fields");
+            Need((int)summary["schema"]==1 && (string)summary["stage"]=="Unpacking Amplifier" &&
+                (string)summary["reason"]=="pin-capacity" && (string)summary["type"]=="System.IO.IOException" &&
+                (int)summary["hresult"]==error.HResult,"known native failure retains stage/type/number/reason");
+            string secret="private-api-key-and-user-path";
+            string encoded=json.Serialize(NativeInstaller.FailureSummary(new IOException(secret,new Exception(secret)),"file://"+secret));
+            Need(!encoded.Contains(secret) && encoded.Contains("unclassified") && encoded.Contains("unknown"),
+                "raw messages, inner failures and noncanonical stages never enter the summary");
+            string root;
+            using(var storage=new InstallStorage(work,"FailureRecord")) {
+                root=storage.Root; PrivateText(storage,NativeInstaller.Started,"{}");
+            }
+            // The install context is disposed, as in the real catch after unpack.
+            Need(NativeInstaller.RecordFailure(root,error),"failure is recorded after the install context closes");
+            Need(NativeInstaller.RecordFailure(root,new IOException(secret)),"a second bounded failure appends privately");
+            string log=Path.Combine(root,"install.log"), contents=File.ReadAllText(log);
+            Need(contents.Split(new[]{'\n'},StringSplitOptions.RemoveEmptyEntries).Length==2 &&
+                contents.Contains("pin-capacity") && !contents.Contains(secret),"private log retains finite original failure");
+            var owner=new FileInfo(log).GetAccessControl().GetOwner(typeof(SecurityIdentifier));
+            using(var identity=WindowsIdentity.GetCurrent()) Need(owner.Equals(identity.User),"diagnostic file belongs to the account");
+            using(var held=new FileStream(log,FileMode.Open,FileAccess.ReadWrite,FileShare.None))
+                Need(Refused(()=>NativeInstaller.RemoveUnfinished(root)),"cleanup refuses to discard diagnostics that cannot be copied");
+            Need(Directory.Exists(root) && File.ReadAllText(log)==contents,"failed diagnostic copy leaves original root and log intact");
+            NativeInstaller.Diagnostics=null;
+            NativeInstaller.RemoveUnfinished(root);
+            string saved=NativeInstaller.Diagnostics;
+            Need(!Directory.Exists(root) && saved!=null && Path.GetDirectoryName(saved)==work &&
+                File.ReadAllText(Path.Combine(saved,"install.log"))==contents,"original cleanup retains exact diagnostics beside the installation");
+            Clean(saved);
         }
         static void Junction(string link, string target) {
             var process=Process.Start(new ProcessStartInfo("cmd.exe","/d /c mklink /J \""+link+"\" \""+target+"\"") {
@@ -145,15 +344,23 @@ namespace UnifiedBootstrap {
             // the stand-in with 9; they never run the checks a second time.
             if(Environment.GetEnvironmentVariable("AMPLIFIER_SETUP_TEST_ROOT")!=null) return StandIn(args);
             if(args.Length==1 && args[0]=="--account") return Account();
+            string original=args.Length==2 && args[0]=="--archive"?Path.GetFullPath(args[1]):null;
+            if(args.Length!=0 && original==null) return 9;
             string local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string work=Path.Combine(local,"Temp","amplifier-setup-test-"+Guid.NewGuid().ToString("N").Substring(0,8));
             Directory.CreateDirectory(work);
             string outcome="unknown", task="unknown", plain="unknown", reached="unknown", elevation=NativeInstaller.Elevation();
+            var report=new Dictionary<string,object>{{"ok",false},{"elevation",elevation},{"stage","archive"}};
             try {
                 // The fixed folder: short, and the same on every run.
                 Need(NativeInstaller.RootName=="Amplifier" && NativeInstaller.MaxRootLength==59,"folder constants");
                 Need(NativeInstaller.SourceStore=="s" && NativeInstaller.EarlierSourceStore=="source-store","source store folder names");
                 InstallStorage.Check(work);
+                report["archive"]=ArchiveChecks(work,original);
+                report["stage"]="failure diagnostics";
+                FailureChecks(work);
+                report["failureDiagnostics"]=true;
+                report["stage"]="existing native checks";
 
                 // Folder states, in a folder that this person owns privately.
                 string root=Path.Combine(work,"Amplifier");
@@ -223,7 +430,7 @@ namespace UnifiedBootstrap {
                 string kept=Path.Combine(outside,"kept.txt"); File.WriteAllText(kept,"keep");
                 string tree=Make(work,"Tree");
                 File.WriteAllText(Path.Combine(tree,NativeInstaller.Started),"{}");
-                File.WriteAllText(Path.Combine(tree,"install.log"),"stage: child exit 1\r\n");
+                PrivateText(tree,"install.log","stage: child exit 1\r\n");
                 string locked=Path.Combine(tree,"read-only.txt"); File.WriteAllText(locked,"x");
                 File.SetAttributes(locked,FileAttributes.ReadOnly|FileAttributes.System);
                 string deep=Path.Combine(tree,"tools");
@@ -237,7 +444,7 @@ namespace UnifiedBootstrap {
                 Need(!Directory.Exists(tree),"unfinished folder removed");
                 Need(File.ReadAllText(kept)=="keep","a link's target survives");
                 string log=NativeInstaller.Diagnostics;
-                Need(log!=null && log.StartsWith(Path.Combine(local,"Temp","AmplifierSetupLog-"),StringComparison.OrdinalIgnoreCase) &&
+                Need(log!=null && log.StartsWith(Path.Combine(work,"AmplifierSetupLog-"),StringComparison.OrdinalIgnoreCase) &&
                     File.ReadAllText(Path.Combine(log,"install.log")).StartsWith("stage:"),"log kept in a new private folder");
                 var owner=new DirectoryInfo(log).GetAccessControl().GetOwner(typeof(SecurityIdentifier));
                 using(var identity=WindowsIdentity.GetCurrent()) Need(owner.Equals(identity.User),"the log folder belongs to this person");
@@ -685,17 +892,20 @@ namespace UnifiedBootstrap {
 
                 foreach(string bad in new[]{"","..","a\\b","Amplifier ","con:",new string('a',65)})
                     Need(Refused(()=>Make(work,bad)),"unsafe folder name");
-                Console.WriteLine("{\"ok\":true,\"assertions\":"+assertions+",\"elevation\":\""+elevation+
-                    "\",\"precheck\":\""+outcome+"\",\"precheckStop\":\""+reached+"\",\"signInTask\":\""+task+
-                    "\",\"ordinaryFolder\":\""+plain+"\"}");
-                return 0;
+                report["ok"]=true; report["stage"]="complete";
+                report["precheck"]=outcome; report["precheckStop"]=reached;
+                report["signInTask"]=task; report["ordinaryFolder"]=plain;
             } catch(Exception error) {
-                Console.WriteLine("{\"ok\":false,\"assertions\":"+assertions+",\"elevation\":\""+elevation+"\"}");
+                report["ok"]=false;
                 Console.Error.WriteLine(error.Message);
-                return 1;
             } finally {
                 try { Clean(Long(work)); } catch(Exception) {}
+                report["cleanup"]=!Directory.Exists(work);
+                if(!(bool)report["cleanup"]) report["ok"]=false;
             }
+            report["assertions"]=assertions;
+            Console.WriteLine(new JavaScriptSerializer().Serialize(report));
+            return (bool)report["ok"]?0:1;
         }
     }
 }
