@@ -1,4 +1,5 @@
 """Exact original baseline identity is required before owned WSL update effects."""
+import copy
 import hashlib
 import importlib.util
 import io
@@ -118,7 +119,8 @@ def test_invalid_baseline_cannot_reach_guest(tmp_path, monkeypatch, fault):
             home="/home/owned", user="owned", resource={}, linux=forbidden, decoded=forbidden, output=tmp_path)
 
 
-def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(tmp_path, monkeypatch):
+@pytest.mark.parametrize("lifecycle_fails", [False, True])
+def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(tmp_path, monkeypatch, lifecycle_fails):
     older = {"revision": "a" * 40, "version": "0.134.2", "sha256": "1" * 64,
              "manifestSha256": "2" * 64, "archive": str(tmp_path / "older.zip")}
     newer = {"revision": "b" * 40, "version": "0.138.0", "sha256": "3" * 64,
@@ -141,15 +143,31 @@ def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(t
     resource = {"kind": "owned-consumer-installation-trial", "home": "/home/owned", "uid": 20071,
                 "taskId": "c" * 32}
     calls = []
+    original_failure = RuntimeError("original candidate probe failed")
     def linux(args, label, **kwargs):
         calls.append((args, label))
+        if label == "sealed-update-lifecycle" and lifecycle_fails:
+            raise original_failure
+        if label == "sealed-update-diagnostics":
+            return SimpleNamespace(returncode=0, stdout='{"phase":"candidate-probe","status":"failed"}\n')
         values = {"sealed-update-result": result, "sealed-rollback-observation": result, "service-update-stage": stage,
                   "sealed-service-update-result": success}
         return SimpleNamespace(returncode=0, stdout=json.dumps(values[label]) if args[0] == "cat" else
                                "net:[123]" if args[0] == "readlink" else "/mounted/original")
-    observed = fixture.qualify(baseline_artifact=tmp_path, artifact=tmp_path,
-        receipt={**newer, "delivery": newer}, home="/home/owned", user="owned",
-        resource=resource, linux=linux, decoded=lambda value: value, output=tmp_path)
+    def qualify():
+        return fixture.qualify(baseline_artifact=tmp_path, artifact=tmp_path,
+            receipt={**newer, "delivery": newer}, home="/home/owned", user="owned",
+            resource=resource, linux=linux, decoded=lambda value: value, output=tmp_path)
+    if lifecycle_fails:
+        with pytest.raises(RuntimeError) as raised:
+            qualify()
+        assert raised.value is original_failure
+        assert (tmp_path / "sealed-update-diagnostics.jsonl").read_text() == '{"phase":"candidate-probe","status":"failed"}\n'
+        labels = [label for _, label in calls]
+        assert labels.index("sealed-update-diagnostics") < labels.index("sealed-rollback-observation")
+        assert "sealed-service-update" not in labels
+        return
+    observed = qualify()
     invocation = next(args for args, label in calls if label == "sealed-update-lifecycle")
     assert invocation[:4] == ["unshare", "--net", "sh", "-c"]
     assert invocation[4] == 'ip link set lo up; exec "$@"'
@@ -423,12 +441,74 @@ async def test_prequeue_baseline_seeds_stop_and_real_native_history_without_newe
     held.release()
 
 
-async def test_prequeue_seed_refuses_unaudited_newer_baseline_before_effects(tmp_path, monkeypatch):
+async def test_current_baseline_seeds_real_held_queue_and_reopens_without_a_worker(tmp_path, monkeypatch):
+    from amplifier_web.service import AppService
     module = service_fixture()
-    monkeypatch.setattr(module.importlib.util, "find_spec", lambda name: object())
-    with pytest.raises(ValueError, match="audited pre-queue baseline"):
-        await module.seed_baseline_state(object(), tmp_path / "absent")
-    assert not (tmp_path / "absent").exists()
+    root = tmp_path / "installed"
+    (root / "workspace").mkdir(parents=True)
+    monkeypatch.setenv("AMPLIFIER_HOME", str(root / "shared"))
+    monkeypatch.setenv("AMPLIFIER_SESSION_STATE_HOME", str(root / "ownership"))
+    service = AppService(root / "app", workspace=root / "workspace")
+    try:
+        stage = await module.seed_baseline_state(service, root)
+        row = service._session(stage["sessionId"], hydrate=False)
+        assert service.runtime is None
+        assert module.retained_baseline(row, stage)
+        assert row["queuedMessages"]["status"] == "held"
+        [item] = row["queuedMessages"]["items"]
+        assert item["text"] == "Keep this waiting WSL update message"
+        assert item["id"] in row["_queuedMessageInputs"]
+        before = copy.deepcopy(row["queuedMessages"])
+        captured = copy.deepcopy(row["_queuedMessageInputs"])
+    finally:
+        await service.close()
+    reopened = AppService(root / "app", workspace=root / "workspace")
+    try:
+        restored = reopened._session(stage["sessionId"], hydrate=False)
+        assert restored["queuedMessages"] == before
+        assert restored["_queuedMessageInputs"] == captured
+        assert module.retained_baseline(restored, stage)
+        assert reopened.runtime is None
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.parametrize("fault", ["ready", "missing", "changed", "no-stop", "wrong-witness"])
+def test_held_baseline_requires_the_original_queue_and_stop(fault):
+    module = service_fixture()
+    queue = {"revision": 2, "status": "held", "items": [{"id": "wsl-update-held-message", "text": "kept"}]}
+    stage = {"waitingQueue": {"support": "available-in-baseline", "preservation": "held",
+                              "queuedMessages": copy.deepcopy(queue)}}
+    saved = {"interruptionRevision": 1, "queuedMessages": queue}
+    assert module.retained_baseline(saved, stage)
+    if fault == "ready": saved["queuedMessages"]["status"] = "ready"
+    elif fault == "missing": saved["queuedMessages"]["items"] = []
+    elif fault == "changed": saved["queuedMessages"]["items"][0]["text"] = "different"
+    elif fault == "no-stop": saved["interruptionRevision"] = 0
+    else: stage["waitingQueue"]["preservation"] = "absence"
+    assert not module.retained_baseline(saved, stage)
+
+
+@pytest.mark.parametrize("fault", [None, "reader", "oversized"])
+def test_original_update_diagnostics_are_bounded_and_reader_failure_is_not_raised(tmp_path, fault):
+    raw = '{"phase":"candidate-probe","probe":{"stage":"assets","errorType":"ImportError"}}\n'
+    calls = []
+    def linux(args, label, **options):
+        calls.append((args, label, options))
+        if fault == "reader":
+            raise RuntimeError("Diagnostic read failed")
+        return SimpleNamespace(returncode=0, stdout="x" * 65537 if fault == "oversized" else raw)
+    fixture.retain_update_diagnostics("/home/owned/sealed-update", linux, lambda value: value, tmp_path)
+    [args, label, options] = calls[0]
+    assert args == ["tail", "-c", "65536", "/home/owned/sealed-update/result/installed/app/updates/diagnostics.jsonl"]
+    assert label == "sealed-update-diagnostics" and options == {"check": False, "timeout": 30}
+    receipt = json.loads((tmp_path / "diagnostic-retention.json").read_text())
+    if fault:
+        assert receipt["errorType"] == ("RuntimeError" if fault == "reader" else "ValueError")
+        assert not (tmp_path / "sealed-update-diagnostics.jsonl").exists()
+    else:
+        assert (tmp_path / "sealed-update-diagnostics.jsonl").read_text() == raw
+        assert receipt["sha256"] == hashlib.sha256(raw.encode()).hexdigest()
 
 
 @pytest.mark.parametrize("queue", [{}, {"status": "held", "items": []},
