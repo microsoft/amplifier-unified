@@ -60,10 +60,14 @@ try{
  await page.evaluate(()=>window.amplifier.dispatch('view.update',{patch:{workSurface:'chat'}}));
  await page.getByRole('button',{name:'Model and reasoning settings',exact:true}).click();
  await showComposerOption(page,'provider');
- // The compact panel manages connections through the canonical Settings entry.
+ // A healthy picker offers the connection choice and leaves connection
+ // management to Settings: it has no Manage connections link, even under
+ // Advanced. The canonical Settings entry still reaches AI connections.
  await expect(page.getByRole('combobox',{name:/^Connection/})).toBeVisible();
  await showComposerOption(page,'advanced');
- await page.getByRole('button',{name:'Manage connections',exact:true}).click();
+ await expect(page.getByRole('button',{name:'Manage connections',exact:true})).toHaveCount(0);
+ await page.getByRole('button',{name:'Close chat options',exact:true}).click();
+ await openSettingsPage(page,'ai-connections');
  await expect(page.locator('[data-part=ai-connections]')).toBeVisible();
  }
  assert.deepEqual(errors,[]);console.log(process.argv.includes('--agent-navigation-only')?'PASS: dirty close and agent dismissal guards, private Settings editor retained across explicit agent chat navigation, no secret in receipt.':'PASS: dirty close, agent dismissal guard, review, save, private state, mobile Back/cancel/discard, and picker management');
