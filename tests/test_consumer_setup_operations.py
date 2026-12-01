@@ -53,6 +53,26 @@ async def test_changed_discovery_witness_has_no_effect(selected):
     assert not root.exists()
 
 
+async def test_selected_missing_ownership_cannot_appear_between_resolve_and_prepare(script, delivery, monkeypatch):
+    script.paths['ownership'].rmdir()
+    found = discovery.discover(script.destination)
+    assert found['kind'] == 'script'
+    original = operations._create_root
+    service = script.service.read_bytes()
+    def appeared(root):
+        original(root)
+        script.paths['ownership'].mkdir(mode=0o700)
+    monkeypatch.setattr(operations, '_create_root', appeared)
+    monkeypatch.setattr(installation, 'prepare', lambda *a, **k: pytest.fail('Changed ownership reached payload preparation'))
+    result = await operations.prepare({'schemaVersion': 1, 'action': 'prepare',
+        'archive': str(delivery[0]), 'destination': str(script.destination), 'delivery': delivery[1],
+        'revision': SOURCE, 'version': VERSION, 'target': TARGET, 'selection': found['selection']})
+    assert result['status'] == 'failed' and 'selected session ownership folder changed' in result['message']
+    assert script.service.read_bytes() == service
+    assert not (script.destination / 'bootstrap').exists()
+    assert script.paths['ownership'].is_dir()  # Never remove another operation's new root.
+
+
 async def test_unknown_start_is_not_replayed_by_retry_or_reopen(selected, monkeypatch):
     root, request, _ = selected
     prepared = await operations.request({**request, "startup": True})
@@ -204,7 +224,8 @@ async def test_script_waiting_install_and_explicit_start_preserve_operation_and_
              "root": str(root), "selection": witness, "operation": None,
              "service": {"state": "stopped"}}
     monkeypatch.setattr(discovery, "discover", lambda _: found)
-    monkeypatch.setattr(discovery, "resolve", lambda *args: locations)
+    from amplifier_web.consumer_ownership import inspect
+    monkeypatch.setattr(discovery, "resolve", lambda *args, **kwargs: (locations, inspect(locations['ownership'])[1]))
     monkeypatch.setattr(adoption, "prepare_existing", functools.partial(adoption.prepare_existing, run=legacy["runner"]))
     prepared = await operations.prepare({"schemaVersion": 1, "action": "prepare",
         "archive": str(delivery[0]), "destination": str(root), "delivery": delivery[1],

@@ -42,6 +42,43 @@ def source_identity(uri: str) -> tuple[str, str]:
     return base, suffix
 
 
+def configuration_references(runtime, config, profiles, *, edited=None):
+    """Return captured source declarations, or None for ordinary extension setup.
+
+    This is shared by chat admission and component inventory. It only selects
+    identities: chat admission still verifies source bytes before loading them.
+    Provider values (including model selection) do not declare another graph.
+    """
+    from .host.bundle_paths import canonical_bundle_reference, local_bundle_path
+    from .runtime_profiles import module_source_references
+    from .builtin_behaviors import DEFAULT_BEHAVIORS, app_behaviors
+
+    for profile in profiles:
+        reference = canonical_bundle_reference(config, profile)
+        if reference not in runtime.profiles or local_bundle_path(config, reference) is not None:
+            return None
+    if config.settings.get('bundle', {}).get('added'):
+        return None
+    references = list(module_source_references(config.settings.get('config', {})))
+    references.extend(module_source_references(edited))
+    references.extend(row['source'] for row in config.settings.get('overrides', {}).values()
+                      if isinstance(row, dict) and 'source' in row)
+    references.extend(uri for uri in app_behaviors(config.settings) if uri not in DEFAULT_BEHAVIORS)
+    for rows in config.settings.get('sources', {}).values():
+        if not isinstance(rows, dict):
+            return None
+        references.extend(rows.values())
+    included = {row['uri'] for row in runtime.sources}
+    for reference in references:
+        try:
+            identity, _ = source_identity(reference)
+        except ValueError:
+            return None
+        if identity not in included:
+            return None
+    return references
+
+
 @dataclass
 class PackagedRuntime:
     folder: Path

@@ -106,6 +106,8 @@ def test_damaged_included_connection_source_cannot_fall_back_to_network(selectio
     {'sources': {'modules': {'provider-openai': 'git+https://example.invalid/provider@custom'}}},
     {'bundle': {'added': {'custom': 'git+https://example.invalid/bundle@main'}}},
     {'config': {'providers': [{'module': 'provider-custom', 'source': 'git+https://example.invalid/custom@main'}]}},
+    {'overrides': {'openai': {'source': 'git+https://example.invalid/custom@main'}}},
+    {'bundle': {'app': ['/custom/behavior.yaml']}},
 ])
 def test_extension_sources_keep_the_ordinary_preparation_owner(selection, settings):
     manager, _, _, config = selection

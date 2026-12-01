@@ -255,8 +255,10 @@ def _definition(raw):
             or value.get("StandardOutPath") != str(home / "logs/launchd.out.log")
             or value.get("StandardErrorPath") != str(home / "logs/launchd.err.log")):
         raise ValueError("The existing launch agent has different working folders.")
+    from .consumer_ownership import inspect as ownership_directory
+    ownership, _ = ownership_directory(environment["AMPLIFIER_SESSION_STATE_HOME"])
     return command, {"home": home, "shared": _path(Path.home() / ".amplifier"),
-                     "ownership": _directory(environment["AMPLIFIER_SESSION_STATE_HOME"]), "workspace": workspace}
+                     "ownership": ownership, "workspace": workspace}
 
 
 _ENTRYPOINTS = ('''import sys
@@ -353,7 +355,9 @@ def _discover(destination, *, reserved=False):
         root = _directory(value["root"])
         if not value["target"].startswith("darwin-" if sys.platform == "darwin" else "linux-"):
             raise ValueError("The existing installation belongs to a different operating system.")
-        paths = {key: _directory(item) for key, item in installation.paths(root, value).items()}
+        from .consumer_ownership import inspect as ownership_directory
+        paths = {key: ownership_directory(item)[0] if key == "ownership" else _directory(item)
+                 for key, item in installation.paths(root, value).items()}
         if not services.registration_targets(raw, home=paths["home"], launcher=value["launcher"],
                 workspace=paths["workspace"], ownership=paths["ownership"]):
             raise ValueError("The existing service differs from its completed installation.")
@@ -382,7 +386,10 @@ def _discover(destination, *, reserved=False):
         selected = generations.active(paths["home"])
         if selected is None or selected.get("bootstrap") != owner["identity"]:
             raise ValueError("The selected app belongs to a different launcher.")
+    from .consumer_ownership import inspect as ownership_directory
+    _, ownership = ownership_directory(paths["ownership"])
     identity = {**common, "kind": kind, "root": str(root), "paths": {k: str(v) for k, v in paths.items()},
+                "ownershipDirectory": ownership,
                 "servicePath": str(path), "serviceSha256": _hash(raw), "bootstrap": owner,
                 "pointerSha256": pointer_digest, "records": records}
     privacy = {}
@@ -413,14 +420,15 @@ def discover(destination):
                 "root": str(destination), "message": str(error), "selection": None, "operation": None}
 
 
-def resolve(selection, destination, *, allow_private_folder=False):
+def resolve(selection, destination, *, allow_private_folder=False, with_ownership=False):
     """Revalidate the opaque selection and recover only canonical existing paths."""
     result, identity, paths = _discover(destination)
     if selection != _selection(identity):
         raise ValueError("The installation changed after it was selected. Check again before continuing.")
     if result.get("sharedFolderPrivacy") and not allow_private_folder:
         raise ValueError("Confirm making the Amplifier folder private before continuing.")
-    return paths if paths is not None else {"root": Path(result["root"])}
+    resolved = paths if paths is not None else {"root": Path(result["root"])}
+    return (resolved, identity.get("ownershipDirectory")) if with_ownership else resolved
 
 
 def make_shared_private(selection, destination):

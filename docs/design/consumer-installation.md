@@ -74,6 +74,29 @@ roots remain in place. Saved chats, native identities, credentials, TLS/sign-in
 identity, origins, ports, component choices, held input and Stop revisions keep
 their original owners. No database restore is used to roll back software.
 
+A script service can be installed before its first worker creates the registered
+session-ownership folder. POSIX Setup retains that absence instead of creating a
+placeholder. Discovery binds the exact generated service path, missing suffix and
+nearest ordinary account-owned, non-writable-by-others ancestor identity. Present
+ownership folders keep their existing strict checks. Preparation additionally
+requires no native or unknown session-store material in the canonical shared
+projects or legacy app sessions. A failed first input's `unified` display record
+and the host capture writer's `context-intelligence/{.unified-append.lock,events.jsonl,metadata.json}`
+remain intact. The host can write those capture files before worker admission,
+also for its own `unified-*` support session; capture metadata's initial `running`
+status is not a worker or ownership receipt. Unknown capture entries still refuse.
+The exceptional check reads names and
+file metadata only, with a limit of 4096 entries; excess or uncertain evidence
+refuses preparation. It never constructs a session store or reads transcript bodies.
+
+The saved adoption snapshot binds this absence. Pause, activation and rollback
+recheck it under the existing stopped-host/repair-lock and worker-lease rules.
+An appearing folder, changed ancestor or native history refuses the old operation.
+Only this proven unused case omits native lease acquisition, which would itself
+create the folder; present roots still acquire every historical chat's normal
+Foundation lease. A later ordinary worker creates the retained ownership path.
+Its new state is preserved, never removed to satisfy an earlier rollback snapshot.
+
 An existing POSIX script installation with local-only HTTP keeps that connection:
 TLS is disabled, no public origins are published, and the configured loopback
 binds must yield an admitted numeric local address through the normal health
