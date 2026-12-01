@@ -553,6 +553,94 @@ def test_release_checksum_manifest_is_bounded_before_parsing(tmp_path, downloade
     assert not (tmp_path / 'verification.json').exists()
 
 
+@pytest.fixture
+def common_distributions(tmp_path):
+    from test_consumer_composition import application
+    archive, _ = application(tmp_path, version='1.2.3')
+    common = tmp_path / 'amplifier-application-1.2.3.zip'
+    archive.rename(common)
+    wheel = tmp_path / 'amplifier_unified-1.2.3-py3-none-any.whl'
+    source = tmp_path / 'amplifier_unified-1.2.3.tar.gz'
+    source.write_bytes(b'original source archive fixture')
+    return {'wheel': wheel, 'source': source, 'common': common}
+
+
+@pytest.mark.parametrize('mutation', [
+    'none', 'missing', 'checksum', 'wheel', 'member', 'revision', 'no-revision', 'wrong-version',
+])
+def test_common_application_is_verified_against_original_wheel_and_release_source(
+    tmp_path, common_distributions, mutation,
+):
+    paths = common_distributions
+    common = paths['common']
+    if mutation == 'wheel':
+        # Even checksums matching both downloads cannot excuse a different wheel.
+        with zipfile.ZipFile(paths['wheel'], 'a') as archive:
+            archive.writestr('another-file.py', 'different wheel')
+    elif mutation == 'member':
+        with zipfile.ZipFile(common) as archive:
+            files = {row.filename: (row, archive.read(row.filename)) for row in archive.infolist()}
+        row, _ = files['amplifier_web/cli.py']
+        files[row.filename] = row, b'changed application source\n'
+        with zipfile.ZipFile(common, 'w') as archive:
+            for row, raw in files.values():
+                archive.writestr(row, raw)
+    elif mutation == 'wrong-version':
+        paths['common'] = common.rename(tmp_path / 'amplifier-application-1.2.4.zip')
+    entries = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths.values()}
+    (tmp_path / 'SHA256SUMS').write_text(''.join(f'{digest}  {name}\n' for name, digest in entries.items()))
+    if mutation == 'checksum':
+        common.write_bytes(common.read_bytes() + b'changed after checksums')
+    elif mutation == 'missing':
+        common.unlink()
+    revision = None if mutation == 'no-revision' else ('b' if mutation == 'revision' else 'a') * 40
+    if mutation == 'none':
+        report = checks.verify_downloads(tmp_path, '1.2.3', revision=revision)
+        assert report['assets'] == entries and report['additionalChecksums'] == {}
+        assert report['revision'] == revision and report['scope'] == 'application-artifacts'
+        assert report['commonApplicationVerified'] is True and report['nativeBytesVerified'] is False
+    else:
+        with pytest.raises(ValueError):
+            checks.verify_downloads(tmp_path, '1.2.3', revision=revision)
+        assert not (tmp_path / 'verification.json').exists()
+
+
+@pytest.mark.parametrize('common', [False, True])
+def test_download_fetches_only_the_exact_declared_common_application(
+    tmp_path, common_distributions, monkeypatch, common,
+):
+    paths = {p.name: p.read_bytes() for key, p in common_distributions.items() if common or key != 'common'}
+    sums = ''.join(f'{hashlib.sha256(raw).hexdigest()}  {name}\n' for name, raw in paths.items()).encode()
+    downloads, revisions = [], []
+    destination = tmp_path / 'download'
+    monkeypatch.setenv('GITHUB_REPOSITORY', checks.REPOSITORY)
+    monkeypatch.setattr(sys, 'argv', ['post_release_checks.py', 'download', '--version', '1.2.3',
+                                    '--destination', str(destination)])
+
+    def download(command, *, check):
+        assert check is True and command[:4] == ['gh', 'release', 'download', 'v1.2.3']
+        assert command[4:6] == ['--repo', checks.REPOSITORY]
+        assert command[-2:] == ['--dir', str(destination)]
+        names = [command[i + 1] for i, part in enumerate(command) if part == '--pattern']
+        downloads.append(names)
+        for name in names:
+            (destination / name).write_bytes(sums if name == 'SHA256SUMS' else paths[name])
+
+    def revision(repository, tag):
+        revisions.append((repository, tag))
+        return 'a' * 40
+
+    monkeypatch.setattr(checks.subprocess, 'run', download)
+    monkeypatch.setattr(checks, 'published_revision', revision)
+    checks.main()
+    assert downloads == [[
+        'amplifier_unified-1.2.3-py3-none-any.whl', 'amplifier_unified-1.2.3.tar.gz', 'SHA256SUMS',
+    ]] + ([['amplifier-application-1.2.3.zip']] if common else [])
+    assert revisions == ([(checks.REPOSITORY, 'v1.2.3')] if common else [])
+    report = json.loads((destination / 'verification.json').read_text())
+    assert report['commonApplicationVerified'] is common and set(report['assets']) == set(paths)
+
+
 def results():
     return {name: {'result': 'success'} for name in checks.CHECKS}
 

@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import zipfile
 
 CHECKS = ('resolve', 'installed-package', 'readiness', 'python', 'browser', 'integrations')
@@ -282,9 +283,11 @@ def published_revision(repository, tag):
     raise ValueError('Release tag does not resolve to a commit')
 
 
-def verify_downloads(destination, version):
+def release_checksums(destination, version):
+    """Read the exact supported inventory before selecting another download."""
     version = stable_version(version)
     expected = {f'amplifier_unified-{version}-py3-none-any.whl', f'amplifier_unified-{version}.tar.gz'}
+    common = f'amplifier-application-{version}.zip'
     checksum_file = destination / 'SHA256SUMS'
     if checksum_file.is_symlink() or checksum_file.stat().st_size > 64 * 1024:
         raise ValueError('Invalid release checksum manifest')
@@ -302,7 +305,7 @@ def verify_downloads(destination, version):
             raise ValueError('Unexpected or duplicate release checksum entry')
         if name in windows_names:
             windows.add(name)
-        elif name not in expected and name != 'complete-hosts.json':
+        elif name not in expected and name not in {common, 'complete-hosts.json'}:
             match = re.fullmatch(r'amplifier-unified-' + re.escape(version)
                 + r'-(darwin|linux|windows)-(aarch64|x86_64)\.(zip|manifest\.json|signing\.json|notary\.json)', name)
             if match is None:
@@ -320,6 +323,13 @@ def verify_downloads(destination, version):
         raise ValueError('Incomplete native release checksum inventory')
     if windows and (windows != windows_names or native.get(('windows', 'x86_64')) != {'zip', 'manifest.json'}):
         raise ValueError('Complete Windows setup checksum inventory is missing its original host or assets')
+    if common in entries:
+        expected.add(common)
+    return expected, entries
+
+
+def verify_downloads(destination, version, *, revision=None):
+    expected, entries = release_checksums(destination, version)
     verified = {name: entries[name] for name in sorted(expected)}
     for name, checksum in verified.items():
         path = destination / name
@@ -328,9 +338,22 @@ def verify_downloads(destination, version):
         with path.open('rb') as stream:
             if hashlib.file_digest(stream, 'sha256').hexdigest() != checksum:
                 raise ValueError(f'Published asset checksum mismatch: {name}')
+    common = f'amplifier-application-{version}.zip'
+    if common in verified:
+        if not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{40}', revision):
+            raise ValueError('Common application verification requires the immutable release revision')
+        # Use the selected checkout's canonical, standard-library-only verifier,
+        # never execute code from either downloaded application artifact.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from amplifier_web.consumer_composition import verify_application
+        verify_application(destination / f'amplifier_unified-{version}-py3-none-any.whl',
+                           destination / common, version=version, revision=revision)
     report = {'version': version, 'assets': verified, 'verified': True,
-              'scope': 'python-distributions', 'nativeBytesVerified': False,
+              'scope': 'application-artifacts' if common in verified else 'python-distributions',
+              'commonApplicationVerified': common in verified, 'nativeBytesVerified': False,
               'additionalChecksums': {name: value for name, value in entries.items() if name not in expected}}
+    if common in verified:
+        report['revision'] = revision
     (destination / 'verification.json').write_text(json.dumps(report, indent=2) + '\n')
     return report
 
@@ -527,7 +550,14 @@ def main():
                         '--pattern', f'amplifier_unified-{version}-py3-none-any.whl',
                         '--pattern', f'amplifier_unified-{version}.tar.gz', '--pattern', 'SHA256SUMS',
                         '--dir', str(args.destination)], check=True)
-        verify_downloads(args.destination, version)
+        expected, _ = release_checksums(args.destination, version)
+        common = f'amplifier-application-{version}.zip'
+        revision = None
+        if common in expected:
+            revision = published_revision(repository, 'v' + version)
+            subprocess.run(['gh', 'release', 'download', 'v' + version, '--repo', repository,
+                            '--pattern', common, '--dir', str(args.destination)], check=True)
+        verify_downloads(args.destination, version, revision=revision)
     else:
         results = json.loads(os.environ['RELEASE_RESULTS'])
         verdicts = (nightly_verdicts(args.verdict_directory, results.get('resolve', {}).get('outputs', {}).get('revision', ''))
