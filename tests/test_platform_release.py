@@ -344,6 +344,13 @@ def test_platform_workflow_uses_originals_and_serial_publisher_without_base_rebu
     assert 'inputs.platform_only != true' in jobs['prepare']['if']
     assert "needs.prepare.outputs.independent != 'true'" in jobs['windows-consumer']['if']
     steps=platform_job['steps'];commands='\n'.join(s.get('run','') for s in steps)
+    python_step = next(i for i, step in enumerate(steps)
+                       if step.get('uses', '').startswith('actions/setup-python@'))
+    dependency_step = next(i for i, step in enumerate(steps)
+                           if step.get('run') == "python -m pip install 'packaging==25.0'")
+    handoff_step = next(i for i, step in enumerate(steps)
+                       if 'consumer_release_handoff.py' in step.get('run', ''))
+    assert python_step < dependency_step < handoff_step
     assert 'uv build' not in commands and 'consumer_release_handoff.py application' in commands
     assert 'consumer_release_handoff.py assets' in commands and 'publish-platform' in commands
     assert '--candidate' in commands and '--receipts' in commands
