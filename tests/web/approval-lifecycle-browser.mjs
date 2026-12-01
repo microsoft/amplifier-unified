@@ -257,16 +257,18 @@ try{
    if(node===button)continue;
    const x=style.overflowX!=='visible',y=style.overflowY!=='visible';
    if(!x&&!y)continue;
-   // This synthetic fixture has no classic scrollbar/gutter. Fail explicitly
-   // if one appears instead of treating it as usable padding-box content.
+   // The request is a row of the transcript, whose scroller reserves a stable
+   // classic scrollbar gutter. A gutter is never usable padding-box content:
+   // take it off the edge that holds the scrollbar, and fail explicitly where
+   // that edge is not known.
    const verticalGutter=node.offsetWidth-node.clientWidth-Math.round(parseFloat(style.borderLeftWidth)+parseFloat(style.borderRightWidth));
    const horizontalGutter=node.offsetHeight-node.clientHeight-Math.round(parseFloat(style.borderTopWidth)+parseFloat(style.borderBottomWidth));
-   if(verticalGutter!==0||horizontalGutter!==0)throw Error('Unexpected classic scrollbar/gutter in dismissal fixture');
-   const inner={left:r.left+parseFloat(style.borderLeftWidth),right:r.right-parseFloat(style.borderRightWidth),
-    top:r.top+parseFloat(style.borderTopWidth),bottom:r.bottom-parseFloat(style.borderBottomWidth)};
+   if(verticalGutter<0||horizontalGutter<0||verticalGutter>0&&style.direction!=='ltr')throw Error('Unsupported scrollbar gutter in dismissal fixture');
+   const inner={left:r.left+parseFloat(style.borderLeftWidth),right:r.right-parseFloat(style.borderRightWidth)-verticalGutter,
+    top:r.top+parseFloat(style.borderTopWidth),bottom:r.bottom-parseFloat(style.borderBottomWidth)-horizontalGutter};
    if(x){clip.left=Math.max(clip.left,inner.left);clip.right=Math.min(clip.right,inner.right)}
    if(y){clip.top=Math.max(clip.top,inner.top);clip.bottom=Math.min(clip.bottom,inner.bottom)}
-   clips.push({tag:node.tagName,class:node.className,x,y,inner});
+   clips.push({tag:node.tagName,class:node.className,x,y,inner,verticalGutter,horizontalGutter});
   }
   const pixels=(start,end)=>[Math.ceil(scale*start-.5),Math.ceil(scale*end-.5)-1];
   const inside=(start,end,low,high)=>{
@@ -293,7 +295,10 @@ try{
  const savedStyle=await dismissButton.getAttribute('style');
  let clipped,textClipped,occluded,offCenterOccluded;
  try{
-  await dismissButton.evaluate(button=>{button.style.position='relative';button.style.top='8px'});
+  // Move the target 8px across the top edge of its clip, wherever the card sits
+  // in the transcript. Moving up cannot lengthen the transcript's scroll range.
+  await dismissButton.evaluate((button,shift)=>{button.style.position='relative';button.style.top=shift+'px'},
+   reachable.clip.top-reachable.box.top-8);
   clipped=await dismissButton.evaluate(dismissalReachability);
   await writeFile(join(output,'dismissal-clipped-control.json'),JSON.stringify(clipped,null,2)+'\n');
   assert.equal(clipped.centerHit,true);assert.equal(clipped.textContained,true);assert.ok(clipped.hits.every(Boolean));
