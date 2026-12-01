@@ -1870,6 +1870,179 @@ async def target_transition_fixture(directory, *, model='target-model', foregrou
         prepare=prepare_target)
 
 
+async def retained_manual_recovery(case, *, kind='legacy', state='unknown'):
+    # An earlier writer owns this receipt; current recovery admission is not
+    # under test and must not upgrade a legacy receipt while constructing it.
+    row = {'commandId': 'earlier-manual', 'state': state, 'code': 'recovery_outcome_unknown',
+           'identity': json.loads(case.accepted)['identity'], 'interruptionRevision': 0,
+           'targetBytes': 1_500_000, 'contract': {'version': 1, 'sha256': digest(case.contract)},
+           'sourceRevision': {'messages': len(case.source), 'sha256': digest(case.source)},
+           'progress': {'retained': 'unverified-paid-prefix'}, 'completedParts': 9}
+    if kind != 'legacy':
+        row.update(kind='native-recovery', maxCalls=16)
+        report = {'method': 'native', 'targetIdentity': row['identity'],
+                  'sourceCheckpointSha256': None, 'requestSha256': 'b' * 64,
+                  'maxOutputTokens': 100}
+        row['calls'] = [{'state': 'completed', 'report': copy.deepcopy(report)} for _ in range(9)]
+        row['calls'].append({'state': 'reserved', 'report': copy.deepcopy(report)})
+    case.adapter._recovery_record()
+    case.adapter._journal['attempts'][row['commandId']] = row
+    case.adapter._journal['current'] = row['commandId']
+    case.adapter._write_recovery()
+    case.adapter._journal = None
+    return copy.deepcopy(row)
+
+
+@pytest.mark.parametrize('kind', ['legacy', 'native'])
+@pytest.mark.parametrize('state', ['unknown', 'refused', 'failed'])
+async def test_new_model_supersedes_terminal_manual_recovery_without_reusing_progress(tmp_path, kind, state):
+    case = await target_transition_fixture(tmp_path)
+    old = await retained_manual_recovery(case, kind=kind, state=state)
+    recover = case.coordinator.get_capability('context.recovery.recover')
+    async def observe(**kwargs):
+        saved = json.loads(case.adapter.recovery_path.read_text())
+        current = saved['attempts'][saved['current']]
+        assert saved['attempts']['earlier-manual'] == old
+        assert current['supersededRecoveries'] == {'earlier-manual': digest(old)}
+        assert current['calls'] == [] and kwargs['progress'] is None
+        assert kwargs['source_checkpoint'] == json.loads(case.accepted)
+        return await recover(**kwargs)
+    case.coordinator.register_capability('context.recovery.recover', observe)
+    assert (await case.prepare())['outcome'] == 'transitioned'
+    assert await case.coordinator.context.get_messages() == case.source
+    case.adapter._journal = None
+    row = case.adapter._recovery_record()
+    assert row['state'] == 'committed' and row['supersededRecoveries'] == {'earlier-manual': digest(old)}
+    assert case.adapter._journal['attempts']['earlier-manual'] == old
+
+
+@pytest.mark.parametrize('change', ['source-prefix', 'source-length', 'same-target', 'missing-identity', 'future-kind',
+                                    'installed-receipt', 'stop', 'selection', 'checkpoint', 'busy', 'intent'])
+async def test_manual_supersession_requires_current_source_and_foreground_authority(tmp_path, change):
+    case = await target_transition_fixture(tmp_path)
+    await retained_manual_recovery(case)
+    row = case.adapter._recovery_record()
+    if change == 'source-prefix':
+        row['sourceRevision']['sha256'] = 'c' * 64
+    elif change == 'source-length':
+        row['sourceRevision']['messages'] += 100
+    elif change == 'same-target':
+        row['identity'] = {'provider': 'fixture', 'model': 'target-model'}
+    elif change == 'missing-identity':
+        row['identity'] = {}
+    elif change == 'future-kind':
+        row['kind'] = 'future-manual-recovery'
+    elif change == 'installed-receipt':
+        row['installedCandidate'] = 'a' * 64
+    case.adapter._write_recovery()
+    saved = case.adapter.recovery_path.read_bytes()
+    if change in {'stop', 'selection', 'checkpoint'}:
+        async def changed():
+            if change == 'stop':
+                case.coordinator.register_capability('web.context_recovery.epoch', lambda: 1)
+            elif change == 'selection':
+                case.origin['inputId'] = 'replacement-input'
+            else:
+                case.adapter.path.write_text('{}')
+            return 0
+        case.adapter._interruption_revision = changed
+    elif change == 'busy':
+        case.adapter._recovery_busy = True
+    elif change == 'intent':
+        case.coordinator.register_capability('web.context_transition.foreground', lambda: None)
+    with pytest.raises(RuntimeError):
+        await case.prepare()
+    assert case.adapter.recovery_path.read_bytes() == saved
+    assert not case.raw.compactions and not case.raw.sent
+
+
+def test_manual_recovery_source_prefixes_share_one_canonical_encoding_pass(monkeypatch):
+    from amplifier_web import context_continuity
+    messages = [{'role': 'assistant', 'content': f'Original {index} — ' + 'evidence ' * 128}
+                for index in range(128)]
+    prefixes = {end: digest(messages[:end]) for end in range(1, len(messages) + 1)}
+    expected = digest(messages)
+    encode = context_continuity.json.dumps
+    encoded_rows = []
+    def observe(value, **kwargs):
+        encoded_rows.append(value)
+        return encode(value, **kwargs)
+    monkeypatch.setattr(context_continuity.json, 'dumps', observe)
+    assert context_continuity._source_digest(messages, prefixes=prefixes) == expected
+    assert len(encoded_rows) == len(messages)
+    assert all(len(value) == 1 for value in encoded_rows)
+    prefixes[32] = '0' * 64
+    with pytest.raises(RuntimeError, match='recovery_source_changed'):
+        context_continuity._source_digest(messages, prefixes=prefixes)
+    with pytest.raises(UnicodeEncodeError):
+        context_continuity._source_digest([{'role': 'user', 'content': '\ud800'}], prefixes={1: '0' * 64})
+
+
+@pytest.mark.parametrize('written', [False, True], ids=['before-save', 'lost-save-ack'])
+async def test_manual_supersession_uncertain_save_rereads_durable_authority(tmp_path, monkeypatch, written):
+    from amplifier_web import context_continuity
+    case = await target_transition_fixture(tmp_path)
+    old = await retained_manual_recovery(case)
+    before = case.adapter.recovery_path.read_bytes()
+    write = context_continuity.write_private
+    def fail(path, text):
+        if path == case.adapter.recovery_path:
+            if written:
+                write(path, text)
+            raise OSError('supersession save uncertain')
+        return write(path, text)
+    monkeypatch.setattr(context_continuity, 'write_private', fail)
+    with pytest.raises(OSError, match='supersession save uncertain'):
+        await case.prepare()
+    assert case.adapter._journal is None
+    assert case.adapter.path.read_bytes() == case.accepted
+    assert not case.raw.compactions and not case.raw.sent
+    durable = case.adapter._recovery_record()
+    assert case.adapter._journal['attempts']['earlier-manual'] == old
+    monkeypatch.setattr(context_continuity, 'write_private', write)
+    if written:
+        assert durable['state'] == 'pending' and durable['supersededRecoveries']
+        with pytest.raises(RuntimeError, match='recovery_unreconciled'):
+            await case.prepare()
+        assert not case.raw.compactions
+    else:
+        assert case.adapter.recovery_path.read_bytes() == before
+        case.origin.update(inputId='fresh-input', inputIds=['fresh-input'], generationId='fresh-generation')
+        assert (await case.prepare())['outcome'] == 'transitioned'
+
+
+@pytest.mark.parametrize('change', ['progress', 'state', 'new-owner'])
+async def test_manual_supersession_reload_cannot_hide_changed_or_new_ownership(tmp_path, change):
+    case = await target_transition_fixture(tmp_path)
+    old = await retained_manual_recovery(case)
+    recover = case.coordinator.get_capability('context.recovery.recover')
+    async def fail(**kwargs):
+        raise RuntimeError('known zero-call refusal')
+    case.coordinator.register_capability('context.recovery.recover', fail)
+    with pytest.raises(RuntimeError, match='zero-call refusal'):
+        await case.prepare()
+    journal = json.loads(case.adapter.recovery_path.read_text())
+    if change == 'new-owner':
+        added = copy.deepcopy(old)
+        added['commandId'] = 'another-manual'
+        journal['attempts']['another-manual'] = added
+    elif change == 'progress':
+        journal['attempts']['earlier-manual']['progress']['retained'] = 'different-evidence'
+    else:
+        journal['attempts']['earlier-manual']['state'] = 'running'
+    case.adapter.recovery_path.write_text(json.dumps(journal))
+    case.adapter._journal = None
+    case.origin.update(inputId='fresh-input', inputIds=['fresh-input'], generationId='fresh-generation')
+    case.coordinator.register_capability('context.recovery.recover', recover)
+    if change == 'new-owner':
+        with pytest.raises(RuntimeError, match='recovery_unreconciled'):
+            await case.prepare()
+    else:
+        with pytest.raises(RuntimeError, match='recovery_journal_unavailable'):
+            case.adapter.recovery_status()
+    assert not case.raw.compactions and not case.raw.sent
+
+
 @pytest.mark.parametrize('state', ['failed', 'refused', 'running', 'installing', 'unknown'])
 async def test_historical_explicit_recovery_cannot_skip_model_transition_guards(tmp_path, state):
     from amplifier_web.context_continuity import ContextRecoveryError
@@ -2196,8 +2369,10 @@ async def test_transition_after_last_fit_guard_keeps_exact_source_checkpoint(tmp
     assert case.adapter.recovery_status()['state'] in {'refused', 'unknown'}
 
 
-async def test_transition_unknown_paid_reservation_cannot_reset_on_fresh_input_or_remount(tmp_path):
+@pytest.mark.parametrize('manual', [False, True])
+async def test_transition_unknown_paid_reservation_cannot_reset_on_fresh_input_or_remount(tmp_path, manual):
     case = await target_transition_fixture(tmp_path)
+    old = await retained_manual_recovery(case) if manual else None
     async def lost(request):
         raise RuntimeError('synthetic lost paid reply')
     case.raw.compact_context = lost
@@ -2215,6 +2390,8 @@ async def test_transition_unknown_paid_reservation_cannot_reset_on_fresh_input_o
         await case.prepare()
     assert case.adapter.path.read_bytes() == case.accepted
     assert case.adapter.recovery_status()['logicalCalls'] == 1
+    if old:
+        assert case.adapter._journal['attempts']['earlier-manual'] == old
 
 
 @pytest.mark.parametrize('completed', [5, 9])
@@ -2287,9 +2464,11 @@ async def test_interrupted_native_transition_resumes_last_confirmed_progress(tmp
 
 
 @pytest.mark.parametrize('appended', [False, True], ids=['same-source', 'new-foreground-and-refs'])
-async def test_transition_lost_install_ack_reconciles_exact_digest_without_second_write(tmp_path, monkeypatch, appended):
+@pytest.mark.parametrize('manual', [False, True])
+async def test_transition_lost_install_ack_reconciles_exact_digest_without_second_write(tmp_path, monkeypatch, appended, manual):
     from amplifier_web import context_continuity
     case = await target_transition_fixture(tmp_path)
+    old = await retained_manual_recovery(case) if manual else None
     recover = case.coordinator.get_capability('context.recovery.recover')
     writes = []
     write = context_continuity.write_private
@@ -2331,6 +2510,8 @@ async def test_transition_lost_install_ack_reconciles_exact_digest_without_secon
     assert case.adapter.recovery_status()['state'] == 'committed'
     assert case.adapter.path.read_bytes() == candidate
     assert len(writes) == 1 and len(case.raw.compactions) == calls
+    if old:
+        assert case.adapter._journal['attempts']['earlier-manual'] == old
 
 
 @pytest.mark.parametrize('checkpointless', [False, True], ids=['checkpoint', 'canonical-originals'])
