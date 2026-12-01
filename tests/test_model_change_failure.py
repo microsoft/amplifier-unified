@@ -25,13 +25,17 @@ def source_codes():
     sources = [*Path(amplifier_module_context_managed.__file__).parent.glob("*.py"),
                Path(amplifier_web.context_continuity.__file__),
                Path(amplifier_web.portable_handoff.__file__)]
+    def literals(node):
+        # A raise site can choose between two codes: `"a" if transition else "b"`.
+        if isinstance(node, ast.IfExp):
+            return literals(node.body) + literals(node.orelse)
+        return [node.value] if isinstance(node, ast.Constant) else []
     result = set()
     for path in sources:
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id in {"CompactionError", "ContextRecoveryError"}
-                    and node.args and isinstance(node.args[0], ast.Constant)):
-                result.add(node.args[0].value)
+                    and node.func.id in {"CompactionError", "ContextRecoveryError"} and node.args):
+                result.update(literals(node.args[0]))
     # Indirect/native and journal dispositions are fixed identifiers too.
     result.update({"transition_unsupported", "recovery_outcome_unknown", "recovery_preparation_failed",
                    "disabled", "request_context_unavailable", "invalid_native_contract",
