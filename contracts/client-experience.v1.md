@@ -36,18 +36,37 @@ The target AHP/ACP boundary follows [HP](host-protocol.v1.md) and [AP](agent-pro
 2. **CX2 — Make sending feel immediate and remain truthful.** Send clears the submitted
    draft into one provisional bubble while preserving subsequently typed input. Delivery
    states and safe retry follow CS4; editing a definitively unsent final input need not fork.
+   A settled failed turn offers an explicit Retry where the ordinary input owner
+   supports resubmitting it. This is a new attempt with the current selected
+   settings, not a promise that earlier model/tool effects did not occur. Use the
+   same history-revision and replacement confirmation as edit-and-resubmit;
+   unresolved delivery is reconciled before any resend. Retain the failed attempt.
    Broken: the submitted text lingers as a draft, disappears on failure, or appears twice. Affected: people composing work.
 
-3. **CX3 — Give controls the same meaning.** Send, queue, steer, stop, force stop,
+3. **CX3 — Give controls the same meaning.** Send, queue, steer, cancel, pause, resume,
    answer, detach and takeover remain distinct. Clients expose only supported semantics;
    pending questions are answerable once and conflicts refresh the shared result.
    In the bundled chat client, Send now steers active work with its existing settings;
    saving future settings cannot block that steering. Send after this turn retains an
    editable, cancellable, reorderable message until a completed turn permits admission.
-   Delegate waiting is not completion. Stop holds automatic delivery until explicit
-   resume; sending one held item does not resume the rest. Waiting messages survive
+   Delegate waiting is not completion. Cancel ends the current turn and prevents
+   further steps and automatic follow-up; completed effects remain. Later input
+   starts a new turn. Pause requests a checkpoint between execution steps and
+   preserves that execution for Resume, including across process/system restart.
+   Resume rehydrates that continuation, without requiring a provider cache hit;
+   a cache miss may change latency and cost. Pausing is not yet Paused, and an
+   agent's text is not evidence that execution has yielded. During a pending
+   pause, steering remains available until the execution owner closes admission
+   for the actual handoff; a later instruction is retained with a clear status.
+   Cancellation also holds queued automatic delivery until an explicit queue
+   action; sending one held item does not resume the rest. Waiting messages survive
    closing the client, while unsent drafts remain private to their originating client.
-   Broken: Detach stops work, Stop claims to undo effects, or an unsupported force stop is silently substituted. Affected: operators and observers.
+   The existing `conversation.stop` method and saved Stop revisions map to
+   cancellation, not durable pause; public/persisted compatibility is separate
+   from the bundled control's label. Keep service Stop and other unrelated uses.
+   Expose Pause/Resume only with the agent's qualified support; do not silently
+   substitute cancellation or forced termination. Broken: Detach cancels work,
+   Cancel claims to undo effects, or Pause loses its continuation. Affected: operators and observers.
 
 4. **CX4 — Put ownership at the point of action.** A blocked composer shows its owner
    and explicit Continue here action, preserves the draft and remains blocked while
@@ -67,6 +86,12 @@ The target AHP/ACP boundary follows [HP](host-protocol.v1.md) and [AP](agent-pro
    reviewed without claiming recovery. Its notice clears while original failure
    evidence remains inspectable; current errors, uncertain effects and new
    occurrences retain their own attention and recovery requirements.
+   Successful retry replaces the corresponding failed state in ordinary chat,
+   banners and badges. Earlier diagnostic details remain in logs or deliberate
+   reporting views, without another dismissal task for the person. During a
+   current failure, show one concise explanation and useful next action rather
+   than stacked technical warnings. A later or unrelated unresolved problem
+   retains its own current state; historical success cannot hide it.
    Broken: a pressed control looks idle, a refresh silently blanks options, or a dialog requires its X. Affected: all interactive users.
 
 7. **CX7 — Keep capabilities intelligible across surfaces.** Shared concepts and action
@@ -108,7 +133,7 @@ The target AHP/ACP boundary follows [HP](host-protocol.v1.md) and [AP](agent-pro
 ## Not in v1
 
 Identical widgets, compulsory voice/video/canvas rendering in a terminal, or a new runtime.
-The exact graceful/force stop support matrix remains to be agreed with runtime owners;
+The exact pause/resume and forced-termination support matrix remains with runtime owners;
 CX3 forbids misleading equivalence while that work is incomplete.
 
 ## How the kit checks it

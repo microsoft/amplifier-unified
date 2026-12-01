@@ -106,6 +106,22 @@ service.
 
 ### Interrupt only the affected lifetime
 
+**December 1 clarification — accepted direction, not yet delivered pause parity:**
+prepare the exact update before requesting interruption. Keep the existing
+independent component generations: a running agent can retain its leased runtime
+while new work uses the promoted generation. When replacing a shared process
+really requires interruption, the updater is a thin caller of the affected
+agent instances' Pause/Resume capability. Each instance owns its checkpoint,
+children and continuation; the updater must not invent a new prompt or inspect
+private task/goal records to decide whether it may resume. Confirm the intended
+replacement is healthy, then release those instances to resume. Discovery of
+newer dependencies is another update, not a moving prerequisite for continuation.
+
+Do not add a rolling-upgrade coordinator, second checkpoint store or universal
+agent scheduler for this. Unsupported agents keep an explicit wait/cancel choice.
+Current coordinated update behavior below remains implementation evidence until
+the [native continuation replacement](design/agent-continuation.md) is qualified.
+
 - Fetching, resolving and preparing updates must not require all sessions or the
   main service to be idle. Wait only where replacing an affected process or
   resource actually requires it.
@@ -1338,6 +1354,12 @@ as a pre-replacement withdrawal. No new automatic worker-yield boundary is creat
 merely because an update is staged.
 
 ### Update safely and resume
+
+This section describes the existing cooperative implementation, whose prompts
+and continuation bookkeeping are to be replaced by the accepted
+[agent-owned pause direction](design/agent-continuation.md). Do not extend this
+maintenance-specific protocol or interpret its current controls as qualified
+durable Pause/Resume.
 
 For a staged application update, a person can choose **Update safely and resume**
 in Settings → Updates. The client sends the staged host, revision, generation and

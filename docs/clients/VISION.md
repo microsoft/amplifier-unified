@@ -46,6 +46,14 @@ remain ways into the same work, with the same essential actions. Neither density
 nor a change of interface changes what a status means or grants more authority.
 Clients express these promises in the form that fits their device.
 
+Turn controls use **Cancel**, **Pause** and **Resume** consistently. Cancel ends
+the current turn with no automatic continuation; Pause saves a continuation at an
+execution boundary; Resume continues it, including after a restart. Neither
+undoes completed external effects. The agent owns that meaning and reports
+support and progress; the experience does not infer a checkpoint from reassuring
+prose or a disconnected process. [CX3](../../contracts/client-experience.v1.md#the-promises)
+defines the observable behavior, separately from delivered capability.
+
 Consumer-level usability is the baseline, including for people who are not
 developers. Routine work and personalization use familiar controls, plain language
 and useful defaults without teaching storage, synchronization or agent internals.
@@ -73,6 +81,10 @@ recovery while the host continues unattended work and preserves its results.
 People can tell whether input is pending, work is running, a connection is lost,
 or a decision is needed. Feedback lives where the person acted and uses motion,
 state and emphasis economically. It never claims completion from mere acceptance.
+After a successful retry, the everyday experience shows the successful result.
+Past diagnostics stay available for investigation without lingering notices or
+requiring cleanup by the person. A current problem gets concise, understandable
+language and a direct next action.
 
 ### 5. Configuration has a place and a time
 People understand which host, workspace or conversation a change affects and

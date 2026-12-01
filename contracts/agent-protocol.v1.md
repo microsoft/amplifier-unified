@@ -84,6 +84,25 @@ evidence does not imply every Agent Instance or multi-tenant promise is qualifie
    Capabilities without a faithful mapping are explicit limitations or negotiated extensions.
    Broken: an admission response is treated as a finished turn. Affected: clients and automation.
 
+   **Cancel** ends a current turn with no automatic continuation; it preserves
+   completed effects and waits for new instruction. **Pause** asks the execution
+   owner to save continuation at an execution boundary. A confirmed pause survives
+   process/system restart. **Resume** rehydrates that execution and continues from
+   the boundary, even when provider caches have expired. The instance owns private
+   state, children and uncertain effects; callers do not reconstruct a continuation
+   from conversational prose or resend old input to simulate one. A pending pause
+   does not itself revoke steering or become permission for an extra step after
+   the owner reaches its checkpoint boundary. A concurrent Cancel suppresses
+   automatic resumption.
+
+   ACP v1 `session/cancel` cancels a turn; `session/load` and optional
+   `session/resume` restore sessions, not a guaranteed suspended execution. Durable
+   pause/resume is an optional agent capability exposed through its existing
+   control boundary or an advertised extension. Neither a mandatory new service
+   nor Unified's private task/goal schema is required. See the
+   [continuation design](../docs/design/agent-continuation.md) for implementation
+   scope; these promises do not declare current native or external-agent parity.
+
    Optional conditional retirement is distinct from Stop and session closure.
    A host may close an idle attachment only after its exact native owner
    acknowledges that the attached execution has saved and retired, with no
