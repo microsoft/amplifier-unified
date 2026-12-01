@@ -175,10 +175,11 @@ try{
   assert.equal((await state()).view.workSurface,leaveAndReturn?'workspace':'chat');
   await action('session.select',{id:aChat});
  }
- // The normal Stop remains available after explicitly opening a running chat.
+ // The normal Cancel remains available after explicitly opening a running chat.
+ // The control is named "Cancel response"; its action is still conversation.stop.
  await composer.fill('');await page.getByRole('button',{name:'Remove draft.txt',exact:true}).click();
  await action('canvas.visibility',{sessionId:aChat,canvasId:(await state()).canvas.id,open:false});
- await page.getByRole('button',{name:'Stop response',exact:true}).click();
+ await page.getByRole('button',{name:'Cancel response',exact:true}).click();
  await expect.poll(async()=>(await (await page.request.get(url+'/fixture')).json()).stopped).toEqual([aChat]);
  await page.getByRole('button',{name:'Search chats',exact:true}).click();await expect(body.locator('[data-session-id]').getByRole('button',{name:'Project A chat',exact:true})).toBeVisible();await expect(body.locator('[data-session-id]').getByRole('button',{name:'Project B chat',exact:true})).toBeVisible();
  await page.request.post(url+'/fixture/activity',{data:{sessionId:aChat,status:'error'}});
