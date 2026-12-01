@@ -89,8 +89,9 @@ def supports(prefix):
     )
 
 
-def bootstrap_identity(prefix):
+def bootstrap_identity(prefix, *, read_file=None):
     """Local install identity changes when a manual uv upgrade replaces it."""
+    read_file = read_file or Path.read_bytes
     prefix = Path(prefix).resolve()
     folders = [
         *prefix.glob("lib/python*/site-packages/amplifier_unified-*.dist-info"),
@@ -98,9 +99,9 @@ def bootstrap_identity(prefix):
     ]
     if len(folders) != 1:
         raise ValueError("Application bootstrap identity could not be verified")
-    digest = hashlib.sha256((folders[0] / "METADATA").read_bytes())
+    digest = hashlib.sha256(read_file(folders[0] / "METADATA"))
     direct = folders[0] / "direct_url.json"
-    digest.update(direct.read_bytes() if direct.exists() else b"<index>")
+    digest.update(read_file(direct) if direct.exists() else b"<index>")
     return {"prefix": str(prefix), "digest": digest.hexdigest()}
 
 

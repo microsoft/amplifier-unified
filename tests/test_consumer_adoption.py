@@ -110,6 +110,24 @@ async def test_live_host_lock_refuses_activation(legacy,delivery):
     assert not legacy['state']['installs'] and not (legacy['home']/setup.BINDING).exists()
 
 
+async def test_group_writable_legacy_software_keeps_its_modes_and_shared_metadata(legacy, delivery):
+    bootstrap = legacy['bootstrap']
+    metadata = next(bootstrap.glob('lib/python*/site-packages/amplifier_unified-*.dist-info/METADATA'))
+    bootstrap.chmod(0o775)
+    metadata.chmod(0o664)
+    os.link(metadata, bootstrap.parent / 'cached-metadata')
+    pointer = (legacy['home'] / 'updates/application-active.json').read_bytes()
+    before = {path: path.stat() for path in (bootstrap, metadata)}
+    result = await prepare(legacy, delivery)
+    assert result['status'] == 'prepared'
+    fields = ('st_dev', 'st_ino', 'st_mode', 'st_uid', 'st_gid', 'st_nlink', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
+    assert all(all(getattr(path.stat(), key) == getattr(info, key) for key in fields)
+               for path, info in before.items())
+    assert (legacy['home'] / 'updates/application-active.json').read_bytes() == pointer
+    assert legacy['service'].read_bytes() == legacy['original']
+    assert not legacy['state']['installs']
+
+
 async def test_detached_native_writer_refuses_activation(legacy,delivery):
     await prepare(legacy,delivery)
     from amplifier_foundation.session import SharedSessionStore,SessionBusyError

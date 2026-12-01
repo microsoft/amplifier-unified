@@ -55,6 +55,76 @@ def _read(path):
     return raw
 
 
+def _identity(info):
+    return {name: getattr(info, name) for name in (
+        "st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_nlink",
+        "st_size", "st_mtime_ns", "st_ctime_ns")}
+
+
+def _software_directory(value):
+    """An old software location is identity data, not a writable data root."""
+    path = _path(value)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise ValueError("The existing software folder must belong to this account.")
+    return path, _identity(info)
+
+
+def legacy_bootstrap_identity(prefix):
+    """Read the retained package identity without running or repairing it.
+
+    uv software can have group-writable modes and shared package-file links.
+    Its canonical package digest binds the old application selection; neither
+    this directory nor its Python becomes an execution source for Setup.
+    """
+    prefix, before = _software_directory(prefix)
+    files = {}
+
+    def read_metadata(path):
+        # The canonical owner may omit an absent direct URL. A dangling link
+        # must not be mistaken for that ordinary absence by its exists check.
+        if path.name == "METADATA" and path.with_name("direct_url.json").is_symlink():
+            raise ValueError("The existing package metadata must have an ordinary path.")
+        raw, files[path] = _read_software(path, single_link=False)
+        return raw
+
+    identity = generations.bootstrap_identity(prefix, read_file=read_metadata)
+    if (_software_directory(prefix)[1] != before
+            or any(_identity(_path(path).lstat()) != info for path, info in files.items())):
+        raise ValueError("The existing software folder changed while it was being read.")
+    return identity
+
+
+def _read_software(path, *, single_link):
+    """Read identity data only; metadata may use uv's shared package links."""
+    path = _path(path)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink < 1 or (single_link and info.st_nlink != 1)
+                or info.st_uid != os.getuid()
+                or info.st_size > _LIMIT or info.st_mode & 0o7000):
+            raise ValueError("The existing software identity is not an ordinary file owned by this account.")
+        before = _identity(info)
+        if _identity(path.lstat()) != before:
+            raise ValueError("The existing launcher changed while it was being read.")
+        raw = stream.read(_LIMIT + 1)
+        if (len(raw) != info.st_size or _identity(os.fstat(stream.fileno())) != before
+                or _identity(path.lstat()) != before):
+            raise ValueError("The existing launcher changed while it was being read.")
+    return raw, before
+
+
+def _read_entrypoint(path):
+    """Read bounded generated-source data; the caller must recognize its AST.
+
+    Unlike service/selection records, these bytes are never executed by Setup.
+    Keep their ownership, link and stable-read checks without changing uv's
+    software permissions or applying this exception to the private reader.
+    """
+    return _read_software(path, single_link=True)
+
+
 def _hash(raw):
     return hashlib.sha256(raw).hexdigest()
 
@@ -212,7 +282,7 @@ def _bootstrap(command):
         raise ValueError("The existing launcher has no absolute location.")
     if executable.name == "amplifier-unified":
         launcher = executable.resolve(strict=True)
-        raw = _read(launcher)
+        raw, launcher_file = _read_entrypoint(launcher)
         lines = raw.decode("utf-8").splitlines()
         if not lines or not lines[0].startswith("#!/"):
             raise ValueError("The existing launcher is not a generated Python entry point.")
@@ -231,15 +301,22 @@ def _bootstrap(command):
         if (python.parent != launcher.parent or not re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", python.name)
                 or not python.is_file()):
             raise ValueError("The existing launcher's Python could not be identified.")
-        prefix = _directory(launcher.parent.parent)
+        prefix, prefix_identity = _software_directory(launcher.parent.parent)
+        _, bin_identity = _software_directory(launcher.parent)
         launcher_digest = _hash(raw)
     else:
         if executable.parent.name != "bin" or not executable.is_file():
             raise ValueError("The existing Python installation could not be identified.")
-        prefix, launcher_digest = _directory(executable.parent.parent), None
-    identity = generations.bootstrap_identity(prefix)
+        prefix, prefix_identity = _software_directory(executable.parent.parent)
+        _, bin_identity = _software_directory(executable.parent)
+        launcher_digest, launcher_file = None, None
+    identity = legacy_bootstrap_identity(prefix)
+    if (_software_directory(prefix)[1] != prefix_identity
+            or _software_directory(prefix / "bin")[1] != bin_identity):
+        raise ValueError("The existing software folders changed while they were being read.")
     return prefix, {"identity": identity, "launcherSha256": launcher_digest,
-                    "launcherResolved": str(executable.resolve(strict=True))}
+                    "launcherResolved": str(executable.resolve(strict=True)), "launcherFile": launcher_file,
+                    "softwareDirectories": {"prefix": prefix_identity, "bin": bin_identity}}
 
 
 def _discover(destination, *, reserved=False):

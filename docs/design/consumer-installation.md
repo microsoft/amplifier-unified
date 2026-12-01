@@ -28,6 +28,25 @@ roots, changed launchers and unavailable service managers remain visible refusal
 Neither a plausible folder name nor an executable found on Setup's PATH proves
 ownership. Discovery alone never claims a healthy server or starts one.
 
+The old generated Python entry point and its software prefix are read only as
+installation identity data. Setup never executes that entry point or its Python;
+preparation uses the selected sealed payload, and stopping the old service uses
+its exact generated registration and the service manager. A recognized uv entry
+point or owned software directory may therefore retain `0775` permissions. The
+dedicated entry-point reader still requires a bounded, stable, account-owned
+ordinary file with one link, no special mode bits, and the recognized Python AST
+and same-directory interpreter. The selection binds its bytes, file identity and
+ordinary owned prefix/bin directory identities, so a changed selection is refused.
+The canonical bootstrap package digest also binds the saved application pointer;
+uv's shared metadata-file links remain identity inputs, never executable authority.
+Its metadata inputs use the same bounded, stable, no-follow owned-file reads,
+without changing the canonical digest or allowing shared links for the entry point.
+Adoption uses the same owned software-prefix reader. No software permissions are
+changed. Service records, application pointers, data, workspace and ownership
+folders keep their strict readers; this exception does not apply to them.
+Retirement and rollback compare or restore the saved pointer and registration;
+rollback never starts the old program.
+
 For a recognized Linux script installation, an account-owned `~/.amplifier`
 folder writable by another account is a recoverable permission choice, not an
 ownership failure. Discovery remains read-only and binds the folder's device,

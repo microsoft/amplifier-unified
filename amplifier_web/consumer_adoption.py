@@ -176,7 +176,8 @@ async def prepare_existing(archive, destination, *, home, shared, ownership, wor
     path, original_service = services.registration(home)
     original_pointer = (home / "updates/application-active.json")
     saved_pointer = original_pointer.read_bytes() if original_pointer.exists() else None
-    owner = generations.bootstrap_identity(_directory(bootstrap))
+    from .consumer_setup_discovery import legacy_bootstrap_identity
+    owner = legacy_bootstrap_identity(bootstrap)
     if saved_pointer is not None and generations.active(home)["bootstrap"] != owner:
         raise ValueError("The retained generation belongs to a different launcher.")
     from .deployment import write_file

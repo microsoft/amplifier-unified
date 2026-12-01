@@ -101,6 +101,175 @@ def test_script_recovers_registered_roots_and_bootstrap_without_running_it(scrip
     assert not script.destination.exists()
 
 
+@pytest.mark.parametrize("shared_private", [True, False])
+def test_generated_uv_0775_software_is_identity_data_without_permission_changes(script, monkeypatch, shared_private):
+    # Real retained uv layout: launcher/prefix/bin 0775, metadata 0664 and
+    # shared through uv's hardlink cache. The old software must never run.
+    for path in (script.prefix, script.launcher.parent, script.launcher):
+        path.chmod(0o775)
+    script.metadata.chmod(0o664)
+    os.link(script.metadata, script.prefix.parent / "cached-metadata")
+    os.link(script.metadata, script.prefix.parent / "another-metadata")
+    if not shared_private:
+        script.paths["shared"].chmod(0o775)
+    watched = (script.prefix, script.launcher.parent, script.launcher, script.metadata, script.paths["shared"])
+    before = {path: path.stat() for path in watched}
+    monkeypatch.setattr(os, "chmod", lambda *a, **k: pytest.fail("Discovery changed permissions"))
+    monkeypatch.setattr(os, "fchmod", lambda *a, **k: pytest.fail("Discovery changed permissions"))
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "script", found
+    assert ("sharedFolderPrivacy" in found) is not shared_private
+    resolved = discovery.resolve(found["selection"], script.destination, allow_private_folder=not shared_private)
+    assert resolved == {**script.paths, "bootstrap": script.prefix}
+    fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+    assert all(all(getattr(path.stat(), key) == getattr(info, key) for key in fields)
+               for path, info in before.items())
+    assert script.metadata.stat().st_nlink == 3
+    # The software-data exception must never reach service or pointer reads.
+    with pytest.raises(ValueError, match="installation identity"):
+        discovery._read(script.launcher)
+    assert not script.destination.exists()
+
+
+@pytest.mark.parametrize("change", ["body", "other-interpreter", "hardlink", "oversized"])
+def test_group_writable_unknown_or_aliased_entrypoint_still_refuses(script, change):
+    script.launcher.chmod(0o775)
+    if change == "body":
+        script.launcher.write_text(script.launcher.read_text() + "\n__import__('os').system('must never run')\n")
+    elif change == "other-interpreter":
+        script.launcher.write_text("#!/another/bin/python\n" + discovery._ENTRYPOINTS[0])
+    elif change == "hardlink":
+        os.link(script.launcher, script.prefix / "another-launcher")
+    else:
+        script.launcher.write_bytes(b"#" * (discovery._LIMIT + 1))
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "blocked" and found["selection"] is None
+    assert not script.destination.exists()
+
+
+@pytest.mark.parametrize("change", ["launcher-inode", "launcher-mode", "prefix-mode", "bin-inode"])
+def test_software_identity_changes_fence_the_saved_selection(script, change):
+    script.launcher.chmod(0o775)
+    script.prefix.chmod(0o775)
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "script", found
+    if change == "launcher-inode":
+        replacement = script.launcher.with_name("replacement")
+        replacement.write_bytes(script.launcher.read_bytes())
+        replacement.chmod(0o775)
+        replacement.replace(script.launcher)
+    elif change == "launcher-mode":
+        script.launcher.chmod(0o755)
+    elif change == "prefix-mode":
+        script.prefix.chmod(0o755)
+    else:
+        previous = script.launcher.parent.with_name("old-bin")
+        script.launcher.parent.rename(previous)
+        script.launcher.parent.mkdir(mode=0o700)
+        for name in (script.launcher.name, script.python.name):
+            write(script.launcher.parent / name, (previous / name).read_bytes())
+    with pytest.raises(ValueError, match="changed"):
+        discovery.resolve(found["selection"], script.destination)
+    assert not script.destination.exists()
+
+
+def test_entrypoint_read_refuses_a_named_file_replaced_during_read(script, monkeypatch):
+    original = os.fdopen
+
+    class Replaced:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.stream.close()
+
+        def fileno(self):
+            return self.stream.fileno()
+
+        def read(self, limit):
+            raw = self.stream.read(limit)
+            replacement = script.launcher.with_name("replacement")
+            write(replacement, raw)
+            replacement.replace(script.launcher)
+            return raw
+
+    monkeypatch.setattr(os, "fdopen", lambda *a, **k: Replaced(original(*a, **k)))
+    with pytest.raises(ValueError, match="changed"):
+        discovery._read_entrypoint(script.launcher)
+
+
+@pytest.mark.parametrize("kind", ["foreign", "symlink", "fifo", "special-mode"])
+def test_entrypoint_reader_retains_owned_ordinary_file_boundary(script, monkeypatch, kind):
+    path = script.launcher
+    if kind == "foreign":
+        uid = os.getuid()
+        monkeypatch.setattr(os, "getuid", lambda: uid + 1)
+    elif kind == "symlink":
+        path = script.prefix / "aliased-launcher"
+        path.symlink_to(script.launcher)
+    elif kind == "fifo":
+        path = script.prefix / "not-a-file"
+        os.mkfifo(path)
+    else:
+        path.chmod(0o4775)
+    with pytest.raises(ValueError):
+        discovery._read_entrypoint(path)
+
+
+@pytest.mark.parametrize("kind", ["foreign", "symlink", "changed-during-read"])
+def test_legacy_software_prefix_must_remain_the_same_owned_directory(script, monkeypatch, kind):
+    path = script.prefix
+    if kind == "foreign":
+        uid = os.getuid()
+        monkeypatch.setattr(os, "getuid", lambda: uid + 1)
+    elif kind == "symlink":
+        path = script.prefix.with_name("aliased-prefix")
+        path.symlink_to(script.prefix, target_is_directory=True)
+    else:
+        original = discovery.generations.bootstrap_identity
+
+        def changed(prefix, **kwargs):
+            result = original(prefix, **kwargs)
+            prefix.chmod(0o775)
+            return result
+
+        monkeypatch.setattr(discovery.generations, "bootstrap_identity", changed)
+    with pytest.raises(ValueError):
+        discovery.legacy_bootstrap_identity(path)
+
+
+@pytest.mark.parametrize("kind", ["metadata-symlink", "direct-symlink", "fifo", "oversized", "foreign"])
+def test_legacy_metadata_is_bounded_owned_data_not_a_path_to_execute_or_follow(script, monkeypatch, kind):
+    script.prefix.chmod(0o775)
+    script.launcher.chmod(0o775)
+    if kind == "metadata-symlink":
+        target = script.metadata.with_name("metadata-original")
+        script.metadata.rename(target)
+        script.metadata.symlink_to(target)
+    elif kind == "direct-symlink":
+        script.metadata.with_name("direct_url.json").symlink_to("absent-file")
+    elif kind == "fifo":
+        script.metadata.unlink()
+        os.mkfifo(script.metadata)
+    elif kind == "oversized":
+        script.metadata.write_bytes(b"x" * (discovery._LIMIT + 1))
+    else:
+        inode = script.metadata.stat().st_ino
+        original = os.fstat
+
+        def foreign(fd):
+            info = original(fd)
+            return SimpleNamespace(**{**discovery._identity(info), "st_uid": info.st_uid + 1}) if info.st_ino == inode else info
+
+        monkeypatch.setattr(os, "fstat", foreign)
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "blocked" and found["selection"] is None
+    assert not script.destination.exists()
+
+
 @pytest.mark.parametrize("launch", ["module", "legacy-console", "mac"])
 def test_canonical_other_launch_forms(script, monkeypatch, launch):
     command = script.command
