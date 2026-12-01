@@ -6,6 +6,7 @@ import {mkdir,writeFile} from 'node:fs/promises';
 import {chromium,expect} from '@playwright/test';
 import './composer-test-helpers.mjs';
 import {showComposerOption} from './composer-options-helpers.mjs';
+import {openSettingsPage} from '../../.build/web-client/tests/browser-settings.mjs';
 const root=fileURLToPath(new URL('../../',import.meta.url));
 const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||root+'.venv/bin/python',[root+'tests/fixtures/empty_host_ui_server.py','--chat-controls'],{stdio:['ignore','pipe','inherit']});
 const output=process.env.AMPLIFIER_TEST_ARTIFACTS||'/tmp';await mkdir(output,{recursive:true});
@@ -33,7 +34,7 @@ try{
  };
  const discovery=async()=>{const response=await page.request.get(url+'/fixture/model-discovery');assert.equal(response.ok(),true);return response.json()};
  const draftCatalog=()=>page.evaluate(()=>{
-  const state=window.amplifier.getState(),key=state.setup?.providerCatalogs?.['test-provider']?.sharedCatalogKey;
+  const state=window.amplifier.getState(),key=state.setup?.providers?.find(row=>row.id==='test-provider')?.sharedCatalogKey;
   return {key,entry:state.modelCatalogs?.[key]};
  });
  const assertDiscoveredOptions=async select=>expect.poll(()=>select.locator('option').evaluateAll(nodes=>nodes.map(node=>node.value))).toEqual(['','first','chosen-model']);
@@ -85,7 +86,10 @@ try{
  await accepted(effortSaved);
  await page.reload();await expect(options).toBeVisible();await options.click();await expect(menu.locator('select#chat-model')).toHaveValue('chosen-model');await showComposerOption(page,'bundle');await expect(bundle).toHaveValue('work');
  await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().view.newSessionDraft.selection.effort)).toBe('high');
- await expect(menu.getByRole('button',{name:'Refresh this connection',exact:true})).toBeVisible();
+ // The chat picker reads the one service catalog. Refreshing models and
+ // managing connections belong to Settings, not to a healthy picker.
+ await expect(menu.getByRole('button',{name:'Refresh this connection',exact:true})).toHaveCount(0);
+ await expect(menu.getByRole('button',{name:'Manage connections',exact:true})).toHaveCount(0);
  await closeMenu();
  // The same controls remain mounted across widths; only their popup position changes.
  await options.click();await page.setViewportSize({width:1280,height:900});await expect(menu).toBeVisible();await expect(options).toHaveCount(1);
@@ -103,7 +107,13 @@ try{
  const sid=data.sent[0].sessionId;await page.request.post(url+'/fixture/activity',{data:{sessionId:sid,status:'working'}});
  await composer.fill('Preserve this unsent draft during active work');
  await options.click();await expect(menu.locator('#chat-provider')).toBeEnabled();await expect(menu.locator('#chat-model')).toBeEnabled();
- await expect(menu.locator('#chat-provider')).toBeFocused();
+ // The first open of an existing chat reads its settings. Its saved labels
+ // stay disabled meanwhile, so focus starts on the first enabled control, and
+ // the arriving settings do not move it. A warm reopen starts on the connection.
+ await expect(menu.getByRole('button',{name:'Close chat options',exact:true})).toBeFocused();
+ await closeMenu();
+ await options.click();await expect(menu.locator('#chat-provider')).toBeFocused();
+ await expect(menu.locator('#chat-provider')).toBeEnabled();await expect(menu.locator('#chat-model')).toBeEnabled();
  await expect(menu.getByText('Changes apply to your next message.',{exact:true})).toBeVisible();
  const nextModel=actionResponse('conversation.configure',args=>args.selection?.model==='first');
  await menu.locator('#chat-model').selectOption('first');await accepted(nextModel);
@@ -143,8 +153,11 @@ try{
  await composer.fill('Keep this draft while managing connections');
  await options.click();await expect(menu).toBeVisible();
  await showComposerOption(page,'advanced');
- await menu.getByRole('button',{name:'Manage connections'}).click();
- await expect(menu).toHaveCount(0);
+ // A healthy picker leaves connection management in Settings. Go there the
+ // ordinary way while this draft waits in the composer.
+ await expect(menu.getByRole('button',{name:'Manage connections'})).toHaveCount(0);
+ await closeMenu();
+ await openSettingsPage(page,'ai-connections');
  // Settings is a canvas surface, not the old generic panel. Use its own
  // accessible close control, which also unwinds compact Settings history.
  const settings=page.locator('[data-part="settings-experience"]');
@@ -152,6 +165,14 @@ try{
  await expect(settings).toHaveAttribute('data-settings-page','ai-connections');
  await settings.getByRole('button',{name:'Close settings',exact:true}).click();
  await expect(settings).toBeHidden();
+ // At phone width Settings is entered from the navigation drawer, which is
+ // still open behind it. Close it to return to the conversation.
+ const leaveNavigation=async()=>{
+  const navigation=page.getByRole('dialog',{name:'Workspaces and chats',exact:true});
+  await expect(navigation).toBeVisible();
+  await page.getByRole('button',{name:'Close navigation',exact:true}).click();await expect(navigation).toBeHidden();
+ };
+ await leaveNavigation();
  await expect.poll(()=>page.evaluate(()=>{
   const state=window.amplifier.getState();
   return [state.view.panel??null,state.canvas?.kind==='settings'&&state.canvas.open===true,!!history.state?.amplifierSettings];
@@ -191,9 +212,11 @@ try{
   await expect.poll(()=>menu.evaluate(el=>{const r=el.getBoundingClientRect();return r.top>=0&&r.left>=0&&r.bottom<=innerHeight+1&&r.right<=innerWidth+1})).toBe(true);
   await page.screenshot({path:`${output}/readiness107-options-${scheme}.png`});await closeMenu();
  }
- // A failed refresh keeps the real last-good list and offers explicit manual
- // input. Exercise DOM input, its blur commit and the saved revision before
- // sending; never inject a model option or set the selection through the API.
+ // A failed refresh keeps the real last-good list. Model refresh belongs to
+ // Settings; the chat picker then offers manual input as an explicit choice
+ // under Advanced. Exercise DOM input, its blur commit and the saved revision
+ // before sending; never inject a model option or set the selection through
+ // the API.
  const currentCatalog=()=>page.evaluate(sid=>{
   const state=window.amplifier.getState(),catalog=state.runtimeControl?.[sid]?.['configuration.catalog'];
   const key=catalog?.providers?.find(row=>row.id==='test-provider')?.sharedCatalogKey;
@@ -201,14 +224,26 @@ try{
  },sid);
  await options.click();await expect(menu.locator('select#chat-model')).toHaveValue('chosen-model');
  assert.deepEqual(await currentCatalog(),preferenceCatalog);assert.equal((await discovery()).calls,2);
+ await closeMenu();
  assert.equal((await page.request.post(url+'/fixture/model-discovery',{data:{mode:'error'}})).ok(),true);
+ await openSettingsPage(page,'ai-connections');
+ await settings.getByRole('button',{name:/^Test provider/}).click();
+ await settings.getByRole('button',{name:'Choose model',exact:true}).click();
+ await settings.getByRole('button',{name:'Refresh models',exact:true}).click();
+ await expect.poll(async()=>(await discovery()).calls).toBe(3);
+ await expect.poll(async()=>{const {entry}=await currentCatalog();return !!entry?.refreshError&&!entry.refreshing}).toBe(true);
+ // The failed refresh is recorded beside the list that stays in use.
+ const failedCatalog=await currentCatalog();assert.equal(failedCatalog.key,preferenceCatalog.key);assert.equal(failedCatalog.entry.phase,'ready');assert.equal(failedCatalog.entry.loadedAt,preferenceCatalog.entry.loadedAt);assert.equal(failedCatalog.entry.provenance,'provider-api');assert.deepEqual(failedCatalog.entry.models,preferenceCatalog.entry.models);
+ await settings.getByRole('button',{name:'Close settings',exact:true}).click();await expect(settings).toBeHidden();
+ await leaveNavigation();
+ await options.click();await assertDiscoveredOptions(menu.locator('select#chat-model'));await expect(menu.locator('select#chat-model')).toHaveValue('chosen-model');
+ await expect(menu.getByText('The model list could not be updated. Saved models remain available.',{exact:true})).toBeVisible();
  await showComposerOption(page,'advanced');
- await menu.getByRole('button',{name:'Refresh this connection',exact:true}).click();
+ await menu.getByRole('button',{name:'Enter an exact model ID',exact:true}).click();
  const manual=menu.getByRole('textbox',{name:'Conversation model',exact:true});
  await expect(manual).toBeVisible();await expect(manual).toHaveValue('chosen-model');
  await expect(menu.getByText('Manual ID — not verified by discovery. The connection checks it when you send.',{exact:true})).toBeVisible();
  await assertDiscoveredOptions(menu.locator('select#chat-model-catalog'));
- const failedCatalog=await currentCatalog();assert.equal(failedCatalog.key,preferenceCatalog.key);assert.equal(failedCatalog.entry.phase,'error');assert.equal(failedCatalog.entry.loadedAt,preferenceCatalog.entry.loadedAt);assert.equal(failedCatalog.entry.provenance,'provider-api');assert.deepEqual(failedCatalog.entry.models,preferenceCatalog.entry.models);
  assert.equal((await discovery()).calls,3);
  const expectedRevision=await page.evaluate(sid=>window.amplifier.getState().sessions.find(row=>row.id===sid).nextMessageRevision||0,sid);
  const manualSaved=actionResponse('conversation.configure',args=>args?.sessionId===sid&&args.expectedRevision===expectedRevision&&args.selection?.instance==='test-provider'&&args.selection.model==='manual-deployment-id');
@@ -218,9 +253,12 @@ try{
  await assertDiscoveredOptions(menu.locator('select#chat-model-catalog'));await expect(menu.locator('select#chat-model-catalog')).toHaveValue('');
  await closeMenu();await page.reload();await expect(options).toContainText('manual-deployment-id');await options.click();
  await expect(menu.locator('details.a-picker-advanced')).not.toHaveAttribute('open','');
- await expect(manual).toBeVisible();await expect(manual).toHaveValue('manual-deployment-id');
+ // The list is still in use, so the saved unlisted ID is named beside it and
+ // manual entry stays an explicit choice after a reload.
  await expect(menu.getByText('Saved selection: manual-deployment-id (not in the discovered list)',{exact:true})).toBeVisible();
- await assertDiscoveredOptions(menu.locator('select#chat-model-catalog'));assert.deepEqual(await currentCatalog(),failedCatalog);assert.equal((await discovery()).calls,3);
+ await assertDiscoveredOptions(menu.locator('select#chat-model'));await expect(menu.locator('select#chat-model')).toHaveValue('');
+ await expect(manual).toHaveCount(0);
+ assert.deepEqual(await currentCatalog(),failedCatalog);assert.equal((await discovery()).calls,3);
  await closeMenu();await expect(composer).toHaveDraft('Keep this draft while managing connections');
  assert.equal((await(await page.request.get(url+'/fixture')).json()).sent.length,1);
  await composer.fill('Use the explicit manual deployment');await page.getByRole('button',{name:'Send message',exact:true}).click();
