@@ -98,7 +98,9 @@ try{
   extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});
  const page=await context.newPage(),errors=[],traffic=[];
  page.on('pageerror',error=>errors.push(error.message));
- page.on('request',request=>{if(request.url().endsWith('/api/actions'))traffic.push(request.postDataJSON());});
+ page.on('request',request=>{
+  if(request.url().endsWith('/api/actions')&&request.method()==='POST')traffic.push(request.postDataJSON());
+ });
  const read=async path=>{const response=await page.request.get(fixture.base+path);assert.equal(response.status(),200,path);return response;};
  const built=await (await read('/build.json')).json();
  assert.deepEqual(built,identity,'Served build must match the exact client inputs');

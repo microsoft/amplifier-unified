@@ -45,7 +45,11 @@ def accessible_ux_owners():
              'new-draft-focus', 'canvas-file-focus', 'check-delivery-focus', 'settings-reverse-tab'}
     result = [{'id': 'question-answer-host', 'command': ['node', 'tests/web/question-answer-host-browser.mjs'],
                'env': {'AMPLIFIER_TEST_PYTHON': '{root}/.venv/bin/python',
-                       'AMPLIFIER_TEST_ARTIFACTS': '{root}/output/browser-checks/question-answer-host'}}]
+                       'AMPLIFIER_TEST_ARTIFACTS': '{root}/output/browser-checks/question-answer-host'}},
+              {'id': 'external-question-text-host',
+               'command': ['node', 'tests/web/question-answer-host-browser.mjs', '--external-text'],
+               'env': {'AMPLIFIER_TEST_PYTHON': '{root}/.venv/bin/python',
+                       'AMPLIFIER_TEST_ARTIFACTS': '{root}/output/browser-checks/external-question-text-host'}}]
     for name in names:
         env = {'entry65-safe-entry': 'ENTRY65_OUTPUT', 'u07-advanced': 'U07_BROWSER_OUTPUT'}.get(
             name, 'AMPLIFIER_TEST_ARTIFACTS')
@@ -78,8 +82,8 @@ def test_accessible_ux_composition_preserves_every_prior_owner():
     host = json.loads((ROOT / 'tests/web/browser-checks.json').read_text())
     plan = current_plan()
     additions = accessible_ux_browser_additions(plan['scenarios'])
-    assert len(additions) == 31 and len(plan['scenarios']) == 214
-    assert host['scenarioOrder'][-31:] == [row['id'] for row in accessible_ux_owners()]
+    assert len(additions) == 32 and len(plan['scenarios']) == 215
+    assert host['scenarioOrder'][-32:] == [row['id'] for row in accessible_ux_owners()]
     previous = [row['id'] for row in plan['scenarios'] if row['id'] not in additions]
     assert len(previous) == 183
     assert hashlib.sha256(json.dumps(previous).encode()).hexdigest() == (
@@ -91,7 +95,7 @@ def test_accessible_ux_composition_preserves_every_prior_owner():
 @pytest.mark.parametrize('fault', ['missing', 'duplicate', 'command', 'cwd', 'environment', 'readiness'])
 def test_accessible_ux_rejects_mutated_owner_before_historical_exclusion(identity, fault):
     rows = accessible_ux_owners()
-    assert len(accessible_ux_browser_additions(rows)) == 31
+    assert len(accessible_ux_browser_additions(rows)) == 32
     owner = next(row for row in rows if row['id'] == identity)
     readiness = ()
     if fault == 'missing':
@@ -4312,7 +4316,7 @@ def test_current_composed_registry_owns_every_executable_and_both_mixed_suites()
     assert sum(row.get('cwd') == '.build/web-client' for row in preceding) == 14
     suggestion_ids = transcript_suggestion_browser_addition(plan['scenarios'])
     linked_ids = linked_instances_browser_addition(plan['scenarios'])
-    ux_client_ids = accessible_ux_browser_additions(plan['scenarios']) - {'question-answer-host'}
+    ux_client_ids = accessible_ux_browser_additions(plan['scenarios']) - {'question-answer-host', 'external-question-text-host'}
     assert sum(row.get('cwd') == '.build/web-client' for row in plan['scenarios']) == 17 + len(preview_ids) + len(appearance_ids) + len(responsive_ids) + len(notices_ids) + len(shared_room_ids) + len(repair_ids) + len(layout_ids) + len(pass2_ids) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(suggestion_ids) + len(linked_ids) + len(queued_messages_browser_addition(plan['scenarios'])) + len(ux_client_ids)
     client_path = source_test('tests/input-status-browser.mjs').with_name('browser-checks.json')
     assert proof['registrySha256'] == {'unified': runner.digest(host_path), 'client': runner.digest(client_path)}
@@ -4551,7 +4555,7 @@ def test_layout_pass2_assembly_retains_prior_order_and_binds_all_four_selected_o
     suggestion_ids = transcript_suggestion_browser_addition(plan['scenarios'])
     linked_ids = linked_instances_browser_addition(plan['scenarios'])
     queued_ids = queued_messages_browser_addition(plan['scenarios'])
-    ux_ids = accessible_ux_browser_additions(plan['scenarios']) - {'question-answer-host'}
+    ux_ids = accessible_ux_browser_additions(plan['scenarios']) - {'question-answer-host', 'external-question-text-host'}
     preceding_client_ids = [row['id'] for row in client['scenarios'] if row['id'] not in identities | changelog_ids | activity_ids | context_ids | suggestion_ids | linked_ids | queued_ids | ux_ids | {'attachment-preview'}]
     assert preceding_client_ids == [
         'shared-controls', 'composer-return-mounted', 'composer-return', 'conversation-error',

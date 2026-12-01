@@ -1254,6 +1254,14 @@
         "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
         "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/question-answer-host"
       }
+    },
+    {
+      "id": "external-question-text-host",
+      "command": ["node", "tests/web/question-answer-host-browser.mjs", "--external-text"],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/external-question-text-host"
+      }
     }
   ],
   "scenarioOrder": [
@@ -1441,6 +1449,7 @@
     "transcript-suggestion-boot",
     "suggestion-readiness",
     "question-answer-host",
+    "external-question-text-host",
     "entry65-safe-entry",
     "shell-refresh-recovery",
     "v5-extension-contracts",
