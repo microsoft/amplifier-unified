@@ -1,7 +1,7 @@
 name: Qualify retained Windows host installation
 
 # Narrow adaptation of this retained-artifact owner at dc714c470aa63c9c7617d65d2d349a07a12b9249.
-# Only its worker and retained-legacy routes are available; no installed-service or scan-refresh modes.
+# The older installed-service and scan-refresh modes are not imported here.
 on:
   workflow_dispatch:
     inputs:
@@ -9,16 +9,8 @@ on:
         description: Diagnose the isolated Work worker using unchanged original package bytes
         type: boolean
         default: false
-      retained_worker_only:
-        description: Diagnose classic script adoption and rollback using unchanged original package bytes
-        type: boolean
-        default: false
-      wheel_cache_run_id:
-        description: Original windows-local-dependencies run for the retained-worker diagnosis
-        type: string
-        default: ''
       host_run_id:
-        description: Exact failed original native run
+        description: Exact failed package-only native run
         type: string
         required: true
       host_attempt:
@@ -54,21 +46,16 @@ jobs:
         with:
           python-version: '3.13'
           architecture: x64
-      - name: Require one explicit retained-byte selection
+      - name: Require the explicit sealed-worker selection
         shell: pwsh
         env:
           SEALED_ONLY: ${{ inputs.sealed_worker_only }}
-          RETAINED_ONLY: ${{ inputs.retained_worker_only }}
-          WHEEL_CACHE_RUN: ${{ inputs.wheel_cache_run_id }}
           ORIGINAL_HOST_RUN: ${{ inputs.host_run_id }}
           ORIGINAL_ATTEMPT: ${{ inputs.host_attempt }}
           ORIGINAL_SOURCE: ${{ inputs.host_source }}
           ORIGINAL_ARTIFACT_SHA256: ${{ inputs.host_artifact_sha256 }}
         run: |
-          if (($env:SEALED_ONLY -eq 'true') -eq ($env:RETAINED_ONLY -eq 'true') -or $env:ORIGINAL_HOST_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:ORIGINAL_ATTEMPT -cnotmatch '^[1-9][0-9]*$' -or $env:ORIGINAL_SOURCE -cnotmatch '^[a-f0-9]{40}$' -or $env:ORIGINAL_ARTIFACT_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Select one diagnosis and its exact original inputs; no rebuild mode is available.' }
-          if ($env:RETAINED_ONLY -eq 'true') {
-            if ($env:WHEEL_CACHE_RUN -cnotmatch '^[1-9][0-9]*$') { throw 'Retained-worker diagnosis requires the original wheel-cache run.' }
-          } elseif ($env:WHEEL_CACHE_RUN) { throw 'The sealed-worker diagnosis does not use a wheel cache.' }
+          if ($env:SEALED_ONLY -ne 'true' -or $env:ORIGINAL_HOST_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:ORIGINAL_ATTEMPT -cnotmatch '^[1-9][0-9]*$' -or $env:ORIGINAL_SOURCE -cnotmatch '^[a-f0-9]{40}$' -or $env:ORIGINAL_ARTIFACT_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Select exact original sealed-worker inputs; no install or rebuild mode is available.' }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ inputs.host_source }}
@@ -76,7 +63,6 @@ jobs:
           persist-credentials: false
       - run: python -m pip install 'packaging==25.0'
       - name: Verify and stage the unchanged original package
-        if: inputs.sealed_worker_only
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -89,7 +75,6 @@ jobs:
           python -B -I tests/fixtures/consumer_windows_first_chat.py --original-run-id "$env:ORIGINAL_HOST_RUN" --original-attempt "$env:ORIGINAL_ATTEMPT" --original-source "$env:ORIGINAL_SOURCE" --artifact-sha256 "$env:ORIGINAL_ARTIFACT_SHA256" --producer-source (Join-Path $env:GITHUB_WORKSPACE 'retained-producer') --output (Join-Path $env:RUNNER_TEMP 'worker-requalification')
           if ($LASTEXITCODE -ne 0) { throw 'Original selection, cleanup or strict payload verification failed; no worker was started.' }
       - name: Observe the isolated worker with bounded sanitized diagnostics
-        if: inputs.sealed_worker_only
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -98,124 +83,6 @@ jobs:
           $payload = Join-Path $root 'payload'
           & (Join-Path $payload 'python/python.exe') -B -I tests/fixtures/consumer_windows_first_chat.py --payload $payload --manifest-sha256 $selection.manifestSha256 --output (Join-Path $root 'first-chat')
           if ($LASTEXITCODE -ne 0) { throw 'The original payload worker remains unqualified; inspect its retained diagnostics and cleanup.' }
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
-        if: inputs.retained_worker_only
-        with:
-          version: '0.13.6'
-          enable-cache: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        if: inputs.retained_worker_only
-        with:
-          name: windows-local-dependencies
-          path: ${{ runner.temp }}/retained-wheel-cache
-          run-id: ${{ inputs.wheel_cache_run_id }}
-          github-token: ${{ github.token }}
-      - name: Verify original legacy failure and diagnose retained files
-        if: inputs.retained_worker_only
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ORIGINAL_HOST_RUN: ${{ inputs.host_run_id }}
-          ORIGINAL_ATTEMPT: ${{ inputs.host_attempt }}
-          ORIGINAL_SOURCE: ${{ inputs.host_source }}
-          ORIGINAL_ARTIFACT_SHA256: ${{ inputs.host_artifact_sha256 }}
-          ORIGINAL_WHEEL_RUN: ${{ inputs.wheel_cache_run_id }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          @'
-          import json, os, shutil, subprocess, sys
-          from pathlib import Path
-          source = Path(os.environ['GITHUB_WORKSPACE'])
-          sys.path[:0] = [str(source / 'tests/fixtures'), str(source / 'scripts'), str(source)]
-          from consumer_release_handoff import Github, extract_artifact, qualify_native, WINDOWS_SOURCES
-          from consumer_windows_first_chat import original_compiler_sources
-          from windows_packaged_legacy_native import verified_candidate, sha
-          from windows_consumer_release import verify_packaged
-          from amplifier_web.consumer_bundles import stage_archive
-          repository = 'microsoft/amplifier-unified'
-          api = Github().json
-          base = 'repos/' + repository + '/actions'
-          run, attempt, revision, expected, wheel_run = (os.environ[name] for name in (
-              'ORIGINAL_HOST_RUN', 'ORIGINAL_ATTEMPT', 'ORIGINAL_SOURCE',
-              'ORIGINAL_ARTIFACT_SHA256', 'ORIGINAL_WHEEL_RUN'))
-          original = api(f'{base}/runs/{run}/attempts/{attempt}')
-          assert (str(original['id']), original['run_attempt'], original['head_sha'], original['status'],
-                  original['conclusion'], original['path']) == (run, int(attempt), revision, 'completed',
-                  'failure', '.github/workflows/consumer-host-candidates.yml')
-          assert all(original[name]['full_name'] == repository for name in ('repository', 'head_repository'))
-          jobs = api(f'{base}/runs/{run}/attempts/{attempt}/jobs?per_page=100')
-          assert jobs['total_count'] == len(jobs['jobs'])
-          native = [job for job in jobs['jobs'] if job['name'] == 'native (windows-x86_64, windows-2025, x64)']
-          assert len(native) == 1 and native[0]['conclusion'] == 'failure'
-          assert all(job['conclusion'] in ('success', 'skipped') for job in jobs['jobs'] if job is not native[0])
-          steps = {step['name']: step['conclusion'] for step in native[0]['steps']}
-          failed = [name for name, conclusion in steps.items() if conclusion == 'failure']
-          assert failed == ['Qualify existing classic Setup and retained worker without package-network access']
-          assert all(steps[name] == 'success' for name in (
-              'Materialize native wheels and seal the complete payload',
-              'Exercise native Windows installation and owned scheduled host'))
-          listing = api(f'{base}/runs/{run}/artifacts?per_page=100')
-          assert listing['total_count'] == len(listing['artifacts'])
-          artifacts = [row for row in listing['artifacts'] if row['name'] == 'consumer-host-windows-x86_64']
-          assert len(artifacts) == 1
-          artifact = artifacts[0]
-          assert artifact['expired'] is False and artifact['digest'] == 'sha256:' + expected
-          assert artifact['workflow_run']['id'] == int(run) and artifact['workflow_run']['head_sha'] == revision
-          assert type(artifact['size_in_bytes']) is int and 0 < artifact['size_in_bytes'] <= 16 * 1024**3
-          cache = api(f'{base}/runs/{wheel_run}/attempts/1')
-          assert str(cache['id']) == wheel_run and cache['run_attempt'] == 1
-          assert cache['status'] == 'completed' and cache['conclusion'] == 'success'
-          assert cache['path'] == '.github/workflows/windows-dependency-delivery.yml'
-          assert all(cache[name]['full_name'] == repository for name in ('repository', 'head_repository'))
-          output = Path(os.environ['RUNNER_TEMP']) / 'retained-legacy'
-          output.mkdir()
-          evidence = output / 'evidence'; evidence.mkdir()
-          for name, value in (('original-run', original), ('original-jobs', jobs), ('original-artifact', artifact), ('wheel-cache-run', cache)):
-              (evidence / (name + '.json')).write_text(json.dumps(value, indent=2) + '\n', encoding='utf-8')
-          transport = output / 'original.transport.zip'
-          with transport.open('xb') as stream:
-              subprocess.run(['gh', 'api', f'{base}/artifacts/{artifact["id"]}/zip'], stdout=stream, check=True, timeout=300)
-          assert transport.stat().st_size == artifact['size_in_bytes'] and sha(transport) == expected
-          root = output / 'original'
-          extract_artifact(transport, root)
-          candidate, plan = verified_candidate(root)
-          assert candidate['revision'] == revision
-          qualify_native(root, source=revision, version=candidate['version'], target='windows-x86_64')
-          compiler = original_compiler_sources(root, source / 'retained-producer', revision, WINDOWS_SOURCES)
-          verify_packaged(root / 'windows-setup', Path(candidate['archive']), revision, candidate['version'],
-              archive_sha256=candidate['sha256'], manifest_sha256=candidate['manifestSha256'], script_dir=compiler)
-          controller = json.loads((root / 'native-install-evidence/controller.json').read_bytes())
-          cleanup = json.loads((root / 'native-install-evidence/cleanup.json').read_bytes())
-          legacy_cleanup = json.loads((root / 'legacy-install-evidence/cleanup.json').read_bytes())
-          assert controller['status'] == 'PASS' and controller['candidateSource'] == revision
-          assert all(cleanup.get(name) is True for name in ('taskRemoved', 'rulesRemoved', 'folderRemoved')) and not cleanup.get('errors')
-          assert all(legacy_cleanup.get(name) is True for name in ('taskRemoved', 'firewallRemoved', 'rootRemoved', 'scriptProgramRemoved'))
-          for name in ('candidate.json', 'producer-inputs.json', 'application-run.json',
-                       'native-install-evidence/controller.json', 'native-install-evidence/cleanup.json',
-                       'legacy-install-evidence/failure.json', 'legacy-install-evidence/cleanup.json'):
-              target = evidence / 'original' / name; target.parent.mkdir(parents=True, exist_ok=True)
-              shutil.copyfile(root / name, target)
-          selection = {'scope': 'retained-worker-only', 'source': revision, 'version': candidate['version'],
-              'originalRun': {'id': int(run), 'attempt': int(attempt), 'conclusion': 'failure', 'failedSteps': failed},
-              'originalArtifact': artifact, 'wheelCacheRun': {'id': int(wheel_run), 'attempt': 1, 'source': cache['head_sha']},
-              'archiveSha256': candidate['sha256'], 'manifestSha256': candidate['manifestSha256'],
-              'publicAcceptance': False, 'limits': 'Unchanged original bytes; no rebuild, repeated scheduled-host acceptance or model turn. Original failure is retained.'}
-          (output / 'selection.json').write_text(json.dumps(selection, indent=2) + '\n', encoding='utf-8')
-          stage_archive(candidate['archive'], root / 'host', expected_archive_sha256=candidate['sha256'],
-              expected_sha256=candidate['manifestSha256'], target='windows-x86_64')
-          '@ | python -B -
-          if ($LASTEXITCODE -ne 0) { throw 'Original retained-worker inputs did not verify; no diagnostic installation was started.' }
-          Remove-Item Env:GH_TOKEN
-          $root = Join-Path $env:RUNNER_TEMP 'retained-legacy/original'
-          $cache = Join-Path $env:RUNNER_TEMP 'retained-wheel-cache'
-          $wheels = @(Get-ChildItem -LiteralPath $cache -Filter 'amplifier_unified-0.137.3-py3-none-any.whl' -File -Recurse)
-          $materializations = @(Get-ChildItem -LiteralPath $cache -Filter 'materialization.json' -File -Recurse)
-          if ($wheels.Count -ne 1 -or $materializations.Count -ne 1) { throw 'Select the one original earlier app wheel and dependency materialization.' }
-          $wheelhouse = Join-Path $materializations[0].Directory.FullName 'wheelhouse'
-          $controller = Join-Path $root 'host/python/python.exe'
-          $uv = (Get-Command uv.exe -ErrorAction Stop).Source
-          & $controller -B -I tests/fixtures/windows_packaged_legacy_native.py --native-build $root --previous-wheel $wheels[0].FullName --wheel-cache $wheelhouse --uv $uv --output (Join-Path $env:RUNNER_TEMP 'retained-legacy/diagnostics') --script-adoption
-          if ($LASTEXITCODE -ne 0) { throw 'Retained-worker diagnosis failed; preserve its checkpoints and cleanup. Original package and results remain unchanged.' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -227,7 +94,4 @@ jobs:
             ${{ runner.temp }}/worker-requalification/first-chat/first-chat-result.json
             ${{ runner.temp }}/worker-requalification/first-chat/payload-before.json
             ${{ runner.temp }}/worker-requalification/first-chat/payload-after.json
-            ${{ runner.temp }}/retained-legacy/selection.json
-            ${{ runner.temp }}/retained-legacy/evidence
-            ${{ runner.temp }}/retained-legacy/diagnostics
           if-no-files-found: warn
