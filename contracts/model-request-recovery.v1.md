@@ -147,19 +147,16 @@ the goal. Physical Wi-Fi loss, sleep and paid inference need separate evidence.
 
 ## A size check before generation
 
-The optional `request_budget` call uses the same host recovery policy, waits,
-600-second window, status text, Stop cancellation and unchanged-request/runtime
-guards as `complete`. Recovery repeats only that size check. A successful check
-keeps the loop's measured path; it does not send an unmeasured generation.
+The optional `request_budget` call keeps the counting provider's own bounded
+retries and cancellation. The host does not repeat it through the generation
+recovery window: an oversized source must reach Context's smaller-request
+preparation without minutes of repeated size checks. Failure remains available
+to that caller; it does not authorize an unmeasured generation or replay a turn.
 
-The locked OpenAI module `59ac0592` reports count connection failures and
-time-outs as `NetworkError` or `LLMTimeoutError` when the HTTP transport itself
-reported the failure. They enter this policy before generation starts.
-HTTP count errors and malformed answers keep their existing
-count-only retries and terminal failure. If a count refresh fails after any
-generation attempt was sent, the module makes that count error non-retryable.
-Neither the module nor the host may replay generation to recover that count.
-The generation request's separate transport-evidence rules do not change.
+This replaces the earlier shared 600-second policy for size checks. The selected
+OpenAI provider retains its count-only retries and exact error. A count refresh
+after a generation attempt still cannot authorize replay of that generation.
+Generation recovery and its separate transport-evidence rules are unchanged.
 
 ## A changed fitted request before transport
 
