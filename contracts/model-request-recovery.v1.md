@@ -238,6 +238,28 @@ from successful requests that discarded incompatible reasoning.
 
 ## A deliberate model change in an existing conversation
 
+The ordinary measured, after-turn Context policy owns continuation across model
+changes. A saved checkpoint for another model stays inactive; it does not make
+rebuilding or counting the entire archive a prerequisite for answering. Context
+selects complete bounded exchanges from the preserved originals and measures the
+actual target request. When exchanges are omitted, the agent receives explicit
+incomplete-history guidance and must inspect saved history before relying on
+missing evidence or repeating an action. An estimate chooses what to measure;
+only the exact request's measured fit permits dispatch.
+
+Ordinary Send does not rearm an earlier failed or uncertain recovery, spend its
+remaining allowance, or activate its candidate. Its journal remains unchanged.
+A fresh explicit recovery command or the existing one-Send recovery allowance
+still uses the recovery protocol below. An uncertain installation still prevents
+restoring or replacing its candidate; it does not erase canonical history.
+
+Normal later Context maintenance may save a complete checkpoint for the current
+model through the existing writer. The target export must validate against the
+current originals, model and configuration, and the retained source file must
+still match. Until then the old checkpoint stays intact. No historical recovery
+is relabeled successful, and reopening the chat uses the newly saved target
+checkpoint without repeating the old transition.
+
 The picker records only the final saved intent. Browsing a conversation's models
 uses the local catalog. Explicit Refresh can query that connection's model list.
 Neither browsing nor changing a choice admits a turn or prepares history.
@@ -246,7 +268,7 @@ before a change takes effect. The hint uses completed foreground usage, cached
 or mounted provider capabilities and, when available, a verified native-only
 history size. Saving requires no extra confirmation. Hints grant no authority.
 
-On a genuinely admitted foreground turn the same preparation path applies to
+On a genuinely admitted foreground turn the same ordinary fitting path applies to
 an already active or newly started worker. Opening the chat, steering and
 automatic job or scheduled continuation do not create a fresh recovery grant.
 Saving and resubmitting an edited human message also admits a new foreground
@@ -256,8 +278,8 @@ worker binds that human edit to its original operation, selection revision and
 Stop boundary; the actual delivered generation must still match. Merely opening
 an editor, changing history through another control, or observing an interrupted
 edit grants no transition and never resubmits the earlier input.
-Identity includes the mounted connection, model and applicable options. The
-target provider can locally qualify a complete native checkpoint for reuse.
+Identity includes the mounted connection, model and applicable options. During
+explicit recovery the target provider can locally qualify a complete native checkpoint for reuse.
 The standalone OpenAI Responses window stays intact across qualified Astra
 and Sol switches; the direct Anthropic adapter preserves the signed block
 across qualified Claude switches. The source boundary, scope and target fit
@@ -287,9 +309,9 @@ only then may the writer bind it to the target for later continuation.
 Partial notes, opaque provider state and present but invalid or mismatched
 origin proofs retain their existing recovery paths.
 
-When native reuse is unavailable, Managed Context uses original messages that
+When native reuse is unavailable, ordinary Context uses original messages that
 fit, or a validated readable checkpoint and its recent suffix that fit. If
-summarization is needed, it budgets for the target's instructions, tools, output
+explicit recovery requests summarization, it budgets for the target's instructions, tools, output
 and intact recent exchanges. The resulting ordinary history summary identifies
 older context; original messages remain available. An opaque vendor carrier
 never substitutes for readable history on a different provider. A legacy
@@ -298,7 +320,8 @@ a native method. The existing call allowance bounds work when a very large
 prefix needs more than one request. Target preparation never falls back to a
 different model or a larger cost tier.
 
-The existing recovery journal binds the source checkpoint, canonical prefix,
+For explicit recovery and hosts using foreground reconstruction, the existing
+recovery journal binds the source checkpoint, canonical prefix,
 selection revision, target options, execution input and Stop/configuration
 boundaries. Target work is detached from the accepted source state. Native and
 supported portable compaction share the configured `summary_max_calls` allowance

@@ -336,9 +336,10 @@ class ContextContinuity:
             return
         if not self._ordinary_restore_allowed():
             return
-        if self._transition is not None or self._foreign_rejection:
+        ordinary_replacement = self._transition is not None and self._ordinary_foreground()
+        if self._foreign_rejection or self._transition is not None and not ordinary_replacement:
             return
-        if self._suppress_save and self._prepared_identity != self._identity:
+        if self._suppress_save and self._prepared_identity != self._identity and not ordinary_replacement:
             return
         export = self.coordinator.get_capability("context.checkpoint.export")
         if export is None or not self._identity or not all(self._identity.values()):
@@ -348,8 +349,22 @@ class ContextContinuity:
             self._check_writer()
         record = export(self._identity)
         if record is not None:
+            if ordinary_replacement:
+                # Ordinary Context owns this new result, not the inactive
+                # foreign checkpoint or a historical recovery's paid work.
+                classify = self.coordinator.get_capability("context.checkpoint.transition")
+                if (self.current_identity() != self._identity or record.get("identity") != self._identity
+                        or record.get("progress") or not record.get("summary")
+                        or not callable(classify) or classify(record, self._identity).get("status") != "compatible"):
+                    return False
+                self._check_transition_file({"sourceCheckpointDigest": digest(self._accepted_record)})
             self.portable.stamp(record)
             self._write_record(record, writer)
+            if ordinary_replacement:
+                self._transition = None
+
+    def _ordinary_foreground(self):
+        return getattr(self.coordinator.get("context"), "requires_measured_foreground", False) is True
 
     def _write_record(self, record, writer):
         text = json.dumps(record, ensure_ascii=False)
@@ -1096,6 +1111,17 @@ class ContextContinuity:
             if exc.code != "recovery_journal_unavailable":
                 raise
             return None  # Ordinary fitting uses canonical history, never this journal.
+        if self._ordinary_foreground():
+            foreground = self.coordinator.get_capability("web.context_transition.foreground")
+            request = _sync(foreground) if callable(foreground) else None
+            explicit = (record and record.get("kind") != "model-transition" and record["state"] == "pending"
+                        or isinstance(request, dict) and request.get("recoveryAllowance"))
+            if not explicit:
+                # The existing Context selector owns ordinary model changes.
+                # Do not turn a Send into reconstruction of the entire archive
+                # or rearm historical work. Explicit recovery still uses this
+                # journal; uncertain candidates remain excluded from restore.
+                return None
         if record and "uncountedVersion" in record:
             await self.refresh_identity()
             if (self._accepted_record or record.get("sourceCheckpoint") or {}).get("identity") == self._identity:
