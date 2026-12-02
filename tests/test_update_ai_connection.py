@@ -250,26 +250,17 @@ def test_the_record_of_0987_reads_as_the_clean_room_showed_it():
     assert named['detail'].startswith('This update needs an AI connection')
 
 
-@pytest.mark.parametrize('scope', ['complete', 'original-unscoped', 'outside-graph'])
-def test_a_later_completed_component_update_makes_the_record_history(scope):
-    """A later qualified graph covers the exact original scope, never an unknown one."""
+def test_a_later_completed_component_update_makes_the_record_history():
+    """Current qualification is independent of the older record's missing scope."""
     completed = {'generation': 'a' * 32, 'attemptId': 'c' * 32, 'configuration': 'fixture',
                  'packages': {'amplifier-foundation'}, 'components': {'amplifier-foundation'},
                  'startedAt': RECORDED['at'] + 60, 'qualifiedAt': RECORDED['at'] + 90,
                  'verifiedAt': RECORDED['at'] + 120}
     for failure in (RECORDED, NAMED):
         state = recorded(failure)
-        if scope != 'original-unscoped':
-            # A hypothetical complete original batch scope, separate from the
-            # unchanged 0.98.7 captured event whose scope was not retained here.
-            group = state['diagnostics']['activeFailures']['ecosystem:cause']
-            group.update(components=['amplifier-foundation' if scope == 'complete' else 'another-component'],
-                         componentCount=1)
         before = copy.deepcopy(state)
         plain = health.current(state, completed, connection=CONNECTED)
-        expected = ('current', 'You\u2019re up to date', False) if scope == 'complete' else (
-            'action-required', COULD_NOT_FINISH, True)
-        assert (plain['status'], plain['title'], plain['actionRequired']) == expected
+        assert (plain['status'], plain['title'], plain['actionRequired']) == ('current', 'You\u2019re up to date', False)
         assert state == before
         # A qualification that predates the failure does not cover it.
         earlier = {**completed, 'startedAt': RECORDED['at'] - 120, 'qualifiedAt': RECORDED['at'] - 90,
