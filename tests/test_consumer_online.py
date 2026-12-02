@@ -1,4 +1,8 @@
 from unittest.mock import AsyncMock
+import os
+from pathlib import Path
+import shutil
+from types import SimpleNamespace
 
 import pytest
 
@@ -6,6 +10,58 @@ from amplifier_web import consumer_online, consumer_online_setup
 from amplifier_web import consumer_setup_operations as operations
 from test_consumer_setup_operations import selected  # noqa: F401
 from test_consumer_installation import delivery  # noqa: F401
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX temporary-directory aliases")
+@pytest.mark.parametrize("saved_channel", ["recommended", "preview"])
+def test_online_setup_composes_under_an_aliased_system_temp(monkeypatch, tmp_path, saved_channel):
+    from test_consumer_composition import selected as package
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    app, runtime, manifest, recipe, _, _ = package(inputs, target="darwin-aarch64")
+    physical = tmp_path.resolve() / "private-tmp"
+    physical.mkdir()
+    alias = tmp_path / "tmp"
+    alias.symlink_to(physical, target_is_directory=True)
+    # The composition boundary must still reject a caller-supplied linked parent.
+    with pytest.raises(ValueError, match="Composition parent cannot contain links"):
+        consumer_online.compose(app, runtime, manifest, alias / "unsafe", recipe=recipe)
+
+    monkeypatch.setattr(consumer_online.tempfile, "tempdir", str(alias))
+    monkeypatch.setattr(consumer_online.channels, "resolve", lambda channel: {
+        "channel": channel, "recipe": recipe, "artifact": recipe["application"]})
+
+    def download(_, folder):
+        folder.mkdir()
+        for original, name in ((app, "application.zip"), (runtime, "runtime.zip"),
+                               (manifest, "manifest.json")):
+            shutil.copyfile(original, folder / name)
+        return folder
+
+    monkeypatch.setattr(consumer_online.channels, "download", download)
+    calls = []
+
+    def backend(python, request, request_path):
+        # Real composition has completed before discovery or installation is called.
+        assert Path(python).is_file()
+        assert Path(python).resolve() == Path(python)
+        assert Path(python).is_relative_to(physical)
+        calls.append(request)
+        if request["action"] == "discover":
+            return {"schemaVersion": 1, "ok": True, "kind": "consumer", "status": "ready",
+                    "channel": saved_channel}
+        return {"schemaVersion": 1, "ok": True, "status": "installed"}
+
+    monkeypatch.setattr(consumer_online, "_backend", backend)
+    destination = str(tmp_path / "existing-installation")
+    result = consumer_online.install(SimpleNamespace(channel=None, destination=destination,
+        yes=True, json=True, repair=True, adopt_existing=False, make_shared_private=False,
+        no_start=False, no_open=True))
+    assert result["status"] == "installed" and result["channel"] == saved_channel
+    assert [call["action"] for call in calls] == ["discover", "install"]
+    assert all(call["destination"] == destination for call in calls)
+    assert alias.is_symlink() and list(physical.iterdir()) == []
 
 
 async def test_reopening_unknown_setup_never_activates(monkeypatch):
