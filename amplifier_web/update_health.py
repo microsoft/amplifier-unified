@@ -808,30 +808,12 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                     and set(requested) <= set(installed)
                     and 0 < row.get('at', 0) < refusal.get('at', 0) <= manual.get('verifiedAt', 0)):
                 return True
-        # Current component coverage comes from the selected graph's original
-        # qualification, not the length of the diagnostic display history or
-        # the phase name of an older attempt. Activation uncertainty remains a
-        # separate limit of this proof; this never completes an old attempt.
-        package = row.get('package') or row.get('probe', {}).get('package')
+        # The selected graph's qualification, not an older attempt's scope or
+        # display format, establishes what is installed now. Current graph,
+        # configuration and activation limits are checked independently. This
+        # keeps pre-qualification failures in history without completing them.
         if row.get('kind') == 'ecosystem':
-            if not 0 < row.get('at', 0) < evidence.get('qualifiedAt', 0):
-                return False
-            component = row.get('component')
-            if package or component:
-                return ((not package or package in evidence.get('packages', ()))
-                        and (not component or component in evidence.get('components', ())))
-            # A generic error keeps its complete scope on the exact original
-            # group. A truncated list or a similar occurrence proves nothing.
-            groups = [group for group in diagnostics.get('activeFailures', {}).values()
-                      if group.get('kind') == 'ecosystem' and group.get('latest') == row]
-            if len(groups) != 1:
-                return False
-            names, count = groups[0].get('components'), groups[0].get('componentCount')
-            return (isinstance(names, list) and bool(names) and type(count) is int
-                    and all(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', name)
-                            for name in names)
-                    and count == len(names) == len(set(names))
-                    and set(names) <= evidence.get('components', set()))
+            return 0 < row.get('at', 0) < evidence.get('qualifiedAt', 0)
         if row.get('kind') == 'application' and application_completed:
             from .update_diagnostics import sanitized_application_extras
             requested = sanitized_application_extras(row.get('applicationExtras'))

@@ -863,16 +863,16 @@ Each application update has an attempt ID and separate receipts for candidate in
 The update owner publishes one derived `currentStatus` from its current operation,
 desired sources and verified active generation. Earlier diagnostic failures are
 history, not an independent health registry. A component failure predating the
-selected graph's original qualification stays in history when that graph covers
-its scope: the named package/component, or the complete component list of its
-exact original diagnostic group. This is one rule for all phases, whether the
-short completed-batch display still holds the activation or has aged it out.
-Current health requires the recorded/actual graph, lock, configuration and exact
-activation evidence; old requested URL labels and update-tier batch counts are
-not another dependency. This does not rewrite or resolve the historical attempt.
-A missing package, changed configuration/source, newer failure, unknown failure
-scope, incomplete desired check, partial or uncertain activation remains a current
-limitation.
+selected graph's original qualification stays in history. Its old package names,
+requested component list or missing display scope do not define what the current
+installation needs. Current health comes from the current desired check and the
+selected recorded/actual graph, lock, configuration and exact activation evidence.
+This is one rule for all phases, whether the short completed-batch display still
+holds the activation or has aged it out. It does not rewrite or resolve the old
+attempt. A recorded package missing or changed in the actual installation, a
+configuration/source mismatch, a newer failure, an incomplete desired check or
+partial or uncertain activation remains a current limitation; an older record
+alone cannot establish a present missing component.
 A package that the generation's record does not name does not end the health
 proof: a connection check can add one. A recorded package that is missing or
 changed ends it. A preparation still compares the installed packages with the
@@ -916,9 +916,8 @@ or reconstructing an original receipt. A selection change releases that retentio
 If neither overview nor bounded journals retain valid original completion,
 a matching selected graph is reported with activation verification unavailable,
 not falsely healthy or a request to reinstall. Older covered failures stay in
-history even with that neutral limitation. Newer failures, current activation
-errors and unrelated or unknown scope remain actionable. Settings revalidation
-uses a neutral pending state.
+history even with that neutral limitation. Newer failures and current activation
+errors remain actionable. Settings revalidation uses a neutral pending state.
 When a verified application restart is newer than unresolved component attention,
 the headline names the successful application update and the earlier component
 issue separately, including the attempt's UTC date. Attention and source/retry

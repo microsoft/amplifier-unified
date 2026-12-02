@@ -403,10 +403,7 @@ def test_a_selected_generation_is_never_verified_by_setups_record(setup_record):
 @pytest.mark.parametrize('scope', [{'package': 'amplifier-core'}, {'component': 'amplifier-core'}, {}])
 def test_setups_record_does_not_supersede_a_recorded_failure(setup_record, scope):
     failure = {'kind': 'ecosystem', 'status': 'failed', 'at': 5, 'phase': 'ecosystem-validation', **scope}
-    # The original group supplies the generic event's complete scope. Even
-    # knowing that scope cannot turn setup's package inventory into qualification.
-    group = {'kind': 'ecosystem', 'latest': failure, 'components': ['amplifier-core'], 'componentCount': 1}
-    state = {**CHECKED, 'diagnostics': {'activeFailures': {'one': group}}}
+    state = {**CHECKED, 'diagnostics': {'activeFailures': {'one': {'latest': failure}}}}
     status = reported(setup_record, state)
     assert status['actionRequired'] is True and status['status'] != 'current'
     assert status['title'] == 'Update could not finish'

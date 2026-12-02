@@ -460,7 +460,7 @@ def test_retained_activation_keeps_covered_older_failures_in_history(tmp_path, m
         assert proof['qualifiedAt'] == qualified_at
         assert 'startedAt' not in proof, 'Qualification never fabricates the missing batch start'
     value = health.current(state, proof)
-    if case in {'older', 'activation'}:
+    if case in {'older', 'activation', 'unknown-scope', 'outside-graph'}:
         assert value['status'] == 'current' and not value['actionRequired']
         assert 'selectedFailure' not in value
     else:
@@ -471,13 +471,11 @@ def test_retained_activation_keeps_covered_older_failures_in_history(tmp_path, m
 
 @pytest.mark.parametrize('retained_summary', [False, True])
 @pytest.mark.parametrize('case', [
-    'complete', 'multiple', 'truncated', 'empty', 'duplicates', 'invalid-name',
-    'not-a-list', 'missing-count', 'boolean-count', 'wrong-kind', 'missing-group',
-    'different-occurrence', 'outside-graph', 'at-qualification', 'newer',
-    'activation', 'changed-graph', 'configuration', 'current-error',
-    'pending-release', 'unknown-preparation',
+    'empty-scope', 'previous-scope', 'named-removed-component', 'truncated-scope',
+    'missing-completion', 'at-qualification', 'newer', 'changed-graph',
+    'configuration', 'current-error', 'pending-release', 'unknown-preparation',
 ])
-def test_original_group_scope_survives_selected_activation_summary_rollover(
+def test_current_qualification_does_not_depend_on_historical_failure_scope(
         tmp_path, monkeypatch, case, retained_summary):
     manager, stage, _, source = mounted_fixture(tmp_path, monkeypatch)
     diagnostics = manager.diagnostics
@@ -486,39 +484,26 @@ def test_original_group_scope_survives_selected_activation_summary_rollover(
     qualified_at = json.loads((stage / 'validated.json').read_text())['createdAt']
     diagnostics.state['activeFailures'] = {}
     diagnostics.state.pop('lastFailure', None)
-    names = ['amplifier-foundation']
-    if case == 'multiple':
-        names = sorted({row['name'] for row in source['runtime-installed.json']})[:2]
+    # Spark2 retained an empty list. Alienware retained a complete list of
+    # bundles that the person no longer requests. Neither defines today's graph.
+    names = ['removed-bundle', 'another-removed-bundle'] if case == 'previous-scope' else []
     with monkeypatch.context() as clock:
         clock.setattr('amplifier_web.update_diagnostics.time.time', lambda: qualified_at - 1)
         diagnostics.begin('ecosystem', 'c' * 32, tier='included', components=names)
-        failure = diagnostics.record('ecosystem-source-preflight', 'failed', errorType='ValueError')
+        failure = diagnostics.record('ecosystem-compatibility', 'failed', errorType='ValueError')
     group = next(iter(diagnostics.state['activeFailures'].values()))
-    assert group['latest'] == failure and group['components'] == names
-    assert not failure.get('package') and not failure.get('component')
-    diagnostics.state['completedBatches'] = [copy.deepcopy(selected)]
+    diagnostics.state['completedBatches'] = [copy.deepcopy(selected)] if retained_summary else []
     write_journal(diagnostics.path, original)
-    if not retained_summary:
-        for index in range(8):
-            diagnostics.begin('application', f'{index + 1:040x}', application_extras=[])
-            diagnostics.record('restart-ack', 'succeeded')
-        assert all(row.get('revision') != state['release'] for row in diagnostics.state['completedBatches'])
     state.update(phase='checked', error=None, available=0, items=[],
                  application={'status': 'current'}, sequence={'stage': 'complete', 'install': False})
-    if case == 'truncated':group['componentCount'] += 1
-    elif case == 'empty':group.update(components=[], componentCount=0)
-    elif case == 'duplicates':group.update(components=names * 2, componentCount=2)
-    elif case == 'invalid-name':group['components'] = [None]
-    elif case == 'not-a-list':group['components'] = names[0]
-    elif case == 'missing-count':group.pop('componentCount')
-    elif case == 'boolean-count':group['componentCount'] = True
-    elif case == 'wrong-kind':group['kind'] = 'application'
-    elif case == 'missing-group':diagnostics.state['activeFailures'] = {}
-    elif case == 'different-occurrence':group['latest'] = {**failure, 'id': 'e' * 32}
-    elif case == 'outside-graph':group['components'] = ['amplifier-unrecorded']
+    if case == 'named-removed-component':failure['package'] = 'removed-package'
+    elif case == 'truncated-scope':group.update(components=['amplifier-foundation'], componentCount=30)
+    elif case == 'missing-completion':
+        diagnostics.state['completedBatches'] = []
+        diagnostics.state['events'] = []
+        diagnostics.path.unlink()
     elif case == 'at-qualification':failure['at'] = qualified_at
     elif case == 'newer':failure['at'] = qualified_at + 1
-    elif case == 'activation':failure['phase'] = 'ecosystem-activation'
     elif case == 'changed-graph':source['runtime-installed.json'][0]['version'] = 'changed'
     elif case == 'configuration':
         monkeypatch.setattr('amplifier_web.runtime_profiles.configuration_key', lambda *args: 'f' * 64)
@@ -527,18 +512,20 @@ def test_original_group_scope_survives_selected_activation_summary_rollover(
     elif case == 'unknown-preparation':
         diagnostics.state['componentPreparation'] = {'kind': 'ecosystem', 'retry': {'mode': 'inspect'}}
     before = copy.deepcopy(diagnostics.state)
-    journal = diagnostics.path.read_bytes()
+    journal = diagnostics.path.read_bytes() if diagnostics.path.exists() else None
     proof = health.active_evidence(manager)
-    if not retained_summary:
-        assert 'startedAt' not in proof, 'A retained scope never invents an activation batch start'
     result = health.current(state, proof)
-    if case in {'complete', 'multiple', 'activation'}:
+    if case in {'empty-scope', 'previous-scope', 'named-removed-component', 'truncated-scope'}:
         assert result['status'] == 'current' and not result['actionRequired']
+        assert 'selectedFailure' not in result
+    elif case == 'missing-completion':
+        assert result['status'] == 'unchecked' and not result['actionRequired']
+        assert result['proofLimitation'] == {'activationUnknown': True}
         assert 'selectedFailure' not in result
     else:
         assert result['status'] != 'current'
     assert diagnostics.state == before
-    assert diagnostics.path.read_bytes() == journal
+    assert (diagnostics.path.read_bytes() if diagnostics.path.exists() else None) == journal
 
 
 @pytest.mark.parametrize('change', ['installed-graph', 'lock', 'configuration', 'pointer-race'])

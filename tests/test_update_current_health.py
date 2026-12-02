@@ -34,7 +34,7 @@ def captured():
 
 
 def acknowledged_app_with_old_component_history():
-    """Sanitized 0.100.2 shape: app receipts outlive component activation history."""
+    """App restart after newer component failures; selected activation history is absent."""
     app_attempt, revision = '5' * 32, '2' * 40
     phases = ['ecosystem-source-policy', 'ecosystem-source-preflight', 'ecosystem-prepare',
               'ecosystem-runtime-lock', 'ecosystem-validation', 'ecosystem-source-preflight']
@@ -43,6 +43,7 @@ def acknowledged_app_with_old_component_history():
     rows = [{'id': f'{i + 10:032x}', 'attemptId': f'{i + 20:032x}', 'kind': 'ecosystem',
              'status': 'failed', 'phase': phase, 'at': 1794230000 + i * 1000,
              **({'package': packages[i]} if packages[i] else {})} for i, phase in enumerate(phases)]
+    rows[3]['at'] = 1794483000  # After component qualification, before the app restart.
     state = {'phase': 'checked', 'error': None, 'available': 0, 'items': [],
              'sequence': {'stage': 'complete', 'install': False},
              'application': {'status': 'current', 'current': '0.100.2', 'runningRevision': revision},
@@ -330,7 +331,7 @@ def test_captured060_current_graph_removes_old_health_cards_not_history(tmp_path
 def test_current_unknown_or_new_problem_is_not_hidden_by_old_success(tmp_path,monkeypatch,case):
     m,stage,project,source=mounted_fixture(tmp_path,monkeypatch);u=m.service.state['updates']
     if case=='newer':next(iter(u['diagnostics']['activeFailures'].values()))['latest']['at']=10**11
-    elif case=='missing-package':source['runtime-installed.json'][:]=[{'name':'other','version':'1'}];(stage/'runtime-installed.json').write_text(json.dumps(source['runtime-installed.json']))
+    elif case=='missing-package':source['runtime-installed.json'].pop()  # The recorded package is actually absent.
     elif case=='unrelated-domain':next(iter(u['diagnostics']['activeFailures'].values()))['latest']['kind']='application'
     elif case=='unknown-activation':u['diagnostics']['completedBatches']=[]
     elif case=='config':(stage/'profiles-qualified.json').write_text(json.dumps({'profiles':['work'],'configuration':'different'}))
@@ -697,7 +698,7 @@ def test_history_retention_is_not_activation_authority(tmp_path,monkeypatch,case
     value=health.current(u,evidence)
     if case=='legacy-event':
         assert value['status']=='current'
-    elif case in {'evicted','legacy-missing','activation-failure'}:
+    elif case in {'evicted','legacy-missing','activation-failure','outside-graph'}:
         assert value['status']=='unchecked' and not value['actionRequired']
         assert 'activation receipt' in value['detail']
         assert evidence['activationUnknown']
@@ -762,8 +763,8 @@ async def test_changed_configuration_does_not_resurrect_a_covered_source_conflic
     await health.refresh(m)
     health.publish(m)
     status = u['currentStatus']
-    if case == 'changed':
-        # The covered conflict stays history, and settings with another key are no alarm.
+    if case in {'changed', 'outside-graph'}:
+        # The older conflict stays history, and settings with another key are no alarm.
         assert (status['status'], status['title'], status['detail']) == NEW_CHECK
         assert status['component'] is None
         assert not status['actionRequired'] and status['action'] == 'check'
@@ -1471,11 +1472,8 @@ ADDED_PACKAGE = {'name': 'amplifier-module-provider-ollama', 'version': '1.0.0'}
 
 
 def command_failures(updates):
-    """A command failure without a package on the event; its original group holds the scope."""
+    """A generic old command failure does not dictate the current desired graph."""
     for group in updates['diagnostics']['activeFailures'].values():
-        # This fixture turns the captured Foundation refusal into a generic
-        # command failure. Preserve that scope on its original group.
-        group.update(components=[group['latest']['package']], componentCount=1)
         for key in ('reason', 'package'):
             group['latest'].pop(key, None)
         group['latest'].update(phase='ecosystem-runtime-lock', errorType='CommandFailure')
