@@ -334,6 +334,43 @@ def test_old_run_stop_in_launch_gap_normally_stops_exact_successor(transaction, 
     assert stopped == [(t.spec, {"timeout": 30, "expected": current})]
 
 
+@pytest.mark.parametrize("mode", ["slow-preparation", "preparation-timeout", "late-listening", "ready-timeout", "phase-regression", "legacy"])
+def test_packaged_startup_budget_ends_before_separate_readiness_budget(transaction, monkeypatch, mode):
+    import asyncio
+    t = transaction
+    record = {**t.restart["run"], "phase": "starting"}
+    state = {"now": 0, "exited": False, "phase": "starting", "status": "prepared"}
+    actual = {**record, "exited": lambda: state["exited"]}
+    monkeypatch.setattr(runtime, "read", lambda spec, name=runtime.RECEIPT:
+                        {**record, "phase": state["phase"]} if name == runtime.RECEIPT else None)
+    monkeypatch.setattr(recovery, "read", lambda spec: {"restart": t.restart, "status": state["status"]})
+    monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=lambda: state["now"]))
+    changes = iter([(223, "starting"), (479, "starting"), (481, "starting")] if mode == "preparation-timeout" else
+                   [(223, "starting"), (481, "listening")] if mode == "late-listening" else
+                   [(89, "listening"), (91, "listening")] if mode == "legacy" else
+                   [(223, "starting"), (479, "listening"), (569.1, "listening")] if mode == "ready-timeout" else
+                   [(223, "starting"), (479, "listening"), (480, "starting")] if mode == "phase-regression" else
+                   [(223, "starting"), (479, "listening"), (568, "listening")])
+    async def advance(_):
+        state["now"], state["phase"] = next(changes)
+        if mode == "slow-preparation" and state["now"] == 568:
+            state["status"] = "acknowledged"
+    monkeypatch.setattr(service.asyncio, "sleep", advance)
+    stopped = []
+    def stop(spec, **kwargs):
+        stopped.append(kwargs)
+        state["exited"] = True
+    monkeypatch.setattr(runtime, "request_stop", stop)
+    call = service._wait_updated_host(t.spec, SimpleNamespace(done=lambda: False), actual, t.restart,
+                                      packaged=mode != "legacy")
+    if mode == "phase-regression":
+        with pytest.raises(service.WindowsServiceError, match="phase"):
+            asyncio.run(call)
+    else:
+        assert asyncio.run(call) is (mode != "slow-preparation")
+    assert len(stopped) == int(mode in {"preparation-timeout", "late-listening", "ready-timeout", "legacy"})
+
+
 @pytest.mark.parametrize("owner_stop", [False, True])
 def test_readiness_timeout_real_signal_composes_with_supervisor_recovery(transaction, monkeypatch, owner_stop):
     import asyncio

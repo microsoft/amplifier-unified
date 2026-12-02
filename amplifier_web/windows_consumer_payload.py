@@ -195,13 +195,12 @@ def bootstrap_python(bootstrap, home):
     return bootstrap / "Scripts/python.exe"
 
 
-def apply_environment(home, target):
-    """Rebuild the actual host's packaged selection from its private owner."""
+def apply_environment(home, verified_runtime):
+    """Use this launch's verified selection, or verify its installed baseline."""
     import os
     selected = {}
-    if target is not None:
-        from .application_generations import environment
-        selected = environment(target)
+    if verified_runtime is not None:
+        selected = verified_runtime.environment()
     elif Path(sys.prefix) == prefix(Path(sys.prefix).parent.parent):
         value = record(home)
         selected = runtime(Path(value["root"])).environment()

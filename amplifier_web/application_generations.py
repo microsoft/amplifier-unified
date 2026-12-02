@@ -16,6 +16,8 @@ import stat
 import sys
 from pathlib import Path
 
+CONSUMER_PREPARATION_SECONDS = 480
+
 
 def directory(home, revision, generation):
     if not re.fullmatch("[a-f0-9]{40}", revision) or not re.fullmatch(
@@ -393,7 +395,7 @@ def verify_candidate(target):
         if (Path(target["prefix"]) != runtime.folder / "python"
                 or target["componentDigest"] != validated["componentDigest"]):
             raise ValueError("Consumer launch target differs from its qualified receipt")
-        return
+        return runtime
     artifact = validated.get('artifact')
     prefix = Path(target['prefix'])
     if artifact is not None and bootstrap_identity(prefix) != validated.get('installation'):
@@ -436,7 +438,7 @@ else:
     # A consumer bootstrap verifies the complete payload before its 30s graph
     # probe. A managed Windows inventory of 20,509 files took 223s; allow twice
     # that observed scan plus the graph and startup, without assuming faster IO.
-    timeout = 480 if consumer else 40
+    timeout = CONSUMER_PREPARATION_SECONDS if consumer else 40
     output = await process(str(launcher), *(['-B'] if consumer else []), '-I', '-c', script, str(prefix),
         str(folder), validated['componentDigest'], str(home or ''),
         validated.get('revision', ''), validated.get('generation', ''), timeout=timeout)

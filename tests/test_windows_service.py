@@ -956,6 +956,8 @@ def test_action_enters_existing_cli_in_same_process_with_exact_environment(backe
             assert value == spec()
         def phase(self, phase):
             calls.append(("phase", phase))
+        def stop_requested(self):
+            return False
     monkeypatch.setattr(windows_task_runtime, "Runner", Runner)
     @contextmanager
     def private_log(spec):
@@ -1267,12 +1269,17 @@ def test_supervisor_identity_failure_cannot_restart_or_restore(monkeypatch, fail
 
 
 @pytest.mark.parametrize("mode", ["normal", "pre-identity-exit", "foreign-member", "reused-pid",
-                                 "guard-error", "tree-not-empty", "io-not-finalized", "lost-output"])
+                                 "guard-error", "tree-not-empty", "io-not-finalized", "lost-output",
+                                 "pre-identity-timeout", "pre-identity-timeout-tree-not-empty",
+                                 "pre-identity-timeout-io-not-finalized", "pre-identity-timeout-monitor-error",
+                                 "pre-identity-timeout-late-identity", "pre-identity-timeout-unknown-guard"])
 def test_owned_launch_never_infers_settlement_from_redirector_exit(monkeypatch, mode):
     import asyncio
     from amplifier_web import windows_jobs, windows_task_runtime as runtime
     value = spec(supervised=True)
     events, state = [], {"reads": 0, "exited": False}
+    timed = mode.startswith("pre-identity-timeout")
+    closed = asyncio.Event()
     record = {"schema": 1, "registration": value.registration_id, "run": "b" * 32,
               "pid": 123, "created": "134000000000000001",
               "image": r"C:\Python\pythonw.exe", "phase": "starting"}
@@ -1280,8 +1287,8 @@ def test_owned_launch_never_infers_settlement_from_redirector_exit(monkeypatch, 
         async def read(self, size):
             return b""
     class Owner:
-        tree_empty = mode != "tree-not-empty"
-        io_finalized = mode != "io-not-finalized"
+        tree_empty = not mode.endswith("tree-not-empty")
+        io_finalized = not mode.endswith("io-not-finalized")
         stdout = stderr = Stream()
         stdin = SimpleNamespace(close=lambda: events.append("stdin-close"))
         @classmethod
@@ -1298,29 +1305,43 @@ def test_owned_launch_never_infers_settlement_from_redirector_exit(monkeypatch, 
                 raise OSError("not in the exact owned job")
             events.append("member")
         async def wait(self):
+            if timed:
+                await closed.wait()
+                if mode.endswith("monitor-error"):
+                    raise RuntimeError("guard status was not confirmed")
             state["exited"] = True
-            return SimpleNamespace(guard_returncode=1 if mode == "guard-error" else 0,
-                payload_returncode=1 if mode == "pre-identity-exit" else 0,
-                active_processes=0, output_discarded=mode == "lost-output")
+            return SimpleNamespace(guard_returncode=None if mode.endswith("unknown-guard") else 1 if timed or mode == "guard-error" else 0,
+                payload_returncode=None if timed else 1 if mode == "pre-identity-exit" else 0,
+                active_processes=0, output_discarded=timed or mode == "lost-output")
         async def close(self):
-            events.append("closed")
+            if not closed.is_set():
+                events.append("closed")
+                closed.set()
     monkeypatch.setattr(windows_jobs, "WindowsOwnedProcess", Owner)
     def read(spec):
         state["reads"] += 1
-        return None if state["reads"] == 1 or mode == "pre-identity-exit" else record
+        if mode.endswith("late-identity") and closed.is_set():
+            return record
+        return None if state["reads"] == 1 or mode == "pre-identity-exit" or timed else record
     monkeypatch.setattr(runtime, "read", read)
+    if timed:
+        ticks = iter([0, 61])
+        monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    failures = []
+    monkeypatch.setattr(runtime, "record_failure", lambda spec, error, source: failures.append(str(error)))
     @contextmanager
     def process(pid):
         yield {**record, "created": "2" if mode == "reused-pid" else record["created"],
                "exited": lambda: state["exited"]}
     monkeypatch.setattr(runtime, "process", process)
-    if mode not in {"normal", "pre-identity-exit"}:
-        with pytest.raises((OSError, service.WindowsServiceError)):
+    if mode not in {"normal", "pre-identity-exit", "pre-identity-timeout"}:
+        with pytest.raises((OSError, RuntimeError)):
             asyncio.run(service._launch_owned_host(value, value.python, None))
     else:
         observed, code, failed = asyncio.run(service._launch_owned_host(value, value.python, None))
-        assert (observed, code, failed) == ((None, 1, True) if mode == "pre-identity-exit"
+        assert (observed, code, failed) == ((None, 1, True) if mode in {"pre-identity-exit", "pre-identity-timeout"}
                                             else (record, 0, False))
+        assert bool(failures) is timed
     assert events.count("launch") == events.count("closed") == 1
 
 
@@ -1347,6 +1368,31 @@ def test_native_owned_background_failure_before_any_runtime_receipt(tmp_path):
     assert (home / "config/services/task-launcher-output.log").is_file()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows owned-job termination and finalized startup pipes")
+def test_native_identity_timeout_settles_exact_owned_launch(tmp_path, monkeypatch):
+    import asyncio
+    from amplifier_web import windows_jobs, windows_task_runtime as runtime
+    value = spec(python=sys._base_executable, data_dir=str(tmp_path / "data"),
+                 workspace=str(tmp_path), supervised=True)
+    original = windows_jobs.WindowsOwnedProcess.start
+    owners, failures = [], []
+    async def start(argv, **kwargs):
+        # A real contained process that never publishes task identity. Only
+        # its program and the deadline clock are controlled by this test.
+        owner = await original([argv[0], "-I", "-c", "import time; time.sleep(600)"], **kwargs)
+        owners.append(owner)
+        return owner
+    monkeypatch.setattr(windows_jobs.WindowsOwnedProcess, "start", staticmethod(start))
+    monkeypatch.setattr(runtime, "read", lambda spec: None)
+    monkeypatch.setattr(runtime, "record_failure", lambda spec, error, source: failures.append(str(error)))
+    ticks = iter([0, 61])
+    monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    assert asyncio.run(service._launch_owned_host(value, value.python, None)) == (None, 1, True)
+    assert len(owners) == 1 and owners[0].tree_empty and owners[0].io_finalized
+    assert owners[0].state == "closed"
+    assert len(failures) == 1 and "did not publish" in failures[0]
+
+
 def test_host_does_not_start_attached_to_a_console_without_protection(monkeypatch):
     from amplifier_web import windows_hidden_console, windows_task_runtime
     saved = []
@@ -1365,6 +1411,38 @@ def test_host_does_not_start_attached_to_a_console_without_protection(monkeypatc
         service._host(spec(supervised=True))
     # The reason is saved for the owner's status command.
     assert saved == [(spec(supervised=True), "attached, not protected, not released", "host")]
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_host_publishes_starting_before_slow_selection_and_honors_stop(monkeypatch, stop):
+    import io
+    from amplifier_web import windows_hidden_console, windows_task_runtime, windows_consumer_payload, host_dependencies, cli
+    value = spec(supervised=True)
+    events = []
+    state = {"stop": False}
+    class Runner:
+        exit_code = 0
+        def __init__(self, spec): events.append("starting")
+        def phase(self, phase): events.append(phase)
+        def stop_requested(self): return state["stop"]
+    monkeypatch.setattr(windows_hidden_console, "ensure_hidden_console", lambda: {"status": "hidden"})
+    monkeypatch.setattr(service, "_read", lambda home: ({"state": 4}, value))
+    monkeypatch.setattr(windows_task_runtime, "Runner", Runner)
+    monkeypatch.setattr(windows_task_runtime, "PrivateLog", lambda spec: io.StringIO())
+    def select(spec):
+        assert events == ["starting"], "native identity must precede the payload inventory"
+        events.append("verified")
+        state["stop"] = stop
+        return sys.executable, None, None
+    monkeypatch.setattr(service, "_launch_selection", select)
+    monkeypatch.setattr(windows_consumer_payload, "apply_environment", lambda *a: events.append("environment"))
+    monkeypatch.setattr(host_dependencies, "prepare_environment", lambda: events.append("dependencies"))
+    monkeypatch.setattr(cli, "_parse", lambda: None)
+    monkeypatch.setattr(cli, "_serve", lambda *a, **kw: events.append("serve"))
+    monkeypatch.setattr(sys, "argv", [])
+    assert service._serve_host(value) == 0
+    assert events[0:2] == ["starting", "verified"] and events[-1] == "stopped"
+    assert ("serve" in events) is (not stop)
 
 
 @pytest.mark.parametrize("ending,recorded", [

@@ -834,20 +834,25 @@ def _run(encoded: str) -> None:
 
 
 def _launch_python(spec):
+    python, target, _runtime = _launch_selection(spec)
+    return python, target
+
+
+def _launch_selection(spec):
     """Select only this installation's canonical verified app generation."""
     from .application_generations import active, bootstrap_identity, verify_candidate, executable
     from .windows_consumer_payload import bootstrap as task_bootstrap
     bootstrap = task_bootstrap(spec.python, spec.data_dir)
     target = active(spec.data_dir)
     if target is None:
-        return spec.python, None
+        return spec.python, None, None
     if target.get("bootstrap") != bootstrap_identity(bootstrap):
         raise WindowsServiceError("The application generation belongs to another installation.")
-    verify_candidate(target)
-    python = executable(target).with_name("pythonw.exe")
+    runtime = verify_candidate(target)
+    python = (runtime.python if runtime is not None else executable(target)).with_name("pythonw.exe")
     if not python.is_file():
         raise WindowsServiceError("The qualified windowless application entry is missing.")
-    return str(python), target
+    return str(python), target, runtime
 
 
 def _supervise(spec):
@@ -899,7 +904,8 @@ async def _supervise_owned(spec):
         if stopped():
             return 0
         record, code, failed_start = await _launch_owned_host(
-            spec, python, restart, stop_runs=stop_runs)
+            spec, python, restart, stop_runs=stop_runs,
+            packaged=bool(target and target.get("consumerBundle")))
         if code != RESTART_EXIT:
             if failed_start and requested is not None:
                 if record:
@@ -928,7 +934,7 @@ async def _supervise_owned(spec):
             raise WindowsServiceError("The host requested its unchanged application generation.")
 
 
-async def _launch_owned_host(spec, python, restart, *, stop_runs=()):
+async def _launch_owned_host(spec, python, restart, *, stop_runs=(), packaged=False):
     """Reuse the canonical launch guard, including pre-identity tree settlement."""
     from .windows_jobs import WindowsOwnedProcess
     from . import windows_task_runtime as runtime
@@ -950,6 +956,7 @@ async def _launch_owned_host(spec, python, restart, *, stop_runs=()):
     finished = asyncio.create_task(owner.wait())
     record = None
     failed = False
+    identity_timeout = False
     try:
         deadline = time.monotonic() + 60
         while True:
@@ -966,7 +973,12 @@ async def _launch_owned_host(spec, python, restart, *, stop_runs=()):
                 failed = True
                 break
             if time.monotonic() >= deadline:
-                raise WindowsServiceError("The background host did not publish its new identity.")
+                # The same owner that contains this launch closes its exact
+                # tree. A confirmed forced close is a failed start, not an
+                # unknown launch and not a successful payload exit.
+                identity_timeout = failed = True
+                await owner.close()
+                break
             await asyncio.sleep(0.1)
         if record is not None:
             with runtime.process(record["pid"]) as actual:
@@ -975,15 +987,25 @@ async def _launch_owned_host(spec, python, restart, *, stop_runs=()):
                 if any(runtime.stop_requested(spec, run) for run in stop_runs):
                     await asyncio.to_thread(runtime.request_stop, spec, timeout=30, expected=record)
                 elif restart is not None:
-                    failed = await _wait_updated_host(spec, finished, actual, restart)
+                    failed = await _wait_updated_host(spec, finished, actual, restart,
+                                                      packaged=packaged)
                 result = await _finish_owned_host(spec, finished, record, stop_runs)
                 if not actual["exited"]():
                     raise WindowsServiceError("The recorded host did not exit with its owned launch.")
         else:
             result = await finished
-        if (result.guard_returncode != 0 or result.payload_returncode is None
-                or result.active_processes != 0 or not owner.tree_empty or not owner.io_finalized
-                or result.output_discarded):
+        if result.active_processes != 0 or not owner.tree_empty or not owner.io_finalized:
+            raise WindowsServiceError("The background host launch tree did not settle.")
+        if identity_timeout:
+            late = runtime.read(spec)
+            if result.guard_returncode is None or late and (not previous or any(
+                    late[key] != previous[key] for key in ("registration", "run", "pid", "created", "image"))):
+                raise WindowsServiceError("The background host identity changed during launch cleanup.")
+            runtime.record_failure(spec, WindowsServiceError(
+                "The background host did not publish its new identity. Its owned launch was closed."
+                + (" Pending startup output was discarded." if result.output_discarded else "")), "launcher")
+            return None, 1, True
+        if result.guard_returncode != 0 or result.payload_returncode is None or result.output_discarded:
             raise WindowsServiceError("The background host launch tree did not settle.")
         return record, result.payload_returncode, failed
     finally:
@@ -1014,10 +1036,12 @@ async def _finish_owned_host(spec, finished, record, stop_runs):
     return await finished
 
 
-async def _wait_updated_host(spec, finished, actual, restart):
+async def _wait_updated_host(spec, finished, actual, restart, *, packaged=False):
     """Bound first readiness; use normal stop only for this exact new run."""
     from . import windows_app_recovery as recovery, windows_task_runtime as runtime
-    deadline = time.monotonic() + 90
+    from .application_generations import CONSUMER_PREPARATION_SECONDS
+    deadline = None
+    listening = False
     while True:
         current = runtime.read(spec)
         if not current or not runtime.matches(current, actual):
@@ -1036,7 +1060,17 @@ async def _wait_updated_host(spec, finished, actual, restart):
             return False
         if finished.done() and actual["exited"]():
             return True
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        phase = current["phase"]
+        if listening and phase == "starting":
+            raise WindowsServiceError("The updated host startup phase moved backwards.")
+        if phase == "listening" and not listening and (deadline is None or now < deadline):
+            listening = True
+            if packaged or deadline is None:
+                deadline = now + 90
+        if deadline is None:
+            deadline = now + (CONSUMER_PREPARATION_SECONDS if packaged else 90)
+        if now >= deadline:
             await asyncio.to_thread(runtime.request_stop, spec, timeout=30, expected=current,
                                     recovery=True)
             # An unconfirmed normal stop raises, never authorizes rollback.
@@ -1065,25 +1099,32 @@ def _serve_host(spec):
     from .windows_hidden_console import ensure_hidden_console
     console = ensure_hidden_console()
     value, installed = _read(spec.data_dir)
-    python, _target = _launch_python(spec) if spec.supervised else (spec.python, None)
-    if (installed != spec or value.get("state") != 4
-            or not Path(sys.executable).samefile(python)):
+    if installed != spec or value.get("state") != 4:
         raise WindowsServiceError("The actual host differs from the owned qualified task launch.")
-    from .windows_consumer_payload import apply_environment
-    apply_environment(spec.data_dir, _target)
-    sys.argv = [python, "--no-open", "--data-dir", spec.data_dir,
-                "--workspace", spec.workspace, "serve"]
     from .windows_task_runtime import PrivateLog, Runner
-    from .host_dependencies import prepare_environment
-    from . import cli
-    prepare_environment()
+    # Starting names this native task process, not an admitted listener. Its
+    # supervisor binds job membership/birth while the full inventory runs.
     runner = Runner(spec)
     with PrivateLog(spec) as log, redirect_stdout(log), redirect_stderr(log):
         print("Windowless console for child programs: " + console["status"] + "".join(
             f" {key}={value}" for key, value in console.items()
             if key != "status" and value is not None))
         try:
-            cli._serve(cli._parse(), Path(spec.data_dir), task_runner=runner)
+            if not runner.stop_requested():
+                python, _target, selected = _launch_selection(spec) if spec.supervised else (spec.python, None, None)
+                if not Path(sys.executable).samefile(python):
+                    raise WindowsServiceError("The actual host differs from the owned qualified task launch.")
+                from .windows_consumer_payload import apply_environment
+                apply_environment(spec.data_dir, selected)
+                sys.argv = [python, "--no-open", "--data-dir", spec.data_dir,
+                            "--workspace", spec.workspace, "serve"]
+                from .host_dependencies import prepare_environment
+                from . import cli
+                prepare_environment()
+                # Synchronous validation settles before this checkpoint. A
+                # Stop arriving during it cannot admit a listener afterward.
+                if not runner.stop_requested():
+                    cli._serve(cli._parse(), Path(spec.data_dir), task_runner=runner)
         except BaseException:
             import traceback
             traceback.print_exc()

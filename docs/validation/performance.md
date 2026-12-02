@@ -167,6 +167,20 @@ observation, but cache and machine load were not controlled; this is neither a
 guaranteed speedup nor an installed-update qualification. The diagnostic's own
 Job cleanup is separate from the production command owner's behavior.
 
+Windows supervised startup reuses a verified packaged runtime within each launch
+call for its interpreter and environment. The full inventory therefore runs once
+in the supervisor instead of twice, and once in the app host instead of three
+times. The focused packaged-host case counts actual loader calls, checks the
+resulting environment, and proves that a later launch verifies again. The stable
+baseline still receives full validation, and the final inventory after package
+probes is unchanged. This is a work-count reduction, not a native latency result
+or a cross-process validation cache. The host publishes its native `starting`
+identity before that work; the packaged preparation bound reuses the measured
+480-second budget above, followed by 90 seconds for authenticated readiness after
+listening. Legacy hosts retain their 90-second total. Deterministic deadline cases
+cover slow preparation, expiry, late listening and phase regression; native
+startup and supported launcher delivery remain separate qualification.
+
 ## Separate current presentation from historical evidence
 
 Selecting an already admitted chat uses the existing private client commit when

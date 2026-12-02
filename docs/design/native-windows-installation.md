@@ -258,6 +258,29 @@ the actual host must be a native member with the exact birth in that retained
 job. Even an app that fails before publishing its runtime identity needs the
 guard's confirmed root/descendant exit and finalized I/O before recovery.
 
+The host publishes `starting` after matching its task registration and reading
+its native process identity, before the complete packaged inventory. That phase
+does not attest the interpreter, payload or listener: those checks still complete
+before serving, and the supervisor independently checks native job membership and
+birth. Each process reuses its one verified runtime for interpreter and environment
+selection within that launch; it does not pass a verification claim between
+processes. A Stop recorded during synchronous preparation prevents serving after
+the preparation settles.
+
+The identity deadline remains 60 seconds. If it expires, the existing process
+owner closes that exact launch. Confirmed empty tree and finalized I/O, a settled
+guard monitor and no late new identity permit the existing failed-start recovery.
+Forced closure is recorded as failure, including any discarded startup output;
+it is never called a successful payload exit. Unknown cleanup, a foreign identity
+or a late identity that was not verified before closure still refuses recovery.
+After identity, packaged preparation uses the same measured 480-second bound as
+bootstrap compatibility. First observed listening before that deadline begins
+the existing 90-second authenticated readiness bound. Repeated phase records
+cannot renew either bound, nor can late listening revive expired preparation.
+Legacy graph-only hosts retain their 90-second total. An old installed supervisor
+does not acquire this behavior from a new app candidate: its supported launcher
+repair must deliver the new owner when old bounds prevent ordinary activation.
+
 An ordinary update still uses canonical preparation, official wheel identity,
 installed graph verification, idle/drain guards and application-generation
 promotion. Windows does not fall back to in-place replacement. Before the old
