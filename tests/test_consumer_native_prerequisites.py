@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 
@@ -72,11 +73,12 @@ def test_modified_native_library_or_notice_cannot_enter_payload(tmp_path, change
     assert not list(payload.iterdir())
 
 
-def developer_fixture(tmp_path, monkeypatch, *, target="arm64", compiler=True, linker=True):
+def developer_fixture(tmp_path, monkeypatch, *, target="arm64", compiler=True, linker=True,
+                      installation_name="Visual Studio/18/Enterprise"):
     program_files = tmp_path / "Program Files (x86)"
     locator = program_files / "Microsoft Visual Studio/Installer/vswhere.exe"
     locator.parent.mkdir(parents=True); locator.write_bytes(b"locator")
-    installation = tmp_path / "Visual Studio/18/Enterprise"
+    installation = tmp_path / installation_name
     script = installation / "Common7/Tools/VsDevCmd.bat"
     script.parent.mkdir(parents=True); script.write_bytes(b"installed developer setup")
     tools = installation / "VC/Tools/MSVC/14.52"
@@ -147,6 +149,32 @@ def test_arm_linker_selection_survives_git_bash_path_precedence(tmp_path, monkey
     assert selected.parent == Path(environment["VCTOOLSINSTALLDIR"]) / "bin/Hostarm64/arm64"
     assert native.digest(selected) == receipt["linkerSha256"]
     assert actual["PATH"].startswith(str(tmp_path / "Git/usr/bin") + os.pathsep)
+    toolchain = Path(actual["CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc"])
+    assert native.digest(toolchain) == receipt["cmakeToolchain"]["sha256"]
+    assert receipt["cmakeToolchain"]["target"] == "aarch64-pc-windows-msvc"
+    assert "CMAKE_TOOLCHAIN_FILE" not in environment
+
+
+def test_portable_crypto_toolchain_loads_selected_compilers_without_path_expansion(tmp_path, monkeypatch):
+    cmake, run = shutil.which("cmake"), subprocess.run
+    if cmake is None:
+        pytest.skip("CMake is required to evaluate the producer toolchain")
+    base, _ = developer_fixture(tmp_path, monkeypatch,
+                                installation_name="Visual Studio/${not_a_variable};]==]/18")
+    environment, receipt = native.developer_environment(tmp_path, base)
+    toolchain = Path(environment[native.CMAKE_TOOLCHAIN_ENV])
+    probe = tmp_path / "read-toolchain.cmake"
+    probe.write_text('include("${TOOLCHAIN}")\n'
+                     'file(WRITE "${OUTPUT}" "${OPENSSL_NO_ASM}\\n${CMAKE_C_COMPILER}\\n${CMAKE_CXX_COMPILER}\\n")\n')
+    result = tmp_path / "selected-tools.txt"
+    run([cmake, "-DTOOLCHAIN=" + str(toolchain), "-DOUTPUT=" + str(result), "-P", str(probe)],
+        check=True, capture_output=True, text=True)
+    compiler = (Path(environment["VCTOOLSINSTALLDIR"]) / "bin/Hostarm64/arm64/cl.exe").as_posix()
+    assert result.read_text().splitlines() == ["ON", compiler, compiler]
+    assert receipt["cmakeToolchain"]["options"] == {
+        "OPENSSL_NO_ASM": "ON", "CMAKE_C_COMPILER": compiler, "CMAKE_CXX_COMPILER": compiler}
+    workflow = (Path(__file__).parents[1] / ".github/workflows/consumer-host-candidates.yml").read_text()
+    assert "consumer-native-prerequisites/" + toolchain.name in workflow
 
 
 @pytest.mark.parametrize("kwargs,match", [({"target": "x64"}, "not native ARM64"),
