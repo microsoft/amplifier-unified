@@ -338,7 +338,7 @@ class _ChildExecution:
 
 
 class _ChildSuspension:
-    def __init__(self, parent_owner, identity, binding, workspace, held, guard, checkpoint, options):
+    def __init__(self, parent_owner, identity, binding, workspace, held, guard, checkpoint, options, assignment):
         from ..execution_suspension import exact, read
         self.parent_owner, self.identity = parent_owner, identity
         self.home, self.binding = parent_owner.home, parent_owner.binding
@@ -347,6 +347,7 @@ class _ChildSuspension:
         self.interruption_revision = parent_owner.interruption_revision
         self.delegation, self.workspace = exact(binding), str(workspace)
         self.options = exact(options)
+        self.assignment = exact(assignment)
         self.held, self.guard, self.history_checkpoint = held, guard, checkpoint
         self.record = read(self.home, identity)
         self.acknowledged = None
@@ -400,7 +401,7 @@ class _ChildSuspension:
                     "revision": (previous or {}).get("revision", 0) + 1,
                     "interruptionRevision": self.stop_revision, "runtime": self.binding,
                     "delegation": self.delegation, "workspace": self.workspace,
-                    "options": self.options, "children": []})
+                    "options": self.options, "assignment": self.assignment, "children": []})
         return self.record
 
     def register_child(self, reference):
@@ -805,7 +806,15 @@ class Children:
         # Capture the invoking assignment before any provider/session setup can
         # await newer parent work. The bound installer never recaptures it.
         capture_access = parent.coordinator.get_capability("web.app_access.install")
-        install_access = capture_access() if capture_access else None
+        assignment = install_access = None
+        if native_record is not None and native_record.get('assignment') is not None and not capture_access:
+            raise ValueError('The original child app-access owner is unavailable')
+        if capture_access:
+            if native_record is not None:
+                from ..execution_suspension import child_assignment
+                assignment, install_access = capture_access(child_assignment(native_record.get('assignment')))
+            else:
+                assignment, install_access = capture_access()
         from amplifier_foundation import Bundle, ProviderPreference, apply_provider_preferences_with_resolution
         from amplifier_core import HookResult
         if identity in self.rows and self.rows[identity].get("_computerCleanup") is not None:
@@ -1096,7 +1105,8 @@ class Children:
                     "tool_call_id": call_id, "parallel_group_id": admission["parallelGroupId"]}
                 options = {"tool_inheritance": tool_inheritance, "hook_inheritance": hook_inheritance,
                            "orchestrator_config": orchestrator_config, "self_delegation_depth": self_delegation_depth}
-                child_suspension = _ChildSuspension(owner, identity, binding, workspace, held, guard, checkpoint, options)
+                child_suspension = _ChildSuspension(owner, identity, binding, workspace, held, guard, checkpoint, options,
+                                                    assignment)
                 coordinator.register_capability("web.execution.suspension", child_suspension)
                 coordinator.register_capability("execution.suspension", child_suspension)
                 coordinator.register_capability("execution.resume", child_suspension.claim)

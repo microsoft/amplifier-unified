@@ -241,6 +241,12 @@ corrections. Record native packaging, signing, installer acceptance and live
 adoption separately, with their actual overlap. Do not restart the clock after a
 failure or present publishing already-built assets as native build time.
 
+Application 0.141.16 took **37m36.5s** from routine preparation through package
+smoke, including the original GitHub 504 failure and its retry. The five-minute
+target was missed. The successful runtime-install step took **6 seconds**; that
+single step does not establish a compilation saving or a shorter total release.
+Native delivery, installer acceptance and live adoption have separate clocks.
+
 On November 30, 2026, application 0.138.3 took **8m21s** from preparation through
 smoke; its automatic publication workflow through smoke took **3m23s**. The local
 build took **10.981s** using prepared dependencies. This missed the five-minute

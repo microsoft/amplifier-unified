@@ -118,7 +118,7 @@ async def test_failed_child_resume_keeps_transcript_and_metadata_bytes(admission
             await coordinator.get_capability("live.checkpoint")()
             raise error
         install_access = AsyncMock(side_effect=fail_access)
-        h.parent_capabilities["web.app_access.install"] = Mock(return_value=install_access)
+        h.parent_capabilities["web.app_access.install"] = Mock(return_value=(None, install_access))
     with pytest.raises(asyncio.CancelledError if failure.startswith("cancel") else ValueError):
         await h.children.resume(h.identity, "Do not execute", h.parent)
     assert_original(h)

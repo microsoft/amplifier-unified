@@ -140,6 +140,13 @@ private owner saves canonical history and claims that exact envelope once. A
 later child report or queued input starts an ordinary new turn, never a replay
 of the completed parent's input. Persistent host children remain unsupported by
 this path; they must settle through their own owner.
+The same child checkpoint retains its original app-access assignment: generation,
+inputs and their client context, cancellation/configuration revisions and task
+binding. A cold mount restores that assignment before claiming the child frame;
+it does not borrow a later parent turn or infer authority from transcript history.
+The current writer, activation and child run still govern every request. An older
+checkpoint without that assignment cannot resume app access, and refusal leaves
+the child frame unconsumed. A cancelled child is never reconstructed or replayed.
 The same confirmed pause updates its owned worker projections whether the parent
 turn is active or completed. Restart reconciles older running projections only
 for the same owner and exact jobs or children in the saved pause. This changes no

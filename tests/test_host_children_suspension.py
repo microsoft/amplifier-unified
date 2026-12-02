@@ -177,6 +177,24 @@ async def start_live(state, provider, *, identity='original-parent', binding=Non
     worker.suspension = current.owner
     current.owner.quiescent = worker.idle
     current.owner.install()
+    if getattr(state, 'app_access', False):
+        # Production children use the worker's original assignment for both
+        # request preparation and model admission, including after a remount.
+        worker.start_config = {'interruptionRevision': 0, 'executionRevision': 0,
+                               'configurationPendingRevision': 0}
+        worker.context_bindings = {'original-input': {'clientId': 'original-browser', 'targets': []}}
+        async def bridge(operation, arguments):
+            state.app_requests.append((operation, copy.deepcopy(arguments)))
+            return {'allowed': True, 'effectAuthorized': True, 'budgetRevision': 0} if operation in {'work.effect.check', 'capacity.admit'} else {}
+        worker.bridge = bridge
+        from amplifier_web.execution_events import ExecutionEvents
+        from amplifier_web.runtime_controls import RuntimeControls
+        worker.telemetry = ExecutionEvents(identity, lambda row: None)
+        worker.controls = RuntimeControls(current.parent, current.runtime, worker.telemetry)
+        worker.controls.capacity.admit = worker.admit_model
+        worker.telemetry.admission_guard = worker.controls.capacity.guard
+        worker.app_access_bridge(coordinator)
+        worker.install_execution_observation()
     current.runtime.observer = worker.observe
     try:
         await worker.start_execution()
@@ -320,6 +338,109 @@ async def test_parent_completion_preserves_pause_for_actual_child(fixture, pause
         assert 'original-input' not in report['input_ids']
         assert read(state.home, 'original-parent')['state'] == 'completed'
         assert len(state.completions) == 1
+    finally:
+        await close(current)
+
+
+async def pause_app_child(state):
+    provider = Provider()
+    state.app_access, state.app_requests = True, []
+    current = await start_live(state, provider)
+    try:
+        finished = await finished_parent(state, current, provider)
+        await current.owner.request('maintenance', resume_after_handoff=True)
+        await state.provider.reply(calls=[ToolCall(id='effect-call', name='effect', arguments={})])
+        await current.runtime.wait_for(lambda e: e['type'] == 'session.suspended', 3)
+        child_id = next(iter(current.children.rows))
+        assert read(state.home, child_id)['state'] == 'paused'
+        await current.runtime.release_paused('maintenance')
+        await asyncio.wait_for(current.task, 3)
+    finally:
+        await close(current)
+    return child_id, finished
+
+
+@pytest.mark.parametrize('later_input', [False, True])
+async def test_cold_child_resume_keeps_assignment_after_parent_turn_finished(fixture, later_input):
+    state = fixture
+    child_id, finished = await pause_app_child(state)
+    original = read(state.home, child_id).get('assignment')
+    # A cold mount constructs new provider instances; old instrumentation is run-bound.
+    state.provider, provider = Provider(), Provider()
+    current = await start_live(state, provider)
+    try:
+        assert current.runtime.generation is None
+        await current.runtime.resume_paused('maintenance')
+        try:
+            await state.provider.request()
+        except TimeoutError:
+            pytest.fail(f'Original child did not reach the model: {current.ledger.rows}')
+        child = current.children.sessions[child_id]
+        origin = child.coordinator.get_capability('web.child_execution')()
+        assert original is not None
+        assert origin['generationId'] == finished['generation_id']
+        assert origin['inputIds'] == ['original-input']
+        assert current.runtime.generation is None
+        assert not any(e['type'] == 'generation.started' for e in current.runtime.events)
+        assert read(state.home, child_id)['assignment'] == original
+        if later_input:
+            current.worker.context_bindings = {'later-input': {'clientId': 'later-browser', 'targets': []}}
+            await current.runtime.submit(Input('user', 'New parent work', id='later-input'))
+            await provider.request()
+            assert current.runtime.generation['id'] != origin['generationId']
+        bridge = child.coordinator.get_capability('web.app_access.bridge')
+        await bridge('context.prepare', {})
+        assert state.app_requests[-1][1]['_childOrigin'] == origin
+        assert state.app_requests[-1][1]['_inputBindings'] == [
+            {'inputId': 'original-input', 'clientId': 'original-browser'}]
+        # The real provider-admission guard reached the synthetic model with
+        # this current run and original assignment, not a replacement input.
+        admissions = [args['_childOrigin'] for operation, args in state.app_requests
+                      if operation == 'capacity.admit' and args.get('_childOrigin', {}).get('runId') == origin['runId']]
+        assert admissions == [origin]
+        await state.provider.reply('Original child finished')
+        await current.runtime.wait_for(lambda e: e['type'] == 'job.returned', 3)
+        assert read(state.home, child_id)['state'] == 'completed'
+    finally:
+        await close(current)
+
+
+@pytest.mark.parametrize('missing', ['assignment', 'installer', 'root'])
+async def test_cold_child_missing_assignment_refuses_before_claim(fixture, missing):
+    state = fixture
+    child_id, _ = await pause_app_child(state)
+    original = read(state.home, child_id)
+    if missing == 'assignment':
+        original.pop('assignment')  # A valid older native pause record.
+    elif missing == 'root':
+        original['assignment']['rootSessionId'] = 'another-root'
+    save(state.home, child_id, original, lambda: None)
+    state.provider, provider = Provider(), Provider()
+    current = await start_live(state, provider)
+    try:
+        if missing == 'installer':
+            current.parent.coordinator.register_capability('web.app_access.install', None)
+        await current.runtime.resume_paused('maintenance')
+        await current.runtime.wait_for(lambda e: e['type'] == 'job.returned', 3)
+        assert read(state.home, child_id) == original
+        assert not state.effect.arguments and state.provider.requests.empty()
+        assert child_id not in current.children.rows
+        assert 'assignment' in current.ledger.rows['original-call']['result'] or missing == 'installer'
+        # The original job reports its refusal to the parent. It does not
+        # poison a fresh turn or require replay of the unclaimed child frame.
+        followup = await provider.request()
+        assert 'original-call' in str(followup.messages)
+        await provider.reply('Continue the task from the recorded child outcome')
+        await current.runtime.wait_for(lambda e: e['type'] == 'generation.finished', 3)
+        await current.runtime.submit(Input('user', 'New independent work', id='new-work'))
+        fresh = await provider.request()
+        assert 'New independent work' in str(fresh.messages)
+        await current.owner.request('later-maintenance', resume_after_handoff=True)
+        await provider.reply(calls=[ToolCall(id='new-effect', name='effect', arguments={})])
+        await current.runtime.wait_for(lambda e: e['type'] == 'session.suspended'
+                                       and e.get('epoch') == 'later-maintenance', 3)
+        assert read(state.home, 'original-parent')['epoch'] == 'later-maintenance'
+        assert read(state.home, child_id) == original
     finally:
         await close(current)
 
