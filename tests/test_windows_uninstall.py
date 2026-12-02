@@ -3739,7 +3739,14 @@ def test_native_uninstall_deletes_the_python_it_runs_from_and_still_ends_cleanly
         made = subprocess.run([str(base / "python.exe"), "-I", "-m", "venv", "--without-pip", str(venv)],
                               capture_output=True, timeout=30)
         assert made.returncode == 0, made.stderr.decode("utf-8", errors="replace")[-1500:]
-        shutil.copytree(REPOSITORY / "amplifier_web", venv / "Lib/site-packages/amplifier_web",
+        package = venv / "Lib/site-packages/amplifier_web"
+        # The real shell fixture already installed its official shortcut icon.
+        # Preserve exactly that fixture asset when adding the self-delete app.
+        assert sorted(path.relative_to(package).as_posix() for path in package.rglob("*")) == [
+            "static", "static/favicon.ico"]
+        assert (package / "static/favicon.ico").read_bytes() == (
+            REPOSITORY / "amplifier_web/static/favicon.ico").read_bytes()
+        shutil.copytree(REPOSITORY / "amplifier_web", package, dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("static", "__pycache__"))
         for name, text in DATA.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
