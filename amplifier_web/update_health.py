@@ -818,16 +818,29 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
         # whether or not its activation receipt still exists. It never supplies
         # a missing batch start. Activation failures, unknown scope and any later
         # occurrence still require inspection.
-        package = row.get('package') or row.get('probe', {}).get('package')
-        component = row.get('component')
-        return (row.get('kind') == 'ecosystem'
-                and row.get('status') == 'failed'
+        if not (row.get('kind') == 'ecosystem' and row.get('status') == 'failed'
                 and row.get('phase') in {'ecosystem-stage', 'ecosystem-validation',
                                         'ecosystem-source-policy', 'ecosystem-source-preflight'}
-                and (package or component)
-                and (not package or package in evidence.get('packages', ()))
-                and (not component or component in evidence.get('components', ()))
-                and 0 < row.get('at', 0) < evidence.get('qualifiedAt', 0))
+                and 0 < row.get('at', 0) < evidence.get('qualifiedAt', 0)):
+            return False
+        package = row.get('package') or row.get('probe', {}).get('package')
+        component = row.get('component')
+        if package or component:
+            return ((not package or package in evidence.get('packages', ()))
+                    and (not component or component in evidence.get('components', ())))
+        # Generic errors keep their complete batch scope on the original
+        # diagnostic group. Use only that exact occurrence, never a similar
+        # error or a truncated display list, without rewriting either record.
+        groups = [group for group in diagnostics.get('activeFailures', {}).values()
+                  if group.get('kind') == 'ecosystem' and group.get('latest') == row]
+        if len(groups) != 1:
+            return False
+        names, count = groups[0].get('components'), groups[0].get('componentCount')
+        return (isinstance(names, list) and bool(names) and type(count) is int
+                and all(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', name)
+                        for name in names)
+                and count == len(names) == len(set(names))
+                and set(names) <= evidence.get('components', set()))
     def obsolete_application(row):
         # Failed preparation has no current dependency once its app is current.
         # app_updates keeps candidate-* and these preparation phases before its
