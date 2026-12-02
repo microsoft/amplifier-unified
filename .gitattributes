@@ -60,6 +60,9 @@ package-lock.json source-context=locks
 *.webp source-context=assets
 *.mp4 source-context=assets
 
+# Upstream branding checksums cover original bytes on every build platform.
+/packaging/consumer/branding/LICENSE -text
+
 # Known retained evidence. Dated documentation can still govern current work;
 # do not classify all validation docs or JSON test inputs as historical.
 /output/** source-context=evidence
