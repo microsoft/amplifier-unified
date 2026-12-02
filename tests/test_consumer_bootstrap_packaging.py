@@ -9,6 +9,7 @@ import zipfile
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from scripts import package_consumer_bootstrap as shared
 from scripts import package_consumer_inno as inno
@@ -92,6 +93,171 @@ def inno_fixture():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def native_originals(tmp_path, target):
+    archive, bootstrap = fixture_bootstrap(tmp_path)
+    bootstrap_folder = tmp_path / 'original-bootstrap' / 'online-bootstrap'
+    bootstrap_folder.mkdir(parents=True)
+    shutil.copyfile(archive, bootstrap_folder / 'amplifier-unified-bootstrap.pyz')
+    (bootstrap_folder / 'bootstrap-receipt.json').write_text(json.dumps(bootstrap))
+    client = tmp_path / 'original-client'; client.mkdir()
+    manifest = {'schema_version': 1, 'product': 'amplifier-client-windows', 'version': '0.1.0',
+                'source': 'b' * 40, 'targets': [target], 'entrypoint': 'Amplifier.exe'}
+    (client / 'client-manifest.json').write_text(json.dumps(manifest))
+    with zipfile.ZipFile(client / 'client.zip', 'w') as zipped:
+        zipped.writestr('Amplifier.exe', b'MZ original native client')
+    runtime = client / 'MicrosoftEdgeWebview2Setup.exe'
+    runtime.write_bytes(b'MZ retained prerequisite')
+    (client / 'webview2-manifest.json').write_text(json.dumps({
+        'schema_version': 1, 'product': 'microsoft-edge-webview2-bootstrapper', 'signature': 'Valid',
+        'publisher': 'CN=Microsoft Corporation, O=Microsoft Corporation, C=US',
+        'url': 'https://go.microsoft.com/fwlink/p/?LinkId=2124703',
+        'bytes': runtime.stat().st_size, 'sha256': shared.digest(runtime)}))
+    selection = {'target': target,
+        'bootstrap': {'runId': '101', 'attempt': 1, 'source': bootstrap['source'], 'artifactId': 11},
+        'client': {'runId': '102', 'attempt': 1, 'source': 'b' * 40, 'artifactId': 12}}
+    folders = {11: bootstrap_folder.parent, 12: client}
+    class Github:
+        def __init__(self):
+            self.downloads = []
+            self.endpoints = {}
+            self.metadata = {row['artifactId']: {'id': row['artifactId'], 'expired': False,
+                'workflow_run': {'id': int(row['runId']), 'head_sha': row['source']},
+                'name': 'online-bootstrap' if key == 'bootstrap' else 'original-native-client'}
+                for key, row in selection.items() if isinstance(row, dict)}
+        def json(self, endpoint):
+            if '/actions/artifacts/' in endpoint:
+                return self.metadata[int(endpoint.rsplit('/', 1)[1])]
+            return self.endpoints.get(endpoint, {})
+        def artifact(self, repository, chosen, *, workflows, name, destination):
+            self.downloads.append((repository, chosen, workflows, name))
+            shutil.copytree(folders[chosen['artifactId']], destination)
+            return {'repository': repository, **chosen, 'artifact': name, 'transportSha256': 'f' * 64}
+    return selection, bootstrap, client, Github()
+
+
+@pytest.mark.parametrize('target', ['windows-x86_64', 'windows-aarch64'])
+def test_native_inno_job_reuses_exact_bootstrap_and_native_artifacts(tmp_path, monkeypatch, target):
+    fixture = inno_fixture()
+    selection, bootstrap, _, github = native_originals(tmp_path, target)
+    acquire = fixture.native_inputs
+    monkeypatch.setattr(fixture, 'native_inputs', lambda text, work: acquire(text, work, github=github))
+    monkeypatch.setattr(fixture, 'build', lambda *a, **k: pytest.fail('Never rebuild the selected bootstrap'))
+    monkeypatch.setattr(fixture, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
+    monkeypatch.setenv('RUNNER_ENVIRONMENT', 'github-hosted')
+    monkeypatch.setattr(fixture.subprocess, 'check_output', lambda *a, **k: 'c' * 40)
+    compiler = tmp_path / 'iscc.exe'; compiler.write_bytes(b'MZ compiler')
+    calls = []
+    def compile(**kwargs):
+        calls.append(kwargs)
+        # Exercise the real native inventory and prerequisite checks; replace
+        # only execution of the Windows compiler in this portable test.
+        result = inno.compose(**{**kwargs, 'compiler': None})
+        executable = Path(kwargs['output']) / f"AmplifierSetup-{result['version']}-{target}.exe"
+        executable.write_bytes(b'MZ original compiled installer')
+        return {**result, 'compiled': True, 'file': str(executable), 'sha256': shared.digest(executable)}
+    monkeypatch.setattr(fixture, 'compose', compile)
+    receipt, output = tmp_path / 'result.json', tmp_path / 'retained'
+    result = fixture.run(compiler, receipt, output, native=json.dumps(selection))
+    assert result['ok'] and result['source'] == 'c' * 40
+    assert result['bootstrapSource'] == bootstrap['source'] and result['version'] == bootstrap['version']
+    assert len(github.downloads) == 2 and len(calls) == 1 and calls[0]['target'] == target
+    assert set(calls[0]) >= {'client', 'client_manifest', 'prerequisite', 'prerequisite_manifest'}
+    compiled = json.loads((output / (target + '-receipt.json')).read_bytes())
+    assert compiled['desktop']['source'] == selection['client']['source']
+    assert compiled['desktop']['target'] == target and compiled['nativeInstallQualified'] is False
+    assert shared.digest(output / 'amplifier-unified-bootstrap.pyz') == bootstrap['sha256']
+    assert result['setupExecuted'] is False and result['nativeInstallQualified'] is False
+    assert not calls[0]['client'].exists()  # The downloaded compiler inputs are temporary.
+    workflow = (shared.ROOT / '.github/workflows/windows-private-shell.yml').read_text()
+    assert 'INNO_NATIVE_INPUTS: ${{ inputs.native_inputs }}' in workflow
+    assert "@('--native-inputs', $env:INNO_NATIVE_INPUTS)" in workflow
+    assert "inputs.native_inputs != ''" in workflow
+
+
+def test_native_inno_workflow_limits_cross_repository_token_to_explicit_manual_composition():
+    workflow = yaml.load((shared.ROOT / '.github/workflows/windows-private-shell.yml').read_text(),
+                         Loader=yaml.BaseLoader)
+    job = workflow['jobs']['online-bootstrap']
+    assert job['permissions'] == {'contents': 'read', 'actions': 'read'}
+    steps = [step for step in job['steps'] if 'GH_TOKEN' in step.get('env', {})]
+    assert len(steps) == 1
+    assert steps[0]['env']['GH_TOKEN'] == (
+        "${{ github.event_name == 'workflow_dispatch' && inputs.native_inputs != '' "
+        "&& secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}")
+    assert 'GH_TOKEN' not in job.get('env', {}) and 'GH_TOKEN' not in workflow.get('env', {})
+    assert steps[0]['env']['INNO_NATIVE_INPUTS'] == '${{ inputs.native_inputs }}'
+    assert '${{ inputs.native_inputs }}' not in steps[0]['run']
+
+
+@pytest.mark.parametrize('changed', [None, 'tree', 'parent', 'reversed-parents', 'single-parent',
+                                    'event', 'failed-run', 'checkout-id', 'head-id'])
+def test_native_inno_binds_original_pr_checkout_without_rewriting_manifest(tmp_path, changed):
+    fixture = inno_fixture()
+    selection, _, client, github = native_originals(tmp_path, 'windows-x86_64')
+    path = client / 'client-manifest.json'
+    manifest = json.loads(path.read_bytes()); manifest['source'] = 'c' * 40
+    path.write_text(json.dumps(manifest)); original = path.read_bytes()
+    repository = 'bkrabach/amplifier-client-windows'
+    run = {'id': 102, 'head_sha': 'b' * 40, 'run_attempt': 1,
+           'repository': {'full_name': repository}, 'head_repository': {'full_name': repository},
+           'path': '.github/workflows/build.yml', 'status': 'completed',
+           'conclusion': 'success', 'event': 'pull_request'}
+    checkout = {'sha': 'c' * 40, 'tree': {'sha': 'd' * 40},
+                'parents': [{'sha': 'a' * 40}, {'sha': 'b' * 40}]}
+    head = {'sha': 'b' * 40, 'tree': {'sha': 'd' * 40}}
+    if changed == 'tree': head['tree']['sha'] = 'e' * 40
+    elif changed == 'parent': checkout['parents'][1]['sha'] = 'e' * 40
+    elif changed == 'reversed-parents': checkout['parents'].reverse()
+    elif changed == 'single-parent': checkout['parents'].pop(0)
+    elif changed == 'event': run['event'] = 'workflow_dispatch'
+    elif changed == 'failed-run': run['conclusion'] = 'failure'
+    elif changed == 'checkout-id': checkout['sha'] = 'e' * 40
+    elif changed == 'head-id': head['sha'] = 'e' * 40
+    github.endpoints = {
+        f'repos/{repository}/actions/runs/102': run,
+        f'repos/{repository}/git/commits/' + 'c' * 40: checkout,
+        f'repos/{repository}/git/commits/' + 'b' * 40: head}
+    if changed:
+        with pytest.raises(ValueError):
+            fixture.native_inputs(json.dumps(selection), tmp_path / 'acquired', github=github)
+    else:
+        _, _, _, arguments, origins = fixture.native_inputs(
+            json.dumps(selection), tmp_path / 'acquired', github=github)
+        assert arguments['client_manifest'].read_bytes() == original
+        assert origins['client']['source'] == 'b' * 40
+        assert origins['client']['checkoutSource'] == 'c' * 40
+        assert origins['client']['checkoutTree'] == 'd' * 40
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize('changed', ['artifact-run', 'artifact-source', 'expired', 'bootstrap-source', 'client-source', 'archive-path'])
+def test_native_inno_inputs_refuse_changed_originals_before_composition(tmp_path, changed):
+    fixture = inno_fixture()
+    selection, _, client, github = native_originals(tmp_path, 'windows-x86_64')
+    if changed == 'artifact-run':
+        github.metadata[11]['workflow_run']['id'] = 900
+    elif changed == 'artifact-source':
+        github.metadata[11]['workflow_run']['head_sha'] = 'f' * 40
+    elif changed == 'expired':
+        github.metadata[11]['expired'] = True
+    elif changed == 'bootstrap-source':
+        path = tmp_path / 'original-bootstrap' / 'online-bootstrap' / 'bootstrap-receipt.json'
+        receipt = json.loads(path.read_bytes()); receipt['source'] = 'f' * 40
+        path.write_text(json.dumps(receipt))
+    elif changed == 'client-source':
+        path = client / 'client-manifest.json'
+        manifest = json.loads(path.read_bytes()); manifest['source'] = 'f' * 40
+        path.write_text(json.dumps(manifest))
+    else:
+        with zipfile.ZipFile(client / 'client.zip', 'w') as zipped:
+            zipped.writestr('../outside.exe', b'not allowed')
+    with pytest.raises(ValueError):
+        fixture.native_inputs(json.dumps(selection), tmp_path / 'acquired', github=github)
+    if changed in {'artifact-run', 'artifact-source', 'expired'}:
+        assert not github.downloads
 
 
 @pytest.mark.parametrize('changed', [None, 'arm', 'source', 'bootstrap-bytes', 'installer-bytes', 'existing'])

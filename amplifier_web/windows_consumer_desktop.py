@@ -20,12 +20,26 @@ MAX_BYTES = 1024 * 1024 * 1024
 MAX_FILES = 4096
 
 
+def _version(value):
+    """Native SemVer order: previews precede final; build labels do not rank."""
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?'
+                         r'(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?', value)
+    if match is None:
+        return None
+    preview = match[4]
+    parts = tuple((0, int(part)) if part.isdecimal() else (1, part)
+                  for part in preview.split('.')) if preview is not None else ()
+    return (*map(int, match.group(1, 2, 3)), preview is None, parts)
+
+
 def inventory(raw, target):
     value = json.loads(raw, object_pairs_hook=_object)
     if (not isinstance(value, dict) or set(value) != {'schema_version', 'product', 'version', 'source', 'targets', 'entrypoint', 'files'}
             or value['schema_version'] != 1 or value['product'] != 'amplifier-client-windows'
             or value['targets'] != [target] or target not in {'windows-x86_64', 'windows-aarch64'}
-            or not re.fullmatch(r'\d+\.\d+\.\d+', value.get('version', ''))
+            or _version(value.get('version')) is None
             or not re.fullmatch('[a-f0-9]{40}', value.get('source', ''))
             or value.get('entrypoint') != 'Amplifier.exe'
             or not isinstance(value['files'], list) or not 0 < len(value['files']) <= MAX_FILES):
@@ -99,7 +113,7 @@ def installed(root):
             or selected.get('target') not in {'windows-x86_64', 'windows-aarch64'}
             or selected.get('entrypoint') != 'Amplifier.exe'
             or not isinstance(selected.get('source'), str) or not re.fullmatch('[a-f0-9]{40}', selected['source'])
-            or not isinstance(selected.get('version'), str) or not re.fullmatch(r'\d+\.\d+\.\d+', selected['version'])
+            or _version(selected.get('version')) is None
             or not isinstance(selected.get('manifestSha256'), str) or not re.fullmatch('[a-f0-9]{64}', selected['manifestSha256'])):
         raise ValueError('The installed native app selection is invalid. Its files were kept.')
     return selected
@@ -152,7 +166,7 @@ def prepare(root, request):
     selected, _, _ = source_info(incoming['directory'], incoming['sha256'], request['target'])
     if earlier is not None:
         verified(root, earlier, contents=False)
-        if tuple(map(int, selected['version'].split('.'))) < tuple(map(int, earlier['version'].split('.'))):
+        if _version(selected['version']) < _version(earlier['version']):
             raise ValueError('The installed native app is newer. Use its current installer.')
     elif os.path.lexists(Path(root) / FOLDER):
         raise ValueError('The native app folder has no setup ownership record. Its files were kept.')

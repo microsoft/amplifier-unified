@@ -111,7 +111,7 @@ def test_smoke_refuses_changed_bytes_wrong_platform_or_failed_probe(tmp_path, in
 
 def matrix_inputs(tmp_path, monkeypatch, change=None):
     _, _, _, original, _, _ = selected(tmp_path)
-    targets = sorted(set(smoke.RUNNERS) - {'windows-aarch64'})
+    targets = sorted(smoke.RUNNERS)
     root = tmp_path / 'selected-source'
     root.mkdir()
     (root / 'pyproject.toml').write_text('[tool.amplifier.release]\nnative_delivery = true\n'
@@ -164,10 +164,11 @@ def test_matrix_freezes_one_channel_and_selects_every_declared_target_with_one_c
     root, read, calls, listing, captured = matrix_inputs(tmp_path, monkeypatch)
     selection = smoke.matrix_selection(version='1.0.0', revision='a' * 40, root=root, read=read)
     rows = selection['matrix']['include']
-    assert len(rows) == 5 and {row['target'] for row in rows} == set(listing['channels']['experimental'])
+    assert len(rows) == 6 and {row['target'] for row in rows} == set(listing['channels']['experimental'])
+    assert next(row for row in rows if row['target'] == 'windows-aarch64')['runner'] == 'windows-11-arm'
     assert selection['version'] == '1.0.0' and selection['revision'] == 'a' * 40
     assert selection['catalogSha256'] == hashlib.sha256(captured).hexdigest()
-    assert len(calls) == 6 and calls[0] == smoke.release_channels.CATALOG_URL
+    assert len(calls) == 7 and calls[0] == smoke.release_channels.CATALOG_URL
     for row in rows:
         assert row['runner'] == smoke.RUNNERS[row['target']]
         assert {key: row['recipe_' + key] for key in ('url', 'sha256', 'size')} == listing['channels']['experimental'][row['target']]
@@ -216,7 +217,7 @@ def test_matrix_cli_emits_only_captured_rows_and_does_not_run_native_smoke(tmp_p
     smoke.main(['--matrix-version', '1.0.0', '--matrix-revision', 'a' * 40, '--matrix-output', str(output)])
     summary = json.loads(capsys.readouterr().out)
     assert json.loads(output.read_text().removeprefix('matrix=')) == summary['matrix']
-    assert len(summary['matrix']['include']) == 5
+    assert len(summary['matrix']['include']) == 6
 
 
 def test_native_smoke_cli_keeps_its_existing_exact_recipe_and_receipt(tmp_path, monkeypatch):

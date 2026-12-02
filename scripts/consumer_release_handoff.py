@@ -34,7 +34,7 @@ SOURCE = re.compile(r'[a-f0-9]{40}')
 MAX_JSON = 1024 * 1024
 MAX_ARTIFACT = 16 * 1024**3
 # Runtime updates and optional original installers share the existing publisher.
-DELIVERY_TARGETS = frozenset({'darwin-aarch64', 'darwin-x86_64', 'windows-x86_64', 'linux-aarch64', 'linux-x86_64'})
+DELIVERY_TARGETS = frozenset({'darwin-aarch64', 'darwin-x86_64', 'windows-x86_64', 'windows-aarch64', 'linux-aarch64', 'linux-x86_64'})
 HOST_FILES = ('resolution.json', 'qualified-overrides.txt', 'development.lock')
 WINDOWS_SOURCES = ('install.ps1', 'windows_bootstrap_native.cs', 'windows_consumer_command.cs',
                    'windows_bootstrap_capsule.py', 'windows_private_git.py', 'windows_bootstrap_native.py',

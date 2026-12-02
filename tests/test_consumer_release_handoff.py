@@ -166,7 +166,7 @@ def test_required_darwin_update_cannot_fall_back_to_a_wheel_only_release(tmp_pat
         handoff.selection(json.dumps(value), root=root, version=VERSION, source=SOURCE)
 
 
-@pytest.mark.parametrize('target', ['windows-aarch64'])
+@pytest.mark.parametrize('target', ['windows-riscv64'])
 def test_runtime_update_policy_does_not_declare_an_unimplemented_native_target(tmp_path, target):
     root = policy(tmp_path / 'source', [target])
     with pytest.raises(ValueError):
