@@ -30,6 +30,11 @@ Source: "bootstrap.pyz"; DestDir: "{tmp}"; Flags: ignoreversion
 Source: "notices\*"; DestDir: "{tmp}\notices"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#PythonURL}"; DestDir: "{tmp}"; DestName: "python.tar.gz"; ExternalSize: {#PythonSize}; Hash: "{#PythonSHA256}"; Flags: external download ignoreversion
 
+#ifdef DesktopManifestSHA256
+Source: "native\*"; DestDir: "{tmp}\native"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: ignoreversion
+#endif
+
 [Code]
 function HasParameter(Name: String): Boolean;
 var Index: Integer;
@@ -46,6 +51,9 @@ begin
     ExpandConstant('{tmp}\amplifier-setup-result.json') + '"';
   Channel := ExpandConstant('{param:CHANNEL|}');
   if Channel <> '' then Result := Result + ' --channel ' + Channel;
+#ifdef DesktopManifestSHA256
+  Result := Result + ' --windows-desktop "' + ExpandConstant('{tmp}\native') + '" --windows-desktop-sha256 {#DesktopManifestSHA256}';
+#endif
   if HasParameter('NOOPEN') then Result := Result + ' --no-open';
   if HasParameter('NOSTART') then Result := Result + ' --no-start';
 end;
@@ -86,6 +94,24 @@ begin
   ExtractArchive(TarFile, ExpandConstant('{tmp}'), '', True, nil);
 end;
 
+#ifdef DesktopManifestSHA256
+procedure PrepareWebView;
+var ExitCode: Integer;
+begin
+  if not Exec(ExpandConstant('{tmp}\native\Amplifier.exe'), '--webview2-status',
+      ExpandConstant('{tmp}\native'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+    RaiseException('Setup could not check the Amplifier window runtime.');
+  if ExitCode = 0 then Exit;
+  WizardForm.StatusLabel.Caption := 'Preparing the Amplifier window...';
+  if (not Exec(ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe'), '/silent /install',
+      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode)) or (ExitCode <> 0) then
+    RaiseException('Microsoft Edge WebView2 could not finish installing. Check your connection and run Setup again.');
+  if (not Exec(ExpandConstant('{tmp}\native\Amplifier.exe'), '--webview2-status',
+      ExpandConstant('{tmp}\native'), SW_HIDE, ewWaitUntilTerminated, ExitCode)) or (ExitCode <> 0) then
+    RaiseException('Microsoft Edge WebView2 is not ready. Run Setup again after its installation finishes.');
+end;
+#endif
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var ExitCode, Index: Integer; Output: TExecOutput; Started: Boolean; Message: String;
 begin
@@ -94,6 +120,9 @@ begin
   // Inno's ordinary extractor handles each compression layer. The download's
   // ExternalSize is its compressed size, never a guessed extracted size.
   PreparePython;
+#ifdef DesktopManifestSHA256
+  PrepareWebView;
+#endif
   WizardForm.StatusLabel.Caption := 'Setting up Amplifier...';
   Started := ExecAndCaptureOutput(ExpandConstant('{tmp}\python\python.exe'),
     SetupArguments, ExpandConstant('{tmp}'), SW_HIDE,

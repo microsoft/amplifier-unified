@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import sys
 
 from . import release_channels
 from .consumer_bundles import _object
@@ -14,6 +15,8 @@ from .consumer_bundles import _object
 async def run(value):
     if not isinstance(value, dict) or value.get("schemaVersion") != 1 or value.get("action") not in {"discover", "install"}:
         raise ValueError("The setup request is invalid.")
+    if "nativeClient" in value and (type(value["nativeClient"]) is not bool or sys.platform != "linux"):
+        raise ValueError("The native setup request is invalid.")
     if os.name == "nt":
         from .consumer_online_windows import run as windows
         return await windows(value)
@@ -42,7 +45,8 @@ async def run(value):
             if selected.get('delivery') == value.get('delivery') and saved.get('releaseChannel') == chosen:
                 result = await operations.activate(found['operation'])
                 from .consumer_browser_setup import finish
-                return await asyncio.to_thread(finish, result, no_open=value.get('noOpen', False))
+                return await asyncio.to_thread(finish, result, no_open=value.get('noOpen', False),
+                                               native_client=value.get('nativeClient', False))
         # Reopening Setup observes a saved uncertain effect; it is not new intent
         # to repeat activation or stop/start the installed service.
         return found
@@ -69,18 +73,23 @@ async def run(value):
         return prepared
     result = await operations.activate(prepared["operation"])
     from .consumer_browser_setup import finish
-    return await asyncio.to_thread(finish, result, no_open=value.get("noOpen", False))
+    return await asyncio.to_thread(finish, result, no_open=value.get("noOpen", False),
+                                   native_client=value.get("nativeClient", False))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--request", type=Path, required=True)
+    parser.add_argument("--native-client", action="store_true")
     args = parser.parse_args(argv)
     try:
         raw = args.request.read_bytes()
         if len(raw) > 128 * 1024:
             raise ValueError("The setup request is too large.")
-        result = asyncio.run(run(json.loads(raw, object_pairs_hook=_object)))
+        value = json.loads(raw, object_pairs_hook=_object)
+        if not isinstance(value, dict) or args.native_client != value.get("nativeClient", False):
+            raise ValueError("The native setup mode does not match its request.")
+        result = asyncio.run(run(value))
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
         result = {"schemaVersion": 1, "ok": False, "status": "failed", "message": str(error)}
     print(json.dumps(result, sort_keys=True))

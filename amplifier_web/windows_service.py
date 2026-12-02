@@ -802,6 +802,14 @@ def _run(encoded: str) -> None:
     os.environ.update(spec.launch_roots)
     os.chdir(spec.workspace)
     if spec.supervised:
+        # Launch the workspace before this task's service containment begins.
+        # Stopping a host must not terminate remote windows or their drafts.
+        try:
+            from . import windows_consumer_desktop, windows_consumer_paths
+            root = windows_consumer_paths.from_home(Path(spec.data_dir))
+            windows_consumer_desktop.launch(root, background=True)
+        except (OSError, ValueError, RuntimeError, KeyError):
+            pass  # Desktop availability never prevents the independent service.
         from .windows_jobs import contain_current_host
         contain_current_host()
         started = time.time()

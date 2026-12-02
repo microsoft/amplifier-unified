@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -48,6 +50,84 @@ def test_https_opens_local_instructions_not_untrusted_https_entry(tmp_path, monk
     result = browser.finish(value)
     assert calls == [guide.as_uri()] and result['browserEntry'] == 'setup-guide'
     assert result['browserTrustVerified'] is False
+
+
+@pytest.mark.parametrize('no_open', [False, True])
+def test_native_entry_keeps_guide_and_leaves_all_launching_to_app(tmp_path, monkeypatch, no_open):
+    monkeypatch.setattr(browser.sys, 'platform', 'linux')
+    monkeypatch.setenv('DISPLAY', ':8')
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'desktop'))
+    guidance = {'guide': str(tmp_path / 'guide.html'), 'trustChanged': False}
+    monkeypatch.setattr(browser, 'browser_guidance', lambda value: guidance)
+    monkeypatch.setattr(browser, 'open_browser', lambda *_: pytest.fail('native app owns launching'))
+    value = {'ok': True, 'status': 'ready', 'launcher': str(tmp_path / 'bin/amplifier'),
+             'network': {'origin': 'https://localhost:8941'}, 'service': {'ready': True}}
+    result = browser.finish(value, no_open=no_open, native_client=True)
+    assert result['nativeClient'] is True and result['browserSetup'] == guidance
+    assert result['browserTrustVerified'] is False
+    assert not (tmp_path / 'desktop').exists()
+    assert 'shortcut' not in result and 'browserLaunchRequested' not in result
+
+
+@pytest.mark.parametrize('kind', ['current', 'previous', 'branded', 'custom', 'symlink', 'foreign', 'writable', 'hardlink'])
+def test_native_retires_only_exact_ordinary_owned_browser_shortcut(tmp_path, monkeypatch, kind):
+    launcher = tmp_path / 'installed/bin/amplifier-unified'
+    target = tmp_path / 'desktop/amplifier-unified.desktop'
+    browser.desktop_entry(launcher, target)
+    icon, content, recognized = browser._desktop_contents(launcher, target)
+    if kind == 'previous':
+        target.write_text(next(text for text in recognized if 'Icon=applications-development' in text))
+    elif kind == 'branded':
+        target.write_text(next(text for text in recognized if ' open\n' in text and 'Icon=applications-development' not in text))
+    elif kind == 'custom':
+        target.write_text(content + 'Actions=UserChoice;\n')
+    elif kind == 'symlink':
+        target.rename(tmp_path / 'keep.desktop')
+        target.symlink_to(tmp_path / 'keep.desktop')
+    elif kind == 'foreign':
+        monkeypatch.setattr(browser.os, 'getuid', lambda: target.stat().st_uid + 1)
+    elif kind == 'writable':
+        target.chmod(0o666)
+    elif kind == 'hardlink':
+        os.link(target, tmp_path / 'keep.desktop')
+    before, icon_before = target.read_bytes(), icon.read_bytes()
+    removed = browser.retire_browser_shortcut(launcher, target)
+    assert removed is (kind in {'current', 'previous', 'branded'})
+    if not removed:
+        assert target.read_bytes() == before
+    else:
+        assert not target.exists()
+    assert icon.read_bytes() == icon_before
+
+
+def test_explicit_native_backend_mode_rejects_mismatch_before_discovery(tmp_path, monkeypatch, capsys):
+    request = tmp_path / 'request.json'
+    request.write_text(json.dumps({'schemaVersion': 1, 'action': 'install', 'nativeClient': True}))
+    async def unexpected(value):
+        pytest.fail('mismatched native mode must not execute setup')
+    monkeypatch.setattr(backend, 'run', unexpected)
+    assert backend.main(['--request', str(request)]) == 1
+    assert json.loads(capsys.readouterr().out)['status'] == 'failed'
+
+
+def test_older_selected_backend_rejects_native_option_before_effect(tmp_path, monkeypatch):
+    """An actual old argparse process cannot silently ignore the new JSON mode."""
+    old = tmp_path / 'old-backend.py'
+    effect = tmp_path / 'should-not-exist'
+    old.write_text('import argparse,pathlib\np=argparse.ArgumentParser()\np.add_argument("--request", required=True)\n'
+                   'p.parse_args()\npathlib.Path(' + repr(str(effect)) + ').write_text("effect")\n')
+    original = subprocess.run
+    calls = []
+    def selected(command, **options):
+        assert command[1:5] == ['-B', '-I', '-m', 'amplifier_web.consumer_online_setup']
+        calls.append(command)
+        return original([sys.executable, '-B', '-I', str(old), *command[5:]], **options)
+    monkeypatch.setattr(bootstrap.subprocess, 'run', selected)
+    with pytest.raises(RuntimeError, match='did not return a result'):
+        bootstrap._backend(sys.executable, {'schemaVersion': 1, 'action': 'install', 'nativeClient': True},
+                           tmp_path / 'request.json')
+    assert '--native-client' in calls[0] and len(calls) == 1
+    assert not effect.exists()
 
 
 @pytest.mark.parametrize('status', ['ready', 'installed'])
@@ -165,8 +245,8 @@ def test_guide_refresh_preserves_unrecognized_or_unowned_files(tmp_path, monkeyp
     assert guide.read_bytes() == before_guide and certificate.read_bytes() == before_certificate
 
 
-@pytest.mark.parametrize('platform', ['posix', 'nt'])
-def test_shared_bootstrap_routes_exact_selected_request_to_canonical_backend(tmp_path, monkeypatch, platform):
+@pytest.mark.parametrize('platform,native_mode', [('posix', False), ('nt', False), ('posix', True)])
+def test_shared_bootstrap_routes_exact_selected_request_to_canonical_backend(tmp_path, monkeypatch, platform, native_mode):
     """Real bootstrap request serialization + backend dispatch, fake OS effects."""
     target = 'windows-x86_64' if platform == 'nt' else 'linux-aarch64'
     def artifact(name):
@@ -182,6 +262,8 @@ def test_shared_bootstrap_routes_exact_selected_request_to_canonical_backend(tmp
         inputs = folder / 'inputs'; inputs.mkdir(parents=True)
         return inputs, {'directory': str(folder / 'payload'), 'python': str(folder / 'payload/python/python.exe')}
     monkeypatch.setattr(bootstrap, '_prepare', prepare)
+    if native_mode:
+        monkeypatch.setattr(bootstrap.sys, 'platform', 'linux')
     monkeypatch.setattr(backend, 'os', SimpleNamespace(name=platform))
     destination = tmp_path / 'destination'
     witness = {'exact': 'saved service and user paths'}
@@ -214,17 +296,23 @@ def test_shared_bootstrap_routes_exact_selected_request_to_canonical_backend(tmp
     def process(command, **options):
         assert command[1:5] == ['-B', '-I', '-m', 'amplifier_web.consumer_online_setup']
         request = json.loads(Path(command[-1]).read_bytes())
+        assert ('--native-client' in command) is (request.get('nativeClient') is True)
         calls.append(request)
         response = asyncio.run(backend.run(request))
         return SimpleNamespace(returncode=0, stdout=json.dumps(response))
     monkeypatch.setattr(bootstrap.subprocess, 'run', process)
     args = SimpleNamespace(destination=str(destination), channel='preview', yes=True, json=True,
-        repair=True, adopt_existing=False, make_shared_private=False, no_open=True, no_start=True)
+        repair=True, adopt_existing=False, make_shared_private=False, no_open=True, no_start=True,
+        native_client=native_mode)
     result = bootstrap.install(args)
     assert result['status'] == 'installed'
     assert [row['action'] for row in calls] == ['discover', 'install']
     assert calls[-1]['delivery']['recipe'] == recipe
     assert calls[-1]['startup'] is False and calls[-1]['noOpen'] is True and calls[-1]['repair'] is True
+    assert calls[-1].get('nativeClient', False) is native_mode
+    if native_mode:
+        assert result['nativeClient'] is True
+        assert 'shortcut' not in result and 'browserLaunchRequested' not in result
     assert requests[-1]['releaseChannel' if platform == 'posix' else 'channel'] == 'preview'
     if platform == 'posix':
         assert requests[-1]['selection'] is witness

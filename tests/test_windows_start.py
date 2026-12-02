@@ -325,9 +325,13 @@ def _start_stand_ins(monkeypatch, root, events, opened):
 @NATIVE
 def test_native_second_start_during_a_start_does_nothing_and_the_first_shows_its_sign(tmp_path, monkeypatch):
     """The real lock and the real sign in the launcher's start; one browser command for two starts."""
+    from amplifier_web.windows_files import address, directory
     user = _user()
-    root = tmp_path / "installation"
-    root.mkdir()
+    root = address(tmp_path / "installation")
+    # The real native-selection reader requires the same private root as Setup.
+    # Ordinary mkdir belongs to Administrators on the elevated runner.
+    with directory(root, owned_root=root, create=True):
+        pass
     events, opened, signs, results = [], threading.Event(), [], []
     _start_stand_ins(monkeypatch, root, events, opened)
     real_sign = windows_start.sign

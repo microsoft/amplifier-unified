@@ -372,7 +372,7 @@ def folder_state(monkeypatch, root, state):
 
 
 def opening_launch(tmp_path, monkeypatch, outcome, *, listed=True, during=None, events=None, steps=(),
-                   open_browser=True, progress=None):
+                   open_browser=True, progress=None, native=False):
     """Launch with trust established, up to the one `open` command; record every effect.
 
     `during` is the state that the folder gets while the `open` command runs
@@ -380,6 +380,8 @@ def opening_launch(tmp_path, monkeypatch, outcome, *, listed=True, during=None, 
     `steps` are the names that the start step reports.
     """
     from amplifier_web import windows_installation, windows_consumer_shell, deployment, browser_entry, updates
+    from amplifier_web import windows_consumer_desktop
+    monkeypatch.setattr(windows_consumer_desktop, "launch", lambda root: native)
     monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
     monkeypatch.setattr(consumer, "environment", lambda *a: {"private": "environment"})
     monkeypatch.setattr(windows_consumer_shell, "listed", lambda root: listed)

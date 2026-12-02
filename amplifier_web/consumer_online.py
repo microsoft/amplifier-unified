@@ -42,8 +42,12 @@ def _backend(python, request, request_path):
     # untouched. The selected runtime's site-packages supplies all dependencies.
     # The backend owns phase deadlines and recovery. An outer deadline can kill
     # that owner between valid phases while its installation child keeps running.
-    result = subprocess.run([str(python), "-B", "-I", "-m", "amplifier_web.consumer_online_setup",
-                             "--request", str(request_path)], capture_output=True, text=True,
+    command = [str(python), "-B", "-I", "-m", "amplifier_web.consumer_online_setup"]
+    if request.get("nativeClient") is True:
+        # Old backends must reject this option before any setup effect, rather
+        # than silently ignore a new JSON field and create a browser shortcut.
+        command.append("--native-client")
+    result = subprocess.run([*command, "--request", str(request_path)], capture_output=True, text=True,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if len(result.stdout) > 128 * 1024:
         raise ValueError("The setup response is too large.")
@@ -66,6 +70,9 @@ def _prepare(selection, folder):
 def install(args):
     if hasattr(os, "getuid") and os.getuid() == 0:
         raise ValueError("Run Amplifier setup as the account that will use it, not as administrator.")
+    native_client = getattr(args, "native_client", False)
+    if native_client and sys.platform != "linux":
+        raise ValueError("This native setup mode is for the Ubuntu app.")
     destination = Path(args.destination) if args.destination else default_destination()
     if not destination.is_absolute():
         raise ValueError("Choose an absolute installation folder.")
@@ -100,6 +107,15 @@ def install(args):
                    "channel": chosen, "yes": yes, "repair": args.repair,
                    "adoptExisting": args.adopt_existing, "makeSharedPrivate": args.make_shared_private,
                    "noOpen": args.no_open}
+        if native_client:
+            request["nativeClient"] = True
+        if getattr(args, "windows_desktop", None):
+            if sys.platform != "win32" or not args.windows_desktop.is_absolute() or not args.windows_desktop_sha256:
+                raise ValueError("Use the native Windows installer for this app package.")
+            module = Path(prepared["python"]).parent / "Lib/site-packages/amplifier_web/windows_consumer_desktop.py"
+            if not module.is_file():
+                raise ValueError("This update channel does not yet include the native Windows app. Choose a compatible channel.")
+            request["windowsDesktop"] = {"directory": str(args.windows_desktop), "sha256": args.windows_desktop_sha256}
         if args.no_start:
             request["startup"] = False
         result = _backend(prepared["python"], request, folder / "install.json")
@@ -119,7 +135,10 @@ def main(argv=None):
     parser.add_argument("--no-open", action="store_true")
     parser.add_argument("--no-start", action="store_true")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--native-client", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--result-file", type=Path)
+    parser.add_argument("--windows-desktop", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--windows-desktop-sha256", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
         if args.result_file and not args.result_file.is_absolute():

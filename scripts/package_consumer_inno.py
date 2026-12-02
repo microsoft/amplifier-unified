@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,7 +22,40 @@ def define(name, value):
     return '#define ' + name + ' "' + value + '"\n'
 
 
-def compose(*, archive, archive_sha256, target, output, compiler=None, sign_tool=None):
+def _desktop(client, client_manifest, prerequisite, prerequisite_manifest, output, target):
+    from package_consumer_desktop import _client_metadata, _validate_client_tree
+    sys.path.insert(0, str(ROOT))
+    from amplifier_web.windows_consumer_desktop import MANIFEST, inventory, source_info
+    client, client_manifest, prerequisite, prerequisite_manifest = map(Path, (client, client_manifest, prerequisite, prerequisite_manifest))
+    metadata = _client_metadata(client_manifest, target)
+    _validate_client_tree(client, mac=False)
+    if metadata['entrypoint'] != 'Amplifier.exe':
+        raise ValueError('Use the ordinary Amplifier Windows app entry.')
+    runtime = json.loads(prerequisite_manifest.read_bytes())
+    if (runtime.get('schema_version') != 1 or runtime.get('product') != 'microsoft-edge-webview2-bootstrapper'
+            or runtime.get('signature') != 'Valid' or not re.search(r'(^|,\s*)O=Microsoft Corporation(,|$)', runtime.get('publisher', ''))
+            or runtime.get('url') != 'https://go.microsoft.com/fwlink/p/?LinkId=2124703'
+            or prerequisite.is_symlink() or prerequisite.stat().st_size != runtime.get('bytes')
+            or digest(prerequisite) != runtime.get('sha256')):
+        raise ValueError('Use the producer-verified Microsoft WebView2 bootstrapper.')
+    destination = output / 'native'
+    shutil.copytree(client, destination, symlinks=False)
+    files = []
+    for path in sorted(destination.rglob('*')):
+        if path.is_file():
+            files.append({'path': path.relative_to(destination).as_posix(), 'size': path.stat().st_size, 'sha256': digest(path)})
+    value = {key: metadata[key] for key in ('schema_version', 'product', 'version', 'source', 'entrypoint')}
+    value.update(targets=[target], files=files)
+    raw = (json.dumps(value, sort_keys=True) + '\n').encode()
+    inventory(raw, target)
+    (destination / MANIFEST).write_bytes(raw)
+    selected, _, _ = source_info(destination, digest(destination / MANIFEST), target)
+    shutil.copyfile(prerequisite, output / 'MicrosoftEdgeWebview2Setup.exe')
+    return selected, runtime
+
+
+def compose(*, archive, archive_sha256, target, output, compiler=None, sign_tool=None,
+            client=None, client_manifest=None, prerequisite=None, prerequisite_manifest=None):
     if target not in {"windows-x86_64", "windows-aarch64"}:
         raise ValueError("Inno Setup requires a Windows target")
     archive, output = Path(archive), Path(output)
@@ -42,6 +76,13 @@ def compose(*, archive, archive_sha256, target, output, compiler=None, sign_tool
     definitions = {"BootstrapVersion": metadata["version"], "Target": target,
                    "AllowedArchitecture": "arm64" if target == "windows-aarch64" else "x64compatible",
                    "PythonURL": asset["url"], "PythonSHA256": asset["sha256"], "PythonSize": asset["size"]}
+    native_inputs = (client, client_manifest, prerequisite, prerequisite_manifest)
+    desktop = None
+    if any(value is not None for value in native_inputs):
+        if not all(value is not None for value in native_inputs):
+            raise ValueError('The native app and verified WebView2 prerequisite must be selected together.')
+        desktop, runtime = _desktop(*native_inputs, output, target)
+        definitions['DesktopManifestSHA256'] = desktop['manifestSha256']
     if sign_tool:
         definitions["BootstrapSignTool"] = sign_tool
     (output / "selection.iss").write_text("".join(define(name, value) for name, value in definitions.items()))
@@ -49,6 +90,9 @@ def compose(*, archive, archive_sha256, target, output, compiler=None, sign_tool
               "version": metadata["version"], "source": metadata["source"],
               "bootstrapSha256": archive_sha256, "pythonArchiveSha256": asset["sha256"],
               "compiled": False, "signed": False, "nativeInstallQualified": False}
+    if desktop is not None:
+        result["desktop"] = desktop
+        result["webview2"] = runtime
     if compiler:
         subprocess.run([str(compiler), str(output / "setup.iss")], check=True, timeout=180)
         executable = output / "output" / f"AmplifierSetup-{metadata['version']}-{target}.exe"
@@ -66,6 +110,10 @@ def main():
     parser.add_argument("--target", choices=("windows-x86_64", "windows-aarch64"), required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--compiler", type=Path)
+    parser.add_argument("--client", type=Path)
+    parser.add_argument("--client-manifest", type=Path)
+    parser.add_argument("--prerequisite", type=Path)
+    parser.add_argument("--prerequisite-manifest", type=Path)
     parser.add_argument("--sign-tool", help="Inno SignTool name configured on the build machine")
     print(json.dumps(compose(**vars(parser.parse_args()))))
 

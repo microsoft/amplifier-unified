@@ -3,7 +3,11 @@
 Implementation/coordination record, not another contract. The shared
 [vision](VISION.md), [CX](../../contracts/client-experience.v1.md),
 [CS](../../contracts/client-state.v1.md), [CD](../../contracts/client-development.v1.md)
-and [DC](../../contracts/desktop-client.v1.md) own the promises.
+and [DC](../../contracts/desktop-client.v1.md) own shared host/client meanings.
+The [Amplifier product agreements](https://github.com/microsoft/amplifier/tree/main/docs/product)
+own native workspace, Tempo, shared connections, lifecycle and delivery. Native
+workspace source in the Mac, Windows and [Ubuntu](https://github.com/bkrabach/amplifier-client-linux)
+repositories is under qualification; that does not enlarge a published companion’s scope.
 
 ## Consumers and boundaries
 
@@ -79,10 +83,10 @@ result and limitations. The platform repo retains sanitized evidence and gaps.
 | DSK1: qualify Mac preview gaps | Mac client; existing host APIs | DJ1–7 mapped to Mac clauses, fresh cold Reply/warm PWA, accessibility/display/network and performance evidence; retain untested cases |
 | DSK2: establish compatibility floor | Host + each independently released client | Exact released-host matrix including pairing absence, unsupported protocol, revocation and bounded observations; no inferred minimum |
 | DSK3: qualify Windows client scope | Windows client repo; shared DC/CX/CS and public APIs | Platform vision/contracts, OS mechanism choices, explicit supported subset, fixture peer and Windows DJ1–7 evidence before parity claims |
-| DSK4: integrated workspace | Client + bundled web owners; separate design | Versioned trusted-origin bridge, sign-in, files and navigation acceptance; no arbitrary native API exposure |
+| DSK4: integrated workspace | Client + bundled web owners; separate design | Host-served web UI, normal sign-in, isolated sessions, files and retained per-window drafts/navigation; no arbitrary native API bridge |
 | DSK5: optional device execution | Amplifier Reach public caller/helper, native packaging and Unified presentation | Reuse the existing helper and setup owner; preserve exact device/profile/tab identity, access mode, activity yield, transient Interrupt and unknown-effect recovery. Chat sign-in alone grants no computer control |
 
-DSK4–5 are future design work, not preview release prerequisites. A Windows client
+DSK4 follows the approved native workspace agreement and is under implementation; DSK5 remains a separate capability. Neither is implied by an existing companion release. A Windows client
 need not copy Mac widgets or a Mac-specific companion to satisfy the supported
 journeys. Its supported surfaces and omissions must be explicit.
 

@@ -5842,3 +5842,37 @@ wording below is checked against the product's actual prompts and outcomes.
   uninstalls and leaves the folder, and **No** changes nothing.
 
 Return to [Windows installation steps](../INSTALL-WINDOWS.md).
+
+
+## Native workspace in the online installer
+
+The existing Inno installer may include an exact Windows client selection and the
+producer-verified Microsoft WebView2 bootstrapper. The composer reuses the client
+metadata/tree validators. Inno handles the ordinary runtime prerequisite, then
+passes the selected client tree and inventory digest to the existing online setup
+request. A channel whose installed backend cannot handle that selection is refused
+before installation effects. Shell/headless setup has no native input.
+
+The installed Windows owner copies the client into `bin/desktop` during its saved
+finish operation and binds its identity in `unified-setup-complete.json`. Existing
+`bin` ownership supplies uninstall and after-exit cleanup. Client preferences,
+remote registrations, credentials, web sessions and pending intents stay in the
+client's existing user directory. No second Apps-list entry, task, updater, data
+registry or cleanup owner is introduced. An unchanged selection does not require
+closing native windows; replacing one that is running is refused before setup
+changes the host. Setup never force-closes a draft to replace the client.
+
+The ordinary Start-menu owner still starts the service and handles certificate
+trust. It then registers the exact installed-app key with the client and opens its
+workspace; it does not acquire a browser sign-in grant for that window. The existing
+sign-in task launches the selected tray app before its host containment begins, so
+stopping the service cannot terminate remote windows. Background activation
+registers/observes the installation without starting a stopped service or taking
+focus. Native launch failure does not prevent the independent service from running.
+
+Source checks and compilation do not qualify this integration. Actual Windows
+installation, repair, sign-in, native login and uninstall remain required. Native
+client replacement currently belongs to Setup/repair; application-only updates do
+not claim to update this separately selected client. General automatic native
+component delivery must use the existing release selection/update owner before
+that all-layers promise can be marked complete.

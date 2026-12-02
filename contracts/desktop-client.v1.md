@@ -3,6 +3,8 @@
 Clause prefix: **DC**. Parent: [shared-client vision](../docs/clients/VISION.md).
 Records the accepted desktop behavior for independently released clients.
 Approval of the promises is not evidence that every platform implements them.
+The [Amplifier product agreements](https://github.com/microsoft/amplifier/tree/main/docs/product)
+own the integrated native workspace, shared connections and local lifecycle.
 
 ## Who builds against this
 
@@ -56,10 +58,14 @@ Explicit Open chat / Compose / Settings -> deliberate focus transition
    Affected: people opening updates and operators of the host.
 
 5. **DC5 — Optional surfaces add no authority.** Hiding the companion leaves the
-   client's connection and notification policy intact; quitting ends its client
-   connections, not accepted host work. Chat pairing grants no local browser or
-   desktop execution. Broken: enabling artwork grants device control or hiding it
-   cancels work. Affected: desktop users and other observers.
+   client's connection and notification policy intact. Closing a workspace leaves
+   work running. Explicit Quit of an integrated app follows the
+   [product lifecycle](https://github.com/microsoft/amplifier/blob/main/docs/product/contracts/lifecycle.v1.md):
+   stop only its validated installation-owned local service, with an informed
+   choice if work may be interrupted. Remote and separately owned services continue.
+   Viewing or chat pairing grants no service-control or computer-use authority.
+   Broken: closing a view kills work, or Quit stops a remote service.
+   Affected: desktop users and other observers.
 
 6. **DC6 — Recovery keeps the destination.** Quick and notification replies use
    CS1/CS4 with the captured host/chat and durable command identity. Reconnect,

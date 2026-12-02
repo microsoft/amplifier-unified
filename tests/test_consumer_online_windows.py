@@ -582,8 +582,11 @@ def prepared_repair(tmp_path, monkeypatch, private, selected):
     (root / online.uninstall.STARTED).write_text(json.dumps(started))
     (root / 'new.json').write_text(json.dumps({'schema': 2, 'kind': online.payload.KIND,
         'version': value['version'], 'source': value['revision'], 'delivery': value['delivery']}))
-    for name in (online.payload.RECEIPT, online.payload.QUALIFICATION, online.uninstall.COMPLETE):
+    for name in (online.payload.RECEIPT, online.payload.QUALIFICATION):
         (root / name).write_text('{}')
+    # A prepared repair retains the earlier installation's real completion shape.
+    (root / online.uninstall.COMPLETE).write_text(json.dumps(online._complete({
+        **value, 'version': '1.0.0', 'revision': 'c' * 40, 'operation': 'd' * 32})))
     (home / 'history').write_text('original conversation')
     state = {'calls': [], 'current': {'version': '1.0.0', 'revision': 'c' * 40,
               'installation': {'prefix': str(root / 'host/python'), 'digest': 'd' * 64}},
