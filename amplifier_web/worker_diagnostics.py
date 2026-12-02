@@ -164,6 +164,8 @@ _COMMAND_CLASS_LABELS = frozenset(label for _, label in _COMMAND_ERROR_CLASSES) 
 _COMMAND_OS_LABELS = frozenset(label for kind, label in _COMMAND_ERROR_CLASSES
                              if issubclass(kind, OSError))
 _READER_FRAME_SOURCES = (
+    ('amplifier_web.execution_suspension', 'Suspension', 'request', 'execution.pause'),
+    ('amplifier_module_loop_live.runtime', 'Runtime', 'request_pause', 'live.pause'),
     ('amplifier_web.runtime', 'RuntimeManager', '_read', 'runtime.reader'),
     ('amplifier_web.runtime', '_BoundedWorkerLines', 'readline', 'runtime.readline'),
     ('amplifier_web.runtime', None, '_wait_worker', 'runtime.wait'),

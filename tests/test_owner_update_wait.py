@@ -272,6 +272,70 @@ async def test_maintenance_failure_keeps_bounded_internal_cause_without_new_stat
     assert not app.runtime.sent
 
 
+@pytest.mark.parametrize('boundary', ['adapter', 'native'])
+async def test_actual_pause_refusal_keeps_owner_frames_through_maintenance_log(
+        waiting, monkeypatch, caplog, boundary):
+    """Real pause refusals, validated worker reply and existing updater logger; no live install."""
+    import test_execution_suspension as native
+    from amplifier_web import worker_diagnostics as diagnostics
+    app = waiting
+    state = await native.mount(app.data_dir / 'pause-refusal', native.Provider(), native.Effect())
+    secret = 'private wrapper message/token/path'
+    captured = []
+    original = app.runtime.control
+    async def refuse(sid, operation, args, **kwargs):
+        if operation != 'execution.pause':
+            return await original(sid, operation, args, **kwargs)
+        if kwargs.get('guard'):
+            kwargs['guard']()
+        try:
+            await state.owner.request(args['epoch'], resume_after_handoff=args['resumeAfterHandoff'])
+        except (ValueError, RuntimeError) as actual:
+            codes = ((native.saved.Suspension.request.__code__, 'execution.pause'),
+                     (native.Runtime.request_pause.__code__, 'live.pause'))
+            frames, frame = [], actual.__traceback__
+            while frame is not None:
+                for code, label in codes:
+                    if frame.tb_frame.f_code is code:
+                        frames.append({'source': label, 'offset': frame.tb_lineno - code.co_firstlineno})
+                frame = frame.tb_next
+            facts = diagnostics.command_failure_facts(actual)
+            assert facts == {'errors': [{'class': type(actual).__name__, 'frames': frames}],
+                             'truncated': False}
+            witness = {'schema': 1, 'origin': 'worker_reply', 'factsStatus': 'valid', **facts}
+            assert diagnostics.validate_runtime_failure_witness(witness) == witness
+            captured.append(witness)
+            error = RuntimeError(secret)
+            error._runtime_failure_witness = witness
+            raise error from None
+        raise AssertionError('The selected native boundary must refuse pause')
+    try:
+        if boundary == 'native':
+            # The adapter admits a generation; native refusal checks the absent
+            # accepted input. This is a synthetic boundary, not a live cause claim.
+            state.runtime.generation = {'id': 'private-generation', 'initial_input_id': 'missing-input'}
+        monkeypatch.setattr(app.runtime, 'control', refuse)
+        with caplog.at_level(logging.WARNING, logger=drain.__name__):
+            await safe_update.enroll(app.update_manager)
+            await safe_update.enroll(app.update_manager)
+        assert len(captured) == 1
+        frames = captured[0]['errors'][0]['frames']
+        assert [frame['source'] for frame in frames] == (
+            ['execution.pause'] if boundary == 'adapter' else ['execution.pause', 'live.pause'])
+        logs = [record for record in caplog.records if record.name == drain.__name__]
+        assert len(logs) == 1 and logs[0].exc_info is None
+        message = logs[0].getMessage()
+        assert message == ('Agent maintenance execution.pause failed (outcome-unknown): '
+                           + json.dumps(captured[0], sort_keys=True))
+        row = next(iter(app.state['updates']['drain']['workers'].values()))
+        assert row['unknown'] and row['waitingFor'] == ['pause-outcome-unknown']
+        assert secret not in message and secret not in json.dumps(row)
+        assert str(app.data_dir) not in message and 'private-generation' not in message
+        assert not app.runtime.sent
+    finally:
+        await native.close(state)
+
+
 async def test_between_generations_finishes_naturally_without_refused_pause(waiting):
     app = waiting
     app.runtime.snapshot['canPause'] = False

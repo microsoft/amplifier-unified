@@ -536,6 +536,37 @@ def test_command_frame_owner_supports_script_main_without_imports(monkeypatch):
     assert diagnostics.command_failure_facts(error)['errors'][0]['frames'] == []
 
 
+@pytest.mark.parametrize('label', ['execution.pause', 'live.pause'])
+def test_pause_frames_require_exact_loaded_code_without_imports(monkeypatch, label):
+    import builtins
+    import types
+    from amplifier_web import execution_suspension, worker_diagnostics as diagnostics
+    from amplifier_module_loop_live import runtime
+    module, owner, method = ((execution_suspension, execution_suspension.Suspension, 'request')
+        if label == 'execution.pause' else (runtime, runtime.Runtime, 'request_pause'))
+    function = vars(owner)[method]
+    error = RuntimeError('private message/token/path')
+    error.__traceback__ = _command_traceback(function, args=(None, 'private-epoch'))
+    clone = function.__code__.replace()
+    assert clone == function.__code__ and clone is not function.__code__
+    copied = types.FunctionType(clone, function.__globals__, function.__name__)
+    copied.__kwdefaults__ = function.__kwdefaults__
+    cloned_error = RuntimeError('private clone')
+    cloned_error.__traceback__ = _command_traceback(copied, args=(None, 'private-epoch'))
+    def no_import(*args, **kwargs):
+        raise AssertionError('diagnostics must not import pause owners')
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, '__import__', no_import)
+        facts = diagnostics.command_failure_facts(error)
+        assert facts == {'errors': [{'class': 'RuntimeError', 'frames': [
+            {'source': label, 'offset': 7}]}], 'truncated': False}
+        assert diagnostics.command_failure_facts(cloned_error)['errors'][0]['frames'] == []
+        assert diagnostics.validate_command_failure_facts(facts) == facts
+        patch.delitem(sys.modules, module.__name__)
+        assert diagnostics.command_failure_facts(error)['errors'][0]['frames'] == []
+    assert 'private' not in json.dumps(facts)
+
+
 def test_command_failure_chain_context_cycles_and_empty_input_are_bounded():
     from amplifier_web.worker_diagnostics import command_failure_facts
     rows = [{'class': 'RuntimeError', 'frames': []}]
