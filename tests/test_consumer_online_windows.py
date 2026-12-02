@@ -480,7 +480,8 @@ def prepared_repair(tmp_path, monkeypatch, private, selected):
               'installation': {'prefix': str(root / 'host/python'), 'digest': 'd' * 64}},
              'target': None, 'handoff': False, 'references': [], 'left': False,
              'run': {'pid': 42, 'created': 1234},
-             'observation': {'state': 4, 'instances': 1}, 'spec': SimpleNamespace(registration_id='c' * 32)}
+             'observation': {'state': 4, 'instances': 1, 'xml': '<owned-task />'},
+             'spec': SimpleNamespace(registration_id='c' * 32)}
     state['health'] = {'ok': True, 'processVerified': True, **state['run']}
     owner = SimpleNamespace(spec=state['spec'], launcher=online.payload.prefix(root),
         handoff_in_flight=lambda: state['handoff'], run=lambda: state['run'])
@@ -614,7 +615,7 @@ async def test_current_state_repair_refuses_unconfirmed_or_changed_state(prepare
         else:
             (saved.root / 'new').symlink_to(saved.path.parent, target_is_directory=True)
     before = saved.path.read_bytes(), (saved.root / online.uninstall.STARTED).read_bytes()
-    with pytest.raises((OSError, ValueError)):
+    with pytest.raises((OSError, ValueError, refresh.Refused)):
         await online._retire_preparation(saved.root, saved.operation)
     assert saved.path.read_bytes() == before[0]
     assert (saved.root / online.uninstall.STARTED).read_bytes() == before[1]
@@ -743,3 +744,185 @@ async def test_explicit_repair_makes_a_new_operation_from_current_startup_and_ch
     assert result['status'] == 'unknown' and len(calls) == 1 and calls[0][1] == 'maintenance'
     assert online._started(saved.root)['id'] == calls[0][0]['operation']
     assert saved.path.exists() and (saved.home / 'history').read_text() == 'original conversation'
+
+
+@pytest.fixture
+def stopped_preparation(prepared_repair, monkeypatch):
+    from amplifier_web import windows_task_runtime as runtime, installation_health
+    saved = prepared_repair
+    saved.state.update(run=None, runtime_record=None, native_process=None)
+    saved.state['observation'].update(state=3, instances=0)
+    monkeypatch.setattr(runtime, 'read', lambda spec: saved.state['runtime_record'])
+    monkeypatch.setattr(runtime, 'process', lambda pid: nullcontext(saved.state['native_process']))
+    monkeypatch.setattr(installation_health, 'status', lambda *args, **kwargs: pytest.fail('Do not start or probe a stopped host'))
+    return saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('exited_record', [False, True])
+@pytest.mark.parametrize('active_selection', [False, True])
+async def test_stopped_preparation_uses_native_exit_proof_and_keeps_history(stopped_preparation, exited_record, active_selection):
+    saved = stopped_preparation
+    if active_selection:
+        saved.state['target'] = {'version': '1.1.0', 'revision': 'e' * 40,
+                                'bootstrap': saved.state['current']['installation'],
+                                'prefix': saved.home / 'updates/a/current/python'}
+    if exited_record:
+        saved.state['runtime_record'] = {'pid': 42, 'created': 1234, 'image': r'C:\Amplifier\python.exe'}
+        saved.state['native_process'] = {**saved.state['runtime_record'], 'exited': lambda: True}
+    before = saved.path.read_bytes(), (saved.home / 'history').read_bytes()
+    await online._retire_preparation(saved.root, saved.operation)
+    assert not (saved.root / 'new').exists() and not (saved.root / online.uninstall.STARTED).exists()
+    assert (saved.path.read_bytes(), (saved.home / 'history').read_bytes()) == before
+    assert json.loads(saved.previous.read_bytes())['outcome'] == 'unverified'
+    observations = [call for call in saved.state['calls'] if isinstance(call, tuple) and call[0] == 'processes']
+    assert len(observations) == 1
+    assert {str(saved.root / 'host'), str(saved.home), str(saved.root / 'new')} <= set(observations[0][1])
+    if active_selection:
+        assert str(saved.state['target']['prefix']) in observations[0][1]
+        assert saved.state['calls'].count('verify-active') == 1
+    assert saved.state['run'] is None and saved.state['observation']['state'] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['live-native-run', 'native-visibility', 'installed-process', 'worker-process',
+                                  'unknown-journal', 'completed-journal', 'handoff', 'unknown-state'])
+async def test_stopped_preparation_refuses_live_or_uncertain_installation(stopped_preparation, monkeypatch, change):
+    from amplifier_web import windows_task_runtime as runtime, windows_launcher_refresh as refresh
+    saved = stopped_preparation
+    if change in {'live-native-run', 'native-visibility'}:
+        saved.state['runtime_record'] = {'pid': 42, 'created': 1234, 'image': r'C:\Amplifier\python.exe'}
+        saved.state['native_process'] = {**saved.state['runtime_record'], 'exited': lambda: False}
+        if change == 'native-visibility':
+            def denied(pid): raise PermissionError('Native visibility unavailable')
+            monkeypatch.setattr(runtime, 'process', denied)
+    elif change == 'installed-process': saved.state['references'] = [str(saved.root / 'host')]
+    elif change == 'worker-process': saved.state['references'] = [str(saved.home)]
+    elif change in {'unknown-journal', 'completed-journal'}:
+        (saved.services / refresh.JOURNAL).write_text('{}' if change == 'unknown-journal' else '{"phase":"complete"}')
+    elif change == 'handoff': saved.state['handoff'] = True
+    elif change == 'unknown-state': saved.state['observation']['state'] = 0
+    before = saved.path.read_bytes(), (saved.root / online.uninstall.STARTED).read_bytes()
+    with pytest.raises((OSError, ValueError, RuntimeError)):
+        await online._retire_preparation(saved.root, saved.operation)
+    assert (saved.path.read_bytes(), (saved.root / online.uninstall.STARTED).read_bytes()) == before
+    assert not saved.previous.exists() and 'remove-stage' not in saved.state['calls']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('race', ['task', 'start', 'selection'])
+async def test_stopped_preparation_rechecks_after_its_one_process_observation(stopped_preparation, monkeypatch, race):
+    from amplifier_web import application_retention
+    saved = stopped_preparation
+    def changed(paths):
+        if race == 'task': saved.state['observation']['xml'] = '<replacement-task />'
+        elif race == 'start': saved.state['observation'].update(state=4, instances=1)
+        else: saved.state['current'] = {**saved.state['current'], 'revision': 'e' * 40}
+        return []
+    monkeypatch.setattr(application_retention, 'process_references', changed)
+    with pytest.raises((ValueError, RuntimeError)):
+        await online._retire_preparation(saved.root, saved.operation)
+    assert not saved.previous.exists() and 'remove-stage' not in saved.state['calls']
+
+
+@pytest.mark.asyncio
+async def test_stopped_preparation_rechecks_after_preserving_evidence(stopped_preparation, monkeypatch):
+    saved = stopped_preparation
+    directory = windows_files.directory
+    @contextmanager
+    def changed(path, **kwargs):
+        with directory(path, **kwargs) as owned:
+            original = owned.publish_private
+            def publish(name, value, **options):
+                original(name, value, **options)
+                if name.endswith('-previous.json'):
+                    saved.state['observation'].update(state=4, instances=1)
+            owned.publish_private = publish
+            yield owned
+    monkeypatch.setattr(windows_files, 'directory', changed)
+    with pytest.raises(RuntimeError):
+        await online._retire_preparation(saved.root, saved.operation)
+    assert saved.previous.exists() and (saved.root / 'new/bundle.json').exists()
+    assert (saved.root / online.uninstall.STARTED).exists() and 'remove-stage' not in saved.state['calls']
+
+
+@pytest.mark.asyncio
+async def test_repair_of_stopped_preparation_creates_fresh_operation_without_start(stopped_preparation, monkeypatch, selected):
+    saved = stopped_preparation
+    discover = online.discover
+    def observed(destination):
+        if (saved.root / online.uninstall.STARTED).exists():
+            return discover(destination)
+        return online._result(saved.root, 'installed', 'Existing', kind='consumer', home=str(saved.home),
+                              operation=None, channel='recommended')
+    monkeypatch.setattr(online, 'discover', observed)
+    monkeypatch.setattr(online, '_verified', lambda _: selected)
+    monkeypatch.setattr(online, '_not_older', lambda *args: None)
+    calls = []
+    async def child(root, python, value, phase):
+        calls.append(value)
+        assert value['operation'] != saved.request['operation'] and value['startup'] is False
+        assert phase == 'maintenance' and value['channel'] == 'recommended'
+        return online._result(root, 'unknown', 'New operation retained')
+    monkeypatch.setattr(online, '_child', child)
+    value = {k: v for k, v in saved.request.items() if k not in {'operation', 'phase', 'startup'}}
+    result = await online.run({**value, 'channel': 'recommended'})
+    assert result['status'] == 'unknown' and len(calls) == 1
+    assert online._started(saved.root)['id'] == calls[0]['operation']
+    assert json.loads(saved.previous.read_bytes())['outcome'] == 'unverified'
+
+
+def test_child_failure_retains_closed_facts_without_output_or_credentials(prepared_repair, monkeypatch, capsys):
+    from amplifier_web.update_diagnostics import CommandFailure
+    saved = prepared_repair
+    facts = {'exitCode': 1, 'durationMs': 123, 'stdoutBytes': 50, 'stderrBytes': 20,
+             'errorType': 'PermissionError', 'stdout': 'private-stdout', 'environment': 'private-key',
+             'probe': {'ok': False, 'stage': 'worker-imports', 'errorType': 'ModuleNotFoundError',
+                       'message': 'private-trace'},
+             'commandAttempts': [{'exitCode': 1, 'stderr': 'private-stderr'}]}
+    async def failed(request): raise CommandFailure(facts)
+    monkeypatch.setattr(online, '_effect', failed)
+    original = saved.path.read_bytes()
+    assert online.main(['--request', str(saved.path)]) == 1
+    stdout = capsys.readouterr().out
+    assert json.loads(stdout)['status'] == 'unknown' and 'exitCode' not in stdout
+    path = saved.path.with_name(saved.path.stem + '-failure.json')
+    raw = path.read_text(); retained = json.loads(raw)
+    assert 'private-' not in raw and 'private-' not in stdout
+    assert retained['operation'] == saved.request['operation'] and retained['phase'] == 'maintenance'
+    assert retained['requestSha256'] == hashlib.sha256(original).hexdigest()
+    assert retained['status'] == 'unknown' and retained['error']['errorType'] == 'CommandFailure'
+    assert retained['facts'] == {'exitCode': 1, 'durationMs': 123, 'stdoutBytes': 50, 'stderrBytes': 20,
+        'errorType': 'PermissionError', 'probe': {'ok': False, 'stage': 'worker-imports', 'errorType': 'ModuleNotFoundError'},
+        'commandAttempts': [{'exitCode': 1}]}
+    assert saved.path.read_bytes() == original and (saved.root / online.uninstall.STARTED).exists()
+    # Repeating the failing entry cannot replace the first diagnostic.
+    facts['exitCode'] = 2
+    assert online.main(['--request', str(saved.path)]) == 1
+    assert path.read_text() == raw and json.loads(capsys.readouterr().out)['status'] == 'unknown'
+
+
+def test_diagnostic_write_failure_does_not_replace_original_command_failure(prepared_repair, monkeypatch, capsys):
+    from amplifier_web.update_diagnostics import CommandFailure
+    saved = prepared_repair
+    async def failed(request): raise CommandFailure({'exitCode': 7})
+    monkeypatch.setattr(online, '_effect', failed)
+    directory = windows_files.directory
+    @contextmanager
+    def unavailable(path, **kwargs):
+        with directory(path, **kwargs) as owned:
+            def refused(*args, **kwargs): raise PermissionError('private-diagnostic-error')
+            owned.publish_private = refused
+            yield owned
+    monkeypatch.setattr(windows_files, 'directory', unavailable)
+    assert online.main(['--request', str(saved.path)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result['message'] == str(CommandFailure({})) and result['status'] == 'unknown'
+    assert not saved.path.with_name(saved.path.stem + '-failure.json').exists()
+
+
+def test_failure_diagnostic_requires_request_operation_and_phase_match(prepared_repair):
+    saved = prepared_repair
+    saved.path.write_text(json.dumps({**saved.request, 'operation': 'b' * 32}))
+    online._retain_failure(saved.path, RuntimeError('private-error'))
+    assert not saved.path.with_name(saved.path.stem + '-failure.json').exists()

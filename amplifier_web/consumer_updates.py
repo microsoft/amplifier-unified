@@ -241,6 +241,7 @@ async def read_graph(run, runtime):
 async def qualify_runtime(runtime, *, run=None):
     """Shared installed package qualification for setup and update candidates."""
     from .app_updates import PROBE, validated_extras
+    from .consumer_setup_operations import _settled_thread
     from .update_diagnostics import probe_record
     from .updates import process
     run = process if run is None else run
@@ -253,7 +254,7 @@ async def qualify_runtime(runtime, *, run=None):
             or any(report.get(key) is not True for key in flags)):
         raise ValueError("Consumer application did not pass the installed-package probe")
     graph = await read_graph(run, runtime)
-    load_runtime(runtime.folder, expected_sha256=runtime.sha256)
+    await _settled_thread(load_runtime, runtime.folder, expected_sha256=runtime.sha256)
     return {"probe": report, "componentGraph": graph, "componentDigest": components.digest(graph), "extras": features}
 
 
@@ -265,9 +266,8 @@ async def stage_candidate(home, archive, *, delivery, revision, version, target,
     candidates never gain a validated receipt or active pointer; maintenance may
     remove their unused original payload while retaining the selection/evidence.
     """
-    from .app_updates import PROBE
+    from .consumer_setup_operations import _settled_thread
     from .deployment import write_private
-    from .update_diagnostics import probe_record
     from .updates import process
     run = process if run is None else run
     delivery = validate_delivery(delivery, version=version, target=target)
@@ -280,10 +280,10 @@ async def stage_candidate(home, archive, *, delivery, revision, version, target,
     options = {"owned_root": home} if os.name == "nt" else {}
     write_private(folder / "selection.json", json.dumps({"schema": 1, "revision": revision,
         "generation": generation, "version": version, "consumerBundle": delivery}), **options)
-    stage_payload(archive, folder / "payload", delivery)
+    await _settled_thread(stage_payload, archive, folder / "payload", delivery)
     validated = {"revision": revision, "generation": generation, "version": version,
                  "extras": [], "consumerBundle": delivery}
-    runtime = selected_runtime(folder, validated)
+    runtime = await _settled_thread(selected_runtime, folder, validated)
     qualification = await qualify_runtime(runtime, run=run)
     validated.update(qualification)
     graph = qualification["componentGraph"]

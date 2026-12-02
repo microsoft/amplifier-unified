@@ -124,6 +124,16 @@ returning or raising. No manifest-sized future queue, validation cache or detach
 thread outlives this owner. The full validation after package probes remains: a
 probe that changes the payload must not produce a qualification receipt.
 
+Consumer candidate preparation runs extraction/composition, selected-runtime
+validation and the final post-probe inventory off the host loop through the
+existing settled-thread owner. Each operation finishes before the next begins;
+cancellation joins the current operation before the candidate can be reclaimed
+and never publishes its qualification. The held-work regression makes real HTTP
+health requests while each phase waits, then checks repeated cancellation,
+late worker failure and safe cleanup. This changes responsiveness, not the number
+of verified files or total preparation time. Activation's separate inventory and
+its admission checks are outside this preparation-only result.
+
 Startup's `update_readiness.qualify_successor` can make the first installed-app
 observation when a newer published installation supersedes an older pending
 restart. That cold observation verifies the complete packaged payload; its work
