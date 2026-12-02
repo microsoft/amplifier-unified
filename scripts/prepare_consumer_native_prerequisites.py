@@ -21,6 +21,7 @@ REPOSITORY = "https://github.com/microsoft/vcpkg"
 REVISION = "ba33ef1a2fb3c6519e819cd767bb8fd1677f1323"
 TRIPLET = "arm64-windows-static-md"
 TARGET = "windows-aarch64"
+CMAKE_TOOLCHAIN_ENV = "CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc"
 BUILD_VARIABLES = frozenset({
     "PATH", "INCLUDE", "LIB", "LIBPATH", "VCINSTALLDIR", "VCTOOLSINSTALLDIR",
     "VCTOOLSVERSION", "VSINSTALLDIR", "VISUALSTUDIOVERSION", "WINDOWSSDKDIR",
@@ -137,12 +138,33 @@ def developer_environment(output, base):
     probe = dict(base, **environment)
     version = subprocess.check_output([str(ninja), "--version"], env=probe,
                                       cwd=output, text=True, timeout=30).strip()
+    # Locked boring-sys2 already uses portable C for Windows cross-builds, but
+    # skips that setting when host == target. cmake-rs supports this native
+    # target-specific toolchain file. Preserve the selected compilers because
+    # cmake-rs delegates compiler selection when a toolchain file is supplied.
+    compiler_path = compiler.as_posix()
+    delimiter = "="
+    while "]" + delimiter + "]" in compiler_path:
+        delimiter += "="
+    quoted_compiler = "[" + delimiter + "[" + compiler_path + "]" + delimiter + "]"
+    cmake_toolchain = Path(output) / "windows-arm64-portable-crypto.cmake"
+    cmake_toolchain.write_text(
+        'set(OPENSSL_NO_ASM ON CACHE BOOL "Use upstream portable crypto" FORCE)\n'
+        + "".join(f'set({name} {quoted_compiler} CACHE FILEPATH "" FORCE)\n'
+                  for name in ("CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER")),
+        encoding="utf-8")
+    environment[CMAKE_TOOLCHAIN_ENV] = str(cmake_toolchain)
     receipt = {"generator": "Ninja", "hostArchitecture": "arm64", "targetArchitecture": "arm64",
                "visualStudioVersion": selected[0].get("installationVersion"),
                "compilerVersion": environment.get("VCTOOLSVERSION"),
                "compilerSha256": digest(compiler), "developerScriptSha256": digest(script),
                "linkerSha256": digest(linker), "linkerTarget": "aarch64-pc-windows-msvc",
-               "ninjaVersion": version, "ninjaSha256": digest(ninja)}
+               "ninjaVersion": version, "ninjaSha256": digest(ninja),
+               "cmakeToolchain": {"file": cmake_toolchain.name, "sha256": digest(cmake_toolchain),
+                                  "target": "aarch64-pc-windows-msvc",
+                                  "options": {"OPENSSL_NO_ASM": "ON",
+                                              "CMAKE_C_COMPILER": compiler_path,
+                                              "CMAKE_CXX_COMPILER": compiler_path}}}
     return environment, receipt
 
 
