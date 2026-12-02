@@ -13,6 +13,7 @@ Synchronous tests with light imports on purpose: the focused native Windows
 lane has no async pytest plugin and no application dependencies.
 """
 from contextlib import contextmanager
+import copy
 import hashlib
 import json
 import os
@@ -412,6 +413,44 @@ def test_setups_record_does_not_supersede_a_recorded_failure(setup_record, scope
     generation = {'generation': 'a' * 32, 'startedAt': 8, 'qualifiedAt': 8.5, 'verifiedAt': 9, 'attemptId': 'x',
                   'configuration': 'c' * 64, 'packages': {'amplifier-core'}, 'components': {'amplifier-core'}}
     assert health.current(state, generation)['detail'] == QUALIFIED
+
+
+@pytest.mark.parametrize('case', ['checked', 'never-checked', 'older-check', 'incomplete-check',
+    'current-error', 'new-failure', 'interrupted', 'unknown-preparation', 'pending-restart',
+    'pending-replacement', 'pending-rollback', 'pending-app', 'available', 'unchecked-application',
+    'changed-settings', 'missing-package', 'changed-package', 'missing-record'])
+def test_later_desired_check_and_real_setup_inventory_report_current_without_qualifying_a_generation(
+        setup_record, case):
+    failure = {'id': 'a' * 32, 'attemptId': 'b' * 32, 'kind': 'ecosystem', 'status': 'failed',
+               'at': 5, 'phase': 'ecosystem-runtime-lock'}
+    state = {**CHECKED, 'lastCheck': 10, 'sequence': {'stage': 'complete', 'install': False},
+             'diagnostics': {'lastFailure': failure, 'activeFailures': {'old': {'latest': failure}}}}
+    if case == 'never-checked':state.pop('lastCheck')
+    elif case == 'older-check':state['lastCheck'] = 4
+    elif case == 'incomplete-check':state['sequence']['stage'] = 'included'
+    elif case == 'current-error':state['error'] = 'A current operation failed.'
+    elif case == 'new-failure':failure['at'] = 11
+    elif case == 'interrupted':failure['status'] = 'interrupted'
+    elif case == 'unknown-preparation':state['diagnostics']['componentPreparation'] = {'retry': {'mode': 'inspect'}}
+    elif case == 'pending-restart':state['pendingRestart'] = {'requestStatus': 'rejected'}
+    elif case == 'pending-replacement':state['pendingReplacement'] = {'unconfirmed': True}
+    elif case == 'pending-rollback':state['pendingRollback'] = {'target': 'c' * 32}
+    elif case == 'pending-app':state['pendingApp'] = {'revision': 'c' * 40}
+    elif case == 'available':state['items'] = [{'status': 'update', 'kind': 'component'}]
+    elif case == 'unchecked-application':state['application'] = {'status': 'not_checked'}
+    elif case == 'missing-package':replace_package(setup_record, 'PyYAML', '6.0.3')
+    elif case == 'changed-package':replace_package(setup_record, 'PyYAML', '6.0.3', '6.0.4')
+    elif case == 'missing-record':(setup_record.receipt / 'runtime-installed.json').unlink()
+    proof = evidence(setup_record)
+    if case == 'changed-settings':proof['configurationChanged'] = True
+    before = copy.deepcopy(state)
+    value = health.current(state, proof)
+    assert (value['status'] == 'current') is (case == 'checked')
+    if case == 'checked':
+        assert value['detail'] == UP_TO_DATE and not value['actionRequired']
+        assert 'selectedFailure' not in value and 'qualified' not in value['detail']
+    assert state == before and failure['status'] in {'failed', 'interrupted'}
+    assert active_release(setup_record.home) == {}
 
 
 def test_the_proof_costs_one_package_read_and_none_when_a_generation_is_selected(setup_record, monkeypatch):

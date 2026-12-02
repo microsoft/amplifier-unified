@@ -106,6 +106,80 @@ def test_activation_retention_limit_alone_is_neutral_and_not_reinstallation():
     assert 'selectedFailure' not in result
 
 
+@pytest.mark.parametrize('phase', ['restart-superseded', 'restart-reconcile'])
+@pytest.mark.parametrize('case', ['verified', 'different-attempt', 'different-target', 'different-result',
+    'different-running-app', 'missing-reconciliation', 'missing-result', 'later-failure',
+    'unordered-result', 'unknown-time', 'malformed-reconciliation', 'contradictory-target',
+    'feature-request', 'pending-restart', 'pending-replacement', 'current-error'])
+def test_current_repair_uses_its_durable_reconciliation_not_a_fabricated_restart_batch(phase, case):
+    # The readiness owner deliberately keeps the original restart failed and
+    # records current verification separately, without a completed restart-ack.
+    target, running = ('a' * 40, 'b' * 40) if phase == 'restart-superseded' else ('b' * 40, 'b' * 40)
+    failure = {'id': '1' * 32, 'attemptId': '2' * 32, 'revision': target,
+        'kind': 'application', 'phase': 'restart-readiness', 'status': 'failed', 'at': 10,
+        'applicationExtras': []}
+    state = {'phase': 'checked', 'sequence': {'stage': 'complete'},
+        'application': {'status': 'current', 'current': '0.141.8', 'runningRevision': running},
+        'applicationResult': {'phase': phase, 'attemptId': '2' * 32, 'version': '0.141.8',
+                              'revision': running, 'verifiedAt': 21},
+        'reconciliation': {'attemptId': '2' * 32, 'version': '0.141.8', 'revision': running, 'verifiedAt': 20},
+        'diagnostics': {'lastFailure': failure, 'activeFailures': {'old': {'latest': failure}},
+                        'events': [], 'completedBatches': []}}
+    if phase == 'restart-superseded':
+        state['reconciliation']['supersedes'] = {'version': '0.138.12', 'revision': target}
+    if case == 'different-attempt':failure['attemptId'] = '3' * 32
+    elif case == 'different-target':failure['revision'] = 'c' * 40
+    elif case == 'different-result':state['applicationResult']['revision'] = 'c' * 40
+    elif case == 'different-running-app':state['application']['runningRevision'] = 'c' * 40
+    elif case == 'missing-reconciliation':state.pop('reconciliation')
+    elif case == 'missing-result':state.pop('applicationResult')
+    elif case == 'later-failure':failure['at'] = 22
+    elif case == 'unordered-result':state['applicationResult']['verifiedAt'] = 19
+    elif case == 'unknown-time':state['reconciliation']['verifiedAt'] = 'unknown'
+    elif case == 'malformed-reconciliation':state['reconciliation'] = ['unreadable']
+    elif case == 'contradictory-target':state['reconciliation']['supersedes'] = {'version': '0.141.9', 'revision': target}
+    elif case == 'feature-request':failure['applicationExtras'] = ['decisions-jev']
+    elif case == 'pending-restart':state['pendingRestart'] = {'requestStatus': 'rejected'}
+    elif case == 'pending-replacement':state['pendingReplacement'] = {'unconfirmed': True}
+    elif case == 'current-error':state['error'] = 'A current operation failed.'
+    before = copy.deepcopy(state)
+    value = health.current(state, {'setupRecord': True, 'packageCount': 3})
+    assert (value['status'] == 'current') is (case == 'verified')
+    assert value['actionRequired'] is (case != 'verified')
+    assert state == before and not state['diagnostics']['completedBatches']
+    assert failure['status'] == 'failed'
+
+
+async def test_setup_health_reuses_the_checked_configuration_witness_before_retiring_old_attention(
+        setup_record, monkeypatch):
+    from amplifier_web.update_sequence import app_selection
+    shared = setup_record.home / 'shared-config'
+    shared.mkdir()
+    monkeypatch.setenv('AMPLIFIER_HOME', str(shared))
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(setup_record.home))
+    state = {'phase': 'checked', 'sequence': {'stage': 'complete'}, 'lastCheck': 10,
+             'application': {'status': 'current'}, 'items': []}
+    manager = SimpleNamespace(home=setup_record.home, directory=setup_record.home / 'updates',
+        diagnostics=SimpleNamespace(state={}), service=SimpleNamespace(state={'updates': state}),
+        inventory=[{'kind': 'included source', 'appSelection': app_selection(setup_record.home)['witness']}])
+    await health.refresh(manager)
+    assert health.projection(manager)['status'] == 'current'
+    (shared / 'settings.yaml').write_text(json.dumps({'config': {'providers': [
+        {'id': 'provider-openai-test', 'module': 'provider-openai', 'config': {'default_model': 'test'}}]}}))
+    await health.refresh(manager)
+    assert manager._active_update_evidence['setupRecord'] is True
+    assert manager._active_update_evidence['configurationChanged'] is True
+    assert health.projection(manager)['status'] == 'unchecked'
+    failure = {'kind': 'ecosystem', 'status': 'failed', 'phase': 'ecosystem-validation', 'at': 5}
+    state['diagnostics'] = {'lastFailure': failure}
+    assert health.projection(manager)['selectedFailure'] == failure
+    # An ordinary fresh check restamps this exact witness; no generation or
+    # provider call is needed to establish which desired settings were checked.
+    manager.inventory[0]['appSelection'] = app_selection(setup_record.home)['witness']
+    await health.refresh(manager)
+    assert health.projection(manager)['status'] == 'current'
+
+
 @pytest.mark.parametrize('case', [
     'withdrawn', 'post-check-idle', 'component-installed',
     'attempt', 'revision', 'drain-attempt', 'waiting', 'installed',
@@ -176,6 +250,7 @@ def test_withdrawn_application_attempt_is_history_not_current_install_verificati
 @pytest.mark.parametrize('failed_phase', [
     'stage', 'host-components', 'host-dependency-extras', 'host-components-record',
     'target-discovery', 'restart-capability', 'activation-validation', 'replacement-artifact',
+    'bootstrap-artifact-compatibility',
     'candidate-artifact', 'candidate-install', 'candidate-probe', 'candidate-version',
     'candidate-components', 'candidate-dependencies', 'candidate-worker-start',
     'candidate-components-record', 'candidate-record', 'candidate-components-recheck',
@@ -2273,3 +2348,18 @@ async def test_deliberate_check_retires_only_stopped_owner_with_automatic_checks
     assert bool(health.pending_preparation(m.diagnostics.state)) is not successor
     assert state['phase'] == 'checked'
     assert calls == {'validate': 0}  # Check never implies Install.
+
+
+@pytest.mark.parametrize('failure', [OSError('unreadable'), ValueError('malformed')])
+async def test_unreadable_current_selection_cannot_reuse_a_setup_health_check(setup_record, monkeypatch, failure):
+    from amplifier_web import update_sequence
+    state = {'phase': 'checked', 'sequence': {'stage': 'complete'}, 'lastCheck': 10,
+             'application': {'status': 'current'}, 'items': []}
+    manager = SimpleNamespace(home=setup_record.home, directory=setup_record.home / 'updates',
+        diagnostics=SimpleNamespace(state={}), service=SimpleNamespace(state={'updates': state}), inventory=[])
+    def unreadable(*args):
+        raise failure
+    monkeypatch.setattr(update_sequence, 'verify_app_selection', unreadable)
+    await health.refresh(manager)
+    assert manager._active_update_evidence == {}
+    assert health.projection(manager)['status'] == 'unverified'
