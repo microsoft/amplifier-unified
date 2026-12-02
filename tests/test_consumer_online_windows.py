@@ -53,9 +53,9 @@ def private(monkeypatch):
 
 
 @pytest.fixture
-def selected(tmp_path):
+def selected(tmp_path, request):
     source = tmp_path / 'selected'
-    delivery = make_payload(source, '2.0.0', 'b' * 40)
+    delivery = make_payload(source, '2.0.0', 'b' * 40, target=getattr(request, 'param', 'windows-x86_64'))
     manifest = json.loads((source / 'bundle.json').read_bytes())
     for name in ('uv/uv.exe', 'uv/LICENSE-MIT', 'git/cmd/git.exe', 'git/bin/bash.exe', 'amplifier-unified.exe'):
         path = source / 'setup/windows' / name
@@ -72,7 +72,7 @@ def selected(tmp_path):
 def request(root, selected):
     source, delivery, manifest = selected
     return {'schemaVersion': 1, 'action': 'install', 'destination': str(root), 'payload': str(source),
-            'version': '2.0.0', 'revision': 'b' * 40, 'target': 'windows-x86_64',
+            'version': '2.0.0', 'revision': 'b' * 40, 'target': delivery['target'],
             'channel': 'preview', 'delivery': delivery, 'yes': True, 'repair': True,
             'noOpen': True, 'startup': False}
 
@@ -554,8 +554,10 @@ async def test_old_preparation_requires_explicit_confirmation_and_repair(prepare
 
 
 @pytest.mark.asyncio
-async def test_repair_retires_only_matching_staging_preserving_the_original_failure(prepared_repair):
+@pytest.mark.parametrize('selected', ['windows-x86_64', 'windows-aarch64'], indirect=True)
+async def test_repair_retires_only_matching_staging_preserving_the_original_failure(prepared_repair, monkeypatch):
     saved = prepared_repair
+    monkeypatch.setattr(online.payload, 'target', lambda: saved.request['target'])
     before = saved.path.read_bytes(), (saved.root / online.uninstall.STARTED).read_bytes()
     protected = {p: p.read_bytes() for p in (saved.root / online.uninstall.COMPLETE,
         saved.root / online.payload.RECEIPT, saved.root / online.payload.QUALIFICATION, saved.home / 'history')}

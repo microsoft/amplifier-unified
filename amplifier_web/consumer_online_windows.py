@@ -67,14 +67,14 @@ def _preparation(root, started):
     if (not isinstance(request, dict) or started.get('phase') != 'preparing' or request.get('schemaVersion') != 1
             or request.get('action') != 'install' or request.get('kind') != 'consumer'
             or request.get('phase') != 'maintenance' or request.get('root') != str(root)
-            or request.get('operation') != started['id'] or request.get('target') != TARGET
+            or request.get('operation') != started['id'] or request.get('target') != payload.target()
             or request.get('delivery') != started.get('selection')
             or not isinstance(request.get('revision'), str)
             or not re.fullmatch('[a-f0-9]{40}', request['revision'])
             or not Path(request['payload']).is_absolute()
             or _raw(root, 'temp/' + stem + '-finish.json') is not None):
         raise ValueError('The earlier setup has no matching preparation request.')
-    validate_delivery(request['delivery'], version=request['version'], target=TARGET)
+    validate_delivery(request['delivery'], version=request['version'], target=payload.target())
     channel(request['channel'])
     selection = {'schema': 2, 'kind': payload.KIND, 'version': request['version'],
                  'source': request['revision'], 'delivery': request['delivery']}
@@ -473,7 +473,7 @@ async def _retire_preparation(root, operation):
             if evidence is None:
                 identity = owned.identity('new')
                 with files.directory(root / 'new', owned_root=root):
-                    manifest = validate_bundle(root / 'new', expected_sha256=request['delivery']['manifestSha256'], target=TARGET)
+                    manifest = validate_bundle(root / 'new', expected_sha256=request['delivery']['manifestSha256'], target=payload.target())
                 if (manifest['version'] != request['version'] or manifest['source'] != request['revision']
                         or owned.identity('new') != identity):
                     raise ValueError('The earlier staged payload changed.')
