@@ -111,26 +111,53 @@ async def test_joined_publication_keeps_both_scopes_and_failure_retry(app,monkey
     assert not app._progress_dirty
 
 
+def _write_scope_violations(filename, source):
+    import ast
+    tree=ast.parse(source)
+    boundaries={'_save_changes','_publish_full','_save_full','_publish','_commit_pending_progress'}
+    # This exact owner publishes private files, not AppService session state.
+    file_writers={function for owner in tree.body
+                  if filename=='windows_files.py' and isinstance(owner,ast.ClassDef)
+                  and owner.name=='PinnedDirectory'
+                  for function in owner.body
+                  if isinstance(function,ast.FunctionDef)
+                  and function.name in {'publish_private','publish_payload'}}
+    violations=[]
+    for function in ast.walk(tree):
+        if not isinstance(function,(ast.FunctionDef,ast.AsyncFunctionDef)):continue
+        for call in ast.walk(function):
+            if not isinstance(call,ast.Call) or not isinstance(call.func,ast.Attribute):continue
+            method=call.func.attr
+            keys={kw.arg for kw in call.keywords}
+            if method in {'_publish','_save','_publish_progress'} and 'session_ids' not in keys:
+                if filename=='service.py' and function.name in boundaries:continue
+                if (function in file_writers and method=='_publish'
+                        and isinstance(call.func.value,ast.Name) and call.func.value.id=='self'):continue
+                violations.append(f'{filename}:{call.lineno}: {method} has no scope')
+            if method in {'_publish_full','_save_full'} and 'reason' not in keys:
+                violations.append(f'{filename}:{call.lineno}: full save has no reason')
+    return violations
+
+
+@pytest.mark.parametrize('filename,owner,receiver,method,allowed', [
+    ('windows_files.py','PinnedDirectory','self','_publish',True),
+    ('windows_files.py','PinnedDirectory','self.app','_publish',False),
+    ('windows_files.py','AnotherOwner','self','_publish',False),
+    ('another_module.py','PinnedDirectory','self','_publish',False),
+    ('windows_files.py','PinnedDirectory','self','_save',False),
+    ('windows_files.py','PinnedDirectory','self','_publish_full',False),
+])
+def test_scope_scanner_distinguishes_private_file_owner(filename,owner,receiver,method,allowed):
+    source=f'class {owner}:\n    def publish_private(self):\n        {receiver}.{method}()\n'
+    assert bool(_write_scope_violations(filename,source)) is not allowed
+
+
 def test_production_writers_declare_scope_or_explicit_full_reconciliation():
     """New callbacks cannot silently inherit a whole-library save."""
-    import ast
     from pathlib import Path
     root=Path(__file__).resolve().parents[1]/'amplifier_web'
-    boundaries={'_save_changes','_publish_full','_save_full','_publish','_commit_pending_progress'}
-    violations=[]
-    for path in root.rglob('*.py'):
-        tree=ast.parse(path.read_text())
-        for function in ast.walk(tree):
-            if not isinstance(function,(ast.FunctionDef,ast.AsyncFunctionDef)):continue
-            for call in ast.walk(function):
-                if not isinstance(call,ast.Call) or not isinstance(call.func,ast.Attribute):continue
-                method=call.func.attr
-                keys={kw.arg for kw in call.keywords}
-                if method in {'_publish','_save','_publish_progress'} and 'session_ids' not in keys:
-                    if path.name=='service.py' and function.name in boundaries:continue
-                    violations.append(f'{path.name}:{call.lineno}: {method} has no scope')
-                if method in {'_publish_full','_save_full'} and 'reason' not in keys:
-                    violations.append(f'{path.name}:{call.lineno}: full save has no reason')
+    violations=[violation for path in root.rglob('*.py')
+                for violation in _write_scope_violations(path.name,path.read_text())]
     assert not violations, '\n'.join(violations)
 
 

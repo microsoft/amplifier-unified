@@ -1966,8 +1966,55 @@ def test_native_held_shortcut_that_changes_during_the_wait_refuses_when_the_hold
         release()
 
 
+@contextmanager
+def _observe_shortcut_save(monkeypatch, path):
+    """Keep the original COM call/result; report only its numeric Save status."""
+    prototype, observed = shell.C.WINFUNCTYPE, []
+    def observing(restype, *types):
+        native_type = prototype(restype, *types)
+        def bind(address):
+            native_call = native_type(address)
+            def call(*args):
+                result = native_call(*args)
+                # IPersistFile.Save(path, TRUE), not SetIconLocation(path, 0).
+                if (types == (shell.C.c_void_p, shell.W.LPCWSTR, shell.W.BOOL)
+                        and len(args) == 3 and args[1] == str(path) and args[2] is True):
+                    observed.append({'signed': shell.C.c_int32(result).value,
+                                     'hex': f'0x{result & 0xffffffff:08X}'})
+                return result
+            return call
+        return bind
+    with monkeypatch.context() as scoped:
+        scoped.setattr(shell.C, 'WINFUNCTYPE', observing)
+        try:
+            yield observed
+        finally:
+            print('SHORTCUT_SAVE ' + json.dumps({'method': 'IPersistFile.Save', 'results': observed}))
+
+
+@pytest.mark.parametrize('status', [0, 1, -2147287007])
+def test_shortcut_save_observer_preserves_one_native_call_and_numeric_result(monkeypatch, capsys, status):
+    calls = []
+    def prototype(restype, *types):
+        def bind(address):
+            def native(*args):
+                calls.append((address, args))
+                return status
+            return native
+        return bind
+    monkeypatch.setattr(shell.C, 'WINFUNCTYPE', prototype, raising=False)
+    path = Path('fixture.lnk')
+    with _observe_shortcut_save(monkeypatch, path) as observed:
+        native = shell.C.WINFUNCTYPE(shell.C.c_long, shell.C.c_void_p, shell.W.LPCWSTR, shell.W.BOOL)(123)
+        assert native(456, str(path), True) == status
+    assert calls == [(123, (456, str(path), True))]
+    assert observed == [{'signed': status, 'hex': f'0x{status & 0xffffffff:08X}'}]
+    assert json.loads(capsys.readouterr().out.removeprefix('SHORTCUT_SAVE '))['results'] == observed
+    assert shell.C.WINFUNCTYPE is prototype
+
+
 @pytest.mark.parametrize("change", ["bytes", "target", "icon"])
-def test_native_changed_shortcut_still_refuses_at_once(native_uninstall, change):
+def test_native_changed_shortcut_still_refuses_at_once(native_uninstall, change, monkeypatch):
     """A shortcut that differs from setup's record is not a held shortcut: no wait, and nothing is removed."""
     native, consumer = native_uninstall, native_uninstall.consumer
     path = native.folder / "Amplifier status.lnk"
@@ -1977,9 +2024,10 @@ def test_native_changed_shortcut_still_refuses_at_once(native_uninstall, change)
         python, links = shell.entries(native.root)
         other = python.with_name("other.exe")
         other.write_bytes(b"MZ")  # A shortcut target must exist. Nothing starts it.
-        with shell.shell_link() as link:
+        with _observe_shortcut_save(monkeypatch, path) as observed, shell.shell_link() as link:
             link.create(path, python if change == "icon" else other, links[path.name],
                         native.root / "workspace", icon=other if change == "icon" else None)
+        assert len(observed) == 1
     with pytest.raises(consumer.Unfinished) as stopped:
         native.run()
     assert stopped.value.step == "entries-check" and type(stopped.value.error) is ValueError, stopped.value.error
