@@ -316,7 +316,9 @@ def test_fast_scope_preserves_the_full_python_checks_and_release_smoke():
     assert smoke[1][0] == ['uv', 'run', '--no-sync', 'pytest', '-q',
         'tests/test_release_notes.py::test_packaged_history_has_current_release_and_retains_initial_changes']
     # The commands above name their files. This one collects every test file.
+    # It runs beside both lanes, so it has the lowest priority.
     assert checks.collection_command('full') == [
+        'nice', '-n', '19',
         'uv', 'run', '--no-sync', 'pytest', '-q', '--collect-only', '-p', 'no:cacheprovider', 'tests']
     assert checks.collection_command('release-smoke') is None
 
