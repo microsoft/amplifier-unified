@@ -8,7 +8,15 @@ from test_release_channels import artifact, recipe
 
 
 @pytest.fixture
-def ready_launcher(monkeypatch):
+def installed_application(monkeypatch):
+    # These cases model an installed package even when pytest itself runs from
+    # an editable checkout. Keep application_state's editable refusal real.
+    monkeypatch.setattr(app_updates.metadata, 'distribution', lambda name:
+        SimpleNamespace(read_text=lambda filename: '{"archive_info":{}}'))
+
+
+@pytest.fixture
+def ready_launcher(monkeypatch, installed_application):
     monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=True))
 
 
@@ -42,7 +50,7 @@ async def test_same_app_new_runtime_and_older_channel(monkeypatch, ready_launche
     assert value["status"] == "current" and value["releaseBehind"]
 
 
-async def test_channel_keeps_update_visible_until_launcher_is_ready(monkeypatch):
+async def test_channel_keeps_update_visible_until_launcher_is_ready(monkeypatch, installed_application):
     chosen = recipe(version=app_updates.__version__)
     monkeypatch.setattr(release_channels, 'resolve', lambda name: {
         'channel': name, 'recipe': chosen, 'artifact': artifact('release.json')})
@@ -53,6 +61,22 @@ async def test_channel_keeps_update_visible_until_launcher_is_ready(monkeypatch)
     assert value['waitingForSettlement'] is True
     assert value['consumerBundle']['recipe'] == chosen
     assert value['detail'] == app_updates.COMPOSED_BOOTSTRAP_WAIT
+
+
+async def test_editable_app_cannot_install_or_wait_for_launcher(monkeypatch):
+    chosen = recipe(version=app_updates.__version__)
+    monkeypatch.setattr(app_updates.metadata, 'distribution', lambda name:
+        SimpleNamespace(read_text=lambda filename: '{"dir_info":{"editable":true}}'))
+    monkeypatch.setattr(release_channels, 'resolve', lambda name: {
+        'channel': name, 'recipe': chosen, 'artifact': artifact('release.json')})
+    monkeypatch.setattr(consumer_updates, 'current_delivery', lambda: None)
+    ready = AsyncMock(side_effect=AssertionError('An editable app cannot settle its launcher'))
+    monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', ready)
+    value = await app_updates.check()
+    assert value['status'] == 'update' and value['canInstall'] is False
+    assert value['waitingForSettlement'] is False
+    assert value['consumerBundle']['recipe'] == chosen
+    ready.assert_not_awaited()
 
 
 async def test_old_launch_pointer_cannot_admit_composed_candidate(tmp_path, monkeypatch):

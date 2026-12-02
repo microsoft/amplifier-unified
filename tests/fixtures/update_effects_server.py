@@ -47,7 +47,8 @@ async def serve():
         available = copy.deepcopy(application)
         checks = []
 
-        async def check():
+        async def check(*, channel=None):
+            assert channel == service.state['settings']['updates']['channel']
             checks.append(copy.deepcopy(available))
             await asyncio.sleep(.2)
             return copy.deepcopy(available)

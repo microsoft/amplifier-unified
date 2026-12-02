@@ -1,8 +1,8 @@
 """App availability is independent of component preparation, not its guards.
 
-These tests use the real manager, app release parser, component inventory, local
-Git remote, source copy/preflight and activation pointer. Only the external
-metadata read fails. Component validation is an explicit test boundary: reaching
+These tests use the real manager, app recipe comparison, component inventory,
+local Git remote, source copy/preflight and activation pointer. Only the external
+channel resolution fails. Component validation is an explicit test boundary: reaching
 it and promoting the fixture is NOT native worker or installed-graph qualification.
 The pending-app case reuses its existing synthetic staging fixture.
 """
@@ -10,15 +10,16 @@ import asyncio
 import copy
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from amplifier_web import app_updates, updates
+from amplifier_web import app_updates, consumer_updates, release_channels, updates
 from amplifier_web.app_updates import check as real_application_check
 from amplifier_web.runtime_environment import ProtectedRuntimeSource
 from amplifier_web.updates import active_release, foundation_home
 from test_pending_app_updates import waiting  # noqa: F401
+from test_release_channels import artifact, recipe
 from test_updates import app, git, prepare, repo  # noqa: F401
 
 
@@ -26,13 +27,11 @@ SOURCE = 'https://example.invalid/repo'
 
 
 def metadata_failure(monkeypatch, reason='unavailable'):
-    """Leave app_updates.check real; inject only its external metadata result."""
-    if reason == 'invalid_response':
-        reader = AsyncMock(return_value='{"tag_name":null}')
-    else:
-        error = TimeoutError if reason == 'timeout' else RuntimeError
-        reader = AsyncMock(side_effect=error('SECRET metadata endpoint'))
-    monkeypatch.setattr(app_updates, 'github_read', reader)
+    """Leave app_updates.check real; fail its synchronous channel resolver."""
+    error = {'invalid_response': ValueError, 'timeout': TimeoutError,
+             'unavailable': RuntimeError}[reason]
+    reader = Mock(side_effect=error('SECRET metadata endpoint'))
+    monkeypatch.setattr(release_channels, 'resolve', reader)
     return reader
 
 
@@ -107,7 +106,7 @@ async def test_failed_app_metadata_still_discovers_stages_and_activates_componen
 
     # RED oracle on 48c006: the old application-status return prevents this call.
     c.inventory.assert_awaited_once_with(indexed=True)
-    reader.assert_awaited_once()
+    reader.assert_called_once_with('recommended')
     row = source_row(c.manager.inventory)
     assert row['status'] == 'update' and row['eligible']
     assert (row['current'], row['latest'], row['ref']) == (c.repo[1], c.repo[2], 'main')
@@ -151,26 +150,21 @@ async def test_failed_app_metadata_still_discovers_stages_and_activates_componen
     assert state['currentStatus']['actionRequired']
     assert state['currentStatus']['action'] == 'check'
     assert state['currentStatus']['component'] == 'Amplifier Unified'
-    assert reader.await_count == validate.await_count == c.stage_sources.await_count == 1
+    assert reader.call_count == validate.await_count == c.stage_sources.await_count == 1
 
 
 async def test_current_app_still_discovers_components_with_real_release_check(component, monkeypatch):
     c = component
-    # The installed-ahead path is also status=current. Resolve the tag against a
-    # real local remote, without consulting the host's installed dependency graph.
-    git(c.repo[0], 'tag', 'v0.0.0', c.repo[1])
-    monkeypatch.setattr(app_updates, 'github_read',
-                        AsyncMock(return_value='{"tag_name":"v0.0.0"}'))
-    process = app_updates.process
-
-    async def local_release(*args, **kwargs):
-        assert args[:3] == ('git', 'ls-remote', app_updates.SOURCE)
-        return await process(*(str(c.repo[0]) if arg == app_updates.SOURCE else arg
-                               for arg in args), **kwargs)
-
-    monkeypatch.setattr(app_updates, 'process', local_release)
+    # The installed-ahead path is also status=current. The app compares one
+    # selected recipe; component discovery still uses its real local Git remote.
+    selected = {**recipe(version='0.0.0'), 'revision': c.repo[1]}
+    reader = Mock(return_value={'channel': 'recommended', 'recipe': selected,
+                                'artifact': artifact('release.json')})
+    monkeypatch.setattr(release_channels, 'resolve', reader)
+    monkeypatch.setattr(consumer_updates, 'current_delivery', lambda: None)
     await c.manager.check()
     c.inventory.assert_awaited_once_with(indexed=True)
+    reader.assert_called_once_with('recommended')
     state = c.service.state['updates']
     assert state['application']['status'] == 'current'
     assert state['application']['revision'] == c.repo[1]
@@ -246,7 +240,7 @@ async def test_unknown_component_preparation_survives_app_failure_and_blocks_rep
     prior = copy.deepcopy(c.manager.diagnostics.state['batch'])
     before = release_directories(c.manager)
     await c.manager.check()
-    reader.assert_awaited_once()
+    reader.assert_called_once_with('recommended')
     assert c.service.state['updates']['application']['status'] == 'check_failed'
     await c.manager.install(automatic=True)
     with pytest.raises(ValueError, match='interrupted'):
@@ -277,7 +271,7 @@ async def test_prepared_app_failed_refresh_keeps_exact_receipt_and_never_checks_
     assert not w.state['applicationCheckPending']
     for _ in range(3):
         await w.manager.tick()  # Still busy: no repeated refresh or replacement.
-    reader.assert_awaited_once()
+    reader.assert_called_once_with('recommended')
     assert w.state['pendingApp'] == w.original
     assert w.installs == installs and not w.promotions and not w.restarts
 
@@ -285,12 +279,12 @@ async def test_prepared_app_failed_refresh_keeps_exact_receipt_and_never_checks_
 async def test_cancelled_app_metadata_propagates_without_inventory_or_preparation(
         component, monkeypatch):
     c = component
-    reader = AsyncMock(side_effect=asyncio.CancelledError)
-    monkeypatch.setattr(app_updates, 'github_read', reader)
+    reader = Mock(side_effect=asyncio.CancelledError)
+    monkeypatch.setattr(release_channels, 'resolve', reader)
     before = release_directories(c.manager)
     with pytest.raises(asyncio.CancelledError):
         await c.manager.check()
-    reader.assert_awaited_once()
+    reader.assert_called_once_with('recommended')
     c.inventory.assert_not_called()
     c.stage_sources.assert_not_called()
     assert release_directories(c.manager) == before
