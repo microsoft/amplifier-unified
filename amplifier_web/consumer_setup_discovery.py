@@ -358,8 +358,14 @@ def _discover(destination, *, reserved=False):
         return {"kind": "fresh", "status": "available", "message": "Ready to install Amplifier.",
                 "root": str(destination), "service": {"state": "not configured"}}, identity, None
     raw = _read(path)
+    settings_identity = None
     if sys.platform == "linux" and os.path.lexists(path.with_name(path.name + ".d")):
-        raise ValueError("The existing service has additional settings. Keep them for their owner.")
+        settings = _directory(path.with_name(path.name + ".d"))
+        settings_identity = _identity(settings.lstat())
+        if any(settings.iterdir()):
+            raise ValueError("The existing service has additional settings. Keep them for their owner.")
+        if _identity(_directory(settings).lstat()) != settings_identity:
+            raise ValueError("The service settings folder changed during discovery. Check again.")
     command, paths = _definition(raw)
     if services.registration(paths["home"]) != (path, raw):
         raise ValueError("The service registration changed during discovery.")
@@ -411,6 +417,8 @@ def _discover(destination, *, reserved=False):
                 "ownershipDirectory": ownership,
                 "servicePath": str(path), "serviceSha256": _hash(raw), "bootstrap": owner,
                 "pointerSha256": pointer_digest, "records": records}
+    if settings_identity is not None:
+        identity["serviceSettingsDirectory"] = settings_identity
     privacy = {}
     if kind == "script" and sys.platform == "linux":
         from . import consumer_setup_permissions as permissions
