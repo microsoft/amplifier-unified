@@ -1,0 +1,15 @@
+{
+  "channels": {
+    "experimental": {
+      "linux-aarch64": {
+        "sha256": "5b35aab6cdf7a15de52080665d7d2a650506925bd9714171dc72787063790ca7",
+        "size": 955,
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.141.0/amplifier-release-0.141.0-linux-aarch64.json"
+      }
+    },
+    "preview": {},
+    "recommended": {}
+  },
+  "kind": "amplifier-release-channels",
+  "schemaVersion": 1
+}
