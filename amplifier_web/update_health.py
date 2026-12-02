@@ -252,6 +252,7 @@ def active_evidence(manager, *, explain_configuration=False, allow_additions=Fal
                     'packages': {row['name'] for row in graph}, 'components': components, **limitation}
         return {'generation': generation, 'verifiedAt': activation['completedAt'],
                 'startedAt': activation['startedAt'],
+                'qualifiedAt': marker['createdAt'],
                 'configuration': profiles['configuration'], 'attemptId': activation['attemptId'],
                 'packages': {row['name'] for row in graph}, 'components': components, **limitation}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -807,14 +808,30 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                     and set(requested) <= set(installed)
                     and 0 < row.get('at', 0) < refusal.get('at', 0) <= manual.get('verifiedAt', 0)):
                 return True
-        # A later complete, applicable operation covers earlier preparation/OS
-        # failures too, not just a reason-code allowlist.
-        # Missing packages and unknown app feature scope remain unverified.
+        # Current component coverage comes from the selected graph's original
+        # qualification, not the length of the diagnostic display history or
+        # the phase name of an older attempt. Activation uncertainty remains a
+        # separate limit of this proof; this never completes an old attempt.
         package = row.get('package') or row.get('probe', {}).get('package')
         if row.get('kind') == 'ecosystem':
-            return (bool(evidence) and (not package or package in evidence.get('packages', ()))
-                    and (not row.get('component') or row['component'] in evidence.get('components', ()))
-                    and 0 < row.get('at', 0) < evidence.get('startedAt', 0))
+            if not 0 < row.get('at', 0) < evidence.get('qualifiedAt', 0):
+                return False
+            component = row.get('component')
+            if package or component:
+                return ((not package or package in evidence.get('packages', ()))
+                        and (not component or component in evidence.get('components', ())))
+            # A generic error keeps its complete scope on the exact original
+            # group. A truncated list or a similar occurrence proves nothing.
+            groups = [group for group in diagnostics.get('activeFailures', {}).values()
+                      if group.get('kind') == 'ecosystem' and group.get('latest') == row]
+            if len(groups) != 1:
+                return False
+            names, count = groups[0].get('components'), groups[0].get('componentCount')
+            return (isinstance(names, list) and bool(names) and type(count) is int
+                    and all(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', name)
+                            for name in names)
+                    and count == len(names) == len(set(names))
+                    and set(names) <= evidence.get('components', set()))
         if row.get('kind') == 'application' and application_completed:
             from .update_diagnostics import sanitized_application_extras
             requested = sanitized_application_extras(row.get('applicationExtras'))
@@ -822,34 +839,6 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
             return (requested is not None and installed is not None and set(requested) <= set(installed)
                     and 0 < row.get('at', 0) < application_batch['startedAt'])
         return False
-    def older_preparation(row):
-        # The graph's original validation covers its older preparation failures,
-        # whether or not its activation receipt still exists. It never supplies
-        # a missing batch start. Activation failures, unknown scope and any later
-        # occurrence still require inspection.
-        if not (row.get('kind') == 'ecosystem' and row.get('status') == 'failed'
-                and row.get('phase') in {'ecosystem-stage', 'ecosystem-validation',
-                                        'ecosystem-source-policy', 'ecosystem-source-preflight'}
-                and 0 < row.get('at', 0) < evidence.get('qualifiedAt', 0)):
-            return False
-        package = row.get('package') or row.get('probe', {}).get('package')
-        component = row.get('component')
-        if package or component:
-            return ((not package or package in evidence.get('packages', ()))
-                    and (not component or component in evidence.get('components', ())))
-        # Generic errors keep their complete batch scope on the original
-        # diagnostic group. Use only that exact occurrence, never a similar
-        # error or a truncated display list, without rewriting either record.
-        groups = [group for group in diagnostics.get('activeFailures', {}).values()
-                  if group.get('kind') == 'ecosystem' and group.get('latest') == row]
-        if len(groups) != 1:
-            return False
-        names, count = groups[0].get('components'), groups[0].get('componentCount')
-        return (isinstance(names, list) and bool(names) and type(count) is int
-                and all(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', name)
-                        for name in names)
-                and count == len(names) == len(set(names))
-                and set(names) <= evidence.get('components', set()))
     def obsolete_application(row):
         # Failed preparation has no current dependency once its app is current.
         # app_updates keeps candidate-* and these preparation phases before its
@@ -877,8 +866,7 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                 and row.get('phase') == 'background-update' and row.get('attemptId')
                 and row['attemptId'] == drain.get('attemptId') == target.get('attemptId')
                 and row['revision'] == target.get('revision'))
-    remaining = [row for row in failed if not covered_failure(row)
-                 and not older_preparation(row) and not obsolete_application(row)]
+    remaining = [row for row in failed if not covered_failure(row) and not obsolete_application(row)]
     if state.get('error') or phase in {'error', 'interrupted'} or remaining:
         failure = max(remaining, key=lambda row: row.get('at', 0),
                       default={} if reviewed else diagnostics.get('lastFailure') or {})

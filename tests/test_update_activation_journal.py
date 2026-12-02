@@ -340,6 +340,41 @@ def selected_receipt(manager):
     return selected, original
 
 
+@pytest.mark.parametrize('phase', [
+    'ecosystem-runtime-lock', 'ecosystem-compatibility', 'ecosystem-prepare',
+    'ecosystem-activation', 'ecosystem-rollback', 'ecosystem-another-step',
+])
+def test_selected_qualification_coverage_does_not_depend_on_display_history(tmp_path, monkeypatch, phase):
+    value, _, _, _ = mounted_fixture(tmp_path, monkeypatch)
+    diagnostics = value.diagnostics
+    state = value.service.state['updates']
+    selected, original = selected_receipt(value)
+    diagnostics.state['activeFailures'] = {}
+    diagnostics.state.pop('lastFailure', None)
+    with monkeypatch.context() as clock:
+        clock.setattr('amplifier_web.update_diagnostics.time.time', lambda: selected['startedAt'] - 1)
+        diagnostics.begin('ecosystem', 'c' * 32, tier='included', components=['amplifier-foundation'])
+        failure = diagnostics.record(phase, 'failed', errorType='CommandFailure')
+    diagnostics.state['completedBatches'] = [copy.deepcopy(selected)]
+    write_journal(diagnostics.path, original)
+    state.update(phase='checked', error=None, available=0, items=[],
+                 application={'status': 'current'}, sequence={'stage': 'complete', 'install': False})
+    before = health.current(state, health.active_evidence(value))
+    assert before['status'] == 'current'
+
+    for index in range(8):
+        diagnostics.begin('application', f'{index + 1:040x}', application_extras=[])
+        diagnostics.record('restart-ack', 'succeeded')
+    assert all(row.get('revision') != state['release'] for row in diagnostics.state['completedBatches'])
+    retained = copy.deepcopy(diagnostics.state)
+    proof = health.active_evidence(value)
+    assert proof['activationReceipt'] == original
+    assert 'startedAt' not in proof, 'The original terminal never invents a batch start'
+    assert health.current(state, proof) == before
+    assert diagnostics.state == retained
+    assert failure in health.failure_events(state)
+
+
 def test_eight_later_app_completions_do_not_remove_original_activation_authority(tmp_path, monkeypatch):
     value, stage, _, _ = mounted_fixture(tmp_path, monkeypatch)
     diagnostics = value.diagnostics
@@ -382,7 +417,7 @@ def test_eight_later_app_completions_do_not_remove_original_activation_authority
     'older', 'at-qualification', 'newer', 'activation', 'unknown-scope',
     'outside-graph', 'changed-graph', 'configuration', 'current-error',
 ])
-def test_retained_activation_keeps_older_qualified_preparation_failures_in_history(tmp_path, monkeypatch, case):
+def test_retained_activation_keeps_covered_older_failures_in_history(tmp_path, monkeypatch, case):
     manager, stage, _, source = mounted_fixture(tmp_path, monkeypatch)
     diagnostics = manager.diagnostics
     state = manager.service.state['updates']
@@ -425,7 +460,7 @@ def test_retained_activation_keeps_older_qualified_preparation_failures_in_histo
         assert proof['qualifiedAt'] == qualified_at
         assert 'startedAt' not in proof, 'Qualification never fabricates the missing batch start'
     value = health.current(state, proof)
-    if case == 'older':
+    if case in {'older', 'activation'}:
         assert value['status'] == 'current' and not value['actionRequired']
         assert 'selectedFailure' not in value
     else:
@@ -434,6 +469,7 @@ def test_retained_activation_keeps_older_qualified_preparation_failures_in_histo
     assert diagnostics.path.read_bytes() == journal
 
 
+@pytest.mark.parametrize('retained_summary', [False, True])
 @pytest.mark.parametrize('case', [
     'complete', 'multiple', 'truncated', 'empty', 'duplicates', 'invalid-name',
     'not-a-list', 'missing-count', 'boolean-count', 'wrong-kind', 'missing-group',
@@ -441,7 +477,8 @@ def test_retained_activation_keeps_older_qualified_preparation_failures_in_histo
     'activation', 'changed-graph', 'configuration', 'current-error',
     'pending-release', 'unknown-preparation',
 ])
-def test_original_group_scope_survives_selected_activation_summary_rollover(tmp_path, monkeypatch, case):
+def test_original_group_scope_survives_selected_activation_summary_rollover(
+        tmp_path, monkeypatch, case, retained_summary):
     manager, stage, _, source = mounted_fixture(tmp_path, monkeypatch)
     diagnostics = manager.diagnostics
     state = manager.service.state['updates']
@@ -461,10 +498,11 @@ def test_original_group_scope_survives_selected_activation_summary_rollover(tmp_
     assert not failure.get('package') and not failure.get('component')
     diagnostics.state['completedBatches'] = [copy.deepcopy(selected)]
     write_journal(diagnostics.path, original)
-    for index in range(8):
-        diagnostics.begin('application', f'{index + 1:040x}', application_extras=[])
-        diagnostics.record('restart-ack', 'succeeded')
-    assert all(row.get('revision') != state['release'] for row in diagnostics.state['completedBatches'])
+    if not retained_summary:
+        for index in range(8):
+            diagnostics.begin('application', f'{index + 1:040x}', application_extras=[])
+            diagnostics.record('restart-ack', 'succeeded')
+        assert all(row.get('revision') != state['release'] for row in diagnostics.state['completedBatches'])
     state.update(phase='checked', error=None, available=0, items=[],
                  application={'status': 'current'}, sequence={'stage': 'complete', 'install': False})
     if case == 'truncated':group['componentCount'] += 1
@@ -491,9 +529,10 @@ def test_original_group_scope_survives_selected_activation_summary_rollover(tmp_
     before = copy.deepcopy(diagnostics.state)
     journal = diagnostics.path.read_bytes()
     proof = health.active_evidence(manager)
-    assert 'startedAt' not in proof, 'A retained scope never invents an activation batch start'
+    if not retained_summary:
+        assert 'startedAt' not in proof, 'A retained scope never invents an activation batch start'
     result = health.current(state, proof)
-    if case in {'complete', 'multiple'}:
+    if case in {'complete', 'multiple', 'activation'}:
         assert result['status'] == 'current' and not result['actionRequired']
         assert 'selectedFailure' not in result
     else:
