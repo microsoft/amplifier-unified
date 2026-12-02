@@ -325,6 +325,9 @@ async def _start(root, value, open_browser, progress):
         fresh = next((value for value in created if value is not None), None)
         if not await asyncio.to_thread(lambda: review_browser_trust(root, urls, pin, fresh=fresh)):
             return {**result, "browser": {"opened": False, "reason": "certificate-review-pending"}}
+        from . import windows_consumer_desktop as desktop
+        if await asyncio.to_thread(desktop.launch, root):
+            return {**result, "native": {"opened": True}}
         # The normal owner entry controls browser authentication and trust
         # behavior. Do not print or expose its transient grant in this process.
         if not await browser_opened((launcher, "--data-dir", locations.home(root),

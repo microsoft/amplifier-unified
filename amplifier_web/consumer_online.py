@@ -100,6 +100,13 @@ def install(args):
                    "channel": chosen, "yes": yes, "repair": args.repair,
                    "adoptExisting": args.adopt_existing, "makeSharedPrivate": args.make_shared_private,
                    "noOpen": args.no_open}
+        if getattr(args, "windows_desktop", None):
+            if sys.platform != "win32" or not args.windows_desktop.is_absolute() or not args.windows_desktop_sha256:
+                raise ValueError("Use the native Windows installer for this app package.")
+            module = Path(prepared["python"]).parent / "Lib/site-packages/amplifier_web/windows_consumer_desktop.py"
+            if not module.is_file():
+                raise ValueError("This update channel does not yet include the native Windows app. Choose a compatible channel.")
+            request["windowsDesktop"] = {"directory": str(args.windows_desktop), "sha256": args.windows_desktop_sha256}
         if args.no_start:
             request["startup"] = False
         result = _backend(prepared["python"], request, folder / "install.json")
@@ -120,6 +127,8 @@ def main(argv=None):
     parser.add_argument("--no-start", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--result-file", type=Path)
+    parser.add_argument("--windows-desktop", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--windows-desktop-sha256", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
         if args.result_file and not args.result_file.is_absolute():
