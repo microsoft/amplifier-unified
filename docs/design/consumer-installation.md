@@ -149,6 +149,16 @@ that final step failed, `consumer_online_windows --continue-finish --request`
 can finish the exact saved request after verifying its completed payload, unchanged
 entries and stopped service. It never repeats replacement or starts the app.
 
+For an interrupted Windows online preparation, discovery may offer explicit
+Repair without claiming the earlier outcome. The existing setup/refresh locks,
+current qualified payload, exact task and authenticated live host, absence of
+unfinished maintenance, and settled staging processes must all pass. Only then
+may the existing removal owner retire that exact private staging directory.
+The original request and unverified operation remain in `temp`; partial cleanup
+can continue only for the same directory identity. A new repair uses the current
+installation and startup policy. Ancestry is checked before staging and again
+before maintenance; a missing old journal alone authorizes nothing.
+
 For a completed POSIX consumer installation, explicit preparation may replace a
 finished prior Setup operation. The same operation record owns a private repair
 folder containing the staged program, the original installation record and raw

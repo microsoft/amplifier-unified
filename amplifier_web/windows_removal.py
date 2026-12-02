@@ -423,7 +423,7 @@ class _Native(_ReadAPI):
                     break
                 offset += entry.next
 
-    def open(self, parent, name, *, enter, delete=True):
+    def open(self, parent, name, *, enter, delete=True, private=False):
         """Open one entry of an open folder as itself; never through a link."""
         if not name or name in {".", ".."} or any(mark in name for mark in "\\/:"):
             raise OSError(22, "not a single entry name")
@@ -434,7 +434,7 @@ class _Native(_ReadAPI):
         attributes = _Attributes(C.sizeof(_Attributes), parent, C.pointer(unicode), 0, None, None)
         handle, status = HANDLE(), _Status()
         # SYNCHRONIZE | FILE_READ_ATTRIBUTES, plus DELETE and/or FILE_LIST_DIRECTORY.
-        access = 0x100080 | (0x10000 if delete else 0) | (1 if enter else 0)
+        access = 0x100080 | (0x10000 if delete else 0) | (1 if enter else 0) | (0x20000 if private else 0)
         # No entry shares delete while the walk holds it. A folder cannot be
         # renamed or replaced while its contents go, and a file or a link
         # cannot be moved out of the folder between this open and its
@@ -520,6 +520,15 @@ class _Native(_ReadAPI):
             return "link"
         return "folder" if info.attributes & _DIRECTORY else "file"
 
+    def folder_identity(self, handle):
+        """A private real directory, identified on the handle used for removal."""
+        info = FILE_INFO()
+        self.ok(self.GetFileInformationByHandle(handle, C.byref(info)))
+        if info.attributes & _LINK or not info.attributes & _DIRECTORY:
+            raise PermissionError("The selected staging folder is no longer a real directory")
+        self.validate_acl(handle, private=True)
+        return [info.volume, info.index_high, info.index_low, info.creation.high, info.creation.low]
+
     def delete(self, handle):
         # FileDispositionInfoEx: DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE.
         # The name goes when this handle closes, also while other handles exist.
@@ -537,7 +546,7 @@ class _Tally:
             self.left.append("\\".join(trail))
 
 
-def _remove(api, parent, name, attributes, trail, tally, park=None):
+def _remove(api, parent, name, attributes, trail, tally, park=None, expected=None):
     """Delete one entry and everything in it. True when it is gone.
 
     With `park`, a plain file that cannot be deleted is moved, through its
@@ -547,12 +556,15 @@ def _remove(api, parent, name, attributes, trail, tally, park=None):
     handle, deletable = None, True
     try:
         try:
-            handle = api.open(parent, name, enter=listed_folder)
+            handle = api.open(parent, name, enter=listed_folder, **({'private': True} if expected is not None else {}))
         except OSError:
             if not listed_folder:
                 raise
             # Another program holds this folder. Empty it as far as possible.
-            handle, deletable = api.open(parent, name, enter=True, delete=False), False
+            handle, deletable = api.open(parent, name, enter=True, delete=False,
+                                         **({'private': True} if expected is not None else {})), False
+        if expected is not None and api.folder_identity(handle) != expected:
+            raise OSError(22, "The selected staging folder changed")
         if api.kind(handle) == "folder":
             if not listed_folder:
                 raise OSError(22, "the entry changed into a folder")  # Not entered without list access.
@@ -599,6 +611,14 @@ class Folder:
         """The exact names directly in the folder, read from its handle."""
         return sorted(name for name, _ in self._api.children(self._handle))
 
+    def identity(self, name):
+        """Read one private directory identity without following a link."""
+        handle = self._api.open(self._handle, name, enter=True, delete=False, private=True)
+        try:
+            return self._api.folder_identity(handle)
+        finally:
+            self._api.close(handle)
+
     def holding(self, names):
         """Which of these entries of the folder still hold something.
 
@@ -634,27 +654,37 @@ class Folder:
                 held.add(name)
         return sorted(held)
 
-    def _each(self, names, park=None):
+    def _each(self, names, park=None, expected_folders=None):
         tally, wanted = _Tally(), set(names)
         for name, attributes in self._api.children(self._handle):
             if name in wanted:  # Exact spelling; nothing is matched by pattern here.
-                _remove(self._api, self._handle, name, attributes, [name], tally, park)
+                _remove(self._api, self._handle, name, attributes, [name], tally, park,
+                        (expected_folders or {}).get(name))
         return tally
 
-    def remove(self, names, *, settle=0, wait=time.sleep, park=None):
+    def remove(self, names, *, settle=0, wait=time.sleep, park=None, expected_folders=None):
         """Delete these entries of the folder, each with everything in it.
 
         `settle` seconds are allowed for files that a closing program still
         holds. Returns the number removed and what stayed (at most 20 names).
+
+        `expected_folders` restricts every named entry to its saved private
+        native directory identity, checked on the deleting handle. A different
+        directory, a file or a link is retained without entering it.
 
         `park` is the function that `aside` yields. With it, a plain file that
         cannot be deleted because a running program has mapped it is moved
         into the held folder, and the result also counts those as `parked`.
         Use it only for the running program's own folders, never for data.
         """
+        if expected_folders is not None and (set(expected_folders) != set(names) or any(
+                not isinstance(value, list) or len(value) != 5
+                or any(type(part) is not int or part < 0 for part in value)
+                for value in expected_folders.values())):
+            raise ValueError("Every selected folder needs its exact native identity")
         removed, parked, deadline = 0, 0, time.monotonic() + settle
         while True:
-            tally = self._each(names, park)
+            tally = self._each(names, park, expected_folders)
             removed, parked = removed + tally.removed, parked + tally.parked
             if not tally.count or time.monotonic() >= deadline:
                 result = {"removed": removed, "left": tally.left, "leftCount": tally.count}

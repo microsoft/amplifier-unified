@@ -57,6 +57,66 @@ def _result(root, status, message, **extra):
             'message': message, 'root': str(root), **extra}
 
 
+def _preparation(root, started):
+    """Recognize the saved request, not a claim that its effect never happened."""
+    from .consumer_updates import validate_delivery
+    from .release_channels import channel
+    stem = 'online-' + started['id']
+    raw = paths.raw(root, 'temp/' + stem + '-maintenance.json')
+    request = json.loads(raw)
+    if (not isinstance(request, dict) or started.get('phase') != 'preparing' or request.get('schemaVersion') != 1
+            or request.get('action') != 'install' or request.get('kind') != 'consumer'
+            or request.get('phase') != 'maintenance' or request.get('root') != str(root)
+            or request.get('operation') != started['id'] or request.get('target') != TARGET
+            or request.get('delivery') != started.get('selection')
+            or not isinstance(request.get('revision'), str)
+            or not re.fullmatch('[a-f0-9]{40}', request['revision'])
+            or not Path(request['payload']).is_absolute()
+            or _raw(root, 'temp/' + stem + '-finish.json') is not None):
+        raise ValueError('The earlier setup has no matching preparation request.')
+    validate_delivery(request['delivery'], version=request['version'], target=TARGET)
+    channel(request['channel'])
+    selection = {'schema': 2, 'kind': payload.KIND, 'version': request['version'],
+                 'source': request['revision'], 'delivery': request['delivery']}
+    selected = _raw(root, 'new.json')
+    previous = _raw(root, 'temp/' + stem + '-previous.json')
+    evidence = json.loads(previous) if previous is not None else None
+    if evidence is not None:
+        if (not isinstance(evidence, dict) or evidence.get('schema') != 1 or evidence.get('kind') != 'online-preparation'
+                or evidence.get('outcome') != 'unverified' or evidence.get('started') != started
+                or evidence.get('startedSha256') != hashlib.sha256(paths.raw(root, uninstall.STARTED)).hexdigest()
+                or evidence.get('requestSha256') != hashlib.sha256(raw).hexdigest()
+                or json.loads(evidence['selection']) != selection
+                or not isinstance(evidence.get('stage'), list) or len(evidence['stage']) != 5
+                or any(type(part) is not int or part < 0 for part in evidence['stage'])):
+            raise ValueError('The saved preparation cleanup identity changed.')
+        if selected is None:
+            if os.path.lexists(root / 'new'):
+                raise ValueError('The saved selection is missing while its stage still exists.')
+        elif selected.decode() != evidence['selection']:
+            raise ValueError('The saved preparation selection changed.')
+    elif selected is None:
+        raise ValueError('The earlier setup has no staged selection.')
+    if selected is not None and json.loads(selected) != selection:
+        raise ValueError('The staged selection differs from the earlier setup request.')
+    return request, raw, selected, previous, evidence
+
+
+def _interrupted(root, started):
+    """Discovery can offer explicit repair; it grants no cleanup authority."""
+    try:
+        _preparation(root, started)
+        from .release_channel_settings import read_saved
+        home = paths.home(root)
+        return _result(root, 'repair-available',
+                       'An earlier setup did not finish. Run Setup with Repair to check and replace its unused files.',
+                       kind='consumer', home=str(home), channel=read_saved(home) or 'recommended',
+                       operation={'id': started['id'], 'root': str(root)})
+    except (OSError, ValueError, KeyError, TypeError):
+        return _result(root, 'unknown', 'Setup was interrupted. Check its saved operation before another attempt.',
+                       kind='consumer', operation={'id': started['id'], 'root': str(root)})
+
+
 def setup_channel(home):
     """Consume only the completed setup choice for this exact installed code."""
     from . import application_generations as generations, release_channels
@@ -96,8 +156,7 @@ def discover(destination):
             return _result(root, 'waiting', 'Finish the existing uninstall before running setup.', kind='blocked')
         started = _started(root)
         if started:
-            return _result(root, 'unknown', 'Setup was interrupted. Check its saved operation before another attempt.',
-                           kind='consumer', operation={'id': started['id'], 'root': str(root)})
+            return _interrupted(root, started)
     observed, spec = service._read()
     if spec is not None:
         home = Path(spec.data_dir)
@@ -114,8 +173,7 @@ def discover(destination):
         if saved is not None and saved.get('kind') == payload.KIND:
             if owner != root and _started(owner):
                 pending = _started(owner)
-                return _result(owner, 'unknown', 'An earlier setup needs its saved result checked.',
-                               kind='consumer', operation={'id': pending['id'], 'root': str(owner)})
+                return _interrupted(owner, pending)
             current = payload.record(home)
             if payload.bootstrap(spec.python, home) != Path(current['bootstrap']):
                 raise ValueError('The saved task and packaged installation differ.')
@@ -340,21 +398,120 @@ def _cleanup_maintenance(root):
         delete_journal()
 
 
+async def _retire_preparation(root, operation):
+    """Retire only an unused stage, authorized by the current healthy host.
+
+    No missing historical result is inferred. The earlier request and its
+    unverified outcome stay in temp; a subsequent install is a new operation.
+    """
+    from contextlib import ExitStack
+    from . import windows_files as files, windows_removal as removal, windows_launcher_refresh as refresh
+    from . import application_generations as generations, application_retention, installation_health
+    from .windows_consumer import _one_at_a_time
+    from .consumer_bundles import validate_bundle
+    from . import windows_service as service
+    home = paths.home(root)
+    with _one_at_a_time(root), refresh._lock(home), ExitStack() as pins:
+        started = _started(root)
+        if started is None or operation != {'id': started['id'], 'root': str(root)}:
+            raise ValueError('The earlier setup operation changed. Check it again.')
+        request, raw_request, selection, previous, evidence = _preparation(root, started)
+        stem = 'online-' + started['id']
+        root_pin = pins.enter_context(files.directory(root, owned_root=root))
+        temporary = pins.enter_context(files.directory(root / 'temp', owned_root=root))
+        raw_started = root_pin.read_private(uninstall.STARTED, limit=1024 * 1024)
+        delete_started = pins.enter_context(root_pin.removal_private(
+            uninstall.STARTED, hashlib.sha256(raw_started).hexdigest()))
+        pins.enter_context(temporary.removal_private(stem + '-maintenance.json', hashlib.sha256(raw_request).hexdigest()))
+        if selection is not None:
+            delete_selection = pins.enter_context(root_pin.removal_private('new.json', hashlib.sha256(selection).hexdigest()))
+        if previous is not None:
+            pins.enter_context(temporary.removal_private(stem + '-previous.json', hashlib.sha256(previous).hexdigest()))
+        # Keep the current software/qualification and completion witnesses
+        # unchanged while checking health and deleting only abandoned staging.
+        for name in (payload.RECEIPT, payload.QUALIFICATION, uninstall.COMPLETE):
+            saved = root_pin.read_private(name, limit=1024 * 1024)
+            pins.enter_context(root_pin.removal_private(name, hashlib.sha256(saved).hexdigest()))
+        current = payload.record(home)
+        payload.runtime(root)
+        target = generations.active(home)
+        if target is not None:
+            if target['bootstrap'] != current['installation']:
+                raise ValueError('The active app belongs to another installation.')
+            generations.verify_candidate(target)
+        owner = refresh.TaskService(home)
+        refresh._outside(owner)
+        run = owner.run()
+        if run is None or owner.launcher != payload.prefix(root):
+            raise ValueError('The current installation must be running and confirmed before repairing its unused stage.')
+
+        def unchanged():
+            observed, spec = service._read(home)
+            pending = refresh.read_json(home, refresh.REQUEST)
+            if (paths.home(root) != home or spec != owner.spec
+                    or observed.get('state') != 4 or observed.get('instances') != 1
+                    or owner.run() != run or owner.handoff_in_flight() or uninstall.unfinished(root)
+                    or refresh.read_json(home, refresh.JOURNAL) is not None
+                    or pending is not None and pending.get('status') != 'closed'
+                    or generations.active(home) != target or payload.record(home) != current
+                    or _started(root) != started):
+                raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
+
+        unchanged()
+        selected = target or current
+        health = await installation_health.status(home, expected={
+            key: selected[key] for key in ('version', 'revision')})
+        if (health.get('ok') is not True or health.get('processVerified') is not True
+                or health.get('pid') != run['pid'] or health.get('created') != run['created']):
+            raise ValueError('The current installation did not confirm its private authenticated health.')
+        references = [str(root / 'new'), str(root / 'temp' / (stem + '-maintenance.json')),
+                      str(Path(request['payload']))]
+        if await asyncio.to_thread(application_retention.process_references, references):
+            raise ValueError('The earlier setup is still in use. Close its window before repairing.')
+        unchanged()
+        with removal.folder(root) as owned:
+            if evidence is None:
+                identity = owned.identity('new')
+                with files.directory(root / 'new', owned_root=root):
+                    manifest = validate_bundle(root / 'new', expected_sha256=request['delivery']['manifestSha256'], target=TARGET)
+                if (manifest['version'] != request['version'] or manifest['source'] != request['revision']
+                        or owned.identity('new') != identity):
+                    raise ValueError('The earlier staged payload changed.')
+                evidence = {'schema': 1, 'kind': 'online-preparation', 'outcome': 'unverified',
+                            'started': started, 'startedSha256': hashlib.sha256(raw_started).hexdigest(),
+                            'requestSha256': hashlib.sha256(raw_request).hexdigest(),
+                            'selection': selection.decode(), 'stage': identity}
+                # A finite copy of the existing operation, not a second state
+                # machine. If removal is interrupted it identifies this same
+                # directory; it never supplies authority to stop/replace a host.
+                temporary.publish_private(stem + '-previous.json', _json(evidence))
+            unchanged()
+            result = owned.remove(['new'], expected_folders={'new': evidence['stage']})
+            if result['leftCount'] or os.path.lexists(root / 'new'):
+                raise ValueError('The earlier setup files are still in use or changed. Its operation was kept.')
+        if selection is not None:
+            delete_selection()
+        unchanged()
+        delete_started()
+
+
 async def _effect(request):
     from .windows_files import address
     root = address(request['root'])
-    started = _started(root)
-    if started is None or started['id'] != request['operation'] or started['selection'] != request['delivery']:
-        raise ValueError('The setup operation changed; no effect was repeated.')
+    def admission():
+        started = _started(root)
+        if started is None or started['id'] != request['operation'] or started['selection'] != request['delivery']:
+            raise ValueError('The setup operation changed; no effect was repeated.')
+    admission()
     phase = request['phase']
     if phase == 'fresh':
         payload.installation(root)
         return await _finish(root, request, fresh=True)
     if phase == 'maintenance':
-        result = await upgrade.maintain(root, root / 'new.json', root / 'new', stop=True)
+        result = await upgrade.maintain(root, root / 'new.json', root / 'new', stop=True, admission=admission)
         if result.get('stopped') is not True:
             return _result(root, 'unknown', 'The previous service did not confirm it stopped.')
-        result = await upgrade.maintain(root, root / 'new.json', root / 'new')
+        result = await upgrade.maintain(root, root / 'new.json', root / 'new', admission=admission)
         if result.get('result') != 'refreshed' and result.get('state') != 'refreshed' and result.get('committed') is not True:
             return _result(root, 'unknown', 'Setup did not confirm the program replacement.', maintenance=result)
         return _result(root, 'installed', 'The program was replaced and remains stopped.')
@@ -381,10 +538,17 @@ async def run(value):
         return found
     if not value.get('yes'):
         return {**found, 'status': 'confirmation-required', 'message': 'Set up Amplifier and keep your chats and settings?'}
+    if found.get('status') == 'repair-available' and not value.get('repair'):
+        return {**found, 'status': 'confirmation-required', 'message': 'Choose Repair to check the earlier setup and keep your chats.'}
     if value.get('adoptExisting') and found['kind'] == 'fresh':
         raise ValueError('No existing Amplifier installation was found.')
     source, delivery, manifest = _verified(value)
     root = Path(found['root'])
+    if found.get('status') == 'repair-available':
+        await _retire_preparation(root, found['operation'])
+        found = await asyncio.to_thread(discover, value['destination'])
+        if found.get('kind') != 'consumer' or found.get('status') != 'installed' or found['root'] != str(root):
+            raise ValueError('The current installation changed after its unused stage was removed.')
     operation = uuid.uuid4().hex
     request = {**value, 'root': str(root), 'kind': found['kind'], 'operation': operation}
     # Preserve a deliberately stopped existing installation unless explicitly
@@ -397,6 +561,11 @@ async def run(value):
         if discover(value['destination']) != found:
             raise ValueError('The installation changed while setup was preparing. Check it again.')
         _not_older(found, delivery)
+        if found['kind'] == 'consumer':
+            from . import windows_launcher_refresh as refresh
+            # Refuse known caller ancestry problems before creating STARTED or
+            # staging thousands of files. The maintenance child rechecks this.
+            refresh._outside(refresh.TaskService(Path(found['home'])))
         started = {'schema': 1, 'kind': 'online-setup', 'id': operation, 'root': str(root),
                    'selection': delivery, 'phase': 'preparing'}
         _write(root, uninstall.STARTED, started)

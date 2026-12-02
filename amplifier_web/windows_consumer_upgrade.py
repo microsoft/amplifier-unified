@@ -234,7 +234,8 @@ def _same_or_forward(selected, *, version, revision, delivery):
             and (not same or selected['delivery'] == delivery))
 
 
-async def maintain(root, selection, folder, *, stop=False, process=None, retry_completed=None, retry_evidence=None):
+async def maintain(root, selection, folder, *, stop=False, process=None, retry_completed=None, retry_evidence=None,
+                   admission=None):
     """Update a packaged baseline through the existing refresh transaction.
 
     Stop is a separate explicitly requested native Setup step. A repair requires
@@ -259,6 +260,8 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
     owner = refresh.TaskService(home)
     refresh._outside(owner)
     with _one_at_a_time(root), refresh._lock(home):
+        if admission is not None:
+            admission()  # An online child may have waited while its earlier operation was retired.
         if windows_uninstall.unfinished(root):
             raise refresh.Refused("Removal of this installation has started. Setup kept the folder unchanged.")
         refresh._refuse_stale(home, owner.registration)
@@ -354,6 +357,8 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
                      "consumerBundle": selected["delivery"]}
 
         def plan():
+            if admission is not None:
+                admission()
             guarded.running()
             current_selection = _read(root, Path(selection).relative_to(root))
             if (current_selection is None or hashlib.sha256(current_selection).hexdigest() != setup["selectionSha256"]
