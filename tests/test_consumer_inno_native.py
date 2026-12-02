@@ -77,8 +77,28 @@ def test_windows_identity_read_uses_existing_private_owner(tmp_path, monkeypatch
     # Replace only the helper's os reference, never os.name process-wide.
     monkeypatch.setattr(case.api, "os", SimpleNamespace(name="nt"))
     value = case.api.read(tmp_path / "control-token", secret=True)
-    assert value == ("control-token", case.api.LIMIT)
+    assert value == ("control-token", 1024 * 1024)
     assert events == [(tmp_path, tmp_path, False)]
+
+
+def test_identity_reader_obeys_the_real_windows_private_read_limit(tmp_path, monkeypatch):
+    from amplifier_web import windows_files
+    # Use the actual owner's read_private argument check, then replace only
+    # native handle operations. A permissive fake would miss the observed bug.
+    owned = object.__new__(windows_files.PinnedDirectory)
+    events = []
+    owned._check = lambda: events.append("pinned")
+    owned._existing = lambda name: 73
+    owned._api = SimpleNamespace(read=lambda handle, *, limit: b"private bytes", close=events.append)
+    @contextmanager
+    def directory(*args, **kwargs):
+        yield owned
+    monkeypatch.setattr(windows_files, "directory", directory)
+    monkeypatch.setattr(case.api, "os", SimpleNamespace(name="nt"))
+    with pytest.raises(ValueError, match="1 MiB"):
+        owned.read_private("leaf.crt", limit=case.api.LIMIT)
+    assert case.api.read(tmp_path / "leaf.crt") == b"private bytes"
+    assert events == ["pinned", 73]
 
 
 def test_windows_private_refusal_is_not_a_plain_file_read_fallback(tmp_path, monkeypatch):
