@@ -99,6 +99,19 @@ measuring read counts and temporary allocation, and covers an oversized or growi
 file, intervening edits and redirects. This is not a constant-time or live-host
 latency claim.
 
+Stable-launcher settlement keeps that reference pass and payload verification
+outside runtime admission. A change to the application database or its WAL may
+be an unrelated status write. Only in that case, final admission performs one
+additional canonical protected-state snapshot under the existing service,
+lifecycle and update locks; it compares meaning before recording restart intent.
+Unchanged database witnesses retain the no-rescan path. Other file, process,
+registration and selection checks still run after the conditional read. This is
+one update-boundary read, not work on state publication. A read-only Linux
+observation of 684 saved sessions took 1.15 seconds; that is the measured workload,
+not a universal bound. The focused settlement cases count the one conditional read and
+cover unrelated database/WAL writes, changed Stop/settings/input, pending work,
+and an intervening registration change.
+
 Fresh installed-graph verification reads each physical checkout once with at most
 two readers per call, preserves failure ordering, and settles all started reads
 before synchronous return or raise; this adds no async Stop guarantee or live

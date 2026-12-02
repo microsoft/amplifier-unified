@@ -198,7 +198,8 @@ async def test_referenced_stable_A_is_not_replaced(running, monkeypatch, referen
     assert_retained(case)
 
 
-@pytest.mark.parametrize("change", ["pointer", "Stop", "registration", "instance", "work"])
+@pytest.mark.parametrize("change", ["pointer", "Stop", "settings", "input", "pending-work", "pending-update",
+                                   "registration", "instance", "work"])
 async def test_final_revalidation_keeps_changes_during_preparation(running, monkeypatch, change):
     case = running
     original = (case.root / installation.RECORD).read_bytes()
@@ -207,10 +208,20 @@ async def test_final_revalidation_keeps_changes_during_preparation(running, monk
         result = prepare(*args)
         if change == "pointer":
             (case.home / "updates/application-active.json").write_text("changed")
-        elif change == "Stop":
+        elif change in {"Stop", "input", "pending-work"}:
             with sqlite3.connect(case.home / "app.sqlite3") as db:
-                row = {**case.retained_session, "interruptionRevision": 3}
+                fields = {"Stop": {"interruptionRevision": 3},
+                          "input": {"nextMessageRevision": 7, "nextMessage": "new user intent"},
+                          "pending-work": {"status": "working"}}[change]
+                row = {**case.retained_session, **fields}
                 db.execute("update state_records set value=? where kind='session'", (json.dumps(row),))
+        elif change in {"settings", "pending-update"}:
+            with sqlite3.connect(case.home / "app.sqlite3") as db:
+                key = "settings" if change == "settings" else "updates"
+                value = adoption._record(db, "global", key)
+                value.update({"changed": True} if key == "settings" else {"pendingRelease": {"attemptId": "other"}})
+                db.execute("update state_records set value=? where kind='global' and id=?",
+                           (json.dumps({"present": True, "value": value}), key))
         elif change == "registration":
             Path(result[0]["servicePath"]).write_text("other registration")
         elif change == "instance":
@@ -382,3 +393,74 @@ async def test_heavy_snapshot_and_graph_stay_outside_runtime_admission(running, 
     monkeypatch.setattr(consumer_updates, "verify_candidate", graph)
     assert await operations.settle_running(case.manager)
     assert calls == {"snapshot": 1, "graph": 1}
+
+
+@pytest.mark.parametrize("journal", ["delete", "wal"])
+async def test_unrelated_database_activity_uses_one_semantic_recheck_and_allows_settlement(
+        running, monkeypatch, journal):
+    case = running
+    database = sqlite3.connect(case.home / "app.sqlite3")
+    try:
+        assert database.execute("PRAGMA journal_mode=" + journal).fetchone()[0] == journal
+        prepare, snapshot = installation.prepare_settlement, adoption._snapshot_existing
+        calls = []
+        def inspect(*args, **kwargs):
+            calls.append(case.manager.service.lock.locked())
+            if len(calls) == 2:
+                assert case.manager.service.lifecycle.locked() and case.manager.lock.locked()
+            return snapshot(*args, **kwargs)
+        # prepare_settlement runs in its owned thread; each connection remains
+        # in the thread that created it, while this one keeps WAL present.
+        def changed(*args):
+            result = prepare(*args)
+            with sqlite3.connect(case.home / "app.sqlite3") as db:
+                db.execute("insert or replace into state_records values('global','diagnostics',?)",
+                           (json.dumps({"present": True, "value": {"lastPoll": 1}}),))
+            return result
+        monkeypatch.setattr(adoption, "_snapshot_existing", inspect)
+        monkeypatch.setattr(installation, "prepare_settlement", changed)
+        assert await operations.settle_running(case.manager)
+        assert calls == [False, True]
+        assert case.observations["restarts"] == 1
+        assert case.observations["probes"] == ["application-references", "application-processes"]
+        assert_retained(case)
+    finally:
+        database.close()
+
+
+@pytest.mark.parametrize("change", ["registration", "process"])
+async def test_semantic_recheck_keeps_non_database_race_fences(running, monkeypatch, change):
+    case = running
+    prepare, snapshot = installation.prepare_settlement, adoption._snapshot_existing
+    original = (case.root / installation.RECORD).read_bytes()
+    pointer = generations.binding_bytes(case.home)
+    calls = 0
+    probe = update_retention._probe
+    async def current_processes(kind, values, **kwargs):
+        result = await probe(kind, values, **kwargs)
+        if change == "process" and kind == "application-processes" and calls == 2:
+            return [str(case.root / "bootstrap")]
+        return result
+    def inspect(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        result = snapshot(*args, **kwargs)
+        if calls == 2:
+            assert case.manager.service.lock.locked()
+            if change == "registration":
+                Path(saved(case)["repair"]["servicePath"]).write_text("changed during semantic read")
+        return result
+    def changed(*args):
+        result = prepare(*args)
+        with sqlite3.connect(case.home / "app.sqlite3") as db:
+            db.execute("insert or replace into state_records values('global','diagnostics',?)",
+                       (json.dumps({"present": True, "value": {"lastPoll": 1}}),))
+        return result
+    monkeypatch.setattr(adoption, "_snapshot_existing", inspect)
+    monkeypatch.setattr(installation, "prepare_settlement", changed)
+    monkeypatch.setattr(update_retention, "_probe", current_processes)
+    assert not await operations.settle_running(case.manager)
+    assert calls == 2 and case.observations["restarts"] == 0
+    assert (case.root / installation.RECORD).read_bytes() == original
+    assert generations.binding_bytes(case.home) == pointer
+    assert not case.manager.service.state["updates"].get("pendingRestart")

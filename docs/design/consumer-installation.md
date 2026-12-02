@@ -77,6 +77,13 @@ roots remain in place. Saved chats, native identities, credentials, TLS/sign-in
 identity, origins, ports, component choices, held input and Stop revisions keep
 their original owners. No database restore is used to roll back software.
 
+A stopped conversation's saved configuration failure is not executing work.
+Setup shares the updater's conversation-activity checks and binds retained
+configuration holds into its existing snapshot. The stopped-service and native
+lease boundary still exclude writers before replacement. Changed holds, active
+work and pending or unknown workspace handoffs refuse the old preparation;
+installation never clears a hold or retries its configuration operation.
+
 A script service can be installed before its first worker creates the registered
 session-ownership folder. POSIX Setup retains that absence instead of creating a
 placeholder. Discovery binds the exact generated service path, missing suffix and
@@ -129,6 +136,18 @@ and bounded private rollback evidence. It starts no host. Activation rechecks
 saved work/configuration and original service identity, acquires the existing
 repair/native writer/pointer locks, and replaces only the software binding and
 service registration. An uncertain manager result is observed, never repeated.
+
+A failed script preparation may offer a new selection in the same folder when
+the original receipts prove that no payload or data binding was created. An
+explicit retry preserves those receipts in the existing repair folder and
+rechecks the current installation; partial or uncertain effects still need their
+original recovery.
+
+Windows repair preserves verified existing shortcuts and Apps entries, updating
+only their version through the shell owner. If payload replacement completed but
+that final step failed, `consumer_online_windows --continue-finish --request`
+can finish the exact saved request after verifying its completed payload, unchanged
+entries and stopped service. It never repeats replacement or starts the app.
 
 For a completed POSIX consumer installation, explicit preparation may replace a
 finished prior Setup operation. The same operation record owns a private repair

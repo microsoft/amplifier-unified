@@ -101,6 +101,92 @@ def test_script_recovers_registered_roots_and_bootstrap_without_running_it(scrip
     assert not script.destination.exists()
 
 
+def test_empty_owned_service_settings_directory_is_kept(script):
+    settings = script.service.with_name(script.service.name + ".d")
+    settings.mkdir(mode=0o700)
+    before = discovery._identity(settings.stat())
+    service = script.service.read_bytes()
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "script", found
+    assert discovery.resolve(found["selection"], script.destination) == {**script.paths, "bootstrap": script.prefix}
+    assert discovery._identity(settings.stat()) == before
+    assert list(settings.iterdir()) == [] and script.service.read_bytes() == service
+    assert not script.destination.exists()
+
+
+@pytest.mark.parametrize("kind", ["file", "symlink", "dangling-link", "writable", "foreign",
+                                  "hidden-entry", "directory-entry"])
+def test_service_settings_directory_keeps_unsafe_or_nonempty_refusals(script, monkeypatch, kind):
+    settings = script.service.with_name(script.service.name + ".d")
+    if kind == "file":
+        settings.write_text("")
+    elif kind in {"symlink", "dangling-link"}:
+        target = settings.with_name("other-settings")
+        if kind == "symlink":
+            target.mkdir(mode=0o700)
+        settings.symlink_to(target, target_is_directory=True)
+    else:
+        settings.mkdir(mode=0o700)
+        if kind == "writable":
+            settings.chmod(0o775)
+        elif kind == "foreign":
+            original = Path.stat
+            def foreign(path, *args, **kwargs):
+                info = original(path, *args, **kwargs)
+                if path == settings:
+                    fields = list(info)
+                    fields[4] += 1
+                    return os.stat_result(fields)
+                return info
+            monkeypatch.setattr(Path, "stat", foreign)
+        elif kind == "hidden-entry":
+            (settings / ".kept").write_text("")
+        else:
+            (settings / "nested").mkdir()
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "blocked" and found["selection"] is None
+    assert os.path.lexists(settings) and not script.destination.exists()
+
+
+@pytest.mark.parametrize("change", ["appeared", "removed", "replaced", "mode", "entry"])
+def test_service_settings_directory_changes_fence_the_saved_selection(script, change):
+    settings = script.service.with_name(script.service.name + ".d")
+    if change != "appeared":
+        settings.mkdir(mode=0o700)
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "script", found
+    if change == "appeared":
+        settings.mkdir(mode=0o700)
+    elif change == "removed":
+        settings.rmdir()
+    elif change == "replaced":
+        settings.rename(settings.with_name("previous-settings"))
+        settings.mkdir(mode=0o700)
+    elif change == "mode":
+        settings.chmod(0o755)
+    else:
+        write(settings / "override.conf", "[Service]\nEnvironment=EXTRA=setting\n")
+    with pytest.raises(ValueError):
+        discovery.resolve(found["selection"], script.destination)
+    assert not script.destination.exists()
+
+
+def test_service_settings_directory_replaced_during_listing_is_refused(script, monkeypatch):
+    settings = script.service.with_name(script.service.name + ".d")
+    settings.mkdir(mode=0o700)
+    original = Path.iterdir
+    def replaced(path):
+        if path == settings:
+            settings.rename(settings.with_name("previous-settings"))
+            settings.mkdir(mode=0o700)
+            return iter(())
+        return original(path)
+    monkeypatch.setattr(Path, "iterdir", replaced)
+    found = discovery.discover(script.destination)
+    assert found["kind"] == "blocked" and found["selection"] is None
+    assert not script.destination.exists()
+
+
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
 @pytest.mark.parametrize("nested", [False, True])
 def test_unused_script_ownership_path_stays_absent(script, monkeypatch, platform, nested):
@@ -398,7 +484,7 @@ def test_ambiguous_or_custom_service_is_blocked(script, change):
         script.service.rename(other)
         script.service.symlink_to(other)
     elif change == "drop-in":
-        script.service.with_name(script.service.name + ".d").mkdir()
+        write(script.service.with_name(script.service.name + ".d") / "override.conf", "[Service]\nRestartSec=8\n")
     else:
         home = script.paths["home"]
         home.rmdir()
@@ -429,10 +515,13 @@ def test_fresh_selection_is_invalid_when_files_appear(account):
     assert (destination / "keep.txt").read_text() == "do not replace"
 
 
-def test_completed_consumer_keeps_its_bound_roots(account, installed):
+@pytest.mark.parametrize("empty_settings", [False, True])
+def test_completed_consumer_keeps_its_bound_roots(account, installed, empty_settings):
     command = [str(installed.root / "bin/amplifier-unified"), "--no-open", "--data-dir", str(installed.home),
                "--workspace", str(installed.locations["workspace"]), "serve"]
     write(services.unit_path(), unit(command, installed.locations["ownership"]))
+    if empty_settings:
+        services.unit_path().with_name(services.UNIT_NAME + ".d").mkdir(mode=0o700)
     found = discovery.discover(account / "different default")
     assert found["kind"] == "consumer", found.get("message")
     assert found["root"] == str(installed.root)

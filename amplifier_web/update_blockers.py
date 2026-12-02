@@ -72,11 +72,15 @@ def _configuration_activity(service, runtime_observation):
         return _hold('runtime-operations-pending', 'Update waits for global runtime activity to settle', 'global')
 
 
-def _settings_hold(service, session, *, activity=None):
-    """Recovery is local to the conversation; only actual work holds an update."""
+def configuration_work(session, runtime=None):
+    """Saved recovery is not work; report the conversation's actual activity.
+
+    Setup uses the same row checks, then its stopped-service/native-lease
+    boundary. The running updater additionally observes its task owners below.
+    """
     if session.get('status') not in {'idle', 'stopped', 'interrupted', 'error', 'paused'}:
         return _hold('session-not-quiescent', 'Conversation has not reached a quiescent state')
-    if session.get('status') == 'paused' and _conversation_working(session, service.runtime):
+    if session.get('status') == 'paused' and _conversation_working(session, runtime):
         return _hold('paused-execution-pending', 'Paused conversation has not released its runtime')
     if any(row.get('phase') == 'pending' for row in session.get('worktreeHandoffs', [])):
         return _hold('checkout-handoff-pending', 'Checkout handoff has not settled')
@@ -87,6 +91,13 @@ def _settings_hold(service, session, *, activity=None):
             return _hold('active-worker', 'Conversation has active or queued background work')
         if worker.get('persistent') and worker.get('status') == 'idle':
             return _hold('persistent-worker', 'Conversation has an open persistent background worker')
+
+
+def _settings_hold(service, session, *, activity=None):
+    """Recovery is local to the conversation; only actual work holds an update."""
+    work = configuration_work(session, service.runtime)
+    if work:
+        return work
     if activity:
         return activity
     if session['id'] in service.runtime.workers:

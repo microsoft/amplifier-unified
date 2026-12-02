@@ -404,7 +404,9 @@ def prepare_settlement(home, operation, identity):
                      target=original["target"])
     copied = load_runtime(folder / "payload", expected_sha256=validated["consumerBundle"]["manifestSha256"])
     locations = paths(root, original)
-    witness_paths = [home / "app.sqlite3", home / "app.sqlite3-wal", home / "config/tls",
+    database = {"witnesses": [(str(path), stat_witness(path)) for path in
+                             (home / "app.sqlite3", home / "app.sqlite3-wal")]}
+    witness_paths = [home / "config/tls",
                      locations["shared"] / "routing", root / RECORD, home / BINDING,
                      Path(original["launcher"]), service_path, selected["folder"] / "validated.json"]
     witnesses = {str(path): stat_witness(path) for path in witness_paths}
@@ -415,7 +417,9 @@ def prepare_settlement(home, operation, identity):
             raise ValueError("Retained work changed during inspection.")
         return raw
     snapshot = adoption._snapshot_existing(home, locations=locations, allow_idle_workers=True, file_reader=read)
-    admission = {"witnesses": list(witnesses.items())}
+    # Unrelated state publication and WAL housekeeping change these files too.
+    # Final admission compares protected meaning once if their bytes changed.
+    admission = {"witnesses": list(witnesses.items()), "database": database}
     if not references_unchanged(admission):
         raise ValueError("Retained work changed during inspection.")
     installed = generations.bootstrap_identity(copied.python.parent.parent)

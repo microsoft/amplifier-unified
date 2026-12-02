@@ -78,7 +78,7 @@ def settlement_restart_matches(updates, expected):
 
 def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_reader=None,
               allow_idle_workers=False, expected_update=None):
-    from .update_blockers import working_sessions
+    from .update_blockers import working_sessions, configuration_work, _configuration_owner
     from .generation_leases import references
     from .session_projection import hydrate
     database_reader = database_reader or _database
@@ -116,8 +116,10 @@ def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_
             raise ValueError("An existing update still owns this installation.")
         rows = []
         for row in sessions:
-            if (row.get("configurationBusy") or row.get("configurationOperationFence")
-                    or any(item.get("phase") == "pending" for item in row.get("worktreeHandoffs", []))):
+            held = _configuration_owner(row)
+            if ((held and ((row.get("pendingConfiguration") or {}).get("phase") not in {"error", "ready"}
+                           or configuration_work(row)))
+                    or any(item.get("phase") in {"pending", "unknown"} for item in row.get("worktreeHandoffs", []))):
                 raise ValueError("Existing configuration work needs its original owner before setup.")
             task = row.get("task") or {}
             queue = row.get("queuedMessages") or {}
@@ -125,6 +127,9 @@ def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_
                 "id", "workspace", "workingDirectory", "runtimeSessionId", "nativeIdentity",
                 "interruptionRevision", "executionRevision", "configurationRevision",
                 "configurationPendingRevision", "nextMessageRevision", "nextMessage", "lastInputId")},
+                **({"configurationHoldSha256": _hash(json.dumps({key: value for key, value in row.items()
+                    if key.startswith("configuration") or key == "pendingConfiguration"},
+                    sort_keys=True, separators=(",", ":")).encode())} if held else {}),
                 "task": {key: task.get(key) for key in ("id", "revision", "status")},
                 "queuedMessages": {key: queue.get(key) for key in ("revision", "status")}})
     config = home / "config/server.yaml"

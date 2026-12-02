@@ -539,6 +539,45 @@ def install(root, version):
     return {"startMenu": str(folder), "installedAppEntry": True, "shortcuts": len(links)}
 
 
+def preserve(root, version, *, home):
+    """Keep the exact installed entries; only their confirmed app version may change."""
+    from .windows_files import address, directory
+    root, home = address(root), address(home)
+    row = _entry_record(root)
+    if row['status'] != 'installed':
+        raise ValueError('The Windows app entries are not a completed installation.')
+    with directory(home / 'config/services', owned_root=home) as services:
+        try:
+            services.read_private(NOTE, limit=65536)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError('An earlier Apps-list version change needs its saved result checked.')
+    folder = Path(row['folder'])
+    python, links = entries(root)
+    with ExitStack() as pins:
+        owned = pins.enter_context(directory(folder, owned_root=folder))
+        pin = _held(32)
+        for name, args in links.items():
+            with shell_link() as link:
+                if link.read(folder / name) != (str(python), args):
+                    raise ValueError('A Windows shortcut target changed; its entries were kept.')
+            # Use the existing verified-byte pin without invoking its remover.
+            # All four shortcuts stay pinned through the version transaction.
+            pin(lambda: pins.enter_context(owned.removal_private(name, row['links'][name])))
+        if _entry_record(root) != row or registry(root) != _typed_registry(row['registry']):
+            raise ValueError('The Windows app entries changed; nothing was overwritten.')
+        result = set_version(root, version, home=home)
+        if (result.get('changed') is not True and result.get('reason') != 'current'
+                or result.get('noteRetained')):
+            raise ValueError('The Apps-list version change has no confirmed completion.')
+        expected = _version_record(row, version)
+        if _entry_record(root) != expected or registry(root) != _typed_registry(expected['registry']):
+            raise ValueError('The Windows app entries changed during the version update.')
+    return {'startMenu': str(folder), 'installedAppEntry': True, 'shortcuts': len(links),
+            'preserved': True, 'version': version}
+
+
 def _held(code):
     """Try again, for a bounded time, while another program has a shortcut open.
 
