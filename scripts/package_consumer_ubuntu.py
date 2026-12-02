@@ -16,7 +16,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from package_consumer_bootstrap import TARGETS, bootstrap, digest
+from package_consumer_bootstrap import TARGETS, bootstrap, branding, digest
 from package_consumer_host import python_support
 
 ARCHITECTURES = {"linux-x86_64": "amd64", "linux-aarch64": "arm64"}
@@ -54,11 +54,15 @@ def compose(*, archive, archive_sha256, target, cache, output):
         desktop.parent.mkdir(parents=True)
         desktop.write_text("[Desktop Entry]\nType=Application\nName=Set up Amplifier\n"
                            "Comment=Install or repair Amplifier, keeping your chats\n"
-                           "Exec=amplifier-setup\nTerminal=true\nIcon=applications-development\n"
+                           "Exec=amplifier-setup\nTerminal=true\nIcon=amplifier\n"
                            "Categories=Development;\n")
+        icon = package / "usr/share/icons/hicolor/256x256/apps/amplifier.png"
+        icon.parent.mkdir(parents=True)
+        shutil.copyfile(branding("amplifier-icon-256.png"), icon)
         documentation = package / "usr/share/doc/amplifier-setup"
         documentation.mkdir(parents=True)
         shutil.copyfile(ROOT / "LICENSE", documentation / "copyright")
+        shutil.copyfile(branding("LICENSE"), documentation / "branding-LICENSE")
         installed_size = sum(path.stat().st_size for path in package.rglob("*") if path.is_file())
         (control / "control").write_text(
             "Package: amplifier-setup\nVersion: " + metadata["version"] + "\n"

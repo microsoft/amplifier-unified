@@ -26,6 +26,16 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def branding(name):
+    """Use the unchanged official artwork selected by its upstream receipt."""
+    folder = ROOT / "packaging/consumer/branding"
+    selected = json.loads((folder / "origin.json").read_bytes())["files"][name]
+    path = folder / name
+    if path.is_symlink() or digest(path) != selected["sha256"]:
+        raise ValueError("The selected official Amplifier artwork changed")
+    return path
+
+
 def public_url(value):
     address = urlsplit(value)
     if (address.scheme != "https" or address.hostname != "github.com"

@@ -1,0 +1,31 @@
+{
+  "files": {
+    "LICENSE": {
+      "gitBlob": "9e841e7a26e4eb057b24511e7b92d42b257a80e5",
+      "path": "LICENSE",
+      "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+      "size": 1141
+    },
+    "amplifier-icon-256.png": {
+      "gitBlob": "285df5fe87d946ee22ac2a0da7d99f64287295af",
+      "path": "assets/branding/icons/amplifier-icon-256.png",
+      "sha256": "bd6bd2782d543a0f74ba85a36dd8ab7607ab8bf6999da6c14582536256c73017",
+      "size": 67641
+    },
+    "amplifier-windows.ico": {
+      "gitBlob": "b3a63c2c0c005a5642a320f8fec50847e70343fd",
+      "path": "assets/branding/icons/amplifier-windows.ico",
+      "sha256": "5911ff969fd87831109e3039f16c708dc6976bce4e1741f1d1997ca95c0b0234",
+      "size": 969
+    }
+  },
+  "guidance": {
+    "gitBlob": "675795e61942292d234aff844e22edaf7240ae4c",
+    "path": "assets/branding/README.md",
+    "sha256": "26d25bb7fa1e9aef52bcd08ad98ac0c68baa5947ed9bfac763afe8470cf2ad04",
+    "size": 3439
+  },
+  "license": "MIT",
+  "repository": "https://github.com/microsoft/amplifier",
+  "revision": "e8eb5540c70ecd970807742b3b0900b52f0b770e"
+}

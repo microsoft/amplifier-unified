@@ -81,6 +81,9 @@ def test_inno_source_wraps_same_bootstrap_and_native_download(tmp_path, target, 
     assert "if Channel <> ''" in template
     assert 'windows_bootstrap_native' not in template
     assert '{tmp}\\amplifier-setup-result.json' in template
+    assert 'SetupIconFile=amplifier-windows.ico' in template
+    assert (output / 'amplifier-windows.ico').read_bytes() == shared.branding('amplifier-windows.ico').read_bytes()
+    assert (output / 'notices/Amplifier-branding-LICENSE.txt').read_bytes() == shared.branding('LICENSE').read_bytes()
 
 
 def inno_fixture():
@@ -195,4 +198,7 @@ def test_deb_owns_only_bootstrap_and_never_personal_setup(tmp_path, monkeypatch,
     assert 'without sudo' in launcher and '-I -B' in launcher
     assert '--channel' not in launcher and '--repair' not in launcher
     assert shared.digest(payload / 'usr/lib/amplifier-setup/bootstrap.pyz') == selected['sha256']
+    assert 'Icon=amplifier\n' in (payload / 'usr/share/applications/amplifier-setup.desktop').read_text()
+    assert (payload / 'usr/share/icons/hicolor/256x256/apps/amplifier.png').read_bytes() == shared.branding('amplifier-icon-256.png').read_bytes()
+    assert (payload / 'usr/share/doc/amplifier-setup/branding-LICENSE').read_bytes() == shared.branding('LICENSE').read_bytes()
     assert not list(tmp_path.glob('.ubuntu-bootstrap-*'))
