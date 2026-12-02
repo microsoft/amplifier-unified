@@ -26,6 +26,7 @@ from .consumer_runtime import load_runtime
 
 RECORD = "consumer-installation.json"
 BINDING = "config/consumer-installation.json"
+MAX_RECORD_BYTES = 1024 * 1024
 
 
 def _root(value):
@@ -35,19 +36,28 @@ def _root(value):
     return path
 
 
-def _read(path):
+def _read(path, *, max_bytes=MAX_RECORD_BYTES):
     path = _root(path)
     info = path.stat()
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-            or info.st_size > 1024 * 1024 or info.st_uid != os.getuid()
+            or info.st_uid != os.getuid()
             or stat.S_IMODE(info.st_mode) & 0o077):
         raise ValueError("The installation record is not private to this account.")
-    return json.loads(path.read_bytes(), object_pairs_hook=_object)
+    if info.st_size > max_bytes:
+        raise ValueError("The installation record exceeds its size limit.")
+    with path.open("rb") as stream:
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError("The installation record exceeds its size limit.")
+    return json.loads(raw, object_pairs_hook=_object)
 
 
-def _write(path, value):
+def _write(path, value, *, max_bytes=MAX_RECORD_BYTES):
     from .deployment import write_private
-    write_private(path, json.dumps(value, sort_keys=True) + "\n")
+    raw = json.dumps(value, sort_keys=True) + "\n"
+    if len(raw.encode("utf-8")) > max_bytes:
+        raise ValueError("The installation record exceeds its size limit.")
+    write_private(path, raw)
 
 
 def _target():

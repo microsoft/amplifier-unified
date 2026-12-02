@@ -51,7 +51,7 @@ def apply_setup(service):
 
 def _setup_choice(home):
     from . import consumer_installation as installation
-    from .consumer_setup_operations import RECORD
+    from . import consumer_setup_operations as operations
     home = Path(home)
     if os.name == "nt":
         from .consumer_online_windows import setup_channel
@@ -59,10 +59,10 @@ def _setup_choice(home):
     if not (home / installation.BINDING).exists():
         return
     record = installation.record(home)
-    operation_path = Path(record["root"]) / RECORD
+    operation_path = Path(record["root"]) / operations.RECORD
     if not operation_path.exists():
         return
-    operation = installation._read(operation_path)
+    operation = operations.read(operation_path)
     chosen = operation.get("releaseChannel")
     if chosen is None or operation.get("phase") not in {"activating", "starting", "installed", "ready"}:
         return

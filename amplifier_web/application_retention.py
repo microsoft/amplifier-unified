@@ -72,7 +72,9 @@ def candidate(home, folder):
 
 
 def _same_receipts(item):
-    return all(hashlib.sha256(_read(Path(path), 4 * 1024 * 1024)).hexdigest() == digest
+    from .consumer_setup_operations import MAX_RECORD_BYTES
+    limit = MAX_RECORD_BYTES if item.get('kind') == 'repair' else 4 * 1024 * 1024
+    return all(hashlib.sha256(_read(Path(path), limit)).hexdigest() == digest
                for path, digest in item['witnesses'])
 
 
@@ -448,7 +450,7 @@ def _repair_backups(home, current, *, manager=None):
     path = root / operations.RECORD
     if not path.exists():
         return
-    latest = installation._read(path)
+    latest = operations.read(path)
     if latest.get('phase') not in {'ready', 'installed', 'rolled-back'}:
         raise ValueError('An external installation is not settled')
     records = [(path, latest)]
@@ -462,7 +464,7 @@ def _repair_backups(home, current, *, manager=None):
             manager._application_repair_cursor = folder.name
         prior = folder / 'previous-operation.json'
         if prior.exists():
-            records.append((prior, installation._read(prior)))
+            records.append((prior, operations.read(prior)))
     seen = set()
     for receipt, saved in records:
         operation, repair = saved.get('id'), saved.get('repair')
@@ -484,8 +486,8 @@ def _repair_backups(home, current, *, manager=None):
                'revision': value['revision'], 'version': value['version'], 'delivery': value['delivery'],
                **({'repairSnapshot': repair['previousPayloadSnapshot']}
                   if phase != 'rolled-back' and repair.get('previousPayloadSnapshot') else {}),
-               'inode': inode, 'witnesses': [[str(receipt), hashlib.sha256(_read(receipt)).hexdigest()],
-                     [str(path), hashlib.sha256(_read(path)).hexdigest()]]}
+               'inode': inode, 'witnesses': [[str(receipt), hashlib.sha256(_read(receipt, operations.MAX_RECORD_BYTES)).hexdigest()],
+                     [str(path), hashlib.sha256(_read(path, operations.MAX_RECORD_BYTES)).hexdigest()]]}
 
 
 def candidates(manager, current):
