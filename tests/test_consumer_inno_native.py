@@ -563,6 +563,70 @@ def test_current_child_timeout_retains_partial_report_and_does_not_replay(curren
     assert "private output" not in json.dumps(c.saved)
 
 
+def test_failed_cleanup_child_is_not_overwritten_by_outer_cleanup(current_case, monkeypatch):
+    c = current_case
+    case.current_fresh(c.prepared)
+    c.root.mkdir()
+    (c.exchange / "fresh.started").write_text("123")
+    failed = {"ok": False, "finished": True, "errorType": "PermissionError", "launcherCustody": {"launcherOwner": "administrators"}}
+    monkeypatch.setattr(case.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=1))
+    monkeypatch.setattr(case.account, "read_json", lambda path: failed)
+    assert not case.cleanup_current()
+    assert c.saved["inno-cleanup-child.json"] == failed
+    assert c.saved["inno-cleanup.json"]["errorType"] == "AssertionError"
+
+
+def test_launcher_custody_records_closed_native_facts_and_closes_handles(current_case, monkeypatch):
+    from amplifier_web import windows_files
+    c, closed, freed = current_case, [], []
+    case.current_fresh(c.prepared)
+    def token_info(handle, kind, buffer, size, needed):
+        assert kind == 4  # TokenOwner; never change it.
+        needed._obj.value = ctypes.sizeof(ctypes.c_void_p)
+        if buffer is not None:
+            ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.c_void_p(11)
+            return True
+        return False
+    def security(handle, kind, fields, owner, group, dacl, sacl, descriptor):
+        assert handle == 22 and (kind, fields) == (1, 5)
+        owner._obj.value, dacl._obj.value, descriptor._obj.value = 12, 13, 14
+        return 0
+    def control(descriptor, flags, revision):
+        flags._obj.value = 0x1004
+        revision._obj.value = 1
+        return True
+    def opened(path):
+        assert path == c.root / "bin/amplifier-unified.exe"
+        return 22
+    api = SimpleNamespace(sid=CURRENT["sid"], GetCurrentProcess=lambda: 1,
+        OpenProcessToken=lambda process, access, token: setattr(token._obj, "value", 21) or True,
+        GetTokenInformation=token_info, sid_text=lambda sid: "S-1-5-32-544", open=opened,
+        GetSecurityInfo=security, GetSecurityDescriptorControl=control,
+        LocalFree=lambda value: freed.append(value.value),
+        close=lambda handle: closed.append(handle.value if hasattr(handle, "value") else handle),
+        ok=lambda result: result)
+    monkeypatch.setattr(windows_files, "_API", lambda: api)
+    result = case.launcher_custody(c.stage, c.prepared)
+    assert result == {"scope": "installed launcher and current token metadata only; not install/cleanup authority",
+        "tokenDefaultOwner": "administrators", "launcherOwner": "administrators",
+        "daclPresent": True, "daclNonNull": True, "daclProtected": True}
+    assert closed == [21, 22] and freed == [14]
+    assert "S-1-" not in json.dumps(result)
+
+
+def test_custody_observation_failure_keeps_original_phase_error(current_case, monkeypatch):
+    c = current_case
+    (c.stage / "prepared.json").write_text(json.dumps(c.prepared))
+    def refused(*args, **kwargs): raise PermissionError("private original detail")
+    monkeypatch.setattr(case, "model", refused)
+    monkeypatch.setattr(case, "launcher_custody", lambda *args: {"errorType": "FileNotFoundError"})
+    assert not case.phase_result(c.stage, c.exchange, "seed", current_account=True)
+    report = json.loads((c.exchange / "seed.json").read_text())
+    assert report["errorType"] == "PermissionError"
+    assert report["launcherCustody"]["errorType"] == "FileNotFoundError"
+    assert "private original detail" not in json.dumps(report)
+
+
 def test_current_private_directory_uses_canonical_token_user_boundary(tmp_path, monkeypatch):
     calls = []
     def directory(path, **kwargs):

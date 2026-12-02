@@ -233,7 +233,8 @@ def current_child(prepared, program, phase, *, timeout):
     finally:
         value = account.read_json(exchange / (phase + ".json"))
         if value is not None:
-            account.save("inno-" + phase + ".json", value)
+            name = "inno-cleanup-child.json" if phase == "cleanup" else "inno-" + phase + ".json"
+            account.save(name, value)
     account.need(result.returncode == 0 and value and value.get("finished") and value.get("ok"),
                  "The original current-account phase did not complete; no replay")
     return value
@@ -526,8 +527,55 @@ def current(stage, exchange, phase):
     return phase_result(stage, exchange, phase, current_account=True)
 
 
+def principal_kind(sid, user):
+    return ("token-user" if sid == user else
+            {"S-1-5-32-544": "administrators", "S-1-5-18": "system",
+             "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464": "trusted-installer"}.get(sid, "other"))
+
+
+def launcher_custody(stage, prepared):
+    """Closed read-only facts at a refusal, never authority for a later effect."""
+    report = {"scope": "installed launcher and current token metadata only; not install/cleanup authority"}
+    try:
+        current_identity(stage, prepared)
+        from amplifier_web import windows_files as files
+        api, c = files._API(), files.C
+        token = files.HANDLE()
+        api.ok(api.OpenProcessToken(api.GetCurrentProcess(), 8, c.byref(token)))
+        try:
+            size = files.DWORD()
+            api.GetTokenInformation(token, 4, None, 0, c.byref(size))  # TokenOwner, not TokenUser.
+            account.need(0 < size.value <= 4096, "Invalid token-owner metadata size")
+            buffer = c.create_string_buffer(size.value)
+            api.ok(api.GetTokenInformation(token, 4, buffer, size, c.byref(size)))
+            report["tokenDefaultOwner"] = principal_kind(api.sid_text(c.cast(buffer, c.POINTER(files.PVOID))[0]), api.sid)
+        finally:
+            api.close(token)
+        handle = api.open(account.installation_folder() / "bin/amplifier-unified.exe")
+        try:
+            owner, dacl, descriptor = files.PVOID(), files.PVOID(), files.PVOID()
+            status = api.GetSecurityInfo(handle, 1, 5, c.byref(owner), None,
+                                         c.byref(dacl), None, c.byref(descriptor))
+            if status:
+                raise c.WinError(status)
+            try:
+                control, revision = files.WORD(), files.DWORD()
+                api.ok(api.GetSecurityDescriptorControl(descriptor, c.byref(control), c.byref(revision)))
+                report.update(launcherOwner=principal_kind(api.sid_text(owner), api.sid),
+                              daclPresent=bool(control.value & 4), daclNonNull=bool(dacl),
+                              daclProtected=bool(control.value & 0x1000))
+            finally:
+                api.LocalFree(descriptor)
+        finally:
+            api.close(handle)
+    except BaseException as error:
+        report.update(failure(error))
+    return report
+
+
 def phase_result(stage, exchange, phase, *, current_account=False):
     steps = account.Steps(exchange / (phase + ".json"), (phase,))
+    prepared = None
     try:
         steps.begin(phase)
         account.need(phase != "cleanup" or current_account, "The standard account retains its original cleanup owner")
@@ -539,6 +587,8 @@ def phase_result(stage, exchange, phase, *, current_account=False):
         steps.passed(phase)
     except BaseException as error:
         steps.report.update(ok=False, **failure(error))
+        if current_account and prepared is not None and phase in {"seed", "cleanup"} and isinstance(error, PermissionError):
+            steps.report["launcherCustody"] = launcher_custody(stage, prepared)
     return steps.finish()
 
 
