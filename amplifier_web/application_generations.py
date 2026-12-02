@@ -159,6 +159,14 @@ class BindingChanged(ValueError):
 _BINDING_LIMIT = 256 * 1024
 
 
+def _binding_identity(info):
+    # Reading a freshly restored pointer can update atime. Keep the identity,
+    # ownership and mutation checks without treating that read as a write.
+    return None if info is None else (
+        info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_uid,
+        info.st_gid, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 @contextmanager
 def _binding_access(home):
     """Pinned private bytes; the caller owns the ordinary pointer lock."""
@@ -191,7 +199,8 @@ def _binding_access(home):
                         or info.st_size > _BINDING_LIMIT):
                     raise BindingChanged("The application binding is not private.")
                 current = stream.read(_BINDING_LIMIT + 1)
-                if len(current) > _BINDING_LIMIT or os.fstat(stream.fileno()) != info:
+                if (len(current) > _BINDING_LIMIT
+                        or _binding_identity(os.fstat(stream.fileno())) != _binding_identity(info)):
                     raise BindingChanged("The application binding changed while it was read.")
         def unchanged():
             check()
@@ -199,7 +208,7 @@ def _binding_access(home):
                 actual = os.stat(name, dir_fd=parent, follow_symlinks=False)
             except FileNotFoundError:
                 actual = None
-            if actual != info:
+            if _binding_identity(actual) != _binding_identity(info):
                 raise BindingChanged("The application binding changed during installation.")
         def replace(value):
             unchanged()

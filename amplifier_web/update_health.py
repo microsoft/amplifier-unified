@@ -270,7 +270,9 @@ def setup_evidence(manager):
     generation is selected until the first component update, so the generation
     proof above is always empty there, and no check can produce it.
 
-    This applies the checks of a conversation-worker start to that record: lock,
+    A packaged installation uses the serving payload's verified inventory, not
+    the legacy dependency receipts. Otherwise this applies the checks of a
+    conversation-worker start to that record: lock,
     manifest, recorded packages and installer policy. Packages are compared by
     name, version and source, and a local checkout also by its tracked content;
     the files of an installed wheel are not read, and packages that were added
@@ -288,16 +290,23 @@ def setup_evidence(manager):
             # A selected generation is verified by its own receipts only. An
             # installation that went back from a generation keeps its report.
             return {}
-        record = receipt_directory(manager.home) / 'runtime-installed.json'
-        recorded = record.read_bytes()
         observed = status(manager.home)
         if (observed.get('ok') is not True or observed.get('prepared') is not True
                 or observed.get('generation') is not None
-                or type(observed.get('packageCount')) is not int or observed['packageCount'] < 1
-                # The packages were compared with exactly the record read above ...
-                or observed.get('recordSha256') != hashlib.sha256(recorded).hexdigest()
-                or record.read_bytes() != recorded  # ... and it did not change since.
-                or active_release(manager.home) != pointer):
+                or type(observed.get('packageCount')) is not int or observed['packageCount'] < 1):
+            return {}
+        if observed.get('packaged') is True:
+            # The canonical status owner verified this serving complete payload.
+            # Reuse that one inventory read; do not manufacture a legacy record.
+            digest = observed.get('bundleSha256')
+            if not isinstance(digest, str) or not re.fullmatch('[a-f0-9]{64}', digest):
+                return {}
+        else:
+            record = receipt_directory(manager.home) / 'runtime-installed.json'
+            # Bind to the exact record status compared, still present unchanged.
+            if observed.get('recordSha256') != hashlib.sha256(record.read_bytes()).hexdigest():
+                return {}
+        if active_release(manager.home) != pointer:
             return {}
         return {'setupRecord': True, 'packageCount': observed['packageCount']}
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
@@ -818,16 +827,29 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
         # whether or not its activation receipt still exists. It never supplies
         # a missing batch start. Activation failures, unknown scope and any later
         # occurrence still require inspection.
-        package = row.get('package') or row.get('probe', {}).get('package')
-        component = row.get('component')
-        return (row.get('kind') == 'ecosystem'
-                and row.get('status') == 'failed'
+        if not (row.get('kind') == 'ecosystem' and row.get('status') == 'failed'
                 and row.get('phase') in {'ecosystem-stage', 'ecosystem-validation',
                                         'ecosystem-source-policy', 'ecosystem-source-preflight'}
-                and (package or component)
-                and (not package or package in evidence.get('packages', ()))
-                and (not component or component in evidence.get('components', ()))
-                and 0 < row.get('at', 0) < evidence.get('qualifiedAt', 0))
+                and 0 < row.get('at', 0) < evidence.get('qualifiedAt', 0)):
+            return False
+        package = row.get('package') or row.get('probe', {}).get('package')
+        component = row.get('component')
+        if package or component:
+            return ((not package or package in evidence.get('packages', ()))
+                    and (not component or component in evidence.get('components', ())))
+        # Generic errors keep their complete batch scope on the original
+        # diagnostic group. Use only that exact occurrence, never a similar
+        # error or a truncated display list, without rewriting either record.
+        groups = [group for group in diagnostics.get('activeFailures', {}).values()
+                  if group.get('kind') == 'ecosystem' and group.get('latest') == row]
+        if len(groups) != 1:
+            return False
+        names, count = groups[0].get('components'), groups[0].get('componentCount')
+        return (isinstance(names, list) and bool(names) and type(count) is int
+                and all(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', name)
+                        for name in names)
+                and count == len(names) == len(set(names))
+                and set(names) <= evidence.get('components', set()))
     def obsolete_application(row):
         # Failed preparation has no current dependency once its app is current.
         # app_updates keeps candidate-* and these preparation phases before its
