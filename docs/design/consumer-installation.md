@@ -137,6 +137,18 @@ saved work/configuration and original service identity, acquires the existing
 repair/native writer/pointer locks, and replaces only the software binding and
 service registration. An uncertain manager result is observed, never repeated.
 
+A failed script preparation may offer a new selection in the same folder when
+the original receipts prove that no payload or data binding was created. An
+explicit retry preserves those receipts in the existing repair folder and
+rechecks the current installation; partial or uncertain effects still need their
+original recovery.
+
+Windows repair preserves verified existing shortcuts and Apps entries, updating
+only their version through the shell owner. If payload replacement completed but
+that final step failed, `consumer_online_windows --continue-finish --request`
+can finish the exact saved request after verifying its completed payload, unchanged
+entries and stopped service. It never repeats replacement or starts the app.
+
 For a completed POSIX consumer installation, explicit preparation may replace a
 finished prior Setup operation. The same operation record owns a private repair
 folder containing the staged program, the original installation record and raw
