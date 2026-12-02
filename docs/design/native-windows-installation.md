@@ -517,6 +517,23 @@ changed manifest or unknown ownership refuse. The existing journal holds a
 compact snapshot of those observed old bytes. A failed replacement restores
 that exact stopped state without calling the damaged app healthy. The new
 payload always passes the full release inventory and runtime qualification.
+For an active app generation, version ordering uses its matching pointer and
+qualification record, not the health of its program files. Setup neither runs
+nor copies that old generation: it retires the exact pointer and leaves the
+generation untouched, including damaged or extra files. Rollback restores that
+pointer without claiming the old app is healthy. Ordinary launcher refresh still
+verifies the active payload because that operation copies it.
+
+An ended background supervisor can leave an application handoff prepared.
+Explicit Setup maintenance may recover that exact handoff through
+`windows_app_recovery` before replacing software. The owned task must be stopped
+with no instances; its original and latest recorded hosts must have exited.
+Task, restart, native identities and the saved recovery record are checked again
+after the previous package's graph proof. A changed or unreadable owner refuses.
+Recovery keeps the app stopped and restores only the saved pointer, never old
+input. If interrupted, the same recovery recognizes either its exact promoted
+or restored pointer and finishes its existing `restoring` record. Normal startup
+does not gain a new retry path.
 
 After a committed replacement, Setup asks separately whether to start Amplifier.
 On Yes it uses the same entry observation as an ordinary second Setup run: the

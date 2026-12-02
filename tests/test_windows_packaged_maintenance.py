@@ -34,7 +34,8 @@ async def maintenance(installed, monkeypatch):
     monkeypatch.setattr(refresh, "TaskService", lambda home: t.service)
     t.service.up = False
     t.task = {"xml": "exact original task", "instances": 0, "state": 3}
-    t.spec = SimpleNamespace(registration_id=t.service.registration)
+    t.spec = SimpleNamespace(registration_id=t.service.registration, data_dir=str(t.home),
+                             python=str(t.root / "host/python/pythonw.exe"), supervised=True)
     monkeypatch.setattr(upgrade.service, "_read", lambda home: (dict(t.task), t.spec))
     monkeypatch.setattr(windows_task_runtime, "read", lambda spec: None)
     t.protected = {}
@@ -81,6 +82,94 @@ async def test_setup_updates_baseline_keeps_old_files_and_never_starts(maintenan
     journal = refresh.read_json(t.home, refresh.JOURNAL)
     assert journal["done"] is True and journal["result"] == "refreshed"
     assert journal["setup"]["selection"] == str(t.selection)
+
+
+@pytest.mark.parametrize("damage", ["changed", "missing", "bytecode"])
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_repair_replaces_damaged_active_selection_without_using_its_bytes(maintenance, damage, rollback):
+    from amplifier_web import consumer_online_windows as online
+    from tests.test_consumer_online_windows import composed
+    t = maintenance
+    target = generations.active(t.home)
+    path = target["folder"] / "payload/python/python.exe"
+    if damage == "changed":
+        path.write_bytes(b"damaged active program")
+    elif damage == "missing":
+        path.unlink()
+    else:
+        path = target["folder"] / "payload/python/Lib/site-packages/amplifier_web/__pycache__/old.pyc"
+        path.parent.mkdir()
+        path.write_bytes(b"bytecode from the old scheduled helper")
+    active_bytes = {p: p.read_bytes() for p in target["folder"].rglob("*") if p.is_file()}
+    with pytest.raises((OSError, ValueError)):
+        generations.verify_candidate(target)
+    # The online entry and replacement both use saved selection identity for
+    # ordering. Neither needs to execute or copy the damaged active package.
+    online._not_older({"kind": "consumer", "home": str(t.home)}, composed())
+    before = originals(t)
+    t.fault["audit"] = rollback
+    result = await run(t)
+    assert result["ok"] is not rollback and result["stopPreserved"]
+    assert not result["running"] and not result["ready"] and not result["started"]
+    if rollback:
+        assert result["rolledBack"] and result["settled"]
+        unchanged(t, before)
+        assert generations.active(t.home) == target
+    else:
+        assert result["committed"] and generations.active(t.home) is None
+        assert payload.runtime(t.root).manifest["source"] == t.new[1]
+    assert {p: p.read_bytes() for p in target["folder"].rglob("*") if p.is_file()} == active_bytes
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+    assert not t.service.events and refresh.unfinished(t.home) is None
+
+
+@pytest.mark.parametrize("mismatch", ["qualification", "bootstrap"])
+async def test_repair_still_refuses_unbound_active_selection_before_stop(maintenance, monkeypatch, mismatch):
+    t = maintenance
+    path = t.home / "updates/application-active.json"
+    pointer = json.loads(path.read_text())
+    if mismatch == "qualification":
+        pointer["version"] = "0.9.0"
+    else:
+        pointer["bootstrap"]["prefix"] = str(t.root / "another-installation")
+    path.write_text(json.dumps(pointer))
+    before = originals(t)
+    monkeypatch.setattr(upgrade.service, "command", lambda *args: pytest.fail("Unbound selection must not Stop"))
+    with pytest.raises(ValueError, match="qualification receipt|active app differs"):
+        await run(t, stop=True)
+    unchanged(t, before)
+
+
+async def test_explicit_setup_recovers_ended_app_handoff_then_replaces_normally(maintenance, monkeypatch):
+    from amplifier_web import windows_app_recovery as recovery, windows_task_runtime as runtime
+    t = maintenance
+    owner = generations.bootstrap_identity(t.service.launcher)
+    old_run = {"schema": 1, "registration": t.spec.registration_id, "run": "c" * 32,
+               "pid": 123, "created": "134000000000000001", "image": r"C:\Amplifier\host\python\pythonw.exe",
+               "phase": "listening"}
+    restart = {"schema": 1, "run": old_run,
+               "target": {"revision": t.new[1], "generation": "1" * 32, "attemptId": "f" * 32}}
+    qualification = json.loads((t.root / payload.QUALIFICATION).read_text())["qualification"]
+    recovery.prepare(t.spec, restart, {"pointer": None, "bootstrap": owner, "installation": owner,
+        "identity": {"version": t.old[0], "revision": t.old[1], "instanceId": "2" * 32},
+        "graph": qualification["componentGraph"], "extras": [], "artifact": None})
+    monkeypatch.setattr(runtime, "read", lambda spec: {**old_run, "phase": "stopped"})
+    monkeypatch.setattr(runtime, "read_restart", lambda spec: restart)
+    @contextmanager
+    def ended(pid):
+        yield None
+    monkeypatch.setattr(runtime, "process", ended)
+    monkeypatch.setattr(t.service, "handoff_in_flight",
+                        lambda: recovery.read(t.spec)["status"] in {"prepared", "restoring"})
+    monkeypatch.setattr(upgrade.service, "command", lambda *args: pytest.fail("No Start or Stop of an ended host"))
+    recovered = await run(t, stop=True)
+    assert recovered["recovered"] and recovered["stopped"] and not recovered["started"]
+    assert recovery.read(t.spec)["status"] == "restored" and generations.active(t.home) is None
+    assert payload.record(t.home)["revision"] == t.old[1]
+    result = await run(t)
+    assert result["committed"] and result["stopPreserved"] and not result["started"]
+    assert payload.record(t.home)["revision"] == t.new[1]
+    assert {p: p.read_bytes() for p in t.protected} == t.protected and not t.service.events
 
 
 def same_release(t):

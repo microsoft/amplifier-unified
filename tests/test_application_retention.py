@@ -401,16 +401,120 @@ async def test_many_copies_scan_each_saved_configuration_once_per_batch(app_mana
         folder = manager.home / 'sessions' / str(i)
         folder.mkdir(parents=True)
         (folder / 'configuration.json').write_text('{"provider":"unchanged"}')
-    original, reads = Path.read_text, []
-    def read(path, *args, **kwargs):
-        if path.name == 'configuration.json':
+    original, reads = Path.open, []
+    def opened(path, mode='r', *args, **kwargs):
+        if path.name == 'configuration.json' and mode == 'rb':
             reads.append(str(path))
-        return original(path, *args, **kwargs)
-    monkeypatch.setattr(Path, 'read_text', read)
+        return original(path, mode, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', opened)
     assert (await applications.reclaim(manager))['removed'] == 4
     assert len(reads) == len(set(reads)) == 200
     assert calls.count('application-references') == 1
     assert calls.count('application-processes') == 4
+
+
+def test_application_reference_scan_bounds_each_body_not_saved_work_total(app_manager, monkeypatch):
+    from contextlib import contextmanager
+    import tracemalloc
+    from amplifier_web import runtime_environment_retention as environments
+    manager, _, _ = app_manager
+    target = str(manager.home / 'old-bootstrap')
+    limit = 128 * 1024
+    monkeypatch.setattr(environments, 'REFERENCE_FILE_BYTES', limit)
+    original, reads = Path.open, []
+    @contextmanager
+    def opened(path, mode='r', *args, **kwargs):
+        with original(path, mode, *args, **kwargs) as stream:
+            if path.name == 'configuration.json' and mode == 'rb':
+                def read(size):
+                    raw = stream.read(size)
+                    reads.append((str(path), len(raw), size))
+                    return raw
+                yield SimpleNamespace(read=read)
+            else:
+                yield stream
+    monkeypatch.setattr(Path, 'open', opened)
+    measurements = []
+    for count in (2, 32):
+        for index in range(count):
+            folder = manager.home / 'sessions' / str(index)
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'configuration.json').write_text(json.dumps({
+                'padding': 'x' * (limit // 2),
+                'bundle': {'modules': [target + '/module' if index == count - 1 else 'unrelated']}}))
+        reads.clear()
+        tracemalloc.start()
+        try:
+            snapshot = applications.references(manager.home, [], [target])
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert snapshot['protected'] == [target]
+        assert environments.references_unchanged(snapshot)
+        assert len(reads) == len({path for path, _, _ in reads}) == count
+        assert sum(size for _, size, _ in reads) > limit
+        assert max(size for _, size, _ in reads) < limit
+        assert all(requested == size + 1 for _, size, requested in reads)
+        measurements.append({'files': count, 'readBytes': sum(size for _, size, _ in reads), 'peakBytes': peak})
+    # Growing the saved corpus must grow only witness metadata, not retained
+    # bodies or repeated parsing per target. Both passes inspect every source.
+    assert measurements[1]['peakBytes'] < measurements[0]['peakBytes'] + 512 * 1024
+    print(json.dumps({'applicationReferenceScan': measurements}))
+
+
+def test_application_reference_scan_refuses_one_oversized_source(app_manager, monkeypatch):
+    from amplifier_web import runtime_environment_retention as environments
+    manager, _, _ = app_manager
+    monkeypatch.setattr(environments, 'REFERENCE_FILE_BYTES', 1024)
+    folder = manager.home / 'sessions' / 'oversized'
+    folder.mkdir(parents=True)
+    (folder / 'configuration.json').write_text(json.dumps({'padding': 'x' * 1024}))
+    with pytest.raises(ValueError, match='reference file exceeds'):
+        applications.references(manager.home, [], [str(manager.home / 'old-bootstrap')])
+
+
+def test_application_reference_scan_bounds_a_file_growing_after_stat(app_manager, monkeypatch):
+    from amplifier_web import runtime_environment_retention as environments
+    manager, _, _ = app_manager
+    monkeypatch.setattr(environments, 'REFERENCE_FILE_BYTES', 1024)
+    folder = manager.home / 'sessions' / 'growing'
+    folder.mkdir(parents=True)
+    source = folder / 'configuration.json'
+    source.write_text('{"provider":"unchanged"}')
+    original = Path.open
+    def opened(path, mode='r', *args, **kwargs):
+        if path == source and mode == 'rb':
+            with original(path, 'ab') as stream:
+                stream.write(b'x' * 2048)
+        return original(path, mode, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', opened)
+    with pytest.raises(ValueError, match='changed during inspection'):
+        applications.references(manager.home, [], [str(manager.home / 'old-bootstrap')])
+
+
+@pytest.mark.parametrize('change', ['body', 'redirect'])
+def test_application_reference_scan_rechecks_every_source_after_read(app_manager, monkeypatch, change):
+    from contextlib import contextmanager
+    manager, _, _ = app_manager
+    folder = manager.home / 'sessions' / 'changing'
+    folder.mkdir(parents=True)
+    source = folder / 'configuration.json'
+    source.write_text('{"provider":"unchanged"}')
+    original = Path.open
+    @contextmanager
+    def opened(path, mode='r', *args, **kwargs):
+        with original(path, mode, *args, **kwargs) as stream:
+            yield stream
+        if path == source and mode == 'rb':
+            if change == 'body':
+                path.write_text('{"source":"a newly required dependency"}')
+            else:
+                retained = path.with_suffix('.original')
+                path.rename(retained)
+                path.symlink_to(retained)
+    monkeypatch.setattr(Path, 'open', opened)
+    with pytest.raises(ValueError, match='redirected|changed during inspection'):
+        applications.references(manager.home, [], [str(manager.home / 'old-bootstrap')])
 
 
 async def test_five_unused_copies_take_two_batches_and_preserve_current_and_saved_sources(app_manager):

@@ -165,23 +165,24 @@ def _verified(value):
 
 
 def _not_older(found, delivery):
-    """Recheck actual installed code under Setup's existing exclusion."""
+    """Recheck saved installation order under Setup's existing exclusion."""
     if found['kind'] == 'fresh':
         return
     from . import application_generations as generations, release_channels
     from .windows_launcher_refresh import launcher_facts
     home = Path(found['home'])
+    # The pointer and its qualification identify the selected version. Repair
+    # replaces it with independently verified bytes; damaged old code need not
+    # be executable merely to establish ordering.
     current = generations.active(home)
-    if current is not None:
-        generations.verify_candidate(current)
-    elif found['kind'] == 'consumer':
+    if current is None and found['kind'] == 'consumer':
         current = payload.record(home)
-    elif found['kind'] == 'script':
+    elif current is None and found['kind'] == 'script':
         binding = found['selection']['bootstrap']
         current = launcher_facts(binding['prefix'])
         if current['identity'] != binding:
             raise ValueError('The original application changed while setup was preparing.')
-    else:
+    elif current is None:
         root = Path(found['root'])
         current, _ = upgrade._legacy(root, {name: upgrade._read(root, name) for name in upgrade.FILES})
     installed = current.get('consumerBundle') or current.get('delivery') or {}

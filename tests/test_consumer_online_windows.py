@@ -229,7 +229,8 @@ async def test_older_channel_refuses_under_setup_lock_before_marker_or_staging(t
         assert lock['held']
         return current if active else None
     monkeypatch.setattr(generations, 'active', current_target)
-    monkeypatch.setattr(generations, 'verify_candidate', lambda _: None)
+    monkeypatch.setattr(generations, 'verify_candidate',
+                        lambda _: pytest.fail('Version ordering must not depend on old program health'))
     monkeypatch.setattr(online.payload, 'record', lambda _: current)
     from amplifier_web import windows_launcher_refresh
     monkeypatch.setattr(windows_launcher_refresh, 'launcher_facts',

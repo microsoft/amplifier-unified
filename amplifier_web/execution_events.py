@@ -213,6 +213,40 @@ class ExecutionEvents:
     def admission_input(self, sid):
         return self.admission_inputs.get(sid, self.admission_inputs.get(self.root_id))
 
+    def restore_suspended(self, runtime):
+        """Restore attribution from the native owner's validated, inert envelope.
+
+        Resume emits neither a new generation nor another delivered input. Its
+        provider calls still need the original binding at the host admission gate.
+        """
+        if (runtime.session_id != self.root_id or not runtime.pause_ready
+                or not runtime.pause_epoch or runtime.suspended is None):
+            raise ValueError('Native suspension attribution is not ready')
+        generation = runtime.generation
+        if generation is None:
+            return  # A between-turn boundary creates no parent turn or generation.
+        identity, initial = generation.get('id'), generation.get('initial_input_id')
+        inputs = generation.get('input_ids')
+        if (not isinstance(identity, str) or not identity
+                or not isinstance(inputs, list) or initial not in inputs
+                or any(not isinstance(value, str) or not value for value in inputs)):
+            raise ValueError('Native suspension has no original input binding')
+        command = runtime.accepted.get(initial)
+        if command is None or command.id != initial or command.target_generation_id is not None:
+            raise ValueError('Native suspension has no accepted original input')
+        admission = initial
+        for value in inputs:
+            delivered = runtime.accepted.get(value)
+            if delivered is not None and delivered.target_generation_id is None:
+                admission = value
+        # Live starts a generation before its one new-turn delivery. Later
+        # inputs in that generation arrive at request boundaries and do not
+        # change display ancestry. A service-origin generation's older user
+        # ancestor is not in this envelope; do not infer it from history.
+        self.turn_id = initial if command.source == 'user' else None
+        self.generation_id = identity
+        self.admission_inputs[self.root_id] = admission
+
     async def _begin_provider_call(self, sid, provider, request, *, label=None, run_id=None, request_options=None):
         from . import request_projection
         projection_guard = request_projection.claim(self, provider, request)

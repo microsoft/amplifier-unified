@@ -1,4 +1,5 @@
 import copy
+import io
 import json
 
 import pytest
@@ -163,7 +164,8 @@ async def test_exact_release_history_includes_skipped_versions_and_failure_does_
     calls=[]
     expected_url = ('https://raw.githubusercontent.com/microsoft/amplifier-unified/'
                     + chosen['revision'] + '/amplifier_web/release-notes.json')
-    def notes(url):
+    def notes(url, *, limit):
+        assert limit == release_notes.MAX_BYTES
         calls.append(url)
         return document([entry(),entry('98.0.0')]).encode()
     monkeypatch.setattr(release_channels, 'read_public', notes)
@@ -171,7 +173,8 @@ async def test_exact_release_history_includes_skipped_versions_and_failure_does_
     assert checked['status']=='update'
     assert [row['version'] for row in checked['releaseNotes']][:2]==['99.0.0','98.0.0']
     assert calls == [expected_url]
-    def missing(url):
+    def missing(url, *, limit):
+        assert limit == release_notes.MAX_BYTES
         assert url == expected_url
         raise RuntimeError('private credentials must not leak')
     monkeypatch.setattr(release_channels,'read_public',missing)
@@ -179,6 +182,46 @@ async def test_exact_release_history_includes_skipped_versions_and_failure_does_
     assert checked['status']=='update' and checked['releaseNotesWarning']
     assert checked['releaseNotes'][0]['version']==__version__
     assert 'private credentials must not leak' not in json.dumps(checked)
+
+
+async def test_channel_notes_use_the_notes_budget_during_launcher_wait(monkeypatch):
+    from unittest.mock import AsyncMock
+    from amplifier_web import consumer_updates, release_channels
+    from test_release_channels import artifact, recipe
+    chosen = recipe('99.0.127')
+    rows = [{'version': f'99.0.{i}', 'title': 'An update',
+             'changes': ['Release details. ' * 75], 'notices': []} for i in range(128)]
+    raw = document(rows).encode()
+    assert release_channels.MAX_METADATA < len(raw) <= release_notes.MAX_BYTES
+    assert release_notes.parse(raw.decode(), chosen['version'])[0]['version'] == chosen['version']
+    monkeypatch.setattr(release_channels, 'resolve', lambda name: {
+        'channel': name, 'recipe': chosen, 'artifact': artifact('release.json')})
+    monkeypatch.setattr(consumer_updates, 'current_delivery', lambda: None)
+    monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=False))
+    base = {**app_updates.application_state(), 'canInstall': True}
+    monkeypatch.setattr(app_updates, 'application_state', lambda: copy.deepcopy(base))
+    calls = []
+    expected_url = ('https://raw.githubusercontent.com/microsoft/amplifier-unified/'
+                    + chosen['revision'] + '/amplifier_web/release-notes.json')
+
+    def open_notes(url):
+        calls.append(url)
+        return io.BytesIO(raw)
+
+    monkeypatch.setattr(release_channels, '_open', open_notes)
+    checked = await app_updates.check()
+    assert checked['status'] == 'update' and checked['waitingForSettlement']
+    assert not checked['canInstall']
+    assert 'releaseNotesWarning' not in checked
+    assert checked['releaseNotes'][0]['version'] == chosen['version']
+    assert calls == [expected_url]
+
+    raw += b' ' * (release_notes.MAX_BYTES + 1 - len(raw))
+    checked = await app_updates.check()
+    assert checked['status'] == 'update' and checked['waitingForSettlement']
+    assert checked['releaseNotesWarning']
+    assert checked['releaseNotes'] == base['releaseNotes']
+    assert calls == [expected_url, expected_url]
 
 
 async def test_notice_review_survives_restart_and_upgrade_but_changed_guidance_is_unread(tmp_path,monkeypatch,service_types):

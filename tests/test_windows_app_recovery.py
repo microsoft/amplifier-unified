@@ -1,5 +1,6 @@
 """One private rollback transaction; these controls are not native acceptance."""
 import copy
+from contextlib import contextmanager
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -64,6 +65,152 @@ def test_exact_failed_successor_restores_once_without_claiming_restart_ack(trans
     with pytest.raises(ValueError, match="unused"):
         recovery.restore(t.spec, t.restart)
     assert len(t.state["restores"]) == 1
+
+
+@pytest.fixture
+def stopped_handoff(transaction, monkeypatch):
+    t = transaction
+    t.spec.supervised = True
+    t.observed = {"xml": "exact owned task", "state": 3, "instances": 0}
+    t.current = {**t.restart["run"], "phase": "stopped"}
+    t.live = set()
+    monkeypatch.setattr(service, "_read", lambda home: (dict(t.observed), t.spec))
+    monkeypatch.setattr(runtime, "read", lambda spec: copy.deepcopy(t.current))
+    monkeypatch.setattr(runtime, "read_restart", lambda spec: copy.deepcopy(t.restart))
+    @contextmanager
+    def process(pid):
+        yield {**t.restart["run"], "pid": pid, "exited": lambda: False} if pid in t.live else None
+    monkeypatch.setattr(runtime, "process", process)
+    recovery.prepare(t.spec, t.restart, t.old)
+    return t
+
+
+def test_explicit_stopped_recovery_uses_original_owner_without_starting(stopped_handoff):
+    t = stopped_handoff
+    result = recovery.recover_stopped(t.spec, "exact owned task")
+    assert result == {"recovered": True, "started": False, "ready": False, "stopPreserved": True}
+    assert t.state["writes"] == ["prepared", "restoring", "restored"]
+    assert len(t.state["restores"]) == 1 and t.state["active"] is None
+
+
+@pytest.mark.parametrize("change", ["running", "queued", "instance", "task", "original-host", "current-host", "record"])
+def test_stopped_recovery_rechecks_after_proof_before_pointer_effect(stopped_handoff, monkeypatch, change):
+    import subprocess
+    t = stopped_handoff
+    if change == "current-host":
+        target = recovery._target(t.spec.data_dir, t.state["receipt"]["promoted"])
+        t.current = {**t.current, "run": "9" * 32, "pid": 456,
+                     "image": str(target["prefix"] / "Scripts/pythonw.exe")}
+    original = subprocess.run
+    def probe(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if change in {"running", "queued"}:
+            t.observed["state"] = 4 if change == "running" else 2
+        elif change == "instance":
+            t.observed["instances"] = 1
+        elif change == "task":
+            t.observed["xml"] = "different task"
+        elif change in {"original-host", "current-host"}:
+            t.live.add(t.restart["run"]["pid"] if change == "original-host" else t.current["pid"])
+            @contextmanager
+            def process(pid):
+                row = t.current if pid == t.current["pid"] else t.restart["run"]
+                yield {**row, "exited": lambda: False} if pid in t.live else None
+            monkeypatch.setattr(runtime, "process", process)
+        else:
+            t.state["receipt"]["identity"]["instanceId"] = "changed"
+        return result
+    monkeypatch.setattr(subprocess, "run", probe)
+    with pytest.raises(ValueError):
+        recovery.recover_stopped(t.spec, "exact owned task")
+    assert not t.state["restores"] and t.state["writes"] == ["prepared"]
+
+
+@pytest.mark.parametrize("interrupted", ["before-pointer", "after-pointer"])
+def test_stopped_recovery_resumes_exact_interrupted_restore(stopped_handoff, monkeypatch, interrupted):
+    t = stopped_handoff
+    original = recovery._write
+    def write(spec, value):
+        if interrupted == "after-pointer" and value["status"] == "restored":
+            raise OSError("Interrupted before completion receipt")
+        result = original(spec, value)
+        if interrupted == "before-pointer" and value["status"] == "restoring":
+            raise OSError("Interrupted after durable intent")
+        return result
+    monkeypatch.setattr(recovery, "_write", write)
+    with pytest.raises(OSError, match="Interrupted"):
+        recovery.recover_stopped(t.spec, "exact owned task")
+    assert t.state["receipt"]["status"] == "restoring"
+    assert len(t.state["restores"]) == (interrupted == "after-pointer")
+    monkeypatch.setattr(recovery, "_write", original)
+    result = recovery.recover_stopped(t.spec, "exact owned task")
+    assert result["stopPreserved"] and not result["started"]
+    assert t.state["receipt"]["status"] == "restored" and t.state["active"] is None
+    assert len(t.state["restores"]) == 1
+
+
+@pytest.mark.parametrize("change", ["task", "host"])
+def test_owner_reappearing_after_intent_leaves_recoverable_pointer_unchanged(stopped_handoff, monkeypatch, change):
+    t = stopped_handoff
+    original = recovery._write
+    def write(spec, value):
+        result = original(spec, value)
+        if value["status"] == "restoring":
+            if change == "task":
+                t.observed["state"] = 4
+            else:
+                t.live.add(t.restart["run"]["pid"])
+        return result
+    monkeypatch.setattr(recovery, "_write", write)
+    with pytest.raises(ValueError):
+        recovery.recover_stopped(t.spec, "exact owned task")
+    assert not t.state["restores"] and t.state["receipt"]["status"] == "restoring"
+    t.observed["state"] = 3
+    t.live.clear()
+    monkeypatch.setattr(recovery, "_write", original)
+    assert recovery.recover_stopped(t.spec, "exact owned task")["stopPreserved"]
+    assert len(t.state["restores"]) == 1
+
+
+@pytest.mark.parametrize("change", ["pointer", "bootstrap"])
+def test_resumed_completion_rechecks_restored_binding_after_graph(stopped_handoff, monkeypatch, change):
+    import subprocess
+    t = stopped_handoff
+    t.state["receipt"]["status"] = "restoring"
+    t.state["active"] = None  # Original pointer restoration already completed.
+    original = subprocess.run
+    def probe(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if change == "pointer":
+            t.state["active"] = {**t.state["receipt"]["promoted"], "generation": "0" * 32}
+        else:
+            monkeypatch.setattr(generations, "bootstrap_identity", lambda path: {**t.old["bootstrap"], "digest": "0" * 64})
+        return result
+    monkeypatch.setattr(subprocess, "run", probe)
+    with pytest.raises(ValueError, match="binding changed"):
+        recovery.recover_stopped(t.spec, "exact owned task")
+    assert t.state["receipt"]["status"] == "restoring" and not t.state["restores"]
+    assert t.state["writes"] == ["prepared"]
+
+
+@pytest.mark.parametrize("change", ["unknown-host", "restart", "process-denied", "unsupervised"])
+def test_stopped_recovery_refuses_unproven_owner(stopped_handoff, monkeypatch, change):
+    t = stopped_handoff
+    if change == "unknown-host":
+        t.current = {**t.current, "run": "9" * 32, "pid": 456, "image": r"C:\Other\pythonw.exe"}
+    elif change == "restart":
+        t.restart["target"]["attemptId"] = "0" * 32
+    elif change == "unsupervised":
+        t.spec.supervised = False
+    else:
+        @contextmanager
+        def denied(pid):
+            raise PermissionError("Native identity unavailable")
+            yield
+        monkeypatch.setattr(runtime, "process", denied)
+    with pytest.raises((ValueError, OSError)):
+        recovery.recover_stopped(t.spec, "exact owned task")
+    assert not t.state["restores"] and t.state["writes"] == ["prepared"]
 
 
 @pytest.mark.parametrize("change", ["target", "bootstrap", "old-install", "old-graph", "acknowledged"])

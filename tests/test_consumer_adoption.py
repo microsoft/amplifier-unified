@@ -261,6 +261,50 @@ async def test_preparation_preserves_original_database_tls_generation_and_servic
     assert (legacy['root']/'adoption-backup/app.sqlite3').stat().st_mode & 0o777 == 0o600
 
 
+async def test_adoption_keeps_claimed_execution_and_old_runtime_addresses(legacy, delivery):
+    from amplifier_web import execution_suspension as execution
+    from amplifier_web.runtime_environment import project_path
+    home, sid = legacy['home'], legacy['session']['id']
+    app = generations.active(home)['folder']
+    binding = {'kind': 'generation', 'generation': 'a' * 32, 'sourceGeneration': 'b' * 32,
+               'receipts': {'runtime.lock': 'c' * 64}}
+    runtime = project_path(home, binding['generation'])
+    child_runtime = project_path(home, binding['sourceGeneration'])
+    roots = [legacy['bootstrap'], app, runtime, child_runtime]
+    for folder in roots:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'retained-runtime').write_bytes(b'original runtime bytes')
+    frame = {'id': 'original-frame'}
+    record = {'version': 1, 'state': 'claimed', 'epoch': 'original-pause',
+              'sessionId': sid, 'revision': 4, 'interruptionRevision': 2,
+              'runtime': binding, 'resumeAfterHandoff': True, 'frame': frame, 'children': [],
+              'envelope': {'session_id': sid, 'epoch': 'original-pause',
+                           'generation': {'id': 'original-generation'},
+                           'turn': {'continuation': frame}}}
+    execution.save(home, sid, record, lambda: None)
+    with sqlite3.connect(home / 'app.sqlite3') as db:
+        db.execute("update state_records set value=? where kind='session'", (
+            json.dumps({**legacy['session'], 'status': 'interrupted'}),))
+        db.execute("update state_records set value=? where kind='global' and id='updates'", (
+            json.dumps({'phase': 'error', 'error': 'original reference inspection failure',
+                        'application': {'waitingForSettlement': True, 'canInstall': False}}),))
+    control = home / 'sessions' / sid / 'control-state.json'
+    pointer = (home / 'updates/application-active.json').read_bytes()
+    original_files = [home / 'app.sqlite3', control,
+                      *[path for folder in roots for path in folder.rglob('*') if path.is_file()]]
+    before = {path: path.read_bytes() for path in original_files}
+    addresses = {path: (path.stat().st_dev, path.stat().st_ino) for path in roots}
+    await prepare(legacy, delivery)
+    await adoption.activate_existing(legacy['root'])
+    assert legacy['state']['installs'] == 1
+    assert not (home / 'updates/application-active.json').exists()
+    assert (legacy['root'] / 'adoption-backup/application-active.json').read_bytes() == pointer
+    assert setup.record(home)['bootstrap'] == str(legacy['root'] / 'bootstrap/python')
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+    assert all((path.stat().st_dev, path.stat().st_ino) == identity for path, identity in addresses.items())
+    assert execution.read(home, sid) == record
+
+
 async def test_live_host_lock_refuses_activation(legacy,delivery):
     await prepare(legacy,delivery)
     from amplifier_web.reset import repair_lock

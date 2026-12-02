@@ -114,17 +114,20 @@ def _target(home, value):
             "prefix": folder / ("payload/python" if value.get("consumerBundle") else "tools/amplifier-unified")}
 
 
-def restore(spec, restart):
-    """Called only after the supervisor's exact failed host handle has exited."""
+def restore(spec, restart, *, recheck=None, resume=False):
+    """Restore the saved selection only after its owned hosts have exited."""
     from . import app_component_graph as components, application_generations as generations
     import subprocess
     value = read(spec)
-    if not value or value["restart"] != restart or value["status"] != "prepared":
+    if (not value or value["restart"] != restart
+            or value["status"] not in ({"prepared", "restoring"} if resume else {"prepared"})):
         raise ValueError("No exact unused Windows recovery binding exists.")
     from .windows_consumer_payload import bootstrap as task_bootstrap, prefix as payload_prefix
     bootstrap = task_bootstrap(spec.python, spec.data_dir)
     promoted = generations.active(spec.data_dir)
-    if pointer(promoted) != value["promoted"] or generations.bootstrap_identity(bootstrap) != value["bootstrap"]:
+    restored = value["status"] == "restoring" and pointer(promoted) == value["previous"]
+    if ((not restored and pointer(promoted) != value["promoted"])
+            or generations.bootstrap_identity(bootstrap) != value["bootstrap"]):
         raise ValueError("Application launch target changed before recovery.")
     previous = _target(spec.data_dir, value["previous"])
     prefix = previous["prefix"] if previous else bootstrap
@@ -156,9 +159,60 @@ def restore(spec, restart):
             **({"artifact": value["artifact"]} if value["artifact"] is not None else {})) if result.returncode == 0 else None
     if graph != value["graph"]:
         raise ValueError("The previous application graph changed; no rollback was attempted.")
-    _write(spec, {**value, "status": "restoring"})
-    generations.restore(spec.data_dir, promoted, previous, bootstrap, expected_bootstrap=value["bootstrap"])
+    if recheck is not None:
+        recheck()
+    if read(spec) != value:
+        raise ValueError("The application recovery record changed during qualification.")
+    if value["status"] == "prepared":
+        value = _write(spec, {**value, "status": "restoring"})
+    if not restored:
+        if recheck is not None:
+            recheck()
+        generations.restore(spec.data_dir, promoted, previous, bootstrap, expected_bootstrap=value["bootstrap"])
+    if (pointer(generations.active(spec.data_dir)) != value["previous"]
+            or generations.bootstrap_identity(bootstrap) != value["bootstrap"]):
+        raise ValueError("The restored application binding changed before recovery completed.")
     _write(spec, {**value, "status": "restored"})
+
+
+def recover_stopped(spec, task_xml):
+    """Explicit Setup recovery after the owned supervisor and hosts have ended.
+
+    The caller holds the existing installation and launcher-refresh exclusions.
+    No start, Stop, receipt deletion or retry of the failed application occurs.
+    """
+    from . import windows_service as service, windows_task_runtime as runtime
+    value = read(spec)
+    if not value or value["status"] not in {"prepared", "restoring"}:
+        raise ValueError("No unfinished application handoff belongs to this repair.")
+    current = runtime.read(spec)
+    restart = runtime.read_restart(spec)
+    if restart != value["restart"]:
+        raise ValueError("The saved application restart changed before recovery.")
+    target = _target(spec.data_dir, value["promoted"])
+    expected_image = target["prefix"] / ("pythonw.exe" if target.get("consumerBundle") else "Scripts/pythonw.exe")
+    from pathlib import PureWindowsPath
+    if current is not None and not runtime.matches(current, restart["run"]) and (
+            PureWindowsPath(current["image"]) != PureWindowsPath(expected_image)):
+        raise ValueError("Another host run must be reconciled before this repair.")
+
+    def stopped():
+        observed, installed = service._read(spec.data_dir)
+        # This exact supervised task owns a lifetime Job, including children
+        # that exited before publishing identity. Its task must also be ended.
+        if (not spec.supervised or installed != spec or observed.get("xml") != task_xml
+                or observed.get("state") != 3 or observed.get("instances") != 0
+                or runtime.read(spec) != current or runtime.read_restart(spec) != restart):
+            raise ValueError("The original background task is not confirmed stopped.")
+        for run in (restart["run"], current):
+            if run is not None:
+                with runtime.process(run["pid"]) as actual:
+                    if runtime.matches(run, actual) and not actual["exited"]():
+                        raise ValueError("An original application host is still running.")
+
+    stopped()
+    restore(spec, restart, recheck=stopped, resume=True)
+    return {"recovered": True, "started": False, "ready": False, "stopPreserved": True}
 
 
 def acknowledge(spec, target):

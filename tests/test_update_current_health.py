@@ -1117,8 +1117,8 @@ def test_the_launcher_step_reads_this_state_as_a_quiet_state(rig, phase, automat
     else:
         status, title, detail, action = TEXTS[phase]
         if phase in {'failed', 'failed-unchanged'}:
-            detail += (' Amplifier tries again after the next app update. To try now, select Retry installation.'
-                       if automatic else ' To try again, select Retry installation.')
+            detail += (' Amplifier tries again after the next app update. To try now, select Update Amplifier.'
+                       if automatic else ' To try again, select Update Amplifier.')
         assert row == {'status': status, 'title': title, 'detail': detail, 'action': action,
                        'actionRequired': False, 'component': None}
         # A click on that button asks for a launcher refresh of this app generation.
