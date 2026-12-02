@@ -43,10 +43,24 @@ def local_browser_boundary(payload, digest, task):
         if request_created: request_path.unlink(missing_ok=True)
         (task/'local-browser-trust-result.json').write_text(json.dumps(result,indent=2))
 
+def qualified_home(home, payload, digest, task):
+    """Use only the Windows fixture's real, unactivated owned generation."""
+    from amplifier_web.consumer_updates import runtime_qualification, runtime_delivery
+    from amplifier_web.consumer_runtime import load_runtime
+    home = home.absolute()
+    if (sys.platform != 'win32' or home != task.parent / 'app'
+            or home.resolve(strict=True) != home or not home.is_dir()):
+        raise ValueError('Use the existing owned Windows qualification home')
+    runtime = load_runtime(payload, expected_sha256=digest)
+    qualification, _ = runtime_qualification(home, payload)
+    runtime_delivery(runtime, qualification)
+    return home
+
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--payload',type=Path,required=True)
 parser.add_argument('--manifest-sha256',required=True)
 parser.add_argument('--output',type=Path,required=True)
+parser.add_argument('--qualified-home',type=Path,help='Existing canonical staged generation owner, Windows only')
 parser.add_argument('--windows-firewall-group',help='Existing exact group owned by the native installation fixture')
 parser.add_argument('--linux-host-network-namespace',help='Original namespace observed before unshare by the owning fixture')
 args=parser.parse_args()
@@ -96,8 +110,9 @@ if sys.platform=='darwin':
     local_browser_boundary(payload,digest,task)
 for key in list(os.environ):
     if key.lower() in {'http_proxy','https_proxy','all_proxy'}: os.environ.pop(key)
-state=task/'first-chat-home'; shared=task/'first-chat-shared'; workspace=task/'first-chat-workspace'
-for path in (state,shared,workspace):
+state=(qualified_home(args.qualified_home,payload,digest,task) if args.qualified_home else task/'first-chat-home')
+shared=task/'first-chat-shared'; workspace=task/'first-chat-workspace'
+for path in ((shared,workspace) if args.qualified_home else (state,shared,workspace)):
     if sys.platform=='win32':
         with directory(path,owned_root=task,create=True): pass
     else: path.mkdir(parents=True,exist_ok=True)

@@ -18,13 +18,30 @@ on:
         type: string
         default: '1'
       host_source:
-        description: Full accepted original application and producer commit
+        description: Full accepted original producer commit
         type: string
         required: true
       host_artifact_sha256:
-        description: Exact original consumer-host-windows-x86_64 transport digest
+        description: Exact original consumer-host target transport digest
         type: string
         required: true
+      target:
+        description: Original native Windows target
+        type: choice
+        options: [windows-x86_64, windows-aarch64]
+        default: windows-x86_64
+      application_source:
+        description: Exact original application commit, independent of producer
+        type: string
+        required: true
+      application_run_id:
+        description: Exact successful original application run
+        type: string
+        required: true
+      application_attempt:
+        description: Original application attempt
+        type: string
+        default: '1'
 
 permissions:
   contents: read
@@ -33,8 +50,8 @@ permissions:
 jobs:
   native:
     if: github.event_name == 'workflow_dispatch'
-    runs-on: windows-2025
-    timeout-minutes: 20
+    runs-on: ${{ inputs.target == 'windows-aarch64' && 'windows-11-arm' || 'windows-2025' }}
+    timeout-minutes: 30
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUTF8: '1'
@@ -45,7 +62,7 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.13'
-          architecture: x64
+          architecture: ${{ inputs.target == 'windows-aarch64' && 'arm64' || 'x64' }}
       - name: Require the explicit sealed-worker selection
         shell: pwsh
         env:
@@ -54,8 +71,13 @@ jobs:
           ORIGINAL_ATTEMPT: ${{ inputs.host_attempt }}
           ORIGINAL_SOURCE: ${{ inputs.host_source }}
           ORIGINAL_ARTIFACT_SHA256: ${{ inputs.host_artifact_sha256 }}
+          ORIGINAL_TARGET: ${{ inputs.target }}
+          APPLICATION_SOURCE: ${{ inputs.application_source }}
+          APPLICATION_RUN: ${{ inputs.application_run_id }}
+          APPLICATION_ATTEMPT: ${{ inputs.application_attempt }}
         run: |
           if ($env:SEALED_ONLY -ne 'true' -or $env:ORIGINAL_HOST_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:ORIGINAL_ATTEMPT -cnotmatch '^[1-9][0-9]*$' -or $env:ORIGINAL_SOURCE -cnotmatch '^[a-f0-9]{40}$' -or $env:ORIGINAL_ARTIFACT_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Select exact original sealed-worker inputs; no install or rebuild mode is available.' }
+          if ($env:ORIGINAL_TARGET -cnotmatch '^windows-(x86_64|aarch64)$' -or $env:APPLICATION_SOURCE -cnotmatch '^[a-f0-9]{40}$' -or $env:APPLICATION_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:APPLICATION_ATTEMPT -cnotmatch '^[1-9][0-9]*$') { throw 'Select the exact native target and original application independently.' }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ inputs.host_source }}
@@ -70,9 +92,13 @@ jobs:
           ORIGINAL_ATTEMPT: ${{ inputs.host_attempt }}
           ORIGINAL_SOURCE: ${{ inputs.host_source }}
           ORIGINAL_ARTIFACT_SHA256: ${{ inputs.host_artifact_sha256 }}
+          ORIGINAL_TARGET: ${{ inputs.target }}
+          APPLICATION_SOURCE: ${{ inputs.application_source }}
+          APPLICATION_RUN: ${{ inputs.application_run_id }}
+          APPLICATION_ATTEMPT: ${{ inputs.application_attempt }}
         run: |
           $ErrorActionPreference = 'Stop'
-          python -B -I tests/fixtures/consumer_windows_first_chat.py --original-run-id "$env:ORIGINAL_HOST_RUN" --original-attempt "$env:ORIGINAL_ATTEMPT" --original-source "$env:ORIGINAL_SOURCE" --artifact-sha256 "$env:ORIGINAL_ARTIFACT_SHA256" --producer-source (Join-Path $env:GITHUB_WORKSPACE 'retained-producer') --output (Join-Path $env:RUNNER_TEMP 'worker-requalification')
+          python -B -I tests/fixtures/consumer_windows_first_chat.py --original-run-id "$env:ORIGINAL_HOST_RUN" --original-attempt "$env:ORIGINAL_ATTEMPT" --original-source "$env:ORIGINAL_SOURCE" --artifact-sha256 "$env:ORIGINAL_ARTIFACT_SHA256" --producer-source (Join-Path $env:GITHUB_WORKSPACE 'retained-producer') --target "$env:ORIGINAL_TARGET" --application-source "$env:APPLICATION_SOURCE" --application-run-id "$env:APPLICATION_RUN" --application-attempt "$env:APPLICATION_ATTEMPT" --output (Join-Path $env:RUNNER_TEMP 'worker-requalification')
           if ($LASTEXITCODE -ne 0) { throw 'Original selection, cleanup or strict payload verification failed; no worker was started.' }
       - name: Observe the isolated worker with bounded sanitized diagnostics
         shell: pwsh
@@ -81,7 +107,7 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP 'worker-requalification'
           $selection = Get-Content -Raw (Join-Path $root 'selection.json') | ConvertFrom-Json
           $payload = Join-Path $root 'payload'
-          & (Join-Path $payload 'python/python.exe') -B -I tests/fixtures/consumer_windows_first_chat.py --payload $payload --manifest-sha256 $selection.manifestSha256 --output (Join-Path $root 'first-chat')
+          & (Join-Path $payload 'python/python.exe') -B -I tests/fixtures/consumer_windows_first_chat.py --payload $payload --manifest-sha256 $selection.manifestSha256 --archive $selection.archive --archive-sha256 $selection.archiveSha256 --output (Join-Path $root 'first-chat')
           if ($LASTEXITCODE -ne 0) { throw 'The original payload worker remains unqualified; inspect its retained diagnostics and cleanup.' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()

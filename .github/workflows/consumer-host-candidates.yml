@@ -428,7 +428,7 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP 'native-consumer'
           $candidate = Get-Content -LiteralPath (Join-Path $root 'candidate.json') -Raw | ConvertFrom-Json
           $payload = Join-Path $root 'host'
-          & (Join-Path $payload 'python/python.exe') -B -I tests/fixtures/consumer_windows_first_chat.py --payload $payload --manifest-sha256 $candidate.manifestSha256 --output (Join-Path $root 'first-chat')
+          & (Join-Path $payload 'python/python.exe') -B -I tests/fixtures/consumer_windows_first_chat.py --payload $payload --manifest-sha256 $candidate.manifestSha256 --archive $candidate.archive --archive-sha256 $candidate.sha256 --output (Join-Path $root 'first-chat')
           if ($LASTEXITCODE -ne 0) { throw 'Sealed Windows worker or owned firewall cleanup failed; inspect original evidence.' }
       - name: Exercise native Windows installation and owned scheduled host
         if: matrix.target == 'windows-x86_64' && inputs.windows_installed_acceptance

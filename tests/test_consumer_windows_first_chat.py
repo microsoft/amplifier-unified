@@ -23,7 +23,7 @@ def subject(tmp_path, monkeypatch, request):
     python.write_bytes(b'fixture, never executed')
     (python.parent / 'pythonw.exe').write_bytes(b'fixture, never executed')
     target = 'windows-aarch64' if getattr(request, 'param', None) == 'arm64' else 'windows-x86_64'
-    manifest = {'source': 'a' * 40, 'target': target, 'python': 'python/python.exe'}
+    manifest = {'source': 'a' * 40, 'target': target, 'version': '1.2.3', 'python': 'python/python.exe'}
     raw = json.dumps(manifest).encode()
     (payload / 'bundle.json').write_bytes(raw)
     output = tmp_path / 'first-chat'
@@ -52,18 +52,32 @@ def subject(tmp_path, monkeypatch, request):
             raise RuntimeError('rules remain')
 
     async def owned_command(argv, root, **options):
-        calls.append(('worker', argv, options))
+        staging = '--stage-generation' in argv
+        calls.append(('stage' if staging else 'worker', argv, options))
         assert helpers.evidence() == control
         save(control / 'ownership.json', {'root': str(root), 'jobsSettled': False})
-        if mode['value'] == 'unsettled':
+        if not staging and mode['value'] == 'unsettled':
             raise RuntimeError('job close failed')
         save(control / 'ownership.json', {'root': str(root), 'jobsSettled': True})
+        save(control / 'preparation-command.json', {'settled': True, 'exitCode': 0})
+        if staging:
+            from amplifier_web.application_generations import directory
+            staged = Path(argv[argv.index('--output') + 1]); staged.mkdir()
+            generation = argv[argv.index('--stage-generation') + 1]
+            home = staged / 'app'; home.mkdir()
+            staged_payload = directory(home, manifest['source'], generation) / 'payload'
+            save(staged / 'staged-generation.json', {'home': str(home), 'payload': str(staged_payload),
+                 'revision': manifest['source'], 'generation': generation,
+                 'manifestSha256': hashlib.sha256(raw).hexdigest(), 'activated': False})
+            if mode['value'] == 'stage': raise RuntimeError('staging qualification failed')
+            return
         if mode['value'] == 'worker':
             raise RuntimeError('worker exited nonzero')
         if mode['value'] == 'timeout':
             raise TimeoutError('owned tree closed after deadline')
         subject = Path(argv[argv.index('--output') + 1])
-        assert subject.parent == native_temp and subject != output
+        assert subject.parent.parent == native_temp and subject != output
+        assert Path(argv[argv.index('--qualified-home') + 1]) == subject.parent / 'app'
         subject.mkdir()
         (subject / 'settings.yaml').write_text('private synthetic connection, not an artifact')
         (subject / 'payload-before.json').write_text('[]')
@@ -88,13 +102,15 @@ def subject(tmp_path, monkeypatch, request):
 @pytest.mark.parametrize('subject', [None, 'arm64'], indirect=True)
 def test_success_runs_real_fixture_in_owned_job_and_removes_only_its_rule_group(subject):
     s = subject
-    result = s.module.run(s.payload, s.digest, s.output)
+    result = s.module.run(s.payload, s.digest, s.output, archive=s.payload / 'original.zip', archive_sha256='c' * 64)
     assert result['status'] == 'PASS'
     assert result['jobsSettled'] and result['rulesRemoved']
     assert result['installedAcceptance'] == 'not-run' and result['publicAcceptance'] is False
-    add, worker, remove = s.calls
+    add, stage, worker, remove = s.calls
+    assert stage[0] == 'stage' and stage[2]['timeout'] == 480
+    assert '--stage-generation' in stage[1]
     assert add[0] == 'add' and remove == ('remove', add[1], [])
-    assert add[1].startswith('AmplifierPackaged-') and len(add[2]) == 2
+    assert add[1].startswith('AmplifierPackaged-') and len(add[2]) == 4
     assert worker[0] == 'worker' and worker[1][1:3] == ['-B', '-I']
     assert Path(worker[1][3]).name == 'consumer_first_chat.py'
     assert worker[1][-2:] == ['--windows-firewall-group', add[1]]
@@ -111,15 +127,15 @@ def test_worker_refuses_cross_architecture_before_any_owned_effect(subject, monk
     s = subject
     monkeypatch.setattr(s.module, 'native_target', lambda: 'windows-aarch64')
     with pytest.raises(ValueError, match='exact sealed Windows payload'):
-        s.module.run(s.payload, s.digest, s.output)
+        s.module.run(s.payload, s.digest, s.output, archive=s.payload / 'original.zip', archive_sha256='c' * 64)
     assert not s.calls and not s.control.exists() and not s.output.exists()
 
 
-@pytest.mark.parametrize('mode', ['partial-firewall', 'worker', 'timeout', 'partial-proof', 'wrong-source'])
+@pytest.mark.parametrize('mode', ['partial-firewall', 'stage', 'worker', 'timeout', 'partial-proof', 'wrong-source'])
 def test_failed_or_partial_worker_always_cleans_settled_rules_and_never_passes(subject, mode):
     s = subject; s.mode['value'] = mode
     with pytest.raises((RuntimeError, TimeoutError)):
-        s.module.run(s.payload, s.digest, s.output)
+        s.module.run(s.payload, s.digest, s.output, archive=s.payload / 'original.zip', archive_sha256='c' * 64)
     result = json.loads((s.control / 'result.json').read_text())
     assert result['status'] == 'FAIL' and result['rulesRemoved'] is True
     assert s.calls[-1] == ('remove', s.calls[0][1], [])
@@ -130,11 +146,11 @@ def test_failed_or_partial_worker_always_cleans_settled_rules_and_never_passes(s
 def test_unsettled_tree_keeps_network_containment_and_cannot_report_cleanup(subject):
     s = subject; s.mode['value'] = 'unsettled'
     with pytest.raises(RuntimeError, match='did not settle'):
-        s.module.run(s.payload, s.digest, s.output)
+        s.module.run(s.payload, s.digest, s.output, archive=s.payload / 'original.zip', archive_sha256='c' * 64)
     result = json.loads((s.control / 'result.json').read_text())
     assert result['status'] == 'FAIL' and result['rulesRemoved'] is False
     assert result['jobsSettled'] is False and 'cleanupErrorType' in result
-    assert [call[0] for call in s.calls] == ['add', 'worker']
+    assert [call[0] for call in s.calls] == ['add', 'stage', 'worker']
     assert not s.output.exists()
 
 
@@ -144,7 +160,7 @@ def test_receipt_failure_after_worker_settlement_still_removes_owned_firewall(su
         raise ValueError('unsafe receipt')
     monkeypatch.setattr(s.module, 'retain_receipts', refuse)
     with pytest.raises(ValueError, match='unsafe receipt'):
-        s.module.run(s.payload, s.digest, s.output)
+        s.module.run(s.payload, s.digest, s.output, archive=s.payload / 'original.zip', archive_sha256='c' * 64)
     report = json.loads((s.control / 'result.json').read_text())
     assert report['jobsSettled'] and report['rulesRemoved'] and report['status'] == 'FAIL'
     assert s.calls[-1] == ('remove', s.calls[0][1], [])
@@ -168,7 +184,7 @@ def test_receipt_export_refuses_links_and_oversized_results(subject, kind):
 def test_cleanup_failure_cannot_turn_a_completed_worker_into_pass(subject):
     s = subject; s.mode['value'] = 'cleanup'
     with pytest.raises(RuntimeError, match='rules remain'):
-        s.module.run(s.payload, s.digest, s.output)
+        s.module.run(s.payload, s.digest, s.output, archive=s.payload / 'original.zip', archive_sha256='c' * 64)
     result = json.loads((s.control / 'result.json').read_text())
     assert result['firstChatPassed'] and result['jobsSettled']
     assert result['status'] == 'FAIL' and result['rulesRemoved'] is False
@@ -186,7 +202,7 @@ def test_admission_refusal_makes_no_firewall_worker_or_evidence_changes(subject,
         s.output.mkdir()
         (s.output / 'original').write_text('retain')
     with pytest.raises((AssertionError, ValueError)):
-        s.module.run(s.payload, digest, s.output)
+        s.module.run(s.payload, digest, s.output, archive=s.payload / 'original.zip', archive_sha256='c' * 64)
     assert s.calls == [] and not s.control.exists()
     if refusal == 'existing-output':
         assert (s.output / 'original').read_text() == 'retain'
@@ -318,3 +334,125 @@ def test_original_compiler_proof_refuses_changed_retained_bytes_or_identity(comp
     (s.folder / 'producer-scripts.json').write_text(json.dumps(s.receipt))
     with pytest.raises(ValueError, match='Original compiler source'):
         s.module.original_compiler_sources(s.folder, s.producer, s.source, [s.name])
+
+
+@pytest.mark.parametrize('target', ['windows-x86_64', 'windows-aarch64'])
+def test_original_selection_binds_native_runner_and_target(original_case, target):
+    module, original, jobs, artifact, selected = original_case
+    runner, arch = module.TARGETS[target]
+    jobs['jobs'][0]['name'] = f'native ({target}, {runner}, {arch})'
+    artifact['name'] = 'consumer-host-' + target
+    assert module.original_selection(original, jobs, artifact, target=target, **selected)['target'] == target
+    artifact['name'] = 'consumer-host-' + ('windows-x86_64' if target.endswith('aarch64') else 'windows-aarch64')
+    with pytest.raises(ValueError, match='artifact identity'):
+        module.original_selection(original, jobs, artifact, target=target, **selected)
+
+
+@pytest.mark.parametrize('fault', [None, 'source', 'run', 'attempt', 'failed', 'foreign'])
+def test_original_application_is_independent_and_exact(subject, fault):
+    source = 'c' * 40
+    record = {'repository': 'microsoft/amplifier-unified', 'revision': source,
+              'run_id': '123', 'run_attempt': '1', 'workflow': '.github/workflows/release.yml',
+              'status': 'completed', 'conclusion': 'success'}
+    original = {'id': 123, 'run_attempt': 1, 'head_sha': source, 'path': record['workflow'],
+                'status': 'completed', 'conclusion': 'success',
+                'repository': {'full_name': record['repository']},
+                'head_repository': {'full_name': record['repository']}}
+    before = copy.deepcopy(record)
+    if fault == 'source': record['revision'] = 'a' * 40
+    elif fault == 'run': original['id'] = 124
+    elif fault == 'attempt': original['run_attempt'] = 2
+    elif fault == 'failed': original['conclusion'] = 'failure'
+    elif fault == 'foreign': original['head_repository']['full_name'] = 'other/project'
+    if fault:
+        with pytest.raises(ValueError, match='application run'):
+            subject.module.original_application(record, original, run_id='123', attempt=1, source=source)
+    else:
+        assert subject.module.original_application(record, original, run_id='123', attempt=1, source=source) == before
+        assert record == before
+
+
+@pytest.mark.parametrize('fault', [None, 'producer', 'application', 'target', 'scope', 'rules'])
+def test_original_arm_cleanup_binds_distinct_producer_and_application(subject, fault):
+    folder = subject.output; folder.mkdir()
+    producer, source, digest = 'a' * 40, 'c' * 40, 'b' * 64
+    candidate = {'source': source, 'manifestSha256': digest, 'target': 'windows-aarch64'}
+    records = {
+        'producer-inputs.json': {'producerSource': producer, 'applicationSource': source,
+                                'source': source, 'target': 'windows-aarch64'},
+        'first-chat-control/ownership.json': {'jobsSettled': True},
+        'first-chat-control/preparation-command.json': {'settled': True, 'exitCode': 1},
+        'first-chat-control/result.json': {'schemaVersion': 1, 'status': 'FAIL', 'stage': 'work-first-chat',
+            'source': source, 'target': 'windows-aarch64', 'manifestSha256': digest,
+            'installedAcceptance': 'not-run', 'publicAcceptance': False, 'jobsSettled': True, 'rulesRemoved': True}}
+    if fault == 'producer': records['producer-inputs.json']['producerSource'] = source
+    elif fault == 'application': records['producer-inputs.json']['applicationSource'] = producer
+    elif fault == 'target': records['first-chat-control/result.json']['target'] = 'windows-x86_64'
+    elif fault == 'scope': records['windows-acceptance-scope.json'] = {}
+    elif fault == 'rules': records['first-chat-control/result.json']['rulesRemoved'] = False
+    for name, row in records.items():
+        path = folder / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_text(json.dumps(row))
+    if fault:
+        with pytest.raises(ValueError):
+            subject.module.original_cleanup(folder, candidate, producer, application_source=source, target='windows-aarch64')
+    else:
+        assert subject.module.original_cleanup(folder, candidate, producer, application_source=source,
+                                              target='windows-aarch64') == records['first-chat-control/result.json']
+
+
+def test_staging_uses_real_owner_proof_without_activation_or_receipt_fabrication(subject, tmp_path, monkeypatch):
+    # Reuse the canonical staging test's small archive and synthetic *probe*,
+    # leaving stage_candidate, its private writers and packaged_binding real.
+    import ast
+    from contextlib import contextmanager
+    from test_consumer_updates import payload, fake_runner, SOURCE, TARGET
+    from amplifier_web import consumer_runtime, updates, windows_files
+    from amplifier_web import execution_suspension, application_generations
+    archive, delivery, rows = payload(tmp_path / 'archive')
+    original = consumer_runtime.load_runtime(tmp_path / 'archive/input', expected_sha256=delivery['manifestSha256'])
+    runner, calls = fake_runner(rows)
+    monkeypatch.setattr(updates, 'process', runner)
+    monkeypatch.setattr(subject.module, 'native_target', lambda: TARGET)
+    monkeypatch.setattr(subject.module.sys, 'executable', str(original.python))
+    @contextmanager
+    def directory(path, *, owned_root, create):
+        assert path == owned_root or path.parent == owned_root
+        path.mkdir()
+        yield
+    monkeypatch.setattr(windows_files, 'directory', directory)
+    root = subject.native_temp / ('sealed-work-' + 'd' * 32)
+    result = subject.module.stage_owned_generation(original.folder, delivery['manifestSha256'], archive,
+                                                   delivery['sha256'], root, 'e' * 32)
+    home, staged = root / 'app', Path(result['payload'])
+    assert len(calls) == 2 and result['activated'] is False
+    assert application_generations.active(home) is None
+    actual = consumer_runtime.load_runtime(staged, expected_sha256=delivery['manifestSha256'])
+    assert execution_suspension.packaged_binding(home, actual)['kind'] == 'packaged'
+    with pytest.raises(ValueError, match='another installation'):
+        execution_suspension.packaged_binding(tmp_path / 'foreign-home', actual)
+    # The generic first-chat reader uses precisely that staged home, refusing a
+    # forged/foreign home before session creation without weakening the owner.
+    path = Path(__file__).parent / 'fixtures/consumer_first_chat.py'
+    tree = ast.parse(path.read_text())
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'qualified_home')
+    scope = {'sys': SimpleNamespace(platform='win32')}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), 'exec'), scope)
+    assert scope['qualified_home'](home, staged, delivery['manifestSha256'], root / 'work') == home
+    with pytest.raises(ValueError, match='owned Windows qualification home'):
+        scope['qualified_home'](home, staged, delivery['manifestSha256'], tmp_path / 'foreign/work')
+
+
+def test_retained_workflow_selects_native_architecture_and_never_rebuilds():
+    import yaml
+    root = Path(__file__).resolve().parents[1]
+    workflow = yaml.safe_load((root / '.github/workflows/consumer-windows-acceptance.yml').read_text())
+    job = workflow['jobs']['native']
+    assert 'windows-11-arm' in job['runs-on'] and 'windows-2025' in job['runs-on']
+    setup = next(row for row in job['steps'] if str(row.get('uses', '')).startswith('actions/setup-python@'))
+    assert "'arm64'" in setup['with']['architecture'] and "'x64'" in setup['with']['architecture']
+    stage = next(row for row in job['steps'] if row.get('name') == 'Verify and stage the unchanged original package')
+    for option in ('--target', '--application-source', '--application-run-id', '--application-attempt'):
+        assert option in stage['run']
+    worker = next(row for row in job['steps'] if row.get('name') == 'Observe the isolated worker with bounded sanitized diagnostics')
+    assert '--archive $selection.archive' in worker['run']
+    assert 'build_consumer_candidate' not in str(workflow) and 'uv sync' not in str(workflow)
