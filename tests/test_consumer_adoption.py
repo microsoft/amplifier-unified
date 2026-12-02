@@ -89,6 +89,59 @@ def change_stop(legacy):
         db.execute("update state_records set value=? where kind='session'",(json.dumps(row),))
 
 
+def held_configuration(legacy, **changes):
+    row = {**legacy['session'], 'configurationBusy': True,
+           'configurationOperationFence': 'retained-operation',
+           'pendingConfiguration': {'operationId': 'retained-operation', 'revision': 3,
+                                    'phase': 'error', 'effect': 'saved_not_mounted'}, **changes}
+    with sqlite3.connect(legacy['home'] / 'app.sqlite3') as db:
+        db.execute("update state_records set value=? where kind='session'", (json.dumps(row),))
+    return row
+
+
+@pytest.mark.parametrize('changed', [False, True], ids=['preserve', 'changed-hold'])
+async def test_setup_preserves_idle_configuration_failure_without_replaying_it(
+        legacy, delivery, changed):
+    original = held_configuration(legacy)
+    payload = legacy['home'] / 'saved-configuration.json'
+    payload.write_bytes(b'{"pending": "original configuration; do not replay"}\n')
+    await prepare(legacy, delivery)
+    value = setup._read(legacy['root'] / setup.RECORD)
+    assert value['adoption']['snapshot']['sessions'][0]['configurationHoldSha256']
+    if changed:
+        held_configuration(legacy, pendingConfiguration={**original['pendingConfiguration'], 'revision': 4})
+        with pytest.raises(ValueError, match='Work, Stop or settings changed'):
+            await adoption.activate_existing(legacy['root'], startup=False)
+        assert legacy['state']['installs'] == 0
+    else:
+        await adoption.activate_existing(legacy['root'], startup=False)
+        assert legacy['state']['phase'] == 'stopped'
+        with sqlite3.connect(legacy['home'] / 'app.sqlite3') as db:
+            current = json.loads(db.execute("select value from state_records where kind='session'").fetchone()[0])
+        assert current == original
+        adoption.rollback_existing(legacy['root'])
+        assert legacy['service'].read_bytes() == legacy['original']
+    assert payload.read_bytes() == b'{"pending": "original configuration; do not replay"}\n'
+
+
+@pytest.mark.parametrize('guard', ['queued', 'applying', 'missing-phase', 'active-worker',
+                                  'persistent-worker', 'pending-handoff', 'unknown-handoff'])
+async def test_setup_still_refuses_unsettled_configuration_work(legacy, delivery, guard):
+    row = held_configuration(legacy)
+    if guard in {'queued', 'applying', 'missing-phase'}:
+        row['pendingConfiguration']['phase'] = None if guard == 'missing-phase' else guard
+    elif guard.endswith('worker'):
+        row['workers'] = [{'status': 'working' if guard == 'active-worker' else 'idle',
+                           'persistent': guard == 'persistent-worker'}]
+    else:
+        row['worktreeHandoffs'] = [{'phase': guard.removesuffix('-handoff')}]
+    held_configuration(legacy, **row)
+    with pytest.raises(ValueError, match='Existing configuration work'):
+        await prepare(legacy, delivery)
+    assert not legacy['state']['installs']
+    assert not (legacy['root'] / setup.RECORD).exists()
+
+
 def unused_ownership(legacy, monkeypatch, *, failed_chat=True):
     legacy['ownership'].rmdir()
     monkeypatch.setenv('AMPLIFIER_HOME', str(legacy['shared']))

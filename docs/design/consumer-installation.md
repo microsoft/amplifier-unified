@@ -77,6 +77,13 @@ roots remain in place. Saved chats, native identities, credentials, TLS/sign-in
 identity, origins, ports, component choices, held input and Stop revisions keep
 their original owners. No database restore is used to roll back software.
 
+A stopped conversation's saved configuration failure is not executing work.
+Setup shares the updater's conversation-activity checks and binds retained
+configuration holds into its existing snapshot. The stopped-service and native
+lease boundary still exclude writers before replacement. Changed holds, active
+work and pending or unknown workspace handoffs refuse the old preparation;
+installation never clears a hold or retries its configuration operation.
+
 A script service can be installed before its first worker creates the registered
 session-ownership folder. POSIX Setup retains that absence instead of creating a
 placeholder. Discovery binds the exact generated service path, missing suffix and
