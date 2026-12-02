@@ -15,17 +15,38 @@ spec = importlib.util.spec_from_file_location("inno_native_case", ROOT / "tests/
 case = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(case)
 
+ARM_APPLICATION = {"version": "0.141.22", "revision": "607f542f3a05a9c6af9c41c2489bb7b4e32c641a"}
+ARM_DESKTOP = {
+    "source": "639e40fb89a78b748b9da6bde0ac118b0b485e97", "version": "0.1.0-preview.4",
+    "target": "windows-aarch64", "entrypoint": "Amplifier.exe",
+    "manifestSha256": "39b5c9de93e3bbf7de070834c6bd91d8b6a08d57b3b6501623740f00c429c9a4",
+}
+ARM_WEBVIEW_SHA256 = "10fd2720374297d03886c70bb3ef26dcdf985d55b30ef885da05233037fa0375"
+
 
 @pytest.mark.parametrize("target", ["windows-x86_64", "windows-aarch64"])
 def test_both_native_targets_require_exact_public_selection(target):
-    selection = {"target": target, "version": "0.142.0", "revision": "a" * 40}
+    selection = {"target": target, "version": "0.142.0", "revision": "a" * 40, "channel": "preview"}
     assert case.selected(selection) == selection
 
 
-@pytest.mark.parametrize("change", [{"target": "linux-aarch64"}, {"revision": "main"}, {"version": "latest"}])
+@pytest.mark.parametrize("change", [{"target": "linux-aarch64"}, {"revision": "main"}, {"version": "latest"},
+                                    {"channel": None}, {"channel": "latest"}, {"channel": "preview /NOOPEN"}])
 def test_inexact_selection_is_refused_before_account_creation(change):
     with pytest.raises(ValueError):
-        case.selected({"target": "windows-aarch64", "version": "0.142.0", "revision": "a" * 40, **change})
+        case.selected({"target": "windows-aarch64", "version": "0.142.0", "revision": "a" * 40,
+                       "channel": "preview", **change})
+
+
+def test_channel_is_explicit_not_an_inferred_recommended_default():
+    with pytest.raises(ValueError):
+        case.selected({"target": "windows-aarch64", **ARM_APPLICATION})
+
+
+@pytest.mark.parametrize("channel", ["experimental", "preview", "recommended"])
+def test_each_declared_channel_can_bind_one_exact_public_selection(channel):
+    selection = {"target": "windows-aarch64", **ARM_APPLICATION, "channel": channel}
+    assert case.selected(selection) == selection
 
 
 def test_failure_retains_location_without_arbitrary_private_message():
@@ -127,9 +148,10 @@ def test_actual_inno_has_no_source_install_substitute(tmp_path, monkeypatch):
         (root / "host/python/python.exe").write_bytes(b"native Python")
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(case.subprocess, "run", run)
-    value = case.install(tmp_path, tmp_path, "fresh", {"installer": str(installer), "installerSha256": case.sha(installer)})
+    value = case.install(tmp_path, tmp_path, "fresh", {"installer": str(installer),
+                         "installerSha256": case.sha(installer), "channel": "preview"})
     assert value["ok"]
-    assert calls[0][0] == [str(installer), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOOPEN", "/NOSTART"]
+    assert calls[0][0] == [str(installer), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOOPEN", "/NOSTART", "/CHANNEL=preview"]
     assert len(calls) == 1 and calls[0][1]["timeout"] == 1200
 
 
@@ -139,11 +161,15 @@ def test_changed_executable_cannot_run(tmp_path, monkeypatch):
     monkeypatch.setattr(case.account, "installation_folder", lambda: tmp_path / "not-installed")
     monkeypatch.setattr(case.subprocess, "run", lambda *args, **kwargs: pytest.fail("changed executable ran"))
     with pytest.raises(AssertionError, match="installer changed"):
-        case.install(tmp_path, tmp_path, "fresh", {"installer": str(installer), "installerSha256": "0" * 64})
+        case.install(tmp_path, tmp_path, "fresh", {"installer": str(installer), "installerSha256": "0" * 64,
+                                                  "channel": "preview"})
 
 
-@pytest.mark.parametrize("target", ["windows-x86_64", "windows-aarch64"])
-@pytest.mark.parametrize("changed", [None, "bytes", "target", "version", "source", "bootstrap"])
+@pytest.mark.parametrize("target,changed", [
+    (target, changed) for target in ("windows-x86_64", "windows-aarch64")
+    for changed in (None, "bytes", "target", "version", "source", "bootstrap")
+] + [("windows-aarch64", changed) for changed in
+     ("desktop-source", "desktop-manifest", "desktop-target", "webview2-digest", "webview2-signature")])
 def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeypatch, target, changed):
     original = tmp_path / "original/online-bootstrap"
     original.mkdir(parents=True)
@@ -158,6 +184,12 @@ def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeyp
                 "target": target, "source": binding["source"], "compiled": True,
                 "nativeInstallQualified": False, "bootstrapSha256": case.sha(bootstrap),
                 "sha256": expected, "file": "original Windows producer path"}
+    if target == "windows-aarch64":
+        compiled.update(desktop=dict(ARM_DESKTOP), webview2={"sha256": ARM_WEBVIEW_SHA256,
+            "signature": "Valid", "publisher": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+            "bytes": 1846536, "product": "microsoft-edge-webview2-bootstrapper",
+            "schema_version": 1, "file": "MicrosoftEdgeWebview2Setup.exe",
+            "url": "https://go.microsoft.com/fwlink/p/?LinkId=2124703"})
     if changed == "bytes":
         installer.write_bytes(b"changed")
     elif changed == "target":
@@ -166,6 +198,13 @@ def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeyp
         compiled[changed] = "0.141.3" if changed == "version" else "a" * 40
     elif changed == "bootstrap":
         bootstrap.write_bytes(b"different bootstrap")
+    elif changed and changed.startswith("desktop-"):
+        field = {"desktop-source": "source", "desktop-manifest": "manifestSha256", "desktop-target": "target"}[changed]
+        compiled["desktop"][field] = "changed"
+    elif changed == "webview2-digest":
+        compiled["webview2"]["sha256"] = "0" * 64
+    elif changed == "webview2-signature":
+        compiled["webview2"]["signature"] = "NotSigned"
     (original / (target + "-receipt.json")).write_text(json.dumps(compiled))
     stage, exchange, evidence = tmp_path / "stage", tmp_path / "exchange", tmp_path / "evidence"
     monkeypatch.setattr(case.account, "folders", lambda: (stage, exchange))
@@ -174,28 +213,41 @@ def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeyp
     monkeypatch.setattr(case.account, "save", lambda name, value: saved.__setitem__(name, value))
     monkeypatch.setattr(case.account, "execute", lambda *args, **kwargs: pytest.fail("Inline compilation is forbidden"))
     monkeypatch.setattr(case.subprocess, "check_output", lambda *args, **kwargs: "b" * 40)
-    args = SimpleNamespace(target=target, version="0.142.0", revision="a" * 40,
-                           original=original.parent)
+    application = ARM_APPLICATION if target == "windows-aarch64" else {"version": "0.142.0", "revision": "a" * 40}
+    args = SimpleNamespace(target=target, **application, channel="preview", original=original.parent)
     if changed:
         with pytest.raises(AssertionError, match="original"):
             case.prepare(args)
         assert not saved and not evidence.exists()
     else:
         assert case.prepare(args)
-        assert (stage / installer.name).read_bytes() == (evidence / installer.name).read_bytes() == installer.read_bytes()
+        assert (stage / installer.name).read_bytes() == installer.read_bytes()
+        assert not (evidence / installer.name).exists()
         assert saved["prepared.json"]["installerSha256"] == expected
         assert saved["prepared.json"]["target"] == target
         assert saved["inno-compiled.json"]["source"] == binding["source"]
         assert saved["prepared.json"]["bootstrapSource"] == binding["source"]
+        assert saved["prepared.json"]["channel"] == "preview"
+        assert saved["prepared.json"]["version"] == application["version"]
+        assert saved["prepared.json"]["revision"] == application["revision"]
+
+
+@pytest.mark.parametrize("changed", [{"version": "0.141.21"}, {"revision": "a" * 40}])
+def test_arm_public_app_is_bound_separately_before_staging_or_admission(tmp_path, monkeypatch, changed):
+    monkeypatch.setattr(case.account, "folders", lambda: pytest.fail("Inexact application reached staging"))
+    args = SimpleNamespace(target="windows-aarch64", channel="preview", original=tmp_path,
+                           **{**ARM_APPLICATION, **changed})
+    with pytest.raises((ValueError, AssertionError)):
+        case.prepare(args)
 
 
 def test_online_lane_binds_retained_arm_and_x64_originals_without_compilation():
     workflow = yaml.load((ROOT / ".github/workflows/windows-standard-account.yml").read_text(), Loader=yaml.BaseLoader)
     job = workflow["jobs"]["online-installer"]
-    assert job["env"]["ORIGINAL_RUN"] == "${{ inputs.target == 'windows-aarch64' && '46911874537' || '46871138583' }}"
-    assert job["env"]["ORIGINAL_ARTIFACT"] == "${{ inputs.target == 'windows-aarch64' && '15619797487' || '15596809816' }}"
-    assert "eb38501c535f348c225915689c6b45e4faef313a" in job["env"]["ORIGINAL_SOURCE"]
-    assert "a81cf6fb0dbb76caafac45d01bf23ec74ff87cf7ebe216908e604371c8b0dd18" in job["env"]["ORIGINAL_DIGEST"]
+    assert job["env"]["ORIGINAL_RUN"] == "${{ inputs.target == 'windows-aarch64' && '46974563600' || '46871138583' }}"
+    assert job["env"]["ORIGINAL_ARTIFACT"] == "${{ inputs.target == 'windows-aarch64' && '15657072009' || '15596809816' }}"
+    assert "f2746576ae96611a24f3761f0599a93c7d1561c4" in job["env"]["ORIGINAL_SOURCE"]
+    assert "5c55d4a12823f18515d991a808b873334861ea5a27b36f97bca5b92654a5de04" in job["env"]["ORIGINAL_DIGEST"]
     download = next(step for step in job["steps"] if "download-artifact" in step.get("uses", ""))
     assert download["with"]["artifact-ids"] == "${{ env.ORIGINAL_ARTIFACT }}"
     assert download["with"]["run-id"] == "${{ env.ORIGINAL_RUN }}"
@@ -210,10 +262,13 @@ def test_online_lane_binds_retained_arm_and_x64_originals_without_compilation():
             "sha256": "3a53e2c9d622a9483fce092f058c8d5082ba73b702b86033c9a72bb5ac09988d",
         },
         "windows-aarch64": {
-            "version": "0.141.15",
-            "source": "d60f622bfc4798ad54fb14770933ccf0f2736038",
-            "bootstrapSha256": "ec44082cc22bc38a60c6065d3eefc90aa27e6583ad14e96d9d41c988b3e2c4a7",
-            "sha256": "c4d119c5741146bdd884df862eed22fd94cae791e2bab85124675b509715b0b4",
+            "version": "0.141.21",
+            "source": "733783541a325f06c5b5c45cc225b6c8823221dc",
+            "bootstrapSha256": "86a3ad4a6f056d5a63df4497d7be8be24b0f59f90e9e76be69d81cc50239d5e4",
+            "sha256": "bc029cae3df933febd12945865c2674bcbca265a260822529cccad8a14badd42",
+            "desktop": ARM_DESKTOP,
+            "webview2Sha256": ARM_WEBVIEW_SHA256,
+            "application": ARM_APPLICATION,
         },
     }
 
@@ -223,6 +278,224 @@ def test_emulated_x64_python_cannot_qualify_an_arm_model_journey(monkeypatch):
     monkeypatch.setattr(case, "bound_host", lambda *args: pytest.fail("A nonnative host must not be touched"))
     with pytest.raises(AssertionError, match="native to the selected Windows target"):
         case.model(None, None, "seed", {"target": "windows-aarch64"}, None)
+
+
+@pytest.fixture
+def installed_native(tmp_path, monkeypatch):
+    import amplifier_web
+    from amplifier_web import application_retention
+    root, exchange, local = (tmp_path / name for name in ("Amplifier", "exchange", "local"))
+    executable = root / "bin/desktop/Amplifier.exe"
+    executable.parent.mkdir(parents=True)
+    header = bytearray(64)
+    header[:2] = b"MZ"
+    header[60:64] = (64).to_bytes(4, "little")
+    executable.write_bytes(header + b"PE\x00\x00\x64\xaa")
+    exchange.mkdir()
+    results = local / "Microsoft/Amplifier for Windows Preview/native-checks"
+    calls, verification, references = [], [], []
+    descriptor = dict(ARM_DESKTOP)
+    def installed(selected_root):
+        assert selected_root == root
+        return descriptor
+    def verified(selected_root, selected):
+        verification.append((selected_root, selected))
+        assert selected_root == root and selected == ARM_DESKTOP
+    desktop = SimpleNamespace(installed=installed, verified=verified)
+    monkeypatch.setattr(amplifier_web, "windows_consumer_desktop", desktop, raising=False)
+    monkeypatch.setitem(sys.modules, "amplifier_web.windows_consumer_desktop", desktop)
+    def process_references(paths):
+        assert paths == [str(executable.parent)]
+        return list(references)
+    monkeypatch.setattr(application_retention, "process_references", process_references)
+    monkeypatch.setattr(case.sysconfig, "get_platform", lambda: "win-arm64")
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    rendering = {"passed": True, "credentialRoundTrip": True, "private-extra": "must not be published"}
+    workspace = {key: True for key in ("passed", "realWebView2", "serverStopped", "windowsClosed",
+                                       "privateProfileRemoved", "integratedHeader", "realZoom")}
+    workspace["private-extra"] = "must not be published"
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        assert command[0] == str(executable)
+        assert kwargs["cwd"] == executable.parent
+        assert kwargs["stdout"] == kwargs["stderr"] == case.subprocess.DEVNULL
+        if command[1] == "--self-test":
+            results.mkdir(parents=True)
+            (results / "result.json").write_text(json.dumps(rendering))
+        elif command[1] == "--workspace-self-test":
+            (results / "workspace.json").write_text(json.dumps(workspace))
+        else:
+            assert command[1] == "--webview2-status"
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(case.subprocess, "run", run)
+    prepared = {"target": "windows-aarch64", **ARM_APPLICATION, "channel": "preview", "desktop": dict(ARM_DESKTOP)}
+    return SimpleNamespace(root=root, exchange=exchange, executable=executable, results=results,
+        prepared=prepared, calls=calls, verification=verification, references=references,
+        descriptor=descriptor, desktop=desktop, rendering=rendering, workspace=workspace, run=run)
+
+
+def test_installed_arm_checks_use_verified_bytes_and_exit_before_normal_tray_entry(installed_native):
+    n = installed_native
+    result = case.native_checks(n.root, n.prepared, n.exchange)
+    assert n.verification == [(n.root, ARM_DESKTOP)]
+    assert [command[1:] for command, _ in n.calls] == [["--webview2-status"], ["--self-test"], ["--workspace-self-test"]]
+    assert [options["timeout"] for _, options in n.calls] == [30, 60, 180]
+    assert result["ok"] is True and result["machine"] == "ARM64"
+    assert result["nativeProcessesAbsent"] is True
+    assert all(command["exited"] is True and command["exitCode"] == 0 for command in result["commands"])
+    assert result["workspace"]["realZoom"] is True and result["workspace"]["integratedHeader"] is True
+    assert json.loads((n.exchange / "native-checks.json").read_text()) == result
+    assert "private-extra" not in json.dumps(result) and "must not be published" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("changed", ["selection", "inventory", "x64", "existing-results"])
+def test_unverified_native_bytes_or_existing_output_never_start(installed_native, monkeypatch, changed):
+    n = installed_native
+    if changed == "selection":
+        n.descriptor["manifestSha256"] = "0" * 64
+    elif changed == "inventory":
+        def refused(*args): raise ValueError("changed package bytes")
+        monkeypatch.setattr(n.desktop, "verified", refused)
+    elif changed == "x64":
+        n.executable.write_bytes(n.executable.read_bytes()[:-2] + b"\x64\x86")
+    else:
+        n.results.mkdir(parents=True)
+        (n.results / "workspace.json").write_text(json.dumps(n.workspace))
+    with pytest.raises((ValueError, AssertionError)):
+        case.native_checks(n.root, n.prepared, n.exchange)
+    assert n.calls == []
+
+
+@pytest.mark.parametrize("missing", ["serverStopped", "windowsClosed", "privateProfileRemoved", "integratedHeader", "realZoom"])
+def test_incomplete_native_cleanup_or_header_proof_is_failure(installed_native, missing):
+    n = installed_native
+    n.workspace[missing] = False
+    with pytest.raises(AssertionError, match="incomplete"):
+        case.native_checks(n.root, n.prepared, n.exchange)
+    report = json.loads((n.exchange / "native-checks.json").read_text())
+    assert report["ok"] is False and report["workspace"][missing] is False
+    assert report["nativeProcessesAbsent"] is True
+
+
+@pytest.mark.parametrize("failure", ["nonzero", "timeout"])
+def test_native_command_failure_preserves_one_attempt_without_raw_output(installed_native, monkeypatch, failure):
+    n, calls = installed_native, []
+    def run(command, **kwargs):
+        calls.append(command)
+        if failure == "timeout":
+            raise case.subprocess.TimeoutExpired(command, kwargs["timeout"], output=b"private process output")
+        return SimpleNamespace(returncode=19)
+    monkeypatch.setattr(case.subprocess, "run", run)
+    with pytest.raises((AssertionError, case.subprocess.TimeoutExpired)):
+        case.native_checks(n.root, n.prepared, n.exchange)
+    report = json.loads((n.exchange / "native-checks.json").read_text())
+    assert len(calls) == 1 and calls[0][1] == "--webview2-status"
+    assert report["ok"] is False and report["nativeProcessesAbsent"] is True
+    assert "private process output" not in json.dumps(report)
+
+
+def test_process_left_after_native_checks_cannot_count_as_a_pass(installed_native, monkeypatch):
+    n = installed_native
+    def run(command, **kwargs):
+        result = n.run(command, **kwargs)
+        if command[1] == "--workspace-self-test":
+            n.references.append({"pid": 123, "path": str(n.executable)})
+        return result
+    monkeypatch.setattr(case.subprocess, "run", run)
+    with pytest.raises(AssertionError, match="native process remains"):
+        case.native_checks(n.root, n.prepared, n.exchange)
+    report = json.loads((n.exchange / "native-checks.json").read_text())
+    assert report["ok"] is False and report.get("nativeProcessesAbsent") is not True
+
+
+def test_repair_is_held_if_a_native_process_remains(installed_native, monkeypatch):
+    n = installed_native
+    installer = n.exchange / "original.exe"
+    installer.write_bytes(b"original installer")
+    (n.exchange / "native.json").write_text(json.dumps({"finished": True, "ok": True}))
+    monkeypatch.setattr(case.account, "installation_folder", lambda: n.root)
+    def held(root):
+        assert root == n.root
+        raise AssertionError("An installed native process remains")
+    monkeypatch.setattr(case, "native_before_repair", held, raising=False)
+    with pytest.raises(AssertionError, match="native process remains"):
+        case.install(n.exchange, n.exchange, "repair", {**n.prepared, "installer": str(installer),
+                     "installerSha256": case.sha(installer)})
+    assert n.calls == []
+
+
+@pytest.mark.parametrize("outcome", ["absent", "present", "timeout"])
+def test_repair_probe_uses_installed_python_and_requires_confirmed_exit(tmp_path, monkeypatch, outcome):
+    root, calls = tmp_path / "Amplifier", []
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        assert command[:4] == [str(root / "host/python/python.exe"), "-I", "-B", "-c"]
+        assert command[-1] == str(root)
+        compile(command[4], "native-process-probe", "exec")
+        assert "from amplifier_web.application_retention import process_references" in command[4]
+        assert kwargs == {"stdout": case.subprocess.DEVNULL, "stderr": case.subprocess.DEVNULL, "timeout": 30}
+        if outcome == "timeout":
+            raise case.subprocess.TimeoutExpired(command, 30)
+        return SimpleNamespace(returncode=0 if outcome == "absent" else 1)
+    monkeypatch.setattr(case.subprocess, "run", run)
+    if outcome == "absent":
+        assert case.native_before_repair(root) is None
+    else:
+        with pytest.raises((AssertionError, case.subprocess.TimeoutExpired)):
+            case.native_before_repair(root)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("desktop_running", [False, True])
+def test_repair_probe_does_not_find_itself_in_canonical_process_search(tmp_path, monkeypatch, desktop_running):
+    from amplifier_web import application_retention
+    root, calls, searched = tmp_path / "Amplifier", [], []
+    desktop = str(root / "bin/desktop")
+    canonical_references = application_retention.process_references
+    def run(command, **kwargs):
+        calls.append(command)
+        # Windows reports both executable and command line, including this
+        # probe's inline source and every argument. Excluding its PID would
+        # hide the regression rather than prove a safe probe command.
+        own_text = command[0] + "\n" + case.subprocess.list2cmdline(command)
+        assert desktop not in own_text
+        text = own_text + ("\n" + str(root / "bin/desktop/Amplifier.exe") if desktop_running else "")
+        def references(paths):
+            searched.append(paths)
+            return canonical_references(paths)
+        with monkeypatch.context() as child:
+            child.setattr(application_retention, "process_text", lambda: text)
+            child.setattr(application_retention, "process_references", references)
+            child.setattr(sys, "argv", ["-c", command[-1]])
+            with pytest.raises(SystemExit) as result:
+                exec(compile(command[4], "native-process-probe", "exec"), {})
+        return SimpleNamespace(returncode=result.value.code)
+    monkeypatch.setattr(case.subprocess, "run", run)
+    if desktop_running:
+        with pytest.raises(AssertionError, match="absence was not verified"):
+            case.native_before_repair(root)
+    else:
+        assert case.native_before_repair(root) is None
+    assert len(calls) == 1 and searched == [[desktop]]
+
+
+def test_arm_model_preparation_does_not_launch_browser_or_persistent_tray(installed_native, monkeypatch):
+    from amplifier_web import windows_consumer
+    n, opened = installed_native, []
+    async def launch(root, *, open_browser):
+        assert root == n.root
+        opened.append(open_browser)
+        return {"native": {"opened": True}}
+    monkeypatch.setattr(windows_consumer, "launch", launch)
+    monkeypatch.setattr(case, "bound_host", lambda prepared: (n.root, {"home": n.root / "app"}))
+    monkeypatch.setattr(case.api, "Host", lambda home: SimpleNamespace(home=home))
+    monkeypatch.setattr(case, "healthy", lambda *args: None)
+    # Stop at the original retained-chat ledger boundary; no model emulation or request.
+    with pytest.raises(FileNotFoundError):
+        case.model(n.exchange, n.exchange, "retained", n.prepared, SimpleNamespace(report={}))
+    assert opened == [False]
+    assert n.verification == [(n.root, ARM_DESKTOP)]
+    assert n.calls == []
 
 
 def test_online_lane_is_opt_in_and_only_one_step_receives_model_key():
@@ -250,9 +523,22 @@ def test_online_lane_is_opt_in_and_only_one_step_receives_model_key():
     assert all("continue-on-error" not in step for step in job["steps"])
 
 
+def test_dispatch_passes_explicit_channel_without_editing_installed_preferences():
+    workflow = yaml.load((ROOT / ".github/workflows/windows-standard-account.yml").read_text(), Loader=yaml.BaseLoader)
+    inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+    assert inputs["channel"]["type"] == "choice"
+    assert inputs["channel"]["options"] == ["experimental", "preview", "recommended"]
+    assert inputs["channel"]["required"] == "true"
+    preparation = next(step for step in workflow["jobs"]["online-installer"]["steps"]
+                       if step.get("name") == "Prepare the exact retained installer without rebuilding it")
+    assert preparation["env"]["CHANNEL"] == "${{ inputs.channel }}"
+    assert '--channel "$env:CHANNEL"' in preparation["run"]
+    assert "settings.update" not in preparation["run"]
+
+
 @pytest.mark.parametrize("sign_in_succeeds", [True, False])
 def test_account_only_never_delivers_a_key_or_runs_an_installer_phase(tmp_path, monkeypatch, sign_in_succeeds):
-    prepared = {"target": "windows-aarch64", "version": "0.141.17", "revision": "a" * 40,
+    prepared = {"target": "windows-aarch64", "version": "0.141.17", "revision": "a" * 40, "channel": "preview",
                 "stage": str(tmp_path / "stage"), "exchange": str(tmp_path / "exchange")}
     files, signed_out = {"prepared.json": prepared}, []
     monkeypatch.delenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", raising=False)
@@ -295,7 +581,7 @@ def current_case(tmp_path, monkeypatch):
     stage.mkdir(); exchange.mkdir(); home.mkdir()
     (tmp_path / "Temp").mkdir()
     private_root = tmp_path / "Temp/amplifier-inno-12345-1"
-    prepared = {"target": "windows-aarch64", "version": "0.141.17", "revision": "a" * 40,
+    prepared = {"target": "windows-aarch64", **ARM_APPLICATION, "channel": "preview", "desktop": dict(ARM_DESKTOP),
                 "stage": str(stage), "exchange": str(exchange), "python": "runner-python"}
     private, saved, calls = {}, {"prepared.json": prepared}, []
     @contextmanager
@@ -416,23 +702,50 @@ def test_current_identity_is_exact_before_every_phase_and_cleanup(current_case, 
         case.current_identity(c.stage, c.prepared)
 
 
-def test_current_account_reuses_four_phases_without_account_or_rdp_effects(current_case, monkeypatch):
+def test_admitted_channel_cannot_change_before_an_installer_phase(current_case):
+    c = current_case
+    case.current_fresh(c.prepared)
+    c.prepared["channel"] = "experimental"
+    with pytest.raises(AssertionError, match="account, session or selection changed"):
+        case.current_identity(c.stage, c.prepared)
+
+
+def test_current_account_checks_native_before_model_without_account_or_rdp_effects(current_case, monkeypatch):
     c, phases = current_case, []
     assert case.prepare_current(c.prepared)
     monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "private-test-key")
     def child(prepared, program, phase, **kwargs):
         assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in case.os.environ
         phases.append((phase, program))
-        assert ("connection.json" in c.private) is (phase in {"fresh", "seed"})
+        assert ("connection.json" in c.private) is (phase in {"fresh", "native", "seed"})
         return {"ok": True, "python": "installed-python"}
     monkeypatch.setattr(case, "current_child", child)
     assert case.run_current()
-    assert phases == [("fresh", "runner-python"), ("seed", "installed-python"),
+    assert phases == [("fresh", "runner-python"), ("native", "installed-python"), ("seed", "installed-python"),
                       ("repair", "runner-python"), ("retained", "installed-python")]
     assert "connection.json" not in c.private
     report = c.saved["inno-result.json"]
     assert report["identity"]["token"]["elevated"] is True and "not standard-user" in report["scope"]
     assert "private-test-key" not in json.dumps(c.saved)
+
+
+def test_native_failure_prevents_model_or_repair_and_removes_scoped_key(current_case, monkeypatch):
+    c, phases = current_case, []
+    assert case.prepare_current(c.prepared)
+    monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "private-test-key")
+    def child(prepared, program, phase, **kwargs):
+        phases.append(phase)
+        if phase == "native":
+            raise AssertionError("Native private profile still present")
+        return {"ok": True, "python": "installed-python"}
+    monkeypatch.setattr(case, "current_child", child)
+    assert not case.run_current()
+    assert phases == ["fresh", "native"]
+    assert "connection.json" not in c.private
+    report = c.saved["inno-result.json"]
+    assert report["phase"] == "native" and report["errorType"] == "AssertionError"
+    assert report["privateCredentialRemoved"] is True
+    assert not any(phase in report for phase in ("seed", "repair", "retained"))
 
 
 def test_refused_current_admission_does_not_remove_preexisting_private_file(current_case, monkeypatch):
@@ -531,6 +844,22 @@ def test_current_cleanup_rejects_adopted_data_before_uninstall(current_case, mon
     monkeypatch.setattr(case, "bound_host", lambda prepared: (c.root, {"home": c.home}))
     monkeypatch.setattr(case.account, "delete_everything", lambda *args: pytest.fail("Foreign data uninstall"))
     with pytest.raises(AssertionError, match="adopted or foreign"):
+        case.current_uninstall(c.stage, c.prepared, None)
+
+
+def test_current_uninstall_is_held_while_the_installed_native_app_runs(current_case, monkeypatch):
+    from amplifier_web import application_retention, windows_consumer_paths
+    c = current_case
+    case.current_fresh(c.prepared)
+    paths = {"home": c.home}
+    monkeypatch.setattr(case, "bound_host", lambda prepared: (c.root, paths))
+    monkeypatch.setattr(windows_consumer_paths, "defaults", lambda root: paths)
+    def references(folders):
+        assert folders == [str(c.root / "bin/desktop")]
+        return [{"pid": 123, "path": str(c.root / "bin/desktop/Amplifier.exe")}]
+    monkeypatch.setattr(application_retention, "process_references", references)
+    monkeypatch.setattr(case.account, "delete_everything", lambda *args: pytest.fail("Live native application uninstall"))
+    with pytest.raises(AssertionError, match="native process remains"):
         case.current_uninstall(c.stage, c.prepared, None)
 
 

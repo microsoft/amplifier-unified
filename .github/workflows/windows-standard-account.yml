@@ -44,11 +44,18 @@ on:
         options: [windows-x86_64, windows-aarch64]
         default: windows-x86_64
       expected_version:
-        description: Exact public application version selected by Recommended
+        description: Exact public application version selected by the chosen channel
         type: string
+        default: '0.141.22'
       expected_revision:
-        description: Exact 40-character application source selected by Recommended
+        description: Exact 40-character application source selected by the chosen channel
         type: string
+        default: '607f542f3a05a9c6af9c41c2489bb7b4e32c641a'
+      channel:
+        description: Explicitly promoted channel for the selected public application
+        type: choice
+        required: true
+        options: [experimental, preview, recommended]
   pull_request:
     paths:
       - .github/workflows/windows-standard-account.yml
@@ -183,10 +190,10 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUTF8: '1'
       AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER: '1'
-      ORIGINAL_RUN: ${{ inputs.target == 'windows-aarch64' && '46911874537' || '46871138583' }}
-      ORIGINAL_SOURCE: ${{ inputs.target == 'windows-aarch64' && 'eb38501c535f348c225915689c6b45e4faef313a' || '9b751f3a7d313a46971b96be9416c56c9e4f6476' }}
-      ORIGINAL_ARTIFACT: ${{ inputs.target == 'windows-aarch64' && '15619797487' || '15596809816' }}
-      ORIGINAL_DIGEST: ${{ inputs.target == 'windows-aarch64' && 'sha256:a81cf6fb0dbb76caafac45d01bf23ec74ff87cf7ebe216908e604371c8b0dd18' || 'sha256:1d7ce92409cd153542d166cbd5858b04d9432ec163bba78a138ab535aff2e7f3' }}
+      ORIGINAL_RUN: ${{ inputs.target == 'windows-aarch64' && '46974563600' || '46871138583' }}
+      ORIGINAL_SOURCE: ${{ inputs.target == 'windows-aarch64' && 'f2746576ae96611a24f3761f0599a93c7d1561c4' || '9b751f3a7d313a46971b96be9416c56c9e4f6476' }}
+      ORIGINAL_ARTIFACT: ${{ inputs.target == 'windows-aarch64' && '15657072009' || '15596809816' }}
+      ORIGINAL_DIGEST: ${{ inputs.target == 'windows-aarch64' && 'sha256:5c55d4a12823f18515d991a808b873334861ea5a27b36f97bca5b92654a5de04' || 'sha256:1d7ce92409cd153542d166cbd5858b04d9432ec163bba78a138ab535aff2e7f3' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         timeout-minutes: 2
@@ -222,11 +229,12 @@ jobs:
           TARGET: ${{ inputs.target }}
           EXPECTED_VERSION: ${{ inputs.expected_version }}
           EXPECTED_REVISION: ${{ inputs.expected_revision }}
+          CHANNEL: ${{ inputs.channel }}
           ACCOUNT_ONLY: ${{ inputs.account_only }}
           CURRENT_ACCOUNT: ${{ inputs.current_account }}
         run: |
           if ($env:ACCOUNT_ONLY -eq 'true' -and $env:CURRENT_ACCOUNT -eq 'true') { throw 'Choose only one account mode.' }
-          python -I -B tests/fixtures/consumer_inno_native.py prepare --target "$env:TARGET" --version "$env:EXPECTED_VERSION" --revision "$env:EXPECTED_REVISION" --original "$env:RUNNER_TEMP/inno-original" ${{ inputs.current_account && '--current-account' || '' }}
+          python -I -B tests/fixtures/consumer_inno_native.py prepare --target "$env:TARGET" --version "$env:EXPECTED_VERSION" --revision "$env:EXPECTED_REVISION" --channel "$env:CHANNEL" --original "$env:RUNNER_TEMP/inno-original" ${{ inputs.current_account && '--current-account' || '' }}
           if ($LASTEXITCODE -ne 0) { throw 'The selected online installer preparation failed.' }
       - name: Actual fresh install, real chat, repair and same-chat response
         if: ${{ !inputs.account_only }}
@@ -251,7 +259,7 @@ jobs:
         run: |
           python -I -B tests/fixtures/consumer_inno_native.py cleanup ${{ inputs.current_account && '--current-account' || '' }}
           if ($LASTEXITCODE -ne 0) { throw 'Owned online-installer resources remain; inspect cleanup.json.' }
-      - name: Retain finite results and the original small installer
+      - name: Retain finite results and original installer identities
         if: always()
         timeout-minutes: 2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

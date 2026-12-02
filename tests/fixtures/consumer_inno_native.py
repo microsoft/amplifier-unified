@@ -4,7 +4,9 @@ Reuses windows_standard_account_native's account, RDP, task and cleanup owner.
 Never run on a kept PC. Inno /SILENT leaves a visible progress window; it does
 not qualify wizard interaction. Model phases use the installed native Python
 and pinned local HTTPS. The test answers the exact native certificate question.
-Browser-open acknowledgment is distinct from rendered browser UI acceptance.
+Combined ARM packages execute their installed native self-tests, whose windows,
+server and private profile must close before repair. No normal tray entry is
+started. Legacy x64 browser acknowledgment is not rendered UI acceptance.
 The opt-in current-account path keeps the already signed-in runner account;
 its elevated-account evidence never qualifies the standard-user path.
 """
@@ -36,10 +38,15 @@ INSTALLERS = {
         "sha256": "3a53e2c9d622a9483fce092f058c8d5082ba73b702b86033c9a72bb5ac09988d",
     },
     "windows-aarch64": {
-        "version": "0.141.15",
-        "source": "d60f622bfc4798ad54fb14770933ccf0f2736038",
-        "bootstrapSha256": "ec44082cc22bc38a60c6065d3eefc90aa27e6583ad14e96d9d41c988b3e2c4a7",
-        "sha256": "c4d119c5741146bdd884df862eed22fd94cae791e2bab85124675b509715b0b4",
+        "version": "0.141.21",
+        "source": "733783541a325f06c5b5c45cc225b6c8823221dc",
+        "bootstrapSha256": "86a3ad4a6f056d5a63df4497d7be8be24b0f59f90e9e76be69d81cc50239d5e4",
+        "sha256": "bc029cae3df933febd12945865c2674bcbca265a260822529cccad8a14badd42",
+        "application": {"version": "0.141.22", "revision": "607f542f3a05a9c6af9c41c2489bb7b4e32c641a"},
+        "desktop": {"source": "639e40fb89a78b748b9da6bde0ac118b0b485e97", "version": "0.1.0-preview.4",
+                    "target": "windows-aarch64", "entrypoint": "Amplifier.exe",
+                    "manifestSha256": "39b5c9de93e3bbf7de070834c6bd91d8b6a08d57b3b6501623740f00c429c9a4"},
+        "webview2Sha256": "10fd2720374297d03886c70bb3ef26dcdf985d55b30ef885da05233037fa0375",
     },
 }
 
@@ -71,15 +78,20 @@ def failure(error):
 def selected(value):
     if (not isinstance(value, dict) or value.get("target") not in {"windows-x86_64", "windows-aarch64"}
             or not re.fullmatch(r"\d+\.\d+\.\d+", value.get("version", ""))
-            or not re.fullmatch(r"[a-f0-9]{40}", value.get("revision", ""))):
+            or not re.fullmatch(r"[a-f0-9]{40}", value.get("revision", ""))
+            or value.get("channel") not in {"experimental", "preview", "recommended"}):
         raise ValueError("Select one exact public Windows application and native target.")
     return value
 
 
 def prepare(args):
     """Use the selected original shell; never rebuild the installer under test."""
-    chosen = selected({"target": args.target, "version": args.version, "revision": args.revision})
+    chosen = selected({"target": args.target, "version": args.version, "revision": args.revision,
+                       "channel": args.channel})
     expected = INSTALLERS[args.target]
+    if "application" in expected:
+        account.need({key: chosen[key] for key in ("version", "revision")} == expected["application"],
+                     "The combined original requires its exact selected public application")
     stage, exchange = account.folders()
     stage.mkdir(exist_ok=False)
     exchange.mkdir(exist_ok=False)
@@ -104,15 +116,20 @@ def prepare(args):
                  and compiled.get("bootstrapSha256") == expected["bootstrapSha256"]
                  and compiled.get("nativeInstallQualified") is False,
                  "The selected original shell receipt changed")
+    if "desktop" in expected:
+        account.need(compiled.get("desktop") == expected["desktop"]
+                     and compiled.get("webview2", {}).get("sha256") == expected["webview2Sha256"]
+                     and compiled["webview2"].get("signature") == "Valid"
+                     and compiled["webview2"].get("publisher") ==
+                         "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+                     "The original combined native or WebView2 selection changed")
     shutil.copyfile(source, installer)
     compiled = {**compiled, "file": str(installer)}
     account.need(sha(installer) == compiled["sha256"], "The retained installer changed")
-    destination = account.evidence() / installer.name
-    destination.parent.mkdir(exist_ok=True, parents=True)
-    shutil.copyfile(installer, destination)
     prepared = {**chosen, "stage": str(stage), "exchange": str(exchange), "python": sys.executable,
                 "installer": str(installer), "installerSha256": compiled["sha256"],
                 "bootstrapSource": expected["source"], "bootstrapSha256": expected["bootstrapSha256"],
+                "desktop": expected.get("desktop"),
                 "fixtureSource": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,
                                                          text=True).strip()}
     (stage / "prepared.json").write_text(json.dumps(prepared), encoding="utf-8")
@@ -175,7 +192,7 @@ def current_fresh(prepared):
     account.need(not os.path.lexists(current_folder()), "Never replay current-account admission")
     identity = {"schemaVersion": 1, "token": token, "root": str(root), "fresh": True,
                 "privateRoot": str(current_folder()),
-                "selection": {key: prepared[key] for key in ("target", "version", "revision")}}
+                "selection": {key: prepared[key] for key in ("target", "version", "revision", "channel")}}
     with current_private(stage, create=True) as private:
         private.publish_private("identity.json", json.dumps(identity).encode())
         probe = b'current-account-private-admission\n'
@@ -206,7 +223,7 @@ def current_identity(stage, prepared):
     account.need(identity == {"schemaVersion": 1, "token": current_token(),
                  "root": str(account.installation_folder()), "fresh": True,
                  "privateRoot": str(current_folder()),
-                 "selection": {key: prepared[key] for key in ("target", "version", "revision")}},
+                 "selection": {key: prepared[key] for key in ("target", "version", "revision", "channel")}},
                  "The admitted hosted account, session or selection changed")
     return identity
 
@@ -235,6 +252,10 @@ def current_child(prepared, program, phase, *, timeout):
         if value is not None:
             name = "inno-cleanup-child.json" if phase == "cleanup" else "inno-" + phase + ".json"
             account.save(name, value)
+        if phase == "native":
+            native = account.read_json(exchange / "native-checks.json")
+            if native is not None:
+                account.save("inno-native-checks.json", native)
     account.need(result.returncode == 0 and value and value.get("finished") and value.get("ok"),
                  "The original current-account phase did not complete; no replay")
     return value
@@ -248,7 +269,8 @@ def run_current():
     report = {"schemaVersion": 1, "ok": False, "selection": prepared,
               "scope": "existing signed-in hosted account; not standard-user acceptance",
               "installerMode": "Inno /SILENT, visible progress; wizard interaction not tested",
-              "browserScope": "normal browser-open acknowledgment; rendered UI not asserted",
+              "browserScope": "not opened; installed ARM native self-tests use synthetic pages",
+              "nativeScope": "installed ARM/WebView2/header/zoom; no normal tray entry or real-account native sign-in",
               "modelScope": "real OpenAI API, one fresh and one retained-chat nonce"}
     try:
         report["identity"] = current_identity(stage, prepared)
@@ -259,12 +281,12 @@ def run_current():
             private.publish_private("connection.json", json.dumps(
                 {"apiKey": key, "baseUrl": api.ENDPOINT, "model": api.MODEL}).encode())
         del key
-        for phase in ("fresh", "seed", "repair", "retained"):
+        for phase in phases(prepared):
             report["phase"] = phase
             account.save("inno-result.json", report)
             program = prepared["python"] if phase in {"fresh", "repair"} else report["fresh"]["python"]
             report[phase] = current_child(prepared, program, phase,
-                timeout=20 * 60 if phase in {"fresh", "repair"} else 10 * 60)
+                timeout=20 * 60 if phase in {"fresh", "repair"} else 6 * 60 if phase == "native" else 10 * 60)
             if phase == "seed":
                 remove_current_secret(stage)
         report["ok"] = True
@@ -296,6 +318,9 @@ def run(*, account_only=False):
               "installerMode": "Inno /SILENT, visible progress; wizard interaction not tested",
               "browserScope": "normal browser-open acknowledgment; rendered UI not asserted",
               "modelScope": "real OpenAI API, one fresh and one retained-chat nonce"}
+    if INSTALLERS[prepared["target"]].get("desktop"):
+        report.update(browserScope="not opened; installed ARM native self-tests use synthetic pages",
+                      nativeScope="installed ARM/WebView2/header/zoom; no normal tray entry or real-account native sign-in")
     if account_only:
         report.update(scope="account-sign-in-only", installerMode="not run", browserScope="not run",
                       modelScope="not run", installerQualified=False)
@@ -314,9 +339,9 @@ def run(*, account_only=False):
             del key
             report["platform"] = {"build": sys.getwindowsversion().build,
                                   "productType": sys.getwindowsversion().product_type}
-            for phase in ("fresh", "seed", "repair", "retained"):
+            for phase in phases(prepared):
                 program = prepared["python"] if phase in {"fresh", "repair"} else report["fresh"]["python"]
-                limit = 20 * 60 if phase in {"fresh", "repair"} else 10 * 60
+                limit = 20 * 60 if phase in {"fresh", "repair"} else 6 * 60 if phase == "native" else 10 * 60
                 value = account.in_session(sid, program, phase, stage, exchange, timeout=limit, fixture=SELF)
                 report[phase] = value
                 account.save("inno-result.json", report)
@@ -348,16 +373,102 @@ def admit(stage, exchange, phase):
     return identity
 
 
+def phases(prepared):
+    return (("fresh", "native", "seed", "repair", "retained")
+            if INSTALLERS[prepared["target"]].get("desktop") else ("fresh", "seed", "repair", "retained"))
+
+
+def native_absent(root):
+    from amplifier_web.application_retention import process_references
+    account.need(not process_references([str(root / "bin/desktop")]),
+                 "An installed native process remains; repair and uninstall are held")
+
+
+def native_selection(root, prepared):
+    from amplifier_web import windows_consumer_desktop as desktop
+    expected = INSTALLERS[prepared["target"]]["desktop"]
+    account.need(desktop.installed(root) == expected, "The installed native selection changed")
+    desktop.verified(root, expected)
+    return expected
+
+
+def native_before_repair(root):
+    # Repair uses runner Python so no installation file is executing when Inno
+    # replaces it. Let the installed owner inspect its processes, then exit.
+    # Derive the searched path inside the child: its own command line is read.
+    result = subprocess.run([str(root / "host/python/python.exe"), "-I", "-B", "-c",
+        "import sys; from pathlib import Path; from amplifier_web.application_retention import process_references; "
+        "sys.exit(1 if process_references([str(Path(sys.argv[1]) / 'bin' / 'desktop')]) else 0)", str(root)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    account.need(result.returncode == 0, "Native process absence was not verified before repair")
+
+
+def native_checks(root, prepared, exchange):
+    """Run the installed ARM app's own finite tests, never its normal tray entry."""
+    account.need(sysconfig.get_platform() == "win-arm64", "Native checks require the installed ARM interpreter")
+    selected_desktop = native_selection(root, prepared)
+    native_absent(root)
+    executable = root / "bin/desktop/Amplifier.exe"
+    with executable.open("rb") as stream:
+        header = stream.read(64)
+        account.need(len(header) == 64 and header[:2] == b"MZ", "The native executable has no PE header")
+        offset = int.from_bytes(header[60:64], "little")
+        account.need(64 <= offset < 1024 * 1024, "The native PE header is not bounded")
+        stream.seek(offset)
+        account.need(stream.read(6) == b"PE\x00\x00\x64\xaa", "The installed executable is not ARM64")
+    results = Path(os.environ["LOCALAPPDATA"]) / "Microsoft/Amplifier for Windows Preview/native-checks"
+    account.need(not os.path.lexists(results), "Never reuse earlier native-check output")
+    report = {"ok": False, "desktop": selected_desktop, "machine": "ARM64", "commands": []}
+    path = exchange / "native-checks.json"
+    try:
+        for argument, limit in (("--webview2-status", 30), ("--self-test", 60), ("--workspace-self-test", 180)):
+            report["phase"] = argument
+            path.write_text(json.dumps(report), encoding="utf-8")
+            result = subprocess.run([str(executable), argument], cwd=executable.parent,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=limit)
+            report["commands"].append({"argument": argument, "exitCode": result.returncode, "exited": True})
+            account.need(result.returncode == 0, "The installed native self-test did not succeed")
+        for name, key, required in (
+                ("result.json", "rendering", ("passed", "credentialRoundTrip")),
+                ("workspace.json", "workspace", ("passed", "realWebView2", "serverStopped", "windowsClosed",
+                  "privateProfileRemoved", "integratedHeader", "realZoom"))):
+            source = results / name
+            account.need(source.is_file() and source.stat().st_size <= 64 * 1024, "Missing bounded native result")
+            value = json.loads(source.read_text(encoding="utf-8"))
+            report[key] = {key: value.get(key) for key in required}
+            account.need(all(value.get(key) is True for key in required), "Native checks or their cleanup are incomplete")
+        report["ok"] = True
+    except BaseException as error:
+        report.update(failure(error))
+        raise
+    finally:
+        try:
+            native_absent(root)
+            report["nativeProcessesAbsent"] = True
+        except BaseException as error:
+            report.update(ok=False, nativeProcessesAbsent=False, cleanup=failure(error))
+            raise
+        finally:
+            path.write_text(json.dumps(report), encoding="utf-8")
+    return report
+
+
 def install(stage, exchange, phase, prepared):
     root = account.installation_folder()
     account.need(root.exists() == (phase == "repair"), "The actual installation state changed")
     executable = Path(prepared["installer"])
     account.need(sha(executable) == prepared["installerSha256"], "The selected installer changed")
+    channel = prepared.get("channel")
+    account.need(channel in {"experimental", "preview", "recommended"}, "Select an explicit release channel")
+    if phase == "repair" and INSTALLERS[prepared["target"]].get("desktop"):
+        checked = account.read_json(exchange / "native.json")
+        account.need(checked and checked.get("finished") and checked.get("ok"), "Native acceptance must finish before repair")
+        native_before_repair(root)
     started = time.monotonic()
     # Actual unchanged EXE, downloads and bootstrap. NOSTART isolates install
     # from the separately observed ordinary start, trust and model request.
     result = subprocess.run([str(executable), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
-                             "/NOOPEN", "/NOSTART"], timeout=20 * 60, capture_output=True)
+                             "/NOOPEN", "/NOSTART", "/CHANNEL=" + channel], timeout=20 * 60, capture_output=True)
     account.need(result.returncode == 0, "The actual Inno installer did not finish")
     python = root / "host/python/python.exe"
     account.need(python.is_file(), "Setup did not leave its native installed Python")
@@ -447,8 +558,13 @@ def model(stage, exchange, phase, prepared, steps, *, current_account=False):
                      and account.windows_root_has(marks[1]), "The exact native trust consent did not complete")
         steps.report["trust"] = {"asked": asked, "notices": notices,
                                   "scope": "real Windows question; app preamble recorded by fixture"}
-    opened = asyncio.run(consumer.launch(root, open_browser=True))
-    account.need(opened.get("browser", {}).get("opened") is True, "The ordinary browser entry was not acknowledged")
+    combined = bool(INSTALLERS[prepared["target"]].get("desktop"))
+    if combined:
+        native_selection(root, prepared)
+        native_absent(root)
+    else:
+        opened = asyncio.run(consumer.launch(root, open_browser=True))
+        account.need(opened.get("browser", {}).get("opened") is True, "The ordinary browser entry was not acknowledged")
     path = exchange / "model-ledger.json"
     if phase == "seed":
         ledger = {"case": uuid.uuid4().hex, "session": str(uuid.uuid4()), "actions": {}}
@@ -507,7 +623,8 @@ def model(stage, exchange, phase, prepared, steps, *, current_account=False):
         post(host, prepared, ledger, path, "archive", "session.archive", {"id": ledger["session"]})
         post(host, prepared, ledger, path, "provider-remove", "providers.remove", {"id": ledger["provider"], "scope": "global"})
         account.need(host.archived(ledger["session"]), "The owned chat was not archived")
-    return {"ok": True, "pythonPlatform": python_platform, "browserOpenAcknowledged": True, "chat": proof,
+    return {"ok": True, "pythonPlatform": python_platform, "browserOpenAcknowledged": not combined,
+            "normalNativeEntryTested": False, "chat": proof,
             "continuity": "preserved" if phase == "retained" else "baseline saved"}
 
 
@@ -582,6 +699,7 @@ def phase_result(stage, exchange, phase, *, current_account=False):
         prepared = selected(json.loads((stage / "prepared.json").read_text(encoding="utf-8")))
         result = (current_uninstall(stage, prepared, steps) if phase == "cleanup" else
                   install(stage, exchange, phase, prepared) if phase in {"fresh", "repair"}
+                  else native_checks(bound_host(prepared)[0], prepared, exchange) if phase == "native"
                   else model(stage, exchange, phase, prepared, steps, current_account=current_account))
         steps.report.update(result)
         steps.passed(phase)
@@ -598,6 +716,8 @@ def current_uninstall(stage, prepared, steps):
     current_identity(stage, prepared)
     root, paths = bound_host(prepared)
     account.need(paths == defaults(root), "Never delete adopted or foreign data")
+    if INSTALLERS[prepared["target"]].get("desktop"):
+        native_absent(root)
     again = account.load("inno_cleanup_owner", stage / "tests/fixtures/windows_start_again_native.py")
     marks, notices, asked = account.certificate_marks(paths["home"]), [], []
     was_trusted = account.windows_root_has(marks[1])
@@ -678,7 +798,7 @@ def cleanup_current():
 def cleanup():
     stage, exchange = account.folders()
     (stage / "connection.json").unlink(missing_ok=True)
-    for phase in ("fresh", "seed", "repair", "retained"):
+    for phase in ("fresh", "native", "native-checks", "seed", "repair", "retained"):
         value = account.read_json(exchange / (phase + ".json"))
         if value is not None:
             account.save("inno-" + phase + ".json", value)
@@ -698,10 +818,11 @@ if __name__ == "__main__":
     parser.add_argument("--target", choices=("windows-x86_64", "windows-aarch64"))
     parser.add_argument("--version")
     parser.add_argument("--revision")
+    parser.add_argument("--channel", choices=("experimental", "preview", "recommended"))
     parser.add_argument("--original")
     parser.add_argument("--stage")
     parser.add_argument("--exchange")
-    parser.add_argument("--phase", choices=("fresh", "seed", "repair", "retained", "cleanup"))
+    parser.add_argument("--phase", choices=("fresh", "native", "seed", "repair", "retained", "cleanup"))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--account-only", action="store_true")
     mode.add_argument("--current-account", action="store_true")
