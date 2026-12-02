@@ -29,7 +29,7 @@ The existing `windows-standard-account.yml` manual `online_installer` mode
 runs the actual Inno executable in that owned standard account. ARM uses
 `windows-11-arm`; x64 uses Windows Server 2025 and records that distinct scope.
 The new Inno shell has no Server refusal; this does not qualify Windows 11 x64.
-Both select the shared 0.141.4 bootstrap and an exact expected public app.
+Each selects its pinned original bootstrap and an exact expected public app.
 Both cases reuse their exact original compiled EXEs, with the producing run,
 artifact and file digests checked before the owned account is created. No shell
 or native runtime is rebuilt by this test. The ARM route uses native ARM64 Python.
@@ -51,6 +51,17 @@ is removed, and the existing account owner removes the account/profile/tasks;
 no kept account or computer is eligible. API secrets enter one job step only,
 are removed from its environment before children start, and never enter saved
 proof. One original uncertain effect is observed or failed, never replayed.
+
+Windows 11 ARM's hosted account already has an interactive desktop. Its
+same-computer RDP sign-in has not qualified, independently of installer behavior.
+The existing workflow's explicit `current_account` mode can instead use that
+signed-in account, recording its actual elevation. It requires the exact current
+SID/session and absent installation, data and application tasks before admission.
+It reuses the same retained Inno, native-model, trust and continuity checks, with
+the current account's private-file boundary for the temporary API connection.
+Cleanup uses the product's uninstall only for that admitted fresh installation;
+it never signs out, deletes or changes the runner account/profile or RDP policy.
+This mode does not establish standard-user, wizard or rendered-browser acceptance.
 
 Online ARM runtime/recipe publication uses `consumer_composition`,
 `release_channels` and `promote_release_channel`, whose target sets include

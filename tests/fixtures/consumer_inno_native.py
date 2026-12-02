@@ -1,10 +1,12 @@
-"""Actual online Inno install/repair in one disposable standard account.
+"""Actual online Inno install/repair on an explicitly disposable hosted runner.
 
 Reuses windows_standard_account_native's account, RDP, task and cleanup owner.
 Never run on a kept PC. Inno /SILENT leaves a visible progress window; it does
 not qualify wizard interaction. Model phases use the installed native Python
 and pinned local HTTPS. The test answers the exact native certificate question.
 Browser-open acknowledgment is distinct from rendered browser UI acceptance.
+The opt-in current-account path keeps the already signed-in runner account;
+its elevated-account evidence never qualifies the standard-user path.
 """
 from __future__ import annotations
 
@@ -117,6 +119,131 @@ def prepare(args):
     account.save("prepared.json", prepared)
     account.save("inno-compiled.json", compiled)
     return True
+
+
+def current_private(stage, *, create=False):
+    files = load("inno_private_files", Path(stage) / "amplifier_web/windows_files.py")
+    root = Path(stage) / "current-account"
+    return files.directory(root, owned_root=root, create=create)
+
+
+def current_token():
+    account.require_disposable_runner()
+    token = account.token_facts()
+    account.need(token.get("logonType") in (2, 10) and type(token.get("desktopSession")) is int
+                 and token["desktopSession"] > 0 and isinstance(token.get("sid"), str)
+                 and token["sid"].startswith("S-1-5-21-"), "Use the current interactive hosted account")
+    return token
+
+
+def current_tasks(sid):
+    return ["AmplifierUnified-" + sid, "AmplifierUnifiedLauncher-" + sid]
+
+
+def current_fresh(prepared):
+    """Admit a fresh current-account trial before any installer or key file."""
+    token, root = current_token(), account.installation_folder()
+    account.need((Path(prepared["stage"]), Path(prepared["exchange"])) == account.folders()
+                 and root.is_absolute(), "Use this run's prepared folders and normal installation root")
+    account.need(prepared["target"] == "windows-aarch64" and sysconfig.get_platform() == "win-arm64",
+                 "The current-account trial is native Windows ARM only")
+    account.need(not any(os.environ.get(name) for name in ("AMPLIFIER_WEB_HOME", "AMPLIFIER_HOME")),
+                 "The hosted account already selects application data")
+    account.need(not any(os.path.lexists(path) for path in
+                 (root, Path.home() / ".amplifier", Path.home() / ".amplifier-unified")),
+                 "The hosted account already has installation or data folders")
+    account.need(not any(account.task("state", name)["exists"] for name in current_tasks(token["sid"])),
+                 "The hosted account already has an Amplifier task")
+    account.need(account.saved("ownership.json") is None, "Never mix current and created account custody")
+    stage = Path(prepared["stage"])
+    account.need(not os.path.lexists(stage / "current-account"), "Never replay current-account admission")
+    identity = {"schemaVersion": 1, "token": token, "root": str(root), "fresh": True,
+                "selection": {key: prepared[key] for key in ("target", "version", "revision")}}
+    with current_private(stage, create=True) as private:
+        private.publish_private("identity.json", json.dumps(identity).encode())
+    return identity
+
+
+def current_identity(stage, prepared):
+    account.need((Path(prepared["stage"]), Path(prepared["exchange"])) == account.folders()
+                 and Path(stage) == Path(prepared["stage"]), "The prepared folders changed")
+    with current_private(stage) as private:
+        identity = json.loads(private.read_private("identity.json", limit=64 * 1024))
+    account.need(identity == {"schemaVersion": 1, "token": current_token(),
+                 "root": str(account.installation_folder()), "fresh": True,
+                 "selection": {key: prepared[key] for key in ("target", "version", "revision")}},
+                 "The admitted hosted account, session or selection changed")
+    return identity
+
+
+def remove_current_secret(stage):
+    if not os.path.lexists(Path(stage) / "current-account"):
+        return
+    with current_private(stage) as private:
+        try:
+            raw = private.read_private("connection.json", limit=64 * 1024)
+        except FileNotFoundError:
+            return
+        private.remove_private("connection.json", hashlib.sha256(raw).hexdigest())
+
+
+def current_child(prepared, program, phase, *, timeout):
+    """Same phases, in the existing signed-in session; no RDP or helper task."""
+    stage, exchange = Path(prepared["stage"]), Path(prepared["exchange"])
+    current_identity(stage, prepared)
+    try:
+        result = subprocess.run([str(program), "-I", "-B", str(stage / SELF), "current",
+                                 "--stage", str(stage), "--exchange", str(exchange), "--phase", phase],
+                                capture_output=True, timeout=timeout + 60)
+    finally:
+        value = account.read_json(exchange / (phase + ".json"))
+        if value is not None:
+            account.save("inno-" + phase + ".json", value)
+    account.need(result.returncode == 0 and value and value.get("finished") and value.get("ok"),
+                 "The original current-account phase did not complete; no replay")
+    return value
+
+
+def run_current():
+    key = os.environ.pop("CONSUMER_QUALIFICATION_OPENAI_API_KEY", None)
+    account.need(bool(key), "The scoped real-model credential is required")
+    prepared = selected(account.saved("prepared.json"))
+    stage = Path(prepared["stage"])
+    report = {"schemaVersion": 1, "ok": False, "selection": prepared,
+              "scope": "existing signed-in hosted account; not standard-user acceptance",
+              "installerMode": "Inno /SILENT, visible progress; wizard interaction not tested",
+              "browserScope": "normal browser-open acknowledgment; rendered UI not asserted",
+              "modelScope": "real OpenAI API, one fresh and one retained-chat nonce"}
+    try:
+        report["identity"] = current_fresh(prepared)
+        report["platform"] = {"build": sys.getwindowsversion().build,
+                              "productType": sys.getwindowsversion().product_type}
+        with current_private(stage) as private:
+            private.publish_private("connection.json", json.dumps(
+                {"apiKey": key, "baseUrl": api.ENDPOINT, "model": api.MODEL}).encode())
+        del key
+        for phase in ("fresh", "seed", "repair", "retained"):
+            report["phase"] = phase
+            account.save("inno-result.json", report)
+            program = prepared["python"] if phase in {"fresh", "repair"} else report["fresh"]["python"]
+            report[phase] = current_child(prepared, program, phase,
+                timeout=20 * 60 if phase in {"fresh", "repair"} else 10 * 60)
+            if phase == "seed":
+                remove_current_secret(stage)
+        report["ok"] = True
+    except BaseException as error:
+        report.update(failure(error))
+    finally:
+        try:
+            if "identity" in report:
+                current_identity(stage, prepared)
+                remove_current_secret(stage)
+        except BaseException as error:
+            report.update(ok=False, credentialCleanup=failure(error))
+        report["privateCredentialRemoved"] = not os.path.lexists(stage / "current-account/connection.json")
+        report["ok"] = report["ok"] and report["privateCredentialRemoved"]
+        account.save("inno-result.json", report)
+    return report["ok"]
 
 
 def run(*, account_only=False):
@@ -256,7 +383,7 @@ def snapshot(host, paths, session):
         "sessionSecret": api.digest(api.read(secret, secret=True)) if secret.exists() else None}
 
 
-def model(stage, exchange, phase, prepared, steps):
+def model(stage, exchange, phase, prepared, steps, *, current_account=False):
     python_platform = sysconfig.get_platform()
     account.need(python_platform == {"windows-x86_64": "win-amd64", "windows-aarch64": "win-arm64"}[prepared["target"]],
                  "The installed test interpreter must be native to the selected Windows target")
@@ -289,8 +416,13 @@ def model(stage, exchange, phase, prepared, steps):
     if phase == "seed":
         ledger = {"case": uuid.uuid4().hex, "session": str(uuid.uuid4()), "actions": {}}
         ledger["provider"] = "inno-" + ledger["case"]
-        raw, owner, changeable = account.read_protected(stage / "connection.json")
-        account.need(owner == account.ADMINISTRATORS and not changeable, "The model connection is not protected")
+        if current_account:
+            current_identity(stage, prepared)
+            with current_private(stage) as private:
+                raw = private.read_private("connection.json", limit=64 * 1024)
+        else:
+            raw, owner, changeable = account.read_protected(stage / "connection.json")
+            account.need(owner == account.ADMINISTRATORS and not changeable, "The model connection is not protected")
         connection = json.loads(raw)
         account.need(set(connection) == {"apiKey", "baseUrl", "model"}
                      and connection["baseUrl"] == api.ENDPOINT and connection["model"] == api.MODEL,
@@ -345,17 +477,84 @@ def model(stage, exchange, phase, prepared, steps):
 def standard(stage, exchange, phase):
     stage, exchange = Path(stage), Path(exchange)
     admit(stage, exchange, phase)
+    return phase_result(stage, exchange, phase)
+
+
+def current(stage, exchange, phase):
+    stage, exchange = Path(stage), Path(exchange)
+    prepared = selected(json.loads((stage / "prepared.json").read_text(encoding="utf-8")))
+    account.need((stage, exchange) == account.folders(), "Use only this run's prepared folders")
+    current_identity(stage, prepared)
+    with (exchange / (phase + ".started")).open("x") as marker:
+        marker.write(str(os.getpid()))
+    return phase_result(stage, exchange, phase, current_account=True)
+
+
+def phase_result(stage, exchange, phase, *, current_account=False):
     steps = account.Steps(exchange / (phase + ".json"), (phase,))
     try:
         steps.begin(phase)
+        account.need(phase != "cleanup" or current_account, "The standard account retains its original cleanup owner")
         prepared = selected(json.loads((stage / "prepared.json").read_text(encoding="utf-8")))
-        result = (install(stage, exchange, phase, prepared) if phase in {"fresh", "repair"}
-                  else model(stage, exchange, phase, prepared, steps))
+        result = (current_uninstall(stage, prepared, steps) if phase == "cleanup" else
+                  install(stage, exchange, phase, prepared) if phase in {"fresh", "repair"}
+                  else model(stage, exchange, phase, prepared, steps, current_account=current_account))
         steps.report.update(result)
         steps.passed(phase)
     except BaseException as error:
         steps.report.update(ok=False, **failure(error))
     return steps.finish()
+
+
+def current_uninstall(stage, prepared, steps):
+    """Only the admitted fresh installation; keep the runner account and profile."""
+    from amplifier_web.windows_consumer_paths import defaults
+    current_identity(stage, prepared)
+    root, paths = bound_host(prepared)
+    account.need(paths == defaults(root), "Never delete adopted or foreign data")
+    again = account.load("inno_cleanup_owner", stage / "tests/fixtures/windows_start_again_native.py")
+    marks, notices, asked = account.certificate_marks(paths["home"]), [], []
+    was_trusted = account.windows_root_has(marks[1])
+    with account.answering(steps, asked, "delete", "yes", marks):
+        removed = account.delete_everything(again, root, notices)
+    account.need(account.delete_questions(notices, root), "The exact two delete choices were not recorded")
+    account.need(removed.get("ok") is True and removed.get("userDataRetained") is False
+                 and removed.get("kept") == [] and removed.get("afterExit") is True
+                 and not removed.get("programLeft"), "The normal uninstall did not finish")
+    account.need(not account.windows_root_has(marks[1]), "The owned certificate remains trusted")
+    account.need(not was_trusted or account.one_question(asked, "yes"), "The exact owned trust deletion was not confirmed")
+    return {"ok": True, "uninstall": removed, "certificateAbsent": True,
+            "runnerAccountRetained": True, "runnerSessionRetained": True}
+
+
+def cleanup_current():
+    stage, exchange = account.folders()
+    report = {"ok": False, "scope": "owned installation only; current account/profile/session retained"}
+    try:
+        if not os.path.lexists(stage / "current-account/identity.json"):
+            report.update(ok=True, admitted=False)
+        else:
+            prepared = selected(account.saved("prepared.json"))
+            identity = current_identity(stage, prepared)
+            remove_current_secret(stage)
+            root = Path(identity["root"])
+            if os.path.lexists(root):
+                report["uninstall"] = current_child(prepared, root / "host/python/python.exe", "cleanup", timeout=6 * 60)
+            deadline = time.monotonic() + 240
+            while os.path.lexists(root) and time.monotonic() < deadline:
+                time.sleep(3)
+            account.need(not os.path.lexists(root), "The owned installation remains; no raw deletion is allowed")
+            account.need(not any(account.task("state", name)["exists"] for name in current_tasks(identity["token"]["sid"])),
+                         "An owned application task remains")
+            current_identity(stage, prepared)
+            report.update(ok=True, installationAbsent=True, applicationTasksAbsent=True,
+                          runnerAccountRetained=True, runnerSessionRetained=True)
+    except BaseException as error:
+        report.update(failure(error))
+    report["privateCredentialRemoved"] = not os.path.lexists(stage / "current-account/connection.json")
+    report["ok"] = report["ok"] and report["privateCredentialRemoved"]
+    account.save("inno-cleanup.json", report)
+    return report["ok"]
 
 
 def cleanup():
@@ -377,21 +576,30 @@ def cleanup():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "run", "cleanup", "standard"))
+    parser.add_argument("operation", choices=("prepare", "run", "cleanup", "standard", "current"))
     parser.add_argument("--target", choices=("windows-x86_64", "windows-aarch64"))
     parser.add_argument("--version")
     parser.add_argument("--revision")
     parser.add_argument("--original")
     parser.add_argument("--stage")
     parser.add_argument("--exchange")
-    parser.add_argument("--phase", choices=("fresh", "seed", "repair", "retained"))
-    parser.add_argument("--account-only", action="store_true")
+    parser.add_argument("--phase", choices=("fresh", "seed", "repair", "retained", "cleanup"))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--account-only", action="store_true")
+    mode.add_argument("--current-account", action="store_true")
     args = parser.parse_args()
     if args.account_only and args.operation != "run":
         parser.error("--account-only applies only to run")
+    if args.current_account and args.operation not in {"run", "cleanup"}:
+        parser.error("--current-account applies only to run/cleanup")
+    if args.operation == "standard" and args.phase == "cleanup":
+        parser.error("The standard account keeps its existing cleanup owner")
     if args.operation == "standard":
         raise SystemExit(0 if standard(args.stage, args.exchange, args.phase) else 1)
     account.require_disposable_runner()
-    result = (prepare(args) if args.operation == "prepare" else run(account_only=args.account_only)
+    result = (current(args.stage, args.exchange, args.phase) if args.operation == "current" else
+              run_current() if args.operation == "run" and args.current_account else
+              cleanup_current() if args.operation == "cleanup" and args.current_account else
+              prepare(args) if args.operation == "prepare" else run(account_only=args.account_only)
               if args.operation == "run" else globals()[args.operation]())
     raise SystemExit(0 if result else 1)

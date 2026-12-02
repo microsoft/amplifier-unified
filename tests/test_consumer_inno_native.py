@@ -227,7 +227,7 @@ def test_emulated_x64_python_cannot_qualify_an_arm_model_journey(monkeypatch):
 def test_online_lane_is_opt_in_and_only_one_step_receives_model_key():
     workflow = yaml.load((ROOT / ".github/workflows/windows-standard-account.yml").read_text(), Loader=yaml.BaseLoader)
     job = workflow["jobs"]["online-installer"]
-    assert job["if"] == "${{ github.event_name == 'workflow_dispatch' && (inputs.online_installer || inputs.account_only) }}"
+    assert job["if"] == "${{ github.event_name == 'workflow_dispatch' && (inputs.online_installer || inputs.account_only || inputs.current_account) }}"
     assert job["runs-on"] == "${{ inputs.target == 'windows-aarch64' && 'windows-11-arm' || 'windows-2025' }}"
     assert job["env"][case.account.OPT_IN] == "1"
     keys = [(index, step) for index, step in enumerate(job["steps"])
@@ -235,11 +235,12 @@ def test_online_lane_is_opt_in_and_only_one_step_receives_model_key():
     assert len(keys) == 1
     index, step = keys[0]
     assert step["if"] == "${{ !inputs.account_only }}"
-    assert step["run"].splitlines()[0] == "python -I -B tests/fixtures/consumer_inno_native.py run"
+    assert step["run"].splitlines()[0] == "python -I -B tests/fixtures/consumer_inno_native.py run ${{ inputs.current_account && '--current-account' || '' }}"
     diagnostic, cleanup, upload = job["steps"][index + 1:]
     assert diagnostic["if"] == "${{ inputs.account_only }}" and not diagnostic.get("env")
     assert diagnostic["run"].splitlines()[0] == "python -I -B tests/fixtures/consumer_inno_native.py run --account-only"
     assert cleanup["if"] == upload["if"] == "always()"
+    assert cleanup["run"].splitlines()[0] == "python -I -B tests/fixtures/consumer_inno_native.py cleanup ${{ inputs.current_account && '--current-account' || '' }}"
     assert not cleanup.get("env") and not upload.get("env")
     assert upload["with"]["path"] == "${{ runner.temp }}/standard-account-evidence/"
     assert all("continue-on-error" not in step for step in job["steps"])
@@ -278,3 +279,216 @@ def test_account_only_refuses_even_an_empty_delivered_credential_before_account_
     monkeypatch.setattr(case.account, "saved", lambda *args: pytest.fail("Account preparation was read"))
     with pytest.raises(AssertionError, match="must not receive a model credential"):
         case.run(account_only=True)
+
+
+CURRENT = {"sid": "S-1-5-21-1-2-3-500", "desktopSession": 2, "logonType": 2,
+           "elevated": True, "memberOfAdministrators": True, "integrityLevel": "0x3000", "elevationType": 1}
+
+
+@pytest.fixture
+def current_case(tmp_path, monkeypatch):
+    stage, exchange, root, home = (tmp_path / name for name in ("stage", "exchange", "Amplifier", "home"))
+    stage.mkdir(); exchange.mkdir(); home.mkdir()
+    prepared = {"target": "windows-aarch64", "version": "0.141.17", "revision": "a" * 40,
+                "stage": str(stage), "exchange": str(exchange), "python": "runner-python"}
+    private, saved, calls = {}, {"prepared.json": prepared}, []
+    @contextmanager
+    def directory(selected, *, create=False):
+        assert selected == stage
+        calls.append(("private", create))
+        def publish(name, raw):
+            assert name not in private
+            private[name] = raw
+            (stage / "current-account").mkdir(exist_ok=True)
+            (stage / "current-account" / name).write_bytes(raw)
+        def read(name, *, limit):
+            if name not in private:
+                raise FileNotFoundError(name)
+            assert limit == 64 * 1024
+            return private[name]
+        def remove(name, digest):
+            assert case.hashlib.sha256(private[name]).hexdigest() == digest
+            del private[name]
+            (stage / "current-account" / name).unlink()
+        yield SimpleNamespace(publish_private=publish, read_private=read, remove_private=remove)
+    monkeypatch.setattr(case, "current_private", directory)
+    monkeypatch.setattr(case, "current_token", lambda: dict(CURRENT))
+    monkeypatch.setattr(case.account, "installation_folder", lambda: root)
+    monkeypatch.setattr(case.account, "folders", lambda: (stage, exchange))
+    monkeypatch.setattr(case.account, "saved", saved.get)
+    monkeypatch.setattr(case.account, "save", lambda name, value: saved.__setitem__(name, value))
+    monkeypatch.setattr(case.account, "task", lambda *args: {"exists": False})
+    monkeypatch.setattr(case.sysconfig, "get_platform", lambda: "win-arm64")
+    monkeypatch.setattr(case.sys, "getwindowsversion", lambda: SimpleNamespace(build=26200, product_type=1), raising=False)
+    monkeypatch.setattr(case.Path, "home", lambda: home)
+    for name in ("AMPLIFIER_WEB_HOME", "AMPLIFIER_HOME", "CONSUMER_QUALIFICATION_OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("create_signed_in_account", "sign_in", "sign_out", "create_user", "remove_account", "remove_profile", "cleanup"):
+        monkeypatch.setattr(case.account, name, lambda *args, **kwargs: pytest.fail("Current account lifecycle was touched"))
+    return SimpleNamespace(stage=stage, exchange=exchange, root=root, home=home, prepared=prepared,
+                           private=private, saved=saved, calls=calls)
+
+
+@pytest.mark.parametrize("change", [{"desktopSession": 0}, {"logonType": 3}, {"sid": "S-1-5-18"}])
+def test_current_account_requires_native_interactive_identity(monkeypatch, change):
+    guarded = []
+    monkeypatch.setattr(case.account, "require_disposable_runner", lambda: guarded.append(True))
+    monkeypatch.setattr(case.account, "token_facts", lambda: {**CURRENT, **change})
+    with pytest.raises(AssertionError, match="interactive hosted account"):
+        case.current_token()
+    assert guarded == [True]
+
+
+@pytest.mark.parametrize("occupied", ["installation", "data", "task", "created-account", "admission", "home-override"])
+def test_current_account_refuses_existing_state_before_private_or_installer_effects(current_case, monkeypatch, occupied):
+    c = current_case
+    if occupied == "installation": c.root.mkdir()
+    elif occupied == "data": (c.home / ".amplifier").mkdir()
+    elif occupied == "task": monkeypatch.setattr(case.account, "task", lambda *args: {"exists": True})
+    elif occupied == "created-account": c.saved["ownership.json"] = {"user": "existing"}
+    elif occupied == "admission": (c.stage / "current-account").mkdir()
+    else: monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(c.home))
+    with pytest.raises(AssertionError):
+        case.current_fresh(c.prepared)
+    assert c.private == {} and c.calls == []
+
+
+@pytest.mark.parametrize("changed", ["sid", "desktopSession", "selection", "root"])
+def test_current_identity_is_exact_before_every_phase_and_cleanup(current_case, monkeypatch, changed):
+    c = current_case
+    case.current_fresh(c.prepared)
+    if changed in {"sid", "desktopSession"}:
+        monkeypatch.setattr(case, "current_token", lambda: {**CURRENT, changed: "different"})
+    else:
+        identity = json.loads(c.private["identity.json"])
+        identity[changed] = "different"
+        c.private["identity.json"] = json.dumps(identity).encode()
+    with pytest.raises(AssertionError, match="account, session or selection changed"):
+        case.current_identity(c.stage, c.prepared)
+
+
+def test_current_account_reuses_four_phases_without_account_or_rdp_effects(current_case, monkeypatch):
+    c, phases = current_case, []
+    monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "private-test-key")
+    def child(prepared, program, phase, **kwargs):
+        assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in case.os.environ
+        phases.append((phase, program))
+        assert ("connection.json" in c.private) is (phase in {"fresh", "seed"})
+        return {"ok": True, "python": "installed-python"}
+    monkeypatch.setattr(case, "current_child", child)
+    assert case.run_current()
+    assert phases == [("fresh", "runner-python"), ("seed", "installed-python"),
+                      ("repair", "runner-python"), ("retained", "installed-python")]
+    assert "connection.json" not in c.private
+    report = c.saved["inno-result.json"]
+    assert report["identity"]["token"]["elevated"] is True and "not standard-user" in report["scope"]
+    assert "private-test-key" not in json.dumps(c.saved)
+
+
+def test_refused_current_admission_does_not_remove_preexisting_private_file(current_case, monkeypatch):
+    c = current_case
+    (c.stage / "current-account").mkdir()
+    secret = c.stage / "current-account/connection.json"
+    secret.write_bytes(b"foreign")
+    monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "new-private-key")
+    assert not case.run_current()
+    assert secret.read_bytes() == b"foreign" and c.calls == []
+
+
+def test_current_cleanup_without_admission_never_touches_existing_installation(current_case):
+    c = current_case
+    c.root.mkdir()
+    assert case.cleanup_current()
+    assert c.root.is_dir() and c.calls == [] and c.saved["inno-cleanup.json"]["admitted"] is False
+
+
+def test_current_cleanup_preserves_changed_identity_and_key(current_case, monkeypatch):
+    c = current_case
+    case.current_fresh(c.prepared)
+    with case.current_private(c.stage) as private:
+        private.publish_private("connection.json", b"private-key")
+    monkeypatch.setattr(case, "current_token", lambda: {**CURRENT, "desktopSession": 9})
+    monkeypatch.setattr(case, "current_child", lambda *args, **kwargs: pytest.fail("Uninstall was attempted"))
+    assert not case.cleanup_current()
+    assert c.private["connection.json"] == b"private-key"
+
+
+def test_current_run_retains_original_failure_when_credential_cleanup_refuses(current_case, monkeypatch):
+    c = current_case
+    monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "private-test-key")
+    def child(*args, **kwargs):
+        monkeypatch.setattr(case, "current_token", lambda: {**CURRENT, "desktopSession": 9})
+        raise TimeoutError("private subprocess message")
+    monkeypatch.setattr(case, "current_child", child)
+    assert not case.run_current()
+    report = c.saved["inno-result.json"]
+    assert report["errorType"] == "TimeoutError"
+    assert report["credentialCleanup"]["errorType"] == "AssertionError"
+    assert report["privateCredentialRemoved"] is False
+    assert "connection.json" in c.private
+    assert "private subprocess message" not in json.dumps(report)
+
+
+def test_current_cleanup_uses_product_uninstall_and_retains_account(current_case, monkeypatch):
+    c, phases = current_case, []
+    case.current_fresh(c.prepared)
+    c.root.mkdir()
+    def child(prepared, program, phase, **kwargs):
+        phases.append(phase)
+        c.root.rmdir()
+        return {"ok": True, "certificateAbsent": True}
+    monkeypatch.setattr(case, "current_child", child)
+    assert case.cleanup_current()
+    assert phases == ["cleanup"]
+    assert c.saved["inno-cleanup.json"]["runnerAccountRetained"] is True
+
+
+def test_current_cleanup_rejects_adopted_data_before_uninstall(current_case, monkeypatch):
+    c = current_case
+    case.current_fresh(c.prepared)
+    monkeypatch.setattr(case, "bound_host", lambda prepared: (c.root, {"home": c.home}))
+    monkeypatch.setattr(case.account, "delete_everything", lambda *args: pytest.fail("Foreign data uninstall"))
+    with pytest.raises(AssertionError, match="adopted or foreign"):
+        case.current_uninstall(c.stage, c.prepared, None)
+
+
+def test_current_child_retains_failed_phase_without_printing_private_subprocess_output(current_case, monkeypatch):
+    c = current_case
+    case.current_fresh(c.prepared)
+    failed = {"ok": False, "finished": True, "errorType": "PermissionError", "frames": [{"line": 1}]}
+    monkeypatch.setattr(case.subprocess, "run", lambda *args, **kwargs:
+                        SimpleNamespace(returncode=1, stdout=b"private-output", stderr=b"private-error"))
+    monkeypatch.setattr(case.account, "read_json", lambda path: failed)
+    with pytest.raises(AssertionError, match="no replay") as error:
+        case.current_child(c.prepared, "installed-python", "seed", timeout=600)
+    assert c.saved["inno-seed.json"] == failed
+    assert "private-output" not in str(error.value) + json.dumps(c.saved)
+
+
+def test_current_child_timeout_retains_partial_report_and_does_not_replay(current_case, monkeypatch):
+    c, calls = current_case, []
+    case.current_fresh(c.prepared)
+    partial = {"finished": False, "steps": [{"name": "seed", "status": "FAIL", "reason": "In progress"}]}
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        raise case.subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b"private output")
+    monkeypatch.setattr(case.subprocess, "run", run)
+    monkeypatch.setattr(case.account, "read_json", lambda path: partial)
+    with pytest.raises(case.subprocess.TimeoutExpired):
+        case.current_child(c.prepared, "installed-python", "seed", timeout=600)
+    assert len(calls) == 1 and calls[0][1]["timeout"] == 660
+    assert c.saved["inno-seed.json"] == partial
+    assert "private output" not in json.dumps(c.saved)
+
+
+def test_current_private_directory_uses_canonical_token_user_boundary(tmp_path, monkeypatch):
+    calls = []
+    def directory(path, **kwargs):
+        calls.append((path, kwargs))
+        return "native-private-context"
+    def load(name, path):
+        assert path == tmp_path / "amplifier_web/windows_files.py"
+        return SimpleNamespace(directory=directory)
+    monkeypatch.setattr(case, "load", load)
+    assert case.current_private(tmp_path, create=True) == "native-private-context"
+    assert calls == [(tmp_path / "current-account", {"owned_root": tmp_path / "current-account", "create": True})]

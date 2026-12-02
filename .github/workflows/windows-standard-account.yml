@@ -34,6 +34,10 @@ on:
         description: Diagnose only the owned account and sign-in; no installer or model credential
         type: boolean
         default: false
+      current_account:
+        description: Use the existing signed-in hosted ARM account; not standard-user acceptance
+        type: boolean
+        default: false
       target:
         description: Native platform for the online installer
         type: choice
@@ -80,7 +84,7 @@ permissions:
   actions: read
 jobs:
   windows-standard-account:
-    if: ${{ !inputs.online_installer && !inputs.account_only }}
+    if: ${{ !inputs.online_installer && !inputs.account_only && !inputs.current_account }}
     name: Consumer journey as a standard user
     runs-on: windows-latest
     timeout-minutes: 115
@@ -171,8 +175,8 @@ jobs:
           uv run --no-sync pytest -q -ra -p no:cacheprovider tests/test_windows_standard_account.py tests/test_consumer_inno_native.py | tee "$RUNNER_TEMP/portable-checks.log"
           tail -n 1 "$RUNNER_TEMP/portable-checks.log" | grep -E '^[0-9]+ passed(, [0-9]+ warnings?)? in [0-9.]+s( \([0-9:]+\))?$'
   online-installer:
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.online_installer || inputs.account_only) }}
-    name: ${{ inputs.account_only && 'Owned account sign-in only' || 'Actual Inno install and repair' }} (${{ inputs.target }})
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.online_installer || inputs.account_only || inputs.current_account) }}
+    name: ${{ inputs.account_only && 'Owned account sign-in only' || inputs.current_account && 'Current hosted account install and repair' || 'Actual Inno install and repair' }} (${{ inputs.target }})
     runs-on: ${{ inputs.target == 'windows-aarch64' && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 110
     env:
@@ -218,7 +222,10 @@ jobs:
           TARGET: ${{ inputs.target }}
           EXPECTED_VERSION: ${{ inputs.expected_version }}
           EXPECTED_REVISION: ${{ inputs.expected_revision }}
+          ACCOUNT_ONLY: ${{ inputs.account_only }}
+          CURRENT_ACCOUNT: ${{ inputs.current_account }}
         run: |
+          if ($env:ACCOUNT_ONLY -eq 'true' -and $env:CURRENT_ACCOUNT -eq 'true') { throw 'Choose only one account mode.' }
           python -I -B tests/fixtures/consumer_inno_native.py prepare --target "$env:TARGET" --version "$env:EXPECTED_VERSION" --revision "$env:EXPECTED_REVISION" --original "$env:RUNNER_TEMP/inno-original"
           if ($LASTEXITCODE -ne 0) { throw 'The selected online installer preparation failed.' }
       - name: Actual fresh install, real chat, repair and same-chat response
@@ -228,7 +235,7 @@ jobs:
         env:
           CONSUMER_QUALIFICATION_OPENAI_API_KEY: ${{ secrets.CONSUMER_QUALIFICATION_OPENAI_API_KEY }}
         run: |
-          python -I -B tests/fixtures/consumer_inno_native.py run
+          python -I -B tests/fixtures/consumer_inno_native.py run ${{ inputs.current_account && '--current-account' || '' }}
           if ($LASTEXITCODE -ne 0) { throw 'An actual installer phase failed; inspect the finite original result.' }
       - name: Diagnose only the owned account and sign-in without a model credential
         if: ${{ inputs.account_only }}
@@ -242,7 +249,7 @@ jobs:
         timeout-minutes: 12
         shell: pwsh
         run: |
-          python -I -B tests/fixtures/consumer_inno_native.py cleanup
+          python -I -B tests/fixtures/consumer_inno_native.py cleanup ${{ inputs.current_account && '--current-account' || '' }}
           if ($LASTEXITCODE -ne 0) { throw 'Owned online-installer resources remain; inspect cleanup.json.' }
       - name: Retain finite results and the original small installer
         if: always()

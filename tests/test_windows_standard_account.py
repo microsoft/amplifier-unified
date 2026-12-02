@@ -2055,7 +2055,7 @@ def test_the_workflow_cannot_skip_and_always_removes_the_account():
     assert set(workflow["jobs"]) == {"windows-standard-account", "portable-checks", "online-installer"}
     job = workflow["jobs"]["windows-standard-account"]
     assert job["runs-on"] == "windows-latest"
-    assert job["if"] == "${{ !inputs.online_installer && !inputs.account_only }}"
+    assert job["if"] == "${{ !inputs.online_installer && !inputs.account_only && !inputs.current_account }}"
     assert "continue-on-error" not in job and "needs" not in job
     assert job["env"]["AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER"] == "1"
     steps = job["steps"]
