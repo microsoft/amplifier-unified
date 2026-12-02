@@ -1413,10 +1413,10 @@ def test_host_does_not_start_attached_to_a_console_without_protection(monkeypatc
     assert saved == [(spec(supervised=True), "attached, not protected, not released", "host")]
 
 
-@pytest.mark.parametrize("stop", [False, True])
+@pytest.mark.parametrize("stop", [None, "selection", "observation"])
 def test_host_publishes_starting_before_slow_selection_and_honors_stop(monkeypatch, stop):
     import io
-    from amplifier_web import windows_hidden_console, windows_task_runtime, windows_consumer_payload, host_dependencies, cli
+    from amplifier_web import windows_hidden_console, windows_task_runtime, windows_consumer_payload, consumer_updates, host_dependencies, cli
     value = spec(supervised=True)
     events = []
     state = {"stop": False}
@@ -1432,17 +1432,23 @@ def test_host_publishes_starting_before_slow_selection_and_honors_stop(monkeypat
     def select(spec):
         assert events == ["starting"], "native identity must precede the payload inventory"
         events.append("verified")
-        state["stop"] = stop
+        state["stop"] = stop == "selection"
         return sys.executable, None, None
     monkeypatch.setattr(service, "_launch_selection", select)
     monkeypatch.setattr(windows_consumer_payload, "apply_environment", lambda *a: events.append("environment"))
     monkeypatch.setattr(host_dependencies, "prepare_environment", lambda: events.append("dependencies"))
+    def observe(home):
+        assert home == value.data_dir and "serve" not in events
+        events.append("observation")
+        state["stop"] = stop == "observation"
+    monkeypatch.setattr(consumer_updates, "running_runtime", observe)
     monkeypatch.setattr(cli, "_parse", lambda: None)
     monkeypatch.setattr(cli, "_serve", lambda *a, **kw: events.append("serve"))
     monkeypatch.setattr(sys, "argv", [])
     assert service._serve_host(value) == 0
     assert events[0:2] == ["starting", "verified"] and events[-1] == "stopped"
-    assert ("serve" in events) is (not stop)
+    assert ("observation" in events) is (stop != "selection")
+    assert ("serve" in events) is (stop is None)
 
 
 @pytest.mark.parametrize("ending,recorded", [

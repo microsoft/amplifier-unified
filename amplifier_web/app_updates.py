@@ -583,10 +583,10 @@ async def installed_target():
     """Resolve the verified bootstrap and launcher that own this running host."""
     from .consumer_updates import running_runtime
     from .host.config import app_home
-    packaged = running_runtime(app_home())
+    packaged = await asyncio.to_thread(running_runtime, app_home())
     if packaged is not None:
         from .consumer_installation import installed_target as consumer_target
-        owned = consumer_target(app_home())
+        owned = await asyncio.to_thread(consumer_target, app_home())
         if Path(owned['python']) != packaged.python:
             raise ValueError('The serving payload differs from the installer launch target')
         return None, str(owned['launcher']), Path(owned['python']), {

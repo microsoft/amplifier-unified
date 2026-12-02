@@ -502,6 +502,52 @@ async def test_development_host_cannot_overwrite_global_uv_tool(tmp_path,monkeyp
     with pytest.raises(ValueError,match='not running from the active uv tool'):
         await app_updates.installed_target()
 
+
+@pytest.mark.parametrize('slow_read', ['runtime', 'launcher'])
+@pytest.mark.parametrize('changed_launcher', [False, True])
+async def test_installed_target_keeps_host_responsive_during_payload_reads(tmp_path, monkeypatch,
+                                                                         slow_read, changed_launcher):
+    import threading
+    from amplifier_web import consumer_installation, consumer_updates
+
+    entered, release = threading.Event(), threading.Event()
+    python = tmp_path / 'payload/python/python.exe'
+    calls = []
+
+    def observe(kind, value):
+        calls.append(kind)
+        if kind == slow_read:
+            entered.set()
+            assert release.wait(2), 'The host loop could not run while payload discovery was reading'
+        return value
+
+    monkeypatch.setattr(consumer_updates, 'running_runtime',
+        lambda home: observe('runtime', SimpleNamespace(python=python)))
+    monkeypatch.setattr(consumer_installation, 'installed_target',
+        lambda home: observe('launcher', {'python': tmp_path / 'other/python.exe' if changed_launcher else python,
+            'launcher': tmp_path / 'amplifier', 'bootstrap': tmp_path / 'bootstrap'}))
+    discovery = asyncio.create_task(app_updates.installed_target())
+    try:
+        async def heartbeat():
+            while not entered.is_set():
+                await asyncio.sleep(0)
+            # The same loop must remain available to health, input and Cancel.
+            assert not discovery.done()
+            release.set()
+
+        await asyncio.wait_for(heartbeat(), 1)
+        if changed_launcher:
+            with pytest.raises(ValueError, match='serving payload differs'):
+                await discovery
+        else:
+            assert await discovery == (None, str(tmp_path / 'amplifier'), python,
+                {'version': app_updates.__version__, 'installation': str(tmp_path / 'bootstrap'), 'source': None})
+        assert calls == ['runtime', 'launcher']
+    finally:
+        release.set()
+        await asyncio.gather(discovery, return_exceptions=True)
+
+
 async def prepared_activation(tmp_path,monkeypatch):
     # Historical Git receipt: exercises old staged replacements without invoking
     # the modern ordinary release downloader. New archive stages use the helper above.

@@ -347,9 +347,13 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
         if 'qualification' in installed:
             from .app_replacement import matches_running
             try:
-                if not matches_running(manager, installed):
+                # A first serving-payload observation can verify the complete
+                # installation. Keep HTTP health available during that read.
+                if not await asyncio.to_thread(matches_running, manager, installed):
                     return False
             except (AttributeError, ValueError, OSError, metadata.PackageNotFoundError):
+                return False
+            if not same_target(recovery_candidate(manager), target):
                 return False
         if selected:
             # Same app version/revision alone cannot attest an added feature.
@@ -389,30 +393,25 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
                 return False
         async with manager.service.lock:
             state = manager.service.state['updates']
-            # The isolated import check awaited another process. A changed
-            # receipt or package inventory must never inherit its success.
+            proof = installed.get('qualification') or {}
+            if successor or uncertain or (proof.get('app') or {}).get('delivery'):
+                try:
+                    # Repeat the existing final inventory check. Changed file
+                    # witnesses can make it cold again, even after the first
+                    # read; do not rely on a previously cached observation.
+                    if not await asyncio.to_thread(matches_running, manager, installed):
+                        return False
+                except (AttributeError, KeyError, TypeError, ValueError, OSError, metadata.PackageNotFoundError):
+                    return False
+            # Every awaited question has finished. Keep the final target and
+            # replacement fence uninterrupted through acknowledgment.
             if (not same_target(recovery_candidate(manager), target)
                     or replacement_pending(state) != uncertain):
                 return False
-            if successor:
-                try:
-                    if not matches_running(manager, successor):
-                        return False
-                except (AttributeError, ValueError, OSError, metadata.PackageNotFoundError):
-                    return False
-            if uncertain:
-                try:
-                    if not matches_running(manager, target):
-                        return False
-                except (AttributeError, ValueError, OSError, metadata.PackageNotFoundError):
-                    return False
             archive_result = {}
-            proof = installed.get('qualification') or {}
             if (proof.get('app') or {}).get('delivery'):
                 try:
                     if not proof.get('artifact') or artifact_context(manager) != proof['artifact']:
-                        return False
-                    if not matches_running(manager, installed):
                         return False
                     observed = _observed_artifact(manager, proof, manager._running_artifact['installation'])
                     if not observed:

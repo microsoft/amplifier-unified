@@ -74,7 +74,8 @@ async def serve():
             nonlocal observation_task
             from amplifier_web import app_updates
             offered = dict(service.state['updates']['application'])
-            async def available():
+            async def available(*, channel=None):
+                assert channel == service.state['settings']['updates']['channel']
                 calls.setdefault('checks', []).append('available')
                 return offered
             app_updates.check = available

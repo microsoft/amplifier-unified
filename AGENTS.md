@@ -192,11 +192,13 @@ No pull-request check runs these lanes, so a change can pass every check and
 break tests that only the nightly runs. The Fast check collects every test
 file: a file that pytest cannot import fails the pull request. Find the rest at
 the change. Run the tests that use what you changed, not only the tests you
-edited. When a change selects a client revision, or changes a rule that many
-tests assert, start the affected lane on the branch while review runs, and
+edited. When the affected consumers cannot be bounded, such as a broad client
+selection or a shared rule change, start the relevant lane while review runs, and
 repair or name what it adds before the next nightly. That run is manual and is
-not a merge condition. Remove the name of a browser or readiness item only
-after two hosted runs passed it. The
+not a merge condition. Investigate a newly observed failure before assigning its
+cause or naming it as debt. Remove a known failure when evidence demonstrates
+the repair on its affected path; intermittent failures need evidence that
+distinguishes the repair from a lucky pass, not a fixed count of green runs. The
 [guide](docs/validation/release-qualification.md#find-at-the-change-what-only-the-nightly-would-find)
 has the searches and the commands.
 

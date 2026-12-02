@@ -1126,7 +1126,14 @@ def _serve_host(spec):
                 # Synchronous validation settles before this checkpoint. A
                 # Stop arriving during it cannot admit a listener afterward.
                 if not runner.stop_requested():
-                    cli._serve(cli._parse(), Path(spec.data_dir), task_runner=runner)
+                    # The first serving observation verifies the payload too.
+                    # Do it under the existing preparation budget, before the
+                    # listener's shorter readiness deadline. Subsequent reads
+                    # reuse its existing file-signature-bound observation.
+                    from .consumer_updates import running_runtime
+                    running_runtime(spec.data_dir)
+                    if not runner.stop_requested():
+                        cli._serve(cli._parse(), Path(spec.data_dir), task_runner=runner)
         except BaseException:
             import traceback
             traceback.print_exc()
