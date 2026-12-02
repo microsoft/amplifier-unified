@@ -124,6 +124,16 @@ returning or raising. No manifest-sized future queue, validation cache or detach
 thread outlives this owner. The full validation after package probes remains: a
 probe that changes the payload must not produce a qualification receipt.
 
+Application update target discovery runs the existing serving-payload and
+installation reads off the host event loop. Both still validate the full required
+input and compare the serving interpreter with the installed launcher; no result
+is cached or accepted on a weaker check. Work grows with payload files and bytes.
+Native Alienware's update to 0.141.18 spent more than three minutes in this phase
+while its health connection timed out. The focused app-update regression keeps a
+host-loop heartbeat available during either slow read and still refuses a changed
+launcher. This removes that blocking call site, not the scans or their elapsed
+time; native latency improvement remains to be measured.
+
 Stopped Windows Setup repair captures the old host's exact observed bytes once
 before qualification and makes one final full inventory/hash comparison before
 publishing its recovery journal. That final comparison follows the asynchronous
