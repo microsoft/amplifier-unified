@@ -39,6 +39,11 @@ def controls(home, identity):
     raw = stable_bytes(target, missing=True)
     if raw is None:
         return {}
+    return decode_controls(raw)
+
+
+def decode_controls(raw):
+    """The same strict reader for execution and bounded lifetime inspection."""
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -173,6 +178,75 @@ def verify_runtime(home, binding):
     return binding["generation"], binding["sourceGeneration"]
 
 
+def packaged_binding(home, runtime):
+    """Bind already verified bytes to their original installed-package owner."""
+    from .consumer_updates import runtime_qualification, runtime_delivery
+    qualification, _ = runtime_qualification(home, runtime.folder)
+    runtime_delivery(runtime, qualification)
+    return {"kind": "packaged", "folder": str(runtime.folder),
+            "manifestSha256": runtime.sha256, "qualificationSha256": digest(qualification)}
+
+
+def packaged_folder(binding):
+    if (not isinstance(binding, dict)
+            or set(binding) != {"kind", "folder", "manifestSha256", "qualificationSha256"}
+            or binding["kind"] != "packaged" or not isinstance(binding["folder"], str)
+            or not Path(binding["folder"]).is_absolute()
+            or '..' in Path(binding['folder']).parts or str(Path(binding['folder'])) != binding['folder']
+            or any(not isinstance(binding[key], str) or not re.fullmatch(r"[a-f0-9]{64}", binding[key])
+                   for key in ("manifestSha256", "qualificationSha256"))):
+        raise ValueError("Unrecognized suspended package; storage retained")
+    return Path(binding["folder"])
+
+
+def verify_packaged_runtime(home, binding, *, load=None):
+    """Remount the same package without following today's channel or selector."""
+    from .consumer_runtime import load_runtime
+    folder = packaged_folder(binding)
+    # Check ownership before inspecting or executing any selected payload.
+    from .consumer_updates import runtime_qualification
+    qualification, signature = runtime_qualification(home, folder)
+    if digest(qualification) != binding["qualificationSha256"]:
+        raise ValueError("The paused execution's package qualification changed; nothing was resumed")
+    # The host reuses its existing immutable-package verification across chats.
+    # Standalone callers retain full verification; every admission still reads
+    # the original qualification, and ordinary module admission checks sources.
+    runtime = (load(folder, binding["manifestSha256"],
+                    qualification=(binding["qualificationSha256"], signature)) if load else
+               load_runtime(folder, expected_sha256=binding["manifestSha256"]))
+    if packaged_binding(home, runtime) != binding:
+        raise ValueError("The paused execution's exact package is unavailable; nothing was resumed")
+    return runtime
+
+
+def packaged_references(home):
+    """The existing control-state owner retains packages after a process exits."""
+    result = set()
+    size = 0
+    for count, target in enumerate((Path(home) / "sessions").glob("*/control-state.json"), 1):
+        if count > 128000:
+            raise ValueError("Saved runtime reference inspection reached its limit")
+        raw = stable_bytes(target)
+        size += len(raw)
+        if size > 128 * 1024 * 1024:
+            raise ValueError("Saved runtime reference inspection reached its limit")
+        saved = validate(decode_controls(raw).get(FIELD), target.parent.name)
+        if retained(saved):
+            binding = saved["runtime"]
+            if binding.get("kind") == "packaged":
+                result.add(packaged_folder(binding))
+            elif binding.get("kind") != "generation":
+                raise ValueError("Unrecognized suspended runtime; storage retained")
+    return result
+
+
+def require_package_unused(home, folder):
+    """Stable-slot replacement must keep a dormant continuation's exact address."""
+    folder = Path(folder).absolute()
+    if any(path == folder or path.is_relative_to(folder) for path in packaged_references(home)):
+        raise ValueError("Paused work still needs this installed runtime; its files were kept")
+
+
 def generation_references(home):
     """Cleanup-only read of durable owner references; PID exit cannot discard them."""
     result = set()
@@ -180,6 +254,9 @@ def generation_references(home):
         saved = read(home, target.parent.name)
         if retained(saved):
             binding = saved["runtime"]
+            if binding.get("kind") == "packaged":
+                packaged_folder(binding)
+                continue  # The existing application lifetime owner retains this payload.
             if binding.get("kind") != "generation":
                 raise ValueError("Unrecognized suspended runtime; storage retained")
             for key in ("generation", "sourceGeneration"):

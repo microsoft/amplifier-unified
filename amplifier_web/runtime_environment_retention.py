@@ -61,7 +61,8 @@ def references_unchanged(snapshot):
     return all(stat_witness(path) == stamp for path, stamp in snapshot['witnesses'])
 
 
-def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, include_effective=False):
+def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, include_effective=False,
+                       include_execution=False):
     """Inspect canonical source settings once, outside runtime admission.
 
     File witnesses detect replacement or newly created settings; only discovery
@@ -101,6 +102,8 @@ def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, inc
         file(session / 'configuration.json')
         if include_effective:
             file(session / 'effective-configuration.json')
+        if include_execution:
+            file(session / 'control-state.json')
     updates = home / 'updates'
     file(updates / 'active.json')
     releases = directories(updates / 'releases') + [updates / 'baseline-runtime']
@@ -132,7 +135,11 @@ def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, inc
         # source receipts. Bodies stay in this bounded maintenance subprocess.
         if size > 128 * 1024 * 1024:
             raise ValueError('Runtime reference inspection reached its limit')
-        text = path.read_text()
+        if include_execution and path.name == 'control-state.json':
+            from .execution_suspension import stable_bytes
+            text = stable_bytes(path).decode('utf-8')
+        else:
+            text = path.read_text()
         referenced.update(match[1] for match in pattern.finditer(text))
         if on_text:
             on_text(path, text)

@@ -281,6 +281,43 @@ async def test_saved_sources_or_live_old_process_keep_the_referenced_copy(app_ma
     assert (folder / 'payload').exists()
 
 
+async def test_dormant_packaged_continuation_keeps_copy_until_owner_completes(app_manager):
+    from amplifier_web import execution_suspension as suspension
+    manager, _, calls = app_manager
+    folder = packaged(manager)
+    record = {'version': 1, 'state': 'paused', 'epoch': 'maintenance',
+        'sessionId': 'original', 'revision': 1, 'interruptionRevision': 0,
+        'runtime': {'kind': 'packaged', 'folder': str(folder / 'payload'),
+                    'manifestSha256': 'a' * 64, 'qualificationSha256': 'b' * 64},
+        'children': [], 'frame': {},
+        'envelope': {'session_id': 'original', 'epoch': 'maintenance', 'turn': {'continuation': {}}}}
+    suspension.save(manager.home, 'original', record, lambda: None)
+    assert await applications.reclaim(manager) == {'removed': 0, 'retained': 1}
+    assert (folder / 'payload').exists() and 'application-payload' not in calls
+    suspension.save(manager.home, 'original', {**record, 'state': 'completed', 'revision': 2}, lambda: None)
+    assert (await applications.reclaim(manager))['removed'] == 1
+    assert not (folder / 'payload').exists() and (folder / 'validated.json').is_file()
+
+
+async def test_pause_saved_after_retention_snapshot_prevents_payload_detach(app_manager, monkeypatch):
+    from amplifier_web import execution_suspension as suspension
+    manager, _, calls = app_manager
+    folder = packaged(manager)
+    probe = retention._probe
+    async def paused_after_inventory(action, value, **options):
+        result = await probe(action, value, **options)
+        if action == 'application-payload':
+            suspension.save(manager.home, 'new-pause', {'version': 1, 'state': 'requested',
+                'epoch': 'maintenance', 'sessionId': 'new-pause', 'revision': 1, 'interruptionRevision': 0,
+                'runtime': {'kind': 'packaged', 'folder': str(folder / 'payload'),
+                            'manifestSha256': 'a' * 64, 'qualificationSha256': 'b' * 64},
+                'children': []}, lambda: None)
+        return result
+    monkeypatch.setattr(retention, '_probe', paused_after_inventory)
+    assert await applications.reclaim(manager) == {'removed': 0, 'retained': 1}
+    assert (folder / 'payload').exists() and 'remove' not in calls
+
+
 async def test_late_process_or_new_saved_configuration_prevents_detach(app_manager, monkeypatch):
     manager, _, _ = app_manager
     folder = packaged(manager)

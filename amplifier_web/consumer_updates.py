@@ -166,18 +166,11 @@ def _observed_runtime(folder, checksum, manifest_signature, qualification_signat
     return load_runtime(Path(folder), expected_sha256=checksum)
 
 
-def running_runtime(home=None):
-    """Read serving provenance from its generation or installer-owned baseline."""
-    folder, checksum = os.environ.get("AMPLIFIER_CONSUMER_BUNDLE"), os.environ.get("AMPLIFIER_CONSUMER_BUNDLE_SHA256")
-    if not folder and not checksum:
-        return None
-    if not folder or not checksum or os.environ.get("AMPLIFIER_RUNTIME_IMMUTABLE") != "1":
-        raise ValueError("Incomplete consumer runtime selection")
-    from .host.config import app_home
-    home = Path(home) if home is not None else app_home()
-    folder = Path(folder).resolve()
-    if Path(sys.prefix).resolve() != folder / "python":
-        raise ValueError("Consumer payload is not the serving interpreter")
+def runtime_qualification(home, folder):
+    """Read the existing owner of an exact installed payload, active or retained."""
+    folder = Path(folder).absolute()
+    if folder.resolve() != folder or folder.is_symlink():
+        raise ValueError("Consumer payload location is redirected")
     marker = folder.parent / "validated.json"
     if marker.is_file():
         validated = json.loads(marker.read_text())
@@ -194,16 +187,38 @@ def running_runtime(home=None):
                            for name in ('consumer-install.json', 'consumer-qualified.json'))
                      if os.name == 'nt' else
                      _file_signature(Path(installation['root']) / 'consumer-installation.json'))
+    return validated, signature
+
+
+def runtime_delivery(runtime, validated):
+    """Compare verified payload identity with its original installation receipt."""
     selection = validated.get('consumerBundle')
     if not isinstance(selection, dict):
         raise ValueError("Missing consumer installation qualification")
     delivery = validate_delivery(selection, version=validated['version'], target=selection.get('target'))
-    if delivery['manifestSha256'] != checksum:
+    if delivery['manifestSha256'] != runtime.sha256:
         raise ValueError("Serving consumer selection differs from its installation receipt")
-    runtime = _observed_runtime(str(folder), checksum, _file_signature(folder / 'bundle.json'), signature)
     if (runtime.manifest['source'] != validated['revision'] or runtime.manifest['version'] != validated['version']
             or runtime.manifest['target'] != delivery['target']):
         raise ValueError("Serving consumer identity differs from its installation receipt")
+    return delivery
+
+
+def running_runtime(home=None):
+    """Read serving provenance from its generation or installer-owned baseline."""
+    folder, checksum = os.environ.get("AMPLIFIER_CONSUMER_BUNDLE"), os.environ.get("AMPLIFIER_CONSUMER_BUNDLE_SHA256")
+    if not folder and not checksum:
+        return None
+    if not folder or not checksum or os.environ.get("AMPLIFIER_RUNTIME_IMMUTABLE") != "1":
+        raise ValueError("Incomplete consumer runtime selection")
+    from .host.config import app_home
+    home = Path(home) if home is not None else app_home()
+    folder = Path(folder).resolve()
+    if Path(sys.prefix).resolve() != folder / "python":
+        raise ValueError("Consumer payload is not the serving interpreter")
+    validated, signature = runtime_qualification(home, folder)
+    runtime = _observed_runtime(str(folder), checksum, _file_signature(folder / 'bundle.json'), signature)
+    runtime_delivery(runtime, validated)
     return runtime
 
 

@@ -189,6 +189,12 @@ def plan(service, home):
         return {"action": "none", "old": old,
                 "reason": "The app runs from the launcher itself. No newer app version is active, "
                           "so there is nothing to refresh."}
+    if packaged:
+        from .execution_suspension import require_package_unused
+        try:
+            require_package_unused(home, prefix.parent)
+        except ValueError as error:
+            raise Refused(str(error)) from error
     if target["bootstrap"] != old["identity"]:
         raise Refused("The active app version belongs to another launcher than the one the task starts.")
     if not _same(sys.prefix, target["prefix"]):
@@ -487,6 +493,9 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
     report = _report(selected)
     if selected["action"] == "none":
         return report
+    if selected.get('packaged'):
+        from .execution_suspension import require_package_unused
+        require_package_unused(home, Path(service.launcher).parent)
     old, facts = selected["old"], {key: report[key] for key in ("launcher", "app")}
     prefix, target, validated = Path(service.launcher), selected["target"], selected["validated"]
     pointer, wheel = home / "updates/application-active.json", selected["wheel"]
@@ -613,6 +622,10 @@ async def _refresh_payload(service, home, selected, previous, root, receipts, pr
     prefix, validated = Path(service.launcher), selected["validated"]
     delivery = validated["consumerBundle"]
     await stopped()
+    # External Setup and the ordinary refresh share this last pre-swap check.
+    # Ending a worker process does not release its saved continuation.
+    from .execution_suspension import require_package_unused
+    require_package_unused(home, prefix.parent)
     if selected.get("setup"):
         # Setup replaces the baseline, not an active generation. The existing
         # pointer owner retains the old selection for exact rollback.

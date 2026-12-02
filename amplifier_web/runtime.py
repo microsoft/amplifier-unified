@@ -590,6 +590,18 @@ class RuntimeManager:
         self.retention.settings = updated
         self.retention.wake()
 
+    def _load_consumer_runtime(self, folder, checksum, *, qualification=None):
+        """Reuse this manager's verification for one exact immutable package."""
+        from .consumer_runtime import load_runtime
+        from .consumer_updates import _file_signature
+        folder = Path(folder)
+        key = (str(folder), checksum, _file_signature(folder / 'bundle.json'), qualification)
+        cached = getattr(self, '_consumer_runtime_cache', None)
+        if cached is None or cached[0] != key:
+            cached = (key, load_runtime(folder, expected_sha256=checksum))
+            self._consumer_runtime_cache = cached
+        return cached[1]
+
     def _consumer_runtime(self, generation, *, home=None, session=None):
         """Use the release-selected payload for an unchanged offered profile.
 
@@ -607,13 +619,7 @@ class RuntimeManager:
             return None
         if not bundle or not checksum:
             raise RuntimeStartupError('The packaged runtime selection is incomplete. Repair this installation before starting a chat.')
-        key = (bundle, checksum)
-        cached = getattr(self, '_consumer_runtime_cache', None)
-        if cached is None or cached[0] != key:
-            from .consumer_runtime import load_runtime
-            cached = (key, load_runtime(Path(bundle), expected_sha256=checksum))
-            self._consumer_runtime_cache = cached
-        selected = cached[1]
+        selected = self._load_consumer_runtime(bundle, checksum)
         from .consumer_runtime import channel_selected, channel_configuration
         channel = channel_selected(selected)
         if generation and not channel:
@@ -822,29 +828,34 @@ class RuntimeManager:
                     session.get('workspace'), chat_files_identity(session))
                 if too_long:
                     raise RuntimeStartupError(too_long + ' This attempt did not send your message.')
-                from .execution_suspension import read as read_suspension, retained, verify_runtime, runtime_binding
+                from .execution_suspension import (read as read_suspension, retained, verify_runtime,
+                    runtime_binding, packaged_binding, verify_packaged_runtime)
                 runtime_id = session.get('runtimeSessionId') or session.get('nativeIdentity') or sid
                 suspended = read_suspension(home, runtime_id)
+                packaged_runtime = None
                 if retained(suspended):
                     if (suspended.get('kind') == 'child' or suspended['state'] != 'paused'
                             or suspended['interruptionRevision'] != session.get('interruptionRevision', 0)):
                         raise RuntimeStartupError('The saved execution is unconfirmed or was canceled; no work was resumed.')
-                    generation, source_generation = verify_runtime(home, suspended['runtime'])
+                    if suspended['runtime'].get('kind') == 'packaged':
+                        packaged_runtime = await asyncio.to_thread(verify_packaged_runtime, home, suspended['runtime'],
+                            load=self._load_consumer_runtime)
+                        generation = source_generation = None
+                    else:
+                        generation, source_generation = verify_runtime(home, suspended['runtime'])
                     execution_runtime = suspended['runtime']
                 else:
                     generation = active_release(home).get('current')
                     source_generation = generation
                     execution_runtime = None
-                packaged_runtime = None
                 if (not self.command and not retained(suspended)
                         and (os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
                              or os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256'))):
                     packaged_runtime = await asyncio.to_thread(
                         self._consumer_runtime, generation, home=home, session=session)
                 if packaged_runtime is not None:
-                    # New default work belongs to the selected complete app,
-                    # not the retained component environment's lease or resume
-                    # receipt. Neither pointer nor existing workers are changed.
+                    # The installed package has its own exact lifetime binding;
+                    # it never borrows the older component generation's receipt.
                     generation = source_generation = None
                 reservation = acquire(home, generation, os.getpid())
                 if not self.command and packaged_runtime is None and not retained(suspended):
@@ -869,7 +880,8 @@ class RuntimeManager:
                     raise RuntimeStartupError("Runtime preparation was stopped before worker spawn.")
                 source_reservation = acquire(home, source_generation, os.getpid())
                 if execution_runtime is None and not self.command:
-                    execution_runtime = runtime_binding(home, generation, source_generation)
+                    execution_runtime = (packaged_binding(home, packaged_runtime) if packaged_runtime is not None
+                                         else runtime_binding(home, generation, source_generation))
                 environment = {**worker_environment(), 'AMPLIFIER_WEB_HOME': str(home),
                                'AMPLIFIER_UNIFIED_RELEASE': source_generation or ''}
                 for name in ('AMPLIFIER_CONSUMER_BUNDLE', 'AMPLIFIER_CONSUMER_BUNDLE_SHA256',

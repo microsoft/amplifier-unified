@@ -281,6 +281,16 @@ def references(home, workspaces, paths):
         folded = os.path.normcase(value)
         protected.update(path for path in paths if os.path.normcase(path) in folded)
     def inspect(path, text):
+        if path.name == 'control-state.json':
+            from .execution_suspension import FIELD, decode_controls, validate, retained, packaged_folder
+            saved = validate(decode_controls(text).get(FIELD), path.parent.name)
+            if retained(saved):
+                binding = saved['runtime']
+                if binding.get('kind') == 'packaged':
+                    match(str(packaged_folder(binding)))
+                elif binding.get('kind') != 'generation':
+                    raise ValueError('Unrecognized suspended runtime; storage retained')
+            return  # Completed frames and arbitrary transcript strings retain nothing.
         try:
             value = json.loads(text)
         except ValueError:
@@ -311,7 +321,7 @@ def references(home, workspaces, paths):
     processes = process_text()
     match(processes)
     snapshot = reference_snapshot(home, workspaces, process_text=processes, on_text=inspect,
-                                  include_effective=True)
+                                  include_effective=True, include_execution=True)
     return {**snapshot, 'protected': sorted(protected)}
 
 
