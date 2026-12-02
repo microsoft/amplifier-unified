@@ -1,7 +1,9 @@
 from unittest.mock import AsyncMock
+import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +12,25 @@ from amplifier_web import consumer_online, consumer_online_setup
 from amplifier_web import consumer_setup_operations as operations
 from test_consumer_setup_operations import selected  # noqa: F401
 from test_consumer_installation import delivery  # noqa: F401
+
+
+@pytest.mark.parametrize("response,exit_code", [
+    ({"schemaVersion": 1, "ok": True, "status": "installed"}, 0),
+    ({"schemaVersion": 1, "ok": False, "status": "unknown"}, 1),
+])
+def test_backend_keeps_its_result_after_multiple_valid_phases(monkeypatch, tmp_path, response, exit_code):
+    # Both backend phases fit their own 1800-second bounds; their sum does not.
+    phase_seconds = (1500, 600)
+
+    def completed(command, **kwargs):
+        budget = kwargs.get("timeout")
+        if budget is not None and sum(phase_seconds) > budget:
+            raise subprocess.TimeoutExpired(command, budget)
+        return subprocess.CompletedProcess(command, exit_code, json.dumps(response), "")
+
+    monkeypatch.setattr(consumer_online.subprocess, "run", completed)
+    request = {"schemaVersion": 1, "action": "install"}
+    assert consumer_online._backend(tmp_path / "python", request, tmp_path / "request.json") == response
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX temporary-directory aliases")

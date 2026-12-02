@@ -40,9 +40,11 @@ def _backend(python, request, request_path):
     _write_new(request_path, request)
     # -I ignores source/Python environment injection; -B leaves sealed bytes
     # untouched. The selected runtime's site-packages supplies all dependencies.
+    # The backend owns phase deadlines and recovery. An outer deadline can kill
+    # that owner between valid phases while its installation child keeps running.
     result = subprocess.run([str(python), "-B", "-I", "-m", "amplifier_web.consumer_online_setup",
                              "--request", str(request_path)], capture_output=True, text=True,
-                            timeout=1800, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if len(result.stdout) > 128 * 1024:
         raise ValueError("The setup response is too large.")
     try:
