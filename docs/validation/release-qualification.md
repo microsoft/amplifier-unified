@@ -82,6 +82,11 @@ exact existing bytes and signing proof.
    target, selecting each qualified runtime and its input digest. Publish their
    immutable packages and recipes without advertising an incomplete transition
    to installed users. Reuse the one original common archive across all targets.
+   Choose each sequence above both the current channel selection and any recipe
+   already published for that target, including releases never promoted to a
+   channel. Publication consumes the sequence: a later app version cannot reuse
+   it for different packages. Keep the exact prior recipe in the preparation
+   receipt; a channel listing alone does not establish the next sequence.
 2. Verify public downloads, then prepare every Experimental selection with
    `scripts/promote_release_channel.py`. Commit its output to the
    `release-channels` branch in one normal fast-forward; never force a raced pointer.
