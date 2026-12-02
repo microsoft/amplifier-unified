@@ -366,18 +366,18 @@ class Worker:
         # another client's later input or another coordinator's receipts.
         canonical_inputs = (getattr(getattr(self, 'runtime', None), 'generation', None) or {}).get('input_ids')
         assigned = None if coordinator is self.session.coordinator else list(
-            assignment[0] if assignment is not None else canonical_inputs or [])
-        assigned_generation = (assignment[2] if assignment is not None else
+            assignment['inputIds'] if assignment is not None else canonical_inputs or [])
+        assigned_generation = (assignment['generationId'] if assignment is not None else
             (getattr(getattr(self, 'runtime', None), 'generation', None) or {}).get('id'))
-        assigned_stop = assignment[3] if assignment is not None else getattr(self, 'stop_revision', 0)
+        assigned_stop = assignment['stopRevision'] if assignment is not None else getattr(self, 'stop_revision', 0)
         assigned_context = None if assigned is None else copy.deepcopy(
-            assignment[1] if assignment is not None else {i: self.context_bindings[i] for i in assigned if i in self.context_bindings})
+            assignment['contextBindings'] if assignment is not None else {i: self.context_bindings[i] for i in assigned if i in self.context_bindings})
         assigned_bindings = None if assigned is None else [{'inputId': i, 'clientId': assigned_context.get(i, {}).get('clientId')} for i in assigned]
         assigned_clients = None if assigned_bindings is None else [b['clientId'] for b in assigned_bindings]
-        assigned_execution = (assignment[4] if assignment is not None and len(assignment) > 4 else
+        assigned_execution = (assignment['execution'] if assignment is not None else
             {key: (self.start_config or {}).get(key, 0) for key in
              ('interruptionRevision', 'executionRevision', 'configurationPendingRevision')})
-        assigned_task = copy.deepcopy(assignment[5] if assignment is not None and len(assignment) > 5
+        assigned_task = copy.deepcopy(assignment['task'] if assignment is not None
             else {key: (self.session.coordinator.session_state.get('task') or {}).get(key)
                   for key in ('id', 'revision', 'status')})
         assigned_runtime, assigned_gate = self.runtime, self.activation_gate
@@ -596,30 +596,41 @@ class Worker:
                     return {'allowed': False, 'effectAuthorized': False}
                 return result
             register('web.work_effect_check', effect_check)
-            def capture_child_access():
+            def capture_child_access(saved=None):
                 # Called at child invocation, before provider preparation can
                 # await a later root generation or Stop. Descendants keep the
                 # assignment they already received from their own parent.
                 if root_policy is not None:
                     root_policy.refresh()
-                if assigned is None:
+                if saved is not None:
+                    # The native continuation owner validates the saved binding
+                    # before calling this private bundled installer.
+                    assignment = saved
+                    if assignment['rootSessionId'] != self.session.coordinator.session_id:
+                        raise ValueError('Saved child assignment belongs to another root.')
+                elif assigned is None:
                     generation = getattr(self.runtime, 'generation', None) or {}
                     inputs = list(generation.get('input_ids', []))
                     context = {i: copy.deepcopy(self.context_bindings[i]) for i in inputs if i in self.context_bindings}
-                    assignment = (inputs, context, generation.get('id'), self.stop_revision,
-                        {key: generation.get(key, (self.start_config or {}).get(key, 0)) for key in
+                    assignment = {'rootSessionId': self.session.coordinator.session_id,
+                        'inputIds': inputs, 'contextBindings': context,
+                        'generationId': generation.get('id'), 'stopRevision': self.stop_revision,
+                        'execution': {key: generation.get(key, (self.start_config or {}).get(key, 0)) for key in
                          ('interruptionRevision', 'executionRevision', 'configurationPendingRevision')},
-                        {key: (self.session.coordinator.session_state.get('task') or {}).get(key)
-                         for key in ('id', 'revision', 'status')})
+                        'task': {key: (self.session.coordinator.session_state.get('task') or {}).get(key)
+                         for key in ('id', 'revision', 'status')}}
                 else:
-                    assignment = (assigned, assigned_context, assigned_generation, assigned_stop,
-                                  assigned_execution, assigned_task)
+                    assignment = {'rootSessionId': self.session.coordinator.session_id,
+                        'inputIds': assigned, 'contextBindings': assigned_context,
+                        'generationId': assigned_generation, 'stopRevision': assigned_stop,
+                        'execution': assigned_execution, 'task': assigned_task}
+                assignment = copy.deepcopy(assignment)
                 async def install_child_access(child_coordinator):
                     from amplifier_web.app_guidance import install_app_access
                     await install_app_access(child_coordinator, self.app_access_bridge(child_coordinator,
                                                                                       assignment=assignment),
                                              execution_role='native_child')
-                return install_child_access
+                return assignment, install_child_access
             register("web.app_access.install", capture_child_access)
         if assigned is None and callable(register):
             async def peer_continuation_ready():

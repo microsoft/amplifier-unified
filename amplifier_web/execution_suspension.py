@@ -107,6 +107,8 @@ def validate(value, identity):
                        for key in ('parent_session_id', 'tool_call_id'))
                 or not set(binding) <= {'parent_session_id', 'child_session_id', 'tool_call_id', 'parallel_group_id'}):
             raise ValueError('Saved child execution binding is malformed')
+        if value.get('assignment') is not None:
+            child_assignment(value['assignment'])
     elif value.get('kind', 'root') != 'root':
         raise ValueError('Unknown saved execution kind')
     if value["state"] in {"paused", "claimed"} and value.get('kind') != 'child':
@@ -117,6 +119,31 @@ def validate(value, identity):
                     or envelope['turn'].get('continuation') != value.get('frame')))):
             raise ValueError("Saved execution envelope does not match its native frame")
     child_references(value)
+    return value
+
+
+def child_assignment(value):
+    """Original app-access inputs, retained by the native child checkpoint owner.
+
+    An older record without this binding cannot borrow a later parent turn.
+    Live run, cancellation, configuration and task checks still own admission.
+    """
+    if (not isinstance(value, dict) or set(value) != {
+            'rootSessionId', 'generationId', 'inputIds', 'contextBindings', 'stopRevision', 'execution', 'task'}
+            or any(not isinstance(value.get(key), str) or not value[key]
+                   for key in ('rootSessionId', 'generationId'))
+            or not isinstance(value.get('inputIds'), list) or not value['inputIds']
+            or any(not isinstance(item, str) or not item for item in value['inputIds'])
+            or len(set(value['inputIds'])) != len(value['inputIds'])
+            or not isinstance(value.get('contextBindings'), dict)
+            or not set(value['contextBindings']) <= set(value['inputIds'])
+            or any(not isinstance(item, dict) for item in value['contextBindings'].values())
+            or type(value.get('stopRevision')) is not int or value['stopRevision'] < 0
+            or not isinstance(value.get('execution'), dict)
+            or set(value['execution']) != {'interruptionRevision', 'executionRevision', 'configurationPendingRevision'}
+            or any(type(item) is not int or item < 0 for item in value['execution'].values())
+            or not isinstance(value.get('task'), dict) or set(value['task']) != {'id', 'revision', 'status'}):
+        raise ValueError('The original child assignment is unavailable or malformed')
     return value
 
 
