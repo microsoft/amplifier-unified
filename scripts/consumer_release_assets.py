@@ -120,15 +120,17 @@ def assemble(selection: Path, dist: Path, *, version: str, revision: str):
         raise
 
 
-def verify(dist: Path, *, version: str, revision: str):
+def verify(dist: Path, *, version: str, revision: str, root: Path | None = None):
     """Recheck the handoff immediately before the canonical publisher uses it."""
     import zipfile
     path = dist / RECEIPT
     if not path.exists():
         return []
-    if path.is_symlink() or path.stat().st_size > 64 * 1024:
-        raise ValueError('Invalid complete host release receipt')
-    value = json.loads(path.read_bytes(), object_pairs_hook=_object)
+    sys.path.insert(0, str(ROOT / 'scripts'))
+    from consumer_release_handoff import load, verify_delivery
+    # This includes every target's original native proof, not just the small
+    # host selection. Use the handoff owner's existing producer-receipt bound.
+    value = load(path)
     rows = selected_rows(value, version, revision)
     wheel_sha = sha(dist / f'amplifier_unified-{version}-py3-none-any.whl')
     if value.get('applicationWheelSha256') != wheel_sha:
@@ -155,9 +157,7 @@ def verify(dist: Path, *, version: str, revision: str):
                 raise ValueError('Complete archive differs from its manifest sidecar')
         files.extend((archive, sidecar))
     if 'nativeDelivery' in value:
-        sys.path.insert(0, str(ROOT / 'scripts'))
-        from consumer_release_handoff import verify_delivery
-        files.extend(verify_delivery(dist, value, root=ROOT))
+        files.extend(verify_delivery(dist, value, root=ROOT if root is None else root))
     return files
 
 

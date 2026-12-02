@@ -59,6 +59,59 @@ def test_complete_release_handoff_keeps_original_bytes_and_existing_package_evid
         assets.assemble(selected, dist, version='1.2.3', revision='a' * 40)
 
 
+def test_five_target_native_receipt_reaches_original_asset_and_delivery_checks(tmp_path, monkeypatch):
+    from consumer_release_handoff import DELIVERY_TARGETS, MAX_JSON
+    import consumer_release_handoff as handoff
+
+    dist, archive, selected, _ = candidate(tmp_path)
+    receipt = assets.assemble(selected, dist, version='1.2.3', revision='a' * 40)
+    first = receipt['hosts'][0]
+    manifest = json.loads((dist / first['manifest']).read_bytes())
+    for target in sorted(DELIVERY_TARGETS - {first['target']}):
+        name = f'amplifier-unified-1.2.3-{target}'
+        raw = json.dumps({**manifest, 'target': target}).encode()
+        sidecar, payload = dist / (name + '.manifest.json'), dist / (name + '.zip')
+        sidecar.write_bytes(raw)
+        with zipfile.ZipFile(archive) as original, zipfile.ZipFile(payload, 'w') as zipped:
+            for item in original.infolist():
+                zipped.writestr(item, raw if item.filename == 'bundle.json' else original.read(item))
+        receipt['hosts'].append({'target': target, 'archive': payload.name, 'manifest': sidecar.name,
+                                'sha256': assets.sha(payload), 'manifestSha256': assets.sha(sidecar)})
+    # Five original runtime probes each carry a full installed-package graph.
+    # Their semantics are tested by the handoff suite; this checks the outer
+    # reader preserves them and reaches that owner after checking actual bytes.
+    receipt['nativeDelivery'] = {'schemaVersion': 1, 'kind': 'runtime-update', 'producers': [
+        {'target': target, 'graphQualification': {'record': {'probe': {'packages': [
+            {'name': f'fixture-package-{index}', 'version': '1.0.0',
+             'url': f'https://github.com/example/package-{index}', 'revision': 'b' * 40}
+            for index in range(132)]}}}}
+        for target in sorted(DELIVERY_TARGETS)]}
+    path = dist / assets.RECEIPT
+    path.write_text(json.dumps(receipt, indent=2) + '\n')
+    assert 64 * 1024 < path.stat().st_size < MAX_JSON
+    observed = []
+
+    def verify_delivery(folder, value, *, root):
+        assert folder == dist and value == receipt and root == ROOT
+        observed.append(value)
+        return []
+
+    monkeypatch.setattr(handoff, 'verify_delivery', verify_delivery)
+    files = assets.verify(dist, version='1.2.3', revision='a' * 40)
+    assert len(files) == 11 and observed == [receipt]
+    (dist / receipt['hosts'][-1]['archive']).write_bytes(b'changed original')
+    with pytest.raises(ValueError, match='bytes changed'):
+        assets.verify(dist, version='1.2.3', revision='a' * 40)
+    assert observed == [receipt]
+
+
+def test_native_receipt_still_refuses_inputs_above_canonical_handoff_bound(tmp_path):
+    from consumer_release_handoff import MAX_JSON
+    (tmp_path / assets.RECEIPT).write_bytes(b' ' * (MAX_JSON + 1))
+    with pytest.raises(ValueError, match='bounded original producer receipt'):
+        assets.verify(tmp_path, version='1.2.3', revision='a' * 40)
+
+
 def test_canonical_publisher_extends_ordinary_channel_with_verified_originals(tmp_path):
     dist, _, selected, _ = candidate(tmp_path)
     assets.assemble(selected, dist, version='1.2.3', revision='a' * 40)
@@ -74,6 +127,30 @@ def test_canonical_publisher_extends_ordinary_channel_with_verified_originals(tm
     assert len(sums.splitlines()) == 4
     for path in files:
         assert assets.sha(path) + '  ' + path.name in sums
+
+
+def test_current_publisher_reader_keeps_delivery_bound_to_original_source(tmp_path, monkeypatch):
+    import consumer_release_handoff as handoff
+    import release
+    dist, _, selected, _ = candidate(tmp_path)
+    receipt = assets.assemble(selected, dist, version='1.2.3', revision='a' * 40)
+    receipt['nativeDelivery'] = {'original-proof': True}
+    (dist / assets.RECEIPT).write_text(json.dumps(receipt))
+    source = tmp_path / 'source'; source.mkdir()
+    (source / 'pyproject.toml').write_text('[project]\nversion="1.2.3"\n')
+    release_helpers(source)
+    (source / 'scripts/consumer_release_assets.py').write_text(
+        'raise AssertionError("Old selected source must not replace current publisher tooling")\n')
+    observed = []
+
+    def verify_delivery(folder, value, *, root):
+        assert folder == dist and value == receipt
+        observed.append(root)
+        return []
+
+    monkeypatch.setattr(handoff, 'verify_delivery', verify_delivery)
+    assert len(release.complete_host_assets(source, dist, '1.2.3', 'a' * 40)) == 3
+    assert observed == [source]
 
 
 @pytest.mark.parametrize('mutation', ['source', 'wheel', 'archive', 'manifest', 'duplicate', 'collision'])
