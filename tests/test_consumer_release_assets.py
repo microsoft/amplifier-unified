@@ -59,7 +59,7 @@ def test_complete_release_handoff_keeps_original_bytes_and_existing_package_evid
         assets.assemble(selected, dist, version='1.2.3', revision='a' * 40)
 
 
-def test_five_target_native_receipt_reaches_original_asset_and_delivery_checks(tmp_path, monkeypatch):
+def test_six_target_native_receipt_reaches_original_asset_and_delivery_checks(tmp_path, monkeypatch):
     from consumer_release_handoff import DELIVERY_TARGETS, MAX_JSON
     import consumer_release_handoff as handoff
 
@@ -77,7 +77,7 @@ def test_five_target_native_receipt_reaches_original_asset_and_delivery_checks(t
                 zipped.writestr(item, raw if item.filename == 'bundle.json' else original.read(item))
         receipt['hosts'].append({'target': target, 'archive': payload.name, 'manifest': sidecar.name,
                                 'sha256': assets.sha(payload), 'manifestSha256': assets.sha(sidecar)})
-    # Five original runtime probes each carry a full installed-package graph.
+    # Six original runtime probes each carry a full installed-package graph.
     # Their semantics are tested by the handoff suite; this checks the outer
     # reader preserves them and reaches that owner after checking actual bytes.
     receipt['nativeDelivery'] = {'schemaVersion': 1, 'kind': 'runtime-update', 'producers': [
@@ -98,7 +98,12 @@ def test_five_target_native_receipt_reaches_original_asset_and_delivery_checks(t
 
     monkeypatch.setattr(handoff, 'verify_delivery', verify_delivery)
     files = assets.verify(dist, version='1.2.3', revision='a' * 40)
-    assert len(files) == 11 and observed == [receipt]
+    assert len(files) == 13 and observed == [receipt]
+    assert {path.name for path in files} == {assets.RECEIPT} | {
+        f'amplifier-unified-1.2.3-{target}.{suffix}'
+        for target in ('darwin-aarch64', 'darwin-x86_64', 'linux-aarch64', 'linux-x86_64',
+                       'windows-aarch64', 'windows-x86_64')
+        for suffix in ('zip', 'manifest.json')}
     (dist / receipt['hosts'][-1]['archive']).write_bytes(b'changed original')
     with pytest.raises(ValueError, match='bytes changed'):
         assets.verify(dist, version='1.2.3', revision='a' * 40)
