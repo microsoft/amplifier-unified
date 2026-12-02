@@ -9,7 +9,11 @@ and saved accounts are kept. You do not need to uninstall first.
 [Download the installer for your computer](INSTALL.md#downloads).
 Let running work finish, and use your usual computer account.
 
-**Availability:** the updated repair installers described below are not yet published.
+For an existing Mac, Linux or WSL installation, use the
+[current repair script](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/install.sh).
+It downloads the Recommended release and keeps your existing data and address.
+The older Mac disk images in the download table are fresh-install previews;
+use the repair script to repair an existing installation.
 
 ## Windows
 
@@ -19,19 +23,19 @@ Let running work finish, and use your usual computer account.
 
 ## Mac
 
-1. Open the downloaded disk image, then the Amplifier Setup app inside.
-2. Choose **Repair or update Amplifier** and follow the prompts.
-3. When it finishes, open Amplifier.
+Download the repair script above, open Terminal, and follow the same steps as
+Linux below. Use your usual account, without `sudo`.
 
 ## Linux and WSL
 
-In a terminal, run your downloaded installer with `--repair`:
+In a terminal, run the downloaded repair script:
 
 ```sh
-sh "/path/to/the-downloaded-file.run" --repair
+sh "/path/to/install.sh" --repair --adopt-existing
 ```
 
-Replace the path with your downloaded file. Use your usual account, without
+Replace the path with your downloaded file. Confirm that you want to keep and
+update your installation when asked. Use your usual account, without
 `sudo`. For WSL, run this inside the distribution where Amplifier is installed.
 When it finishes, open Amplifier as usual.
 
@@ -43,7 +47,9 @@ helping you. Keep your Amplifier folders in place.
 
 ## Older script installs
 
-If you used the old installation script on Mac, Linux or WSL, open a terminal and run:
+The repair script above also recognizes older script installations. Run it under
+the same account and, for WSL, inside the same distribution. You can also use
+the installed command when it still starts:
 
 ```sh
 amplifier-unified reset
