@@ -103,6 +103,68 @@ def test_native_completion_remains_with_native_owner(monkeypatch, platform):
     assert browser.finish(value) is value
 
 
+def _local_https_guide(tmp_path):
+    from amplifier_web.consumer_network import prepare_consumer_network
+    root = tmp_path / 'installed'
+    home = root / 'app'
+    home.mkdir(parents=True)
+    value = {'root': str(root), 'home': str(home), 'network': prepare_consumer_network(home)}
+    result = browser.browser_guidance(value)
+    return value, result
+
+
+def test_normal_address_change_refreshes_only_generated_guide(tmp_path):
+    from amplifier_web.consumer_network import existing_network
+    from amplifier_web.deployment import load_server_config, save_server_config
+    value, first = _local_https_guide(tmp_path)
+    home = Path(value['home'])
+    guide, certificate = Path(first['guide']), Path(first['publicCertificate'])
+    before_certificate = certificate.read_bytes()
+    before_key = (home / 'config/tls/ca.key').read_bytes()
+    config = load_server_config(home)
+    config.update(port=18465, public_origins=['https://localhost:18465'])
+    save_server_config(home, config)
+    value['network'] = existing_network(home)
+    result = browser.browser_guidance(value)
+    assert 'href="https://localhost:18465"' in guide.read_text()
+    assert 'href="https://localhost:8941"' not in guide.read_text()
+    assert certificate.read_bytes() == before_certificate
+    assert (home / 'config/tls/ca.key').read_bytes() == before_key
+    assert result['caFingerprint'] == first['caFingerprint']
+    assert result['trustChanged'] is False and result['browserVerified'] is False
+    assert guide.stat().st_mode & 0o777 == 0o600
+    after = guide.stat()
+    browser.browser_guidance(value)
+    assert guide.stat().st_ino == after.st_ino and guide.stat().st_mtime_ns == after.st_mtime_ns
+
+
+@pytest.mark.parametrize('change', ['edited', 'invalid-origin', 'fingerprint', 'certificate', 'symlink', 'hardlink', 'foreign'])
+def test_guide_refresh_preserves_unrecognized_or_unowned_files(tmp_path, monkeypatch, change):
+    value, result = _local_https_guide(tmp_path)
+    guide, certificate = Path(result['guide']), Path(result['publicCertificate'])
+    if change == 'edited':
+        guide.write_text(guide.read_text() + 'User notes')
+    elif change == 'invalid-origin':
+        guide.write_text(guide.read_text().replace('https://localhost:8941', 'https://localhost:8941/elsewhere'))
+    elif change == 'fingerprint':
+        guide.write_text(guide.read_text().replace(value['network']['caFingerprint'], 'different certificate'))
+    elif change == 'certificate':
+        certificate.write_text('Another public certificate')
+    elif change == 'symlink':
+        other = tmp_path / 'other.html'
+        guide.rename(other)
+        guide.symlink_to(other)
+    elif change == 'hardlink':
+        os.link(guide, tmp_path / 'other.html')
+    value['network']['origin'] = 'https://localhost:18465'
+    before_guide, before_certificate = guide.read_bytes(), certificate.read_bytes()
+    if change == 'foreign':
+        monkeypatch.setattr(os, 'getuid', lambda: guide.stat().st_uid + 1)
+    with pytest.raises(ValueError):
+        browser.browser_guidance(value)
+    assert guide.read_bytes() == before_guide and certificate.read_bytes() == before_certificate
+
+
 @pytest.mark.parametrize('platform', ['posix', 'nt'])
 def test_shared_bootstrap_routes_exact_selected_request_to_canonical_backend(tmp_path, monkeypatch, platform):
     """Real bootstrap request serialization + backend dispatch, fake OS effects."""
