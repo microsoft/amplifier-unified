@@ -227,16 +227,54 @@ def test_emulated_x64_python_cannot_qualify_an_arm_model_journey(monkeypatch):
 def test_online_lane_is_opt_in_and_only_one_step_receives_model_key():
     workflow = yaml.load((ROOT / ".github/workflows/windows-standard-account.yml").read_text(), Loader=yaml.BaseLoader)
     job = workflow["jobs"]["online-installer"]
-    assert job["if"] == "${{ github.event_name == 'workflow_dispatch' && inputs.online_installer }}"
+    assert job["if"] == "${{ github.event_name == 'workflow_dispatch' && (inputs.online_installer || inputs.account_only) }}"
     assert job["runs-on"] == "${{ inputs.target == 'windows-aarch64' && 'windows-11-arm' || 'windows-2025' }}"
     assert job["env"][case.account.OPT_IN] == "1"
     keys = [(index, step) for index, step in enumerate(job["steps"])
             if "CONSUMER_QUALIFICATION_OPENAI_API_KEY" in step.get("env", {})]
     assert len(keys) == 1
     index, step = keys[0]
+    assert step["if"] == "${{ !inputs.account_only }}"
     assert step["run"].splitlines()[0] == "python -I -B tests/fixtures/consumer_inno_native.py run"
-    cleanup, upload = job["steps"][index + 1:]
+    diagnostic, cleanup, upload = job["steps"][index + 1:]
+    assert diagnostic["if"] == "${{ inputs.account_only }}" and not diagnostic.get("env")
+    assert diagnostic["run"].splitlines()[0] == "python -I -B tests/fixtures/consumer_inno_native.py run --account-only"
     assert cleanup["if"] == upload["if"] == "always()"
     assert not cleanup.get("env") and not upload.get("env")
     assert upload["with"]["path"] == "${{ runner.temp }}/standard-account-evidence/"
     assert all("continue-on-error" not in step for step in job["steps"])
+
+
+@pytest.mark.parametrize("sign_in_succeeds", [True, False])
+def test_account_only_never_delivers_a_key_or_runs_an_installer_phase(tmp_path, monkeypatch, sign_in_succeeds):
+    prepared = {"target": "windows-aarch64", "version": "0.141.17", "revision": "a" * 40,
+                "stage": str(tmp_path / "stage"), "exchange": str(tmp_path / "exchange")}
+    files, signed_out = {"prepared.json": prepared}, []
+    monkeypatch.delenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(case.account, "saved", files.get)
+    monkeypatch.setattr(case.account, "save", lambda name, value: files.__setitem__(name, value))
+    monkeypatch.setattr(case.account, "sign_in_environment", lambda: {"productType": 1})
+    def create(value, report):
+        files["ownership.json"] = {"user": "owned-user"}
+        report["stage"] = "the first sign-in"
+        if not sign_in_succeeds:
+            raise RuntimeError("private discarded error")
+        return "owned-user", "private-password", "owned-sid", "owned-viewer", 7
+    monkeypatch.setattr(case.account, "create_signed_in_account", create)
+    monkeypatch.setattr(case.account, "in_session", lambda *args, **kwargs: pytest.fail("An installer/model phase started"))
+    monkeypatch.setattr(case.account, "sign_out", lambda *args: signed_out.append(args) or True)
+    assert case.run(account_only=True) is sign_in_succeeds
+    result = files["inno-result.json"]
+    assert result["scope"] == "account-sign-in-only" and result["installerQualified"] is False
+    assert result["modelScope"] == result["browserScope"] == result["installerMode"] == "not run"
+    assert result["privateCredentialRemoved"] is True and not (tmp_path / "stage").exists()
+    assert signed_out == [("owned-user", "owned-viewer" if sign_in_succeeds else None)]
+    assert not any(phase in result for phase in ("fresh", "seed", "repair", "retained"))
+    assert "private" not in json.dumps(result).replace("privateCredentialRemoved", "")
+
+
+def test_account_only_refuses_even_an_empty_delivered_credential_before_account_effects(monkeypatch):
+    monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "")
+    monkeypatch.setattr(case.account, "saved", lambda *args: pytest.fail("Account preparation was read"))
+    with pytest.raises(AssertionError, match="must not receive a model credential"):
+        case.run(account_only=True)

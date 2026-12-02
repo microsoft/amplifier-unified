@@ -30,6 +30,10 @@ on:
         description: Run the actual online Inno install and repair (owned hosted account)
         type: boolean
         default: false
+      account_only:
+        description: Diagnose only the owned account and sign-in; no installer or model credential
+        type: boolean
+        default: false
       target:
         description: Native platform for the online installer
         type: choice
@@ -76,7 +80,7 @@ permissions:
   actions: read
 jobs:
   windows-standard-account:
-    if: ${{ !inputs.online_installer }}
+    if: ${{ !inputs.online_installer && !inputs.account_only }}
     name: Consumer journey as a standard user
     runs-on: windows-latest
     timeout-minutes: 115
@@ -167,8 +171,8 @@ jobs:
           uv run --no-sync pytest -q -ra -p no:cacheprovider tests/test_windows_standard_account.py tests/test_consumer_inno_native.py | tee "$RUNNER_TEMP/portable-checks.log"
           tail -n 1 "$RUNNER_TEMP/portable-checks.log" | grep -E '^[0-9]+ passed(, [0-9]+ warnings?)? in [0-9.]+s( \([0-9:]+\))?$'
   online-installer:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.online_installer }}
-    name: Actual Inno install and repair (${{ inputs.target }})
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.online_installer || inputs.account_only) }}
+    name: ${{ inputs.account_only && 'Owned account sign-in only' || 'Actual Inno install and repair' }} (${{ inputs.target }})
     runs-on: ${{ inputs.target == 'windows-aarch64' && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 110
     env:
@@ -218,6 +222,7 @@ jobs:
           python -I -B tests/fixtures/consumer_inno_native.py prepare --target "$env:TARGET" --version "$env:EXPECTED_VERSION" --revision "$env:EXPECTED_REVISION" --original "$env:RUNNER_TEMP/inno-original"
           if ($LASTEXITCODE -ne 0) { throw 'The selected online installer preparation failed.' }
       - name: Actual fresh install, real chat, repair and same-chat response
+        if: ${{ !inputs.account_only }}
         timeout-minutes: 70
         shell: pwsh
         env:
@@ -225,6 +230,13 @@ jobs:
         run: |
           python -I -B tests/fixtures/consumer_inno_native.py run
           if ($LASTEXITCODE -ne 0) { throw 'An actual installer phase failed; inspect the finite original result.' }
+      - name: Diagnose only the owned account and sign-in without a model credential
+        if: ${{ inputs.account_only }}
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          python -I -B tests/fixtures/consumer_inno_native.py run --account-only
+          if ($LASTEXITCODE -ne 0) { throw 'The owned desktop sign-in failed; inspect sign-in.json and inno-result.json.' }
       - name: Remove the owned credential, account, tasks and desktop resources
         if: always()
         timeout-minutes: 12

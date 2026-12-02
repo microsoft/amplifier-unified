@@ -119,37 +119,46 @@ def prepare(args):
     return True
 
 
-def run():
+def run(*, account_only=False):
     # Pop before any child starts. The user receives one protected file, never
     # a key in task arguments, subprocess environment or uploaded evidence.
     key = os.environ.pop("CONSUMER_QUALIFICATION_OPENAI_API_KEY", None)
-    account.need(bool(key), "The scoped real-model credential is required")
+    if account_only:
+        account.need(key is None, "The account-only diagnostic must not receive a model credential")
+    else:
+        account.need(bool(key), "The scoped real-model credential is required")
     prepared = selected(account.saved("prepared.json"))
     report = {"schemaVersion": 1, "ok": False, "selection": prepared,
               "installerMode": "Inno /SILENT, visible progress; wizard interaction not tested",
               "browserScope": "normal browser-open acknowledgment; rendered UI not asserted",
               "modelScope": "real OpenAI API, one fresh and one retained-chat nonce"}
+    if account_only:
+        report.update(scope="account-sign-in-only", installerMode="not run", browserScope="not run",
+                      modelScope="not run", installerQualified=False)
     stage, exchange = Path(prepared["stage"]), Path(prepared["exchange"])
     secret = stage / "connection.json"
     viewer = None
     try:
+        if account_only:
+            report["signInEnvironment"] = account.sign_in_environment()
         name, password, sid, viewer, session = account.create_signed_in_account(prepared, report)
         del password
-        # Stage inherits only Administrators/System write and this user's read.
-        secret.write_text(json.dumps({"apiKey": key, "baseUrl": api.ENDPOINT, "model": api.MODEL}), encoding="utf-8")
-        del key
         report["desktopSession"] = session
-        report["platform"] = {"build": sys.getwindowsversion().build,
-                              "productType": sys.getwindowsversion().product_type}
-        for phase in ("fresh", "seed", "repair", "retained"):
-            program = prepared["python"] if phase in {"fresh", "repair"} else report["fresh"]["python"]
-            limit = 20 * 60 if phase in {"fresh", "repair"} else 10 * 60
-            value = account.in_session(sid, program, phase, stage, exchange, timeout=limit, fixture=SELF)
-            report[phase] = value
-            account.save("inno-result.json", report)
-            account.need(value.get("ok") is True, "The actual Inno " + phase + " phase failed")
-            if phase == "seed":
-                secret.unlink()
+        if not account_only:
+            # Stage inherits only Administrators/System write and this user's read.
+            secret.write_text(json.dumps({"apiKey": key, "baseUrl": api.ENDPOINT, "model": api.MODEL}), encoding="utf-8")
+            del key
+            report["platform"] = {"build": sys.getwindowsversion().build,
+                                  "productType": sys.getwindowsversion().product_type}
+            for phase in ("fresh", "seed", "repair", "retained"):
+                program = prepared["python"] if phase in {"fresh", "repair"} else report["fresh"]["python"]
+                limit = 20 * 60 if phase in {"fresh", "repair"} else 10 * 60
+                value = account.in_session(sid, program, phase, stage, exchange, timeout=limit, fixture=SELF)
+                report[phase] = value
+                account.save("inno-result.json", report)
+                account.need(value.get("ok") is True, "The actual Inno " + phase + " phase failed")
+                if phase == "seed":
+                    secret.unlink()
         report["ok"] = True
     except BaseException as error:
         report.update(failure(error))
@@ -376,8 +385,13 @@ if __name__ == "__main__":
     parser.add_argument("--stage")
     parser.add_argument("--exchange")
     parser.add_argument("--phase", choices=("fresh", "seed", "repair", "retained"))
+    parser.add_argument("--account-only", action="store_true")
     args = parser.parse_args()
+    if args.account_only and args.operation != "run":
+        parser.error("--account-only applies only to run")
     if args.operation == "standard":
         raise SystemExit(0 if standard(args.stage, args.exchange, args.phase) else 1)
     account.require_disposable_runner()
-    raise SystemExit(0 if (prepare(args) if args.operation == "prepare" else globals()[args.operation]()) else 1)
+    result = (prepare(args) if args.operation == "prepare" else run(account_only=args.account_only)
+              if args.operation == "run" else globals()[args.operation]())
+    raise SystemExit(0 if result else 1)

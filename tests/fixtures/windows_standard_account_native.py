@@ -75,8 +75,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = "https://github.com/microsoft/amplifier-unified"
 OPT_IN = "AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER"
 USERS, ADMINISTRATORS, REMOTE_DESKTOP_USERS = "S-1-5-32-545", "S-1-5-32-544", "S-1-5-32-555"
-# Remote Desktop refuses a connection to the address of this computer's own
-# screen session. Another loopback address reaches the same computer.
+# Qualified on hosted Windows Server. Client Windows may refuse same-computer
+# RDP even at another loopback address; the account-only diagnostic checks it.
 DESKTOP, DESKTOP_TARGET = "127.0.0.2", "TERMSRV/127.0.0.2"
 HELPER = "AmplifierStandardAccountCheck"
 # The comment of the account that a run creates, with that run's own number.
@@ -670,6 +670,61 @@ def session_of(name, tries=3):
     raise AssertionError("Windows did not list the desktop sessions: " + json.dumps(listing[-500:]))
 
 
+def sign_in_windows(pid):
+    """Fixed observations only: window text may contain an account or a secret."""
+    try:
+        texts = windows_of(pid)
+    except Exception:
+        return {"observedTextCount": 0, "observationFailed": True, "categories": []}
+    text = "\n".join(texts).casefold()
+    phrases = {
+        "console-session-conflict": ("another console session", "already connected to the console"),
+        "connection-unavailable": ("remote desktop can't connect to the remote computer",),
+        "credentials-rejected": ("your credentials did not work", "the logon attempt failed"),
+        "sign-in-not-authorized": ("not authorized for remote login", "not authorized for remote logon"),
+        "authentication-error": ("an authentication error has occurred",),
+        "credential-prompt": ("enter your credentials",),
+    }
+    return {"observedTextCount": len(texts), "observationFailed": False,
+            "categories": sorted(kind for kind, matches in phrases.items() if any(p in text for p in matches))}
+
+
+RDP_ENVIRONMENT = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+function ReadDword($path, $name) {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($path)
+    if ($null -eq $key) { return $null }
+    try { return $key.GetValue($name, $null) } finally { $key.Dispose() }
+}
+@{
+    denyConnections = ReadDword 'SYSTEM\CurrentControlSet\Control\Terminal Server' 'fDenyTSConnections'
+    policyDenyConnections = ReadDword 'SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' 'fDenyTSConnections'
+    enableListener = ReadDword 'SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' 'fEnableWinStation'
+    terminalService = [int](Get-Service -Name TermService).Status
+    userModeService = [int](Get-Service -Name UmRdpService).Status
+} | ConvertTo-Json -Compress
+"""
+
+
+def sign_in_environment():
+    """Read only the existing listener/service switches; never change policy."""
+    version = sys.getwindowsversion()
+    facts = {"build": version.build, "productType": version.product_type}
+    try:
+        result = powershell(RDP_ENVIRONMENT, {}, timeout=30)
+        facts["queryExitCode"] = result["exitCode"]
+        values = result.get("json") or {}
+        for name in ("denyConnections", "policyDenyConnections", "enableListener",
+                     "terminalService", "userModeService"):
+            value = values.get(name)
+            # No arbitrary registry type/value or command output enters evidence.
+            facts[name] = value if type(value) is int and 0 <= value <= 7 else None
+    except Exception:
+        facts["queryFailed"] = True
+    return facts
+
+
 def sign_in(name, password):
     """A Remote Desktop sign-in of the user to this same computer. Returns the viewer and the session number."""
     import winreg
@@ -693,16 +748,33 @@ def sign_in(name, password):
         except BaseException:
             viewer.kill()  # The cleanup step ends recorded viewers only.
             raise
-        deadline, session = time.monotonic() + 180, None
-        while time.monotonic() < deadline:
-            time.sleep(3)
-            session = session_of(name)
-            if session and session[1] == "Active":
-                return viewer, session[0]
-            if viewer.poll() is not None:
-                break
-        raise RuntimeError("The Remote Desktop sign-in did not give the user a desktop session. Session: "
-                           + json.dumps(session) + ". The viewer's windows: " + json.dumps(windows_of(viewer.pid)))
+        diagnostic = {"ok": False, "session": None, "samples": 0, "observedTextCount": 0,
+                      "observationFailed": False, "categories": []}
+        deadline = time.monotonic() + 180
+        try:
+            while time.monotonic() < deadline:
+                time.sleep(3)
+                session = session_of(name)
+                diagnostic["session"] = None
+                if session:
+                    state = session[1] if session[1] in {
+                        "Active", "Conn", "ConnQ", "Listen", "Disc", "Idle", "Down", "Init", "Reset", "Shadow"
+                    } else "unrecognized"
+                    diagnostic["session"] = {"id": session[0], "state": state}
+                if session and session[1] == "Active":
+                    diagnostic["ok"] = True
+                    return viewer, session[0]
+                observation = sign_in_windows(viewer.pid)
+                diagnostic["samples"] += 1
+                diagnostic["observedTextCount"] = max(diagnostic["observedTextCount"], observation["observedTextCount"])
+                diagnostic["observationFailed"] |= observation["observationFailed"]
+                diagnostic["categories"] = sorted(set(diagnostic["categories"]) | set(observation["categories"]))
+                if viewer.poll() is not None:
+                    break
+            raise RuntimeError("The Remote Desktop sign-in did not give the user a desktop session; inspect sign-in.json.")
+        finally:
+            diagnostic["viewerExitCode"] = viewer.poll()
+            save("sign-in.json", diagnostic)
     finally:
         forget()
 

@@ -2054,7 +2054,8 @@ def test_the_workflow_cannot_skip_and_always_removes_the_account():
     assert workflow["permissions"] == {"contents": "read", "actions": "read"}
     assert set(workflow["jobs"]) == {"windows-standard-account", "portable-checks", "online-installer"}
     job = workflow["jobs"]["windows-standard-account"]
-    assert job["runs-on"] == "windows-latest" and job["if"] == "${{ !inputs.online_installer }}"
+    assert job["runs-on"] == "windows-latest"
+    assert job["if"] == "${{ !inputs.online_installer && !inputs.account_only }}"
     assert "continue-on-error" not in job and "needs" not in job
     assert job["env"]["AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER"] == "1"
     steps = job["steps"]
@@ -2567,6 +2568,66 @@ class Viewer:
 
     def poll(self):
         return None
+
+
+def test_sign_in_diagnostic_never_retains_arbitrary_window_or_credential_text(case, monkeypatch):
+    monkeypatch.setattr(case, "windows_of", lambda pid: [
+        "Remote Desktop can't connect to the remote computer",
+        "Another console session is in progress. Private account and password: secret-example",
+    ])
+    assert case.sign_in_windows(4321) == {
+        "observedTextCount": 2, "observationFailed": False,
+        "categories": ["connection-unavailable", "console-session-conflict"],
+    }
+
+
+def test_sign_in_window_observation_failure_is_not_an_empty_success(case, monkeypatch):
+    def refused(pid):
+        raise OSError("private window content")
+    monkeypatch.setattr(case, "windows_of", refused)
+    assert case.sign_in_windows(4321) == {
+        "observedTextCount": 0, "observationFailed": True, "categories": [],
+    }
+
+
+def test_sign_in_environment_keeps_only_fixed_numeric_read_only_facts(case, monkeypatch):
+    calls = []
+    monkeypatch.setattr(case.sys, "getwindowsversion", lambda: SimpleNamespace(build=26200, product_type=1), raising=False)
+    def read(script, value, timeout):
+        calls.append((script, value, timeout))
+        return {"exitCode": 0, "json": {"denyConnections": 1, "policyDenyConnections": None,
+            "enableListener": "private text", "terminalService": 4, "userModeService": 4,
+            "unknown": "secret-example"}, "stdout": "secret-example", "stderr": "secret-example"}
+    monkeypatch.setattr(case, "powershell", read)
+    assert case.sign_in_environment() == {"build": 26200, "productType": 1, "queryExitCode": 0,
+        "denyConnections": 1, "policyDenyConnections": None, "enableListener": None,
+        "terminalService": 4, "userModeService": 4}
+    assert calls == [(case.RDP_ENVIRONMENT, {}, 30)]
+    assert all(word not in case.RDP_ENVIRONMENT for word in ("Set-", "Start-Service", "Stop-Service", "SetValue"))
+
+
+def test_failed_sign_in_retains_exit_and_fixed_refusal_before_wrapper_drops_message(case, monkeypatch):
+    viewer, files, forgotten = Viewer(), {}, []
+    viewer.poll = lambda: 1
+    monkeypatch.setitem(sys.modules, "winreg", Registry())
+    monkeypatch.setenv("COMPUTERNAME", "RUNNER")
+    monkeypatch.setattr(case, "system", lambda name: name)
+    monkeypatch.setattr(case, "remember", lambda user, secret: None)
+    monkeypatch.setattr(case, "forget", lambda: forgotten.append(True) or "absent")
+    monkeypatch.setattr(case, "saved", files.get)
+    monkeypatch.setattr(case, "save", lambda name, value: files.__setitem__(name, value))
+    monkeypatch.setattr(case, "process_record", lambda pid: {"pid": pid, "created": 10})
+    monkeypatch.setattr(case, "session_of", lambda name: None)
+    monkeypatch.setattr(case, "windows_of", lambda pid: ["Another console session is in progress", "secret-example"])
+    monkeypatch.setattr(case.subprocess, "Popen", lambda argv: viewer)
+    monkeypatch.setattr(case.time, "sleep", lambda seconds: None)
+    with pytest.raises(RuntimeError, match="inspect sign-in.json") as error:
+        case.sign_in("amp-std-000000", "secret-example")
+    assert files["sign-in.json"] == {"ok": False, "session": None, "samples": 1,
+        "observedTextCount": 2, "observationFailed": False,
+        "categories": ["console-session-conflict"], "viewerExitCode": 1}
+    assert "secret-example" not in json.dumps(files) + str(error.value)
+    assert forgotten == [True]
 
 
 @pytest.mark.parametrize("fails", ["nothing", "record", "save"])
