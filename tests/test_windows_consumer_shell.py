@@ -31,7 +31,7 @@ def model(tmp_path, monkeypatch):
     programs = tmp_path / "Programs"
     programs.mkdir()
     folder = programs / ("Amplifier Unified - " + shell.identity(root))
-    state = {"registry": None, "links": {}, "calls": [], "pins": set(), "writes": []}
+    state = {"registry": None, "links": {}, "icons": {}, "calls": [], "pins": set(), "writes": []}
     monkeypatch.setattr(windows_files, "address", Path)
     monkeypatch.setattr(shell, "programs", lambda: programs)
     monkeypatch.setattr(shell, "SETTLE_SECONDS", 0)  # One attempt; the wait has its own test.
@@ -81,10 +81,14 @@ def model(tmp_path, monkeypatch):
     monkeypatch.setattr(deployment, "write_private", write_private)
     @contextmanager
     def link():
-        def create(path, python, args, cwd):
+        def create(path, python, args, cwd, *, icon=None):
             state["links"][str(path)] = (str(python), args)
-            path.write_bytes(json.dumps({"python": str(python), "args": args, "cwd": str(cwd)}).encode())
-        yield SimpleNamespace(create=create, read=lambda path: state["links"][str(path)])
+            state["icons"][str(path)] = (str(icon), 0) if icon is not None else ("", 0)
+            path.write_bytes(json.dumps({"python": str(python), "args": args, "cwd": str(cwd),
+                                        "icon": str(icon) if icon is not None else None}).encode())
+        def read(path, *, with_icon=False):
+            return state["links"][str(path)] + (state["icons"][str(path)] if with_icon else ())
+        yield SimpleNamespace(create=create, read=read)
     monkeypatch.setattr(shell, "shell_link", link)
     def registry(root, values=None, *, remove=False):
         if remove:
@@ -601,6 +605,9 @@ def test_user_shell_entries_have_windowless_exact_root_and_normal_remove(model):
         assert target == str(root / "tools/amplifier-unified/Scripts/pythonw.exe")
         assert "amplifier_web.windows_consumer" in args and str(root) in args
         assert "powershell" not in args.lower() and "cmd.exe" not in args.lower()
+    icon = root / "tools/amplifier-unified/Lib/site-packages/amplifier_web/static/favicon.ico"
+    assert set(state["icons"].values()) == {(str(icon), 0)}
+    assert state["registry"]["DisplayIcon"] == f'"{icon}",0'
     assert state["registry"]["InstallLocation"] == str(root)
     assert "--uninstall" in state["registry"]["UninstallString"]
     sentinel = root / "saved-user-data"
@@ -614,6 +621,87 @@ def test_user_shell_entries_have_windowless_exact_root_and_normal_remove(model):
     # A completed removal can be asked again and changes nothing.
     before = list(state["calls"])
     assert shell.remove(root)["shortcutsRemoved"] and state["calls"] == before
+
+
+@pytest.mark.parametrize("packaged", [False, True])
+def test_shell_icon_uses_stable_installed_package_not_active_generation(model, monkeypatch, packaged):
+    root, programs, state = model
+    prefix = root / ("host/python" if packaged else "tools/amplifier-unified")
+    if packaged:
+        from amplifier_web import windows_consumer_payload
+        prefix.mkdir(parents=True)
+        (prefix / "pythonw.exe").write_bytes(b"MZ")
+        monkeypatch.setattr(windows_consumer_payload, "read", lambda value: {})
+    shell.install(root, "1.0.0")
+    icon = prefix / "Lib/site-packages/amplifier_web/static/favicon.ico"
+    assert set(state["icons"].values()) == {(str(icon), 0)}
+    assert state["registry"]["DisplayIcon"] == f'"{icon}",0'
+
+
+@pytest.mark.parametrize("observed_icon", [("other.ico", 0), ("", 0), (None, 1)])
+def test_shortcut_icon_readback_must_match_before_registration(model, monkeypatch, observed_icon):
+    root, programs, state = model
+    original = shell.shell_link
+
+    @contextmanager
+    def wrong_icon():
+        with original() as link:
+            def read(path, *, with_icon=False):
+                result = link.read(path, with_icon=with_icon)
+                if with_icon:
+                    name, index = observed_icon
+                    return (*result[:2], result[2] if name is None else name, index)
+                return result
+            yield SimpleNamespace(create=link.create, read=read)
+
+    monkeypatch.setattr(shell, "shell_link", wrong_icon)
+    with pytest.raises(ValueError, match="shortcut binding differs"):
+        shell.install(root, "1.0.0")
+    assert state["registry"] is None and not state["calls"]
+    row = json.loads((root / shell.FILE).read_text())
+    assert row["status"] == "preparing" and row["links"] == {}
+
+
+def test_iconless_saved_entries_still_update_version_and_uninstall(versioned):
+    v = versioned
+    row = json.loads((v.root / shell.FILE).read_text())
+    row["registry"].pop("DisplayIcon")
+    v.state["registry"].pop("DisplayIcon")
+    # Reproduce original saved iconless shortcut bytes and their exact hashes.
+    for path in v.shortcuts:
+        link = json.loads(path.read_text())
+        link.pop("icon")
+        path.write_text(json.dumps(link))
+        row["links"][path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        v.state["icons"][str(path)] = ("", 0)
+    (v.root / shell.FILE).write_text(json.dumps(row))
+    shortcuts = {path: path.read_bytes() for path in v.shortcuts}
+    assert shell.set_version(v.root, "2.0.0", home=v.home)["changed"]
+    assert v.state["registry"] == {**row["registry"], "DisplayVersion": "2.0.0"}
+    assert {path: path.read_bytes() for path in shortcuts} == shortcuts
+    assert shell.remove(v.root)["installedAppEntryRemoved"]
+
+
+@pytest.mark.parametrize("change", ["shortcut-icon", "registry-icon", "receipt-icon"])
+def test_changed_icon_never_authorizes_removal(versioned, change):
+    v = versioned
+    path = next(iter(v.shortcuts))
+    if change == "shortcut-icon":
+        link = json.loads(path.read_text())
+        link["icon"] = "other.ico"
+        path.write_text(json.dumps(link))
+        v.state["icons"][str(path)] = ("other.ico", 0)
+    elif change == "registry-icon":
+        v.state["registry"]["DisplayIcon"] = '"other.ico",0'
+    else:
+        row = json.loads((v.root / shell.FILE).read_text())
+        row["registry"]["DisplayIcon"] = '"other.ico",0'
+        (v.root / shell.FILE).write_text(json.dumps(row))
+    before = path.read_bytes(), (v.root / shell.FILE).read_bytes(), dict(v.state["registry"])
+    with pytest.raises(ValueError):
+        shell.remove(v.root)
+    assert not v.state["calls"]
+    assert (path.read_bytes(), (v.root / shell.FILE).read_bytes(), v.state["registry"]) == before
 
 
 def test_entries_can_be_installed_again_after_uninstall(uninstaller):
@@ -1525,6 +1613,9 @@ def _install_native_entries(root):
     python, _ = shell.entries(root)
     python.parent.mkdir(parents=True)
     python.write_bytes(b"MZ")  # A shortcut target must exist. Nothing starts it.
+    icon = shell._icon(root, python)
+    icon.parent.mkdir(parents=True)
+    icon.write_bytes((Path(shell.__file__).parent / "static/favicon.ico").read_bytes())
     shell.install(root, "1.0.0")
     # A real installation has this folder before its app first runs.
     with windows_files.directory(root / "app" / "config" / "services", owned_root=root, create=True):
@@ -1666,7 +1757,8 @@ def test_native_uninstall_order_failure_and_second_uninstall(monkeypatch):
         python, links = shell.entries(root)
         for name, args in links.items():
             with shell.shell_link() as link:
-                assert link.read(folder / name) == (str(python), args)
+                assert link.read(folder / name, with_icon=True) == (
+                    str(python), args, str(shell._icon(root, python)), 0)
         assert shell.registry(root) == registration
         with windows_files.directory(root, owned_root=root) as owned:
             assert json.loads(owned.read_private(shell.FILE, limit=65536))["status"] == "installed"
@@ -1874,7 +1966,7 @@ def test_native_held_shortcut_that_changes_during_the_wait_refuses_when_the_hold
         release()
 
 
-@pytest.mark.parametrize("change", ["bytes", "target"])
+@pytest.mark.parametrize("change", ["bytes", "target", "icon"])
 def test_native_changed_shortcut_still_refuses_at_once(native_uninstall, change):
     """A shortcut that differs from setup's record is not a held shortcut: no wait, and nothing is removed."""
     native, consumer = native_uninstall, native_uninstall.consumer
@@ -1886,7 +1978,8 @@ def test_native_changed_shortcut_still_refuses_at_once(native_uninstall, change)
         other = python.with_name("other.exe")
         other.write_bytes(b"MZ")  # A shortcut target must exist. Nothing starts it.
         with shell.shell_link() as link:
-            link.create(path, other, links[path.name], native.root / "workspace")
+            link.create(path, python if change == "icon" else other, links[path.name],
+                        native.root / "workspace", icon=other if change == "icon" else None)
     with pytest.raises(consumer.Unfinished) as stopped:
         native.run()
     assert stopped.value.step == "entries-check" and type(stopped.value.error) is ValueError, stopped.value.error
@@ -1933,7 +2026,8 @@ def test_native_entries_are_added_again_beside_a_file_that_the_person_put_into_t
     python, links = shell.entries(root)
     for name, args in links.items():
         with shell.shell_link() as link:
-            assert link.read(folder / name) == (str(python), args)
+            assert link.read(folder / name, with_icon=True) == (
+                str(python), args, str(shell._icon(root, python)), 0)
     after = _native_entries(folder)
     # The workflow reads this line from its start to the end of "unchanged".
     seen = {"shortcuts": result["shortcuts"], "appsEntry": shell.registry(root) == native.registration,

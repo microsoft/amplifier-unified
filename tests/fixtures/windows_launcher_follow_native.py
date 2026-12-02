@@ -722,6 +722,7 @@ def run(case="follow"):
             entries = launcher_command("--integrate")
             assert entries["exitCode"] == 0 and shell.listed(root), entries
             assert apps_list() == old["version"]
+            original_registration = shell.registry(root)
             # Task Scheduler takes the helper task's definition, and the product reads
             # it back as its own. Checked here first: every later check needs it.
             probe = uuid.uuid4().hex
@@ -892,7 +893,7 @@ def run(case="follow"):
             assert json.loads((root / shell.FILE).read_text())["registry"]["DisplayVersion"] == new["version"]
             assert shell.listed(root)
             # Only the version changed: every other value of the key is as setup wrote it.
-            assert shell.registry(root) == shell._typed_registry(shell.registration_values(root, new["version"]))
+            assert shell.registry(root) == {**original_registration, "DisplayVersion": (new["version"], 1)}
             written = wait("the app has saved what it did with the Apps list",
                            lambda: follow_state().get("appsList"), 120)
             assert written == {"settled": None, "result": {

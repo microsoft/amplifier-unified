@@ -68,12 +68,20 @@ def entries(root):
     args = subprocess.list2cmdline([*flags, "-m", "amplifier_web.windows_consumer", "--root", str(root)])
     return python, {name: args + suffix for name, suffix in LINKS.items()}
 
+def _icon(root, python):
+    # Use the stable launcher's shipped asset, never the active app generation:
+    # application retention can remove an older generation after an update.
+    prefix = python.parent if python.parent == Path(root) / "host/python" else python.parent.parent
+    return prefix / "Lib/site-packages/amplifier_web/static/favicon.ico"
+
+
 def registration_values(root, version):
     if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("The consumer app version is invalid.")
     python, _ = entries(root)
     return {"DisplayName": "Amplifier Unified (unsigned preview)", "DisplayVersion": version,
-            "InstallLocation": str(root), "UninstallString": subprocess.list2cmdline(
+            "InstallLocation": str(root), "DisplayIcon": f'"{_icon(root, python)}",0',
+            "UninstallString": subprocess.list2cmdline(
                 [str(python), *(["-B"] if python.parent == Path(root) / "host/python" else []), "-I", "-m", "amplifier_web.windows_consumer", "--root", str(root), "--uninstall"]),
             "NoModify": 1, "NoRepair": 1}
 
@@ -106,14 +114,16 @@ def shell_link():
         if call(pointer, 0, C.c_long, [C.POINTER(GUID), C.POINTER(C.c_void_p)], C.byref(ipersist), C.byref(persist)) != 0:
             raise OSError("The Windows shortcut persistence owner is unavailable.")
         class Link:
-            def create(self, path, python, args, cwd):
+            def create(self, path, python, args, cwd, *, icon=None):
                 for slot, text in ((20, str(python)), (11, args), (9, str(cwd)),
                                    (7, "Amplifier Unified - your Windows account")):
                     if call(pointer, slot, C.c_long, [W.LPCWSTR], text) != 0:
                         raise OSError("The Windows shortcut binding could not be set.")
+                if icon is not None and call(pointer, 17, C.c_long, [W.LPCWSTR, C.c_int], str(icon), 0) != 0:
+                    raise OSError("The Windows shortcut icon could not be set.")
                 if call(persist, 6, C.c_long, [W.LPCWSTR, W.BOOL], str(path), True) != 0:
                     raise OSError("The Windows shortcut could not be saved.")
-            def read(self, path):
+            def read(self, path, *, with_icon=False):
                 if call(persist, 5, C.c_long, [W.LPCWSTR, W.DWORD], str(path), 0) != 0:
                     raise OSError("The Windows shortcut could not be read.")
                 target, args = C.create_unicode_buffer(32768), C.create_unicode_buffer(32768)
@@ -121,6 +131,12 @@ def shell_link():
                     raise OSError("The Windows shortcut target could not be verified.")
                 if call(pointer, 10, C.c_long, [W.LPWSTR, C.c_int], args, len(args)) != 0:
                     raise OSError("The Windows shortcut arguments could not be verified.")
+                if with_icon:
+                    icon, index = C.create_unicode_buffer(32768), C.c_int()
+                    if call(pointer, 16, C.c_long, [W.LPWSTR, C.c_int, C.POINTER(C.c_int)],
+                            icon, len(icon), C.byref(index)) != 0:
+                        raise OSError("The Windows shortcut icon could not be verified.")
+                    return target.value, args.value, icon.value, index.value
                 return target.value, args.value
         yield Link()
     finally:
@@ -273,6 +289,11 @@ def _entry_record(root):
             or set(row["links"]) != set(links) or not isinstance(row["registry"], dict)):
         raise ValueError("The Windows app entry receipt is incomplete; inspect before removal.")
     expected = registration_values(root, row["registry"].get("DisplayVersion"))
+    # Earlier schema-1 receipts have exactly the same values without an icon.
+    # Keep their exact shape for version updates/removal; never rewrite entries
+    # to add branding, and never accept a different icon in a newer receipt.
+    if "DisplayIcon" not in row["registry"]:
+        expected.pop("DisplayIcon")
     if (row["registry"] != expected
             or any(type(row["registry"][name]) is not type(value) for name, value in expected.items())):
         raise ValueError("The Windows app entry receipt is incomplete; inspect before removal.")
@@ -506,8 +527,9 @@ def install(root, version):
             # installation's shortcut.
             owned.publish_private(name, b"")
             with shell_link() as link:
-                link.create(path, python, args, locations.paths(root)["workspace"])
-                if link.read(path) != (str(python), args):
+                icon = _icon(root, python)
+                link.create(path, python, args, locations.paths(root)["workspace"], icon=icon)
+                if link.read(path, with_icon=True) != (str(python), args, str(icon), 0):
                     raise ValueError("The actual shortcut binding differs from its intended entry.")
             row["links"][name] = hashlib.sha256(owned.read_private(name, limit=65536)).hexdigest()
             write_private(manifest, json.dumps(row), owned_root=root)
