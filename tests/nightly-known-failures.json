@@ -2,7 +2,6 @@
   "schemaVersion": 1,
   "readiness": {
     "fails": {
-      "composer-options": "Written for the model picker before 0.136.0: it reads setup.providerCatalogs and expects \"Refresh this connection\" in the chat picker. With those steps updated it still fails at 320 px touch width in an existing chat, where the computer picker of 0.137.0 leaves the model control under \"Dictate message\" (layout fault in the web client).",
       "message-outbox": "Owned by the selected web client. Waits for a button named \"Send message\"; while a response is active the button is \"Send now\" since 0.136.0."
     },
     "unstable": {
