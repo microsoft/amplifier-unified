@@ -9,6 +9,7 @@ import zipfile
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from scripts import package_consumer_bootstrap as shared
 from scripts import package_consumer_inno as inno
@@ -171,6 +172,21 @@ def test_native_inno_job_reuses_exact_bootstrap_and_native_artifacts(tmp_path, m
     assert 'INNO_NATIVE_INPUTS: ${{ inputs.native_inputs }}' in workflow
     assert "@('--native-inputs', $env:INNO_NATIVE_INPUTS)" in workflow
     assert "inputs.native_inputs != ''" in workflow
+
+
+def test_native_inno_workflow_limits_cross_repository_token_to_explicit_manual_composition():
+    workflow = yaml.load((shared.ROOT / '.github/workflows/windows-private-shell.yml').read_text(),
+                         Loader=yaml.BaseLoader)
+    job = workflow['jobs']['online-bootstrap']
+    assert job['permissions'] == {'contents': 'read', 'actions': 'read'}
+    steps = [step for step in job['steps'] if 'GH_TOKEN' in step.get('env', {})]
+    assert len(steps) == 1
+    assert steps[0]['env']['GH_TOKEN'] == (
+        "${{ github.event_name == 'workflow_dispatch' && inputs.native_inputs != '' "
+        "&& secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}")
+    assert 'GH_TOKEN' not in job.get('env', {}) and 'GH_TOKEN' not in workflow.get('env', {})
+    assert steps[0]['env']['INNO_NATIVE_INPUTS'] == '${{ inputs.native_inputs }}'
+    assert '${{ inputs.native_inputs }}' not in steps[0]['run']
 
 
 @pytest.mark.parametrize('changed', ['artifact-run', 'artifact-source', 'expired', 'bootstrap-source', 'client-source', 'archive-path'])

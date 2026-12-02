@@ -123,6 +123,9 @@ the existing Inno composer. It compiles only the selected target, retains its
 original installer and receipts, and rebuilds neither the bootstrap nor client.
 The ordinary empty-input check still compiles both shell sources. Neither mode
 executes Setup or establishes installed acceptance.
+Only an explicit manual run with `native_inputs` uses the existing
+`CONSUMER_ARTIFACTS_READ_TOKEN` for cross-repository artifacts, falling back to
+`github.token`. Ordinary pull-request compilation receives only `github.token`.
 
 During transition, keep the full-form bridge that older launchers understand.
 Advertise the new application only when every declared target has its verified

@@ -64,7 +64,7 @@ jobs:
       - name: Compile Inno sources or the selected combined native installer without running Setup
         shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.event_name == 'workflow_dispatch' && inputs.native_inputs != '' && secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
           INNO_NATIVE_INPUTS: ${{ inputs.native_inputs }}
         run: |
           $ErrorActionPreference = 'Stop'
