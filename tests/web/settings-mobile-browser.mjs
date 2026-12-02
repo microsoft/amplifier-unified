@@ -1,4 +1,4 @@
-import {openChatAdvancedPage} from './browser-chat-pages.mjs';
+import {openChatAdvancedPage,showFixtureConversation} from './browser-chat-pages.mjs';
 import {openSettingsDialog,openSettingsPage,openPhoneNotificationSettings} from '../../.build/web-client/tests/browser-settings.mjs';
 import {settingsToolObservations} from './settings-tool-observations.mjs';
 import {settingsSections} from '../../.build/web-client/src/settings-navigation.js';
@@ -48,6 +48,12 @@ try{
 
  // Touch drag has a lifted preview and insertion line; Back retains the unfinished order.
  await providers.getByRole('button',{name:'Preference order',exact:true}).click();await route('providers/order');
+ const delayedOrder=async request=>{
+  const body=request.request().postDataJSON();
+  if(body?.action==='view.update'&&body.args?.patch?.providerEditor)await new Promise(resolve=>setTimeout(resolve,250));
+  await request.continue();
+ };
+ await page.route('**/api/actions',delayedOrder);
  const order=providers.locator('.a-order-editor'),ids=()=>order.locator('[data-order-id]').evaluateAll(rows=>rows.map(row=>row.dataset.orderId));
  const cdp=await page.context().newCDPSession(page),from=await order.getByRole('button',{name:'Reorder two',exact:true}).boundingBox(),to=await order.locator('[data-order-id=one]').boundingBox();
  const touch=async(type,x,y)=>cdp.send('Input.dispatchTouchEvent',{type,touchPoints:type==='touchEnd'?[]:[{x,y,id:1}]});
@@ -56,7 +62,18 @@ try{
  await expect(page.locator('.a-order-floating')).toBeVisible();await expect(order.locator('.a-order-insertion')).toBeVisible();
  const preview=await ids();assert.deepEqual(preview,['three','one','two']);await touch('touchEnd');await expect.poll(ids).toEqual(preview);
  await back();await providers.getByRole('button',{name:'Preference order',exact:true}).click();await route('providers/order');await expect.poll(ids).toEqual(preview);
+ await settled();await expect.poll(ids).toEqual(preview);
+ await page.evaluate(()=>history.back());await route('providers');await page.evaluate(()=>history.forward());await route('providers/order');
+ await settled();await expect.poll(ids).toEqual(preview);
  await footer.getByRole('button',{name:'Cancel',exact:true}).click();await route('providers');assert.deepEqual((await state()).setup.providers.map(p=>p.id),['two','three','one']);
+ // Save after the same delayed Back/reopen path commits the retained draft.
+ await providers.getByRole('button',{name:'Preference order',exact:true}).click();await route('providers/order');
+ await page.getByLabel('Position of two',{exact:true}).selectOption({value:'2'});
+ await back();await providers.getByRole('button',{name:'Preference order',exact:true}).click();await route('providers/order');
+ await settled();await expect.poll(ids).toEqual(preview);
+ await footer.getByRole('button',{name:'Save order',exact:true}).click();await route('providers');
+ await expect.poll(async()=>(await state()).setup.providers.map(p=>p.id)).toEqual(preview);
+ await page.unroute('**/api/actions',delayedOrder);
  await openSettingsPage(page,'routing');await route('routing');await page.locator('[data-collection-id=general]>button').click();await route('routing/role/general');await page.locator('.a-routing-candidates [data-collection-id="0"]>button').click();await route('routing/choice/general');
  await page.getByLabel('general model 1',{exact:true}).fill('mobile-routing-*');await page.screenshot({path:join(evidence,'settings-mobile-choice.png')});await back();await route('routing/role/general');await back();await route('routing');
  await footer.getByRole('button',{name:'Save active profile',exact:true}).click();await expect(page.getByText('Routing profile saved and selected.',{exact:true})).toBeVisible();assert.equal((await state()).setup.matrix.roles.general.candidates[0].model,'mobile-routing-*');
@@ -142,6 +159,17 @@ try{
  // Details are passive; explicitly inspect the conversation before editing loaded modules.
  await page.getByRole('dialog',{name:'Model & tools',exact:true}).getByRole('button',{name:'Load configuration',exact:true}).click();
  await expect(page.getByRole('searchbox',{name:'Filter loaded modules',exact:true})).toBeVisible();await expect(page.getByRole('checkbox',{name:'Enable context-simple',exact:true})).toBeChecked();await expect(page.getByRole('checkbox',{name:'Enable context-simple',exact:true})).toBeDisabled();await page.screenshot({path:join(evidence,'settings-mobile-modules.png')});
+ await page.getByRole('dialog',{name:'Model & tools',exact:true}).getByRole('button',{name:'Close panel',exact:true}).click();
+ // The queued navigation patch must retain the current Canvas presentation.
+ const beforeCanvasView=(await state()).view,beforeCanvas=Object.fromEntries(['workSurface','navPinned','navExpanded','canvasFocused'].map(key=>[key,beforeCanvasView[key]]));
+ await showFixtureConversation(page,{navPinned:beforeCanvas.navPinned});
+ assert.equal((await page.evaluate(()=>window.amplifier.dispatch('view.update',{patch:{canvasFocused:true,navExpanded:false}}))).accepted,true);
+ assert.equal((await page.evaluate(()=>window.amplifier.dispatch('canvas.show',{kind:'settings'}))).accepted,true);
+ await expect(root).toBeVisible();await openSettingsPage(page,'providers');await route('providers');await settled();
+ assert.equal((await state()).view.panel,null);assert.equal((await state()).view.settingsCanvas,true);
+ await back();await route('advanced');await settled();assert.equal((await state()).view.panel,null);
+ await page.getByRole('button',{name:'Close settings',exact:true}).click();await expect(root).toHaveCount(0);
+ assert.equal((await page.evaluate(patch=>window.amplifier.dispatch('view.update',{patch}),beforeCanvas)).accepted,true);
  assert.deepEqual(errors,[]);console.log('Mobile Settings: index, browser Back/Forward, private drafts, nested routing, footer actions, ordering, catalog selection and all destinations at 5 widths passed.');
 }catch(error){if(reloadObservation)try{await reloadObservation.save(error)}catch{console.error('[settings-reload:evidence-write-failed]')}if(page)await page.screenshot({path:join(evidence,'settings-mobile-failure.png')});throw error;}
 // Wait until the fixture has ended. A failed step ends Node as soon as this block
