@@ -1068,6 +1068,8 @@ async def refresh(manager):
                 evidence['configurationChanged'] = True
             return False
         except (OSError, ValueError, TypeError, KeyError):
+            if evidence.get('setupRecord'):
+                evidence.clear()  # Unreadable current settings prove no completed desired check.
             return False  # Missing/stale selection proof never offers a retry.
     retry_available = await asyncio.to_thread(retry_action)
     waiting = await asyncio.to_thread(read_connection, manager)

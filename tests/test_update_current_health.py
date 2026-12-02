@@ -2348,3 +2348,18 @@ async def test_deliberate_check_retires_only_stopped_owner_with_automatic_checks
     assert bool(health.pending_preparation(m.diagnostics.state)) is not successor
     assert state['phase'] == 'checked'
     assert calls == {'validate': 0}  # Check never implies Install.
+
+
+@pytest.mark.parametrize('failure', [OSError('unreadable'), ValueError('malformed')])
+async def test_unreadable_current_selection_cannot_reuse_a_setup_health_check(setup_record, monkeypatch, failure):
+    from amplifier_web import update_sequence
+    state = {'phase': 'checked', 'sequence': {'stage': 'complete'}, 'lastCheck': 10,
+             'application': {'status': 'current'}, 'items': []}
+    manager = SimpleNamespace(home=setup_record.home, directory=setup_record.home / 'updates',
+        diagnostics=SimpleNamespace(state={}), service=SimpleNamespace(state={'updates': state}), inventory=[])
+    def unreadable(*args):
+        raise failure
+    monkeypatch.setattr(update_sequence, 'verify_app_selection', unreadable)
+    await health.refresh(manager)
+    assert manager._active_update_evidence == {}
+    assert health.projection(manager)['status'] == 'unverified'
