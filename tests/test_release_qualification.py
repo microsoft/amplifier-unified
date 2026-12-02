@@ -249,6 +249,32 @@ def test_workflow_consolidates_checks_without_sharing_publication_credentials():
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='The isolated publisher runs on Ubuntu')
+def test_copied_publisher_tools_include_the_canonical_native_asset_reader(tmp_path):
+    workflow = yaml.load((ROOT / '.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)
+    step = next(step for step in workflow['jobs']['prepare']['steps'] if step.get('id') == 'release')
+    # Run the actual tool-copy commands, without release planning or any network.
+    commands = '\n'.join(line for line in step['run'].splitlines()
+                         if line.startswith(('mkdir ', 'cp ')))
+    runner = tmp_path / 'runner temp'
+    subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', commands], cwd=ROOT,
+                   env={**os.environ, 'RUNNER_TEMP': str(runner)}, check=True)
+    dist = tmp_path / 'dist'
+    dist.mkdir()
+    result = subprocess.run([sys.executable, '-I', '-S', '-c', '''
+import importlib.util
+from pathlib import Path
+import sys
+tools, root, dist = map(Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location('copied_publisher', tools / 'release.py')
+publisher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(publisher)
+assert publisher.complete_host_assets(root, dist, publisher.version_at(root), 'a' * 40) == []
+''', str(runner / 'release-tools'), str(ROOT), str(dist)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='The isolated publisher runs on Ubuntu')
 @pytest.mark.parametrize('condition', [
     'complete', 'missing-distributions', 'missing-host', 'existing-dist', 'existing-host',
     'symlink-dist', 'symlink-host',
