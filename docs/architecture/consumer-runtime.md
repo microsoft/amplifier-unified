@@ -273,8 +273,11 @@ second native installation test.
 ### Publish platforms independently
 
 The platform-aware updater selects the newest ready delivery for the installation's
-own target. Windows and Linux can therefore advance while a Mac build or signing
-run is still pending. Each platform keeps its existing qualification requirements;
+own target. The independent upload mechanism does not define release scope: an
+application release covers every declared target at the same app version and source,
+as specified by the [channel policy](../design/release-channels.md#publish-once-promote-the-selection).
+Packages can build and upload in parallel; the channel selections advance together
+after qualification. Each platform keeps its existing qualification requirements;
 publication order does not change installation, idle admission, rollback or data
 ownership.
 
@@ -293,9 +296,9 @@ release source records the decision for older updaters in
 
 After that bridge is public, a later source may enable
 `tool.amplifier.release.independent_platforms = true`. Its `native_targets` declare
-the supported delivery targets; they no longer require every platform to be ready
-at the same time. Later releases may add targets beyond the bridge's original
-set. The bridge keeps its own nonempty supported target set, immutable source and
+the supported delivery targets. This separates uploads; it does not make targets
+optional for an application release. Later releases may add targets beyond the
+bridge's original set. The bridge keeps its own nonempty supported target set, immutable source and
 original assets; new targets use their independently qualified delivery records
 and advertisements without rewriting that bridge or requiring a new complete one.
 Publish the original application wheel and source archive once,

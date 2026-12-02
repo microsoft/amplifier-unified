@@ -146,6 +146,13 @@ authored What's new entry and a high-impact-notice assessment based on the combi
 unpublished changes. Prefer including version, notes and assets in the change PR;
 a separate release PR is for batching, not a required extra step.
 
+Every application release covers all declared native targets with the same app
+version and source. Reuse compatible runtime packages; do not rebuild them just
+to match the app version. Compose and qualify every target, then promote their
+channel selections together. A pending or failed target keeps the delivery open;
+do not silently finish a platform-only app release. See the
+[release guide](docs/validation/release-qualification.md#online-installers-and-release-channels).
+
 Use `scripts/release.py prepare --version X.Y.Z --notes-file /path/to/entry.json
 --build` and the locked dependency dry-run in an owned, prepared isolated
 environment. Reuse matching dependencies and the supported source-staging/build
@@ -165,7 +172,8 @@ saved result before retrying.
 Broad Python, readiness, browser and integration coverage belongs to the single
 nightly/manual owner, not a per-release campaign or model monitor. Preserve failures
 and skips; a smoke pass cannot close a broad failure. Routine release completion is
-published and smoke-verified. Live adoption is a separate assigned operation; keep
+published, smoke-verified and delivered across the declared platform set above.
+Live adoption is a separate assigned operation; keep
 the overall task open when adoption is part of the request.
 
 The readiness, browser and full Python lanes give every item its own result and

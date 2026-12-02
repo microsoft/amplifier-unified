@@ -374,6 +374,10 @@ def test_broad_checks_are_nightly_or_explicit_and_keep_distinct_package_boundari
     assert post['on']['workflow_run'] == {'workflows': ['Publish application release'], 'types': ['completed']}
     assert post['on']['workflow_dispatch']['inputs'] == {'publication_run_id': {
         'description': 'Successful main publisher run whose existing release will be verified',
+        'required': 'false', 'type': 'string'}, 'composed_version': {
+        'description': 'App version to smoke on every declared platform from one Experimental selection',
+        'required': 'false', 'type': 'string'}, 'composed_revision': {
+        'description': 'Exact app source revision for the all-platform composed smoke',
         'required': 'false', 'type': 'string'}, 'recipe_url': {
         'description': 'Exact public composed recipe URL (selects native package smoke instead of wheel smoke)',
         'required': 'false', 'type': 'string'}, 'recipe_sha256': {

@@ -1,7 +1,8 @@
 # Amplifier Unified — Fast Release Guide
 
 **Release path:** prepare one PR → review while required CI runs → merge →
-verify automatic publication and installed-package smoke.
+verify automatic publication and installed-package smoke → compose, check and
+promote the same app version for every declared platform.
 
 **Target:** five minutes or less from routine version/notes preparation through
 published-package smoke, once behavior is qualified. Include required CI and runner
@@ -70,14 +71,27 @@ its contents change, the runtime when its compatibility inputs change, and the
 installer only when its own behavior changes. Signing precedes runtime splitting;
 never substitute an unsigned native build for the signed runtime.
 
-1. Publish immutable packages and their recipe without advertising an incomplete
-   transition to installed users. Reuse the original common archive across targets.
-2. Verify public downloads, then prepare Experimental with
+Every application release covers all `tool.amplifier.release.native_targets` at
+the same application version and source. The current targets are Apple silicon,
+Intel Mac, Linux ARM64, Linux x64 (also WSL) and Windows x64. Runtime versions and
+per-target recipe sequences need not match. An OS-specific app fix still receives
+a recipe and native smoke on every target; compatible runtime packages keep their
+exact existing bytes and signing proof.
+
+1. Run the existing `package_consumer_composition.py release` for every declared
+   target, selecting each qualified runtime and its input digest. Publish their
+   immutable packages and recipes without advertising an incomplete transition
+   to installed users. Reuse the one original common archive across all targets.
+2. Verify public downloads, then prepare every Experimental selection with
    `scripts/promote_release_channel.py`. Commit its output to the
-   `release-channels` branch by normal fast-forward; never force a raced pointer.
-3. Run the native `post-release.yml` composed-package smoke for that exact recipe.
-   Use its passing result to promote the same bytes to Preview. Promote to
-   Recommended only after the release owner's explicit recommendation.
+   `release-channels` branch in one normal fast-forward; never force a raced pointer.
+3. Run `post-release.yml` with `composed_version` and `composed_revision` to check
+   all declared targets from one captured Experimental listing. Each native job
+   checks its exact recipe; a failure leaves the other jobs running and the release
+   incomplete. Use every passing result to prepare one Preview catalog update.
+   Promote the complete set to Recommended only after the release owner's explicit
+   recommendation. The single-recipe inputs remain useful for a focused diagnostic
+   or runtime-only correction; that result does not complete an app release.
 4. Qualify actual setup and repair separately. A package smoke or compiled shell
    does not prove certificate approval, service startup or preserved conversations.
 
@@ -120,11 +134,15 @@ exclude installation, online downloads and browser trust.
 The application and each native platform have separate delivery records. Follow
 [independent platform publication](../architecture/consumer-runtime.md#publish-platforms-independently)
 and [installer acceptance](../design/consumer-installation.md#acceptance-and-independent-publication).
-One slow installer must not hold an independently qualified platform.
+Use independent uploads and parallel qualification to finish the shared application
+release; they do not authorize leaving a platform on an older app version. A pending
+or failed target stays explicit and keeps delivery open. Installer-only corrections
+and broader device qualification remain separate from the all-target app package
+checks.
 
 | Lane | Before declaring it delivered | Work that can proceed separately |
 | --- | --- | --- |
-| Application | Affected checks, required PR checks, immutable publication and installed-package smoke | Native builds, signing, installer journeys and live adoption |
+| Common application package | Affected checks, required PR checks, immutable publication and installed-package smoke | Native builds, signing, installer journeys and live adoption |
 | Native package | Exact application/producer binding, complete locked dependencies, sealed payload, offline worker exit and cleanup; platform signing/scan requirements | Other platforms and unchanged historical scenarios |
 | Installer | The affected real installation or migration journey, including preserved chats/settings and a real response when that path changed | Broader hardware, managed-device and provider coverage, with gaps stated |
 | Running installation | Assigned operator verifies the normal update and preserved work | Publication of other qualified targets |
@@ -739,9 +757,11 @@ inventory and verifies the downloaded wheel and sdist bytes. Additional native
 checksums are listed separately, without claiming native byte or platform
 verification; the native producer and publication receipts own that evidence.
 
-Routine release work ends after immutable publication and the short published
-asset/install smoke. Do not create a per-release model monitor, full-suite task,
-or broad acceptance campaign. GitHub records conclusions and tracks failures;
+Routine application delivery ends after immutable publication, installed-package
+smoke and the all-target composed-package checks and channel promotion above.
+Record wheel publication and full platform delivery separately; a published wheel
+does not finish the requested release. Do not create a per-release model monitor,
+full-suite task or broad acceptance campaign. GitHub records conclusions and tracks failures;
 assign an owner only when a failure needs investigation. A skipped nightly suite
 is not evidence that it passed, and a smoke success cannot close its failure issue.
 Return a concise receipt: **version · commit · release URL · publisher result ·
