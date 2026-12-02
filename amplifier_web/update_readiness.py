@@ -451,13 +451,19 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
                 detail = 'Application update installed and the restarted server is healthy.'
                 phase = 'restart-ack'
             application = state.get('application', {})
+            # Settling the running release only completes the prerequisite of
+            # a newer offer. Let the ordinary sequence check that offer again;
+            # this acknowledgment cannot declare the newer release installed.
+            recheck_application = (not selected and not successor
+                and application.get('status') == 'update' and application.get('waitingForSettlement')
+                and (target.get('updateIntent') or {}).get('scope') != 'app')
             if not selected:
                 application.pop('componentUpdates', None)
-                application.update(status='current', current=identity['version'])
+                application.update(status='update' if recheck_application else 'current', current=identity['version'])
                 if successor:
                     application.update(latest='v'+identity['version'], revision=identity['revision'],
                         releaseBehind=False, detail='The current published installation is verified.')
-                else:
+                elif not recheck_application:
                     from .app_updates import version_tuple
                     latest = version_tuple(application.get('latest'))
                     if latest and latest == version_tuple(identity['version']):
@@ -467,7 +473,7 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
                         application['detail'] = 'The latest published application release is installed.'
             state['items'] = [application if row.get('id') == 'application' else row for row in state.get('items', [])]
             state['available'] = sum(row.get('status') == 'update' for row in state['items'])
-            state.update(phase='installed', pendingRestart=None, pendingReplacement=None, pendingApp=None, appAvailable=application.get('status')=='update' if selected else False,
+            state.update(phase='installed', pendingRestart=None, pendingReplacement=None, pendingApp=None, appAvailable=application.get('status')=='update',
                          installedAt=time.time(), error=None, detail=detail)
             # Keep the confirmed app result independently of subsequent component
             # attempts and the bounded diagnostic history. Verifying the current
@@ -488,10 +494,12 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
                 # Resume only after this exact restarted installation is healthy.
                 # A manual Install request covers the remaining component phases.
                 sequence = state.get('sequence') or {'install': manager.service.state['settings'].get('updates', {}).get('autoInstall', True)}
-                state['sequence'] = {**sequence, 'stage': 'included', 'nextStage': 'included',
+                next_stage = 'application' if recheck_application else 'included'
+                state['sequence'] = {**sequence, 'stage': next_stage, 'nextStage': next_stage,
                                      'included': {'status':'waiting','available':0,'missing':0,'issues':0},
                                      'other': {'status':'waiting','available':0,'missing':0,'issues':0}}
-                state['detail'] += ' Continuing with included components, then other sources.'
+                state['detail'] += (' Checking the newer application release again.' if recheck_application
+                                   else ' Continuing with included components, then other sources.')
             if selected:
                 row = state.setdefault('featureResults', {}).setdefault(selected['requestId'], {})
                 row.update(requestId=selected['requestId'], feature=selected['feature'], phase='installed',

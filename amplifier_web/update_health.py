@@ -278,8 +278,9 @@ def setup_evidence(manager):
     name, version and source, and a local checkout also by its tracked content;
     the files of an installed wheel are not read, and packages that were added
     after setup are not compared with anything.
-    It is not a qualification. It carries no activation time, so it cannot
-    supersede a recorded failure, and preparation never consults it.
+    It is not a qualification and preparation never consults it. A later
+    completed desired-state check can establish that older failed preparation
+    is no longer needed; the recorded attempt remains failed.
     """
     import subprocess
     from .installation_runtime import status
@@ -660,6 +661,9 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
     batch = diagnostics.get('batch') or {}
     retry = batch.get('retry') or {}
     phase = state.get('phase')
+    desired_current = seq.get('stage') == 'complete' and app.get('status') == 'current'
+    updates_available = (state.get('available') or seq.get('nextStage') or any(
+        (seq.get(tier) or {}).get('available') for tier in ('included', 'other')))
     from .update_diagnostics import acknowledged_failure
     reviewed = acknowledged_failure(diagnostics, diagnostics.get('lastFailure') or {})
     def result(status, title, detail, *, action=None, component=None, failure=None):
@@ -775,18 +779,45 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
     # A completed update keeps its coverage of older failures after an external
     # installation replaces it. That receipt verifies the CURRENT application
     # only while its version and revision still match the running installation.
-    application_completed = (application_result.get('phase') == 'restart-ack'
-        and isinstance(application_result.get('version'), str)
+    application_identity = (isinstance(application_result.get('version'), str)
         and re.fullmatch(r'\d+\.\d+\.\d+', application_result['version'])
         and isinstance(application_result.get('revision'), str)
         and re.fullmatch('[a-f0-9]{40}', application_result['revision'])
         and isinstance(application_result.get('attemptId'), str)
-        and re.fullmatch('[a-f0-9]{32}', application_result['attemptId'])
+        and re.fullmatch('[a-f0-9]{32}', application_result['attemptId']))
+    application_completed = (application_identity and application_result.get('phase') == 'restart-ack'
         and 0 < application_batch.get('startedAt', 0)
             <= application_result.get('verifiedAt', 0) <= application_batch.get('completedAt', 0))
-    application_verified = (application_completed
+    reconciliation = state.get('reconciliation')
+    reconciliation = reconciliation if isinstance(reconciliation, dict) else {}
+    reconciled_target = (reconciliation.get('supersedes') or {}
+        if application_result.get('phase') == 'restart-superseded' else reconciliation)
+    application_reconciled = (application_identity
+        and application_result.get('phase') in {'restart-superseded', 'restart-reconcile'}
+        and isinstance(reconciled_target, dict)
+        and all(reconciliation.get(key) == application_result[key] for key in ('attemptId', 'version', 'revision'))
+        and type(reconciliation.get('verifiedAt')) in {int, float}
+        and type(application_result.get('verifiedAt')) in {int, float}
+        and 0 < reconciliation['verifiedAt'] <= application_result['verifiedAt']
+        and isinstance(reconciled_target.get('revision'), str)
+        and re.fullmatch('[a-f0-9]{40}', reconciled_target['revision'])
+        and isinstance(reconciled_target.get('version'), str)
+        and re.fullmatch(r'\d+\.\d+\.\d+', reconciled_target['version'])
+        and (application_result['phase'] == 'restart-reconcile' and 'supersedes' not in reconciliation
+             or application_result['phase'] == 'restart-superseded'
+             and tuple(map(int, reconciled_target['version'].split('.')))
+                 < tuple(map(int, application_result['version'].split('.')))))
+    application_verified = ((application_completed or application_reconciled)
         and application_result['revision'] == app.get('runningRevision')
         and application_result['version'] == app.get('current'))
+    setup_current = (evidence.get('setupRecord') and not evidence.get('configurationChanged')
+        and not state.get('release') and not state.get('error') and phase in {'checked', 'installed', 'idle'}
+        and desired_current and not updates_available and not seq.get('install') and not local_changes
+        and not any(state.get(key) for key in ('pendingRollback', 'pendingSmartTools',
+            'applicationCheckPending', 'appAvailable'))
+        and not any(row.get('status') == 'update' for row in state.get('items', []))
+        and (state.get('drain') or {}).get('phase') in {None, 'released'}
+        and type(state.get('lastCheck')) in {int, float})
     def covered_failure(row):
         manual = state.get('manualHandoff') or {}
         if (manual.get('phase') == 'manual-handoff-reconciled'
@@ -813,7 +844,17 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
         # configuration and activation limits are checked independently. This
         # keeps pre-qualification failures in history without completing them.
         if row.get('kind') == 'ecosystem':
-            return 0 < row.get('at', 0) < evidence.get('qualifiedAt', 0)
+            return (0 < row.get('at', 0) < evidence.get('qualifiedAt', 0)
+                or setup_current and row.get('status') == 'failed'
+                and 0 < row.get('at', 0) < state['lastCheck'])
+        if (row.get('kind') == 'application' and application_reconciled and application_verified
+                and row.get('attemptId') == reconciliation['attemptId']
+                and row.get('revision') == reconciled_target['revision']
+                and row.get('applicationExtras') == []
+                and 0 < row.get('at', 0) < reconciliation['verifiedAt']):
+            # Readiness owns this durable current outcome. It deliberately
+            # writes no historical restart-ack batch for the superseded attempt.
+            return True
         if row.get('kind') == 'application' and application_completed:
             from .update_diagnostics import sanitized_application_extras
             requested = sanitized_application_extras(row.get('applicationExtras'))
@@ -835,7 +876,8 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
         failure_phase = row.get('phase') or ''
         if failure_phase.startswith('candidate-') or failure_phase in {
                 'stage', 'host-components', 'host-dependency-extras', 'host-components-record',
-                'target-discovery', 'restart-capability', 'activation-validation', 'replacement-artifact'}:
+                'target-discovery', 'restart-capability', 'activation-validation', 'replacement-artifact',
+                'bootstrap-artifact-compatibility'}:
             # Same-revision optional-feature additions still need their own
             # completion proof. A channel check proves no requested extra.
             return row['revision'] != app['runningRevision'] or row.get('applicationExtras') == []
@@ -854,7 +896,7 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                       default={} if reviewed else diagnostics.get('lastFailure') or {})
         reason = failure.get('reason') or failure.get('probe', {}).get('reason')
         component = failure.get('package') or failure.get('probe', {}).get('package') or failure.get('component')
-        if (application_verified and evidence and not state.get('error') and phase not in {'error', 'interrupted'}
+        if (application_verified and application_completed and evidence and not state.get('error') and phase not in {'error', 'interrupted'}
                 and failure.get('kind') == 'ecosystem'
                 and 0 < failure.get('at', 0) < application_batch['startedAt']):
             # The app's verified restart does not resolve a component attempt.
@@ -898,8 +940,7 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                       if app.get('status') == 'check_failed' else
                       'Nothing failed. Amplifier checks new components together with an AI connection, and none is set up yet. Set up an AI connection in Settings. The update can then start.',
                       action='connect')
-    if state.get('available') or seq.get('nextStage') or any(
-            (seq.get(tier) or {}).get('available') for tier in ('included', 'other')):
+    if updates_available:
         return result('available', 'Updates available',
                       'Eligible component updates can continue independently. The application release check still needs attention.'
                       if app.get('status') in {'check_failed', 'release_channel_needed'} else
@@ -908,7 +949,7 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
         return result('action-required', 'Application check needs attention',
                       app.get('detail') or 'The application release could not be checked. Component results remain separate; check for updates again.',
                       action='check', component='Amplifier Unified')
-    if local_changes or seq.get('stage') == 'complete' and app.get('status') == 'current':
+    if local_changes or desired_current:
         if evidence.get('configurationChanged'):
             # Nothing failed, and nothing is required of the person: a saved AI
             # connection gives this state. A quiet status, so no unread mark.
@@ -1014,12 +1055,18 @@ async def refresh(manager):
         # With no selected generation, setup's record is the only installed proof.
         evidence = await asyncio.to_thread(setup_evidence, manager)
     from .update_partial import retained_after_check
-    from .update_sequence import verify_app_selection
+    from .update_sequence import StaleAppSelection, verify_app_selection
     def retry_action():
         try:
             rows = getattr(manager, 'inventory', [])
             verify_app_selection(manager, rows)
             return retained_after_check(manager, rows, retry_retained=False)
+        except StaleAppSelection:
+            if evidence.get('setupRecord'):
+                # Setup proves installed inventory, not a changed desired
+                # configuration. Reuse this already-required witness read.
+                evidence['configurationChanged'] = True
+            return False
         except (OSError, ValueError, TypeError, KeyError):
             return False  # Missing/stale selection proof never offers a retry.
     retry_available = await asyncio.to_thread(retry_action)

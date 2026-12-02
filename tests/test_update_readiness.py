@@ -119,7 +119,9 @@ async def test_same_version_settlement_requires_exact_stable_installation(tmp_pa
     from amplifier_web import app_updates
     target = {**TARGET, 'stableInstallation': {'prefix': str(tmp_path / 'stable'), 'digest': 'e' * 64}}
     service, manager = make_manager(tmp_path, monkeypatch,
-        state={'phase': 'activating', 'pendingRestart': deepcopy(target)})
+        state={'phase': 'activating', 'pendingRestart': deepcopy(target),
+               'application': {'id': 'application', 'status': 'update', 'latest': 'v9999.0.0',
+                               'revision': 'f' * 40, 'waitingForSettlement': True}})
     before = deepcopy(service.state['updates'])
     async def verify(selected_manager, selected_target):
         assert selected_manager is manager and selected_target == target
@@ -132,11 +134,88 @@ async def test_same_version_settlement_requires_exact_stable_installation(tmp_pa
         if outcome == 'stable':
             assert service.state['updates']['pendingRestart'] is None
             assert service.state['updates']['applicationResult']['phase'] == 'restart-ack'
+            assert service.state['updates']['sequence']['nextStage'] == 'application'
         else:
             assert service.state['updates']['pendingRestart'] is not None
             assert not service.state['updates'].get('applicationResult')
+            assert not service.state['updates'].get('sequence', {}).get('nextStage')
+            assert service.state['updates']['application']['status'] == 'update'
             if outcome == 'still-staged':
                 assert service.state['updates'] == before
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize('auto_install, install, can_install', [
+    (False, False, True), (True, False, True), (False, True, True),
+    (True, True, True), (True, False, False), (False, True, False),
+])
+async def test_settlement_continues_the_newer_application_check_once(
+        tmp_path, monkeypatch, auto_install, install, can_install):
+    """A check finds a new release while the running release still needs its stable launcher.
+
+    Exercise the real check, acknowledgment and next maintenance ticks. Only
+    availability and the package effect are seams; their admission stays real.
+    """
+    from amplifier_web import app_updates
+    service, manager = make_manager(tmp_path, monkeypatch, state={'phase': 'idle'})
+    service.state['settings']['updates'].update(autoCheck=False, autoInstall=auto_install)
+    target = {**TARGET, 'stableInstallation': {'prefix': str(tmp_path / 'stable'), 'digest': 'e' * 64}}
+    offered = {'id': 'application', 'status': 'update', 'current': __version__,
+               'latest': 'v9999.0.0', 'revision': 'f' * 40,
+               'waitingForSettlement': True, 'canInstall': False}
+    calls = []
+    async def application(**kwargs):
+        calls.append('check')
+        assert len([call for call in calls if call == 'check']) <= 2
+        return {**offered, **({'waitingForSettlement': False, 'canInstall': can_install}
+                              if len(calls) > 1 else {})}
+    async def stable(selected_manager, selected_target):
+        assert selected_manager is manager and selected_target == target
+        return True
+    async def install_app():
+        calls.append('install')
+        assert service.state['updates']['application']['canInstall']
+        # Accepted installation enters its normal restart fence. A later tick
+        # must not start it again while the new process has yet to acknowledge.
+        await manager.publish(phase='activating', appAvailable=False, pendingRestart={
+            **TARGET, 'version': '9999.0.0', 'revision': 'f' * 40, 'attemptId': '1' * 32})
+    async def inventory(**kwargs):
+        pytest.fail('Components wait for the newer application to be installed')
+    monkeypatch.setattr(app_updates, 'check', application)
+    monkeypatch.setattr(app_updates, 'verify_uv_settlement', stable)
+    monkeypatch.setattr(manager, 'app', install_app)
+    monkeypatch.setattr(manager, 'inventory_sources', inventory)
+    try:
+        await manager.check(install=install)
+        state = service.state['updates']
+        assert manager._settlement_due and state['application']['waitingForSettlement']
+        assert not state['application']['canInstall']
+        # The existing settlement owner writes this exact restart target.
+        state.update(phase='activating', pendingRestart=deepcopy(target))
+        assert await manager.confirm_readiness(health(manager), expected=target)
+        assert state['application']['status'] == 'update'
+        assert state['application']['revision'] == 'f' * 40
+        assert state['application']['current'] == __version__
+        assert state['appAvailable'] and state['available'] == 1
+        assert state['applicationResult']['revision'] == REVISION
+        assert state['sequence']['nextStage'] == 'application'
+        assert state['sequence']['install'] is install
+        # Isolate scheduling from unrelated hourly retention and startup scans.
+        manager._update_health_initial = manager._storage_policy_due = False
+        manager._storage_last_pass = time.time()
+        await manager.tick()
+        expected = ['check', 'check'] + (['install'] if can_install and (auto_install or install) else [])
+        assert calls == expected
+        assert manager.check_request == ('application', install, True, True)
+        assert 'nextStage' not in state['sequence']
+        assert state['application']['waitingForSettlement'] is False
+        await manager.tick()
+        assert calls == expected
+        if not (can_install and (auto_install or install)):
+            assert state['phase'] == 'available' and state['appAvailable']
+            assert state.get('pendingRestart') is None
+        assert not await manager.confirm_readiness(health(manager), expected=target)
     finally:
         await service.close()
 
@@ -188,12 +267,16 @@ def test_stopped_setup_rollback_clears_only_its_restart_and_preserves_saved_work
 
 
 @pytest.mark.parametrize('scope', ['app', 'whole'])
-async def test_exact_restart_intent_controls_component_continuation(tmp_path, monkeypatch, scope):
+@pytest.mark.parametrize('waiting_offer', [False, True])
+async def test_exact_restart_intent_controls_component_continuation(tmp_path, monkeypatch, scope, waiting_offer):
     intent = {'id': 'explicit-request', 'scope': scope}
     target = {**TARGET, 'updateIntent': intent}
     service, manager = make_manager(tmp_path, monkeypatch, state={
         'phase': 'activating', 'pendingRestart': target,
         'applicationIntent': intent, 'sequence': {'stage': 'application', 'install': True, 'nextStage': 'other'}})
+    if waiting_offer:
+        service.state['updates']['application'].update(
+            status='update', latest='v9999.0.0', revision='f' * 40, waitingForSettlement=True)
     try:
         assert await manager.confirm_readiness(health(manager))
         sequence = service.state['updates']['sequence']
@@ -201,20 +284,18 @@ async def test_exact_restart_intent_controls_component_continuation(tmp_path, mo
             assert sequence['stage'] == 'complete' and sequence['install'] is False
             assert 'nextStage' not in sequence
             assert service.state['updates']['applicationIntent'] == intent
+            assert service.state['updates']['appAvailable'] is False
         else:
-            assert sequence['stage'] == 'included' and sequence['nextStage'] == 'included'
+            expected = 'application' if waiting_offer else 'included'
+            assert sequence['stage'] == expected and sequence['nextStage'] == expected
             assert sequence['install'] is True
         assert not await manager.confirm_readiness(health(manager))
     finally:
         await service.close()
 
 
-@pytest.mark.parametrize('latest, sentence', [
-    ('v' + __version__, 'The latest published application release is installed.'),
-    # A newer release was found in the meantime: the row's own sentence stays, and it is true.
-    ('v9999.0.0', 'A newer application release is available; installation restarts the host when idle.')])
 async def test_a_confirmed_app_replacement_leaves_no_sentence_about_newer_components(
-        tmp_path, monkeypatch, latest, sentence):
+        tmp_path, monkeypatch):
     """The app replaced itself for newer components of the release that it has, and the new host confirms its start.
 
     Until then the app row holds what the check before the replacement found:
@@ -225,9 +306,8 @@ async def test_a_confirmed_app_replacement_leaves_no_sentence_about_newer_compon
     Seen on a PC with "Advanced details" open, under the headline "You're up
     to date" (November 17, 11:50 PM).
     """
-    offered = ('Newer application components are available; installation restarts the host when idle.'
-               if latest == 'v' + __version__ else sentence)
-    row = {'id': 'application', 'label': 'Amplifier Unified', 'status': 'update', 'latest': latest,
+    offered = 'Newer application components are available; installation restarts the host when idle.'
+    row = {'id': 'application', 'label': 'Amplifier Unified', 'status': 'update', 'latest': 'v' + __version__,
            'revision': REVISION, 'detail': offered, 'componentUpdates': [{'name': 'made-up-component'}]}
     service, manager = make_manager(tmp_path, monkeypatch, state={
         'phase': 'activating', 'pendingRestart': TARGET, 'appAvailable': True,
@@ -242,7 +322,7 @@ async def test_a_confirmed_app_replacement_leaves_no_sentence_about_newer_compon
         application = state['application']
         assert 'componentUpdates' not in application
         assert (application['status'], application['current']) == ('current', __version__)
-        assert application['detail'] == sentence
+        assert application['detail'] == 'The latest published application release is installed.'
         # The row of the page's list is the same row.
         assert [item for item in state['items'] if item.get('id') == 'application'] == [application]
         assert state['appAvailable'] is False and state['available'] == 0

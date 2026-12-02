@@ -899,6 +899,10 @@ app's restart was verified still require that result's version and revision to
 match the running app. Neither use changes a receipt, and newer failures or pending
 and uncertain operations retain their existing precedence. Intentional local source
 changes remain protected, informational customization rather than repair debt.
+When readiness verifies a repaired installation or a newer published replacement,
+its durable reconciliation and current result cover the exact earlier restart
+target. Health reads that outcome directly; it does not require or invent a
+historical restart-ack batch for the superseded attempt.
 Unrelated application updates must not age the selected component activation out
 of its proof. The existing fifty-event overview keeps that selection's original
 successful activation event within the same bound. If an older overview already
@@ -989,8 +993,13 @@ A complete check that finds nothing newer is then reported as up to date, in
 words that name setup's record and do not call those components qualified.
 Packages are compared by name, version and source; packages that a conversation
 added after setup are not part of the record and are not compared. This record
-has no activation time: it cannot supersede a recorded failure and cannot
-authorize preparation. It never describes a selected generation: a held setup
+alone does not settle earlier failures and never authorizes preparation. With a
+later complete check that finds no remaining desired change, the verified
+current inventory establishes that older failed component preparation is not a
+current dependency. History remains failed, and the status still names only
+setup's recorded inventory, never profile qualification. Current errors, missing
+packages, changed configuration, newer failures and uncertain or pending effects
+retain their priority. It never describes a selected generation: a held setup
 proof is checked against the generation pointer each time it is shown or
 reported, so it ends when an activation writes the pointer, also when the
 promotion after that write fails. A missing or changed record, and an
@@ -1182,6 +1191,13 @@ The successor makes a bounded local HTTP health check after startup. HTTPS check
 An older incomplete or malformed pending restart receipt is retired at startup instead of keeping updates and conversations paused forever. The active restart marker and stale pending application are cleared, a sanitized failed `restart-repair` diagnostic is recorded, and the interrupted restart remains explicitly unacknowledged: Unified does not infer success from a version-only receipt or probe it as though it were a complete handoff. Any unrelated pending ecosystem release is retained. A prior diagnostic failure remains the current failure record for review.
 
 Older releases could report a failed `systemctl` command after an otherwise successful restart and erase the pending marker. The successor can reconcile that exact legacy state using its matching validated release receipt, successful replacement probe, and current HTTP health. It records `restart-reconcile`, retains the original failed command in history, and stops recommending another restart. This is current-health verification, not an invented historical `restart-ack`. Unrelated failures or mismatched installation identities are not cleared. This recovery also covers the first upgrade from an old process still running the faulty updater in memory.
+
+Readiness confirms the exact running target, not that no newer release exists.
+When a discovered release was waiting for the current installation's stable
+launcher to settle, successful settlement resumes the existing application-first
+sequence with one fresh check and its original install intent. Check-only use
+with automatic installation off remains an offer. An app-only request remains
+app-only; failed or uncertain settlement does not start this continuation.
 
 Run `python scripts/test_systemd_update.py` to exercise the Linux handoff in a disposable Docker container. It requires privileged Linux-container support, publishes no host ports, and uses an isolated user service. Package staging is a local fixture; cgroup membership, systemctl requests, signals, replacement processes, HTTP readiness, rejection, and the historical outgoing updater are real. The managed-update CI workflow runs the same integration check.
 # Selecting a maintenance release

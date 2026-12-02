@@ -137,7 +137,7 @@ def test_packaged_setup_health_rechecks_the_selection_after_inventory(tmp_path, 
     assert calls == [tmp_path]
 
 
-def test_packaged_setup_health_cannot_clear_failure_or_authorize_preparation(tmp_path, selection):
+def test_packaged_setup_health_needs_current_check_and_never_authorizes_preparation(tmp_path, selection):
     from amplifier_web.update_partial import Preparation
     manager = SimpleNamespace(home=tmp_path)
     proof = health.setup_evidence(manager)
@@ -147,6 +147,10 @@ def test_packaged_setup_health_cannot_clear_failure_or_authorize_preparation(tmp
              "application": {"status": "current"}, "items": [],
              "diagnostics": {"activeFailures": {"one": {"latest": failure}}}}
     assert health.current(state, proof)["title"] == "Update could not finish"
+    state['lastCheck'] = 10
+    current = health.current(state, proof)
+    assert current['status'] == 'current' and 'qualified' not in current['detail']
+    assert failure['status'] == 'failed'
     stage = tmp_path / "candidate"
     with pytest.raises(ValueError, match="verified working component generation"):
         asyncio.run(Preparation(manager, stage, []).verify_baseline())
