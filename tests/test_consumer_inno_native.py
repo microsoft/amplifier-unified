@@ -165,6 +165,171 @@ def test_changed_executable_cannot_run(tmp_path, monkeypatch):
                                                   "channel": "preview"})
 
 
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])
+def test_inno_log_projects_only_fixed_stages_and_numeric_codes(encoding):
+    raw = ("2026-12-02 23:24:00.123   Process exit code: 1\n"
+           "Exception message: Amplifier setup did not complete.\n"
+           "private-path/api-key=secret [WinError 5] [Errno 13] HRESULT: 0x80070005\n"
+           "private exception type SecretTokenError and private source line\n").encode(encoding)
+    result = case.inno_log_facts(raw)
+    assert result == {"status": "recognized-facts", "limited": False, "events": [
+        {"processExitCode": 1}, {"reportedStage": "bootstrap-result"},
+        {"winError": 5}, {"errno": 13}, {"hresult": 0x80070005}]}
+    assert "private" not in json.dumps(result) and "secret" not in json.dumps(result)
+
+
+def test_inno_unknown_or_overlong_facts_do_not_become_a_success_or_cause():
+    assert case.inno_log_facts(b"arbitrary backend failure") == {
+        "status": "unclassified", "events": [], "limited": False}
+    result = case.inno_log_facts(b"Process exit code: 0\n" * 33)
+    assert result["limited"] is True and len(result["events"]) == 32
+    assert "ok" not in result
+    assert case.inno_log_facts(b"Process exit code: 9999999999")["events"] == []
+    with pytest.raises(AssertionError, match="read boundary"):
+        case.inno_log_facts(b"x" * (1024 * 1024 + 1))
+    with pytest.raises(UnicodeDecodeError):
+        case.inno_log_facts(b"\xffinvalid")
+
+
+@pytest.fixture
+def installer_log_case(tmp_path, monkeypatch):
+    root, installer, private_root = tmp_path / "Amplifier", tmp_path / "original.exe", tmp_path / "private"
+    installer.write_bytes(b"unchanged installer")
+    private_root.mkdir()
+    events = []
+    @contextmanager
+    def directory(stage):
+        assert stage == tmp_path
+        def publish(name, raw):
+            with (private_root / name).open("xb") as stream:
+                stream.write(raw)
+            events.append(("created", name))
+        def read(name, *, limit):
+            assert limit == 1024 * 1024
+            raw = (private_root / name).read_bytes()
+            if len(raw) > limit:
+                raise ValueError("private oversized log message")
+            return raw
+        def remove(name, digest):
+            assert case.sha(private_root / name) == digest
+            (private_root / name).unlink()
+            events.append(("removed", name))
+        yield SimpleNamespace(publish_private=publish, read_private=read, remove_private=remove)
+    monkeypatch.setattr(case.account, "installation_folder", lambda: root)
+    monkeypatch.setattr(case, "current_folder", lambda: private_root)
+    monkeypatch.setattr(case, "current_private", directory)
+    monkeypatch.setattr(case, "retained_install_failures", lambda *args: {"status": "absent", "records": []})
+    return SimpleNamespace(stage=tmp_path, root=root, log=private_root / "fresh-inno.log", events=events,
+        prepared={"installer": str(installer), "installerSha256": case.sha(installer), "channel": "recommended"})
+
+
+@pytest.mark.parametrize("outcome", ["missing-python", "nonzero", "timeout", "invalid-log", "oversized-log"])
+def test_first_install_failure_preserves_original_boundary_and_private_log_cleanup(installer_log_case, monkeypatch, outcome):
+    c, calls = installer_log_case, []
+    def run(command, **kwargs):
+        calls.append(command)
+        assert command[-1] == "/LOG=" + str(c.log) and c.log.read_bytes() == b""
+        c.log.write_bytes(b"\xffinvalid" if outcome == "invalid-log" else
+                          b"x" * (1024 * 1024 + 1) if outcome == "oversized-log" else
+                          b"Amplifier setup did not complete.\nprivate error [WinError 5]")
+        if outcome == "timeout":
+            raise case.subprocess.TimeoutExpired(command, 1200, output=b"secret-stdout", stderr=b"secret-stderr")
+        c.root.mkdir()
+        return SimpleNamespace(returncode=42 if outcome == "nonzero" else 0,
+                               stdout=b"secret-stdout", stderr=b"secret-stderr")
+    monkeypatch.setattr(case.subprocess, "run", run)
+    with pytest.raises((AssertionError, case.subprocess.TimeoutExpired)):
+        case.install(c.stage, c.stage, "fresh", c.prepared, current_account=True)
+    report = json.loads((c.stage / "fresh-install-diagnostic.json").read_bytes())
+    assert len(calls) == 1 and report["pythonPresent"] is False
+    assert report["exitCode"] == (None if outcome == "timeout" else 42 if outcome == "nonzero" else 0)
+    assert report["boundary"] == ("installer-running" if outcome == "timeout" else
+                                  "installer-exited" if outcome == "nonzero" else "missing-python")
+    assert report["privateLog"]["removed"] is (outcome != "oversized-log")
+    assert c.log.exists() is (outcome == "oversized-log")
+    assert "secret-stdout" not in json.dumps(report) and "private error" not in json.dumps(report)
+    assert "private oversized log message" not in json.dumps(report) and str(c.stage) not in json.dumps(report)
+    if outcome in {"invalid-log", "oversized-log"}:
+        assert report["privateLog"]["status"] == "unavailable"
+    assert report["retainedFailures"] == {"status": "absent", "records": []}
+
+
+def test_preexisting_private_log_is_not_overwritten_or_deleted(installer_log_case, monkeypatch):
+    c = installer_log_case
+    c.log.write_bytes(b"original private log")
+    monkeypatch.setattr(case.subprocess, "run", lambda *args, **kwargs: pytest.fail("Installer replayed"))
+    with pytest.raises(FileExistsError):
+        case.install(c.stage, c.stage, "fresh", c.prepared, current_account=True)
+    report = json.loads((c.stage / "fresh-install-diagnostic.json").read_bytes())
+    assert report["boundary"] == "before-launch" and report["privateLogCreated"] is False
+    assert c.log.read_bytes() == b"original private log" and c.events == []
+
+
+def test_changed_private_log_is_retained_and_original_failure_not_masked(installer_log_case, monkeypatch):
+    c = installer_log_case
+    def run(*args, **kwargs):
+        c.root.mkdir()
+        c.log.write_bytes(b"original log")
+        return SimpleNamespace(returncode=0)
+    def changed(raw):
+        c.log.write_bytes(b"changed private log")
+        return {"status": "unclassified", "events": [], "limited": False}
+    monkeypatch.setattr(case.subprocess, "run", run)
+    monkeypatch.setattr(case, "inno_log_facts", changed)
+    with pytest.raises(AssertionError, match="native installed Python"):
+        case.install(c.stage, c.stage, "fresh", c.prepared, current_account=True)
+    report = json.loads((c.stage / "fresh-install-diagnostic.json").read_bytes())
+    assert report["boundary"] == "missing-python" and report["exitCode"] == 0
+    assert report["privateLog"]["removed"] is False and report["privateLog"]["status"] == "unavailable"
+    assert c.log.read_bytes() == b"changed private log"
+    assert "changed private log" not in json.dumps(report)
+
+
+def test_retained_failure_projection_never_reads_request_or_private_command_details(tmp_path, monkeypatch):
+    root, operation, reads = tmp_path / "Amplifier", "a" * 32, []
+    (root / "temp").mkdir(parents=True)
+    name = "online-" + operation + "-fresh-failure.json"
+    raw = json.dumps({"schemaVersion": 1, "operation": operation, "phase": "fresh", "status": "unknown",
+        "requestSha256": "b" * 64, "message": "secret-message",
+        "error": {"errorType": "PermissionError", "osError": "EACCES", "message": "secret-path",
+                  "failureLocation": "amplifier_web.windows_files:validate_acl:258"},
+        "facts": {"exitCode": 1, "stdout": "private stdout", "commandAttempts": [
+            {"exitCode": 1, "stderrBytes": 42, "argv": ["secret"], "errorType": "ValueError"}]}}).encode()
+    (root / "temp" / name).write_bytes(raw)
+    (root / "temp" / ("online-" + operation + "-fresh-command-details.json")).write_text("must not read")
+    (root / "temp" / ("online-" + operation + "-fresh.json")).write_text("must not read")
+    @contextmanager
+    def directory(path, *, owned_root, create):
+        assert path == root / "temp" and owned_root == root and create is False
+        def read(filename, *, limit):
+            assert filename == name and limit == 64 * 1024
+            reads.append(filename)
+            return raw
+        yield SimpleNamespace(read_private=read)
+    monkeypatch.setattr(case, "load", lambda *args: SimpleNamespace(directory=directory))
+    result = case.retained_install_failures(tmp_path, root)
+    assert reads == [name] and result["status"] == "observed"
+    assert result["records"] == [{"operation": operation, "phase": "fresh", "sha256": case.hashlib.sha256(raw).hexdigest(),
+        "error": {"errorType": "PermissionError", "osError": "EACCES",
+                  "failureLocation": "amplifier_web.windows_files:validate_acl:258"},
+        "commandAttempts": [{"exitCode": 1}, {"exitCode": 1, "stderrBytes": 42, "errorType": "ValueError"}]}]
+    assert "secret" not in json.dumps(result) and "stdout" not in json.dumps(result)
+    assert (root / "temp" / name).read_bytes() == raw
+
+
+@pytest.mark.parametrize("error,status", [(FileNotFoundError("private absent path"), "absent"),
+                                          (PermissionError("private ownership message"), "unavailable")])
+def test_missing_or_unreadable_retained_records_are_explicit_not_plain_read_fallback(tmp_path, monkeypatch, error, status):
+    @contextmanager
+    def directory(*args, **kwargs):
+        raise error
+        yield
+    monkeypatch.setattr(case, "load", lambda *args: SimpleNamespace(directory=directory))
+    result = case.retained_install_failures(tmp_path, tmp_path / "Amplifier")
+    assert result["status"] == status and result["records"] == []
+    assert "private" not in json.dumps(result)
+
+
 @pytest.mark.parametrize("target,changed", [
     (target, changed) for target in ("windows-x86_64", "windows-aarch64")
     for changed in (None, "bytes", "target", "version", "source", "bootstrap")
@@ -1066,6 +1231,21 @@ def test_current_child_retains_native_selection_diagnostic_even_when_phase_fails
         case.current_child(c.prepared, "installed-python", "native", timeout=360)
     assert c.saved["inno-native.json"] == failed
     assert c.saved["inno-native-selection.json"] == observed
+
+
+def test_current_child_retains_early_install_diagnostic_before_missing_python_failure(current_case, monkeypatch):
+    c = current_case
+    case.current_fresh(c.prepared)
+    failed = {"ok": False, "finished": True, "errorType": "AssertionError"}
+    diagnostic = {"phase": "fresh", "boundary": "missing-python", "exitCode": 0, "pythonPresent": False,
+                  "privateLog": {"status": "unclassified", "removed": True}, "retainedFailures": {"status": "absent"}}
+    records = {"fresh.json": failed, "fresh-install-diagnostic.json": diagnostic}
+    monkeypatch.setattr(case.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=1))
+    monkeypatch.setattr(case.account, "read_json", lambda path: records.get(path.name))
+    with pytest.raises(AssertionError, match="no replay"):
+        case.current_child(c.prepared, "runner-python", "fresh", timeout=1200)
+    assert c.saved["inno-fresh.json"] == failed
+    assert c.saved["inno-fresh-install-diagnostic.json"] == diagnostic
 
 
 def test_current_child_timeout_retains_partial_report_and_does_not_replay(current_case, monkeypatch):

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import nullcontext
+import errno
 import hashlib
 from importlib import metadata
 import importlib.util
@@ -62,6 +63,7 @@ def load(name, path):
 
 account = load("inno_standard_account", Path(__file__).with_name("windows_standard_account_native.py"))
 api = load("inno_api_model", Path(__file__).with_name("consumer_api_model.py"))
+diagnostics = load("inno_failure_facts", ROOT / "amplifier_web/update_diagnostics.py")
 
 
 def sha(path):
@@ -93,7 +95,7 @@ def prepare(args):
     stage, exchange = account.folders()
     stage.mkdir(exist_ok=False)
     exchange.mkdir(exist_ok=False)
-    for name in (SELF, *account.FILES, "tests/fixtures/consumer_api_model.py"):
+    for name in (SELF, *account.FILES, "tests/fixtures/consumer_api_model.py", "amplifier_web/update_diagnostics.py"):
         destination = stage / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, destination)
@@ -255,6 +257,10 @@ def current_child(prepared, program, phase, *, timeout):
                 native = account.read_json(exchange / (name + ".json"))
                 if native is not None:
                     account.save("inno-" + name + ".json", native)
+        if phase in {"fresh", "repair"}:
+            diagnostic = account.read_json(exchange / (phase + "-install-diagnostic.json"))
+            if diagnostic is not None:
+                account.save("inno-" + phase + "-install-diagnostic.json", diagnostic)
     account.need(result.returncode == 0 and value and value.get("finished") and value.get("ok"),
                  "The original current-account phase did not complete; no replay")
     return value
@@ -474,7 +480,111 @@ def native_checks(root, prepared, exchange):
     return report
 
 
-def install(stage, exchange, phase, prepared):
+def inno_log_facts(raw):
+    """Inno's log is not a result API. Export only known labels and numbers."""
+    account.need(len(raw) <= 1024 * 1024, "The private installer log exceeded its read boundary")
+    text = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig", errors="strict")
+    stages = {
+        "Setup could not prepare its interpreter folder.": "interpreter-folder",
+        "The interpreter download did not contain its archive.": "interpreter-archive",
+        "The interpreter download has an unexpected archive layout.": "interpreter-layout",
+        "Setup could not check the Amplifier window runtime.": "webview2-check",
+        "Microsoft Edge WebView2 could not finish installing. Check your connection and run Setup again.": "webview2-install",
+        "Microsoft Edge WebView2 is not ready. Run Setup again after its installation finishes.": "webview2-readiness",
+        "Amplifier setup did not complete.": "bootstrap-result",
+        "Setup did not return a result. Check its saved operation before trying again.": "backend-response-missing",
+        "Setup could not confirm its result. Check its saved operation before trying again.": "backend-response-invalid",
+        "Setup could not finish. Check the connection and any saved installation result before trying again.": "bootstrap-unspecified",
+    }
+    events, limited = [], False
+    for line in text.splitlines():
+        facts = [{"reportedStage": value} for key, value in stages.items() if key in line]
+        for key, pattern in (
+                ("processExitCode", r"\bProcess exit code: (-?[0-9]{1,10})\b"),
+                ("winError", r"\[WinError ([0-9]{1,10})\]"),
+                ("errno", r"\[Errno ([0-9]{1,10})\]"),
+                ("hresult", r"\bHRESULT(?:\s*[:=]\s*|\s+)(0x[0-9A-Fa-f]{8})\b")):
+            for match in re.finditer(pattern, line):
+                value = int(match[1], 16 if key == "hresult" else 10)
+                if -(2**31) <= value < 2**32:
+                    facts.append({key: value})
+        for value in facts:
+            if len(events) < 32:
+                events.append(value)
+            else:
+                limited = True
+    return {"status": "recognized-facts" if events else "unclassified", "events": events, "limited": limited}
+
+
+def retained_install_failures(stage, root):
+    """Read existing closed failure records; never requests or local-only details."""
+    report = {"status": "absent", "records": [], "scope": "retained records; not attributed to this attempt"}
+    try:
+        files = load("inno_failure_files", Path(stage) / "amplifier_web/windows_files.py")
+        with files.directory(root / "temp", owned_root=root, create=False) as private:
+            with os.scandir(root / "temp") as entries:
+                for index, entry in enumerate(entries):
+                    if index == 64:
+                        report["status"] = "bounded"
+                        break
+                    match = re.fullmatch(r"online-([a-f0-9]{32})-(fresh|legacy|maintenance|finish)-failure\.json", entry.name)
+                    if not match:
+                        continue
+                    raw = private.read_private(entry.name, limit=64 * 1024)
+                    value = json.loads(raw)
+                    operation, phase = match.groups()
+                    account.need(isinstance(value, dict) and value.get("schemaVersion") == 1
+                        and value.get("operation") == operation and value.get("phase") == phase
+                        and value.get("status") == "unknown"
+                        and isinstance(value.get("requestSha256"), str)
+                        and re.fullmatch("[a-f0-9]{64}", value["requestSha256"]), "The saved failure shape changed")
+                    error, safe = value.get("error"), {}
+                    if isinstance(error, dict):
+                        if isinstance(error.get("errorType"), str) and error["errorType"] in diagnostics.ERROR_TYPES:
+                            safe["errorType"] = error["errorType"]
+                        if error.get("osError") in errno.errorcode.values():
+                            safe["osError"] = error["osError"]
+                        if diagnostics.failure_location(error.get("failureLocation")):
+                            safe["failureLocation"] = error["failureLocation"]
+                    facts = value.get("facts")
+                    attempts = diagnostics.command_attempts([facts])
+                    if isinstance(facts, dict):
+                        attempts.extend(diagnostics.command_attempts(facts.get("commandAttempts")))
+                    report["records"].append({"operation": operation, "phase": phase, "error": safe,
+                        "commandAttempts": attempts, "sha256": hashlib.sha256(raw).hexdigest()})
+                    report["status"] = "observed"
+    except FileNotFoundError:
+        # Missing records are expected when bootstrap failed before its child request.
+        report["status"] = "missing-during-read" if report["records"] else "absent"
+    except Exception as error:
+        report.update(status="unavailable", error=diagnostics.exception_facts(error))
+    return report
+
+
+def install_diagnostic(stage, root, phase, report):
+    """Raw log stays private and is removed by its exact checked bytes."""
+    report["retainedFailures"] = retained_install_failures(stage, root)
+    log = {"status": "unavailable", "removed": False}
+    try:
+        with current_private(stage) as private:
+            try:
+                raw = private.read_private(phase + "-inno.log", limit=1024 * 1024)
+            except FileNotFoundError:
+                report["privateLog"] = {"status": "absent", "removed": True}
+                return
+            digest = hashlib.sha256(raw).hexdigest()
+            log.update(bytes=len(raw), sha256=digest)
+            try:
+                log.update(inno_log_facts(raw))
+            finally:
+                private.remove_private(phase + "-inno.log", digest)
+                log["removed"] = True
+    except Exception as error:
+        log.update(status="unavailable", error=diagnostics.exception_facts(error))
+    report["privateLog"] = log
+
+
+def install(stage, exchange, phase, prepared, *, current_account=False):
     root = account.installation_folder()
     account.need(root.exists() == (phase == "repair"), "The actual installation state changed")
     executable = Path(prepared["installer"])
@@ -488,11 +598,34 @@ def install(stage, exchange, phase, prepared):
     started = time.monotonic()
     # Actual unchanged EXE, downloads and bootstrap. NOSTART isolates install
     # from the separately observed ordinary start, trust and model request.
-    result = subprocess.run([str(executable), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
-                             "/NOOPEN", "/NOSTART", "/CHANNEL=" + channel], timeout=20 * 60, capture_output=True)
-    account.need(result.returncode == 0, "The actual Inno installer did not finish")
     python = root / "host/python/python.exe"
-    account.need(python.is_file(), "Setup did not leave its native installed Python")
+    command = [str(executable), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+               "/NOOPEN", "/NOSTART", "/CHANNEL=" + channel]
+    report = {"phase": phase, "boundary": "before-launch", "exitCode": None, "pythonPresent": False, "privateLogCreated": False,
+              "scope": "safe diagnostic facts only; not installed application acceptance"}
+    try:
+        if current_account:
+            with current_private(stage) as private:
+                private.publish_private(phase + "-inno.log", b"")
+            report["privateLogCreated"] = True
+            command.append("/LOG=" + str(current_folder() / (phase + "-inno.log")))
+        report["boundary"] = "installer-running"
+        result = subprocess.run(command, timeout=20 * 60, capture_output=True)
+        report.update(boundary="installer-exited", exitCode=result.returncode, pythonPresent=python.is_file())
+        account.need(result.returncode == 0, "The actual Inno installer did not finish")
+        report["boundary"] = "installed-python" if report["pythonPresent"] else "missing-python"
+        account.need(report["pythonPresent"], "Setup did not leave its native installed Python")
+    except BaseException as error:
+        report["error"] = diagnostics.exception_facts(error)
+        raise
+    finally:
+        if current_account:
+            report["seconds"] = round(time.monotonic() - started, 3)
+            if report["privateLogCreated"]:
+                install_diagnostic(stage, root, phase, report)
+            (exchange / (phase + "-install-diagnostic.json")).write_text(json.dumps(report), encoding="utf-8")
+    if current_account:
+        account.need(report["privateLog"]["removed"], "The private installer log cleanup is unconfirmed")
     return {"ok": True, "exitCode": result.returncode, "seconds": round(time.monotonic() - started, 3),
             "root": str(root), "python": str(python), "actualExeSha256": prepared["installerSha256"]}
 
@@ -719,7 +852,7 @@ def phase_result(stage, exchange, phase, *, current_account=False):
         account.need(phase != "cleanup" or current_account, "The standard account retains its original cleanup owner")
         prepared = selected(json.loads((stage / "prepared.json").read_text(encoding="utf-8")))
         result = (current_uninstall(stage, prepared, steps) if phase == "cleanup" else
-                  install(stage, exchange, phase, prepared) if phase in {"fresh", "repair"}
+                  install(stage, exchange, phase, prepared, current_account=current_account) if phase in {"fresh", "repair"}
                   else native_checks(bound_host(prepared)[0], prepared, exchange) if phase == "native"
                   else model(stage, exchange, phase, prepared, steps, current_account=current_account))
         steps.report.update(result)
