@@ -48,8 +48,8 @@ def test_definition_roundtrip_action_payload_triggers_and_settings():
     assert text(tree, "Actions/Exec/Command") == value.python
     assert text(tree, "Actions/Exec/WorkingDirectory") == PYTHON.rsplit("\\", 1)[0]
     arguments = text(tree, "Actions/Exec/Arguments").split()
-    assert arguments[:4] == ["-I", "-m", "amplifier_web.windows_launcher_refresh", "--automatic"]
-    assert json.loads(base64.urlsafe_b64decode(arguments[4])) == {"home": HOME, "request": value.request}
+    assert arguments[:5] == ["-B", "-I", "-m", "amplifier_web.windows_launcher_refresh", "--automatic"]
+    assert json.loads(base64.urlsafe_b64decode(arguments[5])) == {"home": HOME, "request": value.request}
     assert text(tree, "Triggers/LogonTrigger/UserId") == SID
     assert len(node(tree, "Triggers")) == 3
     assert text(tree, "Triggers/TimeTrigger/StartBoundary") == "2026-11-18T00:03:00"
@@ -386,3 +386,70 @@ def test_removal_never_raises_or_claims_an_unconfirmed_effect(backend, monkeypat
     monkeypatch.setattr(service, "_scheduler", fail)
     assert getattr(helper, operation)(HOME) is False
     assert calls.count("remove" if operation == "remove_task" else "retire") <= 1
+
+
+def legacy_task(backend, *, instances=0):
+    install(backend, instances=instances)
+    task = backend.tasks[helper.task_name(SID)]
+    tree = ET.fromstring(task["xml"])
+    arguments = node(tree, "Actions/Exec/Arguments")
+    arguments.text = arguments.text.removeprefix("-B ")
+    task["xml"] = ET.tostring(tree, encoding="unicode")
+    return task
+
+
+@pytest.mark.parametrize("operation", ["ensure", "start"])
+def test_shipped_bytecode_writing_task_is_owned_but_replaced_before_start(backend, operation):
+    task = legacy_task(backend)
+    original = task["xml"]
+    assert helper.query(HOME)[1] == spec()
+    backend.calls.clear()
+    if operation == "ensure":
+        helper.ensure(HOME, spec().request, spec().registration, PYTHON)
+    else:
+        helper.start(HOME)
+    effects = [(op, old) for op, _, old in backend.calls if op != "query"]
+    assert effects[0] == ("replace", original)
+    current = backend.tasks[helper.task_name(SID)]["xml"]
+    assert text(ET.fromstring(current), "Actions/Exec/Arguments").startswith("-B -I ")
+    assert effects[1:] == ([("start", current)] if operation == "start" else [])
+
+
+@pytest.mark.parametrize("operation", ["ensure", "start"])
+def test_running_shipped_task_is_not_replaced_or_started(backend, operation):
+    task = legacy_task(backend, instances=1)
+    original = dict(task)
+    with pytest.raises(service.WindowsServiceError, match="still running"):
+        if operation == "ensure":
+            helper.ensure(HOME, spec().request, spec().registration, PYTHON)
+        else:
+            helper.start(HOME)
+    assert task == original
+    assert all(op == "query" for op, _, _ in backend.calls)
+
+
+@pytest.mark.parametrize("change", ["-S ", "-B -S ", "-E "])
+def test_other_shipped_task_argument_changes_are_not_owned(backend, change):
+    task = legacy_task(backend)
+    tree = ET.fromstring(task["xml"])
+    arguments = node(tree, "Actions/Exec/Arguments")
+    arguments.text = change + arguments.text
+    with pytest.raises(helper.NotOurs):
+        helper.owned_helper(ET.tostring(tree, encoding="unicode"), SID, HOME)
+
+
+def test_scheduled_interpreter_import_does_not_write_into_its_payload(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    module = tmp_path / "owned_launcher_probe.py"
+    module.write_text("value = 1\n")
+    flags = text(ET.fromstring(helper.helper_xml(spec())), "Actions/Exec/Arguments").split()[:2]
+    command = "import sys; sys.path.insert(0, " + repr(str(tmp_path)) + "); import owned_launcher_probe"
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    subprocess.run([sys.executable, *flags, "-c", command], env=env, check=True, timeout=20)
+    assert sorted(p.name for p in tmp_path.iterdir()) == [module.name]
+    # An environment variable alone cannot protect an isolated interpreter.
+    subprocess.run([sys.executable, "-I", "-c", command], env=env, check=True, timeout=20)
+    assert (tmp_path / "__pycache__").is_dir()

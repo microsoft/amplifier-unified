@@ -106,7 +106,7 @@ def helper_xml(spec) -> str:
     child(action, "Command", spec.python)
     payload = _encoded({"home": spec.data_dir, "request": spec.request}, urlsafe=True)
     arguments = subprocess.list2cmdline([
-        "-I", "-m", "amplifier_web.windows_launcher_refresh", "--automatic", payload])
+        "-B", "-I", "-m", "amplifier_web.windows_launcher_refresh", "--automatic", payload])
     if len(arguments.encode("utf-16-le")) // 2 > 30000:
         raise ValueError("Helper action exceeds the Windows command-line budget.")
     child(action, "Arguments", arguments)
@@ -153,7 +153,15 @@ def owned_helper(xml, sid, data_dir) -> HelperSpec:
         for date in list(info.findall(service._q("Date"))):
             info.remove(date)
         _defaults(root, spec.sid)
-        if service._tree(root) != service._tree(ET.fromstring(helper_xml(spec))):
+        expected = ET.fromstring(helper_xml(spec))
+        arguments = root.find(f"{service._q('Actions')}/{service._q('Exec')}/{service._q('Arguments')}")
+        expected_arguments = expected.findtext(
+            f"{service._q('Actions')}/{service._q('Exec')}/{service._q('Arguments')}")
+        # Recognize the exact shipped task so its owner can replace it. Every
+        # other field still matches; the old command is never started again.
+        if arguments is not None and arguments.text == expected_arguments.removeprefix("-B "):
+            arguments.text = expected_arguments
+        if service._tree(root) != service._tree(expected):
             raise ValueError("The helper definition does not match its ownership metadata.")
         return spec
     except (ValueError, TypeError, KeyError, OverflowError, ET.ParseError, service._LookupFailed) as error:
@@ -166,10 +174,17 @@ def query(home) -> tuple[dict, HelperSpec | None]:
     return value, owned_helper(value.get("xml"), sid, home) if value["exists"] else None
 
 
+def _without_bytecode(xml):
+    arguments = ET.fromstring(xml).findtext(
+        f"{service._q('Actions')}/{service._q('Exec')}/{service._q('Arguments')}", "")
+    return arguments.startswith("-B ")
+
+
 def ensure(home, request_id, registration, python) -> None:
     value, previous = query(home)
     if (previous is not None and previous.request == request_id
-            and previous.registration == registration and previous.python == str(python)):
+            and previous.registration == registration and previous.python == str(python)
+            and _without_bytecode(value["xml"])):
         return
     if previous is not None and value["instances"] != 0:
         raise service.WindowsServiceError("The launcher helper is still running. Its task was not replaced.")
@@ -189,6 +204,9 @@ def start(home) -> None:
     value, spec = query(home)
     if spec is None:
         raise service.WindowsServiceError("The launcher helper task is not installed.")
+    if not _without_bytecode(value["xml"]):
+        ensure(home, spec.request, spec.registration, spec.python)
+        value, spec = query(home)
     service._scheduler("start", spec.sid, previous=value["xml"], name=task_name(spec.sid))
 
 
