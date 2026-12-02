@@ -283,6 +283,7 @@ def test_emulated_x64_python_cannot_qualify_an_arm_model_journey(monkeypatch):
 @pytest.fixture
 def installed_native(tmp_path, monkeypatch):
     import amplifier_web
+    from importlib import metadata
     from amplifier_web import application_retention
     root, exchange, local = (tmp_path / name for name in ("Amplifier", "exchange", "local"))
     executable = root / "bin/desktop/Amplifier.exe"
@@ -301,9 +302,13 @@ def installed_native(tmp_path, monkeypatch):
     def verified(selected_root, selected):
         verification.append((selected_root, selected))
         assert selected_root == root and selected == ARM_DESKTOP
-    desktop = SimpleNamespace(installed=installed, verified=verified)
+    owner = root / "host/python/Lib/site-packages/amplifier_web/windows_consumer_desktop.py"
+    owner.parent.mkdir(parents=True)
+    owner.write_text("# native selection owner fixture\n")
+    desktop = SimpleNamespace(installed=installed, verified=verified, __file__=str(owner))
     monkeypatch.setattr(amplifier_web, "windows_consumer_desktop", desktop, raising=False)
     monkeypatch.setitem(sys.modules, "amplifier_web.windows_consumer_desktop", desktop)
+    monkeypatch.setattr(metadata, "version", lambda name: ARM_APPLICATION["version"] if name == "amplifier-unified" else None)
     def process_references(paths):
         assert paths == [str(executable.parent)]
         return list(references)
@@ -364,6 +369,51 @@ def test_unverified_native_bytes_or_existing_output_never_start(installed_native
     with pytest.raises((ValueError, AssertionError)):
         case.native_checks(n.root, n.prepared, n.exchange)
     assert n.calls == []
+
+
+@pytest.mark.parametrize("observed", [None, {**ARM_DESKTOP, "source": "a" * 40}])
+def test_native_mismatch_keeps_observed_descriptor_before_refusing(installed_native, monkeypatch, observed):
+    n = installed_native
+    (n.root / "unified-setup-complete.json").write_text("completion exists")
+    (n.executable.parent / "client-manifest.json").write_text("manifest exists")
+    monkeypatch.setattr(n.desktop, "installed", lambda root: observed)
+    with pytest.raises(AssertionError, match="native selection changed"):
+        case.native_checks(n.root, n.prepared, n.exchange)
+    report = json.loads((n.exchange / "native-selection.json").read_text())
+    assert report == {"completionPresent": True, "manifestPresent": True, "readCompleted": True,
+        "observed": observed, "expected": ARM_DESKTOP, "ownerInInstalledPayload": True,
+        "owner": {"relativePath": "host/python/Lib/site-packages/amplifier_web/windows_consumer_desktop.py",
+                  "sha256": case.sha(n.desktop.__file__), "applicationVersion": "0.141.22"}}
+    assert n.calls == n.verification == []
+
+
+def test_native_reader_failure_records_only_safe_metadata_and_preserves_refusal(installed_native, monkeypatch):
+    n = installed_native
+    def refused(root):
+        raise PermissionError("private owner path and credential detail")
+    monkeypatch.setattr(n.desktop, "installed", refused)
+    with pytest.raises(PermissionError):
+        case.native_checks(n.root, n.prepared, n.exchange)
+    report = json.loads((n.exchange / "native-selection.json").read_text())
+    assert report["completionPresent"] is False and report["manifestPresent"] is False
+    assert report["readCompleted"] is False and report.get("observed") is None
+    assert report["ownerInInstalledPayload"] is True and report["errorType"] == "PermissionError"
+    assert report["expected"] == ARM_DESKTOP and report["owner"]["applicationVersion"] == "0.141.22"
+    assert "private owner" not in json.dumps(report)
+    assert n.calls == n.verification == []
+
+
+def test_native_reader_from_outside_installed_payload_is_refused_without_exposing_path(installed_native, monkeypatch):
+    n = installed_native
+    other = n.exchange / "foreign-native-owner.py"
+    other.write_text("# foreign source\n")
+    monkeypatch.setattr(n.desktop, "__file__", str(other))
+    with pytest.raises((ValueError, AssertionError)):
+        case.native_checks(n.root, n.prepared, n.exchange)
+    report = json.loads((n.exchange / "native-selection.json").read_text())
+    assert report["readCompleted"] is False and report["ownerInInstalledPayload"] is False
+    assert "owner" not in report and "foreign-native-owner" not in json.dumps(report)
+    assert n.calls == n.verification == []
 
 
 @pytest.mark.parametrize("missing", ["serverStopped", "windowsClosed", "privateProfileRemoved", "integratedHeader", "realZoom"])
@@ -863,6 +913,136 @@ def test_current_uninstall_is_held_while_the_installed_native_app_runs(current_c
         case.current_uninstall(c.stage, c.prepared, None)
 
 
+@pytest.mark.parametrize("never_started", [False, True])
+def test_cleanup_certificate_absence_requires_a_never_started_installation(tmp_path, monkeypatch, never_started):
+    from amplifier_web import windows_files
+    home, calls, pinned = tmp_path / "home", [], []
+    home.mkdir()
+    @contextmanager
+    def directory(path, *, owned_root, create=False):
+        calls.append((path, owned_root, create))
+        assert owned_root == home and create is False
+        if path == home:
+            pinned.append(True)
+            try:
+                yield SimpleNamespace()
+            finally:
+                pinned.pop()
+        else:
+            assert path == home / "config/tls" and pinned == [True]
+            raise FileNotFoundError("TLS was never created")
+            yield
+    monkeypatch.setattr(windows_files, "directory", directory)
+    monkeypatch.setattr(case.account, "certificate_marks", lambda path: pytest.fail("Missing TLS was read or created"))
+    if never_started:
+        assert case.certificate_for_cleanup(home, never_started=True) is None
+    else:
+        with pytest.raises(FileNotFoundError):
+            case.certificate_for_cleanup(home, never_started=False)
+    assert calls == [(home, home, False), (home / "config/tls", home, False)]
+    assert not (home / "config/tls").exists() and pinned == []
+
+
+@pytest.mark.parametrize("failure", ["inaccessible-parent", "inaccessible-tls", "missing-leaf", "malformed-tls"])
+def test_existing_or_inaccessible_tls_never_becomes_an_absent_certificate(tmp_path, monkeypatch, failure):
+    from amplifier_web import windows_files
+    home = tmp_path / "home"
+    tls = home / "config/tls"
+    tls.mkdir(parents=True)
+    @contextmanager
+    def directory(path, *, owned_root, create=False):
+        assert owned_root == home and create is False
+        if failure == "inaccessible-parent" and path == home or failure == "inaccessible-tls" and path == tls:
+            raise PermissionError("Private TLS custody refused")
+        yield SimpleNamespace()
+    def marks(path):
+        assert path == home
+        if failure == "missing-leaf":
+            raise FileNotFoundError("Existing TLS directory is incomplete")
+        if failure == "malformed-tls":
+            raise AssertionError("Existing TLS is not a valid key-less identity")
+        pytest.fail("Inaccessible TLS reached certificate reading")
+    monkeypatch.setattr(windows_files, "directory", directory)
+    monkeypatch.setattr(case.account, "certificate_marks", marks)
+    with pytest.raises((PermissionError, FileNotFoundError, AssertionError)):
+        case.certificate_for_cleanup(home, never_started=True)
+    assert tls.is_dir()
+
+
+def test_existing_valid_tls_keeps_the_canonical_certificate_reader(tmp_path, monkeypatch):
+    from amplifier_web import windows_files
+    home = tmp_path / "home"
+    (home / "config/tls").mkdir(parents=True)
+    calls = []
+    @contextmanager
+    def directory(path, *, owned_root, create=False):
+        assert owned_root == home and create is False
+        yield SimpleNamespace()
+    marks = ["Amplifier local root", "ABC123"]
+    monkeypatch.setattr(windows_files, "directory", directory)
+    monkeypatch.setattr(case.account, "certificate_marks", lambda path: calls.append(path) or marks)
+    assert case.certificate_for_cleanup(home, never_started=True) == marks
+    assert calls == [home]
+
+
+@pytest.mark.parametrize("with_certificate,certificate_result,accepted", [(False, "none", True),
+    (True, "removed", True), (False, "removed", False)])
+def test_current_uninstall_keeps_normal_delete_owner_with_or_without_tls(current_case, monkeypatch,
+                                                                       with_certificate, certificate_result, accepted):
+    from amplifier_web import windows_consumer_paths
+    c, events = current_case, []
+    case.current_fresh(c.prepared)
+    if with_certificate:
+        (c.exchange / "seed.started").write_text("started")
+    paths = {"home": c.home}
+    marks = ["Amplifier local root", "ABC123"] if with_certificate else None
+    monkeypatch.setattr(case, "bound_host", lambda prepared: (c.root, paths))
+    monkeypatch.setattr(windows_consumer_paths, "defaults", lambda root: paths)
+    monkeypatch.setattr(case, "native_absent", lambda root: events.append(("native-absent", root)))
+    def certificate(home, *, never_started=False):
+        events.append(("certificate", home, never_started))
+        return marks
+    monkeypatch.setattr(case, "certificate_for_cleanup", certificate)
+    again = object()
+    monkeypatch.setattr(case.account, "load", lambda *args: again)
+    removed = {"ok": True, "userDataRetained": False, "kept": [], "afterExit": True,
+               "programLeft": False, "certificate": certificate_result}
+    def delete(owner, root, notices):
+        assert owner is again and root == c.root
+        events.append(("delete", root))
+        notices.extend([
+            {"kind": "question", "answer": "yes", "cancel": True,
+             "message": "Uninstall Amplifier? Select Yes to delete them, together with the program files."},
+            {"kind": "question", "answer": "yes", "cancel": False,
+             "message": "Delete everything that Amplifier keeps in this folder? " + str(root) + " This cannot be undone."},
+        ])
+        return removed
+    monkeypatch.setattr(case.account, "delete_everything", delete)
+    trusted = iter([True, False])
+    def trusted_root(thumbprint):
+        assert with_certificate and thumbprint == marks[1]
+        events.append(("trusted-root", thumbprint))
+        return next(trusted)
+    monkeypatch.setattr(case.account, "windows_root_has", trusted_root)
+    @contextmanager
+    def answering(steps, asked, operation, answer, actual_marks):
+        assert with_certificate and actual_marks == marks and (operation, answer) == ("delete", "yes")
+        events.append(("consent", operation))
+        asked.append({"theQuestion": True, "answer": "yes"})
+        yield
+    monkeypatch.setattr(case.account, "answering", answering)
+    if accepted:
+        result = case.current_uninstall(c.stage, c.prepared, None)
+        assert result["ok"] is True and result["uninstall"] == removed
+    else:
+        with pytest.raises(AssertionError, match="certificate outcome"):
+            case.current_uninstall(c.stage, c.prepared, None)
+    assert ("certificate", c.home, not with_certificate) in events
+    assert events.count(("delete", c.root)) == 1
+    assert (("consent", "delete") in events) is with_certificate
+    assert sum(event[0] == "trusted-root" for event in events) == (2 if with_certificate else 0)
+
+
 def test_current_child_retains_failed_phase_without_printing_private_subprocess_output(current_case, monkeypatch):
     c = current_case
     case.current_fresh(c.prepared)
@@ -874,6 +1054,21 @@ def test_current_child_retains_failed_phase_without_printing_private_subprocess_
         case.current_child(c.prepared, "installed-python", "seed", timeout=600)
     assert c.saved["inno-seed.json"] == failed
     assert "private-output" not in str(error.value) + json.dumps(c.saved)
+
+
+def test_current_child_retains_native_selection_diagnostic_even_when_phase_fails(current_case, monkeypatch):
+    c = current_case
+    case.current_fresh(c.prepared)
+    failed = {"ok": False, "finished": True, "errorType": "AssertionError"}
+    observed = {"readCompleted": True, "observed": None, "expected": ARM_DESKTOP,
+                "completionPresent": True, "manifestPresent": False}
+    monkeypatch.setattr(case.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=1))
+    records = {"native.json": failed, "native-selection.json": observed}
+    monkeypatch.setattr(case.account, "read_json", lambda path: records.get(path.name))
+    with pytest.raises(AssertionError, match="no replay"):
+        case.current_child(c.prepared, "installed-python", "native", timeout=360)
+    assert c.saved["inno-native.json"] == failed
+    assert c.saved["inno-native-selection.json"] == observed
 
 
 def test_current_child_timeout_retains_partial_report_and_does_not_replay(current_case, monkeypatch):

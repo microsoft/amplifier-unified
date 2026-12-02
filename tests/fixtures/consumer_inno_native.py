@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import nullcontext
 import hashlib
+from importlib import metadata
 import importlib.util
 import json
 import os
@@ -253,9 +255,10 @@ def current_child(prepared, program, phase, *, timeout):
             name = "inno-cleanup-child.json" if phase == "cleanup" else "inno-" + phase + ".json"
             account.save(name, value)
         if phase == "native":
-            native = account.read_json(exchange / "native-checks.json")
-            if native is not None:
-                account.save("inno-native-checks.json", native)
+            for name in ("native-checks", "native-selection"):
+                native = account.read_json(exchange / (name + ".json"))
+                if native is not None:
+                    account.save("inno-" + name + ".json", native)
     account.need(result.returncode == 0 and value and value.get("finished") and value.get("ok"),
                  "The original current-account phase did not complete; no replay")
     return value
@@ -384,10 +387,32 @@ def native_absent(root):
                  "An installed native process remains; repair and uninstall are held")
 
 
-def native_selection(root, prepared):
+def native_selection(root, prepared, *, evidence=None):
     from amplifier_web import windows_consumer_desktop as desktop
+    from amplifier_web.windows_uninstall import COMPLETE
     expected = INSTALLERS[prepared["target"]]["desktop"]
-    account.need(desktop.installed(root) == expected, "The installed native selection changed")
+    # Presence is diagnostic only. The installed canonical private reader still
+    # validates the selection, then verified() checks its full native inventory.
+    report = {"expected": expected, "completionPresent": os.path.lexists(root / COMPLETE),
+              "manifestPresent": os.path.lexists(root / "bin/desktop/client-manifest.json"),
+              "readCompleted": False, "ownerInInstalledPayload": False}
+    try:
+        owner = Path(desktop.__file__).resolve(strict=True)
+        relative = owner.relative_to(root.resolve(strict=True))
+        report["ownerInInstalledPayload"] = relative == Path("host/python/Lib/site-packages/amplifier_web/windows_consumer_desktop.py")
+        account.need(report["ownerInInstalledPayload"], "Use the installed native selection owner")
+        version = metadata.version("amplifier-unified")
+        report["owner"] = {"relativePath": relative.as_posix(), "sha256": sha(owner),
+                           "applicationVersion": version if re.fullmatch(r"\d+\.\d+\.\d+", version) else "unrecognized"}
+        observed = desktop.installed(root)
+        report.update(readCompleted=True, observed=observed)
+    except BaseException as error:
+        report["errorType"] = type(error).__name__
+        raise
+    finally:
+        if evidence is not None:
+            evidence.write_text(json.dumps(report), encoding="utf-8")
+    account.need(observed == expected, "The installed native selection changed")
     desktop.verified(root, expected)
     return expected
 
@@ -406,7 +431,7 @@ def native_before_repair(root):
 def native_checks(root, prepared, exchange):
     """Run the installed ARM app's own finite tests, never its normal tray entry."""
     account.need(sysconfig.get_platform() == "win-arm64", "Native checks require the installed ARM interpreter")
-    selected_desktop = native_selection(root, prepared)
+    selected_desktop = native_selection(root, prepared, evidence=exchange / "native-selection.json")
     native_absent(root)
     executable = root / "bin/desktop/Amplifier.exe"
     with executable.open("rb") as stream:
@@ -719,18 +744,38 @@ def current_uninstall(stage, prepared, steps):
     if INSTALLERS[prepared["target"]].get("desktop"):
         native_absent(root)
     again = account.load("inno_cleanup_owner", stage / "tests/fixtures/windows_start_again_native.py")
-    marks, notices, asked = account.certificate_marks(paths["home"]), [], []
-    was_trusted = account.windows_root_has(marks[1])
-    with account.answering(steps, asked, "delete", "yes", marks):
+    never_started = not any((Path(prepared["exchange"]) / (phase + ".started")).exists()
+                            for phase in ("seed", "retained"))
+    marks, notices, asked = certificate_for_cleanup(paths["home"], never_started=never_started), [], []
+    was_trusted = marks is not None and account.windows_root_has(marks[1])
+    with (account.answering(steps, asked, "delete", "yes", marks) if marks is not None else nullcontext()):
         removed = account.delete_everything(again, root, notices)
     account.need(account.delete_questions(notices, root), "The exact two delete choices were not recorded")
     account.need(removed.get("ok") is True and removed.get("userDataRetained") is False
                  and removed.get("kept") == [] and removed.get("afterExit") is True
                  and not removed.get("programLeft"), "The normal uninstall did not finish")
-    account.need(not account.windows_root_has(marks[1]), "The owned certificate remains trusted")
+    account.need(removed.get("certificate") == "none" if marks is None else not account.windows_root_has(marks[1]),
+                 "The owned certificate outcome was not confirmed")
     account.need(not was_trusted or account.one_question(asked, "yes"), "The exact owned trust deletion was not confirmed")
     return {"ok": True, "uninstall": removed, "certificateAbsent": True,
+            "certificateState": "not-created" if marks is None else "absent-after-uninstall",
             "runnerAccountRetained": True, "runnerSessionRetained": True}
+
+
+def certificate_for_cleanup(home, *, never_started=False):
+    """Do not invent TLS merely to clean up an installation that never started."""
+    from amplifier_web.windows_files import directory
+    tls = home / "config/tls"
+    with directory(home, owned_root=home, create=False):
+        try:
+            with directory(tls, owned_root=home, create=False):
+                return account.certificate_marks(home)
+        except FileNotFoundError:
+            # An existing directory with partial material remains a refusal.
+            # Only the admitted fresh /NOSTART case can have no TLS yet.
+            if not never_started or os.path.lexists(tls):
+                raise
+            return None
 
 
 def remove_current_state(stage, prepared):
@@ -798,7 +843,7 @@ def cleanup_current():
 def cleanup():
     stage, exchange = account.folders()
     (stage / "connection.json").unlink(missing_ok=True)
-    for phase in ("fresh", "native", "native-checks", "seed", "repair", "retained"):
+    for phase in ("fresh", "native", "native-checks", "native-selection", "seed", "repair", "retained"):
         value = account.read_json(exchange / (phase + ".json"))
         if value is not None:
             account.save("inno-" + phase + ".json", value)
