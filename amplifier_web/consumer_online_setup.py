@@ -60,7 +60,7 @@ async def run(value):
                "archive": value["archive"], "delivery": value["delivery"],
                "revision": value["revision"], "version": value["version"], "target": value["target"],
                "selection": found["selection"], "releaseChannel": chosen}
-    if value.get("makeSharedPrivate"):
+    if value.get("makeSharedPrivate") and found.get("sharedFolderPrivacy"):
         request["makeSharedPrivate"] = True
     if "startup" in value:
         request["startup"] = value["startup"]

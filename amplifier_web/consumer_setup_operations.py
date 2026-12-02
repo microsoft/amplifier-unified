@@ -83,6 +83,59 @@ def _finished(saved):
         saved.get("kind") == "consumer" and saved.get("phase") == "failed" and not saved.get("repair"))
 
 
+def _preparation_retry(root, saved):
+    """Find the old script again only when preparation never created a payload."""
+    from . import consumer_setup_discovery as discovery
+    privacy = saved.get("sharedFolderPrivacy")
+    if (saved.get("kind") != "script" or saved.get("phase") != "failed"
+            or ("sharedFolderPrivacy" in saved
+                and (not isinstance(privacy, dict) or privacy.get("status") != "completed"))
+            or any(key in saved for key in ("home", "launcher", "network", "service", "repair"))):
+        raise ValueError("This setup operation needs its original recovery; its files were kept.")
+    _handle({"id": saved["id"], "root": str(root)})
+    discovery._directory(root)
+    previous = saved.get("priorPreparations", [])
+    if (not isinstance(previous, list)
+            or any(not isinstance(item, str) or not re.fullmatch("[a-f0-9]{32}", item)
+                   or item == saved["id"] for item in previous)
+            or len(set(previous)) != len(previous)):
+        raise ValueError("The earlier preparation evidence changed; its files were kept.")
+    evidence = {installation.repair_folder(root, item) for item in previous}
+    expected = {root / name for name in (RECORD, installation.RECORD, ".consumer-setup-operation.lock")}
+    if set(root.iterdir()) != expected | evidence:
+        raise ValueError("Setup has additional or partially prepared files. Keep them for recovery.")
+    # Prior failures are inert evidence, never payloads or execution authority.
+    # Check only their private shape, without rereading historical contents.
+    for folder in evidence:
+        discovery._directory(folder)
+        if {path.name for path in folder.iterdir()} != {"previous-operation.json", "previous-installation.json"}:
+            raise ValueError("The earlier preparation evidence changed; its files were kept.")
+        for path in folder.iterdir():
+            info = installation._root(path).stat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) & 0o077):
+                raise ValueError("The earlier preparation evidence is not private to this account.")
+    if discovery._read(root / ".consumer-setup-operation.lock"):
+        raise ValueError("The preparation lock changed; its files were kept.")
+    value = installation._read(root / installation.RECORD)
+    original = installation._identity(root, value["delivery"], saved["version"], saved["revision"],
+                                      installation._target(), existing=value.get("paths"))
+    if not value.get("paths") or value != {**original, "phase": "preparing"}:
+        raise ValueError("Setup passed initial preparation or its identity changed. Keep its recovery evidence.")
+    if privacy and privacy.get("path") != value["paths"]["shared"]:
+        raise ValueError("The folder privacy result belongs to another installation.")
+    found, identity, locations = discovery._discover(root, reserved=True)
+    if (found.get("kind") != "script" or locations is None
+            or {key: str(locations[key]) for key in value["paths"]} != value["paths"]):
+        raise ValueError("The existing installation changed; its files were kept.")
+    found = {"schemaVersion": 1, "ok": True, **found, "selection": discovery._selection(identity),
+             "operation": None, "message": "Ready to retry setup. Your existing installation was kept."}
+    raw = {name: discovery._read(root / name) for name in (RECORD, installation.RECORD)}
+    if json.loads(raw[RECORD]) != saved or json.loads(raw[installation.RECORD]) != value:
+        raise ValueError("The saved preparation changed. Check setup again.")
+    return found, locations, identity["ownershipDirectory"], raw
+
+
 async def _settled_thread(function, *args, on_cancel=None, **kwargs):
     """A cancelled maintenance owner waits for its filesystem work to end."""
     task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
@@ -276,6 +329,11 @@ async def discover(destination):
     if os.path.lexists(root / RECORD):
         saved = installation._read(root / RECORD)
         if not _finished(saved):
+            if saved.get("kind") == "script" and saved.get("phase") == "failed":
+                try:
+                    return _preparation_retry(root, saved)[0]
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
             return await observe({"id": saved.get("id"), "root": str(root)})
     found = discovery.discover(root)
     if found.get("kind") == "consumer":
@@ -320,13 +378,16 @@ async def prepare(value):
                                if k not in {"action", "selection", "makeSharedPrivate", "releaseChannel"}})
     root = installation._root(payload["destination"])
     fingerprint = _fingerprint(value)
+    retry = None
     if os.path.lexists(root / RECORD):
         previous = installation._read(root / RECORD)
-        if previous.get("requestSha256") == fingerprint and not _finished(previous):
+        if previous.get("kind") == "script" and previous.get("phase") == "failed":
+            retry = _preparation_retry(root, previous)
+        elif previous.get("requestSha256") == fingerprint and not _finished(previous):
             return await observe({"id": previous.get("id"), "root": str(root)})
-        if not _finished(previous):
+        elif not _finished(previous):
             raise ValueError("Another setup operation is saved here. Check its progress first.")
-    found = discovery.discover(root)
+    found = retry[0] if retry else discovery.discover(root)
     if found.get("kind") not in {"fresh", "script", "consumer"}:
         raise ValueError(found.get("message") or "Use this installation's normal updater.")
     if found.get("selection") != value["selection"]:
@@ -367,8 +428,9 @@ async def prepare(value):
         raise ValueError("Confirm making this Amplifier folder private before continuing. Its files were kept.")
     if value.get("makeSharedPrivate") is True and not privacy:
         raise ValueError("The folder privacy choice no longer matches this installation. Check it again.")
-    locations, selected_ownership = (discovery.resolve(value["selection"], root,
-        allow_private_folder=bool(privacy), with_ownership=True) if found["kind"] == "script" else (None, None))
+    locations, selected_ownership = (retry[1:3] if retry else
+        discovery.resolve(value["selection"], root, allow_private_folder=bool(privacy), with_ownership=True)
+        if found["kind"] == "script" else (None, None))
     if locations:
         from . import application_generations as generations
         from .app_updates import version_tuple
@@ -383,7 +445,8 @@ async def prepare(value):
     if locations and any(root == locations[key] or root.is_relative_to(locations[key])
                          for key in ("home", "shared", "ownership")):
         raise ValueError("Keep the application outside the existing data folders.")
-    _create_root(root)
+    if not retry:
+        _create_root(root)
     startup = (value.get("startup", found.get("service", {}).get("state") == "running")
                if locations else payload["startup"])
     saved = {"schemaVersion": 1, "id": uuid.uuid4().hex, "root": str(root),
@@ -391,13 +454,23 @@ async def prepare(value):
              "startup": startup, "version": payload["version"],
              "revision": payload["revision"],
              **({"releaseChannel": value["releaseChannel"]} if "releaseChannel" in value else {})}
-    _save(root, saved)
     identity = installation._identity(root, payload["delivery"], payload["version"],
         payload["revision"], payload["target"],
         existing={k: str(locations[k]) for k in ("home", "shared", "ownership", "workspace")}
             if locations else None)
-    installation._write(root / installation.RECORD, {**identity, "phase": "preparing"})
     with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
+        if retry:
+            if _preparation_retry(root, previous) != retry:
+                raise ValueError("The installation changed before retry. Check setup again.")
+            from .deployment import write_private
+            folder = installation.repair_folder(root, previous["id"])
+            folder.mkdir(mode=0o700)
+            for name, raw in retry[3].items():
+                name = "previous-operation.json" if name == RECORD else "previous-installation.json"
+                write_private(folder / name, raw.decode("utf-8"))
+            saved["priorPreparations"] = [*previous.get("priorPreparations", []), previous["id"]]
+        _save(root, saved)
+        installation._write(root / installation.RECORD, {**identity, "phase": "preparing"})
         securing = False
         try:
             if privacy:
@@ -493,8 +566,9 @@ async def observe(operation):
     from . import consumer_adoption as adoption
     from .consumer_setup import _observe
     root, saved = _handle(operation)
+    privacy = saved.get("sharedFolderPrivacy", {})
     if (saved["phase"] in {"preparing", "stopping", "activating", "starting", "securing-shared-folder"}
-            or saved.get("sharedFolderPrivacy", {}).get("status") in {"started", "unknown"}):
+            or not isinstance(privacy, dict) or privacy.get("status") in {"started", "unknown"}):
         return _result(saved, status="unknown", message="Setup may still be running or may have been interrupted. Check progress; do not start another installation.")
     if saved["phase"] in {"prepared", "waiting", "failed", "rolled-back"}:
         return _result(saved)
