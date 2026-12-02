@@ -187,6 +187,13 @@ replacement or restart is never automatically repeated. Explicit stopped recover
 restores only its exact software bindings and clears only its own restart intent,
 keeping the earlier failure and all chats, Stop state, queues and settings.
 
+A later supported repair can also supersede an older pending app restart. The
+readiness owner verifies the exact installed release's public delivery, package
+graph, import probe and authenticated listener before retiring that wait. For a
+split release it compares the immutable public recipe with the serving recipe,
+not today's channel selection or a legacy complete ZIP. The earlier attempt stays
+failed in history; an uncertain replacement or requested feature remains fenced.
+
 Older POSIX script installations use the same post-acknowledgement maintenance
 cadence but keep their uv installation owner. Their environments contain paths
 that cannot be relocated. Maintenance reinstalls the exact current official

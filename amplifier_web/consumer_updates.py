@@ -328,13 +328,23 @@ async def _small_asset(client, url, limit):
         raise RuntimeError("The complete consumer release could not be reached") from error
 
 
-async def release_delivery(version, revision, target):
-    """Select one complete payload from the existing public checksum channel."""
+async def release_delivery(version, revision, target, *, composed=False):
+    """Verify the immutable public delivery of one exact installed release."""
     import hashlib
     import httpx
     version = artifacts.stable_version(version)
     if target not in TARGETS:
         raise ValueError("Unsupported consumer platform")
+    if composed:
+        import asyncio
+        from . import release_channels
+        url = (f"{artifacts.SOURCE}/releases/download/v{version}/"
+               f"amplifier-release-{version}-{target}.json")
+        raw = await asyncio.to_thread(release_channels.read_public, url)
+        delivery = release_channels.delivery({"recipe": release_channels.decode(raw)})
+        if delivery["recipe"]["revision"] != revision:
+            raise ValueError("Published recipe differs from the installed source")
+        return validate_delivery(delivery, version=version, target=target)
     filename = f"amplifier-unified-{version}-{target}.zip"
     manifest_name = filename.removesuffix(".zip") + ".manifest.json"
     base = f"{artifacts.SOURCE}/releases/download/v{version}/"

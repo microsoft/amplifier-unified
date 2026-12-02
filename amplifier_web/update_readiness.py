@@ -273,8 +273,10 @@ async def qualify_successor(manager, target):
         packaged = running_runtime(getattr(manager, 'home', None))
         if packaged is not None:
             revision = await release_revision(app_updates.github_read, tag)
-            delivery = await release_delivery(tag, revision, packaged.manifest['target'])
-            if delivery != current_delivery(manager.home):
+            current = current_delivery(manager.home)
+            delivery = await release_delivery(identity['version'], revision, packaged.manifest['target'],
+                composed=isinstance(current, dict) and current.get('kind') == 'composed')
+            if delivery != current:
                 return None
         else:
             output = await app_updates.process('git', 'ls-remote', app_updates.SOURCE,
