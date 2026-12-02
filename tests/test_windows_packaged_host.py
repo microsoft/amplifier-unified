@@ -469,6 +469,82 @@ async def test_task_environment_still_verifies_the_stable_payload(installed, mon
     assert inventories == [t.root]
 
 
+@pytest.mark.parametrize('baseline', [False, True])
+@pytest.mark.parametrize('changed', ['qualification', 'manifest', 'preparation'])
+async def test_host_prepares_serving_observation_before_listener_without_another_scan(
+        installed, monkeypatch, baseline, changed):
+    import io
+    import os
+    from amplifier_web import cli, consumer_runtime, host_dependencies, windows_hidden_console, windows_task_runtime
+    t = installed
+    active = generations.active(t.home)
+    folder = t.root / 'host' if baseline else active['folder'] / 'payload'
+    marker = t.root / native.QUALIFICATION if baseline else active['folder'] / 'validated.json'
+    if baseline:
+        # The original stable installation (also selected after rollback).
+        (t.home / 'updates/application-active.json').unlink()
+        monkeypatch.setattr(sys, 'prefix', str(folder / 'python'))
+    spec = SimpleNamespace(python=str(t.root / 'host/python/pythonw.exe'),
+                           data_dir=str(t.home), workspace=str(t.home), supervised=True)
+    events, reads = [], []
+    class Runner:
+        exit_code = 0
+        def __init__(self, spec): events.append('starting')
+        def phase(self, phase): events.append(phase)
+        def stop_requested(self): return False
+    monkeypatch.setattr(windows_hidden_console, 'ensure_hidden_console', lambda: {'status': 'hidden'})
+    monkeypatch.setattr(service, '_read', lambda home: ({'state': 4}, spec))
+    monkeypatch.setattr(windows_task_runtime, 'Runner', Runner)
+    monkeypatch.setattr(windows_task_runtime, 'PrivateLog', lambda spec: io.StringIO())
+    monkeypatch.setattr(service, 'sys', SimpleNamespace(executable=str(folder / 'python/pythonw.exe'), argv=[]))
+    def prepare():
+        if changed == 'preparation':
+            (folder / 'python/pythonw.exe').write_bytes(b'MZ changed during preparation')
+    monkeypatch.setattr(host_dependencies, 'prepare_environment', prepare)
+    monkeypatch.setattr(cli, '_parse', lambda: None)
+    # Exercise the real Windows receipt signatures without changing this
+    # POSIX test process's Path or operating-system implementation.
+    monkeypatch.setattr(updates, 'os', SimpleNamespace(name='nt', environ=os.environ))
+    updates._observed_runtime.cache_clear()
+    original = consumer_runtime.load_runtime
+    def inventory(*args, **kwargs):
+        reads.append((Path(args[0]), 'listening' in events))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(consumer_runtime, 'load_runtime', inventory)
+    monkeypatch.setattr(updates, 'load_runtime', inventory)
+    def serve(*args, **kwargs):
+        # Explicit launch verification plus first serving observation: both
+        # before listening. Readiness inherits no success, only that existing
+        # observation; an unchanged read does not pay for a third scan.
+        assert reads == [(folder, False), (folder, False)]
+        events.append('listening')
+        first = updates.running_runtime(t.home)
+        assert first is updates.running_runtime(t.home)
+        assert len(reads) == 2
+        if changed == 'qualification':
+            (folder / 'python/pythonw.exe').write_bytes(b'MZ changed after preparation')
+            marker.write_bytes(marker.read_bytes() + b'\n')
+        else:
+            manifest = folder / 'bundle.json'
+            manifest.write_bytes(manifest.read_bytes() + b'\n')
+        with pytest.raises(ValueError, match='inventory' if changed == 'qualification'
+                           else 'Bundle differs from the selected release'):
+            updates.running_runtime(t.home)
+        assert reads == [(folder, False), (folder, False), (folder, True)]
+    monkeypatch.setattr(cli, '_serve', serve)
+    try:
+        if changed == 'preparation':
+            with pytest.raises(ValueError, match='inventory'):
+                service._serve_host(spec)
+            assert events == ['starting', 'failed']
+            assert reads == [(folder, False), (folder, False)]
+        else:
+            assert service._serve_host(spec) == 0
+            assert events == ['starting', 'listening', 'stopped']
+    finally:
+        updates._observed_runtime.cache_clear()
+
+
 def test_new_payload_names_remain_foreign_to_legacy_uninstall():
     from amplifier_web import windows_uninstall as uninstall
     names = ["host", "bin", "host.zip"]
