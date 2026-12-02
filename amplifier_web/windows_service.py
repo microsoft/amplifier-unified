@@ -1001,9 +1001,11 @@ async def _launch_owned_host(spec, python, restart, *, stop_runs=(), packaged=Fa
             if result.guard_returncode is None or late and (not previous or any(
                     late[key] != previous[key] for key in ("registration", "run", "pid", "created", "image"))):
                 raise WindowsServiceError("The background host identity changed during launch cleanup.")
-            runtime.record_failure(spec, WindowsServiceError(
-                "The background host did not publish its new identity. Its owned launch was closed."
-                + (" Pending startup output was discarded." if result.output_discarded else "")), "launcher")
+            error = (WindowsServiceError(
+                "The background host did not publish its new identity. Its owned launch was closed. Pending startup output was discarded.")
+                if result.output_discarded else WindowsServiceError(
+                "The background host did not publish its new identity. Its owned launch was closed."))
+            runtime.record_failure(spec, error, "launcher")
             return None, 1, True
         if result.guard_returncode != 0 or result.payload_returncode is None or result.output_discarded:
             raise WindowsServiceError("The background host launch tree did not settle.")
