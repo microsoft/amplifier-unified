@@ -18,7 +18,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from prepare_consumer_native_prerequisites import developer_environment
+from prepare_consumer_native_prerequisites import binding_environment, developer_environment
 
 SOURCE = "https://files.pythonhosted.org/packages/source/p/primp/primp-0.15.0.tar.gz"
 SOURCE_SHA256 = "1af8ea4b15f57571ff7fc5e282a82c5eb69bc695e19b8ddeeda324397965b30a"
@@ -158,6 +158,9 @@ def probe(output, work):
                       ("standalone", Path(env.get("ProgramFiles", "C:/Program Files")) / "LLVM/bin/libclang.dll"),
                       ("visual-studio", Path(env["VSINSTALLDIR"]) / "VC/Tools/Llvm/ARM64/bin/libclang.dll")]
         result["installedLibraries"] = [library_identity(path) for _, path in candidates if path is not None and path.is_file()]
+        pinned, result["pinnedBindingToolchain"] = binding_environment(work, env)
+        shutil.copyfile(work / "bindgen-clang-extraction.log", output / "bindgen-clang-extraction.log")
+        candidates.append(("pinned-llvm21", Path(pinned["LIBCLANG_PATH"])))
         source = work / "source"
         with urllib.request.urlopen(SOURCE, timeout=60) as response:
             raw = response.read(8 * 1024 * 1024)
@@ -188,6 +191,8 @@ def probe(output, work):
             selected = dict(env)
             if library is not None:
                 selected["LIBCLANG_PATH"] = str(library)
+            if name == "pinned-llvm21":
+                selected.update(pinned)
             log = output / (name + ".log")
             try:
                 run([executable, output / (name + "-bindings.rs")], env=selected, cwd=work,
