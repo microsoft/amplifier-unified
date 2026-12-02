@@ -175,6 +175,15 @@ does not download or install another dependency graph. The existing Setup
 operation record owns the copy and the previous stable program. There is no
 additional service, timer, launcher or operation database.
 
+The Setup journal has one shared 8 MiB read/write budget: repair retains two
+installation identities and the original record in hex (four 1 MiB record
+budgets), plus current saved-work/worker evidence, pointer bytes and metadata.
+Installation records retain their 1 MiB limit. Setup, startup channel selection
+and retention use the journal's bound, including archived prior operations.
+The writer refuses an oversized record before publishing it or replacing program
+files; a size refusal is distinct from a private-file ownership refusal. Existing
+evidence is neither truncated nor reclassified to fit the limit.
+
 Preparation and the saved-work scan run outside runtime admission. Final admission
 holds the runtime lifecycle owner followed by the update manager, rechecks file
 witnesses and current intent, and saves the ordinary same-version restart marker

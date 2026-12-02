@@ -135,8 +135,8 @@ async def test_interrupted_replace_is_not_replayed_and_explicit_rollback_keeps_d
                 return result
             patch.setattr(Path, "rename", fail_move)
         elif boundary == "after-record":
-            def fail_write(path, value):
-                write(path, value)
+            def fail_write(path, value, **kwargs):
+                write(path, value, **kwargs)
                 if path == root / installation.RECORD:
                     raise OSError("lost after record")
             patch.setattr(installation, "_write", fail_write)
@@ -173,14 +173,18 @@ async def test_changed_stop_after_preparation_prevents_replacement(current, deli
     assert (home / "updates/application-active.json").exists()
 
 
-async def test_completed_operation_allows_new_explicit_repair_but_unknown_one_does_not(current, delivery):
+@pytest.mark.parametrize("large_journal", [False, True])
+async def test_completed_operation_allows_new_explicit_repair_but_unknown_one_does_not(current, delivery, large_journal):
     root, _, _, _, _ = current
-    installation._write(root / operations.RECORD, {"schemaVersion": 1, "id": "b" * 32, "root": str(root),
-        "phase": "installed", "kind": "fresh", "requestSha256": "earlier"})
+    prior = {"schemaVersion": 1, "id": "b" * 32, "root": str(root),
+        "phase": "installed", "kind": "fresh", "requestSha256": "earlier"}
+    if large_journal:
+        prior["repair"] = {"snapshot": {"sessions": [{"nextMessage": {"text": "kept" * (512 * 1024)}}]}}
+    operations._save(root, prior)
     result = await prepare(current, delivery)
     assert result["status"] == "prepared" and result["operation"]["id"] != "b" * 32
-    saved = installation._read(installation.repair_folder(root, result["operation"]["id"]) / "previous-operation.json")
-    assert saved["id"] == "b" * 32
+    saved = operations.read(installation.repair_folder(root, result["operation"]["id"]) / "previous-operation.json")
+    assert saved == prior
     current_record = installation._read(root / operations.RECORD)
     current_record["phase"] = "activating"
     installation._write(root / operations.RECORD, current_record)

@@ -22,6 +22,15 @@ from filelock import FileLock
 from . import consumer_installation as installation
 
 RECORD = "consumer-setup-operation.json"
+# Repair keeps two installation identities plus the original bytes in hex
+# (four record budgets), current saved-work/worker evidence, a hex application
+# pointer and operation metadata. All readers and writers share this bound.
+MAX_RECORD_BYTES = 8 * installation.MAX_RECORD_BYTES
+
+
+def read(path):
+    """Read the current or retained Setup journal with its evidence budget."""
+    return installation._read(path, max_bytes=MAX_RECORD_BYTES)
 
 
 def _fingerprint(value):
@@ -33,7 +42,7 @@ def _handle(value):
             or not isinstance(value["id"], str) or not re.fullmatch("[a-f0-9]{32}", value["id"])):
         raise ValueError("Choose the saved setup operation.")
     root = installation._root(value["root"])
-    saved = installation._read(root / RECORD)
+    saved = read(root / RECORD)
     if (saved.get("schemaVersion") != 1 or saved.get("id") != value["id"]
             or saved.get("root") != str(root)):
         raise ValueError("This setup operation belongs to another installation.")
@@ -41,7 +50,7 @@ def _handle(value):
 
 
 def _save(root, saved):
-    installation._write(root / RECORD, saved)
+    installation._write(root / RECORD, saved, max_bytes=MAX_RECORD_BYTES)
 
 
 def _create_root(root):
@@ -195,7 +204,7 @@ async def settle_running(manager):
     try:
         original, selected, _, _ = await _settled_thread(installation.running_selection, manager.home, identity)
         root = Path(original["root"])
-        prior = installation._read(root / RECORD) if os.path.lexists(root / RECORD) else None
+        prior = read(root / RECORD) if os.path.lexists(root / RECORD) else None
         waiting = bool(prior and prior.get("phase") == "waiting" and not (prior.get("repair") or {}).get("expectedRestart")
                        and (prior.get("settlement") or {}).get("generation") == selected["generation"])
         if prior and not waiting and (not _finished(prior) or (prior.get("settlement") or {}).get("generation") == selected["generation"]):
@@ -207,7 +216,7 @@ async def settle_running(manager):
         if references["protected"]:
             return False
         with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
-            current = installation._read(root / RECORD) if os.path.lexists(root / RECORD) else None
+            current = read(root / RECORD) if os.path.lexists(root / RECORD) else None
             if current != prior:
                 return False
             saved = {"schemaVersion": 1, "id": prior["id"] if waiting else uuid.uuid4().hex, "root": str(root),
@@ -219,13 +228,14 @@ async def settle_running(manager):
             if not waiting:
                 folder.mkdir(mode=0o700)
             if prior and not waiting:
-                installation._write(folder / "previous-operation.json", prior)
+                installation._write(folder / "previous-operation.json", prior, max_bytes=MAX_RECORD_BYTES)
             _save(root, saved)
             repair, captured, admission = await _settled_thread(installation.prepare_settlement, manager.home, saved["id"], identity)
             if captured != selected:
                 raise ValueError("The selected application changed during preparation.")
-            saved.update(phase="prepared", repair=repair, network=repair["network"])
-            _save(root, saved)
+            prepared = {**saved, "phase": "prepared", "repair": repair, "network": repair["network"]}
+            _save(root, prepared)
+            saved = prepared
             async with manager.service.runtime_lifecycle():
                 async with manager.lock:
                     if retention.maintenance_blocked(manager, owned_lock=True) or manager.blockers():
@@ -298,7 +308,7 @@ async def acknowledge_settlement(manager, health, target):
         root = Path(current["root"])
         if not os.path.lexists(root / RECORD):
             return True
-        saved = installation._read(root / RECORD)
+        saved = read(root / RECORD)
         if not saved.get("settlement") or saved.get("id") != target.get("attemptId"):
             return True
         repair = saved["repair"]
@@ -319,7 +329,7 @@ async def acknowledge_settlement(manager, health, target):
         if str(path) != repair["servicePath"] or hashlib.sha256(registration).hexdigest() != repair["serviceSha256"]:
             return False
         with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
-            if (installation._read(root / RECORD) != saved or installation.record(manager.home) != current
+            if (read(root / RECORD) != saved or installation.record(manager.home) != current
                     or generations.binding_bytes(manager.home) is not None
                     or not owns_settlement_restart(manager.service.state["updates"].get("pendingRestart"), repair["expectedRestart"])
                     or any(health.get(key) != manager.running_identity.get(key) for key in ("version", "revision", "instanceId"))):
@@ -336,7 +346,7 @@ async def discover(destination):
     from . import consumer_setup_discovery as discovery
     root = installation._root(destination)
     if os.path.lexists(root / RECORD):
-        saved = installation._read(root / RECORD)
+        saved = read(root / RECORD)
         if not _finished(saved):
             if saved.get("kind") == "script" and saved.get("phase") == "failed":
                 try:
@@ -348,7 +358,7 @@ async def discover(destination):
     if found.get("kind") == "consumer":
         current_root = installation._root(found["root"])
         if os.path.lexists(current_root / RECORD):
-            saved = installation._read(current_root / RECORD)
+            saved = read(current_root / RECORD)
             if not _finished(saved):
                 return await observe({"id": saved.get("id"), "root": str(current_root)})
         found["canRepair"] = True
@@ -389,7 +399,7 @@ async def prepare(value):
     fingerprint = _fingerprint(value)
     retry = None
     if os.path.lexists(root / RECORD):
-        previous = installation._read(root / RECORD)
+        previous = read(root / RECORD)
         if previous.get("kind") == "script" and previous.get("phase") == "failed":
             retry = _preparation_retry(root, previous)
         elif previous.get("requestSha256") == fingerprint and not _finished(previous):
@@ -407,7 +417,7 @@ async def prepare(value):
         root = installation._root(found["root"])
         with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
             discovery.resolve(value["selection"], payload["destination"])
-            prior = installation._read(root / RECORD) if os.path.lexists(root / RECORD) else None
+            prior = read(root / RECORD) if os.path.lexists(root / RECORD) else None
             if prior and not _finished(prior):
                 raise ValueError("An earlier setup operation needs observation or recovery first.")
             # The original operation remains finite rollback evidence, never
@@ -421,16 +431,18 @@ async def prepare(value):
             folder = installation.repair_folder(root, saved["id"])
             folder.mkdir(mode=0o700)
             if prior:
-                installation._write(folder / "previous-operation.json", prior)
+                installation._write(folder / "previous-operation.json", prior, max_bytes=MAX_RECORD_BYTES)
             _save(root, saved)
             try:
                 repair = await installation.prepare_repair(payload["archive"], root, saved["id"],
                     **{key: payload[key] for key in ("delivery", "revision", "version", "target")})
-                saved.update(phase="prepared", repair=repair, network=repair["network"],
-                             message="Ready to replace Amplifier's program files and keep your chats.")
+                prepared = {**saved, "phase": "prepared", "repair": repair, "network": repair["network"],
+                            "message": "Ready to replace Amplifier's program files and keep your chats."}
+                _save(root, prepared)
+                saved = prepared
             except Exception as error:
                 saved.update(phase="failed", message=str(error))
-            _save(root, saved)
+                _save(root, saved)
         return _result(saved)
     privacy = found.get("sharedFolderPrivacy")
     if privacy and value.get("makeSharedPrivate") is not True:

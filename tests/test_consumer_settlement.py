@@ -110,7 +110,7 @@ async def running(current, tmp_path, monkeypatch):
 
 
 def saved(case):
-    return installation._read(case.root / operations.RECORD)
+    return operations.read(case.root / operations.RECORD)
 
 
 def assert_retained(case):
@@ -148,8 +148,22 @@ async def test_stable_slot_waits_for_dormant_package_then_settles_after_owner_co
     assert_retained(case)
 
 
-async def test_running_B_settles_into_stable_B_once_then_authenticated_successor_finishes(running, monkeypatch):
+@pytest.mark.parametrize("retained_chats", [0, 600])
+async def test_running_B_settles_into_stable_B_once_then_authenticated_successor_finishes(running, monkeypatch, retained_chats):
     case = running
+    if retained_chats:
+        # Original saved-work evidence occurs in two identities and its raw
+        # record in hex, alongside a current snapshot: the live 2.3MB topology.
+        with sqlite3.connect(case.home / "app.sqlite3") as db:
+            db.executemany("INSERT INTO state_records VALUES(?,?,?)", [
+                ("session", f"retained-{index}", json.dumps({"id": f"retained-{index}",
+                    "interruptionRevision": 3, "nextMessage": {"text": "saved input " * 35},
+                    "queuedMessages": {"revision": 2, "status": "held"}}))
+                for index in range(retained_chats)])
+        original = installation.record(case.home)
+        original["adoption"] = {"snapshot": adoption._snapshot_existing(case.home,
+            locations=installation.paths(case.root, original), allow_idle_workers=True)}
+        installation._write(case.root / installation.RECORD, original)
     swap = installation._replace_payload
     def replace(*args):
         marker = case.manager.service.state["updates"]["pendingRestart"]
@@ -161,6 +175,14 @@ async def test_running_B_settles_into_stable_B_once_then_authenticated_successor
     monkeypatch.setattr(installation, "_replace_payload", replace)
     assert await operations.settle_running(case.manager)
     receipt = saved(case)
+    if retained_chats:
+        assert installation.MAX_RECORD_BYTES < (case.root / operations.RECORD).stat().st_size < 3 * 1024 * 1024
+        assert len(receipt["repair"]["snapshot"]["sessions"]) == retained_chats + 1
+        # Startup used this reader before the authenticated successor could ack.
+        from amplifier_web import release_channel_settings
+        assert release_channel_settings._setup_choice(case.home) is None
+        observed = await operations.observe({"id": receipt["id"], "root": str(case.root)})
+        assert observed["status"] == "unknown"
     assert receipt["phase"] == "activating"
     assert installation.record(case.home)["version"] == "99.0.1"
     assert generations.binding_bytes(case.home) is None
@@ -177,6 +199,26 @@ async def test_running_B_settles_into_stable_B_once_then_authenticated_successor
     health.update(case.manager.running_identity)
     assert await operations.acknowledge_settlement(case.manager, health, target)
     assert saved(case)["phase"] == "ready" and saved(case)["service"]["health"]["ok"]
+    assert_retained(case)
+
+
+async def test_oversize_settlement_refuses_before_swap_or_restart(running, monkeypatch):
+    case = running
+    original = (case.root / installation.RECORD).read_bytes()
+    pointer = generations.binding_bytes(case.home)
+    prepare = installation.prepare_settlement
+    def oversized(*args):
+        repair, selected, admission = prepare(*args)
+        repair["snapshot"]["sessions"][0]["nextMessage"] = {"text": "x" * operations.MAX_RECORD_BYTES}
+        return repair, selected, admission
+    monkeypatch.setattr(installation, "prepare_settlement", oversized)
+    monkeypatch.setattr(installation, "_replace_payload", lambda *a: pytest.fail("Oversize journal reached program swap"))
+    assert not await operations.settle_running(case.manager)
+    assert saved(case)["phase"] == "failed" and "size limit" in saved(case)["message"]
+    assert (case.root / installation.RECORD).read_bytes() == original
+    assert generations.binding_bytes(case.home) == pointer
+    assert not case.manager.service.state["updates"].get("pendingRestart")
+    assert case.observations["restarts"] == 0
     assert_retained(case)
 
 
@@ -250,8 +292,8 @@ async def test_unknown_swap_or_restart_retains_fence_and_never_replays(running, 
             return result
         monkeypatch.setattr(Path, "rename", move)
     elif boundary == "record":
-        def save(path, value):
-            write(path, value)
+        def save(path, value, **kwargs):
+            write(path, value, **kwargs)
             if path == case.root / installation.RECORD:
                 raise OSError("unknown record")
         monkeypatch.setattr(installation, "_write", save)
@@ -328,8 +370,8 @@ async def test_stopped_explicit_recovery_restores_exact_software_and_only_its_re
                 return result
             patch.setattr(Path, "rename", move)
         elif boundary == "record":
-            def record(path, value):
-                write(path, value)
+            def record(path, value, **kwargs):
+                write(path, value, **kwargs)
                 if path == case.root / installation.RECORD:
                     raise OSError("unknown record")
             patch.setattr(installation, "_write", record)

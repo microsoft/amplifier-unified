@@ -24,6 +24,41 @@ def private_json(path, value):
     write_private(path, json.dumps(value, sort_keys=True) + "\n")
 
 
+def test_private_record_reader_and_writer_share_size_limit(tmp_path):
+    path = tmp_path / "record.json"
+    installation._write(path, {"kept": True})
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="size limit"):
+        installation._write(path, {"large": "x" * installation.MAX_RECORD_BYTES})
+    assert path.read_bytes() == before
+    path.write_bytes(b" " * (installation.MAX_RECORD_BYTES + 1))
+    with pytest.raises(ValueError, match="size limit"):
+        installation._read(path)
+
+
+@pytest.mark.parametrize("changed", ["mode", "owner", "link", "hardlink", "duplicate", "limit"])
+def test_journal_budget_preserves_private_path_and_json_guards(tmp_path, monkeypatch, changed):
+    from amplifier_web import consumer_setup_operations as operations
+    path = tmp_path / operations.RECORD
+    operations._save(tmp_path, {"repair": {"snapshot": "x" * (2 * 1024 * 1024)}})
+    if changed == "mode":
+        path.chmod(0o644)
+    elif changed == "owner":
+        monkeypatch.setattr(installation.os, "getuid", lambda: path.stat().st_uid + 1)
+    elif changed == "link":
+        original = path.with_suffix(".original")
+        path.rename(original)
+        path.symlink_to(original)
+    elif changed == "hardlink":
+        os.link(path, tmp_path / "alias.json")
+    elif changed == "duplicate":
+        path.write_text('{"id": 1, "id": 2}')
+    else:
+        path.write_bytes(b" " * (operations.MAX_RECORD_BYTES + 1))
+    with pytest.raises(ValueError):
+        operations.read(path)
+
+
 @pytest.fixture
 def installed(tmp_path):
     archive, delivery, rows = payload(tmp_path)

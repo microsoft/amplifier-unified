@@ -692,8 +692,9 @@ def test_damaged_windows_backup_uses_exact_saved_snapshot_and_removes_only_its_k
 
 
 @pytest.mark.parametrize('phase,name', [('ready', 'previous'), ('rolled-back', 'payload')])
-async def test_posix_repair_reclaims_only_obsolete_owned_payload_keeps_undo_receipts(app_manager, monkeypatch, tmp_path, phase, name):
-    from amplifier_web import consumer_installation as installation
+@pytest.mark.parametrize('large_journal', [False, True])
+async def test_posix_repair_reclaims_only_obsolete_owned_payload_keeps_undo_receipts(app_manager, monkeypatch, tmp_path, phase, name, large_journal):
+    from amplifier_web import consumer_installation as installation, consumer_setup_operations as operations
     manager, current, _ = app_manager
     generation = packaged(manager, 'c')
     value = json.loads((generation / 'validated.json').read_text())
@@ -707,14 +708,16 @@ async def test_posix_repair_reclaims_only_obsolete_owned_payload_keeps_undo_rece
     info = previous.stat()
     saved = {'id': operation, 'root': str(root), 'phase': phase, 'repair': {'original': selected,
              'replacement': selected, 'previousPayload': [info.st_dev, info.st_ino], 'newPayload': [info.st_dev, info.st_ino]}}
-    installation._write(root / 'consumer-setup-operation.json', saved)
+    if large_journal:
+        saved['repair']['snapshot'] = {'sessions': [{'nextMessage': {'text': 'kept' * (1280 * 1024)}}]}
+    operations._save(root, saved)
     monkeypatch.setattr(installation, 'record', lambda home: {'root': str(root)})
     items = list(applications._repair_backups(manager.home, current))
     assert len(items) == 1
     monkeypatch.setattr(applications, 'candidates', lambda *args: items)
     assert (await applications.reclaim(manager))['removed'] == 1
     assert not previous.exists()
-    assert installation._read(root / 'consumer-setup-operation.json') == saved
+    assert operations.read(root / operations.RECORD) == saved
     assert (generation / 'validated.json').exists()
 
 
@@ -741,10 +744,10 @@ def test_old_repair_receipts_use_rotating_batches_instead_of_disabling_cleanup(a
         installation._write(folder / 'previous-operation.json', {'phase': 'ready'})
     monkeypatch.setattr(installation, 'record', lambda home: {'root': str(root)})
     original, read = installation._read, []
-    def observe(path):
+    def observe(path, **kwargs):
         if path.name == 'previous-operation.json':
             read.append(path.parent.name)
-        return original(path)
+        return original(path, **kwargs)
     monkeypatch.setattr(installation, '_read', observe)
     for _ in range(2):
         assert list(applications._repair_backups(manager.home, current, manager=manager)) == []
