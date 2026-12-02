@@ -524,6 +524,17 @@ generation untouched, including damaged or extra files. Rollback restores that
 pointer without claiming the old app is healthy. Ordinary launcher refresh still
 verifies the active payload because that operation copies it.
 
+An ended background supervisor can leave an application handoff prepared.
+Explicit Setup maintenance may recover that exact handoff through
+`windows_app_recovery` before replacing software. The owned task must be stopped
+with no instances; its original and latest recorded hosts must have exited.
+Task, restart, native identities and the saved recovery record are checked again
+after the previous package's graph proof. A changed or unreadable owner refuses.
+Recovery keeps the app stopped and restores only the saved pointer, never old
+input. If interrupted, the same recovery recognizes either its exact promoted
+or restored pointer and finishes its existing `restoring` record. Normal startup
+does not gain a new retry path.
+
 After a committed replacement, Setup asks separately whether to start Amplifier.
 On Yes it uses the same entry observation as an ordinary second Setup run: the
 shell receipt says `installed` and its recorded launch shortcut exists. With

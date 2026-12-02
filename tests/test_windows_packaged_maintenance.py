@@ -34,7 +34,8 @@ async def maintenance(installed, monkeypatch):
     monkeypatch.setattr(refresh, "TaskService", lambda home: t.service)
     t.service.up = False
     t.task = {"xml": "exact original task", "instances": 0, "state": 3}
-    t.spec = SimpleNamespace(registration_id=t.service.registration)
+    t.spec = SimpleNamespace(registration_id=t.service.registration, data_dir=str(t.home),
+                             python=str(t.root / "host/python/pythonw.exe"), supervised=True)
     monkeypatch.setattr(upgrade.service, "_read", lambda home: (dict(t.task), t.spec))
     monkeypatch.setattr(windows_task_runtime, "read", lambda spec: None)
     t.protected = {}
@@ -137,6 +138,38 @@ async def test_repair_still_refuses_unbound_active_selection_before_stop(mainten
     with pytest.raises(ValueError, match="qualification receipt|active app differs"):
         await run(t, stop=True)
     unchanged(t, before)
+
+
+async def test_explicit_setup_recovers_ended_app_handoff_then_replaces_normally(maintenance, monkeypatch):
+    from amplifier_web import windows_app_recovery as recovery, windows_task_runtime as runtime
+    t = maintenance
+    owner = generations.bootstrap_identity(t.service.launcher)
+    old_run = {"schema": 1, "registration": t.spec.registration_id, "run": "c" * 32,
+               "pid": 123, "created": "134000000000000001", "image": r"C:\Amplifier\host\python\pythonw.exe",
+               "phase": "listening"}
+    restart = {"schema": 1, "run": old_run,
+               "target": {"revision": t.new[1], "generation": "1" * 32, "attemptId": "f" * 32}}
+    qualification = json.loads((t.root / payload.QUALIFICATION).read_text())["qualification"]
+    recovery.prepare(t.spec, restart, {"pointer": None, "bootstrap": owner, "installation": owner,
+        "identity": {"version": t.old[0], "revision": t.old[1], "instanceId": "2" * 32},
+        "graph": qualification["componentGraph"], "extras": [], "artifact": None})
+    monkeypatch.setattr(runtime, "read", lambda spec: {**old_run, "phase": "stopped"})
+    monkeypatch.setattr(runtime, "read_restart", lambda spec: restart)
+    @contextmanager
+    def ended(pid):
+        yield None
+    monkeypatch.setattr(runtime, "process", ended)
+    monkeypatch.setattr(t.service, "handoff_in_flight",
+                        lambda: recovery.read(t.spec)["status"] in {"prepared", "restoring"})
+    monkeypatch.setattr(upgrade.service, "command", lambda *args: pytest.fail("No Start or Stop of an ended host"))
+    recovered = await run(t, stop=True)
+    assert recovered["recovered"] and recovered["stopped"] and not recovered["started"]
+    assert recovery.read(t.spec)["status"] == "restored" and generations.active(t.home) is None
+    assert payload.record(t.home)["revision"] == t.old[1]
+    result = await run(t)
+    assert result["committed"] and result["stopPreserved"] and not result["started"]
+    assert payload.record(t.home)["revision"] == t.new[1]
+    assert {p: p.read_bytes() for p in t.protected} == t.protected and not t.service.events
 
 
 def same_release(t):

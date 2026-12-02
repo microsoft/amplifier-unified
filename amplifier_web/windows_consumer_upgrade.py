@@ -290,7 +290,7 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
                     "committed": False, "recovered": True, "started": False,
                     "stopPreserved": True, "dataPreserved": result["settled"]}
         request = refresh.read_json(home, refresh.REQUEST)
-        if (request and request.get("status") == "open") or owner.handoff_in_flight():
+        if request and request.get("status") == "open":
             raise refresh.Refused("An app update is still finishing. Let it finish before running Setup.")
         original = payload.read(root)
         payload.qualification(root, original)
@@ -308,6 +308,19 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
                     or not _same_or_forward(selected, version=target["version"],
                         revision=target["revision"], delivery=target.get("consumerBundle"))):
                 raise ValueError("The active app differs from this Setup's update selection.")
+        if owner.handoff_in_flight():
+            if not stop:
+                raise refresh.Refused("Run Setup's normal maintenance step to recover the unfinished app update first.")
+            # An already-ended supervisor cannot consume its old handoff.
+            # Explicit Setup may recover it, but never stop a live successor
+            # or treat a task listing alone as proof that its hosts ended.
+            observed, spec = _stopped(root, home=home)
+            from .windows_app_recovery import recover_stopped
+            try:
+                recovered = await asyncio.to_thread(recover_stopped, spec, observed["xml"])
+            except ValueError as error:
+                raise refresh.Refused(str(error)) from error
+            return {"ok": True, "stopped": True, "running": False, **recovered}
         if stop:
             # This is the same normal owned Stop as the product command. It
             # waits for the exact process; it never uses Task.Stop or a kill.
