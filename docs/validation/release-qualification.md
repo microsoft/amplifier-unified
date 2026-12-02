@@ -946,8 +946,9 @@ It shares checkout and tool/dependency preparation, then runs Python and fronten
 tests concurrently through `integration_checks.py fast-check`. Either lane failing
 fails the required check. While its tests run, the Python lane also collects
 every test file (`collection_command`), and a file that pytest cannot import
-fails the lane; a version-only preparation collects nothing. The collection's
-output is printed after the tests. Each lane has its own output pipe, drained in bounded
+fails the lane; a version-only preparation collects nothing. The collection
+runs at the lowest priority, so that it takes only the processor time that the
+tests of both lanes leave, and its output is printed after the tests. Each lane has its own output pipe, drained in bounded
 chunks by the parent: Node's nonblocking pipe mode must not affect Python's
 output. A lane's exit ends its output after the queued bytes are drained;
 background descendants cannot keep the required check waiting for pipe closure.
