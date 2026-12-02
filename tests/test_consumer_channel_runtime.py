@@ -189,6 +189,8 @@ async def test_new_default_worker_uses_channel_python_without_leasing_old_genera
     assert row['generation'] is None and row['source_generation'] is None
     assert json.loads(row['generation_lease'].read_bytes())['generation'] is None
     assert row['channel_runtime'] == channel.runtime.sha256 and not row['update_pending']
+    assert row['execution_runtime'] == execution_suspension.packaged_binding(channel.home, channel.runtime)
+    assert row['start_session']['_executionRuntime'] == row['execution_runtime']
     worker.manager.promote_generation('d' * 32)
     assert not row['update_pending']
     worker.manager.bind_configuration_revision(lambda: 1)
@@ -240,6 +242,44 @@ async def test_paused_execution_uses_only_its_original_generation(channel, worke
         assert row['execution_runtime'] == binding and 'channel_runtime' not in row
         assert worker.commands[0][0] == ('custom-generation', channel.old)
         assert 'AMPLIFIER_CONSUMER_BUNDLE' not in worker.commands[0][1]
+        unchanged(channel)
+    assert execution_suspension.path(channel.home, 'chat').read_bytes() == control
+    assert not worker.preparations
+
+
+@pytest.mark.parametrize('tamper', [None, 'qualification', 'manifest', 'payload', 'foreign-home'])
+async def test_paused_package_remounts_original_without_channel_or_component_selection(channel, worker, monkeypatch, tamper):
+    binding = execution_suspension.packaged_binding(channel.home, channel.runtime)
+    record = {'version': 1, 'state': 'paused', 'epoch': 'saved', 'sessionId': 'chat', 'revision': 1,
+              'interruptionRevision': 0, 'runtime': binding, 'frame': {}, 'children': [],
+              'envelope': {'session_id': 'chat', 'epoch': 'saved', 'turn': {'continuation': {}}}}
+    execution_suspension.save(channel.home, 'chat', record, lambda: None)
+    control = execution_suspension.path(channel.home, 'chat').read_bytes()
+    monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE', '/another/current/package')
+    monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256', 'f' * 64)
+    monkeypatch.setattr(worker.manager, '_consumer_runtime', lambda *a, **k: pytest.fail('Paused package was reselected'))
+    if tamper == 'qualification':
+        path = channel.candidate['folder'] / 'validated.json'
+        value = json.loads(path.read_bytes())
+        value['componentDigest'] = 'f' * 64
+        path.write_text(json.dumps(value))
+    elif tamper == 'manifest':
+        (channel.runtime.folder / 'bundle.json').write_text('{}')
+    elif tamper == 'payload':
+        channel.runtime.python.write_text('changed bytes')
+    elif tamper == 'foreign-home':
+        monkeypatch.setattr(consumer_updates.generations, 'directory', lambda *a: channel.home / 'different')
+    if tamper:
+        with pytest.raises(RuntimeStartupError):
+            await worker.manager.start(worker.session, worker.emit)
+        assert not worker.commands
+    else:
+        await worker.manager.start(worker.session, worker.emit)
+        row = worker.manager.workers['chat']
+        assert row['execution_runtime'] == binding
+        assert row['generation'] is None and row['source_generation'] is None
+        assert worker.commands[0][0][0] == str(channel.runtime.python)
+        assert worker.commands[0][1]['AMPLIFIER_CONSUMER_BUNDLE_SHA256'] == channel.runtime.sha256
         unchanged(channel)
     assert execution_suspension.path(channel.home, 'chat').read_bytes() == control
     assert not worker.preparations

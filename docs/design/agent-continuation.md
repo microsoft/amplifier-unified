@@ -171,12 +171,17 @@ targets, interrupted or uncertain replacement outcomes, and component problems
 keep their existing precedence. Normal host shutdown ends the update loop; its
 typed closed-admission refusal is not a new update failure.
 
-Current adapter qualification covers immutable qualified component generations.
-Mutable first-start environments and sealed package baselines without that
-generation are explicitly unsupported for cross-process native pause. They must
-settle naturally with steering available; this limitation never authorizes a
-kill, prompt replay or an invented runtime transfer. Packaged native retention
-requires its own authoritative lifetime binding before this support can expand.
+The adapter binds either an immutable qualified component generation or the exact
+installed package. Package identity comes from the existing application-generation
+or installer qualification and verified manifest; a pause never follows a newer
+channel selection. Its existing private control-state record retains that package
+even after its process exits. Application cleanup and stable-slot replacement
+honor the same reference. The new host may run from its qualified generation while
+the old package remains at its original address until the continuation ends.
+No package relocation, duplicate generation or new lifetime store is needed.
+Mutable first-start environments remain unsupported for cross-process native
+pause and finish naturally with steering available; this never authorizes a kill,
+prompt replay or an invented runtime transfer.
 The optional native-provider transport also remains unsupported; it cannot
 claim this capability from the ordinary streaming path's qualification.
 

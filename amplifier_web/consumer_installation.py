@@ -192,6 +192,8 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
     root = _root(root)
     home = installation_home(root)
     original = record(home, repair=True)
+    from .execution_suspension import require_package_unused
+    require_package_unused(home, root / 'bootstrap')
     if target != _target() or target != original["target"]:
         raise ValueError("This download is for another kind of computer.")
     if version_tuple(version) < version_tuple(original["version"]):
@@ -335,6 +337,8 @@ def _replace_payload(root, operation, repair, home):
     can obtain the other's authority by calling its public entry point.
     """
     from . import application_generations as generations
+    from .execution_suspension import require_package_unused
+    require_package_unused(home, root / 'bootstrap')
     folder = repair_folder(root, operation)
     if (_directory_identity(root / "bootstrap") != repair["previousPayload"]
             or _directory_identity(folder / "payload") != repair["newPayload"]

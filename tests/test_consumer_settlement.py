@@ -122,6 +122,32 @@ def assert_retained(case):
             assert path.read_bytes() == raw
 
 
+async def test_stable_slot_waits_for_dormant_package_then_settles_after_owner_completion(running, monkeypatch):
+    from amplifier_web import execution_suspension as suspension, application_retention
+    case = running
+    binding = suspension.packaged_binding(case.home, installation.baseline_runtime(case.home))
+    record = {'version': 1, 'state': 'paused', 'epoch': 'maintenance',
+        'sessionId': 'original', 'revision': 1, 'interruptionRevision': 0,
+        'runtime': binding, 'children': [], 'frame': {},
+        'envelope': {'session_id': 'original', 'epoch': 'maintenance', 'turn': {'continuation': {}}}}
+    suspension.save(case.home, 'original', record, lambda: None)
+    probe = update_retention._probe
+    monkeypatch.setattr(application_retention, 'process_text', lambda: '')
+    async def real_references(kind, values, **options):
+        if kind == 'application-references':
+            return application_retention.references(**values)
+        return await probe(kind, values, **options)
+    monkeypatch.setattr(update_retention, '_probe', real_references)
+    assert not await operations.settle_running(case.manager)
+    assert case.observations['restarts'] == 0
+    assert installation.baseline_runtime(case.home).sha256 == binding['manifestSha256']
+    suspension.save(case.home, 'original', {**record, 'state': 'completed', 'revision': 2}, lambda: None)
+    assert await operations.settle_running(case.manager)
+    assert case.observations['restarts'] == 1
+    assert installation.record(case.home)['version'] == '99.0.1'
+    assert_retained(case)
+
+
 async def test_running_B_settles_into_stable_B_once_then_authenticated_successor_finishes(running, monkeypatch):
     case = running
     swap = installation._replace_payload

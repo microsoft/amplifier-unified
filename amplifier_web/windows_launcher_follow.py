@@ -230,6 +230,9 @@ def _idle(manager):
     """No await or IO may separate this test from setting the fence."""
     state = _state(manager)
     return (not manager.closed and not manager.app_busy() and not manager.lock.locked()
+        # Ordinary app replacement can hand off paused work. Moving its stable
+        # package is different: wait for that continuation's existing owner.
+        and not any(row.get('status') == 'paused' for row in manager.service.state.get('sessions', []))
         and not (manager.check_task and not manager.check_task.done())
         and not (manager.readiness_task and not manager.readiness_task.done())
         and state.get('phase') not in {'checking', 'staging', 'validating', 'staged', 'app-staged', 'activating'}

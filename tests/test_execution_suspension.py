@@ -440,6 +440,13 @@ async def _process_worker(home):
     workspace.mkdir(exist_ok=True)
     authority = Authority()
     provider, effect = Provider(), Effect()
+    if '--package-folder' in sys.argv:
+        from amplifier_web.consumer_runtime import load_runtime
+        folder = Path(sys.argv[sys.argv.index('--package-folder') + 1])
+        checksum = sys.argv[sys.argv.index('--package-sha256') + 1]
+        binding = saved.packaged_binding(home, load_runtime(folder, expected_sha256=checksum))
+    else:
+        binding = saved.runtime_binding(home, 'a' * 32, 'a' * 32)
     child = None
     if '--between-turns' in sys.argv:
         from test_host_children_suspension import child_fixture, start_live
@@ -449,13 +456,13 @@ async def _process_worker(home):
         os.environ['AMPLIFIER_WEB_HOME'] = str(home)
         effect.calls = child.effect.arguments
         state = await start_live(child, provider, identity=identity, authority=authority,
-                                binding=saved.runtime_binding(home, 'a' * 32, 'a' * 32))
+                                binding=binding)
         held = state.held
     else:
         held = SharedSessionStore(workspace, 'original-native-session').acquire(app='native-remount-fixture')
         authority.check = held.check
         state = await mount(home, provider, effect, authority=authority,
-                            binding=saved.runtime_binding(home, 'a' * 32, 'a' * 32))
+                            binding=binding)
     # The fixture holds real native writer ownership; only inference is synthetic.
     controls = RuntimeControls(state.session, state.runtime)
     publish_process_identity()
@@ -464,7 +471,10 @@ async def _process_worker(home):
     # Exercise the product capability observer and real parent pipe binding.
     observer = Worker()
     observer.session, observer.runtime, observer.suspension = state.session, state.runtime, state.owner
+    observed = []
     def observe(event):
+        observed.append(event.get('type'))
+        del observed[:-100]
         if '--omit-release-proof' in sys.argv and event.get('type') == 'session.closed':
             return  # Controlled transport loss; the saved native frame still exists.
         observer.observe(event)
@@ -517,7 +527,11 @@ async def _process_worker(home):
         failure = type(error).__name__ + ': ' + str(error)
     finally:
         (home / 'effects.json').write_text(json.dumps(effect.calls))
-        (home / 'terminal.json').write_text(json.dumps({'failure': failure}))
+        import inspect
+        implementation = [inspect.getfile(cls) for cls in type(state.session.coordinator.get('orchestrator')).__mro__
+                          if cls.__module__.startswith('amplifier')]
+        (home / 'terminal.json').write_text(json.dumps({'failure': failure, 'events': observed,
+                                                     'implementation': implementation}))
         reader.cancel()
         await asyncio.gather(reader, return_exceptions=True)
         await controls.close()
@@ -530,22 +544,32 @@ async def _process_worker(home):
         os._exit(0 if failure is None else 1)
 
 
-async def test_actual_worker_process_exit_remount_and_stop_fence(tmp_path, monkeypatch):
+@pytest.mark.parametrize('package', [False, True])
+async def test_actual_worker_process_exit_remount_and_stop_fence(tmp_path, monkeypatch, package):
     import os
     import sys
     from amplifier_web.runtime import RuntimeManager
-    generation = 'a' * 32
-    directory = tmp_path / 'updates/releases' / generation
-    directory.mkdir(parents=True)
-    for name in ('runtime.toml', 'runtime.lock', 'runtime-installed.json', 'validated.json'):
-        (directory / name).write_text('{}')
-    (directory / 'runtime-project.json').write_text(json.dumps({'project': 'q-' + generation}))
-    binding = saved.runtime_binding(tmp_path, generation, generation)
-    workspace = tmp_path / 'workspace'
+    home, extra = tmp_path, []
+    if package:
+        from test_consumer_updates import stage
+        from amplifier_web.consumer_updates import selected_runtime
+        home, candidate, _, _ = await stage(tmp_path)
+        runtime = selected_runtime(candidate['folder'], candidate)
+        binding = saved.packaged_binding(home, runtime)
+        extra = ['--package-folder', str(runtime.folder), '--package-sha256', runtime.sha256]
+    else:
+        generation = 'a' * 32
+        directory = home / 'updates/releases' / generation
+        directory.mkdir(parents=True)
+        for name in ('runtime.toml', 'runtime.lock', 'runtime-installed.json', 'validated.json'):
+            (directory / name).write_text('{}')
+        (directory / 'runtime-project.json').write_text(json.dumps({'project': 'q-' + generation}))
+        binding = saved.runtime_binding(home, generation, generation)
+    workspace = home / 'workspace'
     workspace.mkdir()
-    manager = RuntimeManager(command=[sys.executable, '-u', __file__, '--worker', str(tmp_path)],
+    manager = RuntimeManager(command=[sys.executable, '-u', __file__, '--worker', str(home), *extra],
                              startup_timeout=5)
-    manager.home = tmp_path
+    manager.home = home
     events = []
     async def emit(kind, payload):
         events.append((kind, payload))
@@ -573,11 +597,15 @@ async def test_actual_worker_process_exit_remount_and_stop_fence(tmp_path, monke
         result = await manager.control(session['id'], 'execution.release', {'epoch': 'maintenance'})
         assert result['released'] is True and session['id'] not in manager.workers
         assert row['process'].returncode == 0
-        assert json.loads((tmp_path / 'effects.json').read_text()) == []
+        assert json.loads((home / 'effects.json').read_text()) == []
         status = manager.execution_status(session)
         assert status['state'] == 'paused' and status['released'] and status['resumeAfterHandoff']
         assert status['interruptionRevision'] == 0
-        assert status['generationId'] == saved.read(tmp_path, session['id'])['envelope']['generation']['id']
+        assert status['generationId'] == saved.read(home, session['id'])['envelope']['generation']['id']
+        if package:
+            assert saved.packaged_references(home) == {runtime.folder}
+            with pytest.raises(ValueError, match='Paused work'):
+                saved.require_package_unused(home, runtime.folder)
         assert await manager.control(session['id'], 'execution.status') == status
         assert session['id'] not in manager.workers
         # Maintenance's queued-input gate remains closed while its exact planned
@@ -591,29 +619,43 @@ async def test_actual_worker_process_exit_remount_and_stop_fence(tmp_path, monke
         await manager.control(session['id'], 'fixture.request')
         await manager.control(session['id'], 'fixture.reply', {'text': 'finished'})
         await wait_for(lambda: any(k == 'runtime.generation' and p.get('event') == 'generation.finished' for k, p in events))
-        assert saved.read(tmp_path, session['id'])['state'] == 'completed'
+        assert saved.read(home, session['id'])['state'] == 'completed'
         await manager.stop(session['id'])
-        assert replacement['process'].returncode == 0, (tmp_path / 'terminal.json').read_text()
-        assert json.loads((tmp_path / 'effects.json').read_text()) == [{}]
-        assert not saved.retained(saved.read(tmp_path, session['id']))
+        assert replacement['process'].returncode == 0, (home / 'terminal.json').read_text()
+        assert json.loads((home / 'effects.json').read_text()) == [{}]
+        assert not saved.retained(saved.read(home, session['id']))
+        if package:
+            assert not saved.packaged_references(home)
+            saved.require_package_unused(home, runtime.folder)
     finally:
         await manager.stop(session['id'])
 
 
 @pytest.mark.parametrize('disposition', ['resume', 'queued-input', 'cancel'])
-async def test_between_turn_real_worker_exit_remount_child_and_cancel(tmp_path, disposition):
+@pytest.mark.parametrize('package', [False, True])
+async def test_between_turn_real_worker_exit_remount_child_and_cancel(tmp_path, disposition, package):
     import sys
     from amplifier_web.runtime import RuntimeManager
+    extra = []
+    if package:
+        from test_consumer_updates import stage
+        from amplifier_web.consumer_updates import selected_runtime
+        tmp_path, candidate, _, _ = await stage(tmp_path)
+        packaged = selected_runtime(candidate['folder'], candidate)
+        binding = saved.packaged_binding(tmp_path, packaged)
+        extra = ['--package-folder', str(packaged.folder), '--package-sha256', packaged.sha256]
     generation = 'a' * 32
     directory = tmp_path / 'updates/releases' / generation
     directory.mkdir(parents=True)
     for name in ('runtime.toml', 'runtime.lock', 'runtime-installed.json', 'validated.json'):
         (directory / name).write_text('{}')
     (directory / 'runtime-project.json').write_text(json.dumps({'project': 'q-' + generation}))
+    if not package:
+        binding = saved.runtime_binding(tmp_path, generation, generation)
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
     manager = RuntimeManager(command=[sys.executable, '-B', '-u', __file__, '--worker',
-                                      str(tmp_path), '--between-turns'], startup_timeout=5)
+                                      str(tmp_path), '--between-turns', *extra], startup_timeout=5)
     manager.home = tmp_path
     events = []
     async def emit(kind, payload):
@@ -626,7 +668,7 @@ async def test_between_turn_real_worker_exit_remount_child_and_cancel(tmp_path, 
     try:
         await manager.start(session, emit)
         row = manager.workers[session['id']]
-        row['execution_runtime'] = saved.runtime_binding(tmp_path, generation, generation)
+        row['execution_runtime'] = binding
         first_pid = row['process'].pid
         await manager._request(session['id'], 'send', text='parent original request', input_id='original-input')
         await manager.control(session['id'], 'fixture.request')
@@ -652,6 +694,9 @@ async def test_between_turn_real_worker_exit_remount_child_and_cancel(tmp_path, 
         status = manager.execution_status(session)
         assert status['state'] == 'paused' and status['released'] and 'generationId' not in status
         child_id = record['children'][0]['sessionId']
+        if package:
+            assert saved.packaged_references(tmp_path) == {packaged.folder}
+            assert saved.read(tmp_path, child_id)['runtime'] == binding
         events.clear()
         if disposition == 'cancel':
             session['interruptionRevision'] += 1
@@ -660,6 +705,8 @@ async def test_between_turn_real_worker_exit_remount_child_and_cancel(tmp_path, 
             assert saved.read(tmp_path, child_id)['state'] == 'cancelled'
             assert await manager.resume_planned(session, emit, 'children') == {'resumed': False, 'state': 'cancelled'}
             assert not manager.workers
+            if package:
+                assert not saved.packaged_references(tmp_path)
             return
         await manager.resume_planned(session, emit, 'children', guard=lambda: None)
         replacement = manager.workers[session['id']]
@@ -685,6 +732,8 @@ async def test_between_turn_real_worker_exit_remount_child_and_cancel(tmp_path, 
         assert replacement['process'].returncode == 0, (tmp_path / 'terminal.json').read_text()
         assert json.loads((tmp_path / 'effects.json').read_text()) == [{}]
         assert saved.read(tmp_path, child_id)['state'] == 'completed'
+        if package:
+            assert not saved.packaged_references(tmp_path)
     finally:
         await manager.stop(session['id'])
 
