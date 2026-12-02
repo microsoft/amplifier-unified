@@ -277,11 +277,18 @@ def test_mount_snapshot_only_reads_bounded_in_memory_identities(tmp_path, monkey
 
 async def test_worker_ready_does_not_wait_for_slow_provenance_hashing(tmp_path, monkeypatch):
     events, entered, release = [], threading.Event(), threading.Event()
-    runtime = SimpleNamespace(session_id='ready-before-hashing')
+    native_ready = asyncio.Event()
+    async def wait_for(predicate, timeout=30):
+        await asyncio.wait_for(native_ready.wait(), timeout)
+        event = {'type': 'session.ready'}
+        assert predicate(event)
+        return event
+    runtime = SimpleNamespace(session_id='ready-before-hashing', wait_for=wait_for)
     coordinator = SimpleNamespace(session_state={}, get=lambda name: {} if name in {'providers', 'tools'} else None,
                                   register_capability=Mock(), get_capability=lambda name: None)
 
     async def execute(_):
+        native_ready.set()
         await asyncio.Future()
 
     session = SimpleNamespace(session_id=runtime.session_id, coordinator=coordinator, execute=execute)
