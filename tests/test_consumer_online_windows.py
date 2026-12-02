@@ -29,13 +29,33 @@ def private(monkeypatch):
             raise FileNotFoundError(path)
         class Owned:
             def read_private(self, name, *, limit):
+                if type(limit) is not int or not 0 <= limit <= 1024 * 1024:
+                    raise ValueError('private-file read limit must be between zero and 1 MiB')
                 value = (path / name).read_bytes()
-                assert len(value) <= limit
+                if len(value) > limit:
+                    raise ValueError('Windows private file exceeds read limit')
                 return value
             def publish_private(self, name, value, *, replace=False):
+                if not isinstance(value, bytes) or len(value) > 1024 * 1024:
+                    raise ValueError('private-file publication requires at most 1 MiB of bytes')
                 with (path / name).open('wb' if replace else 'xb') as output:
                     output.write(value)
                 published.append((path, name, value, replace))
+            @contextmanager
+            def open_payload(self, name):
+                with (path / name).open('rb') as stream:
+                    yield stream
+            def publish_payload(self, name, stream, *, size, sha256):
+                digest = hashlib.sha256()
+                chunks, total = [], 0
+                while chunk := stream.read(65536):
+                    chunks.append(chunk); total += len(chunk); digest.update(chunk)
+                    if total > size:
+                        raise ValueError('Payload exceeds its exact size')
+                if total != size or digest.hexdigest() != sha256:
+                    raise ValueError('Payload differs from its exact inventory')
+                with (path / name).open('xb') as output:
+                    output.write(b''.join(chunks))
             @contextmanager
             def removal_private(self, name, checksum):
                 target = path / name
@@ -563,6 +583,156 @@ def test_explicit_finish_keeps_a_closed_historical_launcher_request(finished_rep
     path.write_bytes(raw)
     assert online.continue_finish(saved.path)['continued'] is True
     assert path.read_bytes() == raw
+
+
+@pytest.fixture
+def pending_native_finish(finished_repair, monkeypatch):
+    from amplifier_web import windows_consumer_desktop as desktop, windows_read_files, windows_removal
+    from amplifier_web import application_retention
+    saved = finished_repair
+    incoming = saved.root.parent / 'native-client'; incoming.mkdir()
+    for name, data in [('Amplifier.exe', b'MZ native entry'), ('Assets/working.zip', b'native animation')]:
+        path = incoming / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(data)
+    value = {'schema_version': 1, 'product': 'amplifier-client-windows', 'version': '0.1.0-preview.4',
+             'source': 'd' * 40, 'targets': ['windows-x86_64'], 'entrypoint': 'Amplifier.exe',
+             'files': [{'path': p.relative_to(incoming).as_posix(), 'size': p.stat().st_size,
+                        'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}
+                       for p in sorted(incoming.rglob('*')) if p.is_file()]}
+    raw = json.dumps(value).encode(); (incoming / desktop.MANIFEST).write_bytes(raw)
+    selected = desktop.selection(raw, value)
+    saved.request.update(windowsDesktop={'directory': str(incoming), 'sha256': selected['manifestSha256']},
+                         desktopSelection=selected)
+    saved.path.write_text(json.dumps(saved.request))
+    prior = {**online._complete(saved.request), 'version': '1.0.0', 'revision': 'c' * 40}
+    prior.pop('desktop')
+    (saved.root / online.uninstall.COMPLETE).write_text(json.dumps(prior))
+    partial = saved.root / desktop.FOLDER; (partial / 'Assets').mkdir(parents=True)
+    (partial / 'Amplifier.exe').write_bytes((incoming / 'Amplifier.exe').read_bytes())
+    saved.incoming, saved.partial, saved.native_selection = incoming, partial, selected
+    saved.state['observation']['xml'] = 'exact stopped task'
+    def stopped(root, expected=None, *, home=None):
+        assert root == saved.root and home == saved.home
+        if (saved.state['observation']['state'], saved.state['observation']['instances']) != (3, 0):
+            raise ValueError('The task is not stopped')
+        if expected is not None and saved.state['observation']['xml'] != expected:
+            raise ValueError('The stopped task changed')
+        return saved.state['observation'], saved.state['spec']
+    monkeypatch.setattr(online.upgrade, '_stopped', stopped)
+    monkeypatch.setattr(application_retention, 'process_references', lambda paths: False)
+    monkeypatch.setattr(windows_read_files, 'open_file', lambda path: Path(path).open('rb'))
+    @contextmanager
+    def folder(path):
+        class Owned:
+            def names(self): return [p.name for p in Path(path).iterdir()]
+            def remove(self, names):
+                assert names == ['desktop']
+                shutil.rmtree(Path(path) / 'desktop')
+                return {'leftCount': 0}
+        yield Owned()
+    monkeypatch.setattr(windows_removal, 'folder', folder)
+    return saved
+
+
+def test_native_pending_finish_is_offered_but_cannot_finish_through_completed_only_cli(pending_native_finish):
+    saved = pending_native_finish
+    found = online.discover(saved.root)
+    assert found['status'] == 'repair-available' and found['operation']['phase'] == 'finish'
+    assert found['channel'] == saved.request['channel']
+    with pytest.raises(ValueError, match='matching completed payload'):
+        online.continue_finish(saved.path)
+    assert not (saved.partial / 'client-manifest.json').exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('permission', ['yes', 'repair', 'windowsDesktop'])
+async def test_pending_native_finish_requires_explicit_same_installer_repair(pending_native_finish, monkeypatch, permission):
+    saved = pending_native_finish
+    value = {**saved.request}; value.pop(permission, None)
+    monkeypatch.setattr(online, '_verified', lambda value: (None, {}, {}))
+    monkeypatch.setattr(online, 'continue_finish', lambda *args, **kwargs: pytest.fail('no finish'))
+    if permission == 'windowsDesktop':
+        with pytest.raises(ValueError, match='same native Amplifier installer'):
+            await online.run(value)
+    else:
+        assert (await online.run(value))['status'] == 'confirmation-required'
+
+
+@pytest.mark.parametrize('change', ['foreign', 'changed-file', 'native-selection', 'current-source', 'journal', 'running', 'process'])
+def test_pending_native_finish_refuses_unproven_content_and_state(pending_native_finish, monkeypatch, change):
+    from amplifier_web import application_retention, windows_launcher_refresh as refresh
+    saved = pending_native_finish
+    incoming = dict(saved.request['windowsDesktop'])
+    if change == 'foreign': (saved.partial / 'personal.txt').write_bytes(b'keep')
+    elif change == 'changed-file': (saved.partial / 'Amplifier.exe').write_bytes(b'changed')
+    elif change == 'native-selection': incoming['sha256'] = 'f' * 64
+    elif change == 'current-source': saved.state['current']['revision'] = 'f' * 40
+    elif change == 'journal': (saved.services / refresh.JOURNAL).write_text('{}')
+    elif change == 'running': saved.state['observation']['state'] = 4
+    elif change == 'process': monkeypatch.setattr(application_retention, 'process_references', lambda paths: True)
+    before = {p: p.read_bytes() for p in saved.root.rglob('*') if p.is_file()}
+    with pytest.raises((OSError, ValueError)):
+        online.continue_finish(saved.path, pending_desktop=incoming)
+    assert {p: p.read_bytes() for p in saved.root.rglob('*') if p.is_file()} == before
+    assert 'preserve' not in saved.state['calls']
+
+
+@pytest.mark.asyncio
+async def test_pending_native_finish_checks_selected_app_order_before_settling(pending_native_finish, monkeypatch):
+    saved = pending_native_finish
+    before = {p: p.read_bytes() for p in saved.root.rglob('*') if p.is_file()}
+    monkeypatch.setattr(online, '_verified', lambda value: (None, {}, {}))
+    def older(*args):
+        raise ValueError('This installation is newer than the selected channel.')
+    monkeypatch.setattr(online, '_not_older', older)
+    monkeypatch.setattr(online, 'continue_finish', lambda *args, **kwargs: pytest.fail('no finish'))
+    with pytest.raises(ValueError, match='newer than the selected channel'):
+        await online.run(saved.request)
+    assert {p: p.read_bytes() for p in saved.root.rglob('*') if p.is_file()} == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('new_failure', [False, True])
+async def test_one_repair_finishes_partial_native_then_installs_corrected_app_before_success(
+        pending_native_finish, monkeypatch, new_failure):
+    from amplifier_web import windows_launcher_refresh as refresh, windows_consumer_desktop as desktop
+    saved = pending_native_finish
+    original_request = saved.path.read_bytes()
+    failure = saved.path.with_name(saved.path.stem + '-failure.json'); failure.write_text('{"status":"unknown"}')
+    newer = saved.root.parent / 'newer-app'
+    delivery = make_payload(newer, '3.0.0', 'e' * 40)
+    manifest = json.loads((newer / 'bundle.json').read_bytes())
+    value = {**saved.request, 'version': '3.0.0', 'revision': 'e' * 40,
+             'payload': str(newer), 'delivery': delivery, 'startup': True}
+    observed = online.discover
+    def discover(destination):
+        if (saved.root / online.uninstall.STARTED).exists(): return observed(destination)
+        return online._result(saved.root, 'installed', 'Existing', kind='consumer', home=str(saved.home),
+                              operation=None, channel='preview')
+    monkeypatch.setattr(online, 'discover', discover)
+    monkeypatch.setattr(online, '_verified', lambda value: (newer, delivery, manifest))
+    monkeypatch.setattr(online, '_not_older', lambda *args: None)
+    monkeypatch.setattr(refresh, '_outside', lambda owner: None)
+    calls = []
+    async def child(root, python, request, phase):
+        calls.append((request['version'], phase))
+        assert request['operation'] != saved.request['operation'] and request['startup'] is False
+        if phase == 'maintenance':
+            assert json.loads((root / online.uninstall.COMPLETE).read_bytes())['version'] == '2.0.0'
+            assert desktop.verified(root, desktop.installed(root))['source'] == 'd' * 40
+            if new_failure: return online._result(root, 'unknown', 'New selected app not confirmed')
+            saved.state['current'] = {key: request[key] for key in ('version', 'revision', 'delivery')}
+            shutil.rmtree(root / 'new'); (root / 'new.json').unlink()
+            return online._result(root, 'installed', 'New selected program replaced, still stopped')
+        assert phase == 'finish'
+        return await online._finish(root, request, fresh=False)
+    monkeypatch.setattr(online, '_child', child)
+    result = await online.run(value)
+    assert saved.path.read_bytes() == original_request and failure.read_text() == '{"status":"unknown"}'
+    assert calls == ([('3.0.0', 'maintenance')] if new_failure else [('3.0.0', 'maintenance'), ('3.0.0', 'finish')])
+    assert result['status'] == ('unknown' if new_failure else 'installed')
+    complete = json.loads((saved.root / online.uninstall.COMPLETE).read_bytes())
+    assert complete['version'] == ('2.0.0' if new_failure else '3.0.0')
+    assert saved.state['observation']['state'] == 3
 
 
 @pytest.fixture

@@ -102,6 +102,48 @@ def _preparation(root, started):
     return request, raw, selected, previous, evidence
 
 
+def _desktop_finish(root, started):
+    """Recognize an exact replaced payload whose native app finish is pending.
+
+    This is discovery evidence only. Explicit Repair repeats all checks under
+    the existing setup/refresh locks before finishing any saved entry.
+    """
+    from . import windows_consumer_desktop as desktop
+    from .consumer_updates import validate_delivery
+    from .release_channels import channel
+    raw = paths.raw(root, 'temp/online-' + started['id'] + '-finish.json')
+    request = json.loads(raw)
+    if (not isinstance(request, dict) or request.get('schemaVersion') != 1
+            or request.get('action') != 'install' or request.get('kind') != 'consumer'
+            or request.get('phase') != 'finish' or request.get('root') != str(root)
+            or request.get('operation') != started['id'] or request.get('target') != payload.target()):
+        raise ValueError('The saved native app finish request changed.')
+    delivery = validate_delivery(request['delivery'], version=request['version'], target=payload.target())
+    channel(request['channel'])
+    if started != {'schema': 1, 'kind': 'online-setup', 'id': request['operation'],
+                   'root': str(root), 'selection': delivery, 'phase': 'preparing'}:
+        raise ValueError('The saved native app finish selection changed.')
+    selected = request.get('desktopSelection')
+    if (not isinstance(selected, dict)
+            or set(selected) != {'source', 'version', 'target', 'manifestSha256', 'entrypoint'}
+            or not re.fullmatch('[a-f0-9]{40}', selected.get('source', ''))
+            or desktop._version(selected.get('version')) is None
+            or selected.get('target') != request['target'] or selected.get('entrypoint') != 'Amplifier.exe'
+            or not re.fullmatch('[a-f0-9]{64}', selected.get('manifestSha256', ''))):
+        raise ValueError('The saved native app selection is invalid.')
+    complete = json.loads(paths.raw(root, uninstall.COMPLETE))
+    if (not isinstance(complete, dict) or complete.get('schema') != 1 or complete.get('packaged') is not True
+            or not re.fullmatch(r'\d+\.\d+\.\d+', complete.get('version', ''))
+            or not re.fullmatch('[a-f0-9]{40}', complete.get('revision', ''))
+            or complete.get('desktop') not in (None, selected)
+            or tuple(map(int, complete['version'].split('.'))) > tuple(map(int, request['version'].split('.')))):
+        raise ValueError('The earlier setup completion record changed.')
+    if os.path.lexists(root / 'new') or _raw(root, 'new.json') is not None:
+        raise ValueError('The earlier setup still has a replacement stage.')
+    _selected(root, request)
+    return request, raw
+
+
 def _interrupted(root, started):
     """Discovery can offer explicit repair; it grants no cleanup authority."""
     try:
@@ -113,6 +155,14 @@ def _interrupted(root, started):
                        kind='consumer', home=str(home), channel=read_saved(home) or 'recommended',
                        operation={'id': started['id'], 'root': str(root)})
     except (OSError, ValueError, KeyError, TypeError):
+        try:
+            pending, _ = _desktop_finish(root, started)
+            return _result(root, 'repair-available',
+                           'The earlier setup did not finish its app. Choose Repair to finish it and install the selected update.',
+                           kind='consumer', home=str(paths.home(root)),
+                           channel=pending['channel'], operation={'id': started['id'], 'root': str(root), 'phase': 'finish'})
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
         return _result(root, 'unknown', 'Setup was interrupted. Check its saved operation before another attempt.',
                        kind='consumer', operation={'id': started['id'], 'root': str(root)})
 
@@ -336,7 +386,7 @@ def _selected(root, request):
     return current
 
 
-def _finish_entries(root, request):
+def _finish_entries(root, request, *, pending_desktop=None):
     """The same confirmed shell finish for a repair and its explicit continuation."""
     from .windows_consumer import _one_at_a_time, integrate
     from . import windows_consumer_shell as shell
@@ -344,7 +394,7 @@ def _finish_entries(root, request):
     with _one_at_a_time(root):
         current = _selected(root, request)
         from . import windows_consumer_desktop as desktop
-        desktop.install(root, request)
+        desktop.install(root, request, pending=pending_desktop)
         complete = _complete(request)
         previous = _raw(root, uninstall.COMPLETE)
         if previous is None or json.loads(previous) != complete:
@@ -577,10 +627,22 @@ async def run(value):
     source, delivery, manifest = _verified(value)
     root = Path(found['root'])
     if found.get('status') == 'repair-available':
-        await _retire_preparation(root, found['operation'])
+        if found['operation'].get('phase') == 'finish':
+            incoming = value.get('windowsDesktop')
+            if incoming is None:
+                raise ValueError('Use the same native Amplifier installer to finish this setup.')
+            _not_older(found, delivery)
+            saved = root / 'temp' / ('online-' + found['operation']['id'] + '-finish.json')
+            await asyncio.to_thread(continue_finish, saved, pending_desktop=incoming)
+            # The former app may contain the finish defect. This explicit
+            # Repair still installs its newly selected app through the normal
+            # maintenance path before reporting success. Never replay Start.
+            value = {**value, 'startup': False}
+        else:
+            await _retire_preparation(root, found['operation'])
         found = await asyncio.to_thread(discover, value['destination'])
         if found.get('kind') != 'consumer' or found.get('status') != 'installed' or found['root'] != str(root):
-            raise ValueError('The current installation changed after its unused stage was removed.')
+            raise ValueError('The current installation changed while its earlier setup was settled.')
     operation = uuid.uuid4().hex
     request = {**value, 'root': str(root), 'kind': found['kind'], 'operation': operation}
     # Preserve a deliberately stopped existing installation unless explicitly
@@ -632,11 +694,12 @@ async def run(value):
     return result
 
 
-def continue_finish(request_path):
+def continue_finish(request_path, *, pending_desktop=None):
     """Explicitly finish a proven replacement, without replaying it or starting it.
 
-    A newer adapter can validate the installed payload independently. Ordinary
-    discovery and setup retries still leave unknown operations alone.
+    A newer adapter can validate the installed payload independently. The private
+    pending-desktop path belongs to an explicit Repair that then installs its
+    selected app; the public CLI still requires the completed payload record.
     """
     from contextlib import ExitStack
     from . import windows_files as files, windows_service as service
@@ -667,13 +730,28 @@ def continue_finish(request_path):
         started = {'schema': 1, 'kind': 'online-setup', 'id': operation, 'root': str(root),
                    'selection': delivery, 'phase': 'preparing'}
         complete_raw = root_pin.read_private(uninstall.COMPLETE, limit=1024 * 1024)
-        if json.loads(started_raw) != started or json.loads(complete_raw) != _complete(request):
+        if json.loads(started_raw) != started:
+            raise ValueError('The saved setup has no matching completed payload; its records were kept.')
+        if pending_desktop is not None:
+            saved_request, saved_raw = _desktop_finish(root, started)
+            if saved_request != request or saved_raw != raw:
+                raise ValueError('The saved native finish request changed.')
+            from . import windows_consumer_desktop as desktop
+            selected, _, _ = desktop.source_info(pending_desktop['directory'], pending_desktop['sha256'], request['target'])
+            if selected != request['desktopSelection']:
+                raise ValueError('Use the exact native app selected by the earlier setup.')
+            request = {**request, 'windowsDesktop': pending_desktop}
+        elif json.loads(complete_raw) != _complete(request):
             raise ValueError('The saved setup has no matching completed payload; its records were kept.')
         remove_started = pins.enter_context(root_pin.removal_private(
             uninstall.STARTED, hashlib.sha256(started_raw).hexdigest()))
         remove_request = pins.enter_context(temporary.removal_private(
             request_path.name, hashlib.sha256(raw).hexdigest()))
-        pins.enter_context(root_pin.removal_private(uninstall.COMPLETE, hashlib.sha256(complete_raw).hexdigest()))
+        # Completed finish keeps its old record pinned. A native finish that
+        # failed before completion instead replaces it through _write's exact
+        # previous-byte check, while the setup/refresh locks stay held.
+        if json.loads(complete_raw) == _complete(request):
+            pins.enter_context(root_pin.removal_private(uninstall.COMPLETE, hashlib.sha256(complete_raw).hexdigest()))
         for name in (payload.RECEIPT, payload.QUALIFICATION):
             saved = root_pin.read_private(name, limit=1024 * 1024)
             pins.enter_context(root_pin.removal_private(name, hashlib.sha256(saved).hexdigest()))
@@ -695,21 +773,36 @@ def continue_finish(request_path):
                 or _raw(root, 'new.json') is not None or generations.active(home) is not None):
             raise ValueError('Another installation selection is present; no finish was repeated.')
         owner = refresh.TaskService(home)
+        stopped_xml = None
+        if pending_desktop is not None:
+            observed, spec = upgrade._stopped(root, home=home)
+            if spec != owner.spec:
+                raise ValueError('The exact installed task changed before finishing setup.')
+            stopped_xml = observed['xml']
         def stopped():
-            observed, spec = service._read(home)
+            observed, spec = (upgrade._stopped(root, stopped_xml, home=home)
+                              if pending_desktop is not None else service._read(home))
             if (spec != owner.spec or owner.launcher != payload.prefix(root)
                     or observed.get('state') != 3 or observed.get('instances') != 0
                     or owner.handoff_in_flight()):
                 raise ValueError('The exact installed task must remain stopped before finishing setup.')
         stopped()
-        _finish_entries(root, request)
+        if pending_desktop is not None:
+            from .application_retention import process_references
+            if process_references([str(root / 'host'), str(home), str(root / desktop.FOLDER)]):
+                raise ValueError('The installation is still in use. Keep its saved setup until it has stopped.')
+            stopped()
+        if _raw(root, uninstall.COMPLETE) != complete_raw:
+            raise ValueError('The setup completion record changed before finishing.')
+        _finish_entries(root, request, pending_desktop=request['desktopSelection'] if pending_desktop is not None else None)
         stopped()
         remove_started()
-        retained = False
-        try:
-            remove_request()
-        except OSError:
-            retained = True  # A retained request grants no authority after its operation settled.
+        retained = pending_desktop is not None
+        if not retained:
+            try:
+                remove_request()
+            except OSError:
+                retained = True  # A retained request grants no authority after its operation settled.
     return _result(root, 'installed', 'Setup is complete. Amplifier remains stopped.',
                    home=str(home), installationComplete=True, continued=True, requestRetained=retained)
 

@@ -469,6 +469,65 @@ class PublicationTests(unittest.TestCase):
             self.pinned(api).publish_private("control-token", b"new")
         self.assertFalse(any(event[0] == "write" for event in api.events))
 
+    def test_payload_stream_is_bounded_and_uses_the_existing_publication_transaction(self):
+        import hashlib
+        import io
+        raw = b"program bytes" * 170000
+        reads = []
+        class Source(io.BytesIO):
+            def read(self, size):
+                self_limit = 65536
+                if not 0 < size <= self_limit:
+                    raise AssertionError("unbounded source read")
+                reads.append(size)
+                return super().read(size)
+        api = self.API()
+        self.pinned(api).publish_payload("native.dll", Source(raw), size=len(raw),
+                                         sha256=hashlib.sha256(raw).hexdigest())
+        self.assertEqual(api.bytes, raw)
+        self.assertGreater(len(reads), 1)
+        self.assertLess(api.events.index(("acl", 10)), api.events.index(("write", 10)))
+        self.assertLess(api.events.index(("flush", 10)), api.events.index(("move", False)))
+        self.assertFalse(any(event[0] == "discard" for event in api.events))
+
+    def test_payload_size_or_digest_refusal_removes_only_its_temporary(self):
+        import hashlib
+        import io
+        raw = b"unchanged program" * 5000
+        for size, checksum in ((len(raw) - 1, hashlib.sha256(raw).hexdigest()),
+                               (len(raw) + 1, hashlib.sha256(raw).hexdigest()),
+                               (len(raw), "0" * 64)):
+            with self.subTest(size=size, checksum=checksum):
+                api = self.API()
+                with self.assertRaises(ValueError):
+                    self.pinned(api).publish_payload("native.dll", io.BytesIO(raw), size=size, sha256=checksum)
+                self.assertFalse(any(event[0] in {"flush", "move"} for event in api.events))
+                self.assertEqual(len([event for event in api.events if event[0] == "discard"]), 1)
+
+    def test_payload_requires_inventory_and_keeps_metadata_limits(self):
+        import io
+        api = self.API()
+        pinned = self.pinned(api)
+        for size, checksum in ((True, "0" * 64), (-1, "0" * 64),
+                               (1024 ** 3 + 1, "0" * 64), (1, "unknown")):
+            with self.subTest(size=size, checksum=checksum), self.assertRaises(ValueError):
+                pinned.publish_payload("native.dll", io.BytesIO(b"x"), size=size, sha256=checksum)
+        with self.assertRaises(ValueError):
+            pinned.publish_private("settings.json", b"x" * (1024 ** 2 + 1))
+        with self.assertRaises(ValueError):
+            pinned.read_private("settings.json", limit=1024 ** 2 + 1)
+        self.assertFalse(api.events)
+
+    def test_payload_never_overwrites_a_previous_file(self):
+        import hashlib
+        import io
+        api = self.API()
+        api.present = True
+        with self.assertRaises(FileExistsError):
+            self.pinned(api).publish_payload("native.dll", io.BytesIO(b"x"), size=1,
+                                             sha256=hashlib.sha256(b"x").hexdigest())
+        self.assertFalse(any(event[0] == "write" for event in api.events))
+
     def test_acl_before_bytes_and_flush_before_move(self):
         api = self.API()
         self.pinned(api).publish_private("server.yaml", b"complete")
@@ -831,6 +890,59 @@ class NativeTests(unittest.TestCase):
     def cleanup(self):
         import shutil
         shutil.rmtree(self.root)
+
+    def test_native_desktop_ten_megabyte_asset_copy_verify_and_private_acl(self):
+        import hashlib
+        import io
+        import json
+        with patch.object(sys, 'path', [str(SOURCE.parents[1]), *sys.path]):
+            from amplifier_web import windows_files as private, windows_consumer_desktop as desktop
+            from amplifier_web import application_retention
+        # This is the exact size of the original installer asset that failed.
+        raw = (b"native asset data" * 654025)[:10_464_389]
+        self.assertEqual(len(raw), 10_464_389)
+        incoming = self.root / 'incoming'
+        installed = self.root / 'installation'
+        files = [('Amplifier.exe', b'MZ native application'), ('Assets/accord-dark-working.zip', raw)]
+        rows = []
+        for name, data in files:
+            path = incoming / name
+            with private.directory(path.parent, owned_root=self.root, create=True) as owner:
+                owner.publish_payload(path.name, io.BytesIO(data), size=len(data),
+                                      sha256=hashlib.sha256(data).hexdigest())
+            rows.append({'path': name, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
+        manifest = {'schema_version': 1, 'product': 'amplifier-client-windows',
+                    'version': '0.1.0-preview.4', 'source': 'a' * 40, 'targets': ['windows-x86_64'],
+                    'entrypoint': 'Amplifier.exe', 'files': rows}
+        encoded = json.dumps(manifest).encode()
+        with private.directory(incoming, owned_root=self.root) as owner:
+            owner.publish_private(desktop.MANIFEST, encoded)
+        selected = desktop.selection(encoded, manifest)
+        request = {'target': 'windows-x86_64', 'desktopSelection': selected,
+                   'windowsDesktop': {'directory': str(incoming), 'sha256': selected['manifestSha256']}}
+        with private.directory(installed, owned_root=installed, create=True):
+            pass
+        with patch.object(application_retention, 'process_references', return_value=False):
+            desktop.install(installed, request)
+        self.assertEqual(desktop.verified(installed, selected), manifest)
+        with private.directory(installed / desktop.FOLDER / 'Assets', owned_root=installed) as owner:
+            with owner.open_payload('accord-dark-working.zip') as stream:
+                self.assertEqual(hashlib.file_digest(stream, 'sha256').hexdigest(), rows[1]['sha256'])
+            with self.assertRaises(ValueError):
+                owner.read_private('accord-dark-working.zip', limit=len(raw))
+        with private.directory(installed / desktop.FOLDER, owned_root=installed) as owner:
+            with self.assertRaises(ValueError):
+                owner.publish_payload('refused.dll', io.BytesIO(raw), size=len(raw), sha256='0' * 64)
+            self.assertFalse((installed / desktop.FOLDER / 'refused.dll').exists())
+            self.assertFalse(list((installed / desktop.FOLDER).glob('.private-*.tmp')))
+        target = installed / desktop.FOLDER / 'Assets/accord-dark-working.zip'
+        self.set_dacl(target, '(A;;FR;;;WD)')
+        before = self.security_text(target)
+        with private.directory(target.parent, owned_root=installed) as owner:
+            with self.assertRaisesRegex(PermissionError, 'foreign access'):
+                with owner.open_payload(target.name):
+                    self.fail('A program reader must retain the private leaf ACL boundary.')
+        self.assertEqual(self.security_text(target), before)
 
     def test_voice_diagnostics_use_native_private_storage_and_refuse_acl_changes(self):
         import json
