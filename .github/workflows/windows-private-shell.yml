@@ -8,6 +8,10 @@ on:
         description: Compile only the shared online Inno shell (no installation)
         type: boolean
         default: false
+      native_inputs:
+        description: Optional exact target/bootstrap/client artifact selection JSON for combined native packaging
+        type: string
+        default: ''
   pull_request:
     paths:
       - .github/workflows/windows-private-shell.yml
@@ -40,9 +44,12 @@ permissions:
   contents: read
 jobs:
   online-bootstrap:
-    if: github.event_name == 'pull_request' || inputs.online_bootstrap
+    if: github.event_name == 'pull_request' || inputs.online_bootstrap || inputs.native_inputs != ''
     runs-on: windows-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUTF8: '1'
@@ -54,15 +61,20 @@ jobs:
         with:
           python-version: '3.13'
           architecture: x64
-      - name: Compile both Inno sources without running Setup
+      - name: Compile Inno sources or the selected combined native installer without running Setup
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INNO_NATIVE_INPUTS: ${{ inputs.native_inputs }}
         run: |
           $ErrorActionPreference = 'Stop'
           $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
           if (-not (Test-Path -LiteralPath $compiler)) { throw 'The hosted runner has no Inno Setup compiler.' }
-          python -I -S -B tests/fixtures/consumer_inno_compile.py --compiler "$compiler" --receipt "$env:RUNNER_TEMP/online-bootstrap.json" --output "$env:RUNNER_TEMP/online-bootstrap"
+          $native = @()
+          if ($env:INNO_NATIVE_INPUTS) { $native = @('--native-inputs', $env:INNO_NATIVE_INPUTS) }
+          python -I -S -B tests/fixtures/consumer_inno_compile.py --compiler "$compiler" --receipt "$env:RUNNER_TEMP/online-bootstrap.json" --output "$env:RUNNER_TEMP/online-bootstrap" @native
           if ($LASTEXITCODE -ne 0) { throw 'Online Setup source did not compile; inspect the original compiler output.' }
-      - name: Retain the original x64 installer, shared bootstrap and compilation result
+      - name: Retain the original installer, shared bootstrap and compilation result
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -75,7 +87,7 @@ jobs:
   # Consumer setup's one folder, removal and plain stop messages, compiled from
   # the actual sources. No setup window, download or installation.
   windows-setup-folder:
-    if: ${{ !inputs.online_bootstrap }}
+    if: ${{ !inputs.online_bootstrap && inputs.native_inputs == '' }}
     runs-on: windows-latest
     timeout-minutes: 10
     env:
@@ -105,7 +117,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
   windows-private-shell:
-    if: ${{ !inputs.online_bootstrap }}
+    if: ${{ !inputs.online_bootstrap && inputs.native_inputs == '' }}
     runs-on: windows-latest
     timeout-minutes: 15
     env:

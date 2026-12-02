@@ -185,7 +185,7 @@ def test_independent_base_keeps_latest_bridge_and_does_not_build_preview_setup(r
     root=repository
     monkeypatch.setitem(sys.modules, release.__name__, release)
     p=root/'pyproject.toml';p.write_text(p.read_text()+'\n[tool.amplifier.release]\nnative_delivery=true\n'
-        'native_targets=["windows-x86_64","darwin-aarch64","darwin-x86_64","linux-aarch64","linux-x86_64"]\n'
+        'native_targets=["windows-x86_64","windows-aarch64","darwin-aarch64","darwin-x86_64","linux-aarch64","linux-x86_64"]\n'
         'independent_platforms=true\n')
     (root/'scripts').mkdir();(root/'scripts/consumer_release_handoff.py').write_text('# selected source owner')
     (root/'scripts/platform_release.py').write_text('# independent publisher owner')

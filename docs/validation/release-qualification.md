@@ -73,7 +73,7 @@ never substitute an unsigned native build for the signed runtime.
 
 Every application release covers all `tool.amplifier.release.native_targets` at
 the same application version and source. The current targets are Apple silicon,
-Intel Mac, Linux ARM64, Linux x64 (also WSL) and Windows x64. Runtime versions and
+Intel Mac, Linux ARM64, Linux x64 (also WSL), Windows x64 and Windows ARM64. Runtime versions and
 per-target recipe sequences need not match. An OS-specific app fix still receives
 a recipe and native smoke on every target; compatible runtime packages keep their
 exact existing bytes and signing proof.
@@ -113,6 +113,16 @@ uploads only the selected consumer files, checks public bytes before exposing th
 recipe, and never replaces assets or promotes a channel. For Mac, split after
 signing and notarization; the `.pkg` needs a matching Developer ID Installer
 identity as well as the existing Developer ID Application identity.
+
+For a combined Windows native installer, use the existing
+`windows-private-shell.yml` workflow's `native_inputs` JSON. Select `target` and
+the `bootstrap` and `client` originals, each with `runId`, `source`, `attempt` and
+`artifactId`. The job verifies their successful runs and retained bytes, then
+passes the native app, its manifest and the verified WebView2 prerequisite to
+the existing Inno composer. It compiles only the selected target, retains its
+original installer and receipts, and rebuilds neither the bootstrap nor client.
+The ordinary empty-input check still compiles both shell sources. Neither mode
+executes Setup or establishes installed acceptance.
 
 During transition, keep the full-form bridge that older launchers understand.
 Advertise the new application only when every declared target has its verified
