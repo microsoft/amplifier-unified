@@ -2,9 +2,9 @@
   "channels": {
     "experimental": {
       "darwin-aarch64": {
-        "sha256": "72ee3e3c4feb26e6d6b99a2f6bca18b8f80cebff7ac4221ebc3e578cd6f28d12",
+        "sha256": "dc3a24ccd5fb7e737fac3fced08347d71f420c4b806e84b02aeb870d6b010c53",
         "size": 958,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.141.0/amplifier-release-0.141.0-darwin-aarch64.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.141.1/amplifier-release-0.141.1-darwin-aarch64.json"
       },
       "darwin-x86_64": {
         "sha256": "245b951c381778b55930597b147edabbb97fda48601f8310aac66b197de20e3b",
