@@ -219,12 +219,13 @@ jobs:
       - name: Identify exact sources, Python ABI, platform and build toolchain
         id: runtime-cache
         run: python "$RUNNER_TEMP/release-tools/release_qualification.py" cache-key --runtime "$RUNNER_TEMP/surface-runtime" --output "$GITHUB_OUTPUT"
-      - name: Restore only the matching runtime build cache
+      - name: Restore runtime builds from the same platform and toolchain
         id: cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/runtime-build-cache
           key: ${{ steps.runtime-cache.outputs.key }}
+          restore-keys: ${{ steps.runtime-cache.outputs.restore-key }}
       - name: Install the frozen resolved runtime
         env:
           UV_CACHE_DIR: ${{ runner.temp }}/runtime-build-cache

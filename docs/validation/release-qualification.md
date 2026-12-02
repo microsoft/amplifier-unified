@@ -1222,12 +1222,17 @@ lookup. Test dependencies, including tool-delegate, are part of this lock.
 The cache key includes the lock and project digests, loop-live commit, OS/image,
 architecture, Python version/ABI, uv, Rust/C toolchain, Maturin version, and hashes
 of relevant build flags. The recorded Maturin version also constrains isolated
-builds. There is no fallback cache key or standing main-branch pin. A later
-candidate resolves moving sources again.
+builds. The exact cache key keeps that complete identity. A partial Actions cache
+restore is restricted to the same OS/image, architecture, Python/ABI, toolchain
+and build flags. It restores uv build material only; uv still validates each
+package against the freshly resolved lock with `uv sync --locked`. There is no
+standing main-branch pin. A later candidate resolves moving sources again.
 
-Only a matching uv build cache is restored. Successful builds are saved before
-runtime tests so that a test failure does not force a repeat compilation. Cache
-contents are pruned with uv's CI policy, retaining source-built wheels. Runtime
+An editable app-version or source change therefore does not discard otherwise
+reusable dependency builds, but it still changes the exact cache and qualification
+identities. No prior graph or qualification receipt is reused. Successful builds
+are saved before runtime tests so that a test failure does not force a repeat
+compilation. Cache contents are pruned with uv's CI policy, retaining source-built wheels. Runtime
 graph and source identities are checked again after tests. The private loop-live
 package is explicitly removed from this job's cache before saving it; access to
 the dedicated-key checkout does not grant other cache readers its package build.
@@ -1259,7 +1264,8 @@ loop-live key is confined to its checkout step.
 
 Regression tests reject changed app commits, dependency records, mixed lane
 receipts, altered wheel bytes and changed worker graphs. Cache tests require
-invalidation when sources, ABI, architecture, toolchain or build flags change.
+exact-key invalidation when sources, ABI, architecture, toolchain or build flags
+change, and forbid partial restore across platform/Python/toolchain/flag families.
 Workflow tests require independent lanes, fresh resolution before cache selection,
 and all matching receipts before publication. Actionlint validates the workflow.
 
