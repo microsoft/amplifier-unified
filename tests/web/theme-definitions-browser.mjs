@@ -35,6 +35,19 @@ try{
  assert.deepEqual(savedDraft.split(/\n+/),draft.split('\n'));
  assert.equal(savedDraft,draft.replaceAll('\n','\n\n'));
  console.log(JSON.stringify({draftBeforeTheme:savedDraft}));
+ // This chat has no transcript. Its composer fits controls plus three writing
+ // lines rather than reserving a fixed share for reading. Reload must preserve
+ // that usable room and the overflow of the longer unsent draft.
+ const composerRoom=()=>page.getByRole('textbox',{name:'Message Amplifier'}).evaluate(el=>{
+  const px=value=>Number.parseFloat(value)||0,style=getComputedStyle(el),form=el.closest('.a-composer'),panel=el.closest('.a-conversation');
+  const formStyle=getComputedStyle(form),panelStyle=getComputedStyle(panel),formBox=form.getBoundingClientRect(),panelBox=panel.getBoundingClientRect();
+  const composer=formBox.height+px(formStyle.marginTop)+px(formStyle.marginBottom);
+  const available=panel.clientHeight-px(panelStyle.paddingTop)-px(panelStyle.paddingBottom);
+  const lines=(el.clientHeight-px(style.paddingTop)-px(style.paddingBottom))/px(style.lineHeight);
+  return {emptyChat:panel.classList.contains('is-empty'),threeLinesOrMore:lines>=3,draftLongerThanRoom:el.scrollHeight>el.clientHeight,
+   withinPanel:formBox.top>=panelBox.top-1&&formBox.bottom<=panelBox.bottom+1,
+   withinViewport:formBox.top>=-1&&formBox.bottom<=innerHeight+1,percentOfPanel:Math.round(100*composer/available)};
+ });
  await presentation({scheme:'light'});await expect(page.locator('#amp-one')).toHaveAttribute('data-theme-scheme','light');
  const before=await settledAppearance(page),beforePaint=await css(),selected=await page.evaluate(()=>window.amplifier.getState().selectedSessionId);
  await previewAppearance(page,{name:'Quiet water',css:waterCss});
@@ -50,6 +63,8 @@ try{
  const applied=await updateAppearance(page,{appearanceId:saved.id});
  assert.equal(applied.theme.fingerprint,saved.fingerprint);assert.equal(applied.theme.css,waterCss);
  assert.deepEqual(await css(),preview);
+ await expect.poll(composerRoom).toMatchObject({emptyChat:true,threeLinesOrMore:true,draftLongerThanRoom:true,withinPanel:true,withinViewport:true});
+ const beforeComposerRoom=await composerRoom();
  await openSettingsPage(page,'appearance');
  await page.locator('.a-appearance-more > summary').click();
  const decoration=page.getByRole('checkbox',{name:'Show background decorations',exact:true});
@@ -86,18 +101,8 @@ try{
  await expect.poll(()=>page.getByRole('dialog').evaluate(el=>el.contains(document.activeElement))).toBe(true);
  await page.keyboard.press('Escape');await expect(page.getByRole('dialog')).toHaveCount(0);
  await expect(page.getByRole('textbox',{name:'Message Amplifier'})).toHaveDraft(savedDraft);
- // The editor's room comes from the conversation panel, not from a fixed 180 px:
- // the composer may use a quarter of the panel, which keeps three quarters for
- // reading. The restored draft is longer than that room, so it must fill it.
- const composerRoom=()=>page.getByRole('textbox',{name:'Message Amplifier'}).evaluate(el=>{
-  const px=value=>Number.parseFloat(value)||0,style=getComputedStyle(el),form=el.closest('.a-composer'),panel=el.closest('.a-conversation');
-  const formStyle=getComputedStyle(form),panelStyle=getComputedStyle(panel);
-  const composer=form.getBoundingClientRect().height+px(formStyle.marginTop)+px(formStyle.marginBottom);
-  const available=panel.clientHeight-px(panelStyle.paddingTop)-px(panelStyle.paddingBottom);
-  const lines=(el.clientHeight-px(style.paddingTop)-px(style.paddingBottom))/px(style.lineHeight);
-  return {threeLinesOrMore:lines>=3,draftLongerThanRoom:el.scrollHeight>el.clientHeight,percentOfPanel:Math.round(100*composer/available)};
- });
- await expect.poll(composerRoom).toEqual({threeLinesOrMore:true,draftLongerThanRoom:true,percentOfPanel:25});
+ await expect.poll(composerRoom).toEqual(beforeComposerRoom);
+ console.log(JSON.stringify({restoredComposerRoom:await composerRoom()}));
  assert.deepEqual(await css(),preview);
  await presentation({scheme:'system'});await expect(page.locator('#amp-one')).toHaveAttribute('data-theme-scheme','dark');
  await expect.poll(async()=>(await css()).color).toBe('rgb(16, 44, 40)');
