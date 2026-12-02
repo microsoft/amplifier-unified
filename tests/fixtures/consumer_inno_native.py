@@ -44,7 +44,6 @@ INSTALLERS = {
         "source": "733783541a325f06c5b5c45cc225b6c8823221dc",
         "bootstrapSha256": "86a3ad4a6f056d5a63df4497d7be8be24b0f59f90e9e76be69d81cc50239d5e4",
         "sha256": "bc029cae3df933febd12945865c2674bcbca265a260822529cccad8a14badd42",
-        "application": {"version": "0.141.22", "revision": "607f542f3a05a9c6af9c41c2489bb7b4e32c641a"},
         "desktop": {"source": "639e40fb89a78b748b9da6bde0ac118b0b485e97", "version": "0.1.0-preview.4",
                     "target": "windows-aarch64", "entrypoint": "Amplifier.exe",
                     "manifestSha256": "39b5c9de93e3bbf7de070834c6bd91d8b6a08d57b3b6501623740f00c429c9a4"},
@@ -91,9 +90,6 @@ def prepare(args):
     chosen = selected({"target": args.target, "version": args.version, "revision": args.revision,
                        "channel": args.channel})
     expected = INSTALLERS[args.target]
-    if "application" in expected:
-        account.need({key: chosen[key] for key in ("version", "revision")} == expected["application"],
-                     "The combined original requires its exact selected public application")
     stage, exchange = account.folders()
     stage.mkdir(exist_ok=False)
     exchange.mkdir(exist_ok=False)

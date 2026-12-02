@@ -213,8 +213,11 @@ def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeyp
     monkeypatch.setattr(case.account, "save", lambda name, value: saved.__setitem__(name, value))
     monkeypatch.setattr(case.account, "execute", lambda *args, **kwargs: pytest.fail("Inline compilation is forbidden"))
     monkeypatch.setattr(case.subprocess, "check_output", lambda *args, **kwargs: "b" * 40)
-    application = ARM_APPLICATION if target == "windows-aarch64" else {"version": "0.142.0", "revision": "a" * 40}
-    args = SimpleNamespace(target=target, **application, channel="preview", original=original.parent)
+    # The retained ARM installer stays fixed while its online app selection advances.
+    application = ({"version": "0.142.3", "revision": "c" * 40} if target == "windows-aarch64"
+                   else {"version": "0.142.0", "revision": "a" * 40})
+    channel = "experimental" if target == "windows-aarch64" else "preview"
+    args = SimpleNamespace(target=target, **application, channel=channel, original=original.parent)
     if changed:
         with pytest.raises(AssertionError, match="original"):
             case.prepare(args)
@@ -227,18 +230,13 @@ def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeyp
         assert saved["prepared.json"]["target"] == target
         assert saved["inno-compiled.json"]["source"] == binding["source"]
         assert saved["prepared.json"]["bootstrapSource"] == binding["source"]
-        assert saved["prepared.json"]["channel"] == "preview"
+        assert saved["prepared.json"]["channel"] == channel
         assert saved["prepared.json"]["version"] == application["version"]
         assert saved["prepared.json"]["revision"] == application["revision"]
-
-
-@pytest.mark.parametrize("changed", [{"version": "0.141.21"}, {"revision": "a" * 40}])
-def test_arm_public_app_is_bound_separately_before_staging_or_admission(tmp_path, monkeypatch, changed):
-    monkeypatch.setattr(case.account, "folders", lambda: pytest.fail("Inexact application reached staging"))
-    args = SimpleNamespace(target="windows-aarch64", channel="preview", original=tmp_path,
-                           **{**ARM_APPLICATION, **changed})
-    with pytest.raises((ValueError, AssertionError)):
-        case.prepare(args)
+        assert saved["inno-compiled.json"]["version"] == binding["version"]
+        if target == "windows-aarch64":
+            assert saved["prepared.json"]["desktop"] == saved["inno-compiled.json"]["desktop"] == ARM_DESKTOP
+            assert saved["inno-compiled.json"]["webview2"]["sha256"] == ARM_WEBVIEW_SHA256
 
 
 def test_online_lane_binds_retained_arm_and_x64_originals_without_compilation():
@@ -268,7 +266,6 @@ def test_online_lane_binds_retained_arm_and_x64_originals_without_compilation():
             "sha256": "bc029cae3df933febd12945865c2674bcbca265a260822529cccad8a14badd42",
             "desktop": ARM_DESKTOP,
             "webview2Sha256": ARM_WEBVIEW_SHA256,
-            "application": ARM_APPLICATION,
         },
     }
 
