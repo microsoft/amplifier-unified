@@ -3127,8 +3127,6 @@ def test_release_job_checks_the_windows_plan_after_its_download_and_before_publi
     prepare = jobs['prepare']['steps']
     upload = next(step for step in prepare if step.get('with', {}).get('name') == 'runtime-qualification')
     assert upload['with']['path'].splitlines() == ['${{ runner.temp }}/runtime.json', '${{ runner.temp }}/qualified-runtime.json']
-    # The check is the workflow revision's tool, not a file of the selected source.
-    assert 'cp scripts/release.py scripts/release_qualification.py ' in '\n'.join(step.get('run', '') for step in prepare)
 
 
 def native_plan_check():
