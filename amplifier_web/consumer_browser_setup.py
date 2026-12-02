@@ -9,6 +9,7 @@ import html
 import ipaddress
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 from urllib.parse import urlsplit
@@ -145,4 +146,12 @@ def finish(result, *, no_open=False):
         result["browserLaunchRequested"] = (open_browser_setup(guidance["guide"]) if guidance is not None
                                            else open_browser(result["network"]["origin"]))
         result["browserEntry"] = "setup-guide" if guidance is not None else "local-address"
+    message = result.get("message", "Amplifier is installed.")
+    if result["status"] == "ready" and result.get("service", {}).get("ready") is True:
+        message += "\nOpen Amplifier: " + result["network"]["origin"]
+    else:
+        message += "\nStart Amplifier: " + shlex.join([str(result["launcher"])])
+    if guidance is not None:
+        message += "\nBrowser setup: " + guidance["guide"]
+    result["message"] = message
     return result

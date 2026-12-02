@@ -50,6 +50,59 @@ def test_https_opens_local_instructions_not_untrusted_https_entry(tmp_path, monk
     assert result['browserTrustVerified'] is False
 
 
+@pytest.mark.parametrize('status', ['ready', 'installed'])
+def test_plain_online_completion_gives_entry_and_browser_setup(tmp_path, monkeypatch, capsys, status):
+    """A terminal user needs the next step without opting into JSON output."""
+    monkeypatch.setattr(browser.sys, 'platform', 'linux')
+    monkeypatch.delenv('DISPLAY', raising=False)
+    monkeypatch.delenv('WAYLAND_DISPLAY', raising=False)
+    guide = tmp_path / 'browser-setup/index.html'
+    guidance = {'guide': str(guide), 'trustChanged': False}
+    monkeypatch.setattr(browser, 'browser_guidance', lambda result: guidance)
+    launcher = tmp_path / 'Amplifier installation/bin/amplifier-unified'
+    value = {'ok': True, 'status': status, 'launcher': str(launcher),
+             'message': 'Amplifier is ready.' if status == 'ready' else 'Amplifier is installed.',
+             'service': {'ready': status == 'ready'}, 'network': {'origin': 'https://localhost:18465'}}
+    result = browser.finish(value)
+    monkeypatch.setattr(bootstrap, 'install', lambda args: result)
+    assert bootstrap.main(['--yes', '--no-open']) == 0
+    output = capsys.readouterr().out
+    assert f'Browser setup: {guide}' in output
+    assert result['network'] == value['network'] and result['browserSetup'] == guidance
+    assert 'browserLaunchRequested' not in result
+    if status == 'ready':
+        assert 'Open Amplifier: https://localhost:18465' in output
+        assert 'Start Amplifier:' not in output
+    else:
+        import shlex
+        start = next(line.removeprefix('Start Amplifier: ') for line in output.splitlines()
+                     if line.startswith('Start Amplifier: '))
+        assert shlex.split(start) == [str(launcher)]
+        assert 'Open Amplifier:' not in output
+
+
+def test_local_http_completion_has_address_without_certificate_step(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(browser.sys, 'platform', 'linux')
+    monkeypatch.delenv('DISPLAY', raising=False)
+    monkeypatch.delenv('WAYLAND_DISPLAY', raising=False)
+    value = {'ok': True, 'status': 'ready', 'launcher': str(tmp_path / 'amplifier'),
+             'message': 'Amplifier is ready.', 'service': {'ready': True},
+             'network': {'mode': 'retained-loopback-http', 'origin': 'http://127.0.0.1:8941'}}
+    result = browser.finish(value)
+    monkeypatch.setattr(bootstrap, 'install', lambda args: result)
+    assert bootstrap.main(['--yes', '--no-open']) == 0
+    output = capsys.readouterr().out
+    assert 'Open Amplifier: http://127.0.0.1:8941' in output
+    assert 'Browser setup:' not in output
+
+
+@pytest.mark.parametrize('platform', ['darwin', 'win32'])
+def test_native_completion_remains_with_native_owner(monkeypatch, platform):
+    monkeypatch.setattr(browser.sys, 'platform', platform)
+    value = {'ok': True, 'status': 'ready', 'message': 'Native setup complete'}
+    assert browser.finish(value) is value
+
+
 @pytest.mark.parametrize('platform', ['posix', 'nt'])
 def test_shared_bootstrap_routes_exact_selected_request_to_canonical_backend(tmp_path, monkeypatch, platform):
     """Real bootstrap request serialization + backend dispatch, fake OS effects."""
