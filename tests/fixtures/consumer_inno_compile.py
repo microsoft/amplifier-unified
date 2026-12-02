@@ -53,7 +53,7 @@ def retain_originals(output, archive, bootstrap, compiled):
     return retained
 
 
-def run(compiler, receipt, output):
+def run(compiler, receipt, output, *, startup_diagnostic=False):
     if (sys.platform != 'win32' or os.environ.get('GITHUB_ACTIONS') != 'true'
             or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'):
         raise ValueError('This source compilation check requires a disposable hosted Windows runner.')
@@ -66,6 +66,30 @@ def run(compiler, receipt, output):
               'compilerSha256': digest(compiler), 'compiled': [],
               'setupExecuted': False, 'nativeInstallQualified': False, 'ok': False}
     try:
+        if startup_diagnostic:
+            if result['compilerSha256'] != 'eb6f4410c8db367a5f74127e8025ad2ccacc0afabbe783959d237df3050f97fb':
+                raise ValueError('The diagnostic requires the original installer compiler.')
+            result['scope'] = 'startup-diagnostic-compilation-only'
+            result['compilerSupport'] = {name: digest(compiler.parent / name) for name in
+                ('ISCC.exe', 'ISCmplr.dll', 'Setup.e32', 'SetupLdr.e32') if (compiler.parent / name).is_file()}
+            with tempfile.TemporaryDirectory(prefix='amplifier-inno-observe-') as temporary:
+                work = Path(temporary)
+                names = ('consumer_inno_startup.iss', 'consumer_inno_startup.py')
+                result['inputs'] = {}
+                for name in names:
+                    path = Path(__file__).with_name(name)
+                    shutil.copyfile(path, work / name)
+                    result['inputs'][name] = digest(path)
+                output.mkdir(parents=True, exist_ok=False)
+                subprocess.run([str(compiler), '/Qp', '/O' + str(output), str(work / names[0])],
+                               check=True, timeout=120)
+                executable = output / 'AmplifierStartupObservation.exe'
+                result['compiled'] = [{'file': executable.name, 'sha256': digest(executable),
+                                       'size': executable.stat().st_size}]
+            if digest(compiler) != result['compilerSha256']:
+                raise ValueError('The selected Inno compiler changed during the check.')
+            result['ok'] = True
+            return result
         with tempfile.TemporaryDirectory(prefix='amplifier-inno-') as temporary:
             work = Path(temporary)
             archive = work / 'amplifier-unified-bootstrap.pyz'
@@ -97,5 +121,6 @@ if __name__ == '__main__':
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--receipt', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--startup-diagnostic', action='store_true')
     args = parser.parse_args()
-    run(args.compiler, args.receipt, args.output)
+    run(args.compiler, args.receipt, args.output, startup_diagnostic=args.startup_diagnostic)

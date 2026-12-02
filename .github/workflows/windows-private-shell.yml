@@ -8,6 +8,10 @@ on:
         description: Compile only the shared online Inno shell (no installation)
         type: boolean
         default: false
+      startup_diagnostic:
+        description: Compile the fixed Inno startup observer only (never execute)
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/windows-private-shell.yml
@@ -40,7 +44,7 @@ permissions:
   contents: read
 jobs:
   online-bootstrap:
-    if: github.event_name == 'pull_request' || inputs.online_bootstrap
+    if: github.event_name == 'pull_request' || inputs.online_bootstrap || inputs.startup_diagnostic
     runs-on: windows-latest
     timeout-minutes: 5
     env:
@@ -55,6 +59,7 @@ jobs:
           python-version: '3.13'
           architecture: x64
       - name: Compile both Inno sources without running Setup
+        if: ${{ !inputs.startup_diagnostic }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -62,11 +67,19 @@ jobs:
           if (-not (Test-Path -LiteralPath $compiler)) { throw 'The hosted runner has no Inno Setup compiler.' }
           python -I -S -B tests/fixtures/consumer_inno_compile.py --compiler "$compiler" --receipt "$env:RUNNER_TEMP/online-bootstrap.json" --output "$env:RUNNER_TEMP/online-bootstrap"
           if ($LASTEXITCODE -ne 0) { throw 'Online Setup source did not compile; inspect the original compiler output.' }
+      - name: Compile the fixed startup diagnostic without executing it
+        if: inputs.startup_diagnostic
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          python -I -S -B tests/fixtures/consumer_inno_compile.py --startup-diagnostic --compiler "$compiler" --receipt "$env:RUNNER_TEMP/online-bootstrap.json" --output "$env:RUNNER_TEMP/online-bootstrap"
+          if ($LASTEXITCODE -ne 0) { throw 'Startup diagnostic compilation failed.' }
       - name: Retain the original x64 installer, shared bootstrap and compilation result
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: online-bootstrap
+          name: ${{ inputs.startup_diagnostic && 'inno-startup-diagnostic' || 'online-bootstrap' }}
           path: |
             ${{ runner.temp }}/online-bootstrap.json
             ${{ runner.temp }}/online-bootstrap/
@@ -75,7 +88,7 @@ jobs:
   # Consumer setup's one folder, removal and plain stop messages, compiled from
   # the actual sources. No setup window, download or installation.
   windows-setup-folder:
-    if: ${{ !inputs.online_bootstrap }}
+    if: ${{ !inputs.online_bootstrap && !inputs.startup_diagnostic }}
     runs-on: windows-latest
     timeout-minutes: 10
     env:
@@ -105,7 +118,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
   windows-private-shell:
-    if: ${{ !inputs.online_bootstrap }}
+    if: ${{ !inputs.online_bootstrap && !inputs.startup_diagnostic }}
     runs-on: windows-latest
     timeout-minutes: 15
     env:
