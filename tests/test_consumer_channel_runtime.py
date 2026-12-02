@@ -285,6 +285,38 @@ async def test_paused_package_remounts_original_without_channel_or_component_sel
     assert not worker.preparations
 
 
+async def test_package_resumes_share_one_inventory_and_recheck_original_witness(channel, worker, monkeypatch):
+    from amplifier_web import consumer_runtime
+    binding = execution_suspension.packaged_binding(channel.home, channel.runtime)
+    load, scans = consumer_runtime.load_runtime, []
+    def inspect(*args, **kwargs):
+        scans.append(args[0])
+        return load(*args, **kwargs)
+    monkeypatch.setattr(consumer_runtime, 'load_runtime', inspect)
+    monkeypatch.setattr(worker.manager, '_consumer_runtime',
+        lambda *a, **k: pytest.fail('A saved package must not follow the current channel'))
+    async def resume(identity):
+        execution_suspension.save(channel.home, identity, {
+            'version': 1, 'state': 'paused', 'epoch': 'saved', 'sessionId': identity,
+            'revision': 1, 'interruptionRevision': 0, 'runtime': binding, 'frame': {}, 'children': [],
+            'envelope': {'session_id': identity, 'epoch': 'saved', 'turn': {'continuation': {}}}}, lambda: None)
+        await worker.manager.start({**worker.session, 'id': identity}, worker.emit)
+    for identity in ('one', 'two', 'three'):
+        await resume(identity)
+    assert len(scans) == 1  # Full installation traversal is not per paused chat.
+    manifest = channel.runtime.folder / 'bundle.json'
+    manifest.write_bytes(manifest.read_bytes())
+    await resume('new-witness')
+    assert len(scans) == 2  # A replaced manifest cannot borrow the older scan.
+    qualification = channel.candidate['folder'] / 'validated.json'
+    value = json.loads(qualification.read_bytes())
+    value['componentDigest'] = 'f' * 64
+    qualification.write_text(json.dumps(value))
+    with pytest.raises(RuntimeStartupError):
+        await resume('changed-owner')
+    assert len(scans) == 2 and len(worker.commands) == 4
+
+
 async def test_same_app_new_runtime_invalidates_only_existing_inventory_signature(channel, monkeypatch):
     from amplifier_web import update_inventory_index
     manager = SimpleNamespace(home=channel.home, directory=channel.home / 'updates',

@@ -178,6 +178,10 @@ channel selection. Its existing private control-state record retains that packag
 even after its process exits. Application cleanup and stable-slot replacement
 honor the same reference. The new host may run from its qualified generation while
 the old package remains at its original address until the continuation ends.
+Multiple resumes reuse the runtime manager's existing immutable-package verification;
+each still checks the original qualification and manifest witness, while normal
+source admission verifies the selected modules. Resume does not rehash the entire
+installation once per conversation.
 No package relocation, duplicate generation or new lifetime store is needed.
 Mutable first-start environments remain unsupported for cross-process native
 pause and finish naturally with steering available; this never authorizes a kill,

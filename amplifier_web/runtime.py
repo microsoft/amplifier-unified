@@ -590,6 +590,18 @@ class RuntimeManager:
         self.retention.settings = updated
         self.retention.wake()
 
+    def _load_consumer_runtime(self, folder, checksum, *, qualification=None):
+        """Reuse this manager's verification for one exact immutable package."""
+        from .consumer_runtime import load_runtime
+        from .consumer_updates import _file_signature
+        folder = Path(folder)
+        key = (str(folder), checksum, _file_signature(folder / 'bundle.json'), qualification)
+        cached = getattr(self, '_consumer_runtime_cache', None)
+        if cached is None or cached[0] != key:
+            cached = (key, load_runtime(folder, expected_sha256=checksum))
+            self._consumer_runtime_cache = cached
+        return cached[1]
+
     def _consumer_runtime(self, generation, *, home=None, session=None):
         """Use the release-selected payload for an unchanged offered profile.
 
@@ -607,13 +619,7 @@ class RuntimeManager:
             return None
         if not bundle or not checksum:
             raise RuntimeStartupError('The packaged runtime selection is incomplete. Repair this installation before starting a chat.')
-        key = (bundle, checksum)
-        cached = getattr(self, '_consumer_runtime_cache', None)
-        if cached is None or cached[0] != key:
-            from .consumer_runtime import load_runtime
-            cached = (key, load_runtime(Path(bundle), expected_sha256=checksum))
-            self._consumer_runtime_cache = cached
-        selected = cached[1]
+        selected = self._load_consumer_runtime(bundle, checksum)
         from .consumer_runtime import channel_selected, channel_configuration
         channel = channel_selected(selected)
         if generation and not channel:
@@ -832,7 +838,8 @@ class RuntimeManager:
                             or suspended['interruptionRevision'] != session.get('interruptionRevision', 0)):
                         raise RuntimeStartupError('The saved execution is unconfirmed or was canceled; no work was resumed.')
                     if suspended['runtime'].get('kind') == 'packaged':
-                        packaged_runtime = await asyncio.to_thread(verify_packaged_runtime, home, suspended['runtime'])
+                        packaged_runtime = await asyncio.to_thread(verify_packaged_runtime, home, suspended['runtime'],
+                            load=self._load_consumer_runtime)
                         generation = source_generation = None
                     else:
                         generation, source_generation = verify_runtime(home, suspended['runtime'])

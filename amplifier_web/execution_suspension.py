@@ -199,16 +199,21 @@ def packaged_folder(binding):
     return Path(binding["folder"])
 
 
-def verify_packaged_runtime(home, binding):
+def verify_packaged_runtime(home, binding, *, load=None):
     """Remount the same package without following today's channel or selector."""
     from .consumer_runtime import load_runtime
     folder = packaged_folder(binding)
     # Check ownership before inspecting or executing any selected payload.
     from .consumer_updates import runtime_qualification
-    qualification, _ = runtime_qualification(home, folder)
+    qualification, signature = runtime_qualification(home, folder)
     if digest(qualification) != binding["qualificationSha256"]:
         raise ValueError("The paused execution's package qualification changed; nothing was resumed")
-    runtime = load_runtime(folder, expected_sha256=binding["manifestSha256"])
+    # The host reuses its existing immutable-package verification across chats.
+    # Standalone callers retain full verification; every admission still reads
+    # the original qualification, and ordinary module admission checks sources.
+    runtime = (load(folder, binding["manifestSha256"],
+                    qualification=(binding["qualificationSha256"], signature)) if load else
+               load_runtime(folder, expected_sha256=binding["manifestSha256"]))
     if packaged_binding(home, runtime) != binding:
         raise ValueError("The paused execution's exact package is unavailable; nothing was resumed")
     return runtime
