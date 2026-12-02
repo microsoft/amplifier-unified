@@ -76,6 +76,10 @@ def compose(*, archive, output, archive_sha256, manifest_sha256, target, cache):
         for name in ("consumer_bundles.py", "consumer_browser_setup.py"):
             shutil.copyfile(work / "host/python/lib/python3.13/site-packages/amplifier_web" / name,
                             package / name)
+        icon = Path("static/branding/icons/amplifier-icon-128.png")
+        (package / icon).parent.mkdir(parents=True)
+        shutil.copyfile(work / "host/python/lib/python3.13/site-packages/amplifier_web" / icon,
+                        package / icon)
         shutil.copyfile(ROOT / "packaging/consumer/linux/setup.py", package / "setup.py")
         # The bare private interpreter contains no app/worker dependency graph.
         # Only the canonical host ZIP carries that graph; setup verifies it with

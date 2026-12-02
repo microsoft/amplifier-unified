@@ -31,6 +31,12 @@ def inputs(tmp_path, monkeypatch):
     browser.write_bytes((ROOT / "amplifier_web/consumer_browser_setup.py").read_bytes()); browser.chmod(0o644)
     value["files"].append({"path": browser.relative_to(host).as_posix(), "sha256": hashlib.sha256(browser.read_bytes()).hexdigest(),
                            "size": browser.stat().st_size, "mode": 0o644})
+    icon = browser.parent / "static/branding/icons/amplifier-icon-128.png"
+    icon.parent.mkdir(parents=True)
+    icon.write_bytes((ROOT / "amplifier_web/static/branding/icons/amplifier-icon-128.png").read_bytes())
+    icon.chmod(0o644)
+    value["files"].append({"path": icon.relative_to(host).as_posix(), "sha256": hashlib.sha256(icon.read_bytes()).hexdigest(),
+                           "size": icon.stat().st_size, "mode": 0o644})
     metadata = {"version": "fixture-only-never-executed"}
     value["build_inputs"] = {"python": metadata}
     (host / "bundle.json").write_text(json.dumps(value))
@@ -55,6 +61,7 @@ def test_installer_reuses_exact_host_zip_and_canonical_verifier_with_bare_bootst
         assert package.extractfile("host.zip").read() == Path(args["archive"]).read_bytes()
         assert package.extractfile("consumer_bundles.py").read() == (ROOT / "amplifier_web/consumer_bundles.py").read_bytes()
         assert package.extractfile("consumer_browser_setup.py").read() == (ROOT / "amplifier_web/consumer_browser_setup.py").read_bytes()
+        assert package.extractfile("static/branding/icons/amplifier-icon-128.png").read() == (ROOT / "amplifier_web/static/branding/icons/amplifier-icon-128.png").read_bytes()
         assert not any("site-packages/amplifier" in name for name in package.getnames())
         selected = json.load(package.extractfile("delivery.json"))
         assert selected["delivery"]["sha256"] == args["archive_sha256"]

@@ -16,23 +16,42 @@ from urllib.parse import urlsplit
 
 def desktop_entry(launcher: Path, destination: Path):
     """Add a per-user shortcut; never replace a different existing entry."""
-    if any(ord(char) < 32 or ord(char) == 127 for char in str(launcher)):
-        raise ValueError("The installed launcher has an invalid path")
+    if any(ord(char) < 32 or ord(char) == 127 for path in (launcher, destination) for char in str(path)):
+        raise ValueError("The installed launcher or shortcut has an invalid path")
     # Desktop Exec is not a shell command. Escape its own quoted-argument and
     # field-code syntax rather than relying on shell quoting.
     command = str(launcher).replace("\\", "\\\\").replace('"', '\\"')
     command = command.replace("`", "\\`").replace("$", "\\$").replace("%", "%%")
-    content = ("[Desktop Entry]\nType=Application\nName=Amplifier\n"
+    previous = ("[Desktop Entry]\nType=Application\nName=Amplifier\n"
                "Comment=Open your local Amplifier host\n"
                f'Exec="{command}" open\nTerminal=false\n'
                "Icon=applications-development\nCategories=Development;\n")
-    if destination.exists():
-        if destination.is_symlink() or destination.read_text() != content:
+    # Keep the icon beside the stable per-user entry, independent of whichever
+    # application generation supplies this unchanged official image today.
+    icon = destination.with_suffix(".png").absolute()
+    content = previous.replace("Icon=applications-development\n",
+                               "Icon=" + str(icon).replace("\\", "\\\\") + "\n")
+    existed = destination.exists()
+    if existed or destination.is_symlink():
+        if destination.is_symlink() or destination.read_text() not in {previous, content}:
             raise ValueError("An existing Amplifier shortcut differs; it was preserved")
-        return str(destination)
+    artwork = (Path(__file__).parent / "static/branding/icons/amplifier-icon-128.png").read_bytes()
+    if icon.exists() or icon.is_symlink():
+        if icon.is_symlink() or icon.read_bytes() != artwork:
+            raise ValueError("An existing Amplifier shortcut icon differs; it was preserved")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("x") as stream:
-        stream.write(content)
+    if not icon.exists():
+        with icon.open("xb") as stream:
+            stream.write(artwork)
+        icon.chmod(0o600)
+    with destination.open("r+" if existed else "x") as stream:
+        current = stream.read() if existed else None
+        if existed and current not in {previous, content}:
+            raise ValueError("An existing Amplifier shortcut differs; it was preserved")
+        if current != content:
+            stream.seek(0)
+            stream.write(content)
+            stream.truncate()
     destination.chmod(0o600)
     return str(destination)
 
