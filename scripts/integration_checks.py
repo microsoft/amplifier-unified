@@ -18,6 +18,7 @@ import selectors
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import xml.etree.ElementTree as ET
@@ -169,8 +170,53 @@ def python_commands(scope):
     return [(command, ROOT) for command in commands]
 
 
+def collection_command(scope):
+    """Collect every test file and run no case.
+
+    The commands above name their test files, and the nightly lanes run on no
+    pull request. So a test file that pytest can no longer import, for example
+    after a helper that it imports was removed, passed every check here.
+    """
+    if scope != 'full':
+        return None  # A version-only preparation changes no Python file.
+    # Lowest priority: it runs while both lanes test, and at normal priority it
+    # took their processors (the frontend tests needed 156 s and not 84 s on
+    # the hosted runner). No cache plugin: the tests own that folder meanwhile.
+    return ['nice', '-n', '19', 'uv', 'run', '--no-sync', 'pytest', '-q', '--collect-only',
+            '-p', 'no:cacheprovider', 'tests']
+
+
 def run_fast_lane(name, scope):
     commands = python_commands(scope) if name == 'python' else frontend_commands(scope)
+    collect = collection_command(scope) if name == 'python' else None
+    if not collect:
+        return run_commands(name, commands)
+    # Beside the tests and not after them: the frontend lane ends first, and
+    # the collection then has processors that nothing else uses. The output
+    # waits in a file, so the two never mix. The process stays in this lane's
+    # group, which the parent stops on cancellation; leaving the block waits
+    # for it.
+    print(f'[{name}] beside the tests: ' + ' '.join(collect), flush=True)
+    with tempfile.TemporaryFile() as log, subprocess.Popen(
+            collect, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT) as collection:
+        result = run_commands(name, commands)
+        collected = collection.wait()
+        log.seek(0)
+        output = log.read()
+    lines = output.splitlines(keepends=True)
+    if collected:
+        # pytest lists every collected case first. Its errors follow that list.
+        lines = lines[next((at for at, line in enumerate(lines)
+                            if line.startswith(b'=') and b' ERRORS ' in line), 0):]
+    else:
+        lines = lines[-1:]  # Only how many cases it found.
+    print(f'[{name}] collection of every test file: ' + ('failed' if collected else 'complete'), flush=True)
+    sys.stdout.buffer.write(b''.join(lines))
+    sys.stdout.buffer.flush()
+    return result or collected
+
+
+def run_commands(name, commands):
     for command, cwd in commands:
         print(f'[{name}] ' + ' '.join(command), flush=True)
         result = subprocess.run(command, cwd=cwd)
