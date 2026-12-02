@@ -117,8 +117,8 @@ async def test_old_or_unbound_sources_keep_existing_recovery(saved, reason):
         rec["summary"]["text"] += "not verified"
     saved.write_text(json.dumps(rec), encoding="utf-8")
     original = saved.read_bytes()
-    target = await session(saved.parent, "b", connection="physical-b" if reason == "changed_account" else "physical-a",
-                           authorize=reason != "unbound_input")
+    connection = "physical-b" if reason == "changed_account" else "physical-a"
+    target = await session(saved.parent, "b", connection=connection, authorize=reason != "unbound_input")
     if reason == "unbound_input":
         with pytest.raises(ContextRecoveryError, match="transition_intent_required"):
             await target.prepare()
@@ -126,9 +126,26 @@ async def test_old_or_unbound_sources_keep_existing_recovery(saved, reason):
     else:
         await target.prepare()
         assert target.raw.complete.await_count > 0
+        # The pieces of the summary that the target builds are not saved over
+        # the checkpoint that it cannot use, and they do not stop the request.
+        assert saved.read_bytes() == original
     assert not target.route.portable_handoff
     await target.save()
-    assert saved.read_bytes() == original
+    if reason in {"changed_account", "damaged_proof"}:
+        # The target's own finished checkpoint replaces the one that it cannot
+        # use. The next request restores it and pays for no second summary.
+        record = json.loads(saved.read_bytes())
+        assert record["identity"]["model"] == "b" and record["summary"]["text"] == NOTE
+        assert not record.get("progress") and record["unifiedPortableOrigin"]
+        again = await session(saved.parent, "b", connection=connection)
+        assert NOTE in str(await again.prepare())
+        again.raw.complete.assert_not_awaited()
+        assert again.host.public()["status"] == "restored"
+        assert await again.coord.context.get_messages() == ROWS
+        await again.save()
+        assert json.loads(saved.read_bytes()) == record
+    else:
+        assert saved.read_bytes() == original
 
 
 @pytest.mark.parametrize("outcome", ["success", "stop", "failed", "incomplete", "wrong_model",
