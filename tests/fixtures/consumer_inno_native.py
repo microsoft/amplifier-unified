@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import time
 import traceback
 import uuid
@@ -27,7 +28,10 @@ ROOT = Path(__file__).resolve().parents[2]
 SELF = "tests/fixtures/consumer_inno_native.py"
 BOOTSTRAP_SOURCE = "9b751f3a7d313a46971b96be9416c56c9e4f6476"
 BOOTSTRAP_SHA = "a9fe9c81f4971a6040716f66a8780b20c13958fb01e740082aae805caa22acf4"
-X64_SETUP_SHA = "3a53e2c9d622a9483fce092f058c8d5082ba73b702b86033c9a72bb5ac09988d"
+SETUP_SHA256 = {
+    "windows-x86_64": "3a53e2c9d622a9483fce092f058c8d5082ba73b702b86033c9a72bb5ac09988d",
+    "windows-aarch64": "28fb3e91c5eae33d5774b3e76005b67b1737342a1dde9273cdf05ba9b97199bb",
+}
 
 
 def load(name, path):
@@ -63,11 +67,8 @@ def selected(value):
 
 
 def prepare(args):
-    """Compose only the small shell from the unchanged public shared bootstrap."""
+    """Use the selected original shell; never rebuild the installer under test."""
     chosen = selected({"target": args.target, "version": args.version, "revision": args.revision})
-    owner = Path(args.bootstrap_owner).resolve()
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=owner, text=True).strip()
-    account.need(revision == BOOTSTRAP_SOURCE, "Use the selected accepted bootstrap source")
     stage, exchange = account.folders()
     stage.mkdir(exist_ok=False)
     exchange.mkdir(exist_ok=False)
@@ -81,26 +82,20 @@ def prepare(args):
     account.need(len(content) <= 1024 * 1024 and hashlib.sha256(content).hexdigest() == BOOTSTRAP_SHA,
                  "The original public bootstrap differs from its selected digest")
     bootstrap.write_bytes(content)
-    if args.target == "windows-x86_64":
-        compiled = json.loads((original / "windows-x86_64-receipt.json").read_bytes())
-        installer = stage / "AmplifierSetup-0.141.4-windows-x86_64.exe"
-        source = original / installer.name
-        account.need(sha(source) == compiled.get("sha256") == X64_SETUP_SHA,
-                     "Use the retained original x64 installer, never a replacement build")
-        shutil.copyfile(source, installer)
-        compiled = {**compiled, "file": str(installer)}
-    else:
-        result = account.execute([sys.executable, "-I", "-B", owner / "scripts/package_consumer_inno.py",
-            "--archive", bootstrap, "--archive-sha256", BOOTSTRAP_SHA, "--target", args.target,
-            "--output", stage / "inno", "--compiler", args.compiler], timeout=240)
-        account.need(result["exitCode"] == 0, "The ARM Inno compiler failed")
-        compiled = result.get("json") or {}
-    account.need(compiled.get("compiled") is True
+    compiled = json.loads((original / (args.target + "-receipt.json")).read_bytes())
+    installer = stage / f"AmplifierSetup-0.141.4-{args.target}.exe"
+    source = original / installer.name
+    account.need(sha(source) == compiled.get("sha256") == SETUP_SHA256[args.target],
+                 "Use the retained original installer, never a replacement build")
+    account.need(compiled.get("kind") == "windows-inno-online-bootstrap"
+                 and compiled.get("version") == "0.141.4" and compiled.get("compiled") is True
                  and compiled.get("target") == args.target and compiled.get("source") == BOOTSTRAP_SOURCE
-                 and compiled.get("bootstrapSha256") == BOOTSTRAP_SHA,
-                 "The selected small native shell did not compile")
-    installer = Path(compiled["file"])
-    account.need(sha(installer) == compiled["sha256"], "The composed installer changed")
+                 and compiled.get("bootstrapSha256") == BOOTSTRAP_SHA
+                 and compiled.get("nativeInstallQualified") is False,
+                 "The selected original shell receipt changed")
+    shutil.copyfile(source, installer)
+    compiled = {**compiled, "file": str(installer)}
+    account.need(sha(installer) == compiled["sha256"], "The retained installer changed")
     destination = account.evidence() / installer.name
     destination.parent.mkdir(exist_ok=True, parents=True)
     shutil.copyfile(installer, destination)
@@ -244,6 +239,9 @@ def snapshot(host, paths, session):
 
 
 def model(stage, exchange, phase, prepared, steps):
+    python_platform = sysconfig.get_platform()
+    account.need(python_platform == {"windows-x86_64": "win-amd64", "windows-aarch64": "win-arm64"}[prepared["target"]],
+                 "The installed test interpreter must be native to the selected Windows target")
     from amplifier_web import windows_consumer as consumer, windows_installation
     root, paths = bound_host(prepared)
     asyncio.run(consumer.launch(root, open_browser=False))
@@ -322,7 +320,7 @@ def model(stage, exchange, phase, prepared, steps):
         post(host, prepared, ledger, path, "archive", "session.archive", {"id": ledger["session"]})
         post(host, prepared, ledger, path, "provider-remove", "providers.remove", {"id": ledger["provider"], "scope": "global"})
         account.need(host.archived(ledger["session"]), "The owned chat was not archived")
-    return {"ok": True, "browserOpenAcknowledged": True, "chat": proof,
+    return {"ok": True, "pythonPlatform": python_platform, "browserOpenAcknowledged": True, "chat": proof,
             "continuity": "preserved" if phase == "retained" else "baseline saved"}
 
 
@@ -365,8 +363,6 @@ if __name__ == "__main__":
     parser.add_argument("--target", choices=("windows-x86_64", "windows-aarch64"))
     parser.add_argument("--version")
     parser.add_argument("--revision")
-    parser.add_argument("--bootstrap-owner")
-    parser.add_argument("--compiler")
     parser.add_argument("--original")
     parser.add_argument("--stage")
     parser.add_argument("--exchange")

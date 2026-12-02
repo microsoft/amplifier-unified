@@ -141,6 +141,73 @@ def test_changed_executable_cannot_run(tmp_path, monkeypatch):
         case.install(tmp_path, tmp_path, "fresh", {"installer": str(installer), "installerSha256": "0" * 64})
 
 
+@pytest.mark.parametrize("target", ["windows-x86_64", "windows-aarch64"])
+@pytest.mark.parametrize("changed", [None, "bytes", "target"])
+def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeypatch, target, changed):
+    original = tmp_path / "original/online-bootstrap"
+    original.mkdir(parents=True)
+    bootstrap = original / "amplifier-unified-bootstrap.pyz"
+    bootstrap.write_bytes(b"original shared bootstrap")
+    installer = original / f"AmplifierSetup-0.141.4-{target}.exe"
+    installer.write_bytes(b"original " + target.encode())
+    expected = case.sha(installer)
+    monkeypatch.setattr(case, "BOOTSTRAP_SHA", case.sha(bootstrap))
+    monkeypatch.setitem(case.SETUP_SHA256, target, expected)
+    compiled = {"kind": "windows-inno-online-bootstrap", "version": "0.141.4",
+                "target": target, "source": case.BOOTSTRAP_SOURCE, "compiled": True,
+                "nativeInstallQualified": False, "bootstrapSha256": case.BOOTSTRAP_SHA,
+                "sha256": expected, "file": "original Windows producer path"}
+    if changed == "bytes":
+        installer.write_bytes(b"changed")
+    elif changed == "target":
+        compiled["target"] = "windows-aarch64" if target == "windows-x86_64" else "windows-x86_64"
+    (original / (target + "-receipt.json")).write_text(json.dumps(compiled))
+    stage, exchange, evidence = tmp_path / "stage", tmp_path / "exchange", tmp_path / "evidence"
+    monkeypatch.setattr(case.account, "folders", lambda: (stage, exchange))
+    monkeypatch.setattr(case.account, "evidence", lambda: evidence)
+    saved = {}
+    monkeypatch.setattr(case.account, "save", lambda name, value: saved.__setitem__(name, value))
+    monkeypatch.setattr(case.account, "execute", lambda *args, **kwargs: pytest.fail("Inline compilation is forbidden"))
+    monkeypatch.setattr(case.subprocess, "check_output", lambda *args, **kwargs: "b" * 40)
+    args = SimpleNamespace(target=target, version="0.142.0", revision="a" * 40,
+                           original=original.parent)
+    if changed:
+        with pytest.raises(AssertionError, match="original"):
+            case.prepare(args)
+        assert not saved and not evidence.exists()
+    else:
+        assert case.prepare(args)
+        assert (stage / installer.name).read_bytes() == (evidence / installer.name).read_bytes() == installer.read_bytes()
+        assert saved["prepared.json"]["installerSha256"] == expected
+        assert saved["prepared.json"]["target"] == target
+        assert saved["inno-compiled.json"]["source"] == case.BOOTSTRAP_SOURCE
+
+
+def test_online_lane_binds_retained_arm_and_x64_originals_without_compilation():
+    workflow = yaml.load((ROOT / ".github/workflows/windows-standard-account.yml").read_text(), Loader=yaml.BaseLoader)
+    job = workflow["jobs"]["online-installer"]
+    assert job["env"]["ORIGINAL_RUN"] == "${{ inputs.target == 'windows-aarch64' && '46881066018' || '46871138583' }}"
+    assert job["env"]["ORIGINAL_ARTIFACT"] == "${{ inputs.target == 'windows-aarch64' && '15601724207' || '15596809816' }}"
+    assert "eb38501c535f348c225915689c6b45e4faef313a" in job["env"]["ORIGINAL_SOURCE"]
+    assert "09f00bf226bbda28d9997980f78620ed6a9262015d8b9e3128c6608481d57f1d" in job["env"]["ORIGINAL_DIGEST"]
+    download = next(step for step in job["steps"] if "download-artifact" in step.get("uses", ""))
+    assert download["with"]["artifact-ids"] == "${{ env.ORIGINAL_ARTIFACT }}"
+    assert download["with"]["run-id"] == "${{ env.ORIGINAL_RUN }}"
+    text = json.dumps(job)
+    assert "package_consumer_inno" not in text and "--compiler" not in text and ".bootstrap-owner" not in text
+    assert case.SETUP_SHA256 == {
+        "windows-x86_64": "3a53e2c9d622a9483fce092f058c8d5082ba73b702b86033c9a72bb5ac09988d",
+        "windows-aarch64": "28fb3e91c5eae33d5774b3e76005b67b1737342a1dde9273cdf05ba9b97199bb",
+    }
+
+
+def test_emulated_x64_python_cannot_qualify_an_arm_model_journey(monkeypatch):
+    monkeypatch.setattr(case.sysconfig, "get_platform", lambda: "win-amd64")
+    monkeypatch.setattr(case, "bound_host", lambda *args: pytest.fail("A nonnative host must not be touched"))
+    with pytest.raises(AssertionError, match="native to the selected Windows target"):
+        case.model(None, None, "seed", {"target": "windows-aarch64"}, None)
+
+
 def test_online_lane_is_opt_in_and_only_one_step_receives_model_key():
     workflow = yaml.load((ROOT / ".github/workflows/windows-standard-account.yml").read_text(), Loader=yaml.BaseLoader)
     job = workflow["jobs"]["online-installer"]

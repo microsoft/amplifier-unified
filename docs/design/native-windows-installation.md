@@ -30,8 +30,9 @@ runs the actual Inno executable in that owned standard account. ARM uses
 `windows-11-arm`; x64 uses Windows Server 2025 and records that distinct scope.
 The new Inno shell has no Server refusal; this does not qualify Windows 11 x64.
 Both select the shared 0.141.4 bootstrap and an exact expected public app.
-The x64 case reuses its original compiled EXE. ARM composes only its small shell.
-No native runtime is rebuilt by this test.
+Both cases reuse their exact original compiled EXEs, with the producing run,
+artifact and file digests checked before the owned account is created. No shell
+or native runtime is rebuilt by this test. The ARM route uses native ARM64 Python.
 
 For the shell alone, the existing `windows-private-shell.yml` manual
 `online_bootstrap` job retains both original EXEs. Optional `bootstrap_version`

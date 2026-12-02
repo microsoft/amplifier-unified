@@ -175,38 +175,38 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUTF8: '1'
       AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER: '1'
+      ORIGINAL_RUN: ${{ inputs.target == 'windows-aarch64' && '46881066018' || '46871138583' }}
+      ORIGINAL_SOURCE: ${{ inputs.target == 'windows-aarch64' && 'eb38501c535f348c225915689c6b45e4faef313a' || '9b751f3a7d313a46971b96be9416c56c9e4f6476' }}
+      ORIGINAL_ARTIFACT: ${{ inputs.target == 'windows-aarch64' && '15601724207' || '15596809816' }}
+      ORIGINAL_DIGEST: ${{ inputs.target == 'windows-aarch64' && 'sha256:09f00bf226bbda28d9997980f78620ed6a9262015d8b9e3128c6608481d57f1d' || 'sha256:1d7ce92409cd153542d166cbd5858b04d9432ec163bba78a138ab535aff2e7f3' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         timeout-minutes: 2
         with:
-          persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        timeout-minutes: 2
-        with:
-          ref: 9b751f3a7d313a46971b96be9416c56c9e4f6476
-          path: .bootstrap-owner
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         timeout-minutes: 3
         with:
           python-version: '3.13'
           architecture: ${{ inputs.target == 'windows-aarch64' && 'arm64' || 'x64' }}
-      - name: Read the original shared bootstrap producer identity
+      - name: Read the selected original installer producer and artifact identity
         timeout-minutes: 2
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $run = gh api repos/microsoft/amplifier-unified/actions/runs/46871138583 | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne '9b751f3a7d313a46971b96be9416c56c9e4f6476' -or $run.run_attempt -ne 1 -or $run.conclusion -ne 'success') { throw 'The original bootstrap producer changed.' }
+          $run = gh api "repos/microsoft/amplifier-unified/actions/runs/$env:ORIGINAL_RUN" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne $env:ORIGINAL_SOURCE -or $run.run_attempt -ne 1 -or $run.conclusion -ne 'success') { throw 'The original installer producer changed.' }
+          $artifact = gh api "repos/microsoft/amplifier-unified/actions/artifacts/$env:ORIGINAL_ARTIFACT" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $artifact.workflow_run.id -ne [long]$env:ORIGINAL_RUN -or $artifact.name -ne 'online-bootstrap' -or $artifact.expired -or $artifact.digest -ne $env:ORIGINAL_DIGEST) { throw 'The selected original installer artifact changed or expired.' }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         timeout-minutes: 3
         with:
-          run-id: 46871138583
-          name: online-bootstrap
+          run-id: ${{ env.ORIGINAL_RUN }}
+          artifact-ids: ${{ env.ORIGINAL_ARTIFACT }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/inno-original
-      - name: Reuse the original x64 shell or compose ARM from the same bootstrap
+      - name: Prepare the exact retained installer without rebuilding it
         timeout-minutes: 5
         shell: pwsh
         env:
@@ -214,8 +214,7 @@ jobs:
           EXPECTED_VERSION: ${{ inputs.expected_version }}
           EXPECTED_REVISION: ${{ inputs.expected_revision }}
         run: |
-          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
-          python -I -B tests/fixtures/consumer_inno_native.py prepare --target "$env:TARGET" --version "$env:EXPECTED_VERSION" --revision "$env:EXPECTED_REVISION" --bootstrap-owner .bootstrap-owner --compiler "$compiler" --original "$env:RUNNER_TEMP/inno-original"
+          python -I -B tests/fixtures/consumer_inno_native.py prepare --target "$env:TARGET" --version "$env:EXPECTED_VERSION" --revision "$env:EXPECTED_REVISION" --original "$env:RUNNER_TEMP/inno-original"
           if ($LASTEXITCODE -ne 0) { throw 'The selected online installer preparation failed.' }
       - name: Actual fresh install, real chat, repair and same-chat response
         timeout-minutes: 70
