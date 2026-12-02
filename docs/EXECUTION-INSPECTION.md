@@ -184,7 +184,7 @@ without hiding work status, failure, pending decisions or cancellation. Until a
 scope has an explicit choice, Focused keeps inline step/Work metrics quiet;
 explicit choices then survive changes to the overall detail level. Selected
 fields apply to token, cache, reasoning-token, cost, elapsed-time and model-call
-count displays and metric exports. An empty selection is valid.
+count displays. An empty selection is valid.
 
 These preferences use the persisted shell presentation contract and the same
 revision-bound actions exposed to agents. They do not alter accounting,
@@ -194,15 +194,21 @@ It shows current conversation status; cumulative usage is read only when the
 person chooses **Read usage**, then remains a timestamped snapshot until refresh.
 It has no polling interval and does not request usage on each navigation update.
 
-**Copy selected metrics** and **Download selected metrics** project the existing
-step/Work usage or `capacity.read` aggregate. JSON includes scope, available call
-identity, observation time, coverage and selected metric values/statuses. It
-never includes provider request/response payloads, credential fields or private
-reasoning text. Reasoning tokens are a reported count. Child identity is retained;
-worker aggregates are never added to their constituent calls a second time.
-Cancelled/failed calls retain their recorded usage. Live elapsed time is marked
-live; settled duration requires a recorded end. Partial and estimated values,
-reported zero, missing values and pending reports remain distinct.
+Usage details show the selected values from existing step/Work usage or the
+`capacity.read` aggregate. Conversation totals remain a dated snapshot, with
+model breakdown and accounting details available on demand. Separate **Copy
+selected metrics** and **Download selected metrics** controls are retired: they
+duplicated a specialist data-export path in every usage view. The consumer UI
+keeps inspection direct; agents can still use the existing `capacity.read` action.
+Explicit downloads of captured model requests/responses, described above, are
+unchanged and are never part of a usage read.
+
+Usage inspection does not load provider payloads, credentials or private reasoning
+text. Reasoning tokens are a reported count. Child identity is retained; worker
+aggregates are never added to their constituent calls a second time. Cancelled
+and failed calls retain their recorded usage. Live elapsed time is marked live;
+settled duration requires a recorded end. Partial and estimated values, reported
+zero, missing values and pending reports remain distinct.
 
 The current telemetry supplies tokens, cache reads/writes, reasoning-token
 counts, attributed cost and lifecycle timing. The host does **not** have a

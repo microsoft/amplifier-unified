@@ -57,7 +57,7 @@ The complete baseline is Amplifier, system scheme, balanced layout (Canvas to th
 right), comfortable density, decorations on, standard execution and interface
 detail, `executionVisibility: {}` (all three scopes visible), all ten metrics,
 conversation status off, `workStartView: appearance`, interim replies expanded,
-Plan above composer and no accent override. These are new baseline choices, not
+Plan inline in chat and no accent override. These are new baseline choices, not
 preservation or reconstruction of old independent preferences.
 
 - `appearanceId`: included or saved ID, or `reference`.
@@ -72,8 +72,10 @@ preservation or reconstruction of old independent preferences.
   Empty selects none. Missing accounting remains unavailable, never invented.
 - `conversationStatus`: boolean. Hidden totals do not initiate accounting reads.
 - `workStartView`: `appearance`, `focus`, `brief`, `studio`.
-- `collapseInterimReplies`: boolean; `planPlacement`: `composer`, `inline`,
-  `active`, `overview`.
+- `collapseInterimReplies`: boolean.
+- `planPlacement`: `inline` (in chat) or `overview` (Chat overview only).
+  `composer` (the host's serialized default) and `active` remain accepted for
+  retained profiles and render inline; existing saved values are not rewritten.
 - Optional `accent`: six-digit hex override, not a copied appearance palette.
 
 These presentation choices never change Plan reports, execution, providers,

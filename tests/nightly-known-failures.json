@@ -2,7 +2,6 @@
   "schemaVersion": 1,
   "readiness": {
     "fails": {
-      "composer-options": "Written for the model picker before 0.136.0: it reads setup.providerCatalogs and expects \"Refresh this connection\" in the chat picker. With those steps updated it still fails at 320 px touch width in an existing chat, where the computer picker of 0.137.0 leaves the model control under \"Dictate message\" (layout fault in the web client).",
       "message-outbox": "Owned by the selected web client. Waits for a button named \"Send message\"; while a response is active the button is \"Send now\" since 0.136.0."
     },
     "unstable": {
@@ -19,12 +18,9 @@
       "bundle": "A failed bundle switch rolls back and records \"The candidate failed to load\" in the action status, but the page does not show that text. Failing in the nightly since 0.65.0. Not decided whether the product or the scenario is right.",
       "canvas-chrome": "Stale since 0.121.0: /fixture/activity in tests/fixtures/empty_host_ui_server.py writes execution.plan, but the browser shows only the plan the agent reported, so the Plan section is missing.",
       "canvas-refresh-catchup": "A toolbar layout check fails; the result depends on the browser's default font. Cause not examined further.",
-      "compact-composer": "Since 0.139.0 the selected web client sizes the message box from a share of the chat panel (three-line minimum, form limited to about a third of the panel; composer.js:33-48, :124). The 44 px and 180 px expectations of this scenario are stale, but in a new chat the same rule cuts off the row with Add, the model, Dictate and Send at phone sizes (390x844: 15.5 of 32 px shown; 390x700: not visible until the form is scrolled) and keeps a long draft at three lines. Update the scenario after the client owner repairs or accepts that.",
       "composer-return": "Owned by the selected web client. \"Model settings remains an actual hit target\" is false. Passed at 0.134.4; cause not examined yet.",
       "context-degradation": "Owned by the selected web client. Compares an exact list of actions and now finds the passive computers.list that the computer chooser of 0.137.0 sends.",
-      "delegate-work-stream": "Since 0.139.0 the \"End & follow\" control floats over the transcript (transcript-viewport.jsx, work-shell.css:257), where the 0.29.4 release note promised that the Latest control stays outside it. At 390 px it covers text of the delegate header and of the first reply line, which this scenario forbids. Decide whether the cover is accepted, then update the scenario or change the client.",
       "dormant-controls": "After a failed model-settings read the picker shows only the saved choice, the error and \"Retry model settings\", so the bundle cannot be changed there by keyboard as the scenario expects. Not decided whether that is intended since 0.136.0.",
-      "execution-observability": "Since 0.139.0 the selected web client has no \"Copy selected metrics\" and \"Download selected metrics\" (its unit tests assert that they are absent), while docs/EXECUTION-INSPECTION.md and EO-04 in docs/validation/execution-observability-293.md still describe both. A maintainer has to decide which is right. The rest of the scenario passes.",
       "immediate-direction": "Part `tool`: a direction sent while a tool runs on a native-steering model is refused (\"Message not delivered\") where it used to wait for the tool and join the run. The other seven parts pass. Likely a product defect since 0.136.0 (queued messages).",
       "legacy-outbox-notice": "Owned by the selected web client. Compares an exact list of actions and now finds the passive computers.list that the computer chooser of 0.137.0 sends.",
       "message-outbox": "Owned by the selected web client. Waits for a button named \"Send message\"; while a response is active the button is \"Send now\" since 0.136.0.",
@@ -57,15 +53,13 @@
       "retained-update-recovery": "Owned by the selected web client. Failed and then passed in hosted run 46751528850: its project() helper waited 30 seconds for a page state that did not come (update-message-delivery-browser.mjs:83). Cause not examined.",
       "scoped-navigation": "Failed and then passed in one hosted run of 2026-12-01: an equality at scoped-navigation-browser.mjs:197 did not hold. Cause not examined.",
       "settings-drafts": "Its helper open() sometimes finds #provider-key-source hidden (6 of 17 local runs). Cause not found.",
-      "settings-mobile": "In narrow Settings the selected web client drops an unfinished connection order when Back is pressed before the host has confirmed the change (setup.jsx:87, settings-layout.jsx:125, configuration-scope.jsx:5), where docs/SETTINGS.md promises that it is kept. The step \"Back retains the unfinished order\" (settings-mobile-browser.mjs) fails whenever that confirmation takes longer than the script's next step; with every host answer delayed by 200 ms or more it fails each time. Repair in amplifier-client-web.",
       "shared-landing": "Failed in 1 of 4 hosted runs of 2026-12-01: a count that must be greater than 1 was 1 (shared-landing-browser.mjs:130). Cause not examined.",
       "sidebar-reading": "New with 0.140.0. Failed and then passed in hosted run 46751528850: a page action was refused with \"Shell composition changed. Inspect and prepare against its current revision.\" (sidebar-reading-browser.mjs:34). Cause not examined.",
       "state-transport": "On some runs `color-scheme` is \"light dark\" where \"dark\" is expected (3 of the last 7 nights; failed and then passed in one hosted run of 2026-12-01). Cause not examined.",
       "storage-cleanup-settings": "The alert in \"Saved test evidence\" is sometimes not found. Cause not found.",
       "suggestion-readiness": "Failed in 2 of 4 hosted runs of 2026-12-01: the \"Use suggested message\" button did not appear. Cause not examined.",
       "tool-details": "Failed and then passed in hosted run 46751528850: its fixture control answered 400 \"The requested conversation changed. Open it again.\" (tool-details-browser.mjs:15), as it does for grouped-work-inspector. May be a real race in the product.",
-      "tool-previews": "Failed and then passed in one hosted run of 2026-12-01 (46667001363): an expected object did not match what the page reported (tool-previews-browser.mjs:25). Cause not examined.",
-      "work-ux-visible-entry": "Owned by the selected web client. Failed twice in hosted run 46785973475 on v0.141.1, in its 390 px pass: after Chat and Enter the button \"Advanced\" is not found within 10 seconds (work-entry-browser.mjs:54); the 1440 px pass before it succeeds. It passed in hosted run 46764569272 with the same script, and it passes locally, also with the CPU slowed 12 times. Cause not found."
+      "tool-previews": "Failed and then passed in one hosted run of 2026-12-01 (46667001363): an expected object did not match what the page reported (tool-previews-browser.mjs:25). Cause not examined."
     }
   },
   "python": {

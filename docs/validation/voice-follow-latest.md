@@ -3,7 +3,7 @@
 The chat scroll controller follows new transcripts while this browser owns a
 connected call and its conversation is selected. Scrolling, touching, navigating
 by keyboard, or selecting a message pauses following. Switching conversations
-preserves that choice; the other chat does not follow the call. Jump to latest
+preserves that choice; the other chat does not follow the call. **End & follow**
 and submitting a message explicitly resume following. Ending the call restores
 ordinary reading behavior. A call owned by another browser does not enable it.
 

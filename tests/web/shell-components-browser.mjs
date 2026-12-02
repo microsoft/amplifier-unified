@@ -37,8 +37,14 @@ try{
  await page.getByRole('textbox',{name:'Message Amplifier'}).fill('Draft survives contribution changes');
  await page.waitForFunction(()=>window.amplifier.getState().view.draft==='Draft survives contribution changes');
  await page.evaluate(()=>{window.componentProof={root:document.getElementById('amp-one'),composer:document.querySelector('[aria-label="Message Amplifier"]'),viewer:document.querySelector('.a-canvas-viewer iframe'),session:window.amplifier.getState().selectedSessionId}});
- const componentDirectory=process.env.AMPLIFIER_SHELL_COMPONENT_PACKAGE||root+'examples/shell-controls/dist';
- if(!process.env.AMPLIFIER_SHELL_COMPONENT_PACKAGE)await import('../../scripts/examples/build-shell-controls-example.mjs');
+ const output=(process.env.AMPLIFIER_TEST_ARTIFACTS||root+'output/shell-components-proof')+'/';await mkdir(output,{recursive:true});
+ // Keep generated test modules out of the selected public SDK delivery, which
+ // the later installed-package build verifies without exclusions.
+ const componentDirectory=process.env.AMPLIFIER_SHELL_COMPONENT_PACKAGE||output+'component-package';
+ if(!process.env.AMPLIFIER_SHELL_COMPONENT_PACKAGE){
+  const {buildShellExample}=await import('../../scripts/examples/shell-example-build.mjs');
+  await buildShellExample('shell-controls',componentDirectory);
+ }
  const manifest=JSON.parse(await readFile(componentDirectory+'/manifest.json','utf8'));
  const source=await readFile(componentDirectory+'/module.mjs','utf8');
  await assert.rejects(()=>action('shell.packages.stage',{manifest:{...manifest,apiVersion:'99.0'},source}),/'1\.0' was expected/);
@@ -85,7 +91,7 @@ try{
  await page.getByRole('button',{name:'Close panel',exact:true}).click();
  assert.deepEqual(await page.evaluate(()=>({root:window.componentProof.root===document.getElementById('amp-one'),composer:window.componentProof.composer===document.querySelector('[aria-label="Message Amplifier"]'),viewer:window.componentProof.viewer===document.querySelector('.a-canvas-viewer iframe'),session:window.componentProof.session===window.amplifier.getState().selectedSessionId})),{root:true,composer:true,viewer:true,session:true});
  await expect(page.getByRole('textbox',{name:'Message Amplifier'})).toHaveDraft('Draft survives contribution changes');
- const output=(process.env.AMPLIFIER_TEST_ARTIFACTS||root+'output/shell-components-proof')+'/';await mkdir(output,{recursive:true});await page.screenshot({path:output+'contributions.png'});
+ await page.screenshot({path:output+'contributions.png'});
  const overflowGeometry=()=>controls.getByRole('button',{name:'Toggle compact spacing'}).evaluate(button=>{
   const header=document.querySelector('.a-work-header').getBoundingClientRect(),popup=button.closest('.a-slot-overflow-items').getBoundingClientRect(),target=button.getBoundingClientRect();
   const hit=document.elementFromPoint(target.x+target.width/2,target.y+target.height/2);
