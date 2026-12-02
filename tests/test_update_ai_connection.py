@@ -541,13 +541,17 @@ async def test_an_installation_with_the_old_record_keeps_it_and_updates_after_a_
     manager.diagnostics._track_failure(copy.deepcopy(RECORDED))
     history = copy.deepcopy(diagnostics['activeFailures'])
     assert len(history) == 1
-    # Measured in that clean room: the check after the failed stage found every component current,
-    # and the page then said this.
+    # A later complete check and the verified setup inventory describe today's
+    # installation. The earlier failed preparation remains history, not present
+    # attention, and this neither qualifies a profile nor starts an attempt.
     manager.installed = 'b' * 40
     await manager.check()
-    assert (state['currentStatus']['title'], state['currentStatus']['detail']) == (
-        COULD_NOT_FINISH, NO_OUTCOME + NAMES_CONNECTION)
-    assert [item['id'] for item in update_attention(manager.service.state)] == ['updates:current']
+    assert state['currentStatus']['status'] == 'current'
+    assert state['currentStatus']['actionRequired'] is False
+    assert 'installed as recorded' in state['currentStatus']['detail']
+    assert 'qualified' not in state['currentStatus']['detail']
+    assert update_attention(manager.service.state) == []
+    assert diagnostics['activeFailures'] == history and manager.stages == []
     # New components and still no connection: no attempt starts, and the record keeps its priority.
     manager.installed = 'a' * 40
     await manager.check()
