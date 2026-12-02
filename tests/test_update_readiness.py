@@ -862,6 +862,147 @@ class HeldOwner:
             go.set()
 
 
+def held_installed_read(tmp_path, monkeypatch, phase):
+    """Hold the serving-app read while keeping the real qualification comparison."""
+    from amplifier_web import app_features, app_replacement, app_updates
+    app = {'name': 'amplifier-unified', 'url': app_updates.SOURCE,
+           'version': TARGET['version'], 'revision': REVISION}
+    installed = {**TARGET, 'qualification': {'app': app, 'extras': [],
+                 'dependencyDigest': app_updates.components.digest([])}}
+    target = deepcopy(installed)
+    if phase == 'final':
+        target['version'] = target['qualification']['app']['version'] = '0.0.1'
+    service, manager = make_manager(tmp_path, monkeypatch,
+        state={'phase': 'activating', 'pendingRestart': target})
+    read = HeldOwner(app, questions=2 if phase == 'final' else 1)
+    monkeypatch.setattr(app_features, 'running_application', read)
+    monkeypatch.setattr(app_updates, 'installed_extras', lambda: [])
+    monkeypatch.setattr(app_updates.components, 'installed_graph', lambda: [])
+    read.finished = threading.Event()
+    original_matches = app_replacement.matches_running
+    def matches(*args):
+        try:
+            return original_matches(*args)
+        finally:
+            if len(read.on_loop) == len(read.gates):
+                read.finished.set()
+    monkeypatch.setattr(app_replacement, 'matches_running', matches)
+    async def successor(given_manager, given_target):
+        assert given_manager is manager and given_target == target
+        return installed if phase == 'final' else None
+    monkeypatch.setattr(update_readiness, 'qualify_successor', successor)
+    return service, manager, target, read
+
+
+@pytest.mark.parametrize('phase', ['initial', 'final'])
+@pytest.mark.parametrize('outcome', ['success', 'changed-target', 'refused-proof'])
+async def test_installed_read_keeps_http_responsive_and_rechecks_pending_target(
+        tmp_path, monkeypatch, phase, outcome):
+    service, manager, target, read = held_installed_read(tmp_path, monkeypatch, phase)
+    successor = await update_readiness.qualify_successor(manager, target)
+    async def handle(request):
+        return web.json_response(health(manager))
+    runner, site, sock = await listener(manager, handle)
+    await site.start()
+    task = asyncio.create_task(update_readiness.confirm_readiness(
+        manager, health(manager), expected=target, successor=successor))
+    index = 1 if phase == 'final' else 0
+    try:
+        if index:
+            await read.started(0)
+            read.go(0)
+        await read.started(index)
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1), trust_env=False) as client:
+            async with client.get(f'http://127.0.0.1:{service.port}/api/health') as response:
+                assert response.status == 200 and (await response.json())['ok'] is True
+        assert not task.done() and service.state['updates']['pendingRestart'] == target
+        if outcome == 'changed-target':
+            service.state['updates']['pendingRestart']['attemptId'] = 'f' * 32
+        elif outcome == 'refused-proof':
+            read.answer = {**read.answer, 'revision': 'f' * 40}
+        read.go(index)
+        assert await asyncio.wait_for(task, 2) is (outcome == 'success')
+        state = service.state['updates']
+        if outcome == 'success':
+            assert state['pendingRestart'] is None
+            assert state['applicationResult']['phase'] == (
+                'restart-superseded' if phase == 'final' else 'restart-ack')
+        else:
+            assert state['pendingRestart'] is not None and state['phase'] == 'activating'
+            assert 'applicationResult' not in state and not manager.wakeup.is_set()
+            assert not any(event['phase'] in {'restart-ack', 'restart-superseded'}
+                           for event in manager.diagnostics.state['events'])
+    finally:
+        read.go()
+        task.cancel(); await asyncio.gather(task, return_exceptions=True)
+        await runner.cleanup(); sock.close(); await service.close()
+
+
+@pytest.mark.parametrize('phase', ['initial', 'final'])
+@pytest.mark.parametrize('finish', ['timeout', 'cancel'])
+async def test_late_installed_read_cannot_acknowledge_after_readiness_ends(
+        tmp_path, monkeypatch, phase, finish):
+    service, manager, target, read = held_installed_read(tmp_path, monkeypatch, phase)
+    async def handle(request):
+        return web.json_response(health(manager))
+    runner, site, sock = await listener(manager, handle)
+    await site.start()
+    task = asyncio.create_task(update_readiness.wait_for_readiness(
+        manager, 'fixture-token', timeout=.3 if finish == 'timeout' else 3, interval=.01))
+    index = 1 if phase == 'final' else 0
+    try:
+        if index:
+            await read.started(0)
+            read.go(0)
+        await read.started(index)
+        if finish == 'cancel':
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await asyncio.wait_for(task, 1)
+        assert not manager.lock.locked() and not service.lock.locked()
+        state = service.state['updates']
+        assert state['pendingRestart'] == target and state['phase'] == 'activating'
+        assert 'applicationResult' not in state
+        assert manager.diagnostics.state['lastFailure']['errorType'] == (
+            'TimeoutError' if finish == 'timeout' else 'CancelledError')
+        before = deepcopy(state)
+        read.go()
+        # Drain the actual reader thread before checking that its late result
+        # cannot publish an acknowledgment or continue the update sequence.
+        assert await asyncio.to_thread(read.finished.wait, 1)
+        await asyncio.sleep(0)
+        assert state == before and not manager.wakeup.is_set()
+    finally:
+        read.go()
+        task.cancel(); await asyncio.gather(task, return_exceptions=True)
+        await runner.cleanup(); sock.close(); await service.close()
+
+
+async def test_final_installed_read_cannot_clear_a_new_replacement_fence(tmp_path, monkeypatch):
+    service, manager, target, read = held_installed_read(tmp_path, monkeypatch, 'final')
+    successor = await update_readiness.qualify_successor(manager, target)
+    task = asyncio.create_task(update_readiness.confirm_readiness(
+        manager, health(manager), expected=target, successor=successor))
+    try:
+        await read.started(0)
+        read.go(0)
+        await read.started(1)
+        # Same target, different operation: it must not inherit the read that
+        # started while only a restart was pending.
+        service.state['updates']['pendingReplacement'] = deepcopy(target)
+        read.go(1)
+        assert await asyncio.wait_for(task, 2) is False
+        state = service.state['updates']
+        assert state['pendingRestart'] == target and state['pendingReplacement'] == target
+        assert 'applicationResult' not in state and not manager.wakeup.is_set()
+    finally:
+        read.go()
+        task.cancel(); await asyncio.gather(task, return_exceptions=True)
+        await service.close()
+
+
 def handed_over(monkeypatch, home, *, status='prepared'):
     """What an app update leaves for the new host: the task's spec and the launcher's hand-over record.
 

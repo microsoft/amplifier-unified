@@ -134,6 +134,16 @@ host-loop heartbeat available during either slow read and still refuses a change
 launcher. This removes that blocking call site, not the scans or their elapsed
 time; native latency improvement remains to be measured.
 
+Restart confirmation likewise keeps the initial and conditional final installed
+package checks off the host loop. A changed file witness can make the final read
+cold, so it still validates afresh; no extra proof cache is introduced. After the
+read, the same pending target and replacement fence must remain current before
+acknowledgment. Focused cases keep real HTTP health usable during both reads and
+reject changed targets, changed proofs, cancellation and late completion. This
+does not extend the existing readiness deadline or establish that a particular
+native rollback is repaired; slow validation and supervisor recovery remain
+separate measured outcomes.
+
 Stopped Windows Setup repair captures the old host's exact observed bytes once
 before qualification and makes one final full inventory/hash comparison before
 publishing its recovery journal. That final comparison follows the asynchronous
