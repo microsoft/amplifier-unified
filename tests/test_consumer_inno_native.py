@@ -142,25 +142,29 @@ def test_changed_executable_cannot_run(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("target", ["windows-x86_64", "windows-aarch64"])
-@pytest.mark.parametrize("changed", [None, "bytes", "target"])
+@pytest.mark.parametrize("changed", [None, "bytes", "target", "version", "source", "bootstrap"])
 def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeypatch, target, changed):
     original = tmp_path / "original/online-bootstrap"
     original.mkdir(parents=True)
     bootstrap = original / "amplifier-unified-bootstrap.pyz"
     bootstrap.write_bytes(b"original shared bootstrap")
-    installer = original / f"AmplifierSetup-0.141.4-{target}.exe"
+    binding = case.INSTALLERS[target]
+    installer = original / f"AmplifierSetup-{binding['version']}-{target}.exe"
     installer.write_bytes(b"original " + target.encode())
     expected = case.sha(installer)
-    monkeypatch.setattr(case, "BOOTSTRAP_SHA", case.sha(bootstrap))
-    monkeypatch.setitem(case.SETUP_SHA256, target, expected)
-    compiled = {"kind": "windows-inno-online-bootstrap", "version": "0.141.4",
-                "target": target, "source": case.BOOTSTRAP_SOURCE, "compiled": True,
-                "nativeInstallQualified": False, "bootstrapSha256": case.BOOTSTRAP_SHA,
+    monkeypatch.setitem(case.INSTALLERS, target, {**binding, "bootstrapSha256": case.sha(bootstrap), "sha256": expected})
+    compiled = {"kind": "windows-inno-online-bootstrap", "version": binding["version"],
+                "target": target, "source": binding["source"], "compiled": True,
+                "nativeInstallQualified": False, "bootstrapSha256": case.sha(bootstrap),
                 "sha256": expected, "file": "original Windows producer path"}
     if changed == "bytes":
         installer.write_bytes(b"changed")
     elif changed == "target":
         compiled["target"] = "windows-aarch64" if target == "windows-x86_64" else "windows-x86_64"
+    elif changed in {"version", "source"}:
+        compiled[changed] = "0.141.3" if changed == "version" else "a" * 40
+    elif changed == "bootstrap":
+        bootstrap.write_bytes(b"different bootstrap")
     (original / (target + "-receipt.json")).write_text(json.dumps(compiled))
     stage, exchange, evidence = tmp_path / "stage", tmp_path / "exchange", tmp_path / "evidence"
     monkeypatch.setattr(case.account, "folders", lambda: (stage, exchange))
@@ -180,25 +184,36 @@ def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeyp
         assert (stage / installer.name).read_bytes() == (evidence / installer.name).read_bytes() == installer.read_bytes()
         assert saved["prepared.json"]["installerSha256"] == expected
         assert saved["prepared.json"]["target"] == target
-        assert saved["inno-compiled.json"]["source"] == case.BOOTSTRAP_SOURCE
+        assert saved["inno-compiled.json"]["source"] == binding["source"]
+        assert saved["prepared.json"]["bootstrapSource"] == binding["source"]
 
 
 def test_online_lane_binds_retained_arm_and_x64_originals_without_compilation():
     workflow = yaml.load((ROOT / ".github/workflows/windows-standard-account.yml").read_text(), Loader=yaml.BaseLoader)
     job = workflow["jobs"]["online-installer"]
-    assert job["env"]["ORIGINAL_RUN"] == "${{ inputs.target == 'windows-aarch64' && '46881066018' || '46871138583' }}"
-    assert job["env"]["ORIGINAL_ARTIFACT"] == "${{ inputs.target == 'windows-aarch64' && '15601724207' || '15596809816' }}"
+    assert job["env"]["ORIGINAL_RUN"] == "${{ inputs.target == 'windows-aarch64' && '46911874537' || '46871138583' }}"
+    assert job["env"]["ORIGINAL_ARTIFACT"] == "${{ inputs.target == 'windows-aarch64' && '15619797487' || '15596809816' }}"
     assert "eb38501c535f348c225915689c6b45e4faef313a" in job["env"]["ORIGINAL_SOURCE"]
-    assert "09f00bf226bbda28d9997980f78620ed6a9262015d8b9e3128c6608481d57f1d" in job["env"]["ORIGINAL_DIGEST"]
+    assert "a81cf6fb0dbb76caafac45d01bf23ec74ff87cf7ebe216908e604371c8b0dd18" in job["env"]["ORIGINAL_DIGEST"]
     download = next(step for step in job["steps"] if "download-artifact" in step.get("uses", ""))
     assert download["with"]["artifact-ids"] == "${{ env.ORIGINAL_ARTIFACT }}"
     assert download["with"]["run-id"] == "${{ env.ORIGINAL_RUN }}"
     assert download["with"]["merge-multiple"] == "true"
     text = json.dumps(job)
     assert "package_consumer_inno" not in text and "--compiler" not in text and ".bootstrap-owner" not in text
-    assert case.SETUP_SHA256 == {
-        "windows-x86_64": "3a53e2c9d622a9483fce092f058c8d5082ba73b702b86033c9a72bb5ac09988d",
-        "windows-aarch64": "28fb3e91c5eae33d5774b3e76005b67b1737342a1dde9273cdf05ba9b97199bb",
+    assert case.INSTALLERS == {
+        "windows-x86_64": {
+            "version": "0.141.4",
+            "source": "9b751f3a7d313a46971b96be9416c56c9e4f6476",
+            "bootstrapSha256": "a9fe9c81f4971a6040716f66a8780b20c13958fb01e740082aae805caa22acf4",
+            "sha256": "3a53e2c9d622a9483fce092f058c8d5082ba73b702b86033c9a72bb5ac09988d",
+        },
+        "windows-aarch64": {
+            "version": "0.141.15",
+            "source": "d60f622bfc4798ad54fb14770933ccf0f2736038",
+            "bootstrapSha256": "ec44082cc22bc38a60c6065d3eefc90aa27e6583ad14e96d9d41c988b3e2c4a7",
+            "sha256": "c4d119c5741146bdd884df862eed22fd94cae791e2bab85124675b509715b0b4",
+        },
     }
 
 

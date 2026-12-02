@@ -26,11 +26,19 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 SELF = "tests/fixtures/consumer_inno_native.py"
-BOOTSTRAP_SOURCE = "9b751f3a7d313a46971b96be9416c56c9e4f6476"
-BOOTSTRAP_SHA = "a9fe9c81f4971a6040716f66a8780b20c13958fb01e740082aae805caa22acf4"
-SETUP_SHA256 = {
-    "windows-x86_64": "3a53e2c9d622a9483fce092f058c8d5082ba73b702b86033c9a72bb5ac09988d",
-    "windows-aarch64": "28fb3e91c5eae33d5774b3e76005b67b1737342a1dde9273cdf05ba9b97199bb",
+INSTALLERS = {
+    "windows-x86_64": {
+        "version": "0.141.4",
+        "source": "9b751f3a7d313a46971b96be9416c56c9e4f6476",
+        "bootstrapSha256": "a9fe9c81f4971a6040716f66a8780b20c13958fb01e740082aae805caa22acf4",
+        "sha256": "3a53e2c9d622a9483fce092f058c8d5082ba73b702b86033c9a72bb5ac09988d",
+    },
+    "windows-aarch64": {
+        "version": "0.141.15",
+        "source": "d60f622bfc4798ad54fb14770933ccf0f2736038",
+        "bootstrapSha256": "ec44082cc22bc38a60c6065d3eefc90aa27e6583ad14e96d9d41c988b3e2c4a7",
+        "sha256": "c4d119c5741146bdd884df862eed22fd94cae791e2bab85124675b509715b0b4",
+    },
 }
 
 
@@ -69,6 +77,7 @@ def selected(value):
 def prepare(args):
     """Use the selected original shell; never rebuild the installer under test."""
     chosen = selected({"target": args.target, "version": args.version, "revision": args.revision})
+    expected = INSTALLERS[args.target]
     stage, exchange = account.folders()
     stage.mkdir(exist_ok=False)
     exchange.mkdir(exist_ok=False)
@@ -79,18 +88,18 @@ def prepare(args):
     bootstrap = stage / "amplifier-unified-bootstrap.pyz"
     original = Path(args.original) / "online-bootstrap"
     content = (original / "amplifier-unified-bootstrap.pyz").read_bytes()
-    account.need(len(content) <= 1024 * 1024 and hashlib.sha256(content).hexdigest() == BOOTSTRAP_SHA,
+    account.need(len(content) <= 1024 * 1024 and hashlib.sha256(content).hexdigest() == expected["bootstrapSha256"],
                  "The original public bootstrap differs from its selected digest")
     bootstrap.write_bytes(content)
     compiled = json.loads((original / (args.target + "-receipt.json")).read_bytes())
-    installer = stage / f"AmplifierSetup-0.141.4-{args.target}.exe"
+    installer = stage / f"AmplifierSetup-{expected['version']}-{args.target}.exe"
     source = original / installer.name
-    account.need(sha(source) == compiled.get("sha256") == SETUP_SHA256[args.target],
+    account.need(sha(source) == compiled.get("sha256") == expected["sha256"],
                  "Use the retained original installer, never a replacement build")
     account.need(compiled.get("kind") == "windows-inno-online-bootstrap"
-                 and compiled.get("version") == "0.141.4" and compiled.get("compiled") is True
-                 and compiled.get("target") == args.target and compiled.get("source") == BOOTSTRAP_SOURCE
-                 and compiled.get("bootstrapSha256") == BOOTSTRAP_SHA
+                 and compiled.get("version") == expected["version"] and compiled.get("compiled") is True
+                 and compiled.get("target") == args.target and compiled.get("source") == expected["source"]
+                 and compiled.get("bootstrapSha256") == expected["bootstrapSha256"]
                  and compiled.get("nativeInstallQualified") is False,
                  "The selected original shell receipt changed")
     shutil.copyfile(source, installer)
@@ -101,7 +110,7 @@ def prepare(args):
     shutil.copyfile(installer, destination)
     prepared = {**chosen, "stage": str(stage), "exchange": str(exchange), "python": sys.executable,
                 "installer": str(installer), "installerSha256": compiled["sha256"],
-                "bootstrapSource": BOOTSTRAP_SOURCE, "bootstrapSha256": BOOTSTRAP_SHA,
+                "bootstrapSource": expected["source"], "bootstrapSha256": expected["bootstrapSha256"],
                 "fixtureSource": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,
                                                          text=True).strip()}
     (stage / "prepared.json").write_text(json.dumps(prepared), encoding="utf-8")
