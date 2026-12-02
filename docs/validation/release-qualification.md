@@ -804,6 +804,61 @@ runtime checks require their declared runtime dependencies; report host-only
 skips accurately. Keep source, state, services and ports isolated and clean up
 owned temporary resources after evidence is retained.
 
+### Find at the change what only the nightly would find
+
+No pull-request check runs the readiness, browser and full Python lanes, so a
+change can pass every required check and break tests that only those lanes
+run. Within one day in December 2026 four releases in a row did: a client
+selection (50 browser and readiness scripts), a rewritten test file that other
+files import (two of six Python parts had no result, and 46 more cases failed),
+and two changes of behavior that other test files assert (3 and 27 items).
+Each was found hours later, and two repairs were overtaken by the next release.
+
+The author of a change finds these with the four rules below. None of them is a
+merge condition, and none adds an automatic lane run to a pull request or a
+release.
+
+1. **Every test file must import.** The Fast check collects every test file
+   while its Python tests run (`pytest --collect-only`; no case runs). A file
+   that pytest cannot import fails the required check, and the log names the
+   file and the name that is missing. About half of the test files import a
+   helper from another test file. Before you remove, rename or rewrite such a
+   file, find its importers, here for `tests/test_example.py`:
+
+   ```sh
+   git grep -n -E '^(from|import) (tests\.)?test_example\b' tests/
+   ```
+
+2. **Run the tests that use what you changed, not only the tests you edited.**
+   A test of another feature can assert the behavior that you change. Search
+   `tests/` and `tests/web/` for the function, the record field or the visible
+   text, and run the files that the search finds.
+
+3. **Start the affected lane on the branch when a search cannot bound the
+   change.** That is a change of `components/web-client.source.json` (browser
+   and readiness lanes), and a change of a rule that many tests assert, such as
+   updates, handoff or checkpoints (full Python lane, and the browser lane for
+   a visible text). Start the lane by hand when the pull request opens. It
+   takes 15 to 25 minutes and runs while the change is reviewed. It is the
+   manual investigation that the policy above allows, for this one change.
+
+   ```sh
+   gh workflow run browser-checks.yml --ref <branch>
+   gh workflow run public-readiness.yml --ref <branch>
+   gh workflow run python-checks.yml --ref <branch> -f suite=full
+   gh run download <run id> -p 'nightly-verdict-*'
+   ```
+
+   Each `verdict.json` has `outcome` and `problems`. A problem that the lane's
+   latest nightly verdict does not have belongs to the change. Repair the test
+   or the product, or name the item with a reason, in the same pull request or
+   in the next one, before the next nightly.
+
+4. **Two hosted runs before the name of a browser or readiness item goes.** A
+   pass on a development computer and one hosted pass do not show a repair:
+   `work-ux-visible-entry` passed its one hosted run, lost its name in 0.141.1,
+   and failed twice on that release.
+
 ### Real filesystem-permission browser checks
 
 `native-history-error-browser.mjs` and `standard-ux-storage-denial-browser.mjs`
@@ -889,7 +944,10 @@ boundaries when a change affects them.
 GitHub's required **Fast release checks** runs on every PR in one runner allocation.
 It shares checkout and tool/dependency preparation, then runs Python and frontend
 tests concurrently through `integration_checks.py fast-check`. Either lane failing
-fails the required check. Each lane has its own output pipe, drained in bounded
+fails the required check. While its tests run, the Python lane also collects
+every test file (`collection_command`), and a file that pytest cannot import
+fails the lane; a version-only preparation collects nothing. The collection's
+output is printed after the tests. Each lane has its own output pipe, drained in bounded
 chunks by the parent: Node's nonblocking pipe mode must not affect Python's
 output. A lane's exit ends its output after the queued bytes are drained;
 background descendants cannot keep the required check waiting for pipe closure.
@@ -978,7 +1036,9 @@ no second run. These rules distinguish a named assertion debt from a usable
 test environment; a debt never excuses setup, teardown or unresolved cleanup.
 
 Each name has a reason. A name is a debt and not an acceptance: repair the test
-or the product, and remove the name in the same change. The file is beside the
+or the product, and remove the name in the same change. For a browser or
+readiness item, two hosted runs of the repair come first
+([rule 4](#find-at-the-change-what-only-the-nightly-would-find)). The file is beside the
 tests and not in a workflow because the nightly checks out a release: a release
 is compared with the names of its own revision. A revision without the file
 names nothing. The comparison is in the job summary and in `verdict.json` of the

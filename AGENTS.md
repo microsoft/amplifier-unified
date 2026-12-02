@@ -178,9 +178,19 @@ with a reason that the next reader can act on, never only to make a lane pass.
 A browser item whose result changes from an ordinary assertion failure to a
 complete pass on its one diagnostic run is unstable, not passed. Keep both results
 in the existing summary and tracking issue; errors, timeouts, missing results and
-unresolved cleanup remain red. No pull-request check runs these lanes, so a
-product change can break a test that only the nightly runs;
-the next nightly then names it as a new failure.
+unresolved cleanup remain red.
+
+No pull-request check runs these lanes, so a change can pass every check and
+break tests that only the nightly runs. The Fast check collects every test
+file: a file that pytest cannot import fails the pull request. Find the rest at
+the change. Run the tests that use what you changed, not only the tests you
+edited. When a change selects a client revision, or changes a rule that many
+tests assert, start the affected lane on the branch while review runs, and
+repair or name what it adds before the next nightly. That run is manual and is
+not a merge condition. Remove the name of a browser or readiness item only
+after two hosted runs passed it. The
+[guide](docs/validation/release-qualification.md#find-at-the-change-what-only-the-nightly-would-find)
+has the searches and the commands.
 
 ## Bundled client and server evolve together
 
