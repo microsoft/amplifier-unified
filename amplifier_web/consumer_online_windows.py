@@ -207,7 +207,18 @@ def _helpers(root, source, manifest):
         elif not relative.startswith(('uv/', 'git/')):
             raise ValueError('The runtime contains an unknown setup tool.')
         target = root / relative
-        with directory(target.parent, owned_root=root, create=True):
+        with directory(target.parent, owned_root=root, create=True) as owned:
+            if relative == 'bin/amplifier-unified.exe':
+                with (source / entry['path']).open('rb') as incoming:
+                    raw = incoming.read(payload.MAX_LAUNCHER_BYTES + 1)
+                if (len(raw) > payload.MAX_LAUNCHER_BYTES or len(raw) != entry['size']
+                        or hashlib.sha256(raw).hexdigest() != entry['sha256']):
+                    raise ValueError('The Windows command launcher changed or exceeds its private-file limit.')
+                # Its reader requires TokenUser ownership. An elevated caller's
+                # default owner can instead be Administrators, even below a
+                # private directory. Keep creation with the private-file owner.
+                owned.publish_private(target.name, raw)
+                continue
             with (source / entry['path']).open('rb') as incoming, target.open('xb') as outgoing:
                 shutil.copyfileobj(incoming, outgoing, 1 << 20)
             with target.open('rb') as copied:
