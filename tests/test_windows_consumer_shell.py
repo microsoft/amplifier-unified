@@ -2133,3 +2133,119 @@ def test_native_file_put_at_a_saved_shortcut_path_before_the_record_reads_it_is_
     print("RECORDED_BY_NAME " + json.dumps(seen))
     assert seen == {"savedWasAShortcut": True, "recordedTheirs": True, "fileIsTheirs": True,
                     "shortcuts": 4, "record": "installed"}, seen
+
+
+def test_repair_preserves_exact_entries_and_changes_only_version(versioned):
+    saved = versioned
+    (saved.home / 'config/services').mkdir(parents=True)
+    result = shell.preserve(saved.root, '2.0.0', home=saved.home)
+    assert result['preserved'] is True and result['shortcuts'] == 4
+    assert {path: path.read_bytes() for path in saved.shortcuts} == saved.shortcuts
+    row = json.loads((saved.root / shell.FILE).read_text())
+    assert row == {**saved.row, 'registry': {**saved.row['registry'], 'DisplayVersion': '2.0.0'}}
+    assert saved.state['calls'] == [('registry-version',)]
+    assert not saved.state['pins'] and not saved.note.exists()
+    writes = list(saved.state['writes'])
+    shell.preserve(saved.root, '2.0.0', home=saved.home)
+    assert saved.state['writes'] == writes
+
+
+def test_repair_preserves_earlier_receipt_without_an_icon(versioned):
+    saved = versioned
+    (saved.home / 'config/services').mkdir(parents=True)
+    saved.row['registry'].pop('DisplayIcon', None)
+    saved.state['registry'].pop('DisplayIcon', None)
+    (saved.root / shell.FILE).write_text(json.dumps(saved.row))
+    shell.preserve(saved.root, '2.0.0', home=saved.home)
+    row = json.loads((saved.root / shell.FILE).read_text())
+    assert 'DisplayIcon' not in row['registry'] and 'DisplayIcon' not in saved.state['registry']
+    assert {path: path.read_bytes() for path in saved.shortcuts} == saved.shortcuts
+
+
+@pytest.mark.parametrize('change', ['missing-link', 'bytes', 'target', 'registry', 'type', 'removed', 'note'])
+def test_repair_refuses_changed_or_unsettled_shell_entries_without_replacement(versioned, change):
+    saved = versioned
+    (saved.home / 'config/services').mkdir(parents=True)
+    path = next(iter(saved.shortcuts))
+    if change == 'missing-link': path.unlink()
+    elif change == 'bytes': path.write_bytes(b'changed')
+    elif change == 'target': saved.state['links'][str(path)] = ('foreign.exe', '')
+    elif change == 'registry': saved.state['registry']['DisplayName'] = 'Other app'
+    elif change == 'type': saved.state['registry_types'] = {'DisplayVersion': 2}
+    elif change == 'removed':
+        (saved.root / shell.FILE).write_text(json.dumps({**saved.row, 'status': 'removed'}))
+    elif change == 'note': saved.note.write_text('{}')
+    before = (saved.root / shell.FILE).read_bytes()
+    with pytest.raises((OSError, ValueError)):
+        shell.preserve(saved.root, '2.0.0', home=saved.home)
+    assert (saved.root / shell.FILE).read_bytes() == before
+    assert saved.state['calls'] == [] and saved.state['writes'] == [] and not saved.state['pins']
+
+
+def test_repair_keeps_all_shortcuts_pinned_through_existing_version_owner(versioned):
+    saved = versioned
+    (saved.home / 'config/services').mkdir(parents=True)
+    def during_version():
+        assert saved.state['pins'] == set(shell.LINKS)
+    saved.state['before_version'] = during_version
+    saved.state['version_error'] = PermissionError('Registry refused its version transaction')
+    with pytest.raises(ValueError, match='no confirmed completion'):
+        shell.preserve(saved.root, '2.0.0', home=saved.home)
+    assert json.loads((saved.root / shell.FILE).read_text()) == saved.row
+    assert {path: path.read_bytes() for path in saved.shortcuts} == saved.shortcuts
+    assert not saved.state['pins'] and not saved.note.exists()
+
+
+def test_native_repair_preserves_shortcuts_and_updates_only_the_apps_version(native_uninstall):
+    native = native_uninstall
+    before = _native_entries(native.folder)
+    row = _native_record(native.root)
+    result = shell.preserve(native.root, '2.0.0', home=native.root / 'app')
+    assert result['preserved'] is True and result['shortcuts'] == 4
+    assert _native_entries(native.folder) == before
+    expected = {**row, 'registry': {**row['registry'], 'DisplayVersion': '2.0.0'}}
+    assert _native_record(native.root) == expected
+    assert shell.registry(native.root) == shell._typed_registry(expected['registry'])
+    assert not (native.root / 'app/config/services' / shell.NOTE).exists()
+    assert not native.events  # No task, app, trust or dialog effect.
+
+def test_native_explicit_finish_keeps_exact_private_records_pinned_through_shell_finish(
+        native_uninstall, monkeypatch):
+    from amplifier_web import consumer_online_windows as online, windows_launcher_refresh as refresh
+    from amplifier_web import windows_files, windows_consumer as consumer, windows_service as service
+    from amplifier_web import application_generations as generations, release_channels
+    from tests.test_release_channels import recipe
+    native = native_uninstall
+    root, home = native.root, native.root / 'app'
+    delivery = release_channels.delivery({
+        "recipe": {**recipe("2.0.0", 8), "target": online.TARGET, "revision": "b" * 40}})
+    value = {'schemaVersion': 1, 'action': 'install', 'root': str(root), 'phase': 'finish',
+             'kind': 'consumer', 'operation': 'a' * 32, 'version': '2.0.0', 'revision': 'b' * 40,
+             'target': online.TARGET, 'delivery': delivery, 'channel': 'recommended', 'startup': True}
+    path = root / 'temp/online-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-finish.json'
+    started = {'schema': 1, 'kind': 'online-setup', 'id': value['operation'], 'root': str(root),
+               'selection': delivery, 'phase': 'preparing'}
+    with windows_files.directory(root, owned_root=root) as owned:
+        for name, content in ((online.uninstall.STARTED, started), (online.uninstall.COMPLETE, online._complete(value)),
+                              (online.payload.RECEIPT, {}), (online.payload.QUALIFICATION, {})):
+            owned.publish_private(name, json.dumps(content).encode())
+    with windows_files.directory(root / 'temp', owned_root=root, create=True) as owned:
+        owned.publish_private(path.name, json.dumps(value).encode())
+    current = {name: value[name] for name in ('version', 'revision', 'delivery')}
+    monkeypatch.setattr(online.payload, 'record', lambda home: current)
+    monkeypatch.setattr(online.payload, 'runtime', lambda root: None)
+    spec = SimpleNamespace(registration_id='c' * 32)
+    owner = SimpleNamespace(spec=spec, launcher=online.payload.prefix(root), handoff_in_flight=lambda: False)
+    monkeypatch.setattr(refresh, 'TaskService', lambda home: owner)
+    monkeypatch.setattr(service, '_read', lambda home: ({'state': 3, 'instances': 0}, spec))
+    monkeypatch.setattr(generations, 'active', lambda home: None)
+    monkeypatch.setattr(consumer, 'launch', lambda *args, **kwargs: pytest.fail('no start'))
+    before = {path: path.read_bytes() for path in native.folder.iterdir()}
+    complete = online._raw(root, online.uninstall.COMPLETE)
+    result = online.continue_finish(path)
+    assert result['installationComplete'] is True and result['continued'] is True
+    assert online._raw(root, online.uninstall.COMPLETE) == complete
+    assert online._raw(root, online.uninstall.STARTED) is None and not path.exists()
+    assert {path: path.read_bytes() for path in native.folder.iterdir()} == before
+    assert shell.registry(root)['DisplayVersion'][0] == '2.0.0'
+    assert not native.events

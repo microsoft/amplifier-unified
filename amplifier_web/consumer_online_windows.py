@@ -254,19 +254,43 @@ async def _child(root, python, request, phase):
     return response
 
 
+def _complete(request):
+    return {'schema': 1, 'version': request['version'], 'revision': request['revision'], 'packaged': True,
+            'releaseChannel': request['channel'], 'channelSetupOperation': request['operation']}
+
+
+def _selected(root, request):
+    current = payload.record(paths.home(root))
+    if any(current[name] != request[name] for name in ('version', 'revision', 'delivery')):
+        raise ValueError('The installed payload differs from the saved setup selection.')
+    return current
+
+
+def _finish_entries(root, request):
+    """The same confirmed shell finish for a repair and its explicit continuation."""
+    from .windows_consumer import _one_at_a_time, integrate
+    from . import windows_consumer_shell as shell
+    home = paths.home(root)
+    with _one_at_a_time(root):
+        current = _selected(root, request)
+        complete = _complete(request)
+        previous = _raw(root, uninstall.COMPLETE)
+        if previous is None or json.loads(previous) != complete:
+            _write(root, uninstall.COMPLETE, complete, previous=previous)
+        if request['kind'] == 'consumer':
+            return shell.preserve(root, current['version'], home=home)
+        return integrate(root)
+
+
 async def _finish(root, request, *, fresh):
-    from .windows_consumer import audit, integrate, launch
+    from .windows_consumer import audit, launch
     if fresh:
         await asyncio.to_thread(audit, root)
         if request['kind'] == 'script':
             result = await adoption._native_setup(root)
             if result.get('committed') is not True:
                 return _result(root, 'unknown', 'Setup could not confirm the preserved installation.', operation=result.get('operation'))
-    payload.record(paths.home(root))
-    complete = {'schema': 1, 'version': request['version'], 'revision': request['revision'], 'packaged': True,
-                'releaseChannel': request['channel'], 'channelSetupOperation': request['operation']}
-    _write(root, uninstall.COMPLETE, complete, previous=_raw(root, uninstall.COMPLETE))
-    await asyncio.to_thread(integrate, root)
+    await asyncio.to_thread(_finish_entries, root, request)
     if request.get('startup', True):
         result = await launch(root, open_browser=not request.get('noOpen'))
         observed = await payload.observe_installed(root)
@@ -405,9 +429,93 @@ async def run(value):
     return result
 
 
+def continue_finish(request_path):
+    """Explicitly finish a proven replacement, without replaying it or starting it.
+
+    A newer adapter can validate the installed payload independently. Ordinary
+    discovery and setup retries still leave unknown operations alone.
+    """
+    from contextlib import ExitStack
+    from . import windows_files as files, windows_service as service
+    from . import windows_launcher_refresh as refresh, application_generations as generations
+    from .consumer_updates import validate_delivery
+    from .release_channels import channel
+    from .windows_consumer import _one_at_a_time
+    request_path = Path(request_path)
+    if request_path.parent.name != 'temp' or not re.fullmatch(
+            r'online-[a-f0-9]{32}-finish\.json', request_path.name):
+        raise ValueError('Choose the exact saved Windows setup finish request.')
+    root = files.address(request_path.parent.parent)
+    home = paths.home(root)
+    with _one_at_a_time(root), refresh._lock(home), ExitStack() as pins:
+        root_pin = pins.enter_context(files.directory(root, owned_root=root))
+        temporary = pins.enter_context(files.directory(root / 'temp', owned_root=root))
+        raw = temporary.read_private(request_path.name, limit=128 * 1024)
+        request = json.loads(raw)
+        operation = request_path.name.removeprefix('online-').removesuffix('-finish.json')
+        if (not isinstance(request, dict) or request.get('schemaVersion') != 1 or request.get('action') != 'install'
+                or request.get('phase') != 'finish' or request.get('kind') != 'consumer'
+                or request.get('root') != str(root) or request.get('operation') != operation
+                or request.get('target') != TARGET):
+            raise ValueError('The saved setup finish request does not match this installation.')
+        delivery = validate_delivery(request['delivery'], version=request['version'], target=TARGET)
+        channel(request['channel'])
+        started_raw = root_pin.read_private(uninstall.STARTED, limit=1024 * 1024)
+        started = {'schema': 1, 'kind': 'online-setup', 'id': operation, 'root': str(root),
+                   'selection': delivery, 'phase': 'preparing'}
+        complete_raw = root_pin.read_private(uninstall.COMPLETE, limit=1024 * 1024)
+        if json.loads(started_raw) != started or json.loads(complete_raw) != _complete(request):
+            raise ValueError('The saved setup has no matching completed payload; its records were kept.')
+        remove_started = pins.enter_context(root_pin.removal_private(
+            uninstall.STARTED, hashlib.sha256(started_raw).hexdigest()))
+        remove_request = pins.enter_context(temporary.removal_private(
+            request_path.name, hashlib.sha256(raw).hexdigest()))
+        pins.enter_context(root_pin.removal_private(uninstall.COMPLETE, hashlib.sha256(complete_raw).hexdigest()))
+        for name in (payload.RECEIPT, payload.QUALIFICATION):
+            saved = root_pin.read_private(name, limit=1024 * 1024)
+            pins.enter_context(root_pin.removal_private(name, hashlib.sha256(saved).hexdigest()))
+        if paths.home(root) != home:
+            raise ValueError('The installed data folder changed before setup could finish.')
+        _selected(root, request)
+        payload.runtime(root)
+        services = pins.enter_context(files.directory(home / 'config/services', owned_root=home))
+        try:
+            services.read_private(refresh.JOURNAL, limit=1024 * 1024)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError('An installation operation still needs its saved result checked.')
+        refresh_request = refresh.read_json(home, refresh.REQUEST)
+        if refresh_request is not None and refresh_request.get('status') != 'closed':
+            raise ValueError('A launcher request still needs its saved result checked.')
+        if (uninstall.unfinished(root) or os.path.lexists(root / 'new')
+                or _raw(root, 'new.json') is not None or generations.active(home) is not None):
+            raise ValueError('Another installation selection is present; no finish was repeated.')
+        owner = refresh.TaskService(home)
+        def stopped():
+            observed, spec = service._read(home)
+            if (spec != owner.spec or owner.launcher != payload.prefix(root)
+                    or observed.get('state') != 3 or observed.get('instances') != 0
+                    or owner.handoff_in_flight()):
+                raise ValueError('The exact installed task must remain stopped before finishing setup.')
+        stopped()
+        _finish_entries(root, request)
+        stopped()
+        remove_started()
+        retained = False
+        try:
+            remove_request()
+        except OSError:
+            retained = True  # A retained request grants no authority after its operation settled.
+    return _result(root, 'installed', 'Setup is complete. Amplifier remains stopped.',
+                   home=str(home), installationComplete=True, continued=True, requestRetained=retained)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--request', required=True, type=Path)
+    parser.add_argument('--continue-finish', action='store_true',
+                        help='Finish the exact saved completed repair, keeping Amplifier stopped.')
     args = parser.parse_args(argv)
     try:
         # Requests live below the already-private installation, never in a
@@ -416,8 +524,11 @@ def main(argv=None):
         root = request_path.parent.parent
         if request_path.parent.name != 'temp' or not re.fullmatch(r'online-[a-f0-9]{32}-(fresh|legacy|maintenance|finish)\.json', request_path.name):
             raise ValueError('The setup child request has an invalid location.')
-        request = json.loads(paths.raw(root, request_path.relative_to(root)))
-        result = asyncio.run(_effect(request))
+        if args.continue_finish:
+            result = continue_finish(request_path)
+        else:
+            request = json.loads(paths.raw(root, request_path.relative_to(root)))
+            result = asyncio.run(_effect(request))
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
         result = {'schemaVersion': 1, 'ok': False, 'status': 'unknown',
                   'message': str(error)}
