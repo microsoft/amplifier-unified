@@ -768,9 +768,9 @@ def read_json(path):
         return None  # Absent, or the writer is at work.
 
 
-def in_session(sid, program, phase, stage, exchange, *, timeout):
+def in_session(sid, program, phase, stage, exchange, *, timeout, fixture=FILES[0]):
     """Start this file as the standard user in the user's desktop session; return its report."""
-    arguments = subprocess.list2cmdline(["-I", "-B", str(stage / FILES[0]), "standard", "--stage", str(stage),
+    arguments = subprocess.list2cmdline(["-I", "-B", str(stage / fixture), "standard", "--stage", str(stage),
                                          "--exchange", str(exchange), "--phase", phase])
     task("start", HELPER, sid=sid, program=str(program), arguments=arguments, folder=str(exchange))
     deadline, idle = time.monotonic() + timeout, 0
@@ -1203,6 +1203,64 @@ def page_warnings(report):
             + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A") for text in texts]
 
 
+def create_signed_in_account(prepared, report):
+    """The existing disposable account/desktop owner, also used by actual Inno checks."""
+    stage, exchange = Path(prepared["stage"]), Path(prepared["exchange"])
+    runner = token_facts()
+    need(saved("ownership.json") is None, "This runner already has an account of this case")
+    report["stage"] = "the end of a recorded process"
+    # How the cleanup step ends a recorded viewer, shown on Windows before the user exists.
+    report["recordedProcess"] = recorded_process_check()
+    need(report["recordedProcess"] == {"createdAtItsStart": True, "withAnotherCreationTime": "absent",
+                                       "thenItStillRuns": True, "withItsOwnRecord": "ended",
+                                       "thenItHasEnded": True},
+         "A recorded process is not ended by its own record only", report["recordedProcess"])
+    report["stage"] = "the account"
+    name = "amp-std-" + uuid.uuid4().hex[:6]
+    need(account_sid(name) is None, "An account with this name exists; it is not adopted")
+    # Recorded before Windows is asked for the account: no record means no
+    # request. The cleanup removes exactly the account that has this name
+    # and this mark as its comment, also when a later line here fails.
+    mark = MARK + uuid.uuid4().hex
+    save("ownership.json", {"user": name, "mark": mark})
+    password = new_password(name)
+    sid = create_user(name, password, mark)
+    save("ownership.json", {"user": name, "mark": mark, "sid": sid})
+    need(account_comment(name) == mark, "Windows does not show this run's mark on the new account")
+    join(name, USERS)
+    join(name, REMOTE_DESKTOP_USERS)  # Only the right to sign in through Remote Desktop.
+    groups = local_groups(name)
+    need(sorted(groups) == sorted([sid_name(USERS), sid_name(REMOTE_DESKTOP_USERS)]),
+         "The user's groups are not those of a standard account", groups)
+    report["account"] = {"sid": sid, "localGroups": groups, "runnerAccount": runner}
+    # The stage: administrators and Windows change it, the user reads and
+    # runs it, and nothing comes from the folder above. The exchange: the
+    # user's reports.
+    protected = execute([system("icacls.exe"), stage, "/inheritance:r", "/grant:r",
+                         f"*{ADMINISTRATORS}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", f"*{sid}:(OI)(CI)RX", "/Q"])
+    need(protected["exitCode"] == 0, "This case's stage folder was not protected", protected)
+    granted = execute([system("icacls.exe"), exchange, "/grant", f"*{sid}:(OI)(CI)M", "/T", "/Q"])
+    need(granted["exitCode"] == 0, "The user was not given access to this case's exchange folder", granted)
+    # Which user this run created, and the workflow's facts. `standard`
+    # accepts it only as a file of the administrators group.
+    record = stage / "account.json"
+    record.write_text(json.dumps({"sid": sid, "runnerSession": runner["desktopSession"],
+                                  "hosted": {fact: os.environ.get(fact) for fact in HOSTED_FACTS}}),
+                      encoding="utf-8")
+    if read_protected(record)[1] != ADMINISTRATORS:
+        execute([system("icacls.exe"), record, "/setowner", f"*{ADMINISTRATORS}", "/Q"])
+    owner = read_protected(record)[1]
+    report["account"]["record"] = {"owner": owner}
+    need(owner == ADMINISTRATORS, "The account record does not belong to the administrators group", owner)
+    need(not task("state", "AmplifierUnified-" + sid)["exists"], "The new user already has an Amplifier task")
+
+    report["stage"] = "the first sign-in"
+    save("result.json", report)
+    viewer, session = sign_in(name, password)
+    report["firstSignIn"] = {"desktopSession": session}
+    return name, password, sid, viewer, session
+
+
 def run():
     report = {"status": "FAIL", "stage": "the account",
               "steps": [{"name": name, "status": "FAIL", "reason": "Not reached"}
@@ -1213,58 +1271,7 @@ def run():
         prepared = saved("prepared.json")
         need(prepared, "The preparation step did not finish")
         stage, exchange = Path(prepared["stage"]), Path(prepared["exchange"])
-        runner = token_facts()
-        need(saved("ownership.json") is None, "This runner already has an account of this case")
-        report["stage"] = "the end of a recorded process"
-        # How the cleanup step ends a recorded viewer, shown on Windows before the user exists.
-        report["recordedProcess"] = recorded_process_check()
-        need(report["recordedProcess"] == {"createdAtItsStart": True, "withAnotherCreationTime": "absent",
-                                           "thenItStillRuns": True, "withItsOwnRecord": "ended",
-                                           "thenItHasEnded": True},
-             "A recorded process is not ended by its own record only", report["recordedProcess"])
-        report["stage"] = "the account"
-        name = "amp-std-" + uuid.uuid4().hex[:6]
-        need(account_sid(name) is None, "An account with this name exists; it is not adopted")
-        # Recorded before Windows is asked for the account: no record means no
-        # request. The cleanup removes exactly the account that has this name
-        # and this mark as its comment, also when a later line here fails.
-        mark = MARK + uuid.uuid4().hex
-        save("ownership.json", {"user": name, "mark": mark})
-        password = new_password(name)
-        sid = create_user(name, password, mark)
-        save("ownership.json", {"user": name, "mark": mark, "sid": sid})
-        need(account_comment(name) == mark, "Windows does not show this run's mark on the new account")
-        join(name, USERS)
-        join(name, REMOTE_DESKTOP_USERS)  # Only the right to sign in through Remote Desktop.
-        groups = local_groups(name)
-        need(sorted(groups) == sorted([sid_name(USERS), sid_name(REMOTE_DESKTOP_USERS)]),
-             "The user's groups are not those of a standard account", groups)
-        report["account"] = {"sid": sid, "localGroups": groups, "runnerAccount": runner}
-        # The stage: administrators and Windows change it, the user reads and
-        # runs it, and nothing comes from the folder above. The exchange: the
-        # user's reports.
-        protected = execute([system("icacls.exe"), stage, "/inheritance:r", "/grant:r",
-                             f"*{ADMINISTRATORS}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", f"*{sid}:(OI)(CI)RX", "/Q"])
-        need(protected["exitCode"] == 0, "This case's stage folder was not protected", protected)
-        granted = execute([system("icacls.exe"), exchange, "/grant", f"*{sid}:(OI)(CI)M", "/T", "/Q"])
-        need(granted["exitCode"] == 0, "The user was not given access to this case's exchange folder", granted)
-        # Which user this run created, and the workflow's facts. `standard`
-        # accepts it only as a file of the administrators group.
-        record = stage / "account.json"
-        record.write_text(json.dumps({"sid": sid, "runnerSession": runner["desktopSession"],
-                                      "hosted": {fact: os.environ.get(fact) for fact in HOSTED_FACTS}}),
-                          encoding="utf-8")
-        if read_protected(record)[1] != ADMINISTRATORS:
-            execute([system("icacls.exe"), record, "/setowner", f"*{ADMINISTRATORS}", "/Q"])
-        owner = read_protected(record)[1]
-        report["account"]["record"] = {"owner": owner}
-        need(owner == ADMINISTRATORS, "The account record does not belong to the administrators group", owner)
-        need(not task("state", "AmplifierUnified-" + sid)["exists"], "The new user already has an Amplifier task")
-
-        report["stage"] = "the first sign-in"
-        save("result.json", report)
-        viewer, session = sign_in(name, password)
-        report["firstSignIn"] = {"desktopSession": session}
+        name, password, sid, viewer, session = create_signed_in_account(prepared, report)
         report["stage"] = "the steps after the first sign-in"
         first = in_session(sid, prepared["python"], "first", stage, exchange, timeout=40 * 60)
         report["steps"][:len(FIRST)] = first["steps"]

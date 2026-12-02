@@ -25,11 +25,30 @@ name: Windows standard account
 # watch that took 2 seconds or more after the app had answered.
 on:
   workflow_dispatch:
+    inputs:
+      online_installer:
+        description: Run the actual online Inno install and repair (owned hosted account)
+        type: boolean
+        default: false
+      target:
+        description: Native platform for the online installer
+        type: choice
+        options: [windows-x86_64, windows-aarch64]
+        default: windows-x86_64
+      expected_version:
+        description: Exact public application version selected by Recommended
+        type: string
+      expected_revision:
+        description: Exact 40-character application source selected by Recommended
+        type: string
   pull_request:
     paths:
       - .github/workflows/windows-standard-account.yml
       - tests/fixtures/windows_standard_account_native.py
       - tests/test_windows_standard_account.py
+      - tests/fixtures/consumer_inno_native.py
+      - tests/fixtures/consumer_api_model.py
+      - tests/test_consumer_inno_native.py
       - tests/fixtures/windows_start_again_native.py
       - tests/fixtures/windows_setup_native.py
       - tests/windows/native_setup.Tests.cs
@@ -54,8 +73,10 @@ on:
       - uv.lock
 permissions:
   contents: read
+  actions: read
 jobs:
   windows-standard-account:
+    if: ${{ !inputs.online_installer }}
     name: Consumer journey as a standard user
     runs-on: windows-latest
     timeout-minutes: 115
@@ -143,5 +164,80 @@ jobs:
         timeout-minutes: 8
         shell: bash
         run: |
-          uv run --no-sync pytest -q -ra -p no:cacheprovider tests/test_windows_standard_account.py | tee "$RUNNER_TEMP/portable-checks.log"
+          uv run --no-sync pytest -q -ra -p no:cacheprovider tests/test_windows_standard_account.py tests/test_consumer_inno_native.py | tee "$RUNNER_TEMP/portable-checks.log"
           tail -n 1 "$RUNNER_TEMP/portable-checks.log" | grep -E '^[0-9]+ passed(, [0-9]+ warnings?)? in [0-9.]+s( \([0-9:]+\))?$'
+  online-installer:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.online_installer }}
+    name: Actual Inno install and repair (${{ inputs.target }})
+    runs-on: ${{ inputs.target == 'windows-aarch64' && 'windows-11-arm' || 'windows-2025' }}
+    timeout-minutes: 110
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+      AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 2
+        with:
+          ref: 9b751f3a7d313a46971b96be9416c56c9e4f6476
+          path: .bootstrap-owner
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        timeout-minutes: 3
+        with:
+          python-version: '3.13'
+          architecture: ${{ inputs.target == 'windows-aarch64' && 'arm64' || 'x64' }}
+      - name: Read the original shared bootstrap producer identity
+        timeout-minutes: 2
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $run = gh api repos/microsoft/amplifier-unified/actions/runs/46871138583 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.head_sha -ne '9b751f3a7d313a46971b96be9416c56c9e4f6476' -or $run.run_attempt -ne 1 -or $run.conclusion -ne 'success') { throw 'The original bootstrap producer changed.' }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        timeout-minutes: 3
+        with:
+          run-id: 46871138583
+          name: online-bootstrap
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/inno-original
+      - name: Reuse the original x64 shell or compose ARM from the same bootstrap
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          TARGET: ${{ inputs.target }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          EXPECTED_REVISION: ${{ inputs.expected_revision }}
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          python -I -B tests/fixtures/consumer_inno_native.py prepare --target "$env:TARGET" --version "$env:EXPECTED_VERSION" --revision "$env:EXPECTED_REVISION" --bootstrap-owner .bootstrap-owner --compiler "$compiler" --original "$env:RUNNER_TEMP/inno-original"
+          if ($LASTEXITCODE -ne 0) { throw 'The selected online installer preparation failed.' }
+      - name: Actual fresh install, real chat, repair and same-chat response
+        timeout-minutes: 70
+        shell: pwsh
+        env:
+          CONSUMER_QUALIFICATION_OPENAI_API_KEY: ${{ secrets.CONSUMER_QUALIFICATION_OPENAI_API_KEY }}
+        run: |
+          python -I -B tests/fixtures/consumer_inno_native.py run
+          if ($LASTEXITCODE -ne 0) { throw 'An actual installer phase failed; inspect the finite original result.' }
+      - name: Remove the owned credential, account, tasks and desktop resources
+        if: always()
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          python -I -B tests/fixtures/consumer_inno_native.py cleanup
+          if ($LASTEXITCODE -ne 0) { throw 'Owned online-installer resources remain; inspect cleanup.json.' }
+      - name: Retain finite results and the original small installer
+        if: always()
+        timeout-minutes: 2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: online-inno-${{ inputs.target }}
+          path: ${{ runner.temp }}/standard-account-evidence/
+          if-no-files-found: warn
+          retention-days: 7

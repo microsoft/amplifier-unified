@@ -2311,11 +2311,12 @@ def test_native_explicit_finish_keeps_exact_private_records_pinned_through_shell
     from tests.test_release_channels import recipe
     native = native_uninstall
     root, home = native.root, native.root / 'app'
+    target = release_channels.target()
     delivery = release_channels.delivery({
-        "recipe": {**recipe("2.0.0", 8), "target": online.TARGET, "revision": "b" * 40}})
+        "recipe": {**recipe("2.0.0", 8), "target": target, "revision": "b" * 40}})
     value = {'schemaVersion': 1, 'action': 'install', 'root': str(root), 'phase': 'finish',
              'kind': 'consumer', 'operation': 'a' * 32, 'version': '2.0.0', 'revision': 'b' * 40,
-             'target': online.TARGET, 'delivery': delivery, 'channel': 'recommended', 'startup': True}
+             'target': target, 'delivery': delivery, 'channel': 'recommended', 'startup': True}
     path = root / 'temp/online-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-finish.json'
     started = {'schema': 1, 'kind': 'online-setup', 'id': value['operation'], 'root': str(root),
                'selection': delivery, 'phase': 'preparing'}

@@ -18,6 +18,8 @@ import sys
 import time
 import uuid
 
+from amplifier_web.release_channels import target as native_target
+
 
 def load(name, filename):
     spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
@@ -59,7 +61,8 @@ def run(payload, manifest_sha256, output):
     raw = (payload / 'bundle.json').read_bytes()
     manifest = json.loads(raw)
     if (hashlib.sha256(raw).hexdigest() != manifest_sha256
-            or manifest.get('target') != 'windows-x86_64'
+            or manifest.get('target') != native_target()
+            or not manifest.get('target', '').startswith('windows-')
             or manifest.get('python') != 'python/python.exe'
             or Path(sys.executable).resolve() != payload / 'python/python.exe'):
         raise ValueError('Use the exact sealed Windows payload and its private interpreter')
@@ -77,7 +80,7 @@ def run(payload, manifest_sha256, output):
     group = 'AmplifierPackaged-' + uuid.uuid4().hex
     started = time.monotonic()
     report = {'schemaVersion': 1, 'status': 'FAIL', 'stage': 'firewall',
-              'source': manifest['source'], 'manifestSha256': manifest_sha256,
+              'source': manifest['source'], 'target': manifest['target'], 'manifestSha256': manifest_sha256,
               'subjectRoot': str(subject),
               'firewallGroup': group, 'rulesRemoved': False,
               'installedAcceptance': 'not-run', 'publicAcceptance': False,

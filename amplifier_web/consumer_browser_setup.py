@@ -9,6 +9,7 @@ import html
 import ipaddress
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 from urllib.parse import urlsplit
@@ -58,6 +59,8 @@ def desktop_entry(launcher: Path, destination: Path):
 
 def browser_guidance(result):
     """Offer the local public certificate without importing trust or private keys."""
+    from .consumer_setup_discovery import _directory, _read
+    from .deployment import validate_origin, write_private
     network = result["network"]
     origin = network["origin"]
     address = urlsplit(origin)
@@ -76,16 +79,15 @@ def browser_guidance(result):
     root = Path(result["root"])
     folder = root / "browser-setup"
     folder.mkdir(mode=0o700, exist_ok=True)
-    if folder.is_symlink():
-        raise ValueError("The browser setup folder must be ordinary")
+    _directory(folder)
     home = Path(result["home"])
     certificate = Path(result["network"].get("caCertificate", home / "config/tls/ca.crt"))
     if certificate.resolve() != home / "config/tls/ca.crt":
         raise ValueError("The public certificate does not belong to this installation")
     selected = certificate.read_bytes()
     exported = folder / "amplifier-ca.crt"
-    if exported.exists():
-        if exported.is_symlink() or exported.read_bytes() != selected:
+    if exported.exists() or exported.is_symlink():
+        if _read(exported) != selected:
             raise ValueError("The earlier exported certificate differs; it was preserved")
     else:
         with exported.open("xb") as stream:
@@ -95,7 +97,30 @@ def browser_guidance(result):
     # hash of the PEM transport formatting. The guide is created on this host.
     fingerprint = result["network"]["caFingerprint"]
     guide = folder / "index.html"
-    text = ("<!doctype html><meta charset=utf-8><title>Amplifier browser setup</title>"
+    text = _guide_text(origin, fingerprint)
+    previous = _read(guide).decode("utf-8") if guide.exists() or guide.is_symlink() else None
+    if previous is not None and previous != text:
+        # This file is generated guidance, not installation identity. A normal
+        # address change may update its link, but never replace a person's edits
+        # or a guide naming a different certificate.
+        before, marker, rest = previous.rpartition('<p><a href="')
+        previous_origin, ending, _ = rest.partition('">Open Amplifier</a> after setup.')
+        previous_origin = html.unescape(previous_origin)
+        if not before or not marker or not ending or urlsplit(previous_origin).scheme != "https":
+            raise ValueError("The existing browser setup guide differs; it was preserved")
+        validate_origin(previous_origin)
+        if previous != _guide_text(previous_origin, fingerprint):
+            raise ValueError("The existing browser setup guide differs; it was preserved")
+    if previous != text:
+        if previous is not None and _read(guide).decode("utf-8") != previous:
+            raise ValueError("The browser setup guide changed; it was preserved")
+        write_private(guide, text)
+    return {"guide": str(guide), "publicCertificate": str(exported), "caFingerprint": fingerprint,
+            "trustChanged": False, "browserVerified": False}
+
+
+def _guide_text(origin, fingerprint):
+    return ("<!doctype html><meta charset=utf-8><title>Amplifier browser setup</title>"
             "<h1>Your Amplifier host uses HTTPS</h1><p>The host is installed. This installer has not changed your computer's certificate trust.</p>"
             '<p><a href="amplifier-ca.crt">Open or save this host’s public certificate</a> and use your operating system or browser certificate settings to trust it for websites. '
             "Your system may ask you to approve that change. Linux browsers differ in which certificate store they use.</p>"
@@ -103,14 +128,6 @@ def browser_guidance(result):
             '<p><a href="' + html.escape(origin, quote=True) + '">Open Amplifier</a> after setup. Do not bypass a certificate warning. '
             "PWA installation is available when your browser accepts the secure connection.</p>"
             "<p>This file contains public certificate material only. It does not sign you in or establish that another device can reach this host.</p>")
-    if guide.exists() and (guide.is_symlink() or guide.read_text() != text):
-        raise ValueError("The existing browser setup guide differs; it was preserved")
-    if not guide.exists():
-        with guide.open("x") as stream:
-            stream.write(text)
-        guide.chmod(0o600)
-    return {"guide": str(guide), "publicCertificate": str(exported), "caFingerprint": fingerprint,
-            "trustChanged": False, "browserVerified": False}
 
 
 def open_browser_setup(guide):
@@ -145,4 +162,12 @@ def finish(result, *, no_open=False):
         result["browserLaunchRequested"] = (open_browser_setup(guidance["guide"]) if guidance is not None
                                            else open_browser(result["network"]["origin"]))
         result["browserEntry"] = "setup-guide" if guidance is not None else "local-address"
+    message = result.get("message", "Amplifier is installed.")
+    if result["status"] == "ready" and result.get("service", {}).get("ready") is True:
+        message += "\nOpen Amplifier: " + result["network"]["origin"]
+    else:
+        message += "\nStart Amplifier: " + shlex.join([str(result["launcher"])])
+    if guidance is not None:
+        message += "\nBrowser setup: " + guidance["guide"]
+    result["message"] = message
     return result

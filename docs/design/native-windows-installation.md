@@ -5,6 +5,50 @@ Status: implementation design and qualification record. The
 [Windows installation details](../INSTALL-WINDOWS.md) describe the unsigned preview.
 This document is **not a native Windows support claim**.
 
+### Native Windows ARM setup
+
+Online setup uses the common release target rule for both Windows architectures.
+The executing interpreter, selected delivery, private receipt, repair inventory
+and launcher replacement must agree. Setup does not convert an x64 installation
+to ARM or treat an emulated x64 runtime as native ARM evidence.
+
+The ARM runtime includes the pinned ARM distributions of Python, uv and complete
+Git, including its shell. The stable command is the existing C# source compiled
+as AnyCPU for Windows 11's .NET Framework; x64 keeps its original compiler flag.
+No tool is acquired or resolved on the consumer's computer outside the selected
+complete runtime. The native producer uses `windows-11-arm`, its existing static
+OpenSSL prerequisite and the same sealed Work-worker check as x64.
+
+Compilation, native runtime qualification and actual Inno installation are
+separate results. Fresh setup and repair with retained chats still require the
+ordinary installed service, trust and browser journey on a signed-in Windows
+account. A hosted test that creates an account may run only in the existing
+explicitly opted-in disposable-runner boundary, never on a kept computer.
+
+The existing `windows-standard-account.yml` manual `online_installer` mode
+runs the actual Inno executable in that owned standard account. ARM uses
+`windows-11-arm`; x64 uses Windows Server 2025 and records that distinct scope.
+The new Inno shell has no Server refusal; this does not qualify Windows 11 x64.
+Both select the shared 0.141.4 bootstrap and an exact expected public app.
+The x64 case reuses its original compiled EXE. ARM composes only its small shell.
+No native runtime is rebuilt by this test.
+
+The case runs fresh install, native service/trust/browser-open entry and one
+real API reply, then the same EXE's repair and a reply in the retained chat.
+It compares identity, settings, TLS, history, Cancel/Stop and held input across
+repair. The actual EXE uses Inno's `/SILENT` mode with visible progress; wizard
+interaction and rendered browser content remain separate acceptance. Only the
+test account's exact certificate question is answered. The temporary provider
+is removed, and the existing account owner removes the account/profile/tasks;
+no kept account or computer is eligible. API secrets enter one job step only,
+are removed from its environment before children start, and never enter saved
+proof. One original uncertain effect is observed or failed, never replayed.
+
+Online ARM runtime/recipe publication uses `consumer_composition`,
+`release_channels` and `promote_release_channel`, whose target sets include
+all six native architectures. The older five-target complete-installer handoff
+and `pyproject.toml` bridge policy are unchanged by this online platform addition.
+
 ## Consumer lifecycle completion
 
 ### Windows app username and password
