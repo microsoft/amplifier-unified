@@ -18,11 +18,33 @@ def test_desktop_shortcut_uses_desktop_quoting_and_preserves_user_edits(tmp_path
     text = destination.read_text()
     assert '%%' in text and '\\"' in text and '\\$' in text and '\\`' in text
     assert ' open\n' in text and 'Terminal=false' in text
+    icon = destination.with_suffix('.png')
+    assert f'Icon={icon}\n' in text
+    assert icon.read_bytes() == (ROOT / 'amplifier_web/static/branding/icons/amplifier-icon-128.png').read_bytes()
     setup["desktop_entry"](launcher, destination)
     destination.write_text("User selected a different command")
     with pytest.raises(ValueError, match="preserved"):
         setup["desktop_entry"](launcher, destination)
     assert destination.read_text() == "User selected a different command"
+
+
+def test_official_icon_updates_only_the_exact_previous_generated_shortcut(tmp_path):
+    launcher = tmp_path / 'bin/amplifier'
+    destination = tmp_path / 'apps/amplifier.desktop'
+    destination.parent.mkdir()
+    destination.write_text('[Desktop Entry]\nType=Application\nName=Amplifier\n'
+                           'Comment=Open your local Amplifier host\n'
+                           f'Exec="{launcher}" open\nTerminal=false\n'
+                           'Icon=applications-development\nCategories=Development;\n')
+    setup['desktop_entry'](launcher, destination)
+    assert 'Icon=applications-development' not in destination.read_text()
+    icon = destination.with_suffix('.png')
+    icon.write_bytes(b'User selected a different image')
+    before = destination.read_bytes()
+    with pytest.raises(ValueError, match='preserved'):
+        setup['desktop_entry'](launcher, destination)
+    assert destination.read_bytes() == before
+    assert icon.read_bytes() == b'User selected a different image'
 
 
 def test_browser_guide_exports_only_existing_public_certificate(tmp_path):

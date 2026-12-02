@@ -11,7 +11,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from package_consumer_bootstrap import TARGETS, bootstrap, digest, python_asset
+from package_consumer_bootstrap import TARGETS, bootstrap, branding, digest, python_asset
 
 
 def define(name, value):
@@ -30,8 +30,10 @@ def compose(*, archive, archive_sha256, target, output, compiler=None, sign_tool
     output.mkdir(parents=True, exist_ok=False)
     shutil.copyfile(archive, output / "bootstrap.pyz")
     shutil.copyfile(ROOT / "packaging/consumer/windows/setup.iss", output / "setup.iss")
+    shutil.copyfile(branding("amplifier-windows.ico"), output / "amplifier-windows.ico")
     notices = output / "notices"
     notices.mkdir()
+    shutil.copyfile(branding("LICENSE"), notices / "Amplifier-branding-LICENSE.txt")
     for name, expected in asset["notices"].items():
         source = ROOT / "packaging/consumer/python/notices" / TARGETS[target] / name
         if source.is_symlink() or digest(source) != expected:

@@ -70,7 +70,10 @@ def install(args):
     # The neutral bootstrap cannot execute an old or damaged installation to
     # discover its choice. A verified channel package supplies that reader.
     selection = channels.resolve(args.channel or channels.DEFAULT)
-    with tempfile.TemporaryDirectory(prefix="amplifier-setup-") as temporary:
+    # macOS's /tmp (and some TMPDIR values) aliases a physical directory.
+    # Allocate our workspace there; keep composition's destination checks strict.
+    temporary_root = Path(tempfile.gettempdir()).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=temporary_root) as temporary:
         folder = Path(temporary)
         initial = folder / "initial"
         initial.mkdir(mode=0o700)

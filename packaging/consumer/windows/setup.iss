@@ -16,6 +16,7 @@ DisableDirPage=yes
 DisableProgramGroupPage=yes
 DisableWelcomePage=no
 WizardStyle=modern
+SetupIconFile=amplifier-windows.ico
 ArchiveExtraction=full
 OutputDir=output
 OutputBaseFilename=AmplifierSetup-{#BootstrapVersion}-{#Target}
