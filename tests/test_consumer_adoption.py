@@ -100,9 +100,11 @@ def held_configuration(legacy, **changes):
 
 
 @pytest.mark.parametrize('changed', [False, True], ids=['preserve', 'changed-hold'])
+@pytest.mark.parametrize('effect', ['saved_not_mounted', 'unknown'])
 async def test_setup_preserves_idle_configuration_failure_without_replaying_it(
-        legacy, delivery, changed):
-    original = held_configuration(legacy)
+        legacy, delivery, changed, effect):
+    original = held_configuration(legacy, pendingConfiguration={
+        'operationId': 'retained-operation', 'revision': 3, 'phase': 'error', 'effect': effect})
     payload = legacy['home'] / 'saved-configuration.json'
     payload.write_bytes(b'{"pending": "original configuration; do not replay"}\n')
     await prepare(legacy, delivery)
