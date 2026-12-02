@@ -91,6 +91,15 @@ def build_identity(root, runtime):
     }
 
 
+def build_cache_keys(build):
+    # uv validates individual package sources against the freshly resolved lock.
+    # A partial restore is build material, never a qualification receipt.
+    family = {name: build[name] for name in
+              ('schema', 'platform', 'python', 'tools', 'buildEnvironment')}
+    prefix = 'release-runtime-v2-' + digest(family) + '-'
+    return prefix + digest(build), prefix
+
+
 def runtime_project(root, runtime, evidence=None):
     runtime.mkdir(parents=True)
     source = (root / 'amplifier_web/runtime_deps/pyproject.toml').read_text()
@@ -419,7 +428,11 @@ def main():
     elif args.command == 'cache-key':
         value = build_identity(root, args.runtime)
         write(args.runtime / 'build-identity.json', value)
-        output = ('key', 'release-runtime-v1-' + digest(value))
+        key, restore_key = build_cache_keys(value)
+        output = ('key', key)
+        if args.output:
+            with args.output.open('a') as stream:
+                stream.write(f'restore-key={restore_key}\n')
     elif args.command == 'runtime-snapshot':
         write(args.runtime / 'qualified-runtime.json', runtime_snapshot(root, args.runtime))
     elif args.command == 'core-wheel':

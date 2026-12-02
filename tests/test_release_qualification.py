@@ -164,6 +164,52 @@ def test_cache_identity_does_not_include_credentials(runtime_build, monkeypatch)
     assert 'never-export' not in json.dumps(with_flags)
 
 
+@pytest.mark.parametrize('change', ['app-version', 'resolved-source', 'loop-live', 'recipes',
+                                  'platform', 'python', 'tools', 'buildEnvironment'])
+def test_runtime_cache_restore_reuses_sources_only_within_build_family(runtime_build, change):
+    root, runtime = runtime_build
+    before = qualification.build_identity(root, runtime)
+    original = qualification.build_cache_keys(before)
+    after = json.loads(json.dumps(before))
+    if change in {'app-version', 'resolved-source'}:
+        # The real 0.141.15 -> .16 pair changed only the editable app's version
+        # in uv.lock. A changed dependency must also change the exact key.
+        after['resolvedInputs']['uv.lock'] = qualification.digest(change)
+    elif change in {'loop-live', 'recipes'}:
+        after[{'loop-live': 'loopLive'}.get(change, change)] = 'b' * 40
+    else:
+        after[change]['changed'] = True
+    current = qualification.build_cache_keys(after)
+    assert current[0] != original[0]
+    assert current[0].endswith(qualification.digest(after))
+    assert current[0].startswith(current[1])
+    assert (current[1] == original[1]) is (change in {
+        'app-version', 'resolved-source', 'loop-live', 'recipes'})
+
+
+def test_cache_key_command_preserves_full_build_evidence(runtime_build, monkeypatch, capsys):
+    root, runtime = runtime_build
+    original = qualification.build_identity(root, runtime)
+    output = root / 'github-output'
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(sys, 'argv', ['release_qualification.py', 'cache-key',
+                                    '--runtime', str(runtime), '--output', str(output)])
+    qualification.main()
+    actual = dict(line.split('=', 1) for line in output.read_text().splitlines())
+    assert set(actual) == {'key', 'restore-key'}
+    assert actual['key'] == actual['restore-key'] + qualification.digest(original)
+    assert capsys.readouterr().out.strip() == actual['key']
+    assert json.loads((runtime / 'build-identity.json').read_text()) == original
+
+
+def test_partial_cache_restore_cannot_authorize_a_changed_runtime(runtime_build):
+    root, runtime = runtime_build
+    qualification.write(runtime / 'build-identity.json', qualification.build_identity(root, runtime))
+    (runtime / 'uv.lock').write_text('different dependency after cache selection')
+    with pytest.raises(ValueError, match='changed after cache selection'):
+        qualification.runtime_snapshot(root, runtime)
+
+
 @pytest.mark.parametrize('change', ['none', 'source-install', 'missing-wheel', 'pure-python', 'missing-native', 'cli'])
 def test_core_wheel_receipt_rejects_source_or_cli_installations(monkeypatch, change):
     value = {'version': '2.0.1', 'direct': None, 'wheel': 'Root-Is-Purelib: false\nTag: cp311-abi3-manylinux_2_17_x86_64',
@@ -2616,7 +2662,7 @@ def test_compact_composer_is_fixed_manual_only_with_independent_failure_evidence
     assert 'secrets.' not in str(job)
 
 
-def test_runtime_cache_is_selected_after_fresh_resolution_without_fallback():
+def test_runtime_cache_is_selected_after_fresh_resolution_with_only_family_restore():
     jobs = yaml.load((ROOT / '.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
     steps = jobs['prepare']['steps']
     resolve = next(i for i, step in enumerate(steps) if 'uv lock ' in step.get('run', ''))
@@ -2624,12 +2670,17 @@ def test_runtime_cache_is_selected_after_fresh_resolution_without_fallback():
     restore = next(i for i, step in enumerate(steps) if step.get('uses') == 'actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830')
     assert resolve < key < restore
     assert '--refresh --upgrade' in steps[resolve]['run']
-    assert 'restore-keys' not in steps[restore]['with']
+    assert steps[restore]['with']['key'] == '${{ steps.runtime-cache.outputs.key }}'
+    assert steps[restore]['with']['restore-keys'] == '${{ steps.runtime-cache.outputs.restore-key }}'
     assert 'runtime-build-cache' in steps[restore]['with']['path']
     install = next(i for i, step in enumerate(steps) if 'uv sync --project' in step.get('run', ''))
     save = next(i for i, step in enumerate(steps) if step.get('uses') == 'actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830')
     assert install < save
+    assert '--locked' in steps[install]['run']
+    assert ' runtime-snapshot ' in steps[install]['run']
     assert 'uv cache clean amplifier-module-loop-live' in steps[install]['run']
+    assert steps[save]['with']['key'] == '${{ steps.runtime-cache.outputs.key }}'
+    assert steps[save]['if'] == "steps.cache.outputs.cache-hit != 'true'"
 
 
 def test_native_core_qualification_is_manual_and_cannot_publish():
