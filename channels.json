@@ -2,24 +2,24 @@
   "channels": {
     "experimental": {
       "darwin-aarch64": {
-        "sha256": "c8414c11cc2c518df4b6dca6dabfa1c496477faf026f512b19d55097000414e9",
+        "sha256": "b795f1225e5ae04d35866ff2d6e6b4cf3e3038e8f672eeab5ee1d59f2aa58a11",
         "size": 958,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.141.6/amplifier-release-0.141.6-darwin-aarch64.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.141.7/amplifier-release-0.141.7-darwin-aarch64.json"
       },
       "darwin-x86_64": {
-        "sha256": "345871ecfdd9d5b4c638e41961e08f9d430c36c742a2f1568a7621b175f23665",
+        "sha256": "9702d38c22800a92028e9e0d05e05c7c3065a37f711f255e6a32f7941a7b7302",
         "size": 955,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.141.6/amplifier-release-0.141.6-darwin-x86_64.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.141.7/amplifier-release-0.141.7-darwin-x86_64.json"
       },
       "linux-aarch64": {
-        "sha256": "e0d2ed3c25f2abfcbee4ac67196ae2c448b035a5ec869a479e7c7c8ebc4aeeca",
+        "sha256": "aa9c17fd5fe82f1ad03d90758ea866197d53b4834a75790fb298dc9c5ad2ec12",
         "size": 955,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.141.6/amplifier-release-0.141.6-linux-aarch64.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.141.7/amplifier-release-0.141.7-linux-aarch64.json"
       },
       "linux-x86_64": {
-        "sha256": "d5aa252d9ff04b3895f6abf7b3441139ca26561bde79738aa53911903b2f070e",
+        "sha256": "509cc204b14be7939156b148b90222226293031a1e52f3cf0a172a6cff3987ab",
         "size": 952,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.141.6/amplifier-release-0.141.6-linux-x86_64.json"
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.141.7/amplifier-release-0.141.7-linux-x86_64.json"
       },
       "windows-x86_64": {
         "sha256": "4dc5571183be103c37280f5fab23427c0d86487fbc78d680f90878e453b32af0",
