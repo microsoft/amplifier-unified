@@ -30,11 +30,15 @@ def desktop_entry(launcher: Path, destination: Path):
     # Keep the icon beside the stable per-user entry, independent of whichever
     # application generation supplies this unchanged official image today.
     icon = destination.with_suffix(".png").absolute()
-    content = previous.replace("Icon=applications-development\n",
+    branded = previous.replace("Icon=applications-development\n",
                                "Icon=" + str(icon).replace("\\", "\\\\") + "\n")
+    # An explicit click uses the ordinary launcher: start the owned service,
+    # wait for its health, then open it. `open` alone leaves a stopped host down.
+    content = branded.replace(f'Exec="{command}" open\n', f'Exec="{command}"\n')
+    recognized = {previous, branded, content}
     existed = destination.exists()
     if existed or destination.is_symlink():
-        if destination.is_symlink() or destination.read_text() not in {previous, content}:
+        if destination.is_symlink() or destination.read_text() not in recognized:
             raise ValueError("An existing Amplifier shortcut differs; it was preserved")
     artwork = (Path(__file__).parent / "static/branding/icons/amplifier-icon-128.png").read_bytes()
     if icon.exists() or icon.is_symlink():
@@ -47,7 +51,7 @@ def desktop_entry(launcher: Path, destination: Path):
         icon.chmod(0o600)
     with destination.open("r+" if existed else "x") as stream:
         current = stream.read() if existed else None
-        if existed and current not in {previous, content}:
+        if existed and current not in recognized:
             raise ValueError("An existing Amplifier shortcut differs; it was preserved")
         if current != content:
             stream.seek(0)
