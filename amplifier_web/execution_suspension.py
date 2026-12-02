@@ -88,7 +88,11 @@ def validate(value, identity):
         raise ValueError("Saved execution suspension is malformed")
     if 'resumeAfterHandoff' in value and type(value['resumeAfterHandoff']) is not bool:
         raise ValueError("Saved execution resume disposition is malformed")
-    if value["state"] in {"checkpointed", "paused", "claimed"} and not isinstance(value.get("frame"), dict):
+    envelope = value.get("envelope")
+    between = between_turns(envelope) and value.get('kind', 'root') == 'root'
+    if (value["state"] in {"checkpointed", "paused", "claimed"}
+            and not (between and value["state"] != 'checkpointed')
+            and not isinstance(value.get("frame"), dict)):
         raise ValueError("Saved execution suspension has no native frame")
     if value.get('kind') == 'child':
         binding = value.get('delegation')
@@ -101,13 +105,30 @@ def validate(value, identity):
     elif value.get('kind', 'root') != 'root':
         raise ValueError('Unknown saved execution kind')
     if value["state"] in {"paused", "claimed"} and value.get('kind') != 'child':
-        envelope = value.get("envelope")
         if (not isinstance(envelope, dict) or envelope.get("session_id") != identity
                 or envelope.get("epoch") != value["epoch"]
-                or envelope.get("turn", {}).get("continuation") != value["frame"]):
+                or (between and value.get('frame') is not None)
+                or (not between and (not isinstance(envelope.get('turn'), dict)
+                    or envelope['turn'].get('continuation') != value.get('frame')))):
             raise ValueError("Saved execution envelope does not match its native frame")
     child_references(value)
     return value
+
+
+def between_turns(envelope):
+    """A live boundary has no parent program counter or unfinished generation."""
+    return bool(isinstance(envelope, dict) and envelope.get('version') == 1
+        and envelope.get('engine') == 'loop-live'
+        and 'generation' in envelope and envelope['generation'] is None
+        and 'turn' in envelope and envelope['turn'] is None
+        and isinstance(envelope.get('boundary'), dict)
+        and set(envelope['boundary']) == {'history', 'configuration'}
+        and all(isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value)
+                for value in envelope['boundary'].values()))
+
+
+def generation_id(record):
+    return ((record or {}).get('envelope', {}).get('generation') or {}).get('id')
 
 
 def read(home, identity):
@@ -332,8 +353,9 @@ class Suspension:
         saved = self.current()
         resumed = bool(saved and saved['state'] == 'claimed'
             and self.resumed_claim == (saved['epoch'], saved['revision'],
-                                       (self.runtime.generation or {}).get('id'))
-            and (self.runtime.generation or {}).get('id') == saved['envelope']['generation']['id']
+                                       generation_id(saved))
+            and (generation_id(saved) is None or
+                 (self.runtime.generation or {}).get('id') == generation_id(saved))
             and not self.runtime.pause_epoch and self.runtime.suspended is None)
         if retained(saved) and not resumed:
             if saved["epoch"] != epoch or saved.get('resumeAfterHandoff', False) != resume_after_handoff:
@@ -372,14 +394,27 @@ class Suspension:
     async def suspend(self, envelope):
         saved = self.current()
         envelope = exact(envelope)
-        if (not saved or saved["state"] not in {"checkpointed", "paused"}
+        between = between_turns(envelope)
+        if (not saved or saved["state"] not in ({'requested', 'paused'} if between else {'checkpointed', 'paused'})
                 or envelope.get("session_id") != self.identity
                 or envelope.get("epoch") != saved["epoch"]
-                or envelope.get("turn", {}).get("continuation") != saved["frame"]):
+                or (not between and (not isinstance(envelope.get('turn'), dict)
+                    or envelope['turn'].get('continuation') != saved.get('frame')))
+                or (between and saved['state'] == 'paused'
+                    and envelope['boundary'] != saved['envelope'].get('boundary'))):
             raise ValueError("The live envelope does not belong to this saved boundary")
         children = self.session.coordinator.get_capability('live.children')
         if children is not None:
             children.assert_settled(self.identity)
+        if between and saved['state'] == 'requested':
+            # The parent completed normally. Save canonical history without
+            # manufacturing a streaming frame or replaying that parent's input.
+            messages = await self.history_checkpoint('paused')
+            if self.current() != saved:
+                raise ValueError('The live pause changed during its history checkpoint')
+            from amplifier_module_loop_streaming.suspension import fingerprint
+            if messages is None or fingerprint(messages) != envelope['boundary']['history']:
+                raise ValueError('The saved native history does not match its live boundary')
         # Attribution can advance while paused, but the native frame/history may not.
         self.store({**saved, "state": "paused", "envelope": envelope,
                     "revision": saved["revision"] + 1})
@@ -387,16 +422,28 @@ class Suspension:
 
     async def claim(self, frame):
         saved = self.current()
-        if (not saved or saved["state"] != "paused" or saved.get("frame") != frame
+        if (not isinstance(frame, dict) or not saved or saved["state"] != "paused" or saved.get("frame") != frame
                 or self.runtime.pause_epoch or self.runtime.suspended is not None):
             return False
+        return await self._claim(saved)
+
+    async def claim_live(self, envelope):
+        saved = self.current()
+        if (not saved or saved['state'] != 'paused' or not between_turns(envelope)
+                or saved.get('envelope') != envelope or self.runtime.generation is not None
+                or self.runtime.pause_epoch != saved['epoch']
+                or self.runtime.suspended != envelope['boundary'] or not self.runtime.pause_ready):
+            return False
+        return await self._claim(saved)
+
+    async def _claim(self, saved):
         # Persist before native dispatch. A lost reply is claimed/unknown, never retry authority.
         self.store({**saved, "state": "claimed", "resumeAfterHandoff": False,
                     "revision": saved["revision"] + 1})
         await self.runtime.emit('session.execution_resumed', epoch=saved['epoch'],
-                                generation_id=saved['envelope']['generation']['id'])
+                                generation_id=generation_id(saved))
         current = self.current()
-        self.resumed_claim = (current['epoch'], current['revision'], saved['envelope']['generation']['id'])
+        self.resumed_claim = (current['epoch'], current['revision'], generation_id(saved))
         return True
 
     def restore(self):
@@ -421,9 +468,18 @@ class Suspension:
         self.record = read(self.home, self.identity)
 
     def can_pause(self):
-        return bool(not self.runtime.closed and self.runtime.generation
+        return bool(not self.runtime.closed and (self.runtime.generation or self.continuing())
                     and callable(getattr(self.runtime, 'pause_supported', None))
                     and self.runtime.pause_supported())
+
+    def continuing(self):
+        """Only actual live-loop work can need a boundary after the parent ends."""
+        if not getattr(self.runtime, 'pause_between_turns_supported', False):
+            return False
+        loop = self.session.coordinator.get('orchestrator')
+        operations = self.session.coordinator.get_capability('context.active_operations')
+        return bool(self.runtime.queued_inputs or getattr(loop, 'pending', None)
+                    or callable(operations) and operations())
 
     def status(self):
         saved = self.record
@@ -438,8 +494,7 @@ class Suspension:
                 "canPause": self.can_pause(), "quiescent": quiescent,
                 'resumeAfterHandoff': bool(saved and saved.get('resumeAfterHandoff')),
                 'interruptionRevision': saved['interruptionRevision'] if saved else self.stop_revision,
-                **({'generationId': saved['envelope']['generation']['id']}
-                   if saved and saved.get('envelope', {}).get('generation', {}).get('id') else {}),
+                **({'generationId': generation_id(saved)} if generation_id(saved) else {}),
                 **({"epoch": saved["epoch"], "revision": saved["revision"]} if saved else {})}
 
     def install(self):
@@ -448,5 +503,6 @@ class Suspension:
         coordinator.register_capability("execution.suspension", self)
         coordinator.register_capability("execution.resume", self.claim)
         coordinator.register_capability("live.suspend", self.suspend)
+        coordinator.register_capability("live.resume", self.claim_live)
         coordinator.register_capability("web.execution.suspension", self)
         return self

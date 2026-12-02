@@ -114,7 +114,7 @@ record and native writers own this relationship; there is no separate index.
 Resume consumes the saved frame before native dispatch. Losing that acknowledgement
 leaves a claimed, unconfirmed execution, never permission to dispatch it again.
 The same live owner may accept a new pause epoch only after confirmed resume of
-the exact generation. That confirmation is not reconstructed from a claimed file;
+the exact generation or between-turn envelope. That confirmation is not reconstructed from a claimed file;
 repeating the old Pause command remains inert.
 Runtime release waits for the original process and its owned cleanup; a display
 label or PID lease cannot substitute for release proof. Processless continuations
@@ -132,8 +132,25 @@ plain host start does not resume a saved execution. The caller must explicitly
 request planned resume after proving the exact healthy replacement or its own
 pre-effect withdrawal. An ordinary manual pause has no such automatic plan.
 
-Native pause support does not mean a turn is currently available to pause.
-Between generations, maintenance waits for ordinary work to finish. If a pause
+Native pause support does not mean there is work to pause. Between generations,
+the live loop can hold its actual remaining delegated jobs or accepted queued
+input. Its envelope has no parent frame or generation: the parent completed
+normally, and only each original child's own continuation resumes. The existing
+private owner saves canonical history and claims that exact envelope once. A
+later child report or queued input starts an ordinary new turn, never a replay
+of the completed parent's input. Persistent host children remain unsupported by
+this path; they must settle through their own owner.
+
+History validation grows with the admitted parent's transcript bytes. Native
+capture hashes it once, and resume validates immediately before and after its
+asynchronous host claim. An inert restored mount does not repeat that scan. The
+host separately acknowledges the canonical paused-history save once; attribution
+refreshes retain that boundary. Native file stamps alone cannot replace the
+resume checks because context can change in memory. No new cache or history store
+is introduced. Focused tests count those full-history passes and retain changed
+history, writer and Cancel refusal checks.
+
+If a pause
 reply was lost but no pause record exists, the current native writer's existing
 idle check, or the existing stopped-writer ownership boundary, can prove that
 nothing remains to hand off. This ends the wait without inventing a completed
@@ -173,3 +190,10 @@ owned isolated environment. It preserves the original input, call and child
 identities, steering and one counted effect. Its synthetic runtime receipts
 qualify the native/provider path; they do not qualify an installed generation.
 Published-package smoke and live installed adoption remain separate evidence.
+
+The between-turn adapter checks also drive the ordinary safe-update caller
+through an actual worker process: it discovers remaining child work, requests
+pause, confirms release, and explicitly resumes after the fixture's replacement
+health proof. This qualifies continuity, not an installed application update.
+Status, pause and planned-resume failures retain bounded internal cause facts in
+ordinary logs; no exception prose or persistent consumer warning is introduced.

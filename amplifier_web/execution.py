@@ -106,12 +106,35 @@ def suspension_event(session, payload, *, current_owner=None):
             or payload.get('interruptionRevision', 0) != session.get('interruptionRevision', 0)
             or session.get('status') in {'stopped', 'stopping'}):
         return False
+    prior = session.get('executionSuspension') or {}
+    if 'generation_id' in payload and payload['generation_id'] is None:
+        # This instance is holding delegated work/queued input between turns.
+        # The parent remains completed: no synthetic turn or execution node.
+        if stage == 'pausing':
+            if owner != current_owner:
+                return False
+        else:
+            if (prior.get('epoch') != epoch or owner not in {prior.get('runtimeOwnerId'), current_owner}):
+                return False
+            if prior.get('generationId') is not None:
+                # Pause can be requested at the parent's final checkpoint.
+                # Only its actual completion permits the live boundary to
+                # replace that projection; never reopen its finished turn.
+                tree = current_execution(session)
+                if not any(turn.get('generationId') == prior['generationId']
+                           and turn.get('runtimeOwnerId') == prior.get('runtimeOwnerId')
+                           and turn.get('endedAt') and turn.get('phase') == 'completed'
+                           for turn in tree.get('turns', [])):
+                    return False
+        session['status'] = stage
+        session['executionSuspension'] = {'state': stage, 'epoch': epoch,
+            'runtimeOwnerId': owner, 'interruptionRevision': session.get('interruptionRevision', 0)}
+        return True
     tree = current_execution(session)
     turn = next((row for row in tree.get('turns', []) if row['id'] == tree.get('currentTurnId')), None)
     if (not turn or turn.get('endedAt') or not turn.get('generationId')
             or payload.get('generation_id') and turn['generationId'] != payload['generation_id']):
         return False
-    prior = session.get('executionSuspension') or {}
     if stage == 'pausing':
         if owner != turn.get('runtimeOwnerId') or turn.get('phase') not in LIVE_PHASES:
             return False
@@ -138,7 +161,7 @@ def restore_suspension(session, home):
     marker = session.get('executionSuspension') or {}
     if marker.get('state') not in {'pausing', 'paused', 'resuming'}:
         return False
-    from .execution_suspension import read
+    from .execution_suspension import read, generation_id
     identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
     try:
         record = read(home, identity)
@@ -147,9 +170,13 @@ def restore_suspension(session, home):
     if (not record or record['state'] != 'paused' or record.get('kind') == 'child'
             or record['epoch'] != marker.get('epoch')
             or record['interruptionRevision'] != session.get('interruptionRevision', 0)
-            or record['envelope']['generation']['id'] != marker.get('generationId')
+            or generation_id(record) != marker.get('generationId')
             or session.get('status') in {'stopped', 'stopping'}):
         return False
+    if generation_id(record) is None:
+        session['status'] = 'paused'
+        session['executionSuspension'] = {**marker, 'state': 'paused'}
+        return True
     tree = current_execution(session)
     turn = next((row for row in tree.get('turns', []) if row['id'] == tree.get('currentTurnId')), None)
     if not turn or turn.get('generationId') != marker['generationId'] or turn.get('endedAt'):

@@ -192,6 +192,50 @@ async def test_release_check_requires_exact_recipe_revision(monkeypatch):
     assert result['status']=='update' and result['revision']==selected['revision']
     assert calls==['recommended'] and result['releaseNotesWarning']
 
+
+@pytest.mark.parametrize('new_runtime', [False, True], ids=['unchanged', 'new-runtime'])
+async def test_same_application_version_tracks_selected_runtime_recipe(monkeypatch, new_runtime):
+    from amplifier_web import release_channels, consumer_updates
+    from test_release_channels import recipe, artifact
+    current = recipe('1.2.3', sequence=2)
+    selected = recipe('1.2.3', sequence=3 if new_runtime else 2)
+    if new_runtime:
+        selected['runtime'] = artifact('runtime-next.zip', b'new compatible runtime')
+        selected['manifest'] = artifact('manifest-next.json', b'new composed inventory')
+    selected_artifact = artifact('recipe.json', json.dumps(selected).encode())
+    selection = {'channel': 'recommended', 'recipe': selected, 'artifact': selected_artifact}
+    calls = []
+
+    def resolve(name):
+        calls.append(name)
+        return selection
+
+    def no_public_read(*args, **kwargs):
+        raise AssertionError('Same-version selection needs no other public read')
+
+    monkeypatch.setattr(app_updates, '__version__', '1.2.3')
+    monkeypatch.setattr(app_updates, 'application_state',
+                        lambda: {'current': '1.2.3', 'status': 'not_checked', 'canInstall': True})
+    monkeypatch.setattr(consumer_updates, 'current_delivery', lambda: {'recipe': current})
+    monkeypatch.setattr(release_channels, 'resolve', resolve)
+    monkeypatch.setattr(release_channels, 'read_public', no_public_read)
+    monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=True))
+    no_fallback = AsyncMock(side_effect=AssertionError('The selected recipe owns the runtime'))
+    monkeypatch.setattr(app_updates, 'process', no_fallback)
+    monkeypatch.setattr(app_updates, 'github_read', no_fallback)
+    monkeypatch.setattr(app_updates.components, 'updates', no_fallback)
+
+    result = await app_updates.check()
+    assert calls == ['recommended']
+    assert result['status'] == ('update' if new_runtime else 'current')
+    assert result['latest'] == 'v1.2.3' and result['revision'] == current['revision']
+    assert result['channel'] == 'recommended' and result['releaseBehind'] is False
+    assert result['consumerBundle'] == release_channels.delivery(selection)
+    assert result['releaseRecipe'] == selected_artifact and result['releaseSequence'] == selected['sequence']
+    assert result['componentUpdates'] == []
+    no_fallback.assert_not_awaited()
+
+
 @pytest.mark.parametrize('error,reason', [
     (RuntimeError('SECRET endpoint credential'), 'unavailable'),
     (TimeoutError('SECRET proxy'), 'timeout'),

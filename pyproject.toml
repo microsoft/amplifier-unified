@@ -1,6 +1,6 @@
 [project]
 name = "amplifier-unified"
-version = "0.141.0"
+version = "0.141.1"
 description = "A local voice-first Amplifier workspace with a shared user and agent interface"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -130,7 +130,7 @@ dev = [
     "pytest>=8", "pytest-asyncio>=0.25", "pytest-aiohttp>=1.1", "hatchling>=1.27",
     # Offline native-input fixtures use the real loop/context, not a fake mount.
     # Accepted native continuation owner; Core stays on its published wheel.
-    "amplifier-module-loop-live @ git+https://github.com/microsoft/amplifier-module-loop-live@8e77bb7b664adfd2debe0949f8efa5ad11546d72",
+    "amplifier-module-loop-live @ git+https://github.com/microsoft/amplifier-module-loop-live@f4667005efb8a647c2e2de1dcc7e482f6af0d8fd",
     # Real finite/resumed/persistent custody checks use the selected Foundation tool.
     "amplifier-module-tool-delegate @ git+https://github.com/microsoft/amplifier-foundation@f67e7093b240b3fb715b9602664ad604177ab80d#subdirectory=modules/tool-delegate",
     # Match context-managed's authored source; uv.lock records the exact test

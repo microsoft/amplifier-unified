@@ -47,7 +47,7 @@ def smoke(artifact, *, read=release_channels.read_public, fetch=release_channels
               **{key: recipe[key] for key in ('version', 'revision', 'target', 'sequence')},
               'checks': {}, 'timings': {}}
     with tempfile.TemporaryDirectory(prefix='amplifier-public-smoke-') as temporary:
-        root = Path(temporary)
+        root = Path(temporary).resolve()
         inputs = release_channels.download(recipe, root / 'inputs', fetch_asset=fetch)
         result['timings']['downloadSeconds'] = round(time.monotonic() - started, 3)
         began = time.monotonic()
