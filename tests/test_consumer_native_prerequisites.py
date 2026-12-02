@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -71,7 +72,7 @@ def test_modified_native_library_or_notice_cannot_enter_payload(tmp_path, change
     assert not list(payload.iterdir())
 
 
-def developer_fixture(tmp_path, monkeypatch, *, target="arm64", compiler=True):
+def developer_fixture(tmp_path, monkeypatch, *, target="arm64", compiler=True, linker=True):
     program_files = tmp_path / "Program Files (x86)"
     locator = program_files / "Microsoft Visual Studio/Installer/vswhere.exe"
     locator.parent.mkdir(parents=True); locator.write_bytes(b"locator")
@@ -82,6 +83,9 @@ def developer_fixture(tmp_path, monkeypatch, *, target="arm64", compiler=True):
     cl = tools / "bin/Hostarm64/arm64/cl.exe"
     if compiler:
         cl.parent.mkdir(parents=True); cl.write_bytes(b"selected compiler")
+    if linker:
+        link = cl.with_name("link.exe")
+        link.parent.mkdir(parents=True, exist_ok=True); link.write_bytes(b"selected linker")
     ninja = installation / "Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe"
     ninja.parent.mkdir(parents=True); ninja.write_bytes(b"selected ninja")
     calls = []
@@ -122,12 +126,32 @@ def test_native_developer_environment_uses_installed_tools_and_ninja_without_cop
     assert receipt["visualStudioVersion"] == "18.0.1"
     assert receipt["ninjaVersion"] == "1.13.1"
     assert len(receipt["compilerSha256"]) == 64
+    assert receipt["linkerTarget"] == "aarch64-pc-windows-msvc"
+    assert receipt["linkerSha256"] == native.digest(environment["CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER"])
     assert "environment" not in receipt
     assert len(calls) == 3
 
 
+def test_arm_linker_selection_survives_git_bash_path_precedence(tmp_path, monkeypatch):
+    from scripts.materialize_consumer_inputs import build_environment
+
+    base, _ = developer_fixture(tmp_path, monkeypatch)
+    environment, receipt = native.developer_environment(tmp_path, base)
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+    # The original failed runner found this unrelated program before MSVC.
+    monkeypatch.setenv("PATH", str(tmp_path / "Git/usr/bin") + os.pathsep + environment["PATH"])
+    actual = build_environment()
+    selected = Path(actual["CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER"])
+    assert selected.name == "link.exe"
+    assert selected.parent == Path(environment["VCTOOLSINSTALLDIR"]) / "bin/Hostarm64/arm64"
+    assert native.digest(selected) == receipt["linkerSha256"]
+    assert actual["PATH"].startswith(str(tmp_path / "Git/usr/bin") + os.pathsep)
+
+
 @pytest.mark.parametrize("kwargs,match", [({"target": "x64"}, "not native ARM64"),
-                                         ({"compiler": False}, "compiler is missing")])
+                                         ({"compiler": False}, "compiler is missing"),
+                                         ({"linker": False}, "linker is missing")])
 def test_wrong_architecture_or_missing_compiler_fails_before_materialization(tmp_path, monkeypatch, kwargs, match):
     base, calls = developer_fixture(tmp_path, monkeypatch, **kwargs)
     with pytest.raises(ValueError, match=match):

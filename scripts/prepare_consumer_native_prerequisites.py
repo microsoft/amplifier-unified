@@ -118,6 +118,12 @@ def developer_environment(output, base):
     compiler = tools / "bin/Hostarm64/arm64/cl.exe"
     if not compiler.is_file() or not compiler.resolve().is_relative_to(installation):
         raise ValueError("The ARM64 compiler is missing from the selected Visual Studio")
+    linker = compiler.with_name("link.exe")
+    if not linker.is_file() or not linker.resolve().is_relative_to(installation):
+        raise ValueError("The ARM64 linker is missing from the selected Visual Studio")
+    # A later Git Bash step prepends its own coreutils link.exe to PATH. Cargo
+    # must keep the selected native MSVC linker for this host/target triple.
+    environment["CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER"] = str(linker)
     ninja = shutil.which("ninja", path=environment.get("PATH"))
     if not ninja:
         bundled = installation / "Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe"
@@ -135,6 +141,7 @@ def developer_environment(output, base):
                "visualStudioVersion": selected[0].get("installationVersion"),
                "compilerVersion": environment.get("VCTOOLSVERSION"),
                "compilerSha256": digest(compiler), "developerScriptSha256": digest(script),
+               "linkerSha256": digest(linker), "linkerTarget": "aarch64-pc-windows-msvc",
                "ninjaVersion": version, "ninjaSha256": digest(ninja)}
     return environment, receipt
 
