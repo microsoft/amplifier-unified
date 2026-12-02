@@ -5,8 +5,18 @@ the agent owns its execution and this caller never recreates a turn.
 """
 import copy
 import json
+import logging
 import uuid
 from contextlib import ExitStack
+
+
+def _failure(operation, disposition, error):
+    """Keep bounded internal cause facts; diagnostics grant no retry authority."""
+    from .worker_diagnostics import command_failure_facts, runtime_failure_witness
+    witness = runtime_failure_witness(error)
+    logging.getLogger(__name__).warning('Agent maintenance %s failed (%s): %s',
+        operation, disposition, json.dumps(witness if witness is not None else
+            {'origin': 'local', **command_failure_facts(error)}, sort_keys=True))
 
 
 class UpdateDeferred(Exception):
@@ -159,6 +169,8 @@ async def request_pause(manager, sid, *, command_id=None):
                 guard=lambda: _guard(service, current, row))
             row['state'] = status.get('state')
     except Exception as error:
+        _failure('execution.pause' if row.get('pauseRequested') else 'execution.status',
+                 'outcome-unknown' if row.get('pauseRequested') else 'natural-finish', error)
         if row.get('pauseRequested'):
             # After admission inspect this epoch; never reissue Pause.
             row.update(unknown=True, waitingFor=['pause-outcome-unknown'],
@@ -486,7 +498,8 @@ async def finish(manager, reason):
                     row['epoch'], guard=lambda: _guard(service, drain, row, resume=True))
                 row['resumeResult'] = result
                 save_wait(service, row, 'resumed' if result.get('resumed') else result.get('state', 'observed'))
-            except Exception:
+            except Exception as error:
+                _failure('resume_planned', 'outcome-unknown', error)
                 row['resumeResult'] = {'state': 'unconfirmed'}
                 save_wait(service, row, 'unconfirmed')
             async with service.lock:

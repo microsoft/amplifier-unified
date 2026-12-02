@@ -435,14 +435,27 @@ async def _process_worker(home):
     from amplifier_web.runtime_worker import Worker, publish, publish_process_identity, configure_protocol
     configure_protocol()
     home = Path(home)
+    identity = sys.argv[sys.argv.index('--identity') + 1] if '--identity' in sys.argv else 'original-native-session'
     workspace = home / 'workspace'
     workspace.mkdir(exist_ok=True)
-    held = SharedSessionStore(workspace, 'original-native-session').acquire(app='native-remount-fixture')
     authority = Authority()
-    authority.check = held.check
     provider, effect = Provider(), Effect()
-    state = await mount(home, provider, effect, authority=authority,
-                        binding=saved.runtime_binding(home, 'a' * 32, 'a' * 32))
+    child = None
+    if '--between-turns' in sys.argv:
+        from test_host_children_suspension import child_fixture, start_live
+        import os
+        child = child_fixture(home, pytest.MonkeyPatch())
+        child.home, child.workspace = home, workspace
+        os.environ['AMPLIFIER_WEB_HOME'] = str(home)
+        effect.calls = child.effect.arguments
+        state = await start_live(child, provider, identity=identity, authority=authority,
+                                binding=saved.runtime_binding(home, 'a' * 32, 'a' * 32))
+        held = state.held
+    else:
+        held = SharedSessionStore(workspace, 'original-native-session').acquire(app='native-remount-fixture')
+        authority.check = held.check
+        state = await mount(home, provider, effect, authority=authority,
+                            binding=saved.runtime_binding(home, 'a' * 32, 'a' * 32))
     # The fixture holds real native writer ownership; only inference is synthetic.
     controls = RuntimeControls(state.session, state.runtime)
     publish_process_identity()
@@ -471,13 +484,15 @@ async def _process_worker(home):
                     result = {'accepted': True}
                 elif command['op'] == 'control':
                     operation = command['operation']
-                    if operation == 'fixture.request':
-                        await provider.request()
-                        result = {'requested': True}
-                    elif operation == 'fixture.reply':
+                    if operation in {'fixture.request', 'fixture.child.request'}:
+                        request = await (child.provider if operation == 'fixture.child.request' else provider).request()
+                        result = {'requested': True, 'messages': str(request.messages)}
+                    elif operation in {'fixture.reply', 'fixture.child.reply'}:
                         args = command.get('arguments', {})
-                        await provider.reply(args.get('text', ''), calls=None if args.get('text') else [
-                            ToolCall(id='original-call', name='effect', arguments={})])
+                        target = child.provider if operation == 'fixture.child.reply' else provider
+                        calls = ([ToolCall(**row) for row in args['calls']] if 'calls' in args else
+                                 None if args.get('text') else [ToolCall(id='original-call', name='effect', arguments={})])
+                        await target.reply(args.get('text', ''), calls=calls)
                         result = {'accepted': True}
                     else:
                         result = await controls.perform(operation, command.get('arguments'))
@@ -585,6 +600,95 @@ async def test_actual_worker_process_exit_remount_and_stop_fence(tmp_path, monke
         await manager.stop(session['id'])
 
 
+@pytest.mark.parametrize('disposition', ['resume', 'queued-input', 'cancel'])
+async def test_between_turn_real_worker_exit_remount_child_and_cancel(tmp_path, disposition):
+    import sys
+    from amplifier_web.runtime import RuntimeManager
+    generation = 'a' * 32
+    directory = tmp_path / 'updates/releases' / generation
+    directory.mkdir(parents=True)
+    for name in ('runtime.toml', 'runtime.lock', 'runtime-installed.json', 'validated.json'):
+        (directory / name).write_text('{}')
+    (directory / 'runtime-project.json').write_text(json.dumps({'project': 'q-' + generation}))
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    manager = RuntimeManager(command=[sys.executable, '-B', '-u', __file__, '--worker',
+                                      str(tmp_path), '--between-turns'], startup_timeout=5)
+    manager.home = tmp_path
+    events = []
+    async def emit(kind, payload):
+        events.append((kind, payload))
+    async def until(predicate):
+        async with asyncio.timeout(5):
+            while not predicate():
+                await asyncio.sleep(.01)
+    session = {'id': 'original-native-session', 'workspace': str(workspace), 'interruptionRevision': 0}
+    try:
+        await manager.start(session, emit)
+        row = manager.workers[session['id']]
+        row['execution_runtime'] = saved.runtime_binding(tmp_path, generation, generation)
+        first_pid = row['process'].pid
+        await manager._request(session['id'], 'send', text='parent original request', input_id='original-input')
+        await manager.control(session['id'], 'fixture.request')
+        await manager.control(session['id'], 'fixture.reply', {'calls': [{
+            'id': 'original-child-call', 'name': 'delegate', 'arguments': {'agent': 'worker',
+            'instruction': 'child original request', 'context_depth': 'none', 'async': True}}]})
+        await manager.control(session['id'], 'fixture.request')
+        await manager.control(session['id'], 'fixture.child.request')
+        await manager.control(session['id'], 'fixture.reply', {'text': 'parent completed'})
+        await until(lambda: any(k == 'runtime.generation' and p.get('event') == 'generation.finished'
+                               for k, p in events))
+        assert (await manager.control(session['id'], 'execution.status'))['canPause']
+        await manager.control(session['id'], 'execution.pause', {'epoch': 'children', 'resumeAfterHandoff': True})
+        await manager.control(session['id'], 'fixture.child.reply')
+        await until(lambda: any(k == 'runtime.suspension' and p['event'] == 'session.suspended' for k, p in events))
+        if disposition == 'queued-input':
+            await manager._request(session['id'], 'send', text='next original request', input_id='next-input')
+        result = await manager.control(session['id'], 'execution.release', {'epoch': 'children'})
+        assert result['released'] and row['process'].returncode == 0
+        assert json.loads((tmp_path / 'effects.json').read_text()) == []
+        record = saved.read(tmp_path, session['id'])
+        assert record['envelope']['generation'] is record['envelope']['turn'] is None and 'frame' not in record
+        status = manager.execution_status(session)
+        assert status['state'] == 'paused' and status['released'] and 'generationId' not in status
+        child_id = record['children'][0]['sessionId']
+        events.clear()
+        if disposition == 'cancel':
+            session['interruptionRevision'] += 1
+            assert await manager.cancel_suspended(session)
+            assert saved.read(tmp_path, session['id'])['state'] == 'cancelled'
+            assert saved.read(tmp_path, child_id)['state'] == 'cancelled'
+            assert await manager.resume_planned(session, emit, 'children') == {'resumed': False, 'state': 'cancelled'}
+            assert not manager.workers
+            return
+        await manager.resume_planned(session, emit, 'children', guard=lambda: None)
+        replacement = manager.workers[session['id']]
+        assert replacement['process'].pid != first_pid
+        request = await manager.control(session['id'], 'fixture.child.request')
+        assert request['messages'].count('child original request') == 1
+        assert saved.read(tmp_path, child_id)['state'] == 'claimed'
+        assert not any(k == 'runtime.generation' and p.get('initial_input_id') == 'original-input' for k, p in events)
+        if disposition == 'queued-input':
+            request = await manager.control(session['id'], 'fixture.request')
+            assert request['messages'].count('next original request') == 1
+            await manager.control(session['id'], 'fixture.reply', {'text': 'next input completed'})
+            await until(lambda: any(k == 'runtime.generation' and p.get('event') == 'generation.finished' for k, p in events))
+            events.clear()
+        else:
+            assert not any(k == 'runtime.generation' and p.get('event') == 'generation.started' for k, p in events)
+        await manager.control(session['id'], 'fixture.child.reply', {'text': 'child completed'})
+        request = await manager.control(session['id'], 'fixture.request')
+        assert request['messages'].count('parent original request') == 1
+        await manager.control(session['id'], 'fixture.reply', {'text': 'report completed'})
+        await until(lambda: saved.read(tmp_path, session['id'])['state'] == 'completed')
+        await manager.stop(session['id'])
+        assert replacement['process'].returncode == 0, (tmp_path / 'terminal.json').read_text()
+        assert json.loads((tmp_path / 'effects.json').read_text()) == [{}]
+        assert saved.read(tmp_path, child_id)['state'] == 'completed'
+    finally:
+        await manager.stop(session['id'])
+
+
 @pytest.mark.parametrize('boundary', ['cancel-during-release', 'missing-terminal', 'cancelled-reader', 'requested'])
 async def test_shutdown_pause_never_resumes_cancelled_or_unconfirmed_execution(tmp_path, monkeypatch, boundary):
     import sys
@@ -667,6 +771,65 @@ def _paused_record(identity='native'):
             'resumeAfterHandoff': True, 'frame': frame, 'children': [],
             'envelope': {'session_id': identity, 'epoch': 'epoch',
                          'generation': {'id': 'generation'}, 'turn': {'continuation': frame}}}
+
+
+def _between_record():
+    record = _paused_record()
+    record.pop('frame')
+    record['envelope'].update(version=1, engine='loop-live', generation=None, turn=None,
+                              boundary={'history': 'a' * 64, 'configuration': 'b' * 64})
+    return record
+
+
+@pytest.mark.parametrize('change', ['frame', 'generation', 'turn', 'history', 'epoch', 'session', 'checkpoint', 'child'])
+def test_between_turn_record_requires_exact_native_boundary(change):
+    record = _between_record()
+    assert saved.validate(record, 'native') is record
+    if change == 'frame':
+        record['frame'] = {'id': 'invented'}
+    elif change in {'generation', 'turn'}:
+        record['envelope'][change] = {}
+    elif change == 'history':
+        record['envelope']['boundary']['history'] = 'not a fingerprint'
+    elif change == 'epoch':
+        record['envelope']['epoch'] = 'another'
+    elif change == 'session':
+        record['envelope']['session_id'] = 'another'
+    elif change == 'checkpoint':
+        record['state'] = 'checkpointed'
+    else:
+        record['kind'] = 'child'
+    with pytest.raises(ValueError):
+        saved.validate(record, 'native')
+
+
+@pytest.mark.parametrize('completion_race', [False, True])
+def test_between_turn_projection_never_reopens_completed_parent(tmp_path, completion_race):
+    import copy
+    from amplifier_web.execution import suspension_event, restore_suspension
+    turn = {'id': 'original', 'generationId': 'generation', 'runtimeOwnerId': 'original-owner',
+            'phase': 'completed', 'endedAt': 1}
+    session = {'id': 'native', 'status': 'working', 'interruptionRevision': 2,
+               'execution': {'currentTurnId': 'original', 'turns': [copy.deepcopy(turn)], 'nodes': []}}
+    payload = {'runtimeOwnerId': 'original-owner', 'event': 'session.pause_requested',
+               'epoch': 'epoch', 'interruptionRevision': 2, 'generation_id': None}
+    assert not suspension_event(session, payload, current_owner='different-owner')
+    assert suspension_event(session, payload, current_owner='original-owner')
+    if completion_race:
+        session['executionSuspension']['generationId'] = 'generation'
+    paused = {**payload, 'event': 'session.suspended'}
+    assert suspension_event(session, paused, current_owner='original-owner')
+    assert session['execution']['turns'] == [turn]
+    saved.save(tmp_path, 'native', _between_record(), lambda: None)
+    assert restore_suspension(session, tmp_path)
+    assert session['execution']['turns'] == [turn] and session['status'] == 'paused'
+    assert not suspension_event(session, {**paused, 'epoch': 'stale'}, current_owner='replacement')
+    resumed = {**payload, 'event': 'session.execution_resumed', 'runtimeOwnerId': 'replacement'}
+    assert suspension_event(session, resumed, current_owner='replacement')
+    assert session['execution']['turns'] == [turn]
+    assert 'generationId' not in session['executionSuspension']
+    session['interruptionRevision'] += 1
+    assert not restore_suspension(session, tmp_path)
 
 
 async def test_cold_cancel_uses_original_writer_and_cannot_resume(tmp_path):

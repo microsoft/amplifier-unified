@@ -664,7 +664,13 @@ class Worker:
         if root_generation and event.get('type') == 'session.closed' and event.get('status') == 'paused':
             self.paused_release = True
         if root_generation and self.suspension and event.get('type') == 'generation.finished':
-            self.suspension.finish('completed')
+            # A finite parent turn can finish before its owned jobs. Keep their
+            # pause intent/claim without reopening the completed parent turn.
+            from amplifier_web.execution_suspension import generation_id
+            if not (self.suspension.continuing() and generation_id(self.suspension.record) is None
+                    or self.suspension.requested()
+                    and getattr(self.runtime, 'pause_between_turns_supported', False)):
+                self.suspension.finish('completed')
         if root_generation and event.get('input_id') and (
                 event.get('type', '').startswith(('input.', 'steering.'))
                 or event.get('type') == 'native.outcome_unknown'):

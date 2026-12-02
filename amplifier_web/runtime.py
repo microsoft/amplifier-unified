@@ -1713,7 +1713,7 @@ class RuntimeManager:
             status = 'interrupted'
         shutdown = row.get('stop_reason') == 'shutdown'
         await row["emit"]("runtime.ended", {"sessionId": sid, "status": 'interrupted' if shutdown and status != 'paused' else status,
-            **({'epoch': saved['epoch'], 'generation_id': saved['envelope']['generation']['id'],
+            **({'epoch': saved['epoch'], 'generation_id': (saved['envelope']['generation'] or {}).get('id'),
                 'interruptionRevision': saved['interruptionRevision']} if status == 'paused' else {}),
             **({'runtimeOwnerId': row['runtimeOwnerId']} if row.get('runtimeOwnerId') else {}),
             **({'reason': row['stop_reason']} if row.get('stop_reason') else {}),
@@ -2487,7 +2487,7 @@ class RuntimeManager:
                   'revision': record['revision'], 'resumeAfterHandoff': record.get('resumeAfterHandoff', False),
                   'interruptionRevision': record['interruptionRevision'],
                   **({'generationId': record['envelope']['generation']['id']}
-                     if record.get('envelope', {}).get('generation', {}).get('id') else {}),
+                     if (record.get('envelope', {}).get('generation') or {}).get('id') else {}),
                   'released': False}
         if record['interruptionRevision'] != session.get('interruptionRevision', 0):
             return {**result, 'state': 'cancel-pending', 'resumeAfterHandoff': False}

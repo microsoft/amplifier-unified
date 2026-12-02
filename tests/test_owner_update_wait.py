@@ -5,6 +5,8 @@ These cases use the real host state, persistence, admission and update owners.
 """
 import asyncio
 import copy
+import json
+import logging
 from unittest.mock import AsyncMock
 
 import pytest
@@ -107,6 +109,82 @@ async def test_no_task_needed_one_pause_and_no_global_steering_gate(waiting):
     assert app.db.execute("SELECT count(*) FROM commands WHERE json_extract(receipt,'$.commandAction') IN ('task.waitForUpdate','updates.app')").fetchone()[0] == 0
 
 
+async def test_safe_update_calls_actual_between_turn_child_pause_release_and_resume(waiting):
+    """Real maintenance caller and process transport; staged app health is fixture evidence."""
+    import sys
+    from amplifier_web.runtime import RuntimeManager
+    from amplifier_web import execution_suspension as saved
+    import test_execution_suspension as native
+    app = waiting
+    session, home = app._session(), app.data_dir
+    sid = session['id']
+    workspace = home / 'workspace'
+    workspace.mkdir()
+    session['workspace'] = str(workspace)
+    generation = 'a' * 32
+    directory = home / 'updates/releases' / generation
+    directory.mkdir(parents=True)
+    for name in ('runtime.toml', 'runtime.lock', 'runtime-installed.json', 'validated.json'):
+        (directory / name).write_text('{}')
+    (directory / 'runtime-project.json').write_text(json.dumps({'project': 'q-' + generation}))
+    runtime = RuntimeManager(command=[sys.executable, '-B', '-u', native.__file__, '--worker', str(home),
+                                      '--between-turns', '--identity', sid], startup_timeout=5)
+    runtime.home = home
+    await app.runtime.close()
+    app.runtime = runtime
+    drain.bind(app, runtime)
+    events = []
+    async def emit(kind, payload):
+        events.append((kind, payload))
+    async def until(predicate):
+        async with asyncio.timeout(5):
+            while not predicate():
+                await asyncio.sleep(.01)
+    try:
+        await runtime.start(session, emit)
+        original = runtime.workers[sid]
+        original['execution_runtime'] = saved.runtime_binding(home, generation, generation)
+        await runtime._request(sid, 'send', text='original parent request', input_id='original-input')
+        await runtime.control(sid, 'fixture.request')
+        await runtime.control(sid, 'fixture.reply', {'calls': [{'id': 'child-call', 'name': 'delegate',
+            'arguments': {'agent': 'worker', 'instruction': 'original child request', 'context_depth': 'none', 'async': True}}]})
+        await runtime.control(sid, 'fixture.request')
+        await runtime.control(sid, 'fixture.child.request')
+        await runtime.control(sid, 'fixture.reply', {'text': 'parent completed'})
+        await until(lambda: any(kind == 'runtime.generation' and event.get('event') == 'generation.finished'
+                               for kind, event in events))
+        status = await runtime.control(sid, 'execution.status')
+        assert status['canPause'] and not status['quiescent']
+        await safe_update.enroll(app.update_manager)
+        row = app.state['updates']['drain']['workers'][sid]
+        assert row['pauseRequested'] and not row.get('naturalFinish') and not row.get('unknown')
+        await runtime.control(sid, 'fixture.child.reply')
+        await until(lambda: saved.read(home, sid)['state'] == 'paused')
+        await drain.observe_waiters(app.update_manager)
+        assert row['ready'] and row['state'] == 'paused' and sid not in runtime.workers
+        assert original['process'].returncode == 0
+        assert saved.read(home, sid)['envelope']['generation'] is None
+        assert json.loads((home / 'effects.json').read_text()) == []
+        installed(app)  # No actual app install is claimed by this native continuity test.
+        await drain.finish(app.update_manager, 'installed')
+        assert row['resumeRequested'] and row['resumeResult']['requested'] == 'resume'
+        replacement = runtime.workers[sid]
+        assert replacement['process'].pid != original['process'].pid
+        request = await runtime.control(sid, 'fixture.child.request')
+        assert request['messages'].count('original child request') == 1
+        await runtime.control(sid, 'fixture.child.reply', {'text': 'child completed'})
+        request = await runtime.control(sid, 'fixture.request')
+        assert request['messages'].count('original parent request') == 1
+        await runtime.control(sid, 'fixture.reply', {'text': 'report completed'})
+        await until(lambda: saved.read(home, sid)['state'] == 'completed')
+        await runtime.stop(sid)
+        assert replacement['process'].returncode == 0
+        assert json.loads((home / 'effects.json').read_text()) == [{}]
+        assert app.state['updates']['drain']['phase'] == 'released'
+    finally:
+        await runtime.stop(sid)
+
+
 async def test_waiting_allows_real_steering_admission(waiting):
     app = waiting
     await safe_update.enroll(app.update_manager)
@@ -141,6 +219,57 @@ async def test_pause_reply_loss_is_observed_without_second_pause(waiting):
     assert row['ready'] and not row['unknown']
     await safe_update.enroll(app.update_manager)
     assert [op for op, _ in app.runtime.calls].count('execution.pause') == 1
+
+
+@pytest.mark.parametrize('operation', ['execution.status', 'execution.pause', 'resume_planned'])
+@pytest.mark.parametrize('source', ['local', 'worker', 'invalid-witness'])
+async def test_maintenance_failure_keeps_bounded_internal_cause_without_new_state(waiting, monkeypatch, caplog,
+                                                                                operation, source):
+    app = waiting
+    secret = 'private message/path/token must not reach diagnostics or user state'
+    if source == 'local':
+        error = OSError(13, secret)
+    else:
+        error = RuntimeError(secret)
+        error._runtime_failure_witness = {'schema': 1, 'origin': 'worker_reply', 'factsStatus': 'valid',
+            'errors': [{'class': 'ValueError', 'frames': []}], 'truncated': False}
+        if source == 'invalid-witness':
+            error._runtime_failure_witness['private'] = secret
+    calls = []
+    if operation == 'resume_planned':
+        row = await pause(app)
+        installed(app)
+        async def fail(*args, **kwargs):
+            calls.append(operation)
+            raise error
+        monkeypatch.setattr(app.runtime, 'resume_planned', fail)
+        with caplog.at_level(logging.WARNING, logger=drain.__name__):
+            await drain.finish(app.update_manager, 'installed')
+            await drain.finish(app.update_manager, 'installed')
+        assert row['resumeRequested'] and row['resumeResult'] == {'state': 'unconfirmed'}
+    else:
+        original = app.runtime.control
+        async def fail(sid, name, args, **kwargs):
+            if name == operation:
+                calls.append(operation)
+                raise error
+            return await original(sid, name, args, **kwargs)
+        monkeypatch.setattr(app.runtime, 'control', fail)
+        with caplog.at_level(logging.WARNING, logger=drain.__name__):
+            await safe_update.enroll(app.update_manager)
+            await safe_update.enroll(app.update_manager)
+        row = next(iter(app.state['updates']['drain']['workers'].values()))
+        assert bool(row.get('unknown')) is (operation == 'execution.pause')
+        assert bool(row.get('naturalFinish')) is (operation == 'execution.status')
+    assert calls == [operation]
+    logs = [record for record in caplog.records if record.name == drain.__name__]
+    assert len(logs) == 1 and logs[0].exc_info is None
+    message = logs[0].getMessage()
+    assert operation in message and ('natural-finish' if operation == 'execution.status' else 'outcome-unknown') in message
+    assert ('"origin": "worker_reply"' if source == 'worker' else '"origin": "local"') in message
+    assert ('ValueError' if source == 'worker' else 'PermissionError' if source == 'local' else 'RuntimeError') in message
+    assert secret not in message and secret not in json.dumps(row)
+    assert not app.runtime.sent
 
 
 async def test_between_generations_finishes_naturally_without_refused_pause(waiting):

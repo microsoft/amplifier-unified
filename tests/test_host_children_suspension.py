@@ -66,6 +66,11 @@ class Effect:
 
 @pytest.fixture
 def fixture(tmp_path, monkeypatch):
+    monkeypatch.setattr('amplifier_web.runtime_worker.publish', lambda event: None)
+    return child_fixture(tmp_path, monkeypatch)
+
+
+def child_fixture(tmp_path, monkeypatch):
     monkeypatch.setenv("AMPLIFIER_HOME", str(tmp_path / "amplifier"))
     monkeypatch.setenv("AMPLIFIER_SESSION_STATE_HOME", str(tmp_path / "ownership"))
     monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path / "app"))
@@ -108,12 +113,13 @@ def fixture(tmp_path, monkeypatch):
     return state
 
 
-async def start(state):
-    parent = await state.prepared.create_session(session_id="original-parent")
+async def start(state, *, identity='original-parent', binding=None, interruption_revision=lambda: 0):
+    parent = await state.prepared.create_session(session_id=identity)
     held = await SharedSessionStore(state.workspace, parent.session_id).acquire_async(app="amplifier-unified")
     runtime = Runtime(parent.session_id)
-    owner = Suspension(state.home, parent, runtime, binding={"kind": "fixture", "revision": "immutable"},
-                       interruption_revision=lambda: 0, check_writer=held.check, checkpoint=None)
+    owner = Suspension(state.home, parent, runtime,
+                       binding=binding or {"kind": "fixture", "revision": "immutable"},
+                       interruption_revision=interruption_revision, check_writer=held.check, checkpoint=None)
     coordinator = parent.coordinator
     coordinator.register_capability("web.execution.suspension", owner)
     coordinator.register_capability("session.working_dir", str(state.workspace))
@@ -131,8 +137,217 @@ async def start(state):
 
 
 async def close(current):
+    if hasattr(current, 'task'):
+        if not current.task.done():
+            current.task.cancel()
+        await asyncio.gather(current.task, return_exceptions=True)
     await current.parent.cleanup()
     current.held.release()
+
+
+async def start_live(state, provider, *, identity='original-parent', binding=None, authority=None):
+    """Same real child/writer fixture, driven by the actual live parent loop."""
+    from amplifier_module_loop_live.job_store import JobStore
+    from amplifier_web.runtime_worker import Worker
+    current = await start(state, identity=identity, binding=binding,
+                          interruption_revision=lambda: authority.stopped if authority else 0)
+    coordinator = current.parent.coordinator
+    await coordinator.mount('providers', provider, name='fixture')
+    context = coordinator.get('context')
+    previous = state.store.load(identity)
+    if previous:
+        await context.set_messages(previous[0])
+    ledger = JobStore(state.store.directory(identity) / 'live-jobs')
+    async def close_jobs():
+        ledger.close()
+    coordinator.register_cleanup(close_jobs)
+    coordinator.register_capability('live.runtime', current.runtime)
+    coordinator.register_capability('live.jobs', ledger)
+    async def checkpoint(status='in_progress'):
+        current.held.check()
+        return state.store.save(identity, await context.get_messages(), {'status': status},
+                                preserve_system=status == 'paused')
+    coordinator.register_capability('live.checkpoint', checkpoint)
+    current.owner.history_checkpoint = checkpoint
+    worker = Worker()
+    worker.session, worker.runtime, worker.shared_handle = current.parent, current.runtime, current.held
+    worker.suspension = current.owner
+    current.owner.quiescent = worker.idle
+    current.owner.install()
+    current.runtime.observer = worker.observe
+    current.task = asyncio.create_task(current.parent.execute(''))
+    try:
+        await current.runtime.wait_for(lambda event: event['type'] == 'session.ready', 3)
+    except BaseException:
+        if current.task.done():
+            current.task.result()
+        raise
+    current.session, current.worker, current.ledger = current.parent, worker, ledger
+    return current
+
+
+async def finished_parent(state, current, provider, *, pause_at_completion=False):
+    await current.runtime.submit(Input('user', 'original parent request', id='original-input'))
+    await provider.request()
+    await provider.reply(calls=[ToolCall(id='original-call', name='delegate', arguments={
+        'agent': 'worker', 'instruction': 'original child request', 'context_depth': 'none', 'async': True})])
+    await provider.request()
+    await state.provider.request()
+    if pause_at_completion:
+        checkpoint = current.parent.coordinator.get_capability('live.checkpoint')
+        async def finishing():
+            await current.owner.request('maintenance', resume_after_handoff=True)
+            return await checkpoint()
+        current.parent.coordinator.register_capability('live.checkpoint', finishing)
+    await provider.reply('Parent completed normally')
+    finished = await current.runtime.wait_for(lambda event: event['type'] == 'generation.finished', 3)
+    assert current.runtime.generation is None and finished['active_job_ids']
+    return finished
+
+
+@pytest.mark.parametrize('pause_at_completion', [False, True])
+async def test_parent_completion_preserves_pause_for_actual_child(fixture, pause_at_completion):
+    state, provider = fixture, Provider()
+    current = await start_live(state, provider)
+    try:
+        finished = await finished_parent(state, current, provider, pause_at_completion=pause_at_completion)
+        assert current.owner.can_pause()
+        await current.owner.request('maintenance', resume_after_handoff=True)
+        await state.provider.reply(calls=[ToolCall(id='effect-call', name='effect', arguments={})])
+        await current.runtime.wait_for(lambda event: event['type'] == 'session.suspended', 3)
+        record = read(state.home, 'original-parent')
+        assert record['state'] == 'paused' and 'frame' not in record
+        assert record['envelope']['turn'] is record['envelope']['generation'] is None
+        assert len(record['children']) == 1 and len(record['envelope']['jobs']) == 1
+        assert not state.effect.arguments and provider.requests.empty()
+        await current.runtime.release_paused('maintenance')
+        await asyncio.wait_for(current.task, 3)
+    finally:
+        await close(current)
+    current = await start_live(state, provider)
+    try:
+        assert current.runtime.generation is None and provider.requests.empty()
+        await current.runtime.resume_paused('maintenance')
+        await current.runtime.resume_paused('maintenance')
+        request = await state.provider.request()
+        assert str(request.messages).count('original child request') == 1
+        assert state.effect.arguments == [{}] and provider.requests.empty()
+        assert read(state.home, 'original-parent')['state'] == 'claimed'
+        assert not any(event['type'] == 'generation.started' for event in current.runtime.events)
+        if not pause_at_completion:
+            await current.owner.request('maintenance', resume_after_handoff=True)
+            assert current.runtime.pause_epoch is None  # Repeated old receipt stays inert.
+            sequence = current.runtime.sequence
+            await current.owner.request('maintenance-2', resume_after_handoff=True)
+            await state.provider.reply(calls=[ToolCall(id='second-effect-call', name='effect',
+                arguments={'authorization': 'second effect'})])
+            await current.runtime.wait_for(lambda event: event['type'] == 'session.suspended'
+                                           and event['sequence'] > sequence, 3)
+            assert state.effect.arguments == [{}]
+            assert read(state.home, 'original-parent')['epoch'] == 'maintenance-2'
+            await current.runtime.resume_paused('maintenance-2')
+            await state.provider.request()
+            assert state.effect.arguments == [{}, {'authorization': 'second effect'}]
+            assert provider.requests.empty()
+        await state.provider.reply('Child completed normally')
+        request = await provider.request()
+        assert str(request.messages).count('original parent request') == 1
+        await provider.reply('New report turn completed')
+        report = await current.runtime.wait_for(lambda event: event['type'] == 'generation.finished', 3)
+        assert report['generation_id'] != finished['generation_id']
+        assert 'original-input' not in report['input_ids']
+        assert read(state.home, 'original-parent')['state'] == 'completed'
+        assert len(state.completions) == 1
+    finally:
+        await close(current)
+
+
+@pytest.mark.parametrize('change', ['writer', 'runtime', 'record', 'cancel', 'history', 'claim-reply'])
+async def test_between_turn_claim_keeps_original_authority(fixture, change, monkeypatch):
+    state, provider = fixture, Provider()
+    current = await start_live(state, provider)
+    try:
+        await finished_parent(state, current, provider)
+        await current.owner.request('maintenance', resume_after_handoff=True)
+        await state.provider.reply(calls=[ToolCall(id='effect-call', name='effect', arguments={})])
+        await current.runtime.wait_for(lambda event: event['type'] == 'session.suspended', 3)
+        if change == 'writer':
+            def refused():
+                raise RuntimeError('Writer changed')
+            current.owner.check_writer = refused
+        elif change == 'runtime':
+            current.owner.binding = {'kind': 'fixture', 'revision': 'different'}
+        elif change == 'record':
+            save(state.home, 'original-parent', {**current.owner.record, 'revision': 100}, current.held.check)
+        elif change == 'cancel':
+            current.runtime.stop_requested = True
+        elif change == 'history':
+            await current.parent.coordinator.get('context').add_message({'role': 'user', 'content': 'changed'})
+        else:
+            observe = current.runtime.observer
+            def lost_ack(event):
+                if event['type'] == 'session.execution_resumed':
+                    raise RuntimeError('Resume reply lost')
+                observe(event)
+            current.runtime.observer = lost_ack
+        if change == 'cancel':
+            with pytest.raises(RuntimeError, match='changed'):
+                await current.runtime.resume_paused('maintenance')
+        else:
+            await current.runtime.resume_paused('maintenance')
+            with pytest.raises(RuntimeError):
+                await asyncio.wait_for(current.task, 3)
+        assert not state.effect.arguments and state.provider.requests.empty() and provider.requests.empty()
+        assert current.owner.resumed_claim is None
+        if change == 'claim-reply':
+            assert read(state.home, 'original-parent')['state'] == 'claimed'
+            with pytest.raises(ValueError, match='Another pause'):
+                await current.owner.request('new-pause')
+    finally:
+        await close(current)
+
+
+async def test_resumed_parent_frame_finishes_before_later_child_pause(fixture):
+    state, provider = fixture, Provider()
+    current = await start_live(state, provider)
+    try:
+        await current.runtime.submit(Input('user', 'original parent request', id='original-input'))
+        await provider.request()
+        await provider.reply(calls=[ToolCall(id='original-call', name='delegate', arguments={
+            'agent': 'worker', 'instruction': 'original child request', 'context_depth': 'none', 'async': True})])
+        await provider.request()
+        await state.provider.request()
+        await current.owner.request('root-turn')
+        await provider.reply(calls=[ToolCall(id='parent-effect', name='effect',
+            arguments={'authorization': 'parent effect'})])
+        await state.provider.reply(calls=[ToolCall(id='first-effect', name='effect', arguments={})])
+        await current.runtime.wait_for(lambda event: event['type'] == 'session.suspended', 3)
+        assert current.owner.record['frame'] and current.runtime.generation is not None
+        await current.runtime.resume_paused('root-turn')
+        await state.provider.request()
+        await provider.request()
+        await provider.reply('Parent completed normally')
+        await current.runtime.wait_for(lambda event: event['type'] == 'generation.finished', 3)
+        assert current.owner.record['state'] == 'completed' and current.runtime.generation is None
+        sequence = current.runtime.sequence
+        await current.owner.request('children-only', resume_after_handoff=True)
+        await state.provider.reply(calls=[ToolCall(id='second-effect', name='effect', arguments={})])
+        await current.runtime.wait_for(lambda event: event['type'] == 'session.suspended'
+                                      and event['sequence'] > sequence, 3)
+        assert current.owner.record['envelope']['generation'] is None and 'frame' not in current.owner.record
+        assert len(state.effect.arguments) == 2 and state.effect.arguments.count({}) == 1
+        await current.runtime.resume_paused('children-only')
+        await state.provider.request()
+        assert len(state.effect.arguments) == 3 and state.effect.arguments.count({}) == 2
+        assert provider.requests.empty()
+        await state.provider.reply('Child completed normally')
+        await provider.request()
+        await provider.reply('New report completed')
+        await current.runtime.wait_for(lambda event: event['type'] == 'generation.finished'
+                                      and event['sequence'] > sequence, 3)
+        assert current.owner.record['state'] == 'completed'
+    finally:
+        await close(current)
 
 
 async def invoked(current, operation, *, call_id="original-call"):
