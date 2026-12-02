@@ -10,6 +10,11 @@
         "sha256": "00429a98ec0bc377c3f99ac9099ca939a6bb3a67fa3e6bd0cf369654899346f9",
         "size": 952,
         "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.141.0/amplifier-release-0.141.0-linux-x86_64.json"
+      },
+      "windows-x86_64": {
+        "sha256": "d71234787052e2673abed13647ce5228557ae7f71c588936fd1020c0fcd6f701",
+        "size": 958,
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.141.0/amplifier-release-0.141.0-windows-x86_64.json"
       }
     },
     "preview": {
