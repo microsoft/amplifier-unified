@@ -4,7 +4,7 @@ import {chromium,expect} from '@playwright/test';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
-import {mkdir,mkdtemp,readFile,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {openSettingsPage} from '../../.build/web-client/tests/browser-settings.mjs';
@@ -23,7 +23,7 @@ try{
  const control=async body=>{const response=await fetch(base+'/api/fixture/control',{method:'POST',headers,body:JSON.stringify(body),signal:AbortSignal.timeout(30000)});assert.equal(response.status,200,await response.clone().text());return response.json()};
  await control({op:'inspection'});await control({op:'inspection-actions'});await control({op:'inspection-finish'});
  browser=await chromium.launch({headless:true});
- const context=await browser.newContext({viewport:{width:1300,height:1000},extraHTTPHeaders:headers,permissions:['clipboard-read','clipboard-write']});
+ const context=await browser.newContext({viewport:{width:1300,height:1000},extraHTTPHeaders:headers});
  const page=await context.newPage(),errors=[],requests=[];page.on('pageerror',e=>errors.push(e.message));page.on('request',request=>{if(request.method()==='POST'){try{const body=request.postDataJSON();if((body.name||body.action)==='capacity.read'||body.args?.name==='capacity.read')requests.push(body)}catch{}}});
  await page.goto(base);await showFixtureConversation(page);await page.locator('#amp-one').waitFor();
  await openSettingsPage(page,'appearance');
@@ -40,11 +40,16 @@ try{
  const readStarted=Date.now();await status.getByRole('button',{name:'Read usage',exact:true}).click();await status.locator('summary').first().click();
  const totals=status.getByRole('region',{name:'Conversation totals',exact:true});await expect(totals).toBeVisible();assert.equal(requests.length,1,'explicit usage request is observed');const readMs=Date.now()-readStarted;await expect(totals.getByText('Session cost (USD)',{exact:true})).toHaveCount(0);
  await expect(status).toContainText('Cumulative usage is not context size');
- // The click can fail before the download wait is awaited. Without a handler the
- // wait's later timeout ends Node at once, before the fixture is stopped.
- const downloadEvent=page.waitForEvent('download');downloadEvent.catch(()=>{});await totals.getByRole('button',{name:'Download selected metrics'}).click();const download=await downloadEvent;const path=join(output,'conversation-metrics.json');await download.saveAs(path);const data=JSON.parse(await readFile(path,'utf8'));
- assert.equal(data.schema,'execution-metrics-v1');assert.equal(data.scope,'conversation');assert.ok(!('costUsd' in data.metrics));assert.ok(data.metrics.grossTotalTokens.value>0);assert.ok(!JSON.stringify(data).includes('raw_response'));
- await totals.getByRole('button',{name:'Copy selected metrics'}).click();const copied=await answered('Clipboard read',page.evaluate(()=>navigator.clipboard.readText()));assert.deepEqual(JSON.parse(copied),data);
+ // Ordinary usage is inspected in place. Retired metrics-export controls do
+ // not return merely to satisfy a stale fixture; model recording export has
+ // its own explicit action and acceptance coverage.
+ await expect(totals.getByRole('button',{name:/^(Copy|Download) selected metrics$/})).toHaveCount(0);
+ const totalRow=totals.locator('.a-usage-grid > div').filter({has:page.locator('dt').filter({hasText:/^Total tokens$/})});
+ await expect(totalRow).toContainText(/[1-9]/);
+ await expect(status).toContainText('Snapshot');
+ await expect(totals).not.toContainText('raw_response');
+ const visibleMetricLabels=await totals.locator('dt:visible').allTextContents();
+ assert.ok(!visibleMetricLabels.some(label=>label.includes('cost')||label.includes('Cost')));
  await status.locator('summary').first().click();
  // Optional status remains a snapshot even when another render occurs.
  const readCount=requests.length;await answered('view.update',page.evaluate(()=>window.amplifier.dispatch('view.update',{patch:{draft:'Keep this draft'}})));await expect(status.getByRole('button',{name:'Refresh usage'})).toBeVisible();assert.equal(requests.length,readCount);
@@ -57,8 +62,8 @@ try{
  await expect(inspector.getByText('Call cost (USD)',{exact:true})).toHaveCount(0);
  await inspector.scrollIntoViewIfNeeded();await page.screenshot({path:join(output,'metrics-desktop.png'),animations:'disabled'});
  await page.setViewportSize({width:390,height:844});await inspector.scrollIntoViewIfNeeded();assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await page.screenshot({path:join(output,'metrics-mobile.png'),animations:'disabled'});
- assert.deepEqual(errors,[]);await writeFile(join(output,'result.json'),JSON.stringify({passed:true,source:'production UI + synthetic canonical events',elapsedMs:Date.now()-started,readMs,requests:requests.length,exportedMetrics:Object.keys(data.metrics),errors},null,2)+'\n');
- console.log('Observability passed: persisted independent preferences, selected-only copy/export, optional no-poll snapshot, actual model rows, narrow layout.');
+ assert.deepEqual(errors,[]);await writeFile(join(output,'result.json'),JSON.stringify({passed:true,source:'production UI + synthetic canonical events',elapsedMs:Date.now()-started,readMs,requests:requests.length,visibleMetricLabels,errors},null,2)+'\n');
+ console.log('Observability passed: persisted independent preferences, selected usage inspection, optional no-poll snapshot, actual model rows, narrow layout.');
 }catch(error){failure=error;throw error}
 // Close the browser and wait until the fixture has ended, also when the log cannot
 // be written: a failed step ends Node as soon as this block is done.
