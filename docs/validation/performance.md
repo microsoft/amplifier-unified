@@ -124,6 +124,28 @@ returning or raising. No manifest-sized future queue, validation cache or detach
 thread outlives this owner. The full validation after package probes remains: a
 probe that changes the payload must not produce a qualification receipt.
 
+Startup's `update_readiness.qualify_successor` can make the first installed-app
+observation when a newer published installation supersedes an older pending
+restart. That cold observation verifies the complete packaged payload; its work
+grows with payload files and bytes. Run it off the host loop within the existing
+60-second total readiness deadline. This preserves all provenance, public-release,
+dependency, isolated-probe and authenticated-listener checks. A cancelled or
+expired waiter can leave that read finishing in its thread, but cannot resume
+qualification or acknowledge an update afterward.
+
+On native Windows 0.141.5, the original cold observation blocked its isolated
+qualification loop for 28.071 seconds. The corrected function took 29.029 seconds
+for the same observation and reached the original probe boundary in 33.711
+seconds; a 50-ms heartbeat collected 476 samples with a maximum delay of 933 ms
+and three delays over 100 ms. The diagnostic stopped before the probe, changed
+no installed files and excluded environment setup from this measurement. This
+establishes responsiveness for that read, not less verification work or complete
+live recovery. An overlapping catalog-refresh timing does not identify its owner
+as the blocker. `test_update_restart_successor.py` holds the cold read while real
+HTTP health and catalog refresh complete, then covers success, deadline,
+cancellation and a changed target, including preservation of the original failure
+and refusal to confirm after the held read finishes late.
+
 The consumer bootstrap compatibility child also includes this full inventory
 before its existing 30-second graph probe. On a managed Windows installation,
 20,509 files and 477,424,089 payload bytes took 223.072 seconds to validate; the
