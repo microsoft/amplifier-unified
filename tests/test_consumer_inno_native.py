@@ -193,6 +193,7 @@ def test_online_lane_binds_retained_arm_and_x64_originals_without_compilation():
     download = next(step for step in job["steps"] if "download-artifact" in step.get("uses", ""))
     assert download["with"]["artifact-ids"] == "${{ env.ORIGINAL_ARTIFACT }}"
     assert download["with"]["run-id"] == "${{ env.ORIGINAL_RUN }}"
+    assert download["with"]["merge-multiple"] == "true"
     text = json.dumps(job)
     assert "package_consumer_inno" not in text and "--compiler" not in text and ".bootstrap-owner" not in text
     assert case.SETUP_SHA256 == {

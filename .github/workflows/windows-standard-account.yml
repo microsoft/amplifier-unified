@@ -204,6 +204,7 @@ jobs:
         with:
           run-id: ${{ env.ORIGINAL_RUN }}
           artifact-ids: ${{ env.ORIGINAL_ARTIFACT }}
+          merge-multiple: true
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/inno-original
       - name: Prepare the exact retained installer without rebuilding it
