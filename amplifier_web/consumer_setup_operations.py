@@ -181,7 +181,7 @@ async def settle_running(manager):
     """
     from . import application_generations as generations, update_retention as retention
     from .runtime_environment_retention import references_unchanged
-    from . import app_updates
+    from . import app_updates, consumer_adoption as adoption
     if (sys.platform not in {"linux", "darwin"} or not os.path.lexists(manager.home / installation.BINDING)
             or not os.path.lexists(manager.home / "updates/application-active.json")
             or retention.maintenance_blocked(manager) or manager.blockers()):
@@ -230,12 +230,10 @@ async def settle_running(manager):
                 async with manager.lock:
                     if retention.maintenance_blocked(manager, owned_lock=True) or manager.blockers():
                         raise _SettlementDeferred("Work or another update started during preparation.")
-                    processes = await retention._probe("application-processes", {"paths": query["paths"]}, timeout=15)
-                    if processes or not references_unchanged(references) or retention.workspace_paths(manager) != workspaces:
+                    if not references_unchanged(references) or retention.workspace_paths(manager) != workspaces:
                         raise _SettlementDeferred("The old program is still referenced; its files were kept.")
                     if not references_unchanged(admission):
                         raise _SettlementDeferred("Retained work changed; the update will finish when it is idle.")
-                    installation.settlement_unchanged(root, repair, selected, identity)
                     graph = repair["replacement"]["componentGraph"]
                     marker = {"version": identity["version"], "revision": identity["revision"],
                         "attemptId": saved["id"], "sourceInstanceId": identity["instanceId"], "requestedAt": time.time(),
@@ -244,6 +242,17 @@ async def settle_running(manager):
                             "dependencyDigest": app_updates.components.digest([row for row in graph if row["name"] != "amplifier-unified"])}}
                     with FileLock(root / ".consumer-install.lock", timeout=0, mode=0o600):
                         async with manager.service.lock:
+                            if not references_unchanged(admission["database"]):
+                                current = await _settled_thread(adoption._snapshot_existing, manager.home,
+                                    locations=installation.paths(root, repair["original"]), allow_idle_workers=True)
+                                if current != repair["snapshot"]:
+                                    raise _SettlementDeferred("Work, Stop or settings changed; the existing data was kept.")
+                            # The conditional read can yield. Repeat all small
+                            # current-owner checks before recording restart intent.
+                            processes = await retention._probe("application-processes", {"paths": query["paths"]}, timeout=15)
+                            if processes or retention.workspace_paths(manager) != workspaces:
+                                raise _SettlementDeferred("The old program is still referenced; its files were kept.")
+                            installation.settlement_unchanged(root, repair, selected, identity)
                             if (retention.maintenance_blocked(manager, owned_lock=True) or manager.blockers()
                                     or manager.running_identity != identity or not references_unchanged(references)
                                     or not references_unchanged(admission)
