@@ -10,6 +10,10 @@ from amplifier_web.runtime import RuntimeManager, RuntimeStartupError
 def selection(tmp_path, monkeypatch):
     manager = RuntimeManager()
     manager.home = tmp_path
+    payload = tmp_path / 'payload'
+    payload.mkdir()
+    # The loader is mocked below; the cache still witnesses the manifest file.
+    (payload / 'bundle.json').write_text('{}', encoding='utf-8')
     runtime = SimpleNamespace(python=tmp_path / 'payload/python/bin/python3.13', profiles=['work'], sources=[])
     calls = []
     monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE', str(tmp_path / 'payload'))
