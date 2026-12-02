@@ -8,6 +8,12 @@ on:
         description: Compile only the shared online Inno shell (no installation)
         type: boolean
         default: false
+      bootstrap_version:
+        description: Optional existing public bootstrap version to reuse unchanged
+        type: string
+      bootstrap_sha256:
+        description: Exact checksum of that existing public bootstrap
+        type: string
   pull_request:
     paths:
       - .github/workflows/windows-private-shell.yml
@@ -55,14 +61,24 @@ jobs:
           python-version: '3.13'
           architecture: x64
       - name: Compile both Inno sources without running Setup
+        env:
+          BOOTSTRAP_VERSION: ${{ inputs.bootstrap_version }}
+          BOOTSTRAP_SHA256: ${{ inputs.bootstrap_sha256 }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
           if (-not (Test-Path -LiteralPath $compiler)) { throw 'The hosted runner has no Inno Setup compiler.' }
-          python -I -S -B tests/fixtures/consumer_inno_compile.py --compiler "$compiler" --receipt "$env:RUNNER_TEMP/online-bootstrap.json" --output "$env:RUNNER_TEMP/online-bootstrap"
+          $original = @()
+          if ($env:BOOTSTRAP_VERSION -or $env:BOOTSTRAP_SHA256) {
+            if ($env:BOOTSTRAP_VERSION -notmatch '^\d+\.\d+\.\d+$' -or $env:BOOTSTRAP_SHA256 -notmatch '^[a-f0-9]{64}$') { throw 'Select the public bootstrap version and exact checksum together.' }
+            $archive = Join-Path $env:RUNNER_TEMP 'amplifier-unified-bootstrap.pyz'
+            Invoke-WebRequest -Uri "https://github.com/microsoft/amplifier-unified/releases/download/v$env:BOOTSTRAP_VERSION/amplifier-unified-bootstrap.pyz" -OutFile $archive
+            $original = @('--bootstrap', $archive, '--bootstrap-sha256', $env:BOOTSTRAP_SHA256)
+          }
+          python -I -S -B tests/fixtures/consumer_inno_compile.py --compiler "$compiler" --receipt "$env:RUNNER_TEMP/online-bootstrap.json" --output "$env:RUNNER_TEMP/online-bootstrap" @original
           if ($LASTEXITCODE -ne 0) { throw 'Online Setup source did not compile; inspect the original compiler output.' }
-      - name: Retain the original x64 installer, shared bootstrap and compilation result
+      - name: Retain both original installers, shared bootstrap and compilation result
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

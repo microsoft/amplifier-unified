@@ -94,21 +94,22 @@ def inno_fixture():
     return module
 
 
-@pytest.mark.parametrize('changed', [None, 'arm', 'source', 'bootstrap-bytes', 'installer-bytes', 'existing'])
-def test_inno_retention_preserves_original_bytes_and_typed_receipts(tmp_path, changed):
+@pytest.mark.parametrize('target', ['windows-x86_64', 'windows-aarch64'])
+@pytest.mark.parametrize('changed', [None, 'target', 'source', 'bootstrap-bytes', 'installer-bytes', 'existing'])
+def test_inno_retention_preserves_original_bytes_and_typed_receipts(tmp_path, target, changed):
     fixture = inno_fixture()
     archive = tmp_path / 'amplifier-unified-bootstrap.pyz'
     bootstrap = shared.build(archive, version='1.2.3', source='a' * 40)
-    executable = tmp_path / 'AmplifierSetup-1.2.3-windows-x86_64.exe'
+    executable = tmp_path / f'AmplifierSetup-1.2.3-{target}.exe'
     executable.write_bytes(b'MZ original compiled fixture')
-    compiled = {'schemaVersion': 1, 'kind': 'windows-inno-online-bootstrap', 'target': 'windows-x86_64',
+    compiled = {'schemaVersion': 1, 'kind': 'windows-inno-online-bootstrap', 'target': target,
                 'version': bootstrap['version'], 'source': bootstrap['source'], 'compiled': True,
                 'signed': False, 'nativeInstallQualified': False, 'file': str(executable),
                 'sha256': shared.digest(executable), 'bootstrapSha256': bootstrap['sha256'],
-                'pythonArchiveSha256': shared.python_asset('windows-x86_64')['sha256']}
+                'pythonArchiveSha256': shared.python_asset(target)['sha256']}
     output = tmp_path / 'retained'
-    if changed == 'arm':
-        compiled['target'] = 'windows-aarch64'
+    if changed == 'target':
+        compiled['target'] = 'windows-aarch64' if target == 'windows-x86_64' else 'windows-x86_64'
     elif changed == 'source':
         compiled['source'] = 'b' * 40
     elif changed == 'bootstrap-bytes':
@@ -127,9 +128,9 @@ def test_inno_retention_preserves_original_bytes_and_typed_receipts(tmp_path, ch
         return
     result = fixture.retain_originals(output, archive, bootstrap, compiled)
     assert {path.name for path in output.iterdir()} == {
-        archive.name, executable.name, 'bootstrap-receipt.json', 'windows-x86_64-receipt.json'}
+        archive.name, executable.name, 'bootstrap-receipt.json', target + '-receipt.json'}
     assert json.loads((output / 'bootstrap-receipt.json').read_bytes()) == bootstrap
-    assert json.loads((output / 'windows-x86_64-receipt.json').read_bytes()) == compiled
+    assert json.loads((output / (target + '-receipt.json')).read_bytes()) == compiled
     assert [(row['file'], row['sha256']) for row in result] == [
         (archive.name, bootstrap['sha256']), (executable.name, compiled['sha256'])]
     for path in (archive, executable):
@@ -169,6 +170,53 @@ def test_inno_job_keeps_x64_original_when_later_arm_compilation_fails(tmp_path, 
     workflow = (shared.ROOT / '.github/workflows/windows-private-shell.yml').read_text()
     assert '--output "$env:RUNNER_TEMP/online-bootstrap"' in workflow
     assert '${{ runner.temp }}/online-bootstrap/' in workflow
+
+
+@pytest.mark.parametrize('changed_input', [False, True])
+def test_inno_reuses_public_bootstrap_and_keeps_both_originals(tmp_path, monkeypatch, changed_input):
+    fixture = inno_fixture()
+    monkeypatch.setattr(fixture, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
+    monkeypatch.setenv('RUNNER_ENVIRONMENT', 'github-hosted')
+    monkeypatch.setattr(fixture.subprocess, 'check_output', lambda *args, **kwargs: 'b' * 40)
+    compiler = tmp_path / 'iscc.exe'; compiler.write_bytes(b'MZ compiler fixture')
+    archive = tmp_path / 'amplifier-unified-bootstrap.pyz'
+    original = shared.build(archive, version='1.2.3', source='a' * 40)
+    before = archive.read_bytes()
+    commands = []
+    def command(args, **kwargs):
+        commands.append(args)
+        if args[:2] == ['git', 'diff'] and changed_input:
+            raise subprocess.CalledProcessError(1, args)
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(fixture.subprocess, 'run', command)
+    monkeypatch.setattr(fixture, 'build', lambda *args, **kwargs: pytest.fail('Do not rebuild the selected bootstrap'))
+    compiled_targets = []
+    def compile_only(**kwargs):
+        result = inno.compose(**{**kwargs, 'compiler': None})
+        target = kwargs['target']; compiled_targets.append(target)
+        executable = Path(kwargs['output']) / f"AmplifierSetup-{result['version']}-{target}.exe"
+        executable.write_bytes(b'MZ original ' + target.encode())
+        return {**result, 'compiled': True, 'file': str(executable), 'sha256': shared.digest(executable)}
+    monkeypatch.setattr(fixture, 'compose', compile_only)
+    receipt, output = tmp_path / 'result.json', tmp_path / 'retained'
+    if changed_input:
+        with pytest.raises(subprocess.CalledProcessError):
+            fixture.run(compiler, receipt, output, bootstrap=archive, bootstrap_sha256=original['sha256'])
+        assert not compiled_targets and not output.exists()
+    else:
+        result = fixture.run(compiler, receipt, output, bootstrap=archive, bootstrap_sha256=original['sha256'])
+        assert result['ok'] and result['reusedBootstrap']
+        assert result['source'] == 'a' * 40 and result['fixtureSource'] == 'b' * 40
+        assert result['version'] == '1.2.3' and result['nativeInstallQualified'] is False
+        assert compiled_targets == ['windows-x86_64', 'windows-aarch64']
+        assert {row['file'] for row in result['retained']} == {
+            archive.name, 'AmplifierSetup-1.2.3-windows-x86_64.exe', 'AmplifierSetup-1.2.3-windows-aarch64.exe'}
+        assert (output / archive.name).read_bytes() == before
+        assert {p.name for p in output.glob('*-receipt.json')} == {
+            'bootstrap-receipt.json', 'windows-x86_64-receipt.json', 'windows-aarch64-receipt.json'}
+    assert archive.read_bytes() == before
+    assert any(args[:4] == ['git', 'diff', '--exit-code', 'a' * 40] for args in commands)
 
 
 @pytest.mark.skipif(shutil.which('dpkg-deb') is None, reason='Native Debian package inspection needs dpkg-deb')

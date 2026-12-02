@@ -33,6 +33,13 @@ Both select the shared 0.141.4 bootstrap and an exact expected public app.
 The x64 case reuses its original compiled EXE. ARM composes only its small shell.
 No native runtime is rebuilt by this test.
 
+For the shell alone, the existing `windows-private-shell.yml` manual
+`online_bootstrap` job retains both original EXEs. Optional `bootstrap_version`
+and `bootstrap_sha256` inputs reuse that exact public bootstrap; the composer,
+template, Python notices/lock and branding must still match its recorded source.
+The result names that source separately from the fixture revision. This job
+creates no account, runs no installer and receives no API credential.
+
 The case runs fresh install, native service/trust/browser-open entry and one
 real API reply, then the same EXE's repair and a reply in the retained chat.
 It compares identity, settings, TLS, history, Cancel/Stop and held input across
