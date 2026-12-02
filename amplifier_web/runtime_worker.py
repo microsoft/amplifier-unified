@@ -656,7 +656,11 @@ class Worker:
             event['observedAt'] = time.time()
         root_generation = event_session_id == root_session_id and event_root_id == root_session_id
         if root_generation and event.get('type') == 'session.ready':
-            event['executionSuspensionSupported'] = bool(self.suspension and self.suspension.status()['supported'])
+            suspension = self.suspension.status() if self.suspension else None
+            event['executionSuspensionSupported'] = bool(suspension and suspension['supported'])
+            if (self.telemetry and suspension and suspension['state'] == 'paused'
+                    and suspension.get('epoch') == self.runtime.pause_epoch):
+                self.telemetry.restore_suspended(self.runtime)
         if root_generation and event.get('type') in {
                 'session.pause_requested', 'session.suspended', 'session.resuming', 'session.execution_resumed'}:
             event['generation_id'] = (self.runtime.generation or {}).get('id')

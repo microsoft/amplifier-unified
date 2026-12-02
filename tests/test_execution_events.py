@@ -7,6 +7,56 @@ from amplifier_web.runtime import normalize_event
 
 
 class ExecutionTests(unittest.IsolatedAsyncioTestCase):
+    def test_native_resume_attribution_excludes_queued_and_anchored_steering(self):
+        emitted = []
+        events = ExecutionEvents('root', emitted.append)
+        command = lambda identity, target=None: SimpleNamespace(
+            id=identity, source='user', target_generation_id=target)
+        runtime = SimpleNamespace(session_id='root', pause_ready=True, pause_epoch='pause', suspended={},
+            generation={'id': 'original-generation', 'initial_input_id': 'original',
+                        'input_ids': ['original', 'delivered', 'anchored']},
+            accepted={key: command(key, 'original-generation' if key == 'anchored' else None)
+                      for key in ('original', 'delivered', 'anchored', 'queued')})
+        original = ExecutionEvents('root', lambda event: None)
+        original.lifecycle({'type': 'generation.started', 'generation_id': 'original-generation',
+                            'initial_input_id': 'original'})
+        original.lifecycle({'type': 'input.delivered', 'input_id': 'original',
+                            'source': 'user', 'delivery': 'new_turn'})
+        original.lifecycle({'type': 'input.delivered', 'input_id': 'delivered',
+                            'source': 'user', 'delivery': 'request_boundary'})
+        original.lifecycle({'type': 'input.delivered', 'input_id': 'anchored',
+                            'source': 'user', 'delivery': 'request_boundary',
+                            'target_generation_id': 'original-generation'})
+        events.lifecycle({'type': 'child.updated', 'sessionId': 'existing-child',
+                          'callId': 'existing-delegate', 'status': 'running'})
+        events.admission_inputs['existing-child'] = 'earlier-child-input'
+        emitted.clear()
+        events.restore_suspended(runtime)
+        self.assertEqual(events.turn_id, 'original')
+        self.assertEqual(events.generation_id, 'original-generation')
+        self.assertEqual(events.admission_input('root'), 'delivered')
+        self.assertEqual((events.turn_id, events.generation_id, events.admission_input('root')),
+                         (original.turn_id, original.generation_id, original.admission_input('root')))
+        self.assertEqual(events.admission_input('existing-child'), 'earlier-child-input')
+        self.assertEqual(emitted, [])
+        events.lifecycle({'type': 'child.updated', 'sessionId': 'new-child',
+                          'callId': 'new-delegate', 'status': 'running'})
+        self.assertEqual(events.children['new-child']['turnId'], 'original')
+        self.assertEqual(events.admission_input('new-child'), 'delivered')
+        self.assertEqual(runtime.generation['input_ids'], ['original', 'delivered', 'anchored'])
+
+    def test_between_turn_resume_creates_no_parent_binding(self):
+        events = ExecutionEvents('root', lambda event: self.fail('Restoration must emit no lifecycle events'))
+        runtime = SimpleNamespace(session_id='root', pause_ready=True, pause_epoch='pause',
+                                  suspended={}, generation=None, accepted={})
+        events.restore_suspended(runtime)
+        self.assertIsNone(events.turn_id)
+        self.assertIsNone(events.generation_id)
+        self.assertIsNone(events.admission_input('root'))
+        runtime.session_id = 'another-root'
+        with self.assertRaises(ValueError, msg='A different owner cannot supply attribution'):
+            events.restore_suspended(runtime)
+
     async def test_receipt_carries_only_normalized_outcomes_with_capture_off(self):
         from amplifier_web import execution
         from amplifier_web.browser_detail import compact

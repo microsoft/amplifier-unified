@@ -70,7 +70,7 @@ BINDING = {'kind': 'generation', 'generation': 'a' * 32, 'sourceGeneration': 'b'
            'receipts': {'runtime.lock': 'c' * 64}}
 
 
-async def mount(home, provider, effect, *, authority=None, binding=BINDING):
+async def mount(home, provider, effect, *, authority=None, binding=BINDING, events=None):
     authority = authority or Authority()
     runtime = Runtime(session_id='original-native-session')
     session = AmplifierSession({'session': {
@@ -89,6 +89,11 @@ async def mount(home, provider, effect, *, authority=None, binding=BINDING):
     from amplifier_web.runtime_worker import Worker
     worker = Worker()
     worker.session, worker.runtime, worker.shared_handle = session, runtime, authority
+    if events is not None:
+        worker.telemetry = events
+        worker.start_config = {'interruptionRevision': authority.stopped}
+        runtime.observer = worker.observe
+        await coordinator.mount('providers', events.instrument_provider(runtime.session_id, provider), name='fixture')
 
     async def checkpoint(status):
         authority.check()
@@ -98,6 +103,8 @@ async def mount(home, provider, effect, *, authority=None, binding=BINDING):
     owner = saved.Suspension(home, session, runtime, binding=binding,
         interruption_revision=lambda: authority.stopped, check_writer=authority.check,
         checkpoint=checkpoint, quiescent=worker.idle).install()
+    if events is not None:
+        worker.suspension = owner
     task = asyncio.create_task(session.execute(''))
     await runtime.wait_for(lambda e: e['type'] == 'session.ready', 3)
     return SimpleNamespace(session=session, runtime=runtime, owner=owner, task=task,
@@ -205,9 +212,9 @@ def test_absent_pause_needs_existing_stopped_writer_boundary(tmp_path, pending):
             held.release()
 
 
-async def pause(home, provider, effect, *, planned=False):
+async def pause(home, provider, effect, *, planned=False, command=None):
     state = await mount(home, provider, effect)
-    await state.runtime.submit(Input('user', 'original request', id='original-input'))
+    await state.runtime.submit(command or Input('user', 'original request', id='original-input'))
     await provider.request()
     await state.owner.request('maintenance', resume_after_handoff=planned)
     await provider.reply(calls=[ToolCall(id='original-call', name='effect',
@@ -215,6 +222,78 @@ async def pause(home, provider, effect, *, planned=False):
     await state.runtime.wait_for(lambda e: e['type'] == 'session.suspended', 3)
     assert state.owner.record['state'] == 'paused'
     return state
+
+
+@pytest.mark.parametrize('source', ['user', 'fixture-observation'])
+async def test_remounted_native_turn_keeps_its_provider_admission_binding(tmp_path, monkeypatch, source):
+    from amplifier_web import capacity_wait, runtime_worker
+    from amplifier_web.capacity import CapacityController
+    from amplifier_web.collaboration import BINDING as CALL_BINDING, PRINCIPAL
+    from amplifier_web.execution_events import ExecutionEvents
+
+    provider, effect = Provider(), Effect()
+    command = Input('user' if source == 'user' else 'service', 'original request',
+                    id='original-input', source=source)
+    original = await pause(tmp_path, provider, effect, planned=True, command=command)
+    generation = original.runtime.generation['id']
+    identity = original.runtime.session_id
+    try:
+        await original.runtime.release_paused('maintenance')
+        await asyncio.wait_for(original.task, 3)
+    finally:
+        await close(original)
+
+    current = {'id': identity, 'status': 'working', 'interruptionRevision': 0,
+               'collaborationGeneration': {'id': generation, 'inputIds': ['original-input'], 'terminal': False}}
+    assignment = {'id': 'original-assignment', 'status': 'active'}
+    service = SimpleNamespace(lock=asyncio.Lock(), _session=lambda *args, **kwargs: current,
+        assignments=SimpleNamespace(current=lambda row: assignment), closed=False,
+        runtime=SimpleNamespace(workers={identity: {'process': SimpleNamespace(returncode=None)}}),
+        coordination=SimpleNamespace(signal=SimpleNamespace(event=asyncio.Event()), notify=lambda: None))
+
+    async def checked_admission(service, sid, args, *, guard=None, **kwargs):
+        reason = guard(current) if guard else None
+        return {'allowed': not reason, 'state': 'cancelled' if reason else 'active',
+                'reasons': [reason] if reason else [], 'budgetRevision': 0}
+
+    monkeypatch.setattr(capacity_wait, 'admission', checked_admission)
+    monkeypatch.setattr(runtime_worker, 'publish', lambda event: None)
+    observed, admitted = [], asyncio.Event()
+
+    async def admit_call(row):
+        token = CALL_BINDING.set({'_generationId': generation})
+        principal = PRINCIPAL.set(identity)
+        try:
+            result = await capacity_wait.admit(service, identity, {'call': row, 'waitForCapacity': True})
+            observed.append((row, result))
+            admitted.set()
+            return result
+        finally:
+            PRINCIPAL.reset(principal)
+            CALL_BINDING.reset(token)
+
+    controller = CapacityController(SimpleNamespace(persist=lambda **kwargs: None))
+    controller.admit = admit_call
+    events = ExecutionEvents(identity, lambda event: None)
+    events.admission_guard = controller.guard
+    restored = await mount(tmp_path, provider, effect, events=events)
+    try:
+        assert provider.requests.empty() and not observed
+        await restored.runtime.resume_paused('maintenance')
+        await asyncio.wait_for(admitted.wait(), 3)
+        row, result = observed[0]
+        assert result['allowed'] is True
+        assert row['turnId'] == ('original-input' if source == 'user' else None)
+        assert row['admissionInputId'] == 'original-input'
+        assert row['generationId'] == generation
+        await provider.request()
+        await provider.reply('finished')
+        await restored.runtime.wait_for(lambda event: event['type'] == 'generation.finished', 3)
+        assert len(effect.calls) == 1
+        assert not any(event['type'] in {'generation.started', 'input.delivered'}
+                       for event in restored.runtime.events)
+    finally:
+        await close(restored)
 
 
 async def test_real_checkpoint_release_remount_resumes_once_without_new_input(tmp_path):
