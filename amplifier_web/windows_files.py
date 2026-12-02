@@ -541,6 +541,21 @@ class PinnedDirectory:
             self._api.close(handle)
 
     @contextmanager
+    def open_payload(self, name: str):
+        """Stream a private program file without weakening metadata read limits."""
+        import msvcrt
+        from .windows_read_files import open_file
+        _component(name)
+        self._check()
+        with open_file(self.path / name) as stream:
+            handle = msvcrt.get_osfhandle(stream.fileno())
+            self._api.validate_acl(handle, private=True)
+            self._check()
+            yield stream
+            self._api.validate_acl(handle, private=True)
+            self._check()
+
+    @contextmanager
     def removal_private(self, name: str, expected_sha256: str):
         """Pin verified bytes, denying writes/replacement until exact deletion.
 
@@ -585,6 +600,42 @@ class PinnedDirectory:
             raise ValueError("private-file publication requires at most 1 MiB of bytes")
         if type(replace) is not bool:
             raise ValueError("replace must be a boolean")
+        self._publish(name, lambda handle: self._api.write(handle, content), replace=replace)
+
+    def publish_payload(self, name: str, source, *, size: int, sha256: str) -> None:
+        """Publish one inventoried program file through the same private transaction.
+
+        The caller supplies a validated binary stream and its exact inventory.
+        Metadata APIs keep their 1 MiB limit; program bytes are read in chunks,
+        and neither an incomplete file nor a digest mismatch can be published.
+        """
+        import hashlib
+        _component(name)
+        if (type(size) is not int or not 0 <= size <= 1024 ** 3
+                or not isinstance(sha256, str) or not re.fullmatch("[a-f0-9]{64}", sha256)):
+            raise ValueError("Program publication requires a bounded size and exact SHA-256.")
+
+        def write(handle):
+            total, digest = 0, hashlib.sha256()
+            while True:
+                requested = min(65536, size - total + 1)
+                chunk = source.read(requested)
+                if not isinstance(chunk, bytes) or len(chunk) > requested:
+                    raise ValueError("Program source returned invalid binary data.")
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > size:
+                    raise ValueError("Program source exceeds its selected size.")
+                digest.update(chunk)
+                self._api.write(handle, chunk)
+            if total != size or digest.hexdigest() != sha256:
+                raise ValueError("Program source differs from its selected inventory.")
+
+        self._publish(name, write, replace=False)
+
+    def _publish(self, name, write, *, replace):
+        """One ACL, identity, flush, publication and cleanup owner for both callers."""
         self._check()
         existing = None
         published = False
@@ -604,7 +655,7 @@ class PinnedDirectory:
                 if identity[0] != self._pins[-1][2][0]:
                     raise PermissionError("Windows temporary file crosses volumes")
                 self._api.validate_acl(handle, private=True)
-                self._api.write(handle, content)
+                write(handle)
                 self._api.flush(handle)  # mandatory; failure must not publish
                 # Close WRITE access before publication. Otherwise a racing
                 # read/no-replace creator (which denies WRITE sharing) could

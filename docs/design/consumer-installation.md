@@ -157,6 +157,18 @@ that final step failed, `consumer_online_windows --continue-finish --request`
 can finish the exact saved request after verifying its completed payload, unchanged
 entries and stopped service. It never repeats replacement or starts the app.
 
+Native Windows program files use streamed private publication and verification
+against the selected inventory's exact sizes and digests. Small private settings
+and manifests retain their separate 1 MiB bound. If replacement completed but the
+native app copy did not, explicit Repair can complete only an exact matching
+subset of that saved native selection after the current payload, stopped task,
+process and maintenance guards pass. Existing matching files stay in place;
+unknown or changed entries refuse recovery. The same Repair then installs its
+newly selected application through ordinary maintenance before reporting success,
+so an older app's broken native reader is not left as the repaired result. The
+installation stays stopped, and the original request and failure remain retained.
+This does not expand the completed-record requirement of `--continue-finish`.
+
 For an interrupted Windows online preparation, discovery may offer explicit
 Repair without claiming the earlier outcome. The existing setup/refresh locks,
 current qualified payload and exact task must pass. A running host must confirm

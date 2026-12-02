@@ -18,6 +18,7 @@ FOLDER = 'bin/desktop'
 MANIFEST = 'client-manifest.json'
 MAX_BYTES = 1024 * 1024 * 1024
 MAX_FILES = 4096
+MAX_MANIFEST_BYTES = 1024 * 1024
 
 
 def _version(value):
@@ -35,6 +36,8 @@ def _version(value):
 
 
 def inventory(raw, target):
+    if not isinstance(raw, bytes) or len(raw) > MAX_MANIFEST_BYTES:
+        raise ValueError('The native package inventory is too large.')
     value = json.loads(raw, object_pairs_hook=_object)
     if (not isinstance(value, dict) or set(value) != {'schema_version', 'product', 'version', 'source', 'targets', 'entrypoint', 'files'}
             or value['schema_version'] != 1 or value['product'] != 'amplifier-client-windows'
@@ -64,9 +67,27 @@ def selection(raw, value):
             'manifestSha256': hashlib.sha256(raw).hexdigest(), 'entrypoint': value['entrypoint']}
 
 
-def _digest(path):
-    with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+def _open_file(path):
+    if os.name == 'nt':
+        from .windows_read_files import open_file
+        return open_file(path)
+    return Path(path).open('rb')  # The packaging owner also validates sources on POSIX.
+
+
+def _matches(path, row, *, owner=None):
+    if _regular(path).st_size != row['size']:
+        return False
+    total, digest = 0, hashlib.sha256()
+    with (owner.open_payload(path.name) if owner is not None else _open_file(path)) as stream:
+        while True:
+            chunk = stream.read(min(65536, row['size'] - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > row['size']:
+                return False
+            digest.update(chunk)
+    return total == row['size'] and digest.hexdigest() == row['sha256']
 
 
 def source_info(path, checksum, target):
@@ -74,9 +95,12 @@ def source_info(path, checksum, target):
     if path.is_symlink() or not path.is_dir() or not re.fullmatch('[a-f0-9]{64}', checksum):
         raise ValueError('The native app package is invalid.')
     manifest = path / MANIFEST
-    if _regular(manifest).st_size > 2 * 1024 * 1024 or _digest(manifest) != checksum:
+    if _regular(manifest).st_size > MAX_MANIFEST_BYTES:
         raise ValueError('The native package differs from Setup’s selection.')
-    raw = manifest.read_bytes()
+    with _open_file(manifest) as stream:
+        raw = stream.read(MAX_MANIFEST_BYTES + 1)
+    if len(raw) > MAX_MANIFEST_BYTES or hashlib.sha256(raw).hexdigest() != checksum:
+        raise ValueError('The native package differs from Setup’s selection.')
     value = inventory(raw, target)
     wanted = {row['path']: row for row in value['files']}
     seen = set()
@@ -89,10 +113,10 @@ def source_info(path, checksum, target):
             if relative == MANIFEST:
                 continue
             row = wanted.get(relative)
-            if row is None or _regular(member).st_size != row['size'] or _digest(member) != row['sha256']:
+            if row is None or not _matches(member, row):
                 raise ValueError('A native package file differs from its inventory.')
             seen.add(relative)
-    if seen != wanted.keys() or _digest(manifest) != checksum:
+    if seen != wanted.keys() or not _matches(manifest, {'size': len(raw), 'sha256': checksum}):
         raise ValueError('The native package is incomplete or changed.')
     return selection(raw, value), raw, value
 
@@ -123,51 +147,70 @@ def verified(root, selected, *, contents=True):
     from .windows_files import directory
     root = Path(root)
     with directory(root / FOLDER, owned_root=root) as owner:
-        raw = owner.read_private(MANIFEST, limit=2 * 1024 * 1024)
+        raw = owner.read_private(MANIFEST, limit=MAX_MANIFEST_BYTES)
         value = inventory(raw, selected['target'])
         if selection(raw, value) != selected:
             raise ValueError('The installed native app no longer matches Setup’s record.')
-    wanted = {row['path'] for row in value['files']}
-    seen = set()
-    for folder, directories, names in os.walk(root / FOLDER, followlinks=False):
-        with directory(folder, owned_root=root):
-            for name in directories:
-                with directory(Path(folder) / name, owned_root=root):
-                    pass
-            for name in names:
-                path = Path(folder) / name
-                relative = path.relative_to(root / FOLDER).as_posix()
-                if relative == MANIFEST:
-                    continue
-                if relative not in wanted:
-                    raise ValueError('The native app folder contains an unrecognized file. Its files were kept.')
-                seen.add(relative)
-    if contents:
-        if seen != wanted:
-            raise ValueError('Run Amplifier Setup to restore its missing app files.')
-        for row in value['files']:
-            path = root / FOLDER / row['path']
-            with directory(path.parent, owned_root=root) as owner:
-                raw_file = owner.read_private(path.name, limit=row['size'] + 1)
-            if len(raw_file) != row['size'] or hashlib.sha256(raw_file).hexdigest() != row['sha256']:
-                raise ValueError('Run Amplifier Setup to restore its changed app files.')
+    _verify_members(root, raw, value, complete=contents, contents=contents)
     return value
 
 
-def prepare(root, request):
+def _verify_members(root, raw, value, *, complete, contents):
+    """A pending finish may own only an exact subset of this saved inventory."""
+    from .windows_files import directory
+    root = Path(root)
+    wanted = {row['path']: row for row in value['files']}
+    parents = {parent.as_posix() for name in wanted for parent in Path(name).parents
+               if parent != Path('.')}
+    seen = set()
+    def refused(error):
+        raise error  # An unreadable subtree is not proof of an empty subset.
+    with directory(root / FOLDER, owned_root=root):
+        for folder, directories, names in os.walk(root / FOLDER, followlinks=False, onerror=refused):
+            with directory(folder, owned_root=root) as owner:
+                for name in directories:
+                    child = Path(folder) / name
+                    if child.relative_to(root / FOLDER).as_posix() not in parents:
+                        raise ValueError('The native app folder contains an unrecognized directory. Its files were kept.')
+                    with directory(child, owned_root=root):
+                        pass
+                for name in names:
+                    path = Path(folder) / name
+                    relative = path.relative_to(root / FOLDER).as_posix()
+                    if relative == MANIFEST:
+                        if not _matches(path, {'size': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}, owner=owner):
+                            raise ValueError('The pending native manifest changed. Its files were kept.')
+                        continue
+                    if relative not in wanted:
+                        raise ValueError('The native app folder contains an unrecognized file. Its files were kept.')
+                    seen.add(relative)
+                    if contents and not _matches(path, wanted[relative], owner=owner):
+                        raise ValueError('Run Amplifier Setup to restore its changed app files.')
+    if complete and seen != wanted.keys():
+        raise ValueError('Run Amplifier Setup to restore its missing app files.')
+
+
+def prepare(root, request, *, pending=None):
     """Selection and live-process refusal happen before Setup starts an effect."""
     from .application_retention import process_references
     earlier = installed(root) if Path(root).exists() else None
     incoming = request.get('windowsDesktop')
     if incoming is None:
+        if pending is not None:
+            raise ValueError('The pending native app requires its exact source package.')
         return earlier
     if Path(incoming['directory']).resolve().is_relative_to(Path(root).resolve()):
         raise ValueError('Keep the selected native app outside the installation being repaired.')
-    selected, _, _ = source_info(incoming['directory'], incoming['sha256'], request['target'])
-    if earlier is not None:
+    selected, raw, value = source_info(incoming['directory'], incoming['sha256'], request['target'])
+    if pending is not None and pending != selected:
+        raise ValueError('The pending native app differs from the saved setup selection.')
+    if earlier is not None and _version(selected['version']) < _version(earlier['version']):
+        raise ValueError('The installed native app is newer. Use its current installer.')
+    if pending is not None:
+        if os.path.lexists(Path(root) / FOLDER):
+            _verify_members(root, raw, value, complete=False, contents=True)
+    elif earlier is not None:
         verified(root, earlier, contents=False)
-        if _version(selected['version']) < _version(earlier['version']):
-            raise ValueError('The installed native app is newer. Use its current installer.')
     elif os.path.lexists(Path(root) / FOLDER):
         raise ValueError('The native app folder has no setup ownership record. Its files were kept.')
     if earlier == selected:
@@ -181,7 +224,7 @@ def prepare(root, request):
     return selected
 
 
-def install(root, request):
+def install(root, request, *, pending=None):
     """Part of the existing saved finish operation, never an untracked copy."""
     from .windows_files import directory
     from .windows_removal import folder
@@ -189,7 +232,7 @@ def install(root, request):
     if incoming is None:
         return
     actual, raw, value = source_info(incoming['directory'], incoming['sha256'], request['target'])
-    if actual != selected or prepare(root, request) != selected:
+    if actual != selected or prepare(root, request, pending=pending) != selected:
         raise ValueError('The native app selection changed before installation.')
     if installed(root) == selected:
         try:
@@ -197,7 +240,7 @@ def install(root, request):
             return
         except (OSError, ValueError):
             pass
-    if os.path.lexists(Path(root) / FOLDER):
+    if pending is None and os.path.lexists(Path(root) / FOLDER):
         with folder(Path(root) / "bin") as owned:
             result = owned.remove(["desktop"])
             if result['leftCount'] or "desktop" in owned.names():
@@ -205,13 +248,19 @@ def install(root, request):
     with directory(Path(root) / FOLDER, owned_root=root, create=True):
         for row in value['files']:
             output = Path(root) / FOLDER / row['path']
-            data = (Path(incoming['directory']) / row['path']).read_bytes()
-            if len(data) != row['size'] or hashlib.sha256(data).hexdigest() != row['sha256']:
-                raise ValueError('The native package changed during copying.')
             with directory(output.parent, owned_root=root, create=True) as owner:
-                owner.publish_private(output.name, data)
+                if pending is not None and os.path.lexists(output):
+                    if not _matches(output, row, owner=owner):
+                        raise ValueError('The pending native app changed. Its files were kept.')
+                    continue
+                with _open_file(Path(incoming['directory']) / row['path']) as source:
+                    owner.publish_payload(output.name, source, size=row['size'], sha256=row['sha256'])
         with directory(Path(root) / FOLDER, owned_root=root) as owner:
-            owner.publish_private(MANIFEST, raw)
+            if pending is not None and os.path.lexists(Path(root) / FOLDER / MANIFEST):
+                if owner.read_private(MANIFEST, limit=MAX_MANIFEST_BYTES) != raw:
+                    raise ValueError('The pending native manifest changed. Its files were kept.')
+            else:
+                owner.publish_private(MANIFEST, raw)
     verified(root, selected)
 
 

@@ -38,6 +38,163 @@ def complete(root, value):
     (root / windows_uninstall.COMPLETE).write_text(json.dumps(online._complete(value)))
 
 
+def add_asset(value, name, data):
+    incoming = Path(value['windowsDesktop']['directory'])
+    path = incoming / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    manifest = json.loads((incoming / desktop.MANIFEST).read_bytes())
+    manifest['files'].append({'path': name, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
+    raw = json.dumps(manifest).encode()
+    (incoming / desktop.MANIFEST).write_bytes(raw)
+    value['windowsDesktop']['sha256'] = hashlib.sha256(raw).hexdigest()
+    value['desktopSelection'] = desktop.selection(raw, manifest)
+    return incoming
+
+
+def test_large_native_asset_copies_verifies_and_launches_without_private_metadata_reads(
+        tmp_path, monkeypatch, private):
+    value = request(tmp_path)
+    raw = (b'native asset data' * 654025)[:10_464_389]
+    incoming = add_asset(value, 'Assets/accord-dark-working.zip', raw)
+    root = tmp_path / 'install'; root.mkdir()
+    read_bytes = Path.read_bytes
+    def metadata_only(path):
+        if path.suffix in {'.zip', '.dll', '.exe'}:
+            raise AssertionError('Program files must be streamed, not read as private metadata.')
+        return read_bytes(path)
+    monkeypatch.setattr(Path, 'read_bytes', metadata_only)
+    monkeypatch.setattr(application_retention, 'process_references', lambda paths: False)
+    desktop.install(root, value); complete(root, value)
+    assert desktop.verified(root, value['desktopSelection'])['files'][-1]['size'] == 10_464_389
+    launched = []
+    monkeypatch.setattr(desktop.subprocess, 'Popen', lambda command, **options: launched.append(command))
+    assert desktop.launch(root, background=True)
+    assert launched[0][0] == str(root / desktop.FOLDER / 'Amplifier.exe')
+    # Same-length corruption must be found by the installed streamed reader.
+    with (root / desktop.FOLDER / 'Assets/accord-dark-working.zip').open('r+b') as stream:
+        stream.write(b'X')
+    with pytest.raises(ValueError, match='changed app files'):
+        desktop.verified(root, value['desktopSelection'])
+    assert (incoming / 'Assets/accord-dark-working.zip').stat().st_size == 10_464_389
+
+
+@pytest.mark.parametrize('manifest_present', [False, True])
+def test_pending_native_finish_accepts_only_exact_subset_then_completes_copy(
+        tmp_path, monkeypatch, private, manifest_present):
+    from amplifier_web import windows_removal
+    value = request(tmp_path)
+    incoming = add_asset(value, 'Assets/accord-dark-working.zip', b'bounded asset')
+    root = tmp_path / 'install'; partial = root / desktop.FOLDER
+    (partial / 'Assets').mkdir(parents=True)
+    (partial / 'Amplifier.exe').write_bytes((incoming / 'Amplifier.exe').read_bytes())
+    if manifest_present:
+        (partial / desktop.MANIFEST).write_bytes((incoming / desktop.MANIFEST).read_bytes())
+    retained = {path.name: path.stat().st_ino for path in partial.iterdir()}
+    monkeypatch.setattr(application_retention, 'process_references', lambda paths: False)
+    with pytest.raises(ValueError, match='ownership record'):
+        desktop.prepare(root, value)
+    assert desktop.prepare(root, value, pending=value['desktopSelection']) == value['desktopSelection']
+    def no_removal(*args, **kwargs):
+        raise AssertionError('Matching partial files need no deletion or replacement.')
+    monkeypatch.setattr(windows_removal, 'folder', no_removal)
+    desktop.install(root, value, pending=value['desktopSelection'])
+    assert all((partial / name).stat().st_ino == inode for name, inode in retained.items())
+    assert desktop.verified(root, value['desktopSelection'])['source'] == 'a' * 40
+
+
+@pytest.mark.parametrize('change', ['bytes', 'foreign-file', 'foreign-directory', 'manifest', 'selection', 'hardlink'])
+def test_pending_native_finish_refuses_changed_or_foreign_subset_without_removing_it(
+        tmp_path, monkeypatch, private, change):
+    from amplifier_web import windows_removal
+    value = request(tmp_path)
+    incoming = Path(value['windowsDesktop']['directory'])
+    root = tmp_path / 'install'; partial = root / desktop.FOLDER
+    partial.mkdir(parents=True)
+    (partial / 'Amplifier.exe').write_bytes((incoming / 'Amplifier.exe').read_bytes())
+    pending = dict(value['desktopSelection'])
+    if change == 'bytes':
+        (partial / 'Amplifier.exe').write_bytes(b'changed')
+    elif change == 'foreign-file':
+        (partial / 'personal.txt').write_bytes(b'keep')
+    elif change == 'foreign-directory':
+        (partial / 'personal').mkdir()
+    elif change == 'manifest':
+        (partial / desktop.MANIFEST).write_bytes(b'changed manifest')
+    elif change == 'selection':
+        pending['source'] = 'f' * 40
+    elif change == 'hardlink':
+        (partial / 'Amplifier.exe').unlink()
+        (partial / 'Amplifier.exe').hardlink_to(incoming / 'Amplifier.exe')
+    before = {p.relative_to(root): p.read_bytes() if p.is_file() else None for p in root.rglob('*')}
+    def no_removal(*args, **kwargs):
+        raise AssertionError('Unverified partial files must not reach removal.')
+    monkeypatch.setattr(windows_removal, 'folder', no_removal)
+    with pytest.raises(ValueError):
+        desktop.install(root, value, pending=pending)
+    assert {p.relative_to(root): p.read_bytes() if p.is_file() else None for p in root.rglob('*')} == before
+
+
+def test_pending_native_finish_preserves_version_and_live_process_refusals(tmp_path, monkeypatch, private):
+    value = request(tmp_path, '1.2.3')
+    root = tmp_path / 'install'; root.mkdir()
+    previous = {**value, 'desktopSelection': {**value['desktopSelection'], 'version': '1.2.4'}}
+    complete(root, previous)
+    with pytest.raises(ValueError, match='installed native app is newer'):
+        desktop.prepare(root, value, pending=value['desktopSelection'])
+    complete(root, value)
+    monkeypatch.setattr(application_retention, 'process_references', lambda paths: True)
+    with pytest.raises(ValueError, match='Quit Amplifier'):
+        desktop.prepare(root, value, pending=value['desktopSelection'])
+    monkeypatch.setattr(application_retention, 'process_references', lambda paths: False)
+    # A matching saved finish can resume even before its desktop folder exists.
+    assert desktop.prepare(root, value, pending=value['desktopSelection']) == value['desktopSelection']
+
+
+def test_pending_file_changed_after_preparation_is_kept_without_replacement(tmp_path, monkeypatch, private):
+    value = request(tmp_path)
+    root = tmp_path / 'install'; partial = root / desktop.FOLDER
+    partial.mkdir(parents=True)
+    target = partial / 'Amplifier.exe'
+    target.write_bytes((Path(value['windowsDesktop']['directory']) / target.name).read_bytes())
+    monkeypatch.setattr(application_retention, 'process_references', lambda paths: False)
+    prepare = desktop.prepare
+    def changed(root, request, *, pending):
+        selected = prepare(root, request, pending=pending)
+        target.write_bytes(b'changed after validation')
+        return selected
+    monkeypatch.setattr(desktop, 'prepare', changed)
+    with pytest.raises(ValueError, match='pending native app changed'):
+        desktop.install(root, value, pending=value['desktopSelection'])
+    assert target.read_bytes() == b'changed after validation'
+    assert not (partial / desktop.MANIFEST).exists()
+
+
+def test_pending_native_finish_refuses_unreadable_subtree(tmp_path, monkeypatch, private):
+    value = request(tmp_path)
+    root = tmp_path / 'install'; (root / desktop.FOLDER).mkdir(parents=True)
+    def unreadable(path, *, followlinks, onerror):
+        onerror(PermissionError('unreadable subtree'))
+        yield  # Model os.walk's deferred traversal.
+    monkeypatch.setattr(desktop.os, 'walk', unreadable)
+    raw = (Path(value['windowsDesktop']['directory']) / desktop.MANIFEST).read_bytes()
+    with pytest.raises(PermissionError, match='unreadable subtree'):
+        desktop._verify_members(root, raw, json.loads(raw), complete=False, contents=True)
+
+
+def test_native_manifest_above_private_metadata_bound_refuses_before_installation(tmp_path):
+    value = request(tmp_path)
+    incoming = Path(value['windowsDesktop']['directory'])
+    raw = (incoming / desktop.MANIFEST).read_bytes().ljust(1024 * 1024 + 1, b' ')
+    (incoming / desktop.MANIFEST).write_bytes(raw)
+    value['windowsDesktop']['sha256'] = hashlib.sha256(raw).hexdigest()
+    with pytest.raises(ValueError, match='differs from Setup'):
+        desktop.prepare(tmp_path / 'not-created', value)
+    with pytest.raises(ValueError, match='inventory is too large'):
+        desktop.inventory(raw, value['target'])
+    assert not (tmp_path / 'not-created').exists()
+
+
 @pytest.mark.parametrize('version', ['1.2.3', '0.1.0-preview.4'])
 def test_selected_native_files_are_bound_before_copy_and_keep_client_state(tmp_path, monkeypatch, private, version):
     value = request(tmp_path, version)
