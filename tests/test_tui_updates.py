@@ -91,7 +91,7 @@ async def test_changed_extras_can_restage_through_normal_app_command(tmp_path, m
     try:
         with pytest.raises(ValueError, match='Optional features changed'):
             await manager.app()
-        release_lookup.assert_awaited_once_with()
+        release_lookup.assert_awaited_once_with(channel='recommended')
         process.assert_not_awaited()
         close.assert_not_awaited()
         assert service.state['updates']['phase'] == 'error'

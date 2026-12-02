@@ -872,12 +872,13 @@ release.
    text, and run the files that the search finds.
 
 3. **Start the affected lane on the branch when a search cannot bound the
-   change.** That is a change of `components/web-client.source.json` (browser
-   and readiness lanes), and a change of a rule that many tests assert, such as
-   updates, handoff or checkpoints (full Python lane, and the browser lane for
-   a visible text). Start the lane by hand when the pull request opens. It
-   takes 15 to 25 minutes and runs while the change is reviewed. It is the
-   manual investigation that the policy above allows, for this one change.
+   change.** A client selection must account for all changed client inputs and
+   their integrated journeys; a shared update, handoff or checkpoint rule may
+   affect several features. Use focused checks when those consumers are known,
+   and the relevant browser, readiness or Python lane when they are not.
+   Start needed manual work while the change is reviewed. Broader lanes take
+   15 to 25 minutes; they are a scoped investigation, not an automatic campaign
+   for every backend change or a new per-release gate.
 
    ```sh
    gh workflow run browser-checks.yml --ref <branch>
@@ -886,15 +887,21 @@ release.
    gh run download <run id> -p 'nightly-verdict-*'
    ```
 
-   Each `verdict.json` has `outcome` and `problems`. A problem that the lane's
-   latest nightly verdict does not have belongs to the change. Repair the test
-   or the product, or name the item with a reason, in the same pull request or
-   in the next one, before the next nightly.
+   Each `verdict.json` has `outcome` and `problems`. A problem absent from the
+   latest nightly needs investigation; that difference alone does not prove
+   the change caused it. Compare the original failure, relevant inputs and,
+   when needed, the unchanged baseline. Repair an introduced regression in
+   the change. Record independent debt with its evidence and an actionable
+   reason, never just to turn the lane green.
 
-4. **Two hosted runs before the name of a browser or readiness item goes.** A
-   pass on a development computer and one hosted pass do not show a repair:
-   `work-ux-visible-entry` passed its one hosted run, lost its name in 0.141.1,
-   and failed twice on that release.
+4. **Demonstrate the repair before removing a known failure.** Reproduce the
+   original failing condition where practical, then check the corrected path
+   in the relevant hosted environment. For intermittent failures, use repeated
+   observations or a controlled comparison that distinguishes a causal fix
+   from chance; two green runs alone are not proof. Reuse applicable evidence
+   when inputs are unchanged. `work-ux-visible-entry` passed one hosted run,
+   lost its name in 0.141.1, and failed twice on that release; its later
+   comparison reproduced the focus race and tested the explicit wait.
 
 ### Real filesystem-permission browser checks
 
@@ -1074,8 +1081,7 @@ no second run. These rules distinguish a named assertion debt from a usable
 test environment; a debt never excuses setup, teardown or unresolved cleanup.
 
 Each name has a reason. A name is a debt and not an acceptance: repair the test
-or the product, and remove the name in the same change. For a browser or
-readiness item, two hosted runs of the repair come first
+or the product, and remove the name with evidence of that repair
 ([rule 4](#find-at-the-change-what-only-the-nightly-would-find)). The file is beside the
 tests and not in a workflow because the nightly checks out a release: a release
 is compared with the names of its own revision. A revision without the file

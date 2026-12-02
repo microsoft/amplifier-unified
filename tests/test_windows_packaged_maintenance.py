@@ -87,12 +87,25 @@ def unchanged(t, before):
 
 
 @pytest.mark.parametrize("active", [False, True])
-async def test_setup_updates_baseline_keeps_old_files_and_never_starts(maintenance, active):
+async def test_setup_updates_baseline_keeps_old_files_and_never_starts(maintenance, monkeypatch, active):
     t = maintenance
     if not active:
         (t.home / "updates/application-active.json").unlink()
     before = originals(t)
+    snapshot, scans = payload.repair_snapshot, []
+    def counted(folder, **options):
+        observed = snapshot(folder, **options)
+        scans.append((Path(folder), observed))
+        return observed
+    monkeypatch.setattr(payload, "repair_snapshot", counted)
     result = await run(t)
+    # Real inventory/hash passes: one baseline and one final comparison,
+    # regardless of whether Setup also retires an active app selection.
+    manifest = json.loads(before[t.root / "host/bundle.json"])
+    assert len(scans) == 2 and scans[0] == scans[1]
+    assert scans[0][0] == t.root / "host"
+    assert scans[0][1]["files"] == len(manifest["files"])
+    assert scans[0][1]["bytes"] == sum(row["size"] for row in manifest["files"])
     assert result["ok"] and result["committed"] and result["stopPreserved"]
     assert not result["started"] and not result["running"] and not result["ready"]
     assert payload.record(t.home)["revision"] == t.new[1]
@@ -491,6 +504,84 @@ async def test_changed_admission_does_not_replace_baseline(maintenance, monkeypa
     for path in (t.root / "host/bundle.json", t.root / payload.RECEIPT, t.root / payload.QUALIFICATION):
         assert path.read_bytes() == before[path]
     assert t.service.events == []
+
+
+@pytest.mark.parametrize("retry", [False, True])
+async def test_baseline_change_during_final_stopped_observation_keeps_prior_journal(maintenance, monkeypatch, retry):
+    t = maintenance
+    options = {}
+    journal = t.home / "config/services" / refresh.JOURNAL
+    if retry:
+        t.fault["audit"] = True
+        assert (await run(t))["rolledBack"]
+        t.fault.clear()
+        options = {"retry_completed": hashlib.sha256(journal.read_bytes()).hexdigest(),
+                   "retry_evidence": t.root / ("upgrade-" + "f" * 32 + "-previous.json")}
+    previous = journal.read_bytes() if journal.exists() else None
+    before = originals(t)
+    to_thread, observations = refresh.asyncio.to_thread, []
+    async def changed_after_observation(call, *args, **kwargs):
+        result = await to_thread(call, *args, **kwargs)
+        if isinstance(getattr(call, "__self__", None), upgrade._StoppedService) and call.__name__ == "running":
+            observations.append(result)
+            if len(observations) == 2:
+                (t.root / "host/python/python.exe").write_bytes(b"changed during stopped observation")
+        return result
+    monkeypatch.setattr(refresh.asyncio, "to_thread", changed_after_observation)
+    with pytest.raises(ValueError, match="installation changed"):
+        await run(t, **options)
+    assert observations == [False, False]
+    assert (journal.read_bytes() if journal.exists() else None) == previous
+    assert refresh.unfinished(t.home) is None
+    assert (t.root / "host/python/python.exe").read_bytes() == b"changed during stopped observation"
+    unchanged(t, before)
+
+
+@pytest.mark.parametrize("changed", ["task", "running", "selection", "pointer", "receipt", "qualification",
+                                    "worker", "admission"])
+async def test_final_snapshot_rechecks_authority_before_creating_journal(maintenance, monkeypatch, changed):
+    from amplifier_web import app_worker_qualification as worker
+    t = maintenance
+    before = originals(t)
+    selection = {"generation": "c" * 32, "readiness": "prepared"}
+    state = {"worker": selection, "admitted": True}
+    monkeypatch.setattr(worker, "prepared", lambda home: state["worker"])
+    async def qualify(*args):
+        return {"status": "ready"}
+    monkeypatch.setattr(worker, "qualify", qualify)
+    def admission():
+        if not state["admitted"]:
+            raise ValueError("The online operation changed.")
+    snapshot, scans = payload.repair_snapshot, []
+    changed_path = None
+    def change_during_scan(folder, **options):
+        nonlocal changed_path
+        observed = snapshot(folder, **options)
+        scans.append(observed)
+        if len(scans) == 2:
+            if changed == "task":
+                t.task["xml"] = "another registration"
+            elif changed == "running":
+                t.task.update(instances=1, state=4)
+            elif changed == "worker":
+                state["worker"] = {**selection, "generation": "d" * 32}
+            elif changed == "admission":
+                state["admitted"] = False
+            else:
+                changed_path = {"selection": t.selection, "pointer": t.home / "updates/application-active.json",
+                                "receipt": t.root / payload.RECEIPT,
+                                "qualification": t.root / payload.QUALIFICATION}[changed]
+                # Whitespace keeps JSON meaning but changes its exact saved witness.
+                changed_path.write_bytes(changed_path.read_bytes() + b"\n")
+        return observed
+    monkeypatch.setattr(payload, "repair_snapshot", change_during_scan)
+    with pytest.raises((ValueError, refresh.Refused)):
+        await run(t, admission=admission)
+    assert len(scans) == 2
+    assert not (t.home / "config/services" / refresh.JOURNAL).exists()
+    if changed_path is not None:
+        assert changed_path.read_bytes().endswith(b"\n")
+    unchanged(t, {path: raw for path, raw in before.items() if path != changed_path})
 
 
 async def test_a_new_run_after_interruption_is_never_stopped_by_recovery(maintenance, monkeypatch):

@@ -265,7 +265,18 @@ def _helpers(root, source, manifest):
         elif not relative.startswith(('uv/', 'git/')):
             raise ValueError('The runtime contains an unknown setup tool.')
         target = root / relative
-        with directory(target.parent, owned_root=root, create=True):
+        with directory(target.parent, owned_root=root, create=True) as owned:
+            if relative == 'bin/amplifier-unified.exe':
+                with (source / entry['path']).open('rb') as incoming:
+                    raw = incoming.read(payload.MAX_LAUNCHER_BYTES + 1)
+                if (len(raw) > payload.MAX_LAUNCHER_BYTES or len(raw) != entry['size']
+                        or hashlib.sha256(raw).hexdigest() != entry['sha256']):
+                    raise ValueError('The Windows command launcher changed or exceeds its private-file limit.')
+                # Its reader requires TokenUser ownership. An elevated caller's
+                # default owner can instead be Administrators, even below a
+                # private directory. Keep creation with the private-file owner.
+                owned.publish_private(target.name, raw)
+                continue
             with (source / entry['path']).open('rb') as incoming, target.open('xb') as outgoing:
                 shutil.copyfileobj(incoming, outgoing, 1 << 20)
             with target.open('rb') as copied:
@@ -314,6 +325,7 @@ async def _child(root, python, request, phase):
 
 def _complete(request):
     return {'schema': 1, 'version': request['version'], 'revision': request['revision'], 'packaged': True,
+            **({'desktop': request['desktopSelection']} if request.get('desktopSelection') else {}),
             'releaseChannel': request['channel'], 'channelSetupOperation': request['operation']}
 
 
@@ -331,6 +343,8 @@ def _finish_entries(root, request):
     home = paths.home(root)
     with _one_at_a_time(root):
         current = _selected(root, request)
+        from . import windows_consumer_desktop as desktop
+        desktop.install(root, request)
         complete = _complete(request)
         previous = _raw(root, uninstall.COMPLETE)
         if previous is None or json.loads(previous) != complete:
@@ -353,7 +367,8 @@ async def _finish(root, request, *, fresh):
         result = await launch(root, open_browser=not request.get('noOpen'))
         observed = await payload.observe_installed(root)
         if (observed.get('ok') is not True or
-                not request.get('noOpen') and result.get('browser', {}).get('opened') is not True):
+                not request.get('noOpen') and result.get('browser', {}).get('opened') is not True
+                and result.get('native', {}).get('opened') is not True):
             return _result(root, 'waiting', 'Amplifier is installed. Finish its normal start or certificate question.',
                            home=str(paths.home(root)), installationComplete=True)
         return _result(root, 'ready', 'Amplifier is ready.', home=str(paths.home(root)), installationComplete=True)
@@ -578,6 +593,8 @@ async def run(value):
         if discover(value['destination']) != found:
             raise ValueError('The installation changed while setup was preparing. Check it again.')
         _not_older(found, delivery)
+        from . import windows_consumer_desktop as desktop
+        request['desktopSelection'] = desktop.prepare(root, request)
         if found['kind'] == 'consumer':
             from . import windows_launcher_refresh as refresh
             # Refuse known caller ancestry problems before creating STARTED or

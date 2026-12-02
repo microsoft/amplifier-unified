@@ -1,4 +1,4 @@
-"""Online entry uses native lifecycle owners; no live Windows state is touched."""
+"""Online lifecycle and temporary native launcher files; no installed app is touched."""
 from contextlib import contextmanager, nullcontext
 import hashlib
 import json
@@ -18,6 +18,7 @@ from tests.test_windows_packaged_host import payload as make_payload
 @pytest.fixture
 def private(monkeypatch):
     monkeypatch.setattr(online.payload, "target", lambda: "windows-x86_64")
+    published = []
     @contextmanager
     def directory(path, *, owned_root, create=False):
         path = Path(path)
@@ -34,6 +35,7 @@ def private(monkeypatch):
             def publish_private(self, name, value, *, replace=False):
                 with (path / name).open('wb' if replace else 'xb') as output:
                     output.write(value)
+                published.append((path, name, value, replace))
             @contextmanager
             def removal_private(self, name, checksum):
                 target = path / name
@@ -50,6 +52,7 @@ def private(monkeypatch):
     monkeypatch.setattr(windows_files, 'directory', directory)
     monkeypatch.setattr(consumer, '_one_at_a_time', lambda root: nullcontext())
     monkeypatch.setattr(service, '_read', lambda *args: ({'state': 3, 'instances': 0}, None))
+    return published
 
 
 @pytest.fixture
@@ -169,6 +172,112 @@ def test_helpers_refuse_unlisted_or_changed_tools_without_replacing_existing(tmp
     assert not (root / 'git').exists()
     with pytest.raises(FileExistsError):
         online._helpers(root, source, manifest)
+
+
+def test_helpers_publish_only_the_bounded_command_through_its_private_owner(tmp_path, private, selected):
+    source, _, manifest = selected
+    root = tmp_path / 'install'
+    online._helpers(root, source, manifest)
+    raw = (source / 'setup/windows/amplifier-unified.exe').read_bytes()
+    assert private == [(root / 'bin', 'amplifier-unified.exe', raw, False)]
+    for name in ('uv/uv.exe', 'git/cmd/git.exe'):
+        assert (root / name).read_bytes() == (source / 'setup/windows' / name).read_bytes()
+
+
+@pytest.mark.parametrize('change', ['size', 'digest', 'oversize'])
+def test_helpers_refuse_unverified_command_before_private_publication(tmp_path, private, selected, change):
+    source, _, manifest = selected
+    root = tmp_path / 'install'
+    entry = next(row for row in manifest['files'] if row['path'] == 'setup/windows/amplifier-unified.exe')
+    if change == 'size':
+        entry['size'] += 1
+    elif change == 'digest':
+        entry['sha256'] = '0' * 64
+    else:
+        raw = b'MZ' + b'x' * online.payload.MAX_LAUNCHER_BYTES
+        (source / entry['path']).write_bytes(raw)
+        entry.update(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+    with pytest.raises(ValueError, match='command launcher changed or exceeds'):
+        online._helpers(root, source, manifest)
+    assert private == []
+    assert not (root / 'bin/amplifier-unified.exe').exists()
+
+
+def test_helpers_keep_an_existing_command_without_overwrite(tmp_path, private, selected):
+    source, _, manifest = selected
+    root = tmp_path / 'install'
+    (root / 'bin').mkdir(parents=True)
+    target = root / 'bin/amplifier-unified.exe'
+    target.write_bytes(b'MZ existing command')
+    with pytest.raises(FileExistsError):
+        online._helpers(root, source, manifest)
+    assert target.read_bytes() == b'MZ existing command'
+    assert private == []
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Requires Windows TokenUser/NTFS/private DACL')
+def test_native_helpers_publish_private_command_without_changing_token_owner(tmp_path):
+    import shutil
+    import uuid
+
+    files, c = windows_files, windows_files.C
+    api = files._API()
+    def token_facts():
+        token = files.HANDLE()
+        api.ok(api.OpenProcessToken(api.GetCurrentProcess(), 8, c.byref(token)))
+        try:
+            size = files.DWORD()
+            api.GetTokenInformation(token, 4, None, 0, c.byref(size))  # Read-only TokenOwner.
+            assert 0 < size.value <= 4096
+            buffer = c.create_string_buffer(size.value)
+            api.ok(api.GetTokenInformation(token, 4, buffer, size, c.byref(size)))
+            owner = api.sid_text(c.cast(buffer, c.POINTER(files.PVOID))[0])
+            elevated = files.DWORD()
+            api.ok(api.GetTokenInformation(token, 20, c.byref(elevated), c.sizeof(elevated), c.byref(size)))
+            return owner, bool(elevated.value)
+        finally:
+            api.close(token)
+    default_owner, elevated = token_facts()
+    owner_kind = ('token-user' if default_owner == api.sid else
+                  'administrators' if default_owner == 'S-1-5-32-544' else 'other')
+    print(f'native launcher custody: elevated={elevated}, tokenDefaultOwner={owner_kind}')
+
+    # Keep the actual elevated/default-owner token: no test-only normalization.
+    # Only this unique synthetic folder is created below the ordinary profile.
+    root = files.address(Path.home() / ('.unified-launcher-test-' + uuid.uuid4().hex))
+    assert not root.exists()
+    source = tmp_path / 'source'
+    manifest = {'files': []}
+    contents = b'MZ synthetic private launcher'
+    for name in ('uv/uv.exe', 'git/cmd/git.exe', 'amplifier-unified.exe'):
+        path = source / 'setup/windows' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+        manifest['files'].append({'path': path.relative_to(source).as_posix(),
+                                 'size': len(contents), 'sha256': hashlib.sha256(contents).hexdigest()})
+    try:
+        with files.directory(root / 'bin', owned_root=root, create=True) as owned:
+            # Reproduce the old writer with inert bytes. Under the hosted
+            # elevated token, this unchanged reader must refuse that ownership.
+            (root / 'bin/raw-default.exe').write_bytes(contents)
+            if default_owner != api.sid:
+                with pytest.raises(PermissionError, match='trusted ownership'):
+                    owned.read_private('raw-default.exe', limit=online.payload.MAX_LAUNCHER_BYTES)
+        online._helpers(root, source, manifest)
+        with files.directory(root / 'bin', owned_root=root) as owned:
+            assert owned.read_private('amplifier-unified.exe', limit=online.payload.MAX_LAUNCHER_BYTES) == contents
+        manifest['files'].reverse()  # Exercise the command before the already-copied tools.
+        with pytest.raises(FileExistsError):
+            online._helpers(root, source, manifest)
+        with files.directory(root / 'bin', owned_root=root) as owned:
+            assert owned.read_private('amplifier-unified.exe', limit=online.payload.MAX_LAUNCHER_BYTES) == contents
+        assert token_facts() == (default_owner, elevated)
+        print('native launcher custody: launcherOwner=token-user, privateRead=passed')
+    finally:
+        if root.exists():
+            shutil.rmtree(root)
+        assert not root.exists()
+        print('native launcher custody: syntheticCleanup=passed')
 
 
 def test_only_complete_same_program_setup_supplies_channel(tmp_path, monkeypatch, private):
@@ -473,8 +582,11 @@ def prepared_repair(tmp_path, monkeypatch, private, selected):
     (root / online.uninstall.STARTED).write_text(json.dumps(started))
     (root / 'new.json').write_text(json.dumps({'schema': 2, 'kind': online.payload.KIND,
         'version': value['version'], 'source': value['revision'], 'delivery': value['delivery']}))
-    for name in (online.payload.RECEIPT, online.payload.QUALIFICATION, online.uninstall.COMPLETE):
+    for name in (online.payload.RECEIPT, online.payload.QUALIFICATION):
         (root / name).write_text('{}')
+    # A prepared repair retains the earlier installation's real completion shape.
+    (root / online.uninstall.COMPLETE).write_text(json.dumps(online._complete({
+        **value, 'version': '1.0.0', 'revision': 'c' * 40, 'operation': 'd' * 32})))
     (home / 'history').write_text('original conversation')
     state = {'calls': [], 'current': {'version': '1.0.0', 'revision': 'c' * 40,
               'installation': {'prefix': str(root / 'host/python'), 'digest': 'd' * 64}},

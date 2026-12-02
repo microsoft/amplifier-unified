@@ -124,6 +124,42 @@ returning or raising. No manifest-sized future queue, validation cache or detach
 thread outlives this owner. The full validation after package probes remains: a
 probe that changes the payload must not produce a qualification receipt.
 
+Application update target discovery runs the existing serving-payload and
+installation reads off the host event loop. Both still validate the full required
+input and compare the serving interpreter with the installed launcher; no result
+is cached or accepted on a weaker check. Work grows with payload files and bytes.
+Native Alienware's update to 0.141.18 spent more than three minutes in this phase
+while its health connection timed out. The focused app-update regression keeps a
+host-loop heartbeat available during either slow read and still refuses a changed
+launcher. This removes that blocking call site, not the scans or their elapsed
+time; native latency improvement remains to be measured.
+
+Restart confirmation likewise keeps the initial and conditional final installed
+package checks off the host loop. A changed file witness can make the final read
+cold, so it still validates afresh; no extra proof cache is introduced. After the
+read, the same pending target and replacement fence must remain current before
+acknowledgment. Focused cases keep real HTTP health usable during both reads and
+reject changed targets, changed proofs, cancellation and late completion. This
+does not extend the existing readiness deadline or establish that a particular
+native rollback is repaired; slow validation and supervisor recovery remain
+separate measured outcomes.
+
+Stopped Windows Setup repair captures the old host's exact observed bytes once
+before qualification and makes one final full inventory/hash comparison before
+publishing its recovery journal. That final comparison follows the asynchronous
+stopped observations; task, operation, selection, pointer, receipt and worker
+witnesses are checked again afterward without yielding before journal publication.
+The ordinary running refresh retains its stop and replan sequence. Exact damaged
+bytes remain the rollback proof, and replacement/post-probe validation is unchanged.
+`test_windows_packaged_maintenance.py` counts two complete old-host passes instead
+of three and covers changes during the stopped observation and final scan, including
+preservation of a completed retry journal. Native repair to 0.141.16 spanned
+1,588.438 seconds from maintenance-child start to finish-child start. Its replacement
+contained 30,149 files and 933,313,818 bytes; old-host scan bytes were not measured.
+The change removes one old-host pass, whose work grows with files and bytes. Neither
+that interval nor cumulative process I/O isolates a scan; native wall-time savings
+remain unmeasured.
+
 Consumer candidate preparation runs extraction/composition, selected-runtime
 validation and the final post-probe inventory off the host loop through the
 existing settled-thread owner. Each operation finishes before the next begins;

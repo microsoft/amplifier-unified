@@ -5,17 +5,18 @@ icon and public `data-action` change together:
 
 | Composer state | Primary action |
 | --- | --- |
-| Text or attachments ready | Send message (Send a correction during a response) |
+| Text or attachments ready | Send message, including during a response |
 | Upload in progress | Send, disabled until the attachment is ready |
 | Empty, voice connecting or connected | X: End voice call |
 | Empty, voice ending | X: End voice call, disabled until cleanup finishes |
-| Empty, response or workers active, no voice call | X: Stop response |
+| Empty, response active, no voice call | X: Cancel response |
+| Cancellation requested | Cancelling response…, disabled until confirmed |
 | Empty, message delivery pending, no active call/work | Send, disabled |
 | Empty and idle | Start voice call |
 
 Text and attachments take priority over both voice and response cancellation.
 Sending during a call leaves voice connected. Ending voice leaves background
-work running, after which the empty composer offers Stop if work is still active.
+work running, after which the empty composer offers Cancel if a response is active.
 The existing voice status strip retains microphone and End call controls, including
 while a draft makes Send the primary action. Whitespace alone is not a message.
 Enter in an empty textarea does not start voice or invoke cancellation. The button
@@ -23,10 +24,15 @@ remains keyboard accessible, and existing history, ownership and upload guards a
 
 All actions use the existing shared dispatch paths: `call.start`, `call.end`,
 `conversation.send` and `conversation.stop`. No transport or runtime protocol changed.
+The retained action name `conversation.stop` implements **Cancel response**;
+system-owned Pause/Resume is separate and has no composer control.
 
 ## Verification
 
-Verified with production-built assets and disposable application state:
+The following is the original qualification, retained as historical evidence.
+It is not a claim that these former commands or labels remain current. Current
+checks are owned by the selected client and `tests/web`, as described in
+[the browser check guide](../../tests/web/README.md).
 
 - `npm test`: 283 tests passed, including the action priority and disabled states.
 - `npm run test:composer-primary-action-browser`: connecting cancellation,

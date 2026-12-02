@@ -535,7 +535,9 @@ while not pathlib.Path(ready).exists():
     if time.monotonic() >= deadline:
         raise SystemExit(97)
     time.sleep(.01)
-pathlib.Path(name + '.json').write_text(json.dumps([os.getpid(), child.pid]))
+temporary = pathlib.Path(name + '.json.tmp')
+temporary.write_text(json.dumps([os.getpid(), child.pid]))
+temporary.replace(name + '.json')
 deadline = time.monotonic() + 60
 while time.monotonic() < deadline and not pathlib.Path(name + '.test-finished').exists():
     time.sleep(.01)

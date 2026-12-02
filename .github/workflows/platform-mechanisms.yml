@@ -63,6 +63,7 @@ on:
       - amplifier_web/windows_installation.py
       - amplifier_web/windows_ports.py
       - amplifier_web/windows_consumer.py
+      - amplifier_web/consumer_online_windows.py
       - amplifier_web/windows_consumer_shell.py
       - amplifier_web/windows_start.py
       - amplifier_web/windows_removal.py
@@ -112,6 +113,7 @@ on:
       - tests/test_windows_installation.py
       - tests/test_windows_ports.py
       - tests/test_windows_consumer.py
+      - tests/test_consumer_online_windows.py
       - tests/test_windows_first_open.py
       - tests/test_windows_start.py
       - tests/test_windows_consumer_shell.py
@@ -398,6 +400,13 @@ jobs:
         run: |
           .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -p no:cacheprovider tests/test_update_health_setup_record.py
           if ($LASTEXITCODE -ne 0) { throw 'Setup-record update health checks failed.' }
+      - name: Require online setup's private launcher writer under the unchanged elevated token
+        shell: pwsh
+        run: |
+          .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -s -p no:cacheprovider tests/test_consumer_online_windows.py::test_native_helpers_publish_private_command_without_changing_token_owner | Tee-Object -Variable report
+          if ($LASTEXITCODE -ne 0) { throw 'Online setup launcher private-file ownership failed.' }
+          if (-not ($report -match '1 passed') -or ($report -match 'skipped')) { throw 'The native launcher writer case must run.' }
+          if (-not ($report -match 'elevated=True, tokenDefaultOwner=administrators')) { throw 'This job must prove the unmodified elevated default-owner case.' }
       # What an update check lists on a new installation: the real inventory,
       # policy and classification readers on native Windows, on the files that
       # setup and a first chat leave (a build view of the shared source store

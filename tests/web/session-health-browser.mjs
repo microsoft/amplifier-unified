@@ -340,12 +340,6 @@ async function assertContextNoticeReach(page,banner,label,disabledRecovery,negat
  await writeFile(output+`reach-${label}.json`,JSON.stringify(measured,null,2)+'\n');
  assertReach(measured);
  if(negativeControls){
-  // A control that shortens the notice also shortens the transcript, and the
-  // transcript does not always return to its end when the notice grows back.
-  // Part of the notice can then lie below the list, out of reach of the
-  // notice's own scrolling. Bring the notice back into view before the
-  // restored state is measured.
-  const readRestored=async()=>{await banner.evaluate(node=>node.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'}));return readReach()};
   const originalStyle=await banner.getAttribute('style');
   try{
    await banner.evaluate(node=>{node.style.maxHeight='80px';node.style.overflowY='clip'});
@@ -356,7 +350,17 @@ async function assertContextNoticeReach(page,banner,label,disabledRecovery,negat
   }finally{
    await banner.evaluate((node,style)=>{if(style===null)node.removeAttribute('style');else node.setAttribute('style',style)},originalStyle);
   }
-  assertReach(await readRestored());
+  // Restoring the notice's height lets the transcript's ResizeObserver schedule
+  // its follow frame. Judge the restored layout after it settles, not mid-frame.
+  let settledNotice;
+  await expect.poll(async()=>{
+   const sample=JSON.stringify(await banner.evaluate(node=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>{
+    const box=node.getBoundingClientRect(),pane=node.closest('.a-messages');
+    resolve([box.top,box.bottom,pane.scrollTop,pane.scrollHeight,pane.clientHeight]);
+   })))));
+   const stable=sample===settledNotice;settledNotice=sample;return stable;
+  },{message:'notice and transcript settle after clipping control'}).toBe(true);
+  assertReach(await readReach());
   const paragraph=banner.locator('details[open]>p'),paragraphStyle=await paragraph.getAttribute('style');
   try{
    await paragraph.evaluate(node=>{node.style.maxHeight='1px';node.style.overflow='hidden'});
@@ -366,7 +370,7 @@ async function assertContextNoticeReach(page,banner,label,disabledRecovery,negat
   }finally{
    await paragraph.evaluate((node,style)=>{if(style===null)node.removeAttribute('style');else node.setAttribute('style',style)},paragraphStyle);
   }
-  assertReach(await readRestored());
+  assertReach(await readReach());
   try{
    await page.evaluate(()=>{
     const cover=document.createElement('div');cover.id='health-test-occluder';
@@ -377,7 +381,7 @@ async function assertContextNoticeReach(page,banner,label,disabledRecovery,negat
    assert.throws(()=>assertReach(occluded),/Every control has an unobstructed hit target/);
    await writeFile(output+'reach-negative-occluded.json',JSON.stringify(occluded,null,2)+'\n');
   }finally{await page.evaluate(()=>document.getElementById('health-test-occluder')?.remove())}
-  assertReach(await readRestored());
+  assertReach(await readReach());
  }
  // Native keyboard traversal, not synthetic clicks, must reach each enabled
  // disclosure action without recovery, reporting or dismissal.
