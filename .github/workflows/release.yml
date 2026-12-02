@@ -225,7 +225,11 @@ jobs:
         with:
           path: ${{ runner.temp }}/runtime-build-cache
           key: ${{ steps.runtime-cache.outputs.key }}
-          restore-keys: ${{ steps.runtime-cache.outputs.restore-key }}
+          # Seed v2 from the successful 0.141.16 build only in its exact family.
+          # Locked installation and qualification still verify the current inputs.
+          restore-keys: |
+            ${{ steps.runtime-cache.outputs.restore-key }}
+            ${{ steps.runtime-cache.outputs.restore-key == 'release-runtime-v2-01e486c61c3cd429c2e6dfdd1fa59b54b8ecf4bf722cfa74d2c2d890b773f540-' && 'release-runtime-v1-847b9e8c07375ecd5ca04cbc22e12b3d3c28ce079fda117dab672a9bb5ef7654' || '' }}
       - name: Install the frozen resolved runtime
         env:
           UV_CACHE_DIR: ${{ runner.temp }}/runtime-build-cache
