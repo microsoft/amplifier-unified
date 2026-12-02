@@ -12,16 +12,23 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import struct
 import subprocess
 import sys
+import urllib.request
 
 REPOSITORY = "https://github.com/microsoft/vcpkg"
 REVISION = "ba33ef1a2fb3c6519e819cd767bb8fd1677f1323"
 TRIPLET = "arm64-windows-static-md"
 TARGET = "windows-aarch64"
 CMAKE_TOOLCHAIN_ENV = "CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc"
+CLANG_VERSION = "21.1.8"
+CLANG_ARCHIVE = "LLVM-21.1.8-woa64.exe"
+CLANG_URL = "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/" + CLANG_ARCHIVE
+CLANG_SHA256 = "1a770a49460b73667c1750b79f90e7027ead468f966c5d30e180cae19f61d91e"
+CLANG_BYTES = 371698870
 BUILD_VARIABLES = frozenset({
     "PATH", "INCLUDE", "LIB", "LIBPATH", "VCINSTALLDIR", "VCTOOLSINSTALLDIR",
     "VCTOOLSVERSION", "VSINSTALLDIR", "VISUALSTUDIOVERSION", "WINDOWSSDKDIR",
@@ -71,6 +78,80 @@ def coff_archive(path):
 def run(command, *, cwd, env):
     return subprocess.run([str(value) for value in command], cwd=cwd, env=env,
                           check=True, stdout=sys.stderr)
+
+
+def native_pe(path):
+    with Path(path).open("rb") as stream:
+        header = stream.read(64)
+        if len(header) != 64 or header[:2] != b"MZ":
+            raise ValueError("Expected an ARM64 PE build tool")
+        offset = struct.unpack_from("<I", header, 0x3c)[0]
+        if not 64 <= offset <= 1024 * 1024:
+            raise ValueError("Invalid ARM64 build tool header")
+        stream.seek(offset)
+        header = stream.read(6)
+    if header != b"PE\0\0" + struct.pack("<H", 0xAA64):
+        raise ValueError("The binding build tool is not native ARM64")
+
+
+def binding_environment(output, base):
+    """Extract a pinned producer-only Clang compatible with locked bindgen 0.70.
+
+    Clang 22 changed typedef completeness, making that bindgen emit opaque
+    structs. Preserve runtime package locks and use upstream's preceding LLVM.
+    The installer container is extracted, never run or installed.
+    """
+    output = Path(output)
+    archive, prefix = output / CLANG_ARCHIVE, output / "bindgen-clang"
+    if archive.exists() or prefix.exists():
+        raise ValueError("Use a new owned binding toolchain directory")
+    executable = shutil.which("7z", path=base.get("PATH"))
+    if not executable:
+        executable = str(Path(base.get("ProgramFiles", "C:/Program Files")) / "7-Zip/7z.exe")
+    extractor = Path(executable).resolve()
+    if not extractor.is_file():
+        raise ValueError("The native producer needs installed 7-Zip for LLVM extraction")
+    received, checksum = 0, hashlib.sha256()
+    with urllib.request.urlopen(CLANG_URL, timeout=120) as response, archive.open("xb") as stream:
+        while data := response.read(1024 * 1024):
+            received += len(data)
+            if received > CLANG_BYTES:
+                raise ValueError("LLVM build tool archive exceeds its pinned size")
+            checksum.update(data)
+            stream.write(data)
+    if received != CLANG_BYTES or checksum.hexdigest() != CLANG_SHA256:
+        raise ValueError("LLVM build tool archive differs from its published digest")
+    prefix.mkdir()
+    with (output / "bindgen-clang-extraction.log").open("xb") as log:
+        subprocess.run([str(extractor), "x", "-y", "-bd", "-r", str(archive), "-o" + str(prefix),
+                        "bin/clang.exe", "bin/libclang.dll", "lib/clang/21/include/*"],
+                       cwd=output, env=base, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=180)
+    compiler, library = prefix / "bin/clang.exe", prefix / "bin/libclang.dll"
+    for path in (compiler, library):
+        if not path.is_file() or not path.resolve().is_relative_to(prefix.resolve()):
+            raise ValueError("Pinned LLVM extraction is missing its selected build tool")
+        native_pe(path)
+    headers = prefix / "lib/clang/21/include"
+    if not (headers / "stddef.h").is_file():
+        raise ValueError("Pinned LLVM extraction is missing its matching resource headers")
+    version = subprocess.check_output([str(compiler), "--version"], env=base, cwd=output,
+                                      text=True, timeout=30)
+    match = re.search(r"\bclang version ([0-9]+\.[0-9]+\.[0-9]+)\b", version)
+    if not match or match[1] != CLANG_VERSION:
+        raise ValueError("The extracted binding compiler differs from pinned LLVM")
+    files = []
+    for path in sorted(prefix.rglob("*")):
+        if path.is_symlink() or not path.resolve().is_relative_to(prefix.resolve()):
+            raise ValueError("Pinned LLVM extraction contains an aliased file")
+        if path.is_file():
+            files.append({"path": path.relative_to(prefix).as_posix(), "sha256": digest(path)})
+    archive.unlink()
+    environment = {"LIBCLANG_PATH": str(library), "CLANG_PATH": str(compiler)}
+    receipt = {"version": CLANG_VERSION, "archive": CLANG_URL, "archiveSha256": CLANG_SHA256,
+               "archiveBytes": received, "extractorSha256": digest(extractor), "machine": "ARM64",
+               "compilerSha256": digest(compiler), "librarySha256": digest(library),
+               "files": files, "archiveRemoved": not archive.exists()}
+    return environment, receipt
 
 
 def developer_environment(output, base):
@@ -176,6 +257,9 @@ def prepare(output):
         raise ValueError("Use a new private prerequisite build directory")
     output.mkdir(parents=True)
     developer, toolchain = developer_environment(output, os.environ)
+    binding, binding_receipt = binding_environment(output, dict(os.environ, **developer))
+    developer.update(binding)
+    toolchain["bindingCompiler"] = binding_receipt
     tree = output / "vcpkg"
     env = dict(os.environ, VCPKG_DISABLE_METRICS="1", VCPKG_BINARY_SOURCES="clear",
                VCPKG_ROOT=str(tree), CONSUMER_VCPKG_ROOT=str(tree), GIT_TERMINAL_PROMPT="0")

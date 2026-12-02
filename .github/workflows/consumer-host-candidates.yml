@@ -550,6 +550,7 @@ jobs:
           path: |
             ${{ runner.temp }}/consumer-native-prerequisites/native-prerequisites.json
             ${{ runner.temp }}/consumer-native-prerequisites/windows-arm64-portable-crypto.cmake
+            ${{ runner.temp }}/consumer-native-prerequisites/bindgen-clang-extraction.log
             ${{ runner.temp }}/consumer-native-prerequisites/vcpkg.json
             ${{ runner.temp }}/consumer-native-prerequisites/installed/vcpkg/status
             ${{ runner.temp }}/consumer-native-prerequisites/buildtrees/openssl/*.log
