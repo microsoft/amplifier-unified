@@ -170,8 +170,10 @@ can continue only for the same directory identity. A new repair uses the current
 installation and startup policy. Ancestry is checked before staging and again
 before maintenance; a missing old journal alone authorizes nothing.
 Child failures retain only closed command/error facts in a private file beside
-the original phase request. This is diagnostic evidence, never recovery authority;
-an unavailable diagnostic write does not mask the original failure.
+the original phase request. A separate local-only file keeps the existing command
+owner's bounded, redacted explanation; it is excluded from app state and exported
+diagnostics. Both files retain the first failure and are diagnostic evidence, never
+recovery authority. An unavailable diagnostic write does not mask the original failure.
 
 For a completed POSIX consumer installation, explicit preparation may replace a
 finished prior Setup operation. The same operation record owns a private repair

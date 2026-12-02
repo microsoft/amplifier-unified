@@ -921,6 +921,31 @@ def test_diagnostic_write_failure_does_not_replace_original_command_failure(prep
     assert not saved.path.with_name(saved.path.stem + '-failure.json').exists()
 
 
+def test_child_command_explanation_is_private_redacted_and_keeps_first_failure(prepared_repair, monkeypatch, capsys):
+    from amplifier_web.update_diagnostics import CommandFailure
+    saved = prepared_repair
+    monkeypatch.setenv('TEST_API_KEY', 'fixture-secret-value')
+    failure = CommandFailure({'exitCode': 1, 'stderrBytes': 120})
+    failure.local_command_details = [{'exitCode': 1, 'stderr':
+        'Cannot initialize interpreter\nfixture-secret-value\nhttps://private.example/path\nC:\\private\\file'}]
+    async def failed(request): raise failure
+    monkeypatch.setattr(online, '_effect', failed)
+    assert online.main(['--request', str(saved.path)]) == 1
+    output = capsys.readouterr().out
+    facts = saved.path.with_name(saved.path.stem + '-failure.json').read_text()
+    path = saved.path.with_name(saved.path.stem + '-command-details.json')
+    first = path.read_text(); detail = json.loads(first)
+    assert detail['operation'] == saved.request['operation'] and detail['phase'] == 'maintenance'
+    assert detail['requestSha256'] == hashlib.sha256(saved.path.read_bytes()).hexdigest()
+    assert 'Cannot initialize interpreter' in first
+    assert all(text not in first for text in ('fixture-secret-value', 'private.example', 'C:\\\\private'))
+    assert 'Cannot initialize interpreter' not in facts + output
+    assert 'commandAttempts' not in output and 'LOCAL ONLY' in detail['privacy']
+    failure.local_command_details = [{'stderr': 'later explanation'}]
+    assert online.main(['--request', str(saved.path)]) == 1
+    assert path.read_text() == first
+
+
 def test_failure_diagnostic_requires_request_operation_and_phase_match(prepared_repair):
     saved = prepared_repair
     saved.path.write_text(json.dumps({**saved.request, 'operation': 'b' * 32}))

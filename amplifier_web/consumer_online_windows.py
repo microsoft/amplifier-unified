@@ -698,7 +698,7 @@ def continue_finish(request_path):
 
 
 def _retain_failure(request_path, error):
-    """Keep closed command facts beside the original request, never its output."""
+    """Keep closed facts and separate local-only command details for this failure."""
     from .windows_files import address, directory
     from .update_diagnostics import command_attempts, exception_facts, probe_record, PROBE_PREFIX
     match = re.fullmatch(r'online-([a-f0-9]{32})-(fresh|legacy|maintenance|finish)\.json', request_path.name)
@@ -729,6 +729,16 @@ def _retain_failure(request_path, error):
         # Never replace a retained failure with a later attempt or include raw
         # stdout/stderr, command arguments, environment or exception messages.
         owned.publish_private(request_path.stem + '-failure.json', _json(value))
+        # Reuse the command owner's bounded redaction. These explanations stay
+        # separate from closed facts and must never enter app state or exports.
+        from .update_command_details import private_command_attempts
+        attempts = private_command_attempts(error)
+        if attempts:
+            owned.publish_private(request_path.stem + '-command-details.json', _json({
+                'schemaVersion': 1, 'operation': operation, 'phase': phase,
+                'requestSha256': value['requestSha256'],
+                'privacy': 'LOCAL ONLY. Redaction is best effort. Review before sharing.',
+                'commandAttempts': attempts}))
 
 
 def main(argv=None):
