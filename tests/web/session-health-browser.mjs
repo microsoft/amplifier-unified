@@ -340,6 +340,12 @@ async function assertContextNoticeReach(page,banner,label,disabledRecovery,negat
  await writeFile(output+`reach-${label}.json`,JSON.stringify(measured,null,2)+'\n');
  assertReach(measured);
  if(negativeControls){
+  // A control that shortens the notice also shortens the transcript, and the
+  // transcript does not always return to its end when the notice grows back.
+  // Part of the notice can then lie below the list, out of reach of the
+  // notice's own scrolling. Bring the notice back into view before the
+  // restored state is measured.
+  const readRestored=async()=>{await banner.evaluate(node=>node.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'}));return readReach()};
   const originalStyle=await banner.getAttribute('style');
   try{
    await banner.evaluate(node=>{node.style.maxHeight='80px';node.style.overflowY='clip'});
@@ -350,7 +356,7 @@ async function assertContextNoticeReach(page,banner,label,disabledRecovery,negat
   }finally{
    await banner.evaluate((node,style)=>{if(style===null)node.removeAttribute('style');else node.setAttribute('style',style)},originalStyle);
   }
-  assertReach(await readReach());
+  assertReach(await readRestored());
   const paragraph=banner.locator('details[open]>p'),paragraphStyle=await paragraph.getAttribute('style');
   try{
    await paragraph.evaluate(node=>{node.style.maxHeight='1px';node.style.overflow='hidden'});
@@ -360,7 +366,7 @@ async function assertContextNoticeReach(page,banner,label,disabledRecovery,negat
   }finally{
    await paragraph.evaluate((node,style)=>{if(style===null)node.removeAttribute('style');else node.setAttribute('style',style)},paragraphStyle);
   }
-  assertReach(await readReach());
+  assertReach(await readRestored());
   try{
    await page.evaluate(()=>{
     const cover=document.createElement('div');cover.id='health-test-occluder';
@@ -371,7 +377,7 @@ async function assertContextNoticeReach(page,banner,label,disabledRecovery,negat
    assert.throws(()=>assertReach(occluded),/Every control has an unobstructed hit target/);
    await writeFile(output+'reach-negative-occluded.json',JSON.stringify(occluded,null,2)+'\n');
   }finally{await page.evaluate(()=>document.getElementById('health-test-occluder')?.remove())}
-  assertReach(await readReach());
+  assertReach(await readRestored());
  }
  // Native keyboard traversal, not synthetic clicks, must reach each enabled
  // disclosure action without recovery, reporting or dismissal.
