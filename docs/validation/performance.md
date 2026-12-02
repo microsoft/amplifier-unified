@@ -86,6 +86,19 @@ including exact source-byte hashing and refusal of intervening mutations. Compar
 actual copy/publication paths and preserve source HEAD, staged blobs/modes, failure
 and cancellation cleanup; a manual index refresh is not production qualification.
 
+Application retention and stable-launcher settlement inspect every authoritative
+source once per maintenance pass, outside runtime admission. The shared reference
+reader bounds each body to 128 MiB, consumes one body at a time and retains only
+its file witnesses and matched paths. A cumulative saved-history byte cap must
+not prevent an otherwise valid update. Complete discovery, final witness
+revalidation and the existing subprocess deadline remain; total work still grows
+with the source corpus. The application caller owns its path matching, so that
+pass does not also search every body for unrelated runtime-project paths.
+`test_application_retention.py` grows the corpus beyond the per-file limit while
+measuring read counts and temporary allocation, and covers an oversized or growing
+file, intervening edits and redirects. This is not a constant-time or live-host
+latency claim.
+
 Fresh installed-graph verification reads each physical checkout once with at most
 two readers per call, preserves failure ordering, and settles all started reads
 before synchronous return or raise; this adds no async Stop guarantee or live

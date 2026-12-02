@@ -418,11 +418,12 @@ async def test_populated_metadata_does_no_reads_or_probes_under_admission(app, m
         operations.append(operation)
         return await original(operation, values, **kwargs)
     monkeypatch.setattr(retention, '_probe', probe)
-    read = Path.read_text
-    def read_text(path, *args, **kwargs):
-        assert not holding, 'No configuration/body reads while admission is held'
-        return read(path, *args, **kwargs)
-    monkeypatch.setattr(Path, 'read_text', read_text)
+    opened = Path.open
+    def open_file(path, mode='r', *args, **kwargs):
+        if 'r' in mode:
+            assert not holding, 'No configuration/body reads while admission is held'
+        return opened(path, mode, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', open_file)
     @asynccontextmanager
     async def lifecycle():
         nonlocal holding

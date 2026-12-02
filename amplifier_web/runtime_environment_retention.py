@@ -20,6 +20,7 @@ from . import update_retention as retention
 
 KIND = 'runtime-environment'
 PROJECT = re.compile(r'(?:q-[a-f0-9]{32}(?:-[a-f0-9]{8})?|[a-f0-9]{16}|prepare-[a-f0-9]{32})')
+REFERENCE_FILE_BYTES = 128 * 1024 * 1024
 
 
 def projects(manager):
@@ -123,26 +124,35 @@ def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, inc
         for name in ('settings.yaml', 'settings.local.yaml'):
             file(Path(workspace) / '.amplifier' / name)
     snapshot = {'witnesses': list(witnesses.items())}
-    pattern = re.compile(re.escape(str(home / 'runtime')) + '/(' + PROJECT.pattern + r')(?=/|[\s\"\']|$)')
+    # A caller inspecting application paths already owns reference selection;
+    # do not also search every body for unrelated runtime-environment paths.
+    pattern = (re.compile(re.escape(str(home / 'runtime')) + '/(' + PROJECT.pattern + r')(?=/|[\s\"\']|$)')
+               if on_text is None else None)
     processes = retention.process_references(home) if process_text is None else process_text
-    referenced = {match[1] for match in pattern.finditer(processes)}
-    size = 0
+    referenced = {match[1] for match in pattern.finditer(processes)} if pattern else set()
     for path in paths:
         if not path.exists():
             continue
-        size += path.stat().st_size
-        # Measured long-lived installation: ~50 MiB of canonical generation
-        # source receipts. Bodies stay in this bounded maintenance subprocess.
-        if size > 128 * 1024 * 1024:
-            raise ValueError('Runtime reference inspection reached its limit')
+        # Bodies are consumed one at a time, not retained in the snapshot.
+        # Bound each read; the existing subprocess deadline bounds the complete
+        # pass. An aggregate byte cap makes unrelated saved work block updates.
+        if path.stat().st_size > REFERENCE_FILE_BYTES:
+            raise ValueError('Runtime reference file exceeds its inspection limit')
         if include_execution and path.name == 'control-state.json':
             from .execution_suspension import stable_bytes
-            text = stable_bytes(path).decode('utf-8')
+            raw = stable_bytes(path)
         else:
-            text = path.read_text()
-        referenced.update(match[1] for match in pattern.finditer(text))
+            with path.open('rb') as stream:
+                raw = stream.read(REFERENCE_FILE_BYTES + 1)
+        if len(raw) > REFERENCE_FILE_BYTES:
+            raise ValueError('Runtime reference file exceeds its inspection limit')
+        text = raw.decode('utf-8')
+        del raw
+        if pattern:
+            referenced.update(match[1] for match in pattern.finditer(text))
         if on_text:
             on_text(path, text)
+        del text
     if not references_unchanged(snapshot):
         raise ValueError('Runtime references changed during inspection')
     return {**snapshot, 'referenced': sorted(referenced)}
