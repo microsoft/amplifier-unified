@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import importlib.util
 import json
@@ -54,6 +55,36 @@ def test_smoke_uses_public_bytes_isolated_native_python_and_removes_temporary_fi
     assert all(receipt['checks'].values())
     assert receipt['temporaryFilesRemoved'] and not observed['cwd'].exists()
     assert str(tmp_path) not in json.dumps(receipt)
+
+
+def test_smoke_composes_below_an_aliased_temporary_parent_and_cleans_only_its_folder(tmp_path, monkeypatch):
+    artifact, read, fetch = inputs(tmp_path)
+    parent = tmp_path / 'temporary-parent'
+    parent.mkdir()
+    kept = parent / 'kept.txt'
+    kept.write_text('outside the smoke operation')
+    alias = tmp_path / 'temporary-alias'
+    try:
+        alias.symlink_to(parent, target_is_directory=True)
+    except OSError as error:
+        if error.errno in {errno.EACCES, errno.EPERM, errno.ENOTSUP} or getattr(error, 'winerror', None) == 1314:
+            pytest.skip('This host does not permit directory symlinks')
+        raise
+    monkeypatch.setattr(smoke.tempfile, 'tempdir', str(alias))
+    observed = []
+
+    def execute(command, **kwargs):
+        observed.append(kwargs['cwd'])
+        assert kwargs['cwd'].parent == parent.resolve()
+        return result()
+
+    receipt = smoke.smoke(artifact, read=read, fetch=fetch, execute=execute,
+                          native_target=lambda: 'linux-x86_64')
+    assert receipt['status'] == 'passed' and all(receipt['checks'].values())
+    assert len(observed) == 1 and not observed[0].exists()
+    assert receipt['temporaryFilesRemoved']
+    assert alias.is_symlink() and kept.read_text() == 'outside the smoke operation'
+    assert list(parent.iterdir()) == [kept]
 
 
 @pytest.mark.parametrize('invalid', ['public-recipe', 'wrong-platform', 'probe', 'different-version', 'mutated-payload'])
