@@ -136,6 +136,9 @@ Follow the [Fast Release Guide](docs/validation/release-qualification.md):
 **one PR → review while required CI runs → merge → automatic publication and
 installed-package smoke**. Qualify affected behavior first; reuse independent
 review and passing tests when their relevant inputs are unchanged.
+Before removing or renaming a shared test helper, inspect its importers and
+collect the affected tests. Inspect and classify every observed failed check,
+including optional checks; required checks passing does not erase those results.
 
 Coordinate one release owner, selected version and publisher before preparation;
 a free tag check alone is not cross-session coordination. Every release needs an
