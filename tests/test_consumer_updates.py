@@ -107,6 +107,96 @@ async def test_staging_uses_existing_probe_and_does_not_activate(tmp_path):
     assert generations.executable(candidate).name == "python3.13"
 
 
+@pytest.mark.parametrize("phase", ["payload", "selected-runtime", "final-inventory"])
+@pytest.mark.parametrize("finish", ["ready", "cancel", "cancel-worker-error"])
+async def test_candidate_file_work_keeps_http_responsive_and_settles_before_cancellation(
+        tmp_path, monkeypatch, phase, finish):
+    import asyncio
+    import shutil
+    import threading
+    from aiohttp import web, ClientSession, ClientTimeout
+    from test_update_readiness import HeldOwner, listener
+
+    archive, delivery, rows = payload(tmp_path)
+    run, calls = fake_runner(rows)
+    home = tmp_path / "home"
+    folder = generations.directory(home, SOURCE, "d" * 32)
+    name = {"payload": "stage_payload", "selected-runtime": "selected_runtime",
+            "final-inventory": "load_runtime"}[phase]
+    original = getattr(updates, name)
+    held = HeldOwner(None, questions=1)
+    completed = threading.Event()
+    observations = []
+
+    def file_work(*args, **kwargs):
+        observations.append(threading.get_ident())
+        # selected_runtime performs the first load; qualification owns the
+        # second, complete post-probe inventory that must remain mandatory.
+        if phase == "final-inventory" and len(observations) == 1:
+            return original(*args, **kwargs)
+        held(None)
+        try:
+            result = original(*args, **kwargs)
+            if finish == "cancel-worker-error":
+                raise ValueError("Owned file operation failed after cancellation")
+            return result
+        finally:
+            completed.set()
+
+    monkeypatch.setattr(updates, name, file_work)
+    service = SimpleNamespace()
+
+    async def health(request):
+        return web.json_response({"ok": True})
+
+    runner, site, sock = await listener(SimpleNamespace(service=service), health)
+    await site.start()
+    task = asyncio.create_task(updates.stage_candidate(home, archive, delivery=delivery,
+        revision=SOURCE, version=VERSION, target=TARGET, generation="d" * 32, run=run))
+    try:
+        await held.started(0)
+        async with ClientSession(timeout=ClientTimeout(total=1)) as client:
+            async with client.get(f"http://127.0.0.1:{service.port}/api/health") as response:
+                assert response.status == 200 and (await response.json())["ok"]
+        assert await asyncio.wait_for(asyncio.sleep(0, result="loop usable"), 1) == "loop usable"
+        assert not task.done() and not completed.is_set()
+        assert (folder / "selection.json").is_file()
+        assert not (folder / "validated.json").exists()
+        assert generations.active(home) is None
+        expected_probes = 2 if phase == "final-inventory" else 0
+        assert len(calls) == expected_probes
+
+        if finish != "ready":
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()  # Never abandon a writer on cancellation.
+        held.go()
+        if finish == "ready":
+            candidate = await asyncio.wait_for(task, 5)
+            assert candidate["folder"] == folder and (folder / "validated.json").is_file()
+            assert len(calls) == 2
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+            assert completed.is_set()
+            assert len(calls) == expected_probes
+            assert not (folder / "validated.json").exists()
+            # The caller may reclaim its unqualified candidate only now. The
+            # real extraction/read above has settled; no late writer recreates it.
+            shutil.rmtree(folder)
+            await asyncio.sleep(0)
+            assert not folder.exists()
+        assert completed.is_set() and not any(held.on_loop)
+        assert generations.active(home) is None
+    finally:
+        held.go()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await runner.cleanup()
+        sock.close()
+
+
 @pytest.mark.parametrize("failure", ["probe", "mutation", "source", "version", "archive", "manifest", "target"])
 async def test_unqualified_payload_never_creates_receipt_or_changes_pointer(tmp_path, failure):
     archive, selection, rows = payload(tmp_path)
