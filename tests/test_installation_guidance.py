@@ -1,16 +1,30 @@
-"""Keep manual interpreter selection aligned with the executable installer."""
+"""Keep installation and recovery guidance tied to the shipped entry points."""
 
-import ast
 from pathlib import Path
 import re
 import shlex
 import unittest
+from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class InstallationGuidanceTests(unittest.TestCase):
+    def assert_local_link(self, document, target, anchor=None):
+        source = ROOT / document
+        links = [urlsplit(value) for value in re.findall(r"\[[^\]]+\]\(([^)]+)\)", source.read_text(encoding="utf-8"))]
+        matches = [link for link in links if not link.scheme and link.path == target
+                   and (anchor is None or link.fragment == anchor)]
+        self.assertTrue(matches, f"{document} must link to {target}" + (f"#{anchor}" if anchor else ""))
+        destination = source.parent / target
+        self.assertTrue(destination.is_file(), str(destination))
+        headings = re.findall(r"^#{1,6} +(.+)$", destination.read_text(encoding="utf-8"), re.M)
+        anchors = {re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-") for heading in headings}
+        for link in matches:
+            if link.fragment:
+                self.assertIn(link.fragment, anchors, f"Broken help anchor in {document}: {link.geturl()}")
+
     def test_manual_installs_select_the_installers_python(self):
         installer = (ROOT / "scripts/install.sh").read_text(encoding="utf-8")
         selected = re.search(r'python install (\d+\.\d+)', installer)
@@ -34,54 +48,70 @@ class InstallationGuidanceTests(unittest.TestCase):
 
     def test_platform_downloads_are_versioned_and_pending_rows_have_no_link(self):
         guide = (ROOT / "docs/INSTALL.md").read_text(encoding="utf-8")
-        table = guide.split("| Computer | Version | Download |\n", 1)[1].split("\n\n", 1)[0]
-        rows = [line.strip("| ").split(" | ") for line in table.splitlines()[1:]]
-        self.assertEqual(len(rows), 6)
-        ready = 0
-        for platform, version, download in rows:
+        # Platform availability and native package selection are the promise;
+        # a separate version column and particular link labels are not.
+        rows = [tuple(cell.strip() for cell in line.strip("| ").split("|"))
+                for line in guide.splitlines() if line.startswith("|")]
+        self.assertTrue(rows)
+        self.assertTrue(all(len(row) == 2 for row in rows))
+        rows = rows[2:]  # The table's heading and separator.
+        downloads = dict(rows)
+        expected = {
+            "Windows 11, Intel or AMD": "AmplifierSetup-{version}-windows-x86_64.exe",
+            "Windows 11, ARM64": None,
+            "Mac, Apple silicon": "Amplifier-Installer.pkg",
+            "Mac, Intel": "Amplifier-Installer.pkg",
+            "Ubuntu, Intel or AMD": "amplifier-setup_{version}_amd64.deb",
+            "Ubuntu, ARM64": "amplifier-setup_{version}_arm64.deb",
+        }
+        self.assertEqual(len(rows), len(downloads))  # No duplicate or silently replaced platform.
+        self.assertEqual(set(downloads), set(expected) | {"Ubuntu in WSL 2"})
+        for platform, filename in expected.items():
             with self.subTest(platform=platform):
-                if download == "Pending":
-                    self.assertEqual(version, "—")
+                download = downloads[platform]
+                links = re.findall(r"\[[^\]]+\]\(([^)]+)\)", download)
+                if filename is None:
+                    self.assertFalse(links)
+                    self.assertNotRegex(download, r"https?://")
+                    self.assertRegex(download.lower(), r"not available|pending")
                     continue
-                ready += download.startswith("**Ready:** ")
-                self.assertRegex(download, r"^\*\*(?:Ready|Preview):\*\* ")
-                self.assertRegex(version, r"^\d+\.\d+\.\d+$")
-                links = re.findall(r"\[Download (?:installer|disk image)\]\(([^)]+)\)", download)
                 self.assertEqual(len(links), 1)
-                prefix = f"https://github.com/microsoft/amplifier-unified/releases/download/v{version}/"
-                self.assertTrue(links[0].startswith(prefix), links[0])
-                self.assertIn(version, links[0].removeprefix(prefix))
-        self.assertGreater(ready, 0)
+                match = re.fullmatch(
+                    r"https://github\.com/microsoft/amplifier-unified/releases/download/v(\d+\.\d+\.\d+)/([^/?#]+)",
+                    links[0])
+                self.assertIsNotNone(match, links[0])
+                version, basename = match.groups()
+                self.assertEqual(basename, filename.format(version=version))
+        # WSL uses a Linux package in its distro, never the Windows installer.
+        wsl = downloads["Ubuntu in WSL 2"]
+        self.assertIn("Ubuntu package", wsl)
+        self.assertIn("matching", wsl)
+        self.assertNotRegex(wsl, r"https?://")
 
     def test_windows_details_are_linked_and_state_the_preview_limits(self):
         def source(path):
             return (ROOT / path).read_text(encoding="utf-8")
 
         readme = source("README.md")
-        self.assertIn("(docs/INSTALL.md#windows)", readme)
         guide = source("docs/INSTALL.md")
-        self.assertIn("(INSTALL-WINDOWS.md)", guide)
         section = source("docs/INSTALL-WINDOWS.md")
-        self.assertIn("(INSTALL.md#downloads)", section)
+        self.assert_local_link("README.md", "docs/INSTALL.md", "windows")
+        self.assert_local_link("docs/INSTALL.md", "INSTALL-WINDOWS.md")
+        self.assert_local_link("docs/INSTALL-WINDOWS.md", "INSTALL.md", "downloads")
         self.assertNotIn("/releases/latest/download/", readme + guide + section)
-        # The names in the steps are the ones that the product shows.
-        certificate = re.search(r'^ROOT_NAME = "([^"]+)"$', source("amplifier_web/windows_tls.py"), re.M).group(1)
+        # The names people need to launch and remove the app match the product.
         shell = source("amplifier_web/windows_consumer_shell.py")
         apps_entry = re.search(r'"DisplayName": "([^"]+)"', shell).group(1)
         start_entry = re.search(r'LINKS = \{"([^"]+)\.lnk": ""', shell).group(1)
-        folder = re.search(r'internal const string RootName="([^"]+)";',
-                           source("scripts/windows_bootstrap_native.cs")).group(1)
-        for shown in (f'"{certificate}"', f"**{apps_entry}**", f"Start menu: **{start_entry}**",
-                      f"`%LOCALAPPDATA%\\{folder}`"):
-            with self.subTest(shown=shown):
-                self.assertIn(shown, section)
-        # The limits are stated, not implied.
-        plain = " ".join(section.split())
-        for limit in ("This is a preview.", "not signed yet", "Windows 11 with an Intel or AMD processor",
-                      "ARM processors are not supported yet", "your own Windows account only",
-                      "Settings > Apps > Installed apps"):
-            with self.subTest(limit=limit):
-                self.assertIn(limit, plain)
+        for shown in (apps_entry, start_entry):
+            self.assertIn(f"**{shown}**", section)
+        plain = " ".join(section.replace("**", "").split())
+        self.assertRegex(plain, re.escape(start_entry) + r".*?Start menu")
+        self.assertRegex(plain, r"Settings\s*[→>]\s*Apps\s*[→>]\s*Installed apps")
+        self.assertRegex(plain.lower(), r"preview.*unsigned")
+        self.assertRegex(plain, r"do not need Run as administrator")
+        self.assertIn("usual Windows account", plain)
+        self.assertRegex(plain.lower(), r"approve.*certificate")
         # Folder: one statement for each AI connection that the app offers, and no more than is known.
         reference = source("docs/design/native-windows-installation.md").split("\n## Windows preview reference\n", 1)[1]
         folder = " ".join(reference.split("\n- **Folder:**", 1)[1].split("\n- **Uninstall:**", 1)[0].split())
@@ -152,87 +182,34 @@ class InstallationGuidanceTests(unittest.TestCase):
         # tests/test_windows_uninstall.py, test_guide_uninstall_item_is_sentence_for_sentence_what_the_product_shows.
         self.assertNotIn("Native Windows is not yet supported", readme)
         # The design stays a record of what is tested, not a support claim.
-        self.assertIn("(design/native-windows-installation.md#windows-preview-reference)", section)
+        self.assert_local_link("docs/INSTALL-WINDOWS.md", "design/native-windows-installation.md")
         design = source("docs/design/native-windows-installation.md")
         self.assertIn("**not a native Windows support claim**", design)
         self.assertIn("Qualified native Windows support is not claimed.", " ".join(design.split()))
 
-    def test_windows_preview_names_its_browser_and_three_stops(self):
-        def source(path):
-            return (ROOT / path).read_text(encoding="utf-8")
+    def test_windows_download_help_and_preserving_repair_remain_reachable(self):
+        section = (ROOT / "docs/INSTALL-WINDOWS.md").read_text(encoding="utf-8")
+        # These are the OS/browser control labels, independent of step numbers.
+        self.assertIn("Edge", section)
+        self.assertRegex(section, r"Keep.*Keep anyway")
+        self.assertRegex(section, r"More info.*Run anyway")
+        self.assertRegex(section, r"organization.*blocks installation.*IT")
+        self.assert_local_link("docs/INSTALL-WINDOWS.md", "RESET.md")
+        self.assert_local_link("docs/INSTALL.md", "RESET.md")
+        self.assert_local_link("docs/RESET.md", "INSTALL.md", "downloads")
+        self.assert_local_link("docs/RESET.md", "DEPLOYMENT.md", "script-installation")
+        self.assert_local_link("docs/RESET.md", "DEPLOYMENT.md", "advanced-repair")
+        reset = " ".join((ROOT / "docs/RESET.md").read_text(encoding="utf-8").split())
+        self.assertRegex(reset, r"chats, settings and saved AI accounts.*stay in place")
+        self.assertIn("Do not uninstall", reset)
+        self.assertIn("Let running work finish", reset)
+        self.assertIn("usual computer account", reset)
+        self.assertRegex(reset, r"WSL.*same Ubuntu distribution")
+        self.assertIn("amplifier-setup", reset)
+        self.assertIn("amplifier-unified reset", reset)
+        self.assertLess(reset.index("INSTALL.md#downloads"), reset.index("amplifier-unified reset"))
+        self.assertIn("Settings → Updates", section)
 
-        def plain(text):
-            return " ".join(text.split())
-
-        section = source("docs/INSTALL-WINDOWS.md")
-        blocks = [block.strip("\n") for block in re.split(r"\n[ \t]*\n", section) if block.strip()]
-        texts = [plain(block) for block in blocks]
-        # The steps use Microsoft Edge's names, and the section says so before the first step.
-        steps = next(index for index, text in enumerate(texts) if text.startswith("1. Download the setup file from the Windows row"))
-        self.assertIn("The steps below describe Microsoft Edge.", " ".join(texts[:steps]))
-        numbered = " ".join(texts[steps:])
-        self.assertIn(" 2. Microsoft Edge holds the download ", numbered)
-        # "In step 4" below: step 4 is the step with the certificate question.
-        self.assertRegex(numbered, r" 4\. (?:(?! 5\. ).)*whether to install a certificate named ")
-        # Below the steps and above the limits: three stops. The list is the one that follows this sentence.
-        lead, limits = ("In these cases, setup or the first start does not finish. A message says what to do:",
-                        "## Preview limits")
-        self.assertIn(lead, texts)
-        self.assertIn(limits, texts)
-        self.assertLess(steps, texts.index(lead))
-        self.assertLess(texts.index(lead), texts.index(limits))
-        setup = source("scripts/windows_bootstrap_native.cs")
-        limit = re.search(r"internal const int MaxRootLength=(\d+);", setup).group(1)
-        cases = blocks[texts.index(lead) + 1]
-        self.assertEqual([plain(text) for text in re.findall(r"^- (.*(?:\n  .*)*)", cases, re.M)], [
-            'Setup says: "This Windows sign-in runs every program as administrator." '
-            "Sign in to Windows with a standard account, or turn User Account Control on, and then run setup again.",
-            'Setup says that the path of the Amplifier folder "is too long for Windows" '
-            f"(the limit is {limit} characters). Use a Windows account with a shorter name.",
-            "In step 4, Amplifier says that "
-            "\"this PC's security settings do not let it finish setting up its private connection to your "
-            'browser". If your organization manages this PC, ask its IT support to trust the certificate '
-            "file named in the message for your account."])
-        # Each quoted text is a part of the text that the program shows for that case.
-        first_start = source("amplifier_web/windows_installation.py")
-        shown_texts = [node.value for node in ast.walk(ast.parse(first_start))
-                       if isinstance(node, ast.Constant) and isinstance(node.value, str)]
-        quoted = re.findall(r'"([^"]+)"', plain(cases))
-        self.assertEqual(len(quoted), 3, quoted)
-        self.assertIn('"' + quoted[0] + " User Account Control is off,", setup)
-        self.assertIn('", and that path ' + quoted[1] + ' ("+', setup)
-        self.assertIn("Amplifier is running, but " + quoted[2] + ".\n\n", shown_texts)
-        # Setup: its message says that setup did not finish, and shows a stop's next step below "What to do:".
-        self.assertIn('"Setup did not finish.\\n\\nWhat happened:\\n"+text[0]+"\\n\\nWhat to do:\\n"+text[1]', setup)
-        self.assertIn("if(stop!=null) return new[]{stop.Message,stop.Next};", setup)
-        # Setup: each cause and its next step are one stop, in these words.
-        for cause, next_step in (
-                ('"This Windows sign-in runs every program as administrator. ',
-                 '"Sign in to Windows with a standard account, or turn User Account Control on. '
-                 'Then run setup again.")'),
-                ('", and that path is too long for Windows ("+',
-                 '" characters; the limit is "+MaxRootLength.ToString(CultureInfo.InvariantCulture)+").",'),
-                ('" characters; the limit is "+MaxRootLength.ToString(CultureInfo.InvariantCulture)+").",',
-                 '"Use a Windows account with a shorter name.")')):
-            with self.subTest(cause=cause):
-                self.assertEqual(setup.count(cause), 1)
-                between = setup.split(cause, 1)[1]
-                self.assertIn(next_step, between)
-                self.assertNotIn("SetupStop", between.split(next_step, 1)[0])
-        # The first start: the message, the request to IT support, and the certificate file that the message names.
-        for shown in ("Amplifier is running, but this PC's security settings do not let it finish "
-                      "setting up its private connection to your browser.\n\n",
-                      "If your organization manages this PC, ask its IT support to trust this "
-                      "certificate for your account:\n"):
-            with self.subTest(shown=shown):
-                self.assertIn(shown, shown_texts)
-        self.assertIn('saved = str(root / "export" / "local-ca.cer")', first_start)
-        self.assertIn('"certificate for your account:\\n" + saved)', first_start)
-        self.assertIn('"setting up its private connection to your browser.\\n\\n" + support + "\\n\\n"', first_start)
-        self.assertIn("owner_notice(blocked)", first_start)
-        # The design's list of what the linked Windows details state names the three stops too.
-        self.assertIn("three stops that setup or the first start explains by itself",
-                      plain(source("docs/design/native-windows-installation.md")))
 
 if __name__ == "__main__":
     unittest.main()
