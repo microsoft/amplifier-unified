@@ -125,10 +125,10 @@ def test_every_operation_passes_an_admission_check_before_it_does_anything():
 
 def test_the_account_record_is_written_where_the_user_cannot_change_it():
     source = FIXTURE.read_text(encoding="utf-8")
-    run = source[source.index("def run():"):source.index("PROFILE = ")]
+    run = source[source.index("def create_signed_in_account("):source.index("PROFILE = ")]
     # The stage takes nothing from the folder above: administrators and Windows change it, the user reads it.
     assert ('"/inheritance:r", "/grant:r",\n'
-            '                             f"*{ADMINISTRATORS}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", f"*{sid}:(OI)(CI)RX", "/Q"])'
+            '                         f"*{ADMINISTRATORS}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", f"*{sid}:(OI)(CI)RX", "/Q"])'
             ) in run
     assert run.index('"/inheritance:r"') < run.index('record = stage / "account.json"') \
         < run.index('need(owner == ADMINISTRATORS') < run.index("sign_in(name, password)")
@@ -1985,7 +1985,7 @@ def test_the_steps_are_the_consumer_journey_in_setups_order(case):
 
 def test_the_password_is_never_written_printed_or_put_on_a_command_line():
     source = FIXTURE.read_text(encoding="utf-8")
-    run = source[source.index("def run():"):source.index("PROFILE = ")]
+    run = source[source.index("def create_signed_in_account("):source.index("PROFILE = ")]
     # Made once, in the process that creates the user.
     assert source.count("new_password(") == 2 and run.count("password = new_password(name)") == 1
     # Every line of code that uses the name, in the order of the file. A new use fails here until it is read.
@@ -2004,7 +2004,9 @@ def test_the_password_is_never_written_printed_or_put_on_a_command_line():
         "def sign_in(name, password):",
         'remember(computer + "\\\\" + name, password)',
         "password = new_password(name)", "sid = create_user(name, password, mark)",
-        "viewer, session = sign_in(name, password)", "viewer, session = sign_in(name, password)", "del password"]
+        "viewer, session = sign_in(name, password)", "return name, password, sid, viewer, session",
+        "name, password, sid, viewer, session = create_signed_in_account(prepared, report)",
+        "viewer, session = sign_in(name, password)", "del password"]
     sign_in = source[source.index("def sign_in(name, password):"):source.index("def sign_out(name, viewer):")]
     # The sign-in keeps it in memory of the runner's own logon only, and forgets it in every case.
     remember = source[source.index("def remember(user, password):"):source.index("def forget():")]
@@ -2049,10 +2051,11 @@ def test_the_password_holds_no_three_characters_in_a_row_of_the_users_name(case,
 def test_the_workflow_cannot_skip_and_always_removes_the_account():
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     assert set(workflow["on"]) == {"workflow_dispatch", "pull_request"}
-    assert workflow["permissions"] == {"contents": "read"}
-    assert set(workflow["jobs"]) == {"windows-standard-account", "portable-checks"}
+    assert workflow["permissions"] == {"contents": "read", "actions": "read"}
+    assert set(workflow["jobs"]) == {"windows-standard-account", "portable-checks", "online-installer"}
     job = workflow["jobs"]["windows-standard-account"]
-    assert job["runs-on"] == "windows-latest" and "if" not in job and "continue-on-error" not in job and "needs" not in job
+    assert job["runs-on"] == "windows-latest" and job["if"] == "${{ !inputs.online_installer }}"
+    assert "continue-on-error" not in job and "needs" not in job
     assert job["env"]["AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER"] == "1"
     steps = job["steps"]
     assert all("continue-on-error" not in step for step in steps)
@@ -2107,7 +2110,7 @@ def test_the_workflow_runs_every_case_of_this_file_and_a_case_that_did_not_run_f
     first, last = run["run"].splitlines()
     log = '"$RUNNER_TEMP/portable-checks.log"'
     # The whole file, with no selection of cases.
-    assert first == f"uv run --no-sync pytest -q -ra -p no:cacheprovider {name} | tee {log}"
+    assert first == f"uv run --no-sync pytest -q -ra -p no:cacheprovider {name} tests/test_consumer_inno_native.py | tee {log}"
     start = f"tail -n 1 {log} | grep -E '"
     assert last.startswith(start) and last.endswith("'") and "'" not in last[len(start):-1]
     wanted = last[len(start):-1]
@@ -2152,7 +2155,7 @@ def test_the_case_fails_when_a_step_fails():
 
 def test_the_account_is_recorded_for_removal_before_windows_creates_it():
     source = FIXTURE.read_text(encoding="utf-8")
-    run = source[source.index("def run():"):source.index("PROFILE = ")]
+    run = source[source.index("def create_signed_in_account("):source.index("PROFILE = ")]
     assert run.index('save("ownership.json", {"user": name, "mark": mark})') < run.index("create_user(name, password, mark)") \
         < run.index('save("ownership.json", {"user": name, "mark": mark, "sid": sid})') \
         < run.index("need(account_comment(name) == mark")
@@ -2162,7 +2165,7 @@ def test_the_account_is_recorded_for_removal_before_windows_creates_it():
 def test_the_user_signs_in_only_after_the_accounts_sid_is_recorded():
     # So the cleanup has the SID of every account that signed in. It names the user's task and profile by it.
     source = FIXTURE.read_text(encoding="utf-8")
-    run = source[source.index("def run():"):source.index("PROFILE = ")]
+    run = source[source.index("def create_signed_in_account("):source.index("PROFILE = ")]
     recorded = run.index('save("ownership.json", {"user": name, "mark": mark, "sid": sid})')
     for start in ("sign_in(", "in_session(", 'task("start"'):
         assert start not in run[:recorded], start
@@ -2182,11 +2185,11 @@ def test_an_account_without_a_comment_is_never_read_as_absent():
 
 def test_the_end_of_a_recorded_process_is_required_on_windows_before_the_user_exists():
     source = FIXTURE.read_text(encoding="utf-8")
-    run = source[source.index("def run():"):source.index("PROFILE = ")]
+    run = source[source.index("def create_signed_in_account("):source.index("PROFILE = ")]
     assert run.index('report["recordedProcess"] = recorded_process_check()') < run.index("create_user(")
     assert ('need(report["recordedProcess"] == {"createdAtItsStart": True, "withAnotherCreationTime": "absent",\n'
-            '                                           "thenItStillRuns": True, "withItsOwnRecord": "ended",\n'
-            '                                           "thenItHasEnded": True},') in run
+            '                                       "thenItStillRuns": True, "withItsOwnRecord": "ended",\n'
+            '                                       "thenItHasEnded": True},') in run
     check = source[source.index("def recorded_process_check(windows=None, start=None):"):
                    source.index("def ask_to_end_programs(name):")]
     # Another creation time first, while the program runs. Then its own record.
