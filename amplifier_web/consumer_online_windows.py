@@ -399,7 +399,7 @@ def _cleanup_maintenance(root):
 
 
 async def _retire_preparation(root, operation):
-    """Retire only an unused stage, authorized by the current healthy host.
+    """Retire only an unused stage beside a verified running or stopped install.
 
     No missing historical result is inferred. The earlier request and its
     unverified outcome stay in temp; a subsequent install is a new operation.
@@ -442,14 +442,21 @@ async def _retire_preparation(root, operation):
         owner = refresh.TaskService(home)
         refresh._outside(owner)
         run = owner.run()
-        if run is None or owner.launcher != payload.prefix(root):
-            raise ValueError('The current installation must be running and confirmed before repairing its unused stage.')
+        if owner.launcher != payload.prefix(root):
+            raise ValueError('The current installation and its task launcher differ.')
+        stopped_task = None
+        if run is None:
+            observed, spec = upgrade._stopped(root, home=home)
+            if spec != owner.spec:
+                raise ValueError('The current installation task changed. Its files were kept.')
+            stopped_task = observed['xml']
 
         def unchanged():
-            observed, spec = service._read(home)
+            observed, spec = (upgrade._stopped(root, stopped_task, home=home)
+                              if run is None else service._read(home))
             pending = refresh.read_json(home, refresh.REQUEST)
             if (paths.home(root) != home or spec != owner.spec
-                    or observed.get('state') != 4 or observed.get('instances') != 1
+                    or (observed.get('state'), observed.get('instances')) != ((3, 0) if run is None else (4, 1))
                     or owner.run() != run or owner.handoff_in_flight() or uninstall.unfinished(root)
                     or refresh.read_json(home, refresh.JOURNAL) is not None
                     or pending is not None and pending.get('status') != 'closed'
@@ -458,17 +465,22 @@ async def _retire_preparation(root, operation):
                 raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
 
         unchanged()
-        selected = target or current
-        health = await installation_health.status(home, expected={
-            key: selected[key] for key in ('version', 'revision')})
-        if (health.get('ok') is not True or health.get('processVerified') is not True
-                or health.get('pid') != run['pid'] or health.get('created') != run['created']):
-            raise ValueError('The current installation did not confirm its private authenticated health.')
+        if run is not None:
+            selected = target or current
+            health = await installation_health.status(home, expected={
+                key: selected[key] for key in ('version', 'revision')})
+            if (health.get('ok') is not True or health.get('processVerified') is not True
+                    or health.get('pid') != run['pid'] or health.get('created') != run['created']):
+                raise ValueError('The current installation did not confirm its private authenticated health.')
         references = [str(root / 'new'), str(root / 'temp' / (stem + '-maintenance.json')),
                       str(Path(request['payload']))]
-        if await asyncio.to_thread(application_retention.process_references, references):
-            raise ValueError('The earlier setup is still in use. Close its window before repairing.')
-        unchanged()
+        if run is None:
+            # Task state alone cannot establish that its old host or workers
+            # exited. The normal stopped owner checks the saved native run;
+            # the same one process observation also covers installed runtimes.
+            references.extend((str(root / 'host'), str(home)))
+            if target is not None:
+                references.append(str(target['prefix']))
         with removal.folder(root) as owned:
             if evidence is None:
                 identity = owned.identity('new')
@@ -481,9 +493,14 @@ async def _retire_preparation(root, operation):
                             'started': started, 'startedSha256': hashlib.sha256(raw_started).hexdigest(),
                             'requestSha256': hashlib.sha256(raw_request).hexdigest(),
                             'selection': selection.decode(), 'stage': identity}
-                # A finite copy of the existing operation, not a second state
-                # machine. If removal is interrupted it identifies this same
-                # directory; it never supplies authority to stop/replace a host.
+            # Observe processes after the potentially long payload verification,
+            # then recheck the exact task and operation immediately before removal.
+            if await asyncio.to_thread(application_retention.process_references, references):
+                raise ValueError('The installation or earlier setup is still in use. Keep its files until it has stopped.')
+            unchanged()
+            if previous is None:
+                # This finite copy never supplies authority to stop/replace a
+                # host. Partial removal can continue only for this same identity.
                 temporary.publish_private(stem + '-previous.json', _json(evidence))
             unchanged()
             result = owned.remove(['new'], expected_folders={'new': evidence['stage']})
@@ -680,6 +697,40 @@ def continue_finish(request_path):
                    home=str(home), installationComplete=True, continued=True, requestRetained=retained)
 
 
+def _retain_failure(request_path, error):
+    """Keep closed command facts beside the original request, never its output."""
+    from .windows_files import address, directory
+    from .update_diagnostics import command_attempts, exception_facts, probe_record, PROBE_PREFIX
+    match = re.fullmatch(r'online-([a-f0-9]{32})-(fresh|legacy|maintenance|finish)\.json', request_path.name)
+    if request_path.parent.name != 'temp' or match is None:
+        return
+    root = address(request_path.parent.parent)
+    with directory(root / 'temp', owned_root=root) as owned:
+        raw = owned.read_private(request_path.name, limit=1024 * 1024)
+        request = json.loads(raw)
+        operation, phase = match.groups()
+        if (not isinstance(request, dict) or request.get('operation') != operation
+                or request.get('phase') != phase or request.get('root') != str(root)):
+            return
+        detail = getattr(error, 'diagnostic_facts', {})
+        detail = detail if isinstance(detail, dict) else {}
+        safe = command_attempts([detail])
+        facts = safe[0] if safe else {}
+        attempts = command_attempts(detail.get('commandAttempts'))
+        if attempts:
+            facts['commandAttempts'] = attempts
+        if isinstance(detail.get('probe'), dict):
+            probe = probe_record(PROBE_PREFIX + json.dumps(detail['probe']))
+            if probe:
+                facts['probe'] = probe
+        value = {'schemaVersion': 1, 'operation': operation, 'phase': phase,
+                 'status': 'unknown', 'requestSha256': hashlib.sha256(raw).hexdigest(),
+                 'error': exception_facts(error), 'facts': facts}
+        # Never replace a retained failure with a later attempt or include raw
+        # stdout/stderr, command arguments, environment or exception messages.
+        owned.publish_private(request_path.stem + '-failure.json', _json(value))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--request', required=True, type=Path)
@@ -699,6 +750,10 @@ def main(argv=None):
             request = json.loads(paths.raw(root, request_path.relative_to(root)))
             result = asyncio.run(_effect(request))
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+        try:
+            _retain_failure(args.request, error)
+        except Exception:
+            pass  # Optional diagnostics must not replace the original failure.
         result = {'schemaVersion': 1, 'ok': False, 'status': 'unknown',
                   'message': str(error)}
     print(json.dumps(result, sort_keys=True))

@@ -69,6 +69,10 @@ host as administrator.
 The selected installation backend owns phase deadlines and recovery. The neutral
 bootstrap waits for that owner's result; it adds no overall deadline that can
 terminate the owner while a maintenance or finish child is still running.
+Windows Repair can retire an unused preparation beside a currently verified,
+stopped installation without starting it. Existing task/process and exact-stage
+checks still apply; an unfinished replacement remains unknown. The new operation
+preserves the stopped preference and keeps the earlier failure as history.
 
 ## Certificate trust
 
