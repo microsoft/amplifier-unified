@@ -2671,7 +2671,10 @@ def test_runtime_cache_is_selected_after_fresh_resolution_with_only_family_resto
     assert resolve < key < restore
     assert '--refresh --upgrade' in steps[resolve]['run']
     assert steps[restore]['with']['key'] == '${{ steps.runtime-cache.outputs.key }}'
-    assert steps[restore]['with']['restore-keys'] == '${{ steps.runtime-cache.outputs.restore-key }}'
+    assert steps[restore]['with']['restore-keys'].splitlines() == [
+        '${{ steps.runtime-cache.outputs.restore-key }}',
+        "${{ steps.runtime-cache.outputs.restore-key == 'release-runtime-v2-01e486c61c3cd429c2e6dfdd1fa59b54b8ecf4bf722cfa74d2c2d890b773f540-' && 'release-runtime-v1-847b9e8c07375ecd5ca04cbc22e12b3d3c28ce079fda117dab672a9bb5ef7654' || '' }}",
+    ]
     assert 'runtime-build-cache' in steps[restore]['with']['path']
     install = next(i for i, step in enumerate(steps) if 'uv sync --project' in step.get('run', ''))
     save = next(i for i, step in enumerate(steps) if step.get('uses') == 'actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830')
