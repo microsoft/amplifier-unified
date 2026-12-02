@@ -7,7 +7,7 @@ keeps your existing chats and settings. An internet connection is required.
 
 | Computer | Download |
 | --- | --- |
-| Windows 11, Intel or AMD | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/AmplifierSetup-0.141.4-windows-x86_64.exe) |
+| Windows 11, Intel or AMD | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/AmplifierSetup-0.141.15-windows-x86_64.exe) |
 | Windows 11, ARM64 | Not available yet. |
 | Mac, Apple silicon | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/Amplifier-Installer.pkg) |
 | Mac, Intel | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/Amplifier-Installer.pkg) — preview. |
