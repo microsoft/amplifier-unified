@@ -138,7 +138,16 @@ async def test_safe_update_calls_actual_between_turn_child_pause_release_and_res
         events.append((kind, payload))
     async def until(predicate):
         async with asyncio.timeout(5):
-            while not predicate():
+            while True:
+                try:
+                    if predicate():
+                        return
+                except ValueError as error:
+                    # The worker replaces the saved controls while this poll reads
+                    # them, and the reader refuses a file that changes under it.
+                    # That is no result yet: read again.
+                    if 'changed while being' not in str(error):
+                        raise
                 await asyncio.sleep(.01)
     try:
         await runtime.start(session, emit)
