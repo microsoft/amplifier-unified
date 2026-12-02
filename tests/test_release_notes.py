@@ -151,28 +151,30 @@ def test_invalid_previous_notice_titles_rejected(previous):
 
 async def test_exact_release_history_includes_skipped_versions_and_failure_does_not_block_update(monkeypatch):
     from unittest.mock import AsyncMock
-    monkeypatch.setattr(app_updates.components,'updates',AsyncMock(return_value=[]))
-    monkeypatch.setattr(app_updates.shutil,'which',lambda _:'/tool')
+    from amplifier_web import consumer_updates, release_channels
+    from test_release_channels import artifact, recipe
+    chosen = recipe('99.0.0')
+    monkeypatch.setattr(release_channels, 'resolve', lambda name: {
+        'channel': name, 'recipe': chosen, 'artifact': artifact('release.json')})
+    monkeypatch.setattr(consumer_updates, 'current_delivery', lambda: None)
+    monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=True))
+    monkeypatch.setattr(app_updates, 'process', lambda *a, **k: pytest.fail('No Git/resolver'))
+    monkeypatch.setattr(app_updates, 'github_read', lambda *a, **k: pytest.fail('No API'))
     calls=[]
-    async def process(*args,**kwargs):
-        calls.append(args)
-        if args[0]=='git':return 'a'*40+'\trefs/tags/v99.0.0'
-        if args[-1].endswith('/latest'):return json.dumps({'tag_name':'v99.0.0'})
-        assert args[-1].endswith('release-notes.json?ref='+'a'*40)
-        return document([entry(),entry('98.0.0')])
-    monkeypatch.setattr(app_updates,'process',process)
-    async def metadata(path, **kwargs):
-        return await app_updates.process('gh', 'api', path)
-    monkeypatch.setattr(app_updates, 'github_read', metadata)
+    expected_url = ('https://raw.githubusercontent.com/microsoft/amplifier-unified/'
+                    + chosen['revision'] + '/amplifier_web/release-notes.json')
+    def notes(url):
+        calls.append(url)
+        return document([entry(),entry('98.0.0')]).encode()
+    monkeypatch.setattr(release_channels, 'read_public', notes)
     checked=await app_updates.check()
     assert checked['status']=='update'
     assert [row['version'] for row in checked['releaseNotes']][:2]==['99.0.0','98.0.0']
-    assert len(calls)==3
-    original=process
-    async def missing(*args,**kwargs):
-        if 'contents/' in args[-1]:raise RuntimeError('private credentials must not leak')
-        return await original(*args,**kwargs)
-    monkeypatch.setattr(app_updates,'process',missing)
+    assert calls == [expected_url]
+    def missing(url):
+        assert url == expected_url
+        raise RuntimeError('private credentials must not leak')
+    monkeypatch.setattr(release_channels,'read_public',missing)
     checked=await app_updates.check()
     assert checked['status']=='update' and checked['releaseNotesWarning']
     assert checked['releaseNotes'][0]['version']==__version__

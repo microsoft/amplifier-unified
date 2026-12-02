@@ -30,7 +30,7 @@ class Manager:
         self.busy = False
         self.published = []
         self.saved = []
-        self.service = SimpleNamespace(data_dir=home, lock=asyncio.Lock(), instance_id='host',
+        self.service = SimpleNamespace(data_dir=home, lock=asyncio.Lock(), instance_id='host', closed=False,
             state={'settings': {'updates': {'autoCheck': True, 'autoInstall': True}},
                 'updates': {'phase': 'idle', 'currentStatus': self.health()}},
             _save_changes=lambda **kw: self.saved.append(copy.deepcopy(self.state)))
