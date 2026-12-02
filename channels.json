@@ -56,9 +56,9 @@
     },
     "recommended": {
       "darwin-aarch64": {
-        "sha256": "0b33c714f6343e15a93756a1efa4b8bd44462c3237de33ab3fdbb675e306534e",
-        "size": 959,
-        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.141.9/amplifier-release-0.141.9-darwin-aarch64.json"
+        "sha256": "e1f2d867e7d18467aaf112128ca22171f57f80a90c267f29a1a15937d9309320",
+        "size": 964,
+        "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.141.10/amplifier-release-0.141.10-darwin-aarch64.json"
       },
       "darwin-x86_64": {
         "sha256": "7f144d5b9de79206cdc01ade476b7f73b6f893738f45d1a2cb8e8addd814c612",
