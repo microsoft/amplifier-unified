@@ -1,9 +1,12 @@
 """Installed runtime preparation reuses its qualified complete payload."""
 import asyncio
+import json
+from types import SimpleNamespace
 
 import pytest
 
 from amplifier_web import consumer_updates, installation_runtime as setup, updates
+from amplifier_web import update_health as health
 
 
 @pytest.fixture
@@ -77,3 +80,74 @@ def test_environment_without_the_installed_proof_is_not_prepared(tmp_path, monke
     monkeypatch.setattr(setup, "_prepare_baseline", forbidden)
     with pytest.raises(ValueError, match="Incomplete consumer runtime selection"):
         asyncio.run(setup.prepare(tmp_path))
+
+
+@pytest.mark.parametrize("connection_required", [False, True])
+def test_packaged_setup_health_uses_one_canonical_read_without_legacy_receipts(
+        tmp_path, monkeypatch, selection, connection_required):
+    from amplifier_web import runtime_environment
+    record, calls = selection
+    monkeypatch.setattr(setup, "_needs_connection", lambda home: connection_required)
+    def legacy_receipt(*args):
+        pytest.fail("A packaged inventory needs no legacy dependency receipt")
+    monkeypatch.setattr(runtime_environment, "receipt_directory", legacy_receipt)
+    proof = health.setup_evidence(SimpleNamespace(home=tmp_path))
+    assert proof == {"setupRecord": True, "packageCount": len(record["componentGraph"])}
+    assert calls == [tmp_path]  # No second inventory read or a synthesized receipt.
+    checked = {"phase": "checked", "sequence": {"stage": "complete"},
+               "application": {"status": "current"}, "items": []}
+    status = health.current(checked, proof)
+    assert status["status"] == "current" and status["actionRequired"] is False
+    assert "installed as recorded" in status["detail"] and "qualified" not in status["detail"]
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("bundle_digest", [None, "", "changed"])
+def test_packaged_setup_health_needs_its_verified_bundle_identity(tmp_path, selection, bundle_digest):
+    record, _ = selection
+    record["consumerBundle"]["manifestSha256"] = bundle_digest
+    assert health.setup_evidence(SimpleNamespace(home=tmp_path)) == {}
+
+
+def test_packaged_setup_health_keeps_a_refused_payload_unverified(tmp_path, monkeypatch, selection):
+    def invalid(home):
+        raise ValueError("Selected payload changed")
+    monkeypatch.setattr(consumer_updates, "running_qualification", invalid)
+    assert health.setup_evidence(SimpleNamespace(home=tmp_path)) == {}
+
+
+@pytest.mark.parametrize("pointer", [{"current": "b" * 32}, {"previous": "b" * 32}])
+def test_packaged_setup_health_never_replaces_a_generation_proof(tmp_path, monkeypatch, selection, pointer):
+    _, calls = selection
+    monkeypatch.setattr(updates, "active_release", lambda home: pointer)
+    assert health.setup_evidence(SimpleNamespace(home=tmp_path)) == {}
+    assert calls == []
+
+
+def test_packaged_setup_health_rechecks_the_selection_after_inventory(tmp_path, monkeypatch, selection):
+    record, calls = selection
+    def selected(home):
+        calls.append(home)
+        pointer = home / "updates/active.json"
+        pointer.parent.mkdir()
+        pointer.write_text(json.dumps({"current": "b" * 32}))
+        return record
+    monkeypatch.setattr(consumer_updates, "running_qualification", selected)
+    assert health.setup_evidence(SimpleNamespace(home=tmp_path)) == {}
+    assert calls == [tmp_path]
+
+
+def test_packaged_setup_health_cannot_clear_failure_or_authorize_preparation(tmp_path, selection):
+    from amplifier_web.update_partial import Preparation
+    manager = SimpleNamespace(home=tmp_path)
+    proof = health.setup_evidence(manager)
+    assert proof.get("setupRecord") is True
+    failure = {"kind": "ecosystem", "status": "failed", "at": 5, "phase": "ecosystem-validation"}
+    state = {"phase": "checked", "sequence": {"stage": "complete"},
+             "application": {"status": "current"}, "items": [],
+             "diagnostics": {"activeFailures": {"one": {"latest": failure}}}}
+    assert health.current(state, proof)["title"] == "Update could not finish"
+    stage = tmp_path / "candidate"
+    with pytest.raises(ValueError, match="verified working component generation"):
+        asyncio.run(Preparation(manager, stage, []).verify_baseline())
+    assert not stage.exists() and updates.active_release(tmp_path) == {}
