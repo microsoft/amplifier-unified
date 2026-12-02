@@ -455,9 +455,10 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
             state.update(phase='installed', pendingRestart=None, pendingReplacement=None, pendingApp=None, appAvailable=application.get('status')=='update' if selected else False,
                          installedAt=time.time(), error=None, detail=detail)
             # Keep the confirmed app result independently of subsequent component
-            # attempts and the bounded diagnostic history. Consumers must match
-            # its version/revision to the running installation, never the latest
-            # available release or a prepared candidate.
+            # attempts and the bounded diagnostic history. Verifying the current
+            # app requires its version/revision to match the running installation,
+            # never the latest release or a candidate. A matching completed batch
+            # still covers earlier failures after a later external installation.
             state['applicationResult'] = {'attemptId': target['attemptId'], 'phase': phase,
                 'version': identity['version'], 'revision': identity['revision'],
                 'verifiedAt': time.time(), **archive_result}

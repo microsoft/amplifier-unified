@@ -60,7 +60,7 @@ def acknowledged_app_with_old_component_history():
     return state, proof
 
 
-@pytest.mark.parametrize('case', ['old', 'newer', 'activation', 'invalid-ack', 'graph', 'config'])
+@pytest.mark.parametrize('case', ['old', 'newer', 'activation', 'invalid-ack', 'graph', 'config', 'later-installation'])
 def test_app_success_and_selected_component_attention_are_distinct(case):
     state, proof = acknowledged_app_with_old_component_history()
     selected = state['diagnostics']['activeFailures']['3']['latest']
@@ -74,6 +74,8 @@ def test_app_success_and_selected_component_attention_are_distinct(case):
         proof = {}
     elif case == 'config':
         proof['configurationChanged'] = True
+    elif case == 'later-installation':
+        state['application'].update(current='0.100.3', runningRevision='3' * 40)
     before = copy.deepcopy(state)
     result = health.current(state, proof)
     assert result['actionRequired'] and result['status'] != 'current'
@@ -497,8 +499,8 @@ def test_later_complete_verified_graph_is_current_for_older_preparation_failures
     assert m.diagnostics.state==before
 
 
-@pytest.mark.parametrize('case',['covered','unknown-features','missing-feature','retired-feature','newer','wrong-running'])
-def test_application_result_covers_old_generic_candidate_failure_only_with_current_scope(case):
+@pytest.mark.parametrize('case',['covered','unknown-features','missing-feature','retired-feature','newer','later-installation'])
+def test_application_result_covers_old_generic_candidate_failure_with_completed_scope(case):
     u={'phase':'checked','sequence':{'stage':'complete'},'application':{'status':'current','current':'0.60.1','runningRevision':'a'*40},
        'applicationResult':{'phase':'restart-ack','attemptId':'a'*32,'revision':'a'*40,'version':'0.60.1','verifiedAt':30},
        'diagnostics':{'completedBatches':[{'kind':'application','phase':'restart-ack','attemptId':'a'*32,'revision':'a'*40,'startedAt':20,'completedAt':31,'applicationExtras':['decisions-jev']}],
@@ -508,9 +510,70 @@ def test_application_result_covers_old_generic_candidate_failure_only_with_curre
     elif case=='missing-feature':failure['applicationExtras']=['tui']
     elif case=='retired-feature':u['diagnostics']['completedBatches'][0]['applicationExtras']=['managed-browser']
     elif case=='newer':failure['at']=32
-    elif case=='wrong-running':u['application']['runningRevision']='b'*40
+    elif case=='later-installation':u['application'].update(current='0.60.2',runningRevision='b'*40)
     value=health.current(u,{'generation':'c'*32,'startedAt':20,'verifiedAt':31,'packages':{'example'}})
-    assert (value['status']=='current')==(case=='covered')
+    assert (value['status']=='current')==(case in {'covered','later-installation'})
+
+
+@pytest.mark.parametrize('case', [
+    'external-installation', 'wrong-attempt', 'wrong-revision', 'missing-batch',
+    'missing-result-attempt', 'invalid-result-version', 'invalid-result-revision',
+    'unconfirmed-restart', 'completion-order', 'later-failure', 'during-completion',
+    'unknown-features', 'uncovered-feature', 'current-error', 'interrupted',
+    'pending-restart', 'pending-replacement', 'pending-app',
+    'component-failure', 'missing-component-proof',
+])
+def test_external_installation_keeps_only_proven_earlier_application_failures_in_history(case):
+    # Spark-2: an older update completed after a background failure. External
+    # setup later changed the running app, without changing that original result.
+    failure = {'id': '1' * 32, 'attemptId': '2' * 32, 'revision': 'a' * 40,
+               'kind': 'application', 'phase': 'background-update', 'status': 'failed',
+               'at': 10, 'applicationExtras': []}
+    state = {'phase': 'checked', 'error': None, 'available': 0, 'items': [],
+             'sequence': {'stage': 'complete', 'install': False},
+             'application': {'status': 'current', 'current': '0.141.4',
+                             'revision': 'c' * 40, 'runningRevision': 'c' * 40},
+             'applicationResult': {'phase': 'restart-ack', 'attemptId': '3' * 32,
+                 'revision': 'b' * 40, 'version': '0.141.2', 'verifiedAt': 30},
+             'diagnostics': {'lastFailure': failure, 'activeFailures': {'old': {'latest': failure}},
+                 'completedBatches': [{'kind': 'application', 'phase': 'restart-ack',
+                     'attemptId': '3' * 32, 'revision': 'b' * 40,
+                     'startedAt': 20, 'completedAt': 31, 'applicationExtras': []}]}}
+    evidence = {'generation': '4' * 32, 'startedAt': 1, 'verifiedAt': 2, 'packages': set()}
+    batch = state['diagnostics']['completedBatches'][0]
+    if case == 'wrong-attempt':batch['attemptId'] = '5' * 32
+    elif case == 'wrong-revision':batch['revision'] = 'd' * 40
+    elif case == 'missing-batch':state['diagnostics']['completedBatches'] = []
+    elif case == 'missing-result-attempt':state['applicationResult'].pop('attemptId')
+    elif case == 'invalid-result-version':state['applicationResult']['version'] = 'unknown'
+    elif case == 'invalid-result-revision':
+        state['applicationResult']['revision'] = batch['revision'] = 'unknown'
+    elif case == 'unconfirmed-restart':state['applicationResult']['phase'] = 'restart-request'
+    elif case == 'completion-order':batch['completedAt'] = 29
+    elif case == 'later-failure':failure['at'] = 32
+    elif case == 'during-completion':failure['at'] = 25
+    elif case == 'unknown-features':failure.pop('applicationExtras')
+    elif case == 'uncovered-feature':failure['applicationExtras'] = ['tui']
+    elif case == 'current-error':state['error'] = 'A current operation failed.'
+    elif case == 'interrupted':state['phase'] = 'interrupted'
+    elif case == 'pending-restart':state['pendingRestart'] = {'requestStatus': 'rejected'}
+    elif case == 'pending-replacement':state['pendingReplacement'] = {'unconfirmed': True}
+    elif case == 'pending-app':state['pendingApp'] = {'revision': 'd' * 40}
+    elif case == 'component-failure':failure.update(kind='ecosystem', phase='ecosystem-activation')
+    elif case == 'missing-component-proof':evidence = {}
+    before = copy.deepcopy(state)
+    value = health.current(state, evidence)
+    assert (value['status'] == 'current') is (case == 'external-installation')
+    if case == 'external-installation':
+        assert not value['actionRequired'] and 'selectedFailure' not in value
+        assert 'restart was verified' not in value['detail']
+        assert not any(item['id'] == 'updates:current' for item in snapshot({
+            'updates': {**state, 'currentStatus': value}})['items'])
+    elif case == 'missing-component-proof':
+        assert value['status'] == 'unverified' and 'selectedFailure' not in value
+    elif case not in {'pending-app', 'pending-restart', 'pending-replacement'}:
+        assert value['actionRequired']
+    assert state == before
 
 
 @pytest.mark.parametrize('case', [

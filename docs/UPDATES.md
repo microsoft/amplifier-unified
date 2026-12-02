@@ -880,8 +880,13 @@ cancelled before it has published the result of that read, or its own error,
 the update owner's next pass that no hold stops makes the read and
 publishes what it found.
 No installation or model call runs just to clear old attention.
-An exact verified app restart also supersedes older candidate failures only when
-their requested feature scope is known and present. Intentional local source
+An exact verified app restart also supersedes earlier application failures only when
+their requested feature scope is known and present. Its matching saved result and
+completed batch keep that historical coverage after a later external installation;
+replacing the app does not revive already covered failures. Claims that the current
+app's restart was verified still require that result's version and revision to
+match the running app. Neither use changes a receipt, and newer failures or pending
+and uncertain operations retain their existing precedence. Intentional local source
 changes remain protected, informational customization rather than repair debt.
 Unrelated application updates must not age the selected component activation out
 of its proof. The existing fifty-event overview keeps that selection's original
