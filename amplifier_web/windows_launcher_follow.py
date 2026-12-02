@@ -12,11 +12,11 @@ import uuid
 _WINDOWS = sys.platform == 'win32'
 _POLL_SECONDS = 45
 
-# The label that the bundled page gives its install button when the status
-# has the action 'install'. The texts below name the button, so they change
+# The label that the bundled page gives its install button for an available
+# update with action 'install'. The texts below name the button, so they change
 # together with that label (tests/test_windows_launcher_follow.py reads it
 # from the bundled page).
-_BUTTON = 'Retry installation'
+_BUTTON = 'Update Amplifier'
 
 # These are server text, not a second update-health policy.
 _TEXT = {
