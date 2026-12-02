@@ -466,9 +466,10 @@ def test_post_release_manual_guard_and_report_share_verified_identity():
                  "github.event.workflow_run.head_repository.full_name == github.repository")
     manual = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
     nightly = "github.event_name == 'schedule' && github.ref == 'refs/heads/main'"
-    assert ' '.join(resolve['if'].split()) == f"({nightly}) || ({manual} && inputs.recipe_url == '') || ({automatic})"
+    ordinary = "inputs.recipe_url == '' && inputs.composed_version == '' && inputs.composed_revision == ''"
+    assert ' '.join(resolve['if'].split()) == f"({nightly}) || ({manual} && {ordinary}) || ({automatic})"
     assert ' '.join(report['if'].split()) == (
-        "always() && inputs.recipe_url == '' && needs.resolve.outputs.publication_status != 'not-published' && "
+        f"always() && {ordinary} && needs.resolve.outputs.publication_status != 'not-published' && "
         "(needs.resolve.result != 'success' || github.event_name != 'workflow_run') && "
         f'(({nightly}) || ({manual}) || ({automatic}))')
     assert resolve['outputs'] == {
