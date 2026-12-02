@@ -1,9 +1,58 @@
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
 from amplifier_web import application_generations as generations
 from amplifier_web.app_component_graph import normalized, digest
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX pointer metadata')
+def test_restored_binding_first_read_and_replace_allow_access_time_update(tmp_path):
+    home = tmp_path / 'app'
+    pointer = home / 'updates/application-active.json'
+    pointer.parent.mkdir(parents=True, mode=0o700)
+    pointer.write_bytes(b'original pointer')
+    pointer.chmod(0o600)
+    os.utime(pointer, ns=(1, pointer.stat().st_mtime_ns))
+
+    assert generations.binding_bytes(home) == b'original pointer'
+    os.utime(pointer, ns=(1, pointer.stat().st_mtime_ns))
+    assert generations.replace_binding(home, b'original pointer', b'replacement')
+    assert generations.binding_bytes(home) == b'replacement'
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX pointer metadata')
+@pytest.mark.parametrize('changed', ['st_ino', 'st_mode', 'st_nlink', 'st_uid',
+                                     'st_size', 'st_mtime_ns', 'st_ctime_ns'])
+def test_binding_still_refuses_mutation_during_read(tmp_path, monkeypatch, changed):
+    home = tmp_path / 'app'
+    pointer = home / 'updates/application-active.json'
+    pointer.parent.mkdir(parents=True, mode=0o700)
+    pointer.write_bytes(b'original pointer')
+    pointer.chmod(0o600)
+    inode = pointer.stat().st_ino
+    original = os.fstat
+    reads = 0
+
+    def changed_stat(fd):
+        nonlocal reads
+        info = original(fd)
+        if info.st_ino != inode:
+            return info
+        reads += 1
+        if reads == 2:
+            values = {name: getattr(info, name) for name in (
+                'st_dev', 'st_ino', 'st_mode', 'st_nlink', 'st_uid', 'st_gid',
+                'st_size', 'st_mtime_ns', 'st_ctime_ns')}
+            values[changed] += 1
+            return SimpleNamespace(**values)
+        return info
+
+    monkeypatch.setattr(generations.os, 'fstat', changed_stat)
+    with pytest.raises(generations.BindingChanged, match='changed while it was read'):
+        generations.binding_bytes(home)
+    assert pointer.read_bytes() == b'original pointer'
 
 
 @pytest.fixture
