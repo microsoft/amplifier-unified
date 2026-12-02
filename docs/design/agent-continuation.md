@@ -140,6 +140,10 @@ private owner saves canonical history and claims that exact envelope once. A
 later child report or queued input starts an ordinary new turn, never a replay
 of the completed parent's input. Persistent host children remain unsupported by
 this path; they must settle through their own owner.
+The same confirmed pause updates its owned worker projections whether the parent
+turn is active or completed. Restart reconciles older running projections only
+for the same owner and exact jobs or children in the saved pause. This changes no
+native outcome and never substitutes for the runtime's release proof.
 
 History validation grows with the admitted parent's transcript bytes. Native
 capture hashes it once, and resume validates immediately before and after its

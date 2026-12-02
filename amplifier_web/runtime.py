@@ -339,7 +339,8 @@ def normalize_event(event: dict, session_id: str, input_id: str | None = None):
             ("input_id", "generation_id", "target_generation_id", "delivery", "reason", "interruptionRevision") if key in event}}
     if kind.startswith("job."):
         statuses = {"queued": "queued", "returned": "completed", "failed": "error",
-                    "cancelled": "cancelled", "cancel_requested": "stopping", "recovered": "interrupted"}
+                    "cancelled": "cancelled", "cancel_requested": "stopping", "recovered": "interrupted",
+                    "paused": "paused"}
         return "worker.updated", {**base, "id": event.get("job_id"),
             "status": (statuses.get(event.get("status"), event.get("status")) or "interrupted") if kind == "job.recovered" else statuses.get(kind[4:]) or event.get("status") or "running",
             "callId": event.get("call_id"), "name": event.get("agent") or "Delegated work",

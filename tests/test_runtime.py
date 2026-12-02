@@ -454,6 +454,13 @@ def test_generic_command_rejection_is_unchanged():
 
 
 class NormalizationTests(unittest.TestCase):
+    def test_paused_job_does_not_default_to_running(self):
+        kind, payload = normalize_event({'type': 'job.paused', 'job_id': 'job',
+            'call_id': 'call', 'time': 123.5}, 'parent')
+        self.assertEqual(kind, 'worker.updated')
+        self.assertEqual(payload['status'], 'paused')
+        self.assertEqual((payload['id'], payload['callId'], payload['event']), ('job', 'call', 'job.paused'))
+
     def test_child_identity_remains_distinct_from_parent(self):
         kind,payload=normalize_event({'type':'child.updated','sessionId':'child','status':'idle','agent':'foundation:explorer'},'parent')
         self.assertEqual(kind,'worker.updated')
