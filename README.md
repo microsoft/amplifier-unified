@@ -9,7 +9,7 @@ give it tasks, and follow its work. Use the AI accounts you already have.
 
 Choose your computer: [Windows](docs/INSTALL.md#windows) ·
 [Mac](docs/INSTALL.md#mac) · [Linux](docs/INSTALL.md#linux) · [WSL](docs/INSTALL.md#wsl).
-The [download table](docs/INSTALL.md#downloads) shows available installers and previews.
+The [download table](docs/INSTALL.md#downloads) shows the available installers.
 
 Already installed? Use **Settings → Updates**. Moving from an older installation?
 [Keep your existing chats](docs/INSTALL.md#keep-your-existing-chats).

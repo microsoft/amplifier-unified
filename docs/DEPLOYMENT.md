@@ -1,6 +1,26 @@
 # Installation and deployment
 
-This guide covers manual installation and making Unified available on a LAN or Tailscale network, including service hosting, TLS trust, and Linux service management. The recommended installation path is in the [README](../README.md).
+For ordinary setup or repair, use the [installer guide](INSTALL.md). This page
+covers scripts, custom services and access over a LAN or Tailscale.
+
+## Script installation
+
+The [native installers](INSTALL.md#downloads) are the easiest option. Bash remains
+available for Mac, Ubuntu and WSL. [Download install.sh](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/install.sh), then run it as your usual
+account, without `sudo`:
+
+```sh
+sh "/path/to/install.sh"
+```
+
+To repair a recognized existing installation while keeping its data:
+
+```sh
+sh "/path/to/install.sh" --repair --adopt-existing
+```
+
+The script uses your existing update channel, or Recommended for a new
+installation. Use `--channel experimental` or `--channel preview` to choose another.
 
 ## Manual installation
 
@@ -231,7 +251,7 @@ bypassed; configure necessary transport settings through the process environment
 This is a download compatibility option, not a sandbox for arbitrary Git sources.
 For the older online script installation, `scripts/install.sh --anonymous` applies
 this policy to dependency downloads and the new background service as well. See
-[installer downloads](INSTALL.md#downloads) for full installers.
+[installer downloads](INSTALL.md#downloads) for the current setup files.
 
 To reinstall a specific trusted release wheel or Git revision instead of looking
 up the latest release:

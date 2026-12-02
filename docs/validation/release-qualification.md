@@ -129,6 +129,17 @@ The initial Ubuntu ARM `.deb` build took **13.27 seconds**, followed by **1.21
 seconds** to extract it and run its real embedded Python/bootstrap. Those timings
 exclude installation, online downloads and browser trust.
 
+The unchanged 0.141.4 Windows shell compiled in **26 seconds**
+([46871138583](https://github.com/microsoft/amplifier-unified/actions/runs/46871138583)).
+Its later standard-account acceptance installed the then-current 0.141.12 app:
+**5m53s fresh**, **6m57s repair**, and **22m47s for the whole hosted run**
+([46876188306](https://github.com/microsoft/amplifier-unified/actions/runs/46876188306)).
+That run exercised two real API replies in one preserved chat and certificate
+approval on Windows Server; it did not qualify the Windows 11 wizard or rendered
+browser. Keep shell-build, installed-journey and full-run clocks distinct. Reuse
+the same installer while qualifying application fixes; do not rebuild it simply
+to advance its version.
+
 ### Publish platforms in parallel
 
 The application and each native platform have separate delivery records. Follow

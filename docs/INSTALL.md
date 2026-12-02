@@ -1,93 +1,84 @@
-# Install or update Amplifier
+# Install Amplifier
 
-Download the installer for your computer, then follow its steps below.
-Versions can differ by platform.
+Download the setup file for your computer. It downloads the current release and
+keeps your existing chats and settings. An internet connection is required.
 
 ## Downloads
 
-| Computer | Version | Download |
-| --- | --- | --- |
-| Windows 11, Intel or AMD | 0.138.10 | **Preview:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.10/AmplifierUnifiedSetup-0.138.10-windows-x64.exe) |
-| Mac, Apple silicon | 0.138.9 | **Preview:** [Download disk image](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-setup-0.138.9-darwin-aarch64.dmg) |
-| Mac, Intel | 0.138.9 | **Preview:** [Download disk image](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-setup-0.138.9-darwin-x86_64.dmg) |
-| Linux, Intel or AMD (x86-64) | 0.138.9 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-0.138.9-linux-x86_64.run) |
-| Linux, ARM64 | 0.138.9 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-0.138.9-linux-aarch64.run) |
-| WSL 2, Intel or AMD (x86-64) | 0.138.9 | **Ready:** [Download installer](https://github.com/microsoft/amplifier-unified/releases/download/v0.138.9/amplifier-unified-0.138.9-linux-x86_64.run) |
+| Computer | Download |
+| --- | --- |
+| Windows 11, Intel or AMD | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/AmplifierSetup-0.141.4-windows-x86_64.exe) |
+| Windows 11, ARM64 | Not available yet. |
+| Mac, Apple silicon | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/Amplifier-Installer.pkg) |
+| Mac, Intel | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/Amplifier-Installer.pkg) — preview. |
+| Ubuntu, Intel or AMD | [Ubuntu package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/amplifier-setup_0.141.4_amd64.deb) |
+| Ubuntu, ARM64 | [Ubuntu package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/amplifier-setup_0.141.4_arm64.deb) |
+| Ubuntu in WSL 2 | Use the Ubuntu package matching your computer above. |
 
-Windows and Mac are previews; see their limits below.
-For routine updates, use **Settings → Updates** in Amplifier.
+The Mac and Windows installers are previews.
 
 ### Windows
 
-1. Open the downloaded installer under your usual Windows account. Do not use **Run as administrator**.
-2. Follow Setup, then choose **Yes** to start Amplifier.
-3. Follow the certificate prompt and connect an AI account when Amplifier opens.
+Open the downloaded setup file under your usual Windows account and follow its
+steps. Approve the local certificate prompt if shown. You do not need WSL,
+Python or Git. Later, open **Amplifier Unified** from the Start menu.
 
-The preview is unsigned, so Microsoft Edge may ask you to keep the download.
-See [Windows installation steps](INSTALL-WINDOWS.md) for that prompt and the
-first-start certificate question. Later, open **Amplifier Unified** from the Start menu.
+The preview installer is unsigned. If Edge or Windows holds the download,
+follow the short [Windows guide](INSTALL-WINDOWS.md#windows-or-edge-holds-the-download).
 
 ### Mac
 
-1. Open the downloaded disk image, then the Amplifier Setup app inside.
-2. Follow Setup and approve its certificate prompt when asked.
-3. Open Amplifier and connect an AI account.
-
-Both previews are signed and notarized. Installation and migration have been
-tested on Apple silicon. The Intel download has passed package checks; testing
-on a physical Intel Mac is still pending. Use **Setup**, not the separate
-startup-cache **Recovery** download, to install Amplifier.
+Open the downloaded `.pkg`, follow Installer, and approve its security prompts.
+The package is signed and notarized. New installations trust Amplifier's local
+certificate for the computer; signing in still requires your account.
 
 ### Linux
 
-Run your downloaded file in a terminal, using your usual account without `sudo`:
+Open the downloaded `.deb` with Ubuntu's package installer. After installation,
+open **Set up Amplifier** from the app menu and follow its prompts.
 
-```sh
-sh "/path/to/the-downloaded-file.run"
-```
-
-For a new installation, follow the certificate guide Setup opens, then choose
-**Open Amplifier**. Setup does not add browser trust automatically. If the guide
-doesn't open, use the location printed in the terminal.
-
-Background startup requires systemd for your account. On a computer without a
-desktop, Setup prints the address and guide location instead.
+For terminal installation, run `sudo apt install ./<downloaded-file>.deb`, then
+run `amplifier-setup` as your usual account, without `sudo`. For access from
+another computer, see the [network setup guide](DEPLOYMENT.md).
 
 ### WSL
 
-Run the Linux installer **inside your WSL 2 distribution**, using the command above.
-That distribution needs systemd for background startup. Open the address Setup
-provides in your Windows browser. Follow any certificate guidance there; trusting
-a certificate inside WSL does not also trust it in Windows.
-
-WSL and native Windows are separate installations. Windows Setup does not move
-or repair chats from WSL.
+Install the matching Ubuntu package **inside the WSL 2 distribution** where you
+want Amplifier, then run `amplifier-setup` there. The distribution needs systemd.
+Open the address it provides in your Windows browser and follow its certificate
+guidance. WSL and native Windows keep separate installations and chats.
 
 ## Keep your existing chats
 
-Let running work finish. Use the matching installer under the **same computer
-account**; for WSL, use the **same distribution**. When Setup recognizes your
-installation, accept its offer to update it and keep your chats.
+Let running work finish. Run Setup under the same computer account; for WSL,
+use the same distribution. Accept its offer to update or repair the existing
+installation. Your chats, saved AI accounts, settings and workspace folders stay
+in place. You do not need to uninstall first.
 
-Your chats, saved accounts, settings and workspace folders stay in place.
-Existing addresses and certificates are kept, as are queued messages and Stop
-choices. You do not need to copy data folders or reconnect your AI account.
-If Setup leaves Amplifier stopped, choose **Start Amplifier** when ready.
+[Something went wrong? Repair Amplifier](RESET.md).
 
-If Setup cannot recognize the installation or finish a change, keep its message
-and your folders intact. Follow [Repair Amplifier](RESET.md). A current repair
-script is available there for Mac, Linux and WSL, including older script
-installations. The linked Windows 0.138.10 preview fixes an older
-update-verification timeout but does not provide general same-version repair.
+## Updates
+
+Use **Settings → Updates**. Choose the channel that suits you:
+
+- **Recommended:** the release selected for everyday use; the default.
+- **Preview:** releases that have passed their published-package checks.
+- **Experimental:** newest releases; further testing may still be underway.
+
+The installer version can be older than the app it installs. Reinstalling keeps
+your channel choice.
 
 ## Network access
 
-Full installers include Python and the standard dependencies; initial installation
-does not need PyPI or `files.pythonhosted.org`. Downloads and updates still need
-GitHub, and your AI account needs its provider. Additional tools may need other
-downloads. If your organization blocks a step, share its message with IT.
+Setup downloads Amplifier from public GitHub links; no GitHub sign-in is needed.
+Connect an AI account when Amplifier opens. If your organization blocks a download
+or certificate step, share the message with IT.
 
-## Advanced installation
+## Script installation
 
-For older scripts, manual packages or custom services, use the
+Bash remains available for Mac, Ubuntu and WSL:
+[download install.sh](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/install.sh)
+and follow the [script steps](DEPLOYMENT.md#script-installation).
+
+For custom services or other manual setups, see the
 [deployment guide](DEPLOYMENT.md#manual-installation).
