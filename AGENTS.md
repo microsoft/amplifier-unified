@@ -195,8 +195,10 @@ the change. Run the tests that use what you changed, not only the tests you
 edited. When a change selects a client revision, or changes a rule that many
 tests assert, start the affected lane on the branch while review runs, and
 repair or name what it adds before the next nightly. That run is manual and is
-not a merge condition. Remove the name of a browser or readiness item only
-after two hosted runs passed it. The
+not a merge condition. Investigate a newly observed failure before assigning its
+cause or naming it as debt. Remove a known failure when evidence demonstrates
+the repair on its affected path; intermittent failures need evidence that
+distinguishes the repair from a lucky pass, not a fixed count of green runs. The
 [guide](docs/validation/release-qualification.md#find-at-the-change-what-only-the-nightly-would-find)
 has the searches and the commands.
 
