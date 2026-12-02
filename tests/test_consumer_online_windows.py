@@ -2,7 +2,9 @@
 from contextlib import contextmanager, nullcontext
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 
 import pytest
@@ -51,9 +53,9 @@ def private(monkeypatch):
 
 
 @pytest.fixture
-def selected(tmp_path):
+def selected(tmp_path, request):
     source = tmp_path / 'selected'
-    delivery = make_payload(source, '2.0.0', 'b' * 40)
+    delivery = make_payload(source, '2.0.0', 'b' * 40, target=getattr(request, 'param', 'windows-x86_64'))
     manifest = json.loads((source / 'bundle.json').read_bytes())
     for name in ('uv/uv.exe', 'uv/LICENSE-MIT', 'git/cmd/git.exe', 'git/bin/bash.exe', 'amplifier-unified.exe'):
         path = source / 'setup/windows' / name
@@ -70,7 +72,7 @@ def selected(tmp_path):
 def request(root, selected):
     source, delivery, manifest = selected
     return {'schemaVersion': 1, 'action': 'install', 'destination': str(root), 'payload': str(source),
-            'version': '2.0.0', 'revision': 'b' * 40, 'target': 'windows-x86_64',
+            'version': '2.0.0', 'revision': 'b' * 40, 'target': delivery['target'],
             'channel': 'preview', 'delivery': delivery, 'yes': True, 'repair': True,
             'noOpen': True, 'startup': False}
 
@@ -452,3 +454,292 @@ def test_explicit_finish_keeps_a_closed_historical_launcher_request(finished_rep
     path.write_bytes(raw)
     assert online.continue_finish(saved.path)['continued'] is True
     assert path.read_bytes() == raw
+
+
+@pytest.fixture
+def prepared_repair(tmp_path, monkeypatch, private, selected):
+    from amplifier_web import windows_launcher_refresh as refresh, windows_removal as removal
+    from amplifier_web import application_retention, installation_health, release_channel_settings
+    root = tmp_path / 'installed'; home = root / 'app'
+    services = home / 'config/services'; services.mkdir(parents=True)
+    (root / 'temp').mkdir()
+    shutil.copytree(selected[0], root / 'new')
+    value = {**request(root, selected), 'root': str(root), 'kind': 'consumer',
+             'phase': 'maintenance', 'operation': 'a' * 32}
+    started = {'schema': 1, 'kind': 'online-setup', 'id': value['operation'], 'root': str(root),
+               'selection': value['delivery'], 'phase': 'preparing'}
+    request_path = root / 'temp' / ('online-' + value['operation'] + '-maintenance.json')
+    request_path.write_text(json.dumps(value))
+    (root / online.uninstall.STARTED).write_text(json.dumps(started))
+    (root / 'new.json').write_text(json.dumps({'schema': 2, 'kind': online.payload.KIND,
+        'version': value['version'], 'source': value['revision'], 'delivery': value['delivery']}))
+    for name in (online.payload.RECEIPT, online.payload.QUALIFICATION, online.uninstall.COMPLETE):
+        (root / name).write_text('{}')
+    (home / 'history').write_text('original conversation')
+    state = {'calls': [], 'current': {'version': '1.0.0', 'revision': 'c' * 40,
+              'installation': {'prefix': str(root / 'host/python'), 'digest': 'd' * 64}},
+             'target': None, 'handoff': False, 'references': [], 'left': False,
+             'run': {'pid': 42, 'created': 1234},
+             'observation': {'state': 4, 'instances': 1}, 'spec': SimpleNamespace(registration_id='c' * 32)}
+    state['health'] = {'ok': True, 'processVerified': True, **state['run']}
+    owner = SimpleNamespace(spec=state['spec'], launcher=online.payload.prefix(root),
+        handoff_in_flight=lambda: state['handoff'], run=lambda: state['run'])
+    monkeypatch.setattr(online.payload, 'record', lambda home: state['current'])
+    monkeypatch.setattr(online.payload, 'runtime', lambda root: state['calls'].append('verify-current'))
+    monkeypatch.setattr(refresh, 'TaskService', lambda home: owner)
+    monkeypatch.setattr(refresh, '_lock', lambda home: nullcontext())
+    monkeypatch.setattr(refresh, '_outside', lambda owner: state['calls'].append('ancestry'))
+    monkeypatch.setattr(service, '_read', lambda *args: (state['observation'], state['spec']))
+    monkeypatch.setattr(generations, 'active', lambda home: state['target'])
+    monkeypatch.setattr(generations, 'verify_candidate', lambda target: state['calls'].append('verify-active'))
+    monkeypatch.setattr(release_channel_settings, 'read_saved', lambda home: 'recommended')
+    async def health(home, *, expected):
+        state['calls'].append(('health', expected))
+        return state['health']
+    monkeypatch.setattr(installation_health, 'status', health)
+    def references(paths):
+        state['calls'].append(('processes', paths))
+        return state['references']
+    monkeypatch.setattr(application_retention, 'process_references', references)
+    class Folder:
+        def identity(self, name):
+            path = root / name
+            if path.is_symlink() or path.is_junction() or not path.is_dir():
+                raise PermissionError('not a real staging directory')
+            st = path.stat()
+            return [st.st_dev, 0, st.st_ino, 0, 0]
+        def names(self): return [p.name for p in root.iterdir()]
+        def remove(self, names, *, expected_folders):
+            assert names == ['new']
+            if (root / 'new').exists():
+                assert self.identity('new') == expected_folders['new']
+                state['calls'].append('remove-stage')
+                if state['left']:
+                    (root / 'new/bundle.json').unlink(missing_ok=True)
+                    return {'leftCount': 1}
+                shutil.rmtree(root / 'new')
+            return {'leftCount': 0}
+    monkeypatch.setattr(removal, 'folder', lambda path: nullcontext(Folder()))
+    operation = {'root': str(root), 'id': value['operation']}
+    return SimpleNamespace(root=root, home=home, services=services, request=value, path=request_path,
+        started=started, operation=operation, state=state, owner=owner,
+        previous=root / 'temp' / ('online-' + value['operation'] + '-previous.json'))
+
+
+def test_prepared_discovery_offers_only_explicit_repair_without_inferring_outcome(prepared_repair):
+    saved = prepared_repair
+    before = {p: p.read_bytes() for p in saved.root.rglob('*') if p.is_file()}
+    result = online.discover(saved.root)
+    assert result['status'] == 'repair-available' and result['operation'] == saved.operation
+    assert result['channel'] == 'recommended' and saved.state['calls'] == []
+    assert {p: p.read_bytes() for p in before} == before and not saved.previous.exists()
+
+
+@pytest.mark.parametrize('record', ['request', 'evidence'])
+def test_unrecognized_preparation_records_remain_unknown(prepared_repair, record):
+    saved = prepared_repair
+    target = saved.path if record == 'request' else saved.previous
+    target.write_text('[]')
+    assert online.discover(saved.root)['status'] == 'unknown'
+    assert saved.state['calls'] == [] and target.read_text() == '[]'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('yes,repair', [(False, True), (True, False)])
+async def test_old_preparation_requires_explicit_confirmation_and_repair(prepared_repair, monkeypatch, yes, repair):
+    saved = prepared_repair
+    monkeypatch.setattr(online, '_verified', lambda _: pytest.fail('no effects'))
+    result = await online.run({**saved.request, 'yes': yes, 'repair': repair})
+    assert result['status'] == 'confirmation-required' and saved.state['calls'] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('selected', ['windows-x86_64', 'windows-aarch64'], indirect=True)
+async def test_repair_retires_only_matching_staging_preserving_the_original_failure(prepared_repair, monkeypatch):
+    saved = prepared_repair
+    monkeypatch.setattr(online.payload, 'target', lambda: saved.request['target'])
+    before = saved.path.read_bytes(), (saved.root / online.uninstall.STARTED).read_bytes()
+    protected = {p: p.read_bytes() for p in (saved.root / online.uninstall.COMPLETE,
+        saved.root / online.payload.RECEIPT, saved.root / online.payload.QUALIFICATION, saved.home / 'history')}
+    await online._retire_preparation(saved.root, saved.operation)
+    assert not (saved.root / 'new').exists() and not (saved.root / 'new.json').exists()
+    assert not (saved.root / online.uninstall.STARTED).exists()
+    assert saved.path.read_bytes() == before[0]
+    evidence = json.loads(saved.previous.read_bytes())
+    assert evidence['outcome'] == 'unverified' and evidence['started'] == saved.started
+    assert evidence['startedSha256'] == hashlib.sha256(before[1]).hexdigest()
+    assert evidence['requestSha256'] == hashlib.sha256(before[0]).hexdigest()
+    assert {p: p.read_bytes() for p in protected} == protected
+    calls = saved.state['calls']
+    assert ('health', {'version': '1.0.0', 'revision': 'c' * 40}) in calls
+    assert calls[-1] == 'remove-stage'
+    assert saved.state['run'] == {'pid': 42, 'created': 1234}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['operation', 'request', 'selection', 'finish', 'payload', 'task', 'launcher',
+    'stopped', 'instances', 'run', 'handoff', 'uninstall', 'journal', 'open-request', 'health', 'pid',
+    'birth', 'processes', 'visibility', 'current-payload', 'active-binding', 'symlink'])
+async def test_current_state_repair_refuses_unconfirmed_or_changed_state(prepared_repair, monkeypatch, change):
+    from amplifier_web import application_retention, windows_launcher_refresh as refresh
+    saved = prepared_repair
+    if change == 'operation': saved.operation['id'] = 'd' * 32
+    elif change == 'request': saved.path.write_text(json.dumps({**saved.request, 'operation': 'd' * 32}))
+    elif change == 'selection': (saved.root / 'new.json').write_text('{}')
+    elif change == 'finish': saved.path.with_name(saved.path.name.replace('maintenance', 'finish')).write_text('{}')
+    elif change == 'payload': (saved.root / 'new/bundle.json').write_text('{}')
+    elif change == 'task': saved.state['spec'] = SimpleNamespace(registration_id='d' * 32)
+    elif change == 'launcher': saved.owner.launcher = saved.root / 'other'
+    elif change == 'stopped': saved.state['observation']['state'] = 3
+    elif change == 'instances': saved.state['observation']['instances'] = 2
+    elif change == 'run': saved.state['run'] = None
+    elif change == 'handoff': saved.state['handoff'] = True
+    elif change == 'uninstall': monkeypatch.setattr(online.uninstall, 'unfinished', lambda root: True)
+    elif change == 'journal': (saved.services / refresh.JOURNAL).write_text('{}')
+    elif change == 'open-request': (saved.services / refresh.REQUEST).write_text('{"status":"open"}')
+    elif change == 'health': saved.state['health']['ok'] = False
+    elif change == 'pid': saved.state['health']['pid'] = 44
+    elif change == 'birth': saved.state['health']['created'] = 5678
+    elif change == 'processes': saved.state['references'] = [str(saved.root / 'new')]
+    elif change in {'visibility', 'current-payload'}:
+        def refused(*args): raise ValueError('unconfirmed')
+        monkeypatch.setattr(application_retention if change == 'visibility' else online.payload,
+                            'process_references' if change == 'visibility' else 'runtime', refused)
+    elif change == 'active-binding': saved.state['target'] = {'bootstrap': {}}
+    elif change == 'symlink':
+        shutil.rmtree(saved.root / 'new')
+        if os.name == 'nt':
+            import _winapi
+            _winapi.CreateJunction(str(saved.path.parent), str(saved.root / 'new'))
+        else:
+            (saved.root / 'new').symlink_to(saved.path.parent, target_is_directory=True)
+    before = saved.path.read_bytes(), (saved.root / online.uninstall.STARTED).read_bytes()
+    with pytest.raises((OSError, ValueError)):
+        await online._retire_preparation(saved.root, saved.operation)
+    assert saved.path.read_bytes() == before[0]
+    assert (saved.root / online.uninstall.STARTED).read_bytes() == before[1]
+    assert not saved.previous.exists() and 'remove-stage' not in saved.state['calls']
+
+
+@pytest.mark.asyncio
+async def test_repair_rechecks_task_after_process_observation(prepared_repair, monkeypatch):
+    from amplifier_web import application_retention
+    saved = prepared_repair
+    def raced(paths):
+        saved.state['run'] = {'pid': 43, 'created': 1235}
+        return []
+    monkeypatch.setattr(application_retention, 'process_references', raced)
+    with pytest.raises(ValueError, match='changed'):
+        await online._retire_preparation(saved.root, saved.operation)
+    assert not saved.previous.exists() and 'remove-stage' not in saved.state['calls']
+
+
+@pytest.mark.asyncio
+async def test_partial_cleanup_can_only_continue_the_same_stage_with_new_current_proof(prepared_repair):
+    saved = prepared_repair; saved.state['left'] = True
+    with pytest.raises(ValueError, match='still in use'):
+        await online._retire_preparation(saved.root, saved.operation)
+    evidence = saved.previous.read_bytes()
+    assert online.discover(saved.root)['status'] == 'repair-available'
+    assert (saved.root / online.uninstall.STARTED).exists() and not (saved.root / 'new/bundle.json').exists()
+    saved.state['left'] = False
+    await online._retire_preparation(saved.root, saved.operation)
+    assert saved.previous.read_bytes() == evidence and saved.path.exists()
+    assert not (saved.root / 'new').exists() and not (saved.root / online.uninstall.STARTED).exists()
+    assert len([call for call in saved.state['calls'] if isinstance(call, tuple) and call[0] == 'health']) == 2
+
+
+@pytest.mark.asyncio
+async def test_selection_already_removed_can_finish_cleanup_without_reconstructing_stage(prepared_repair, monkeypatch):
+    saved = prepared_repair
+    directory = windows_files.directory
+    @contextmanager
+    def interrupted(path, **kwargs):
+        with directory(path, **kwargs) as owned:
+            original = owned.removal_private
+            @contextmanager
+            def guarded(name, checksum):
+                with original(name, checksum) as remove:
+                    def finish():
+                        if name == online.uninstall.STARTED:
+                            raise OSError('interrupted after selection removal')
+                        remove()
+                    yield finish
+            owned.removal_private = guarded
+            yield owned
+    monkeypatch.setattr(windows_files, 'directory', interrupted)
+    with pytest.raises(OSError, match='interrupted'):
+        await online._retire_preparation(saved.root, saved.operation)
+    assert not (saved.root / 'new').exists() and not (saved.root / 'new.json').exists()
+    assert (saved.root / online.uninstall.STARTED).exists() and saved.previous.exists()
+    monkeypatch.setattr(windows_files, 'directory', directory)
+    assert online.discover(saved.root)['status'] == 'repair-available'
+    await online._retire_preparation(saved.root, saved.operation)
+    assert not (saved.root / online.uninstall.STARTED).exists() and saved.path.exists()
+
+
+@pytest.mark.asyncio
+async def test_retiring_preparation_preserves_closed_unrelated_launcher_receipt(prepared_repair):
+    from amplifier_web import windows_launcher_refresh as refresh
+    saved = prepared_repair
+    path = saved.services / refresh.REQUEST
+    raw = json.dumps({'status': 'closed', 'id': 'b' * 32, 'result': 'refreshed'}).encode()
+    path.write_bytes(raw)
+    await online._retire_preparation(saved.root, saved.operation)
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.asyncio
+async def test_new_ancestry_refusal_leaves_no_started_marker_or_staged_payload(tmp_path, monkeypatch, private, selected):
+    from amplifier_web import windows_launcher_refresh as refresh
+    root = tmp_path / 'installed'; root.mkdir()
+    found = online._result(root, 'installed', 'Existing', kind='consumer', home=str(root / 'app'), operation=None)
+    monkeypatch.setattr(online, 'discover', lambda _: found)
+    monkeypatch.setattr(online, '_verified', lambda _: selected)
+    monkeypatch.setattr(online, '_not_older', lambda *args: None)
+    monkeypatch.setattr(refresh, 'TaskService', lambda _: object())
+    def refused(owner): raise refresh.Refused('ancestry could not be confirmed')
+    monkeypatch.setattr(refresh, '_outside', refused)
+    monkeypatch.setattr(online, '_child', lambda *args: pytest.fail('no child'))
+    with pytest.raises(refresh.Refused, match='ancestry'):
+        await online.run(request(root, selected))
+    assert list(root.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_maintenance_child_rechecks_operation_after_waiting_for_admission(prepared_repair, monkeypatch):
+    saved = prepared_repair
+    async def maintain(*args, admission, **kwargs):
+        (saved.root / online.uninstall.STARTED).unlink()
+        admission()
+        pytest.fail('no service stop')
+    monkeypatch.setattr(online.upgrade, 'maintain', maintain)
+    with pytest.raises(ValueError, match='operation changed'):
+        await online._effect(saved.request)
+
+
+@pytest.mark.asyncio
+async def test_explicit_repair_makes_a_new_operation_from_current_startup_and_channel(prepared_repair, monkeypatch, selected):
+    saved = prepared_repair
+    discover = online.discover
+    def observed(destination):
+        if (saved.root / online.uninstall.STARTED).exists():
+            return discover(destination)
+        return online._result(saved.root, 'installed', 'Existing', kind='consumer', home=str(saved.home),
+                              operation=None, channel='recommended')
+    monkeypatch.setattr(online, 'discover', observed)
+    monkeypatch.setattr(online, '_verified', lambda _: selected)
+    monkeypatch.setattr(online, '_not_older', lambda *args: None)
+    calls = []
+    async def child(root, python, value, phase):
+        calls.append((value, phase))
+        assert value['operation'] != saved.request['operation']
+        assert value['startup'] is True and value['channel'] == 'recommended'
+        assert json.loads(saved.previous.read_bytes())['outcome'] == 'unverified'
+        return online._result(root, 'unknown', 'New operation retained')
+    monkeypatch.setattr(online, '_child', child)
+    value = {k: v for k, v in saved.request.items() if k not in {'operation', 'phase', 'startup'}}
+    result = await online.run({**value, 'channel': 'recommended'})
+    assert result['status'] == 'unknown' and len(calls) == 1 and calls[0][1] == 'maintenance'
+    assert online._started(saved.root)['id'] == calls[0][0]['operation']
+    assert saved.path.exists() and (saved.home / 'history').read_text() == 'original conversation'

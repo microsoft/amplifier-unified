@@ -51,7 +51,7 @@ class Tree:
         return [(name, child.get("attributes", {"folder": 0x10, "file": 0x20, "link": 0x410}[child["kind"]]))
                 for name, child in node["children"].items()]
 
-    def open(self, parent, name, *, enter, delete=True):
+    def open(self, parent, name, *, enter, delete=True, private=False):
         if self.before_open:
             self.before_open(self.handles[parent][0], name)
         node = self.handles[parent][0]["children"].get(name)
@@ -66,6 +66,12 @@ class Tree:
 
     def kind(self, handle):
         return self.handles[handle][0]["kind"]
+
+    def folder_identity(self, handle):
+        node = self.handles[handle][0]
+        if node['kind'] != 'folder' or node.get('foreign'):
+            raise PermissionError('not a private real folder')
+        return [1, 0, id(node), 0, 1]
 
     def make(self, parent, name):
         children = self.handles[parent][0]["children"]
@@ -158,6 +164,48 @@ def test_link_is_removed_as_a_link_and_its_target_is_never_opened_or_listed(open
     assert not any(name in {"precious", "more", "deep"} for name, _, _ in tree.opened)
     # A link is opened without list access: it is never entered.
     assert ("junction", False, True) in tree.opened and ("filelink", False, True) in tree.opened
+
+
+@pytest.mark.parametrize('replacement', ['folder', 'link', 'foreign'])
+def test_expected_staging_identity_refuses_a_replacement_on_the_deleting_handle(opened, replacement):
+    original = folder(payload=file())
+    outside = folder(precious=file())
+    root = folder(new=original, app=folder(history=file()))
+    tree = opened['use'](root)
+    with removal.folder(opened['path']) as owned:
+        identity = owned.identity('new')
+        changed = folder(payload=file()) if replacement != 'link' else link(outside)
+        if replacement == 'foreign': changed['foreign'] = True
+        def swap(parent, name):
+            if parent is root and name == 'new': parent['children'][name] = changed
+        tree.before_open = swap
+        result = owned.remove(['new'], expected_folders={'new': identity})
+        assert result == {'removed': 0, 'left': ['new'], 'leftCount': 1}
+        assert root['children']['new'] is changed and outside not in tree.listed
+        assert changed not in tree.listed and root['children']['app']['children']
+
+
+def test_same_stage_can_finish_partial_removal_without_deleting_personal_folders(opened):
+    busy = file(held=True)
+    root = folder(new=folder(done=file(), busy=busy), app=folder(history=file()))
+    tree = opened['use'](root)
+    with removal.folder(opened['path']) as owned:
+        identity = owned.identity('new')
+        assert owned.remove(['new'], expected_folders={'new': identity})['leftCount'] == 1
+        assert owned.identity('new') == identity
+        busy['held'] = False
+        assert owned.remove(['new'], expected_folders={'new': identity})['leftCount'] == 0
+    assert list(root['children']) == ['app'] and not tree.handles
+
+
+def test_identity_guard_requires_a_complete_bounded_identity_before_effects(opened):
+    root = folder(new=folder(file=file()))
+    opened['use'](root)
+    with removal.folder(opened['path']) as owned:
+        for expected in ({}, {'other': [1] * 5}, {'new': [1]}, {'new': [1, 2, 3, True, 5]}):
+            with pytest.raises(ValueError, match='exact native identity'):
+                owned.remove(['new'], expected_folders=expected)
+    assert 'new' in root['children']
 
 
 @pytest.mark.parametrize("becomes", ["link", "file"])
@@ -665,6 +713,35 @@ def test_step_after_exit_keeps_both_inherited_files_open_until_path_deletion_is_
 
 
 LINKS_REQUIRED = os.environ.get("AMPLIFIER_REQUIRE_LINK_CHECKS") == "1"
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Native NTFS identity, private ACL and handle-bound deletion')
+def test_native_staging_identity_refuses_replaced_directory_then_removes_exact_one():
+    from amplifier_web import windows_files
+    from tests.fixtures.manual_app_handoff_native import canonical_temp, token_user_default_owner
+    root = canonical_temp() / ('amplifier-stage-identity-' + uuid.uuid4().hex)
+    with token_user_default_owner():
+        with windows_files.directory(root, owned_root=root, create=True):
+            pass
+        try:
+            for name in ('new', 'app'):
+                with windows_files.directory(root / name, owned_root=root, create=True):
+                    (root / name / 'kept.txt').write_text(name)
+            with removal.folder(root) as owned:
+                old = owned.identity('new')
+                (root / 'new').rename(root / 'old')
+                with windows_files.directory(root / 'new', owned_root=root, create=True):
+                    (root / 'new/kept.txt').write_text('replacement')
+                assert owned.remove(['new'], expected_folders={'new': old})['leftCount'] == 1
+                assert (root / 'new/kept.txt').read_text() == 'replacement'
+                current = owned.identity('new')
+                assert current != old
+                assert owned.remove(['new'], expected_folders={'new': current})['leftCount'] == 0
+                assert 'new' not in owned.names() and (root / 'app/kept.txt').read_text() == 'app'
+        finally:
+            with removal.folder(root) as owned:
+                assert owned.remove(['new', 'old', 'app'])['leftCount'] == 0
+            root.rmdir()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Real NTFS links, sharing and handle-relative deletion")

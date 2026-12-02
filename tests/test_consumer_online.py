@@ -14,7 +14,8 @@ from test_consumer_installation import delivery  # noqa: F401
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX temporary-directory aliases")
 @pytest.mark.parametrize("saved_channel", ["recommended", "preview"])
-def test_online_setup_composes_under_an_aliased_system_temp(monkeypatch, tmp_path, saved_channel):
+@pytest.mark.parametrize("discovery_status", ["ready", "repair-available"])
+def test_online_setup_composes_under_an_aliased_system_temp(monkeypatch, tmp_path, saved_channel, discovery_status):
     from test_consumer_composition import selected as package
 
     inputs = tmp_path / "inputs"
@@ -49,8 +50,9 @@ def test_online_setup_composes_under_an_aliased_system_temp(monkeypatch, tmp_pat
         assert Path(python).is_relative_to(physical)
         calls.append(request)
         if request["action"] == "discover":
-            return {"schemaVersion": 1, "ok": True, "kind": "consumer", "status": "ready",
+            return {"schemaVersion": 1, "ok": True, "kind": "consumer", "status": discovery_status,
                     "channel": saved_channel}
+        assert request['yes'] is True and request['repair'] is True
         return {"schemaVersion": 1, "ok": True, "status": "installed"}
 
     monkeypatch.setattr(consumer_online, "_backend", backend)

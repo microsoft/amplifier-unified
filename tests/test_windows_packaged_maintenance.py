@@ -52,6 +52,28 @@ async def run(t, **options):
     return await upgrade.maintain(t.root, t.selection, t.stage, process=t.process, **options)
 
 
+async def test_online_operation_admission_is_rechecked_inside_both_locks_before_effects(maintenance, monkeypatch):
+    from amplifier_web import windows_consumer
+    t = maintenance
+    held = []
+    @contextmanager
+    def lock(name):
+        held.append(name)
+        try:
+            yield
+        finally:
+            held.remove(name)
+    monkeypatch.setattr(windows_consumer, '_one_at_a_time', lambda root: lock('installation'))
+    monkeypatch.setattr(refresh, '_lock', lambda home: lock('refresh'))
+    def changed():
+        assert held == ['installation', 'refresh']
+        raise ValueError('online operation changed')
+    before = originals(t)
+    with pytest.raises(ValueError, match='online operation changed'):
+        await run(t, stop=True, admission=changed)
+    unchanged(t, before)
+
+
 def originals(t):
     paths = [t.root / "host/bundle.json", t.root / payload.RECEIPT, t.root / payload.QUALIFICATION,
              t.home / "updates/application-active.json"]
