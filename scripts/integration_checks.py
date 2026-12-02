@@ -158,7 +158,7 @@ def python_commands(scope):
             'tests/test_installer_script.py'],
             pytest + ['tests/test_access_mode.py', 'tests/test_configuration_authority.py'],
             pytest + ['tests/test_host_agent_definitions.py', 'tests/test_default_capability_policy.py',
-                      'tests/test_reset_retention.py'],
+                      'tests/test_reset_retention.py', 'tests/test_execution_repair.py'],
             # The nightly lanes run on no pull request; the code that decides them does.
             # The last item compares the case counts that qualify_default_installed.py
             # states for the two helper files above with those files: a new case

@@ -219,3 +219,31 @@ pause, confirms release, and explicitly resumes after the fixture's replacement
 health proof. This qualifies continuity, not an installed application update.
 Status, pause and planned-resume failures retain bounded internal cause facts in
 ordinary logs; no exception prose or persistent consumer warning is introduced.
+
+## Repairing an older host's saved pause projection
+
+An older host can retain a valid, released native pause while its worker display
+rows still say running. `doctor --repair-paused SESSION_ID` reconciles that one
+conversation through the normal suspension and projection owners. Stop the
+consumer installation through its normal service owner first. The command
+requires the existing exclusive repair lock and every recorded native writer;
+it leaves the service stopped and changes no continuation, input, configuration,
+runtime binding or pending update. An unchanged projection is a no-op.
+
+Use a qualified newer application package when the installed version predates
+this repair. Unlike ordinary `doctor`, this explicit option runs before
+active-generation delegation. Unpack the public wheel, after verifying its
+published checksum and release source, into an owned temporary code directory.
+The installation's existing Python can run it without installing or selecting it:
+
+```sh
+"$installed_python" -B -I -m zipfile -e "$verified_public_wheel" "$repair_code"
+"$installed_python" -B -I -c 'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module("amplifier_web.cli",run_name="__main__")' \
+  "$repair_code" --data-dir "$installation_home" doctor --repair-paused "$session_id" --json
+```
+
+First run that invocation with `--help` to verify the selected command without
+mutating the installation. After repair succeeds, start the same installation
+normally. Its original updater still owns target confirmation and continuation;
+this command neither advances the target nor authorizes a resume. Remove the
+temporary code and wheel when recovery no longer needs them.
