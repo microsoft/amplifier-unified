@@ -11,13 +11,13 @@ from scripts import package_consumer_inno as inno
 from tests.test_consumer_online_windows import private
 
 
-def source(tmp_path):
+def source(tmp_path, version='1.2.3'):
     root = tmp_path / 'client'
     root.mkdir()
     (root / 'Amplifier.exe').write_bytes(b'MZ native fixture')
     (root / 'library.dll').write_bytes(b'MZ library fixture')
     manifest = {'schema_version': 1, 'product': 'amplifier-client-windows',
-                'version': '1.2.3', 'source': 'a' * 40, 'targets': ['windows-x86_64'],
+                'version': version, 'source': 'a' * 40, 'targets': ['windows-x86_64'],
                 'entrypoint': 'Amplifier.exe', 'files': [
                     {'path': p.name, 'size': p.stat().st_size, 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}
                     for p in sorted(root.iterdir())]}
@@ -26,8 +26,8 @@ def source(tmp_path):
     return root, hashlib.sha256(raw).hexdigest(), manifest
 
 
-def request(tmp_path):
-    incoming, checksum, manifest = source(tmp_path)
+def request(tmp_path, version='1.2.3'):
+    incoming, checksum, manifest = source(tmp_path, version)
     selection = desktop.selection((incoming / desktop.MANIFEST).read_bytes(), manifest)
     return {'target': 'windows-x86_64', 'windowsDesktop': {'directory': str(incoming), 'sha256': checksum},
             'desktopSelection': selection, 'version': '2.0.0', 'revision': 'b' * 40,
@@ -38,8 +38,9 @@ def complete(root, value):
     (root / windows_uninstall.COMPLETE).write_text(json.dumps(online._complete(value)))
 
 
-def test_selected_native_files_are_bound_before_copy_and_keep_client_state(tmp_path, monkeypatch, private):
-    value = request(tmp_path)
+@pytest.mark.parametrize('version', ['1.2.3', '0.1.0-preview.4'])
+def test_selected_native_files_are_bound_before_copy_and_keep_client_state(tmp_path, monkeypatch, private, version):
+    value = request(tmp_path, version)
     root = tmp_path / 'install'; root.mkdir()
     personal = tmp_path / 'saved-client-state'; personal.mkdir()
     (personal / 'preferences.json').write_bytes(b'remote registrations and uncertain intent')
@@ -116,8 +117,9 @@ def test_launch_registers_exact_owner_and_background_does_not_invoke_service(tmp
         desktop.launch(root)
 
 
-def test_composer_reuses_producer_identity_and_verified_webview_runtime(tmp_path):
-    client, _, manifest = source(tmp_path)
+@pytest.mark.parametrize('version', ['1.2.3', '0.1.0-preview.4'])
+def test_composer_reuses_producer_identity_and_verified_webview_runtime(tmp_path, version):
+    client, _, manifest = source(tmp_path, version)
     (client / desktop.MANIFEST).unlink()
     client_manifest = tmp_path / 'producer.json'
     client_manifest.write_text(json.dumps({key: value for key, value in manifest.items() if key != 'files'}))
@@ -130,12 +132,46 @@ def test_composer_reuses_producer_identity_and_verified_webview_runtime(tmp_path
     runtime_manifest.write_text(json.dumps(receipt))
     output = tmp_path / 'output'; output.mkdir()
     selected, observed = inno._desktop(client, client_manifest, runtime, runtime_manifest, output, 'windows-x86_64')
-    assert selected['source'] == manifest['source'] and observed == receipt
+    assert selected['source'] == manifest['source'] and selected['version'] == version and observed == receipt
     assert desktop.source_info(output / 'native', selected['manifestSha256'], 'windows-x86_64')[0] == selected
     assert (output / 'MicrosoftEdgeWebview2Setup.exe').read_bytes() == runtime.read_bytes()
     receipt['signature'] = 'UnknownError'; runtime_manifest.write_text(json.dumps(receipt))
     with pytest.raises(ValueError, match='producer-verified'):
         inno._desktop(client, client_manifest, runtime, runtime_manifest, tmp_path / 'refused', 'windows-x86_64')
+
+
+@pytest.mark.parametrize('earlier,later,downgrade', [
+    ('0.1.0-preview.4', '0.1.0-preview.10', False),
+    ('0.1.0-preview.10', '0.1.0-preview.4', True),
+    ('0.1.0-preview.4', '0.1.0', False),
+    ('0.1.0', '0.1.0-preview.4', True),
+    ('0.2.0-preview.1', '0.1.0', True),
+    ('0.1.0-preview', '0.1.0-preview.1', False),
+    ('0.1.0-alpha.2', '0.1.0-beta.1', False),
+    ('0.1.0+build.10', '0.1.0+build.4', False),
+])
+def test_native_repair_preserves_preview_and_final_downgrade_order(
+        tmp_path, monkeypatch, private, earlier, later, downgrade):
+    root = tmp_path / 'install'; root.mkdir()
+    before = tmp_path / 'before'; before.mkdir()
+    after = tmp_path / 'after'; after.mkdir()
+    old = request(before, earlier); new = request(after, later)
+    monkeypatch.setattr(application_retention, 'process_references', lambda paths: False)
+    desktop.install(root, old); complete(root, old)
+    saved = {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    if downgrade:
+        with pytest.raises(ValueError, match='installed native app is newer'):
+            desktop.prepare(root, new)
+    else:
+        assert desktop.prepare(root, new) == new['desktopSelection']
+    assert {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()} == saved
+
+
+@pytest.mark.parametrize('version', [None, 3, '0.1', '0.1.0-', '0.1.0-preview..4', '0.1.0+'])
+def test_native_inventory_refuses_invalid_version(tmp_path, version):
+    _, _, manifest = source(tmp_path, version)
+    with pytest.raises(ValueError, match='native Amplifier package is invalid'):
+        desktop.inventory(json.dumps(manifest).encode(), 'windows-x86_64')
 
 
 def test_native_window_uses_existing_start_and_certificate_owner_without_browser_grant(tmp_path, monkeypatch, private):
