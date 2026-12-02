@@ -267,11 +267,11 @@ async def check(*, channel=None):
         available = comparison == 'update'
         launcher_ready = not available or not base['canInstall'] or await _composed_bootstrap_ready()
         if version_tuple(recipe['version']) > version_tuple(__version__):
-            from .release_notes import parse, history
+            from .release_notes import MAX_BYTES, parse, history
             try:
                 url = ('https://raw.githubusercontent.com/' + REPOSITORY + '/' + recipe['revision']
                        + '/amplifier_web/release-notes.json')
-                raw = await asyncio.to_thread(release_channels.read_public, url)
+                raw = await asyncio.to_thread(release_channels.read_public, url, limit=MAX_BYTES)
                 base['releaseNotes'] = history(parse(raw.decode(), recipe['version']), 'v' + recipe['version'])
             except (ValueError, RuntimeError, OSError, TimeoutError):
                 base['releaseNotesWarning'] = 'Release notes could not be loaded. Installed history is still available.'

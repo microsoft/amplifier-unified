@@ -764,7 +764,13 @@ class UpdateManager:
 
     def notify_idle(self, *, settled_session_id=None):
         state = self.service.state['updates']
-        if self.closed or state.get('phase') not in {'staged', 'app-staged'} or not self.requires_idle(state):
+        if self.closed:
+            return
+        if settled_session_id is not None and getattr(self, '_settlement_due', False):
+            # A native lifecycle event can release a deferred launcher finish.
+            # Publication alone must not rescan saved references or rearm it.
+            self.wakeup.set()
+        if state.get('phase') not in {'staged', 'app-staged'} or not self.requires_idle(state):
             return
         drain = state.get('drain') or {}
         boundary = drain.get('workers', {}).get(settled_session_id)
@@ -1060,7 +1066,15 @@ class UpdateManager:
                                recentChecks=[*self.service.state['updates'].get('recentChecks', [])[-4:], timing])
         self.check_request = (tier, install, fresh, automatic)
         self.check_task = asyncio.create_task(run())
-        return await asyncio.shield(self.check_task)
+        result = await asyncio.shield(self.check_task)
+        if (not automatic and tier == 'application'
+                and self.service.state['updates'].get('application', {}).get('waitingForSettlement')):
+            # Checking a newer release also reconsiders its unfinished launcher
+            # prerequisite through the existing maintenance owner, after this
+            # check releases admission. It never bypasses settlement's guards.
+            self._settlement_due = True
+            self.wakeup.set()
+        return result
 
     async def _check(self, *, tier='application', install=False, fresh=True, automatic=False):
         from .update_sequence import summary
@@ -2126,17 +2140,32 @@ class UpdateManager:
                 await finish(self, 'installed')
             elif not state.get('pendingApp') or state.get('phase') in {'error', 'interrupted'} or drain.get('hostInstanceId') != self.service.instance_id:
                 await finish(self, 'withdrawn')
-        if (getattr(self, '_storage_policy_due', False) or time.time() - getattr(self, '_storage_last_pass', 0) >= 3600) and (not self.cleanup_task or self.cleanup_task.done()):
+        cleanup_idle = not self.cleanup_task or self.cleanup_task.done()
+        storage_due = (getattr(self, '_storage_policy_due', False)
+                       or time.time() - getattr(self, '_storage_last_pass', 0) >= 3600) and cleanup_idle
+        if storage_due:
             self._storage_policy_due = False
             self._storage_last_pass = time.time()
-            # Reuse maintenance's cadence: persistent references must not cause
-            # a saved-configuration scan on every ordinary update tick.
-            from .consumer_setup_operations import settle_running
-            if await settle_running(self):
-                return  # The existing restart owner now fences maintenance.
-            from .app_updates import settle_uv_running
-            if await settle_uv_running(self):
-                return
+            self._settlement_due = True
+        if getattr(self, '_settlement_due', False) and cleanup_idle:
+            from .update_retention import maintenance_blocked
+            if sys.platform not in {'linux', 'darwin'} or not os.path.lexists(self.directory / 'application-active.json'):
+                self._settlement_due = False  # No POSIX candidate needs this owner.
+            elif not maintenance_blocked(self) and not self.blockers():
+                self._settlement_due = False
+                # Spend the opportunity only after transient work clears. A
+                # retained reference or qualification refusal keeps the hourly
+                # cadence; ordinary publications never repeat its disk scans.
+                from .consumer_setup_operations import settle_running
+                if await settle_running(self):
+                    return  # The existing restart owner now fences maintenance.
+                from .app_updates import settle_uv_running
+                if await settle_uv_running(self):
+                    return
+                # Work can arrive during either owner's read-only preparation.
+                if maintenance_blocked(self) or self.blockers():
+                    self._settlement_due = True
+        if storage_due:
             self.cleanup_task = asyncio.create_task(self.retire_storage())
         usage = getattr(self.service.runtime, 'generation_usage', lambda: [])()
         adoption = {'activeWorkers': len(usage), 'pendingWorkers': sum(row['updatePending'] for row in usage)}

@@ -182,6 +182,13 @@ remains fenced for explicit recovery through `reset`, never silently replayed.
 Older VCS-only candidates without an official artifact wait for an ordinary
 official application update; their historical receipts are not relabeled.
 
+Busy work does not consume a pending settlement opportunity. The existing update
+owner retains that opportunity until its normal idle boundary, independently of
+storage cleanup. A person's fresh update check also reconsiders an unfinished
+launcher prerequisite. A reference or qualification refusal keeps the maintenance
+cadence; ordinary state publication never repeats the saved-work scan. Every
+attempt still uses the same settlement admission and uncertain-effect fences.
+
 Historical chats retain their original canonical workspace/session addresses even
 when a workspace folder has been removed. After revalidating the private saved
 snapshot, migration acquires Foundation's normal leases through `from_identity`

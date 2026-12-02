@@ -2,6 +2,7 @@ import asyncio
 import json
 from pathlib import Path
 import subprocess
+import sys
 import time
 import pytest
 from amplifier_web.service import AppService,AppError
@@ -12,10 +13,12 @@ class Runtime:
     async def close(self): self.closed+=1
 
 
+@pytest.mark.skipif(sys.platform not in {'linux', 'darwin'}, reason='POSIX launcher settlement')
 async def test_application_settlement_uses_maintenance_cadence_not_every_tick(app, monkeypatch):
     from amplifier_web import app_updates, consumer_setup_operations
     manager = app.update_manager
     manager._update_health_initial = False
+    (manager.directory / 'application-active.json').touch()
     app.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
     calls = []
     async def settle(owner):
@@ -40,6 +43,143 @@ async def test_application_settlement_uses_maintenance_cadence_not_every_tick(ap
     await manager.tick()
     await asyncio.sleep(0)
     assert calls == ['settle', 'settle-uv', 'cleanup', 'settle', 'settle-uv', 'cleanup']
+
+
+@pytest.mark.parametrize('busy', ['work', 'checking', 'lock'])
+@pytest.mark.skipif(sys.platform not in {'linux', 'darwin'}, reason='POSIX launcher settlement')
+async def test_busy_settlement_runs_after_idle_without_waiting_for_storage_hour(app, monkeypatch, busy):
+    from amplifier_web import app_updates, consumer_setup_operations
+    manager = app.update_manager
+    manager._update_health_initial = False
+    (manager.directory / 'application-active.json').touch()
+    app.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
+    app.state['updates'].update(phase='available', application={'waitingForSettlement': True})
+    calls, work = [], []
+    monkeypatch.setattr(manager, 'blockers', lambda: work)
+    async def settle(owner):
+        calls.append('consumer')
+        return False
+    async def settle_uv(owner):
+        calls.append('uv')
+        return False  # A retained reference still refuses: no repeated disk scans.
+    async def cleanup():
+        calls.append('cleanup')
+    monkeypatch.setattr(consumer_setup_operations, 'settle_running', settle)
+    monkeypatch.setattr(app_updates, 'settle_uv_running', settle_uv)
+    monkeypatch.setattr(manager, 'retire_storage', cleanup)
+    if busy == 'work':
+        work.append('working conversation')
+    elif busy == 'checking':
+        manager.check_task = asyncio.get_running_loop().create_future()
+    else:
+        await manager.lock.acquire()
+    await manager.tick()
+    await asyncio.sleep(0)
+    for _ in range(4):
+        await manager.tick()
+    assert calls == ['cleanup']  # Unrelated cleanup still runs while work is busy.
+    if busy == 'work':
+        work.clear()
+    elif busy == 'checking':
+        manager.check_task.set_result(None)
+    else:
+        manager.lock.release()
+    manager.wakeup.clear()
+    manager.notify_idle(settled_session_id=app.state['sessions'][0]['id'])
+    assert manager.wakeup.is_set()
+    await manager.tick()
+    assert calls == ['cleanup', 'consumer', 'uv']
+    manager.wakeup.clear()
+    for _ in range(4):
+        manager.notify_idle()
+        await manager.tick()
+    assert not manager.wakeup.is_set()
+    assert calls == ['cleanup', 'consumer', 'uv']
+
+
+@pytest.mark.skipif(sys.platform not in {'linux', 'darwin'}, reason='POSIX launcher settlement')
+async def test_settlement_reconsiders_work_that_arrived_during_preparation(app, monkeypatch):
+    from amplifier_web import app_updates, consumer_setup_operations
+    manager = app.update_manager
+    manager._update_health_initial = False
+    (manager.directory / 'application-active.json').touch()
+    app.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
+    calls, work = [], []
+    monkeypatch.setattr(manager, 'blockers', lambda: work)
+    async def settle(owner):
+        return False
+    async def settle_uv(owner):
+        calls.append('uv')
+        if len(calls) == 1:
+            work.append('new work before admission')
+        return False
+    async def cleanup():
+        pass
+    monkeypatch.setattr(consumer_setup_operations, 'settle_running', settle)
+    monkeypatch.setattr(app_updates, 'settle_uv_running', settle_uv)
+    monkeypatch.setattr(manager, 'retire_storage', cleanup)
+    await manager.tick()
+    await asyncio.sleep(0)
+    await manager.tick()
+    assert calls == ['uv']
+    work.clear()
+    manager.notify_idle(settled_session_id=app.state['sessions'][0]['id'])
+    await manager.tick()
+    assert calls == ['uv', 'uv']
+
+
+@pytest.mark.parametrize('automatic,waiting,expected', [(False, True, 1), (True, True, 0), (False, False, 0)])
+@pytest.mark.skipif(sys.platform not in {'linux', 'darwin'}, reason='POSIX launcher settlement')
+async def test_manual_check_reconsiders_only_unfinished_launcher(app, monkeypatch, automatic, waiting, expected):
+    from amplifier_web import app_updates, consumer_setup_operations
+    manager = app.update_manager
+    manager._update_health_initial = False
+    (manager.directory / 'application-active.json').touch()
+    manager._storage_last_pass = time.time()
+    app.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
+    calls = []
+    async def check(*, channel=None):
+        return {'id': 'application', 'label': 'Amplifier Unified', 'status': 'update',
+                'waitingForSettlement': waiting, 'canInstall': not waiting}
+    async def settle(owner):
+        calls.append('consumer')
+        return False
+    async def settle_uv(owner):
+        calls.append('uv')
+        return False
+    monkeypatch.setattr(app_updates, 'check', check)
+    monkeypatch.setattr(consumer_setup_operations, 'settle_running', settle)
+    monkeypatch.setattr(app_updates, 'settle_uv_running', settle_uv)
+    await manager.check(automatic=automatic)
+    assert not calls  # Check only wakes maintenance; it never installs inline.
+    await manager.tick()
+    assert calls == ['consumer', 'uv'] * expected
+    await manager.tick()
+    assert calls == ['consumer', 'uv'] * expected
+
+
+async def test_settlement_without_application_pointer_does_no_work_scan(app, monkeypatch):
+    from amplifier_web import app_updates, consumer_setup_operations
+    manager = app.update_manager
+    manager._update_health_initial = False
+    app.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
+    calls = []
+    def unexpected(*args):
+        pytest.fail('No launcher transition: do not scan work or invoke settlement')
+    async def cleanup():
+        calls.append('cleanup')
+    monkeypatch.setattr(manager, 'blockers', unexpected)
+    monkeypatch.setattr(consumer_setup_operations, 'settle_running', unexpected)
+    monkeypatch.setattr(app_updates, 'settle_uv_running', unexpected)
+    monkeypatch.setattr(manager, 'retire_storage', cleanup)
+    await manager.tick()
+    await asyncio.sleep(0)
+    manager.wakeup.clear()
+    for _ in range(4):
+        manager.notify_idle(settled_session_id=app.state['sessions'][0]['id'])
+        await manager.tick()
+    assert not manager.wakeup.is_set()
+    assert calls == ['cleanup']
 
 
 @pytest.mark.parametrize('shutdown', ['before-loop', 'initial-wait', 'tick', 'tick-refusal'])
