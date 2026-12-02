@@ -731,6 +731,14 @@ start settle a write that was interrupted. The result of each run is saved in
 setup's install receipt. A version that is not of the form `d.d.d` is not
 written.
 
+**Windows icons.** Newly created Start-menu shortcuts and Apps-list entries use
+Amplifier's shipped `favicon.ico` from the stable launcher package. The shell
+owner reads back each shortcut's target, arguments and icon before recording its
+exact bytes; the registry receipt includes the exact `DisplayIcon`. Earlier
+iconless receipts keep their original shape for version updates and removal.
+This does not rewrite existing shortcuts or add a taskbar window. Changed
+shortcuts or registry entries retain the existing refusal protections.
+
 **The kept launcher folder.** An automatic refresh keeps the launcher that it
 replaced, as the manual command does. After a later automatic refresh is
 settled, the helper deletes the folder that the previous automatic refresh
