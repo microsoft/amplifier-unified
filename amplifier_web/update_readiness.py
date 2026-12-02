@@ -273,8 +273,21 @@ async def qualify_successor(manager, target):
         packaged = running_runtime(getattr(manager, 'home', None))
         if packaged is not None:
             revision = await release_revision(app_updates.github_read, tag)
-            delivery = await release_delivery(tag, revision, packaged.manifest['target'])
-            if delivery != current_delivery(manager.home):
+            current = current_delivery(manager.home)
+            if isinstance(current, dict) and current.get('kind') == 'composed':
+                from . import release_channels
+                from .consumer_updates import validate_delivery
+                platform = packaged.manifest['target']
+                url = (f"{app_updates.SOURCE}/releases/download/{tag}/"
+                       f"amplifier-release-{identity['version']}-{platform}.json")
+                raw = await asyncio.to_thread(release_channels.read_public, url)
+                delivery = validate_delivery(release_channels.delivery({
+                    'recipe': release_channels.decode(raw)}), version=identity['version'], target=platform)
+                if delivery['recipe']['revision'] != revision:
+                    return None
+            else:
+                delivery = await release_delivery(identity['version'], revision, packaged.manifest['target'])
+            if delivery != current:
                 return None
         else:
             output = await app_updates.process('git', 'ls-remote', app_updates.SOURCE,
@@ -455,9 +468,10 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
             state.update(phase='installed', pendingRestart=None, pendingReplacement=None, pendingApp=None, appAvailable=application.get('status')=='update' if selected else False,
                          installedAt=time.time(), error=None, detail=detail)
             # Keep the confirmed app result independently of subsequent component
-            # attempts and the bounded diagnostic history. Consumers must match
-            # its version/revision to the running installation, never the latest
-            # available release or a prepared candidate.
+            # attempts and the bounded diagnostic history. Verifying the current
+            # app requires its version/revision to match the running installation,
+            # never the latest release or a candidate. A matching completed batch
+            # still covers earlier failures after a later external installation.
             state['applicationResult'] = {'attemptId': target['attemptId'], 'phase': phase,
                 'version': identity['version'], 'revision': identity['revision'],
                 'verifiedAt': time.time(), **archive_result}

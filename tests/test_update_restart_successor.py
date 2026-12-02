@@ -1,5 +1,7 @@
 from copy import deepcopy
 import json
+import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -115,3 +117,94 @@ async def test_startup_qualifies_once_and_confirms_the_actual_listener(tmp_path,
         assert manager.diagnostics.state['latest']['phase']=='restart-superseded'
     finally:
         await runner.cleanup();sock.close();await service.close()
+
+
+@pytest.mark.parametrize('broken', [None, 'unpublished', 'source', 'platform', 'version',
+                                   'runtime', 'graph', 'probe', 'changed-delivery', 'replacement'])
+async def test_composed_install_supersedes_old_restart_only_with_exact_public_inputs(
+        tmp_path, monkeypatch, broken):
+    """A normal repair can replace an old complete ZIP with a split release.
+
+    Qualification must read that installed version's immutable recipe, even if
+    the update channel has advanced, and preserve the original failed attempt.
+    """
+    from amplifier_web import consumer_updates, release_channels
+    from test_release_channels import recipe
+
+    service, manager, target, failure, _, _ = successor_manager(tmp_path, monkeypatch)
+    platform = 'windows-x86_64'
+    target['qualification']['consumerBundle'] = {
+        'url': f'{app_updates.SOURCE}/releases/download/v0.0.1/amplifier-unified-0.0.1-{platform}.zip',
+        'sha256': '1' * 64, 'manifestSha256': '2' * 64, 'target': platform}
+    service.state['updates']['pendingRestart'] = deepcopy(target)
+    selected = {**recipe(__version__), 'revision': REVISION, 'target': platform}
+    current = release_channels.delivery({'recipe': selected})
+    published = deepcopy(selected)
+    if broken in {'source', 'platform', 'version'}:
+        key, value = {'source': ('revision', 'f' * 40),
+                      'platform': ('target', 'linux-aarch64'),
+                      'version': ('version', '0.0.2')}[broken]
+        published[key] = value
+    if broken == 'runtime':
+        published['runtime']['sha256'] = '3' * 64
+    if broken == 'replacement':
+        service.state['updates']['pendingReplacement'] = {'unqualified': True}
+    monkeypatch.setattr(consumer_updates, 'running_runtime',
+        lambda *_: SimpleNamespace(manifest={'target': platform}))
+    monkeypatch.setattr(consumer_updates, 'current_delivery', lambda *_: deepcopy(current))
+    metadata, reads, probes = [], [], []
+    owner_thread = threading.get_ident()
+
+    async def github_read(path, **kwargs):
+        metadata.append(path)
+        if path == f'repos/{app_updates.REPOSITORY}/releases/tags/v{__version__}':
+            return json.dumps({'tag_name': 'v' + __version__, 'draft': False, 'prerelease': False})
+        assert path == f'repos/{app_updates.REPOSITORY}/git/ref/tags/v{__version__}'
+        return json.dumps({'object': {'type': 'commit', 'sha': REVISION}})
+
+    def read_public(url):
+        reads.append(url)
+        assert threading.get_ident() != owner_thread
+        assert url == (f'{app_updates.SOURCE}/releases/download/v{__version__}/'
+                       f'amplifier-release-{__version__}-{platform}.json')
+        if broken == 'unpublished':
+            raise OSError('recipe unavailable')
+        return json.dumps(published).encode()
+
+    async def process(*args, **kwargs):
+        probes.append(args)
+        assert args[1:5] == ('-B', '-I', '-c', app_updates.PROBE)
+        assert args[5:] == ('tui',)
+        if broken == 'graph':
+            monkeypatch.setattr(app_updates.components, 'installed_graph', lambda: [])
+        if broken == 'changed-delivery':
+            current['recipe']['runtime']['sha256'] = '4' * 64
+        return 'AMPLIFIER_UPDATE_PROBE=' + json.dumps({
+            'ok': broken != 'probe', 'isolated': True, 'stage': 'complete', 'version': __version__})
+
+    monkeypatch.setattr(app_updates, 'github_read', github_read)
+    monkeypatch.setattr(app_updates, 'process', process)
+    monkeypatch.setattr(release_channels, 'read_public', read_public)
+    original = deepcopy(service.state['updates'])
+    try:
+        successor = await update_readiness.qualify_successor(manager, target)
+        assert service.state['updates']['pendingRestart'] == target
+        if broken:
+            assert successor is None
+            assert manager.awaiting_restart()
+            assert service.state['updates'].get('pendingReplacement') == original.get('pendingReplacement')
+            assert not any(e['phase'] in {'restart-ack', 'restart-superseded'}
+                           for e in manager.diagnostics.state['events'])
+        else:
+            assert successor['qualification']['consumerBundle'] == current
+            assert len(metadata) == 2 and len(reads) == 1 and len(probes) == 1
+            assert await update_readiness.confirm_readiness(
+                manager, health(manager), expected=target, successor=successor)
+            state = service.state['updates']
+            assert state['pendingRestart'] is None and not manager.awaiting_restart()
+            assert state['diagnostics']['lastFailure'] == failure
+            assert state['diagnostics']['latest']['phase'] == 'restart-superseded'
+            assert state['sequence']['nextStage'] == 'included'
+            assert not any(e['phase'] == 'restart-ack' for e in state['diagnostics']['events'])
+    finally:
+        await service.close()

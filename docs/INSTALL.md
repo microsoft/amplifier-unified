@@ -75,10 +75,10 @@ choices. You do not need to copy data folders or reconnect your AI account.
 If Setup leaves Amplifier stopped, choose **Start Amplifier** when ready.
 
 If Setup cannot recognize the installation or finish a change, keep its message
-and your folders intact. Follow [Repair Amplifier](RESET.md). The newer general
-repair installers are not yet published; the linked Windows 0.138.10 preview
-fixes an older update-verification timeout but does not provide general
-same-version repair.
+and your folders intact. Follow [Repair Amplifier](RESET.md). A current repair
+script is available there for Mac, Linux and WSL, including older script
+installations. The linked Windows 0.138.10 preview fixes an older
+update-verification timeout but does not provide general same-version repair.
 
 ## Network access
 

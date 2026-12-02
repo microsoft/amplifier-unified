@@ -761,17 +761,22 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
         and row.get('phase') == 'restart-ack'
         and row.get('attemptId') == application_result.get('attemptId')
         and row.get('revision') == application_result.get('revision')), {})
-    application_verified = (application_result.get('phase') == 'restart-ack'
-        and application_result.get('revision') == app.get('runningRevision')
-        and application_result.get('version') == app.get('current')
+    # A completed update keeps its coverage of older failures after an external
+    # installation replaces it. That receipt verifies the CURRENT application
+    # only while its version and revision still match the running installation.
+    application_completed = (application_result.get('phase') == 'restart-ack'
+        and isinstance(application_result.get('version'), str)
+        and re.fullmatch(r'\d+\.\d+\.\d+', application_result['version'])
+        and isinstance(application_result.get('revision'), str)
+        and re.fullmatch('[a-f0-9]{40}', application_result['revision'])
+        and isinstance(application_result.get('attemptId'), str)
+        and re.fullmatch('[a-f0-9]{32}', application_result['attemptId'])
         and 0 < application_batch.get('startedAt', 0)
             <= application_result.get('verifiedAt', 0) <= application_batch.get('completedAt', 0))
-    application_success = (application_verified
-        and isinstance(app.get('current'), str) and re.fullmatch(r'\d+\.\d+\.\d+', app['current'])
-        and isinstance(app.get('runningRevision'), str) and re.fullmatch('[a-f0-9]{40}', app['runningRevision'])
-        and isinstance(application_result.get('attemptId'), str)
-        and re.fullmatch('[a-f0-9]{32}', application_result['attemptId']))
-    def currently_verified(row):
+    application_verified = (application_completed
+        and application_result['revision'] == app.get('runningRevision')
+        and application_result['version'] == app.get('current'))
+    def covered_failure(row):
         manual = state.get('manualHandoff') or {}
         if (manual.get('phase') == 'manual-handoff-reconciled'
                 and manual_verified is not None and manual_verified == manual.get('requestId')
@@ -792,15 +797,15 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                     and set(requested) <= set(installed)
                     and 0 < row.get('at', 0) < refusal.get('at', 0) <= manual.get('verifiedAt', 0)):
                 return True
-        # A later complete, applicable operation proves current readiness for
-        # generic preparation/OS failures too, not just a reason-code allowlist.
+        # A later complete, applicable operation covers earlier preparation/OS
+        # failures too, not just a reason-code allowlist.
         # Missing packages and unknown app feature scope remain unverified.
         package = row.get('package') or row.get('probe', {}).get('package')
         if row.get('kind') == 'ecosystem':
             return (bool(evidence) and (not package or package in evidence.get('packages', ()))
                     and (not row.get('component') or row['component'] in evidence.get('components', ()))
                     and 0 < row.get('at', 0) < evidence.get('startedAt', 0))
-        if row.get('kind') == 'application' and application_verified:
+        if row.get('kind') == 'application' and application_completed:
             from .update_diagnostics import sanitized_application_extras
             requested = sanitized_application_extras(row.get('applicationExtras'))
             installed = sanitized_application_extras(application_batch.get('applicationExtras'))
@@ -822,7 +827,7 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                 and (not component or component in evidence.get('components', ()))
                 and 0 < row.get('at', 0) < evidence.get('qualifiedAt', 0))
     def obsolete_application(row):
-        # A failed candidate for another revision has no current dependency.
+        # Failed preparation has no current dependency once its app is current.
         # app_updates keeps candidate-* and these preparation phases before its
         # durable pendingReplacement fence. Current/pending/unknown operations
         # above keep precedence; no old attempt is called installed or verified.
@@ -830,29 +835,32 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                 and app.get('status') == 'current' and app.get('revision')
                 and app['revision'] == app.get('runningRevision')
                 and row.get('kind') == 'application' and row.get('status') == 'failed'
-                and row.get('revision') and row['revision'] != app['runningRevision']):
+                and row.get('revision')):
             return False
         failure_phase = row.get('phase') or ''
         if failure_phase.startswith('candidate-') or failure_phase in {
                 'stage', 'host-components', 'host-dependency-extras', 'host-components-record',
                 'target-discovery', 'restart-capability', 'activation-validation', 'replacement-artifact'}:
-            return True
+            # Same-revision optional-feature additions still need their own
+            # completion proof. A channel check proves no requested extra.
+            return row['revision'] != app['runningRevision'] or row.get('applicationExtras') == []
         # A catch-all background failure has no pre-effect meaning by itself.
         # Only its exact maintenance owner's terminal withdrawal retires it.
         drain = state.get('drain') or {}
         target = drain.get('target') or {}
-        return (drain.get('phase') == 'released' and drain.get('result') == 'withdrawn'
+        return (row['revision'] != app['runningRevision']
+                and drain.get('phase') == 'released' and drain.get('result') == 'withdrawn'
                 and row.get('phase') == 'background-update' and row.get('attemptId')
                 and row['attemptId'] == drain.get('attemptId') == target.get('attemptId')
                 and row['revision'] == target.get('revision'))
-    remaining = [row for row in failed if not currently_verified(row)
+    remaining = [row for row in failed if not covered_failure(row)
                  and not older_preparation(row) and not obsolete_application(row)]
     if state.get('error') or phase in {'error', 'interrupted'} or remaining:
         failure = max(remaining, key=lambda row: row.get('at', 0),
                       default={} if reviewed else diagnostics.get('lastFailure') or {})
         reason = failure.get('reason') or failure.get('probe', {}).get('reason')
         component = failure.get('package') or failure.get('probe', {}).get('package') or failure.get('component')
-        if (application_success and evidence and not state.get('error') and phase not in {'error', 'interrupted'}
+        if (application_verified and evidence and not state.get('error') and phase not in {'error', 'interrupted'}
                 and failure.get('kind') == 'ecosystem'
                 and 0 < failure.get('at', 0) < application_batch['startedAt']):
             # The app's verified restart does not resolve a component attempt.
@@ -921,7 +929,7 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                           'The components that Amplifier recorded are installed as recorded. Amplifier has no record that it checked them with your current AI connections and other settings. A new AI connection is one cause. The next update check looks for the components that your current settings need. To check now, select Check for updates.',
                           action='check')
         if evidence.get('activationUnknown'):
-            return result('unchecked', 'Application is up to date' if application_success else 'Current components kept',
+            return result('unchecked', 'Application is up to date' if application_verified else 'Current components kept',
                           'The installed graph matches its recorded qualification. Its older activation receipt is no longer retained, so full activation verification is unavailable. No reinstall is requested.')
         if not evidence:
             return result('unverified', 'Component verification is incomplete',
