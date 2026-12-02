@@ -432,12 +432,37 @@ async def test_failed_complete_refresh_restores_payload_receipt_and_pointer(inst
     assert not refresh.unfinished(t.home)
 
 
-async def test_task_uses_exact_packaged_windowless_generation(installed):
+async def test_task_uses_exact_packaged_windowless_generation(installed, monkeypatch):
     t = installed
     task = SimpleNamespace(python=str(t.root / "host/python/pythonw.exe"), data_dir=str(t.home))
-    python, target = service._launch_python(task)
+    inventories = []
+    original = updates.load_runtime
+    def counted(*args, **kwargs):
+        inventories.append(args[0])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(updates, "load_runtime", counted)
+    python, target, verified = service._launch_selection(task)
+    native.apply_environment(t.home, verified)
+    import os
+    assert all(os.environ[key] == value for key, value in verified.environment().items())
     assert Path(python) == target["folder"] / "payload/python/pythonw.exe"
     assert native.bootstrap(task.python, t.home) == t.root / "host/python"
+    assert inventories == [target["folder"] / "payload"]
+    assert service._launch_python(task) == (python, target)
+    assert inventories == [target["folder"] / "payload"] * 2, "a later launch verifies independently"
+
+
+async def test_task_environment_still_verifies_the_stable_payload(installed, monkeypatch):
+    t = installed
+    monkeypatch.setattr(sys, "prefix", str(t.root / "host/python"))
+    inventories = []
+    original = native.runtime
+    def counted(root):
+        inventories.append(root)
+        return original(root)
+    monkeypatch.setattr(native, "runtime", counted)
+    native.apply_environment(t.home, None)
+    assert inventories == [t.root]
 
 
 def test_new_payload_names_remain_foreign_to_legacy_uninstall():
