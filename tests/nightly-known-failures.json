@@ -45,6 +45,7 @@
       "execution-actions": "Failed and then passed in one hosted run of 2026-12-01: an expected object with `current: true` and a `recent-events` receipt did not match what the page reported (execution-actions-browser.mjs:30). Cause not examined.",
       "grouped-work-inspector": "Its fixture control sometimes answers 400 \"The requested conversation changed. Open it again.\" Failed on 3 of the 4 nights that reached it. May be a real race in the product.",
       "input-status": "Owned by the selected web client. Compares an exact list of actions and on most runs finds the passive computers.list that the computer chooser of 0.137.0 sends; it passed in 1 of 8 hosted runs of 2026-12-01.",
+      "installation-repair": "Owned by the selected web client. Failed and then passed its diagnostic run in two hosted runs (46764569272 and 46785973475): its publish() helper waited 30 seconds for a page state that did not come (installation-repair-browser.mjs:24). Cause not examined.",
       "live-history": "Failed in 1 of 4 hosted runs of 2026-12-01 and in 3 of 5 local runs: in step \"single-wheel-held-page\" a count that must be 2 was 1. Cause not examined.",
       "markdown-composer": "Failed in 3 of 4 hosted runs of 2026-12-01: one text-style option does not fit the 86 px that the selector allows for its label. Last passed in the nightly at 0.83.1. Not decided whether the product or the scenario is right.",
       "mcp-clients": "Failed in 1 of 4 hosted runs of 2026-12-01: the fixture cleanup could not remove a read-only folder of the source store (EACCES), as in mcp-recovery.",
@@ -63,7 +64,8 @@
       "storage-cleanup-settings": "The alert in \"Saved test evidence\" is sometimes not found. Cause not found.",
       "suggestion-readiness": "Failed in 2 of 4 hosted runs of 2026-12-01: the \"Use suggested message\" button did not appear. Cause not examined.",
       "tool-details": "Failed and then passed in hosted run 46751528850: its fixture control answered 400 \"The requested conversation changed. Open it again.\" (tool-details-browser.mjs:15), as it does for grouped-work-inspector. May be a real race in the product.",
-      "tool-previews": "Failed and then passed in one hosted run of 2026-12-01 (46667001363): an expected object did not match what the page reported (tool-previews-browser.mjs:25). Cause not examined."
+      "tool-previews": "Failed and then passed in one hosted run of 2026-12-01 (46667001363): an expected object did not match what the page reported (tool-previews-browser.mjs:25). Cause not examined.",
+      "work-ux-visible-entry": "Owned by the selected web client. Failed twice in hosted run 46785973475 on v0.141.1, in its 390 px pass: after Chat and Enter the button \"Advanced\" is not found within 10 seconds (work-entry-browser.mjs:54); the 1440 px pass before it succeeds. It passed in hosted run 46764569272 with the same script, and it passes locally, also with the CPU slowed 12 times. Cause not found."
     }
   },
   "python": {
