@@ -353,6 +353,13 @@ class ContextContinuity:
                 # Ordinary Context owns this new result, not the inactive
                 # foreign checkpoint or a historical recovery's paid work.
                 classify = self.coordinator.get_capability("context.checkpoint.transition")
+                if record.get("progress") and not record.get("summary"):
+                    # Context reports each finished piece of a summary that it
+                    # builds for this request, and reads False as failed
+                    # storage. An unfinished summary replaces nothing; as
+                    # before this branch existed, it is not saved and does
+                    # not stop the request.
+                    return
                 if (self.current_identity() != self._identity or record.get("identity") != self._identity
                         or record.get("progress") or not record.get("summary")
                         or not callable(classify) or classify(record, self._identity).get("status") != "compatible"):

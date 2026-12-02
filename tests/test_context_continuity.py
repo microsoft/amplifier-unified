@@ -196,7 +196,7 @@ async def test_ordinary_model_change_uses_bounded_history_then_saves_current_che
     assert cold.compactions == cold.sent == cold.counted == []
 
 
-@pytest.mark.parametrize('changed', ['model', 'source', 'invalid-export', 'partial-export'])
+@pytest.mark.parametrize('changed', ['model', 'source', 'invalid-export', 'partial-export', 'unfinished-summary'])
 async def test_ordinary_target_checkpoint_save_rechecks_its_source_and_selection(tmp_path, changed):
     from amplifier_module_context_managed.boundary import BoundaryContextManager
     case = await target_transition_fixture(tmp_path)
@@ -218,11 +218,18 @@ async def test_ordinary_target_checkpoint_save_rechecks_its_source_and_selection
         record['sha256'] = 'a' * 64
     else:
         record['progress'] = {'completed': 1}
+        if changed == 'unfinished-summary':
+            record['summary'] = None
     previous = case.adapter.path.read_bytes()
     if changed == 'source':
         from amplifier_web.context_continuity import ContextRecoveryError
         with pytest.raises(ContextRecoveryError, match='recovery_source_changed'):
             case.adapter.save()
+    elif changed == 'unfinished-summary':
+        # Context reports each finished piece of a summary that it builds for a
+        # request and reads False as failed storage. An unfinished summary is
+        # neither saved nor refused.
+        assert case.adapter.save() is None
     else:
         assert case.adapter.save() is False
     assert case.adapter.path.read_bytes() == previous
