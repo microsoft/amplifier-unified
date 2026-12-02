@@ -336,6 +336,27 @@ async function assertContextNoticeReach(page,banner,label,disabledRecovery,negat
   assert.ok(value.controls.every(control=>control.hit),'Every control has an unobstructed hit target');
   assert.equal(value.controls[0].disabled,disabledRecovery);
  };
+ // The transcript follows its end only until something else scrolls it: the
+ // client reads a scroll it did not make as a person reading elsewhere. This
+ // scenario makes such scrolls. readReach brings every control into view, and
+ // a negative control changes the height of the last row. The notice can then
+ // stay partly below the list. A person in that place has "End & follow", so
+ // use it before a measurement that must see the notice as a reader does.
+ const followEnd=async()=>{
+  let settled;
+  await expect.poll(async()=>{
+   const sample=JSON.stringify(await banner.evaluate(node=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>{
+    const box=node.getBoundingClientRect(),pane=node.closest('.a-messages');
+    resolve([box.top,box.bottom,pane.scrollTop,pane.scrollHeight,pane.clientHeight]);
+   })))));
+   const stable=sample===settled;settled=sample;return stable;
+  },{message:'notice and transcript settle'}).toBe(true);
+  const jump=page.getByRole('button',{name:'End & follow',exact:true});
+  if(!await jump.count())return;
+  await jump.click();
+  await expect.poll(()=>banner.evaluate(node=>{const pane=node.closest('.a-messages');return pane.scrollHeight-pane.scrollTop-pane.clientHeight}),{message:'transcript returns to its end'}).toBeLessThanOrEqual(1);
+ };
+ await followEnd();
  const measured=await readReach();
  await writeFile(output+`reach-${label}.json`,JSON.stringify(measured,null,2)+'\n');
  assertReach(measured);
@@ -350,16 +371,7 @@ async function assertContextNoticeReach(page,banner,label,disabledRecovery,negat
   }finally{
    await banner.evaluate((node,style)=>{if(style===null)node.removeAttribute('style');else node.setAttribute('style',style)},originalStyle);
   }
-  // Restoring the notice's height lets the transcript's ResizeObserver schedule
-  // its follow frame. Judge the restored layout after it settles, not mid-frame.
-  let settledNotice;
-  await expect.poll(async()=>{
-   const sample=JSON.stringify(await banner.evaluate(node=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>{
-    const box=node.getBoundingClientRect(),pane=node.closest('.a-messages');
-    resolve([box.top,box.bottom,pane.scrollTop,pane.scrollHeight,pane.clientHeight]);
-   })))));
-   const stable=sample===settledNotice;settledNotice=sample;return stable;
-  },{message:'notice and transcript settle after clipping control'}).toBe(true);
+  await followEnd();
   assertReach(await readReach());
   const paragraph=banner.locator('details[open]>p'),paragraphStyle=await paragraph.getAttribute('style');
   try{
@@ -370,6 +382,7 @@ async function assertContextNoticeReach(page,banner,label,disabledRecovery,negat
   }finally{
    await paragraph.evaluate((node,style)=>{if(style===null)node.removeAttribute('style');else node.setAttribute('style',style)},paragraphStyle);
   }
+  await followEnd();
   assertReach(await readReach());
   try{
    await page.evaluate(()=>{
@@ -381,6 +394,7 @@ async function assertContextNoticeReach(page,banner,label,disabledRecovery,negat
    assert.throws(()=>assertReach(occluded),/Every control has an unobstructed hit target/);
    await writeFile(output+'reach-negative-occluded.json',JSON.stringify(occluded,null,2)+'\n');
   }finally{await page.evaluate(()=>document.getElementById('health-test-occluder')?.remove())}
+  await followEnd();
   assertReach(await readReach());
  }
  // Native keyboard traversal, not synthetic clicks, must reach each enabled
