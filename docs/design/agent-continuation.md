@@ -157,8 +157,17 @@ nothing remains to hand off. This ends the wait without inventing a completed
 pause or calling Resume; the earlier unknown outcome remains in diagnostics.
 A new host rechecks this proof before ending an obsolete wait. A newer manually
 installed app also retires its matching older ordinary staged candidate, keeping
-the original candidate and diagnostics. Saved requests, checkpoints and claims
-remain unresolved until their native owner settles them.
+the original candidate and diagnostics. Saved requests and checkpoints remain
+unresolved until their native owner settles them. A claimed checkpoint is spent:
+it can never replay, but cannot veto a fresh turn after the new native writer
+loads ordinary conversation history. Old runtime and cancellation bindings apply
+to continuation, not that new turn. The live writer still fences its own claim
+whose acknowledgement failed; a new writer does not inherit that authority.
+No historical outcome is rewritten. Before replacing a spent record for a new
+pause, or reporting cold quiescence, the owner checks its recorded descendants
+under their native writers. Pending descendants keep their original cancellation
+chain; unrelated new input remains available. No history scanner or repair store
+is involved.
 
 Current attention asks whether an earlier attempt still affects today's work.
 After an ordinary check confirms the running app, a failed preparation for a

@@ -1125,9 +1125,9 @@ class Worker:
                 if 'selection' in saved_controls:
                     selection = saved_controls['selection']
             with startup_timing.phase('manager.prepare'):
-                from amplifier_web.execution_suspension import read as read_suspension, retained
+                from amplifier_web.execution_suspension import read as read_suspension, pending
                 suspended = read_suspension(self.home, config['id'])
-                if retained(suspended) and suspended['state'] != 'paused':
+                if pending(suspended) and suspended['state'] != 'paused':
                     raise ValueError('The saved execution is unconfirmed; no continuation was started')
                 self.session, self.runtime, report = await prepare_manager(workspace,
                     runtime=self.runtime, bundle=config.get("bundle") or None, ask=self.ask,
@@ -1138,7 +1138,7 @@ class Worker:
                     execution_workspace=config.get("workingDirectory"), install_overrides=install_overrides,
                     owner_session_id=config.get("ownerSessionId"),
                     ephemeral_mcp_servers=config.get("ephemeralMcpServers"),
-                    suspended_execution=suspended['envelope'] if retained(suspended) else None,
+                    suspended_execution=suspended['envelope'] if pending(suspended) else None,
                     startup_timing=startup_timing)
             if qualified_overrides is not None:
                 with startup_timing.phase('worker.runtime.verify.after_prepare'):
@@ -1180,7 +1180,7 @@ class Worker:
                     check_writer=check_suspension_writer,
                     checkpoint=self.session.coordinator.get_capability('live.checkpoint'),
                     quiescent=self.idle).install()
-            elif retained(suspended):
+            elif pending(suspended):
                 raise ValueError('The exact saved execution runtime was not selected')
             if config.get("forkContext") and not report.get("resumed"):
                 # Fork conversational context without tool receipts or runtime

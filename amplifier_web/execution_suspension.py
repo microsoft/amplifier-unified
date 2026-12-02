@@ -144,6 +144,15 @@ def retained(record):
     return bool(record and record["state"] in RETAINED)
 
 
+def pending(record):
+    """Only an unconsumed continuation selects how a new worker starts.
+
+    A claim prevents replay of its frame. It is not admission authority for
+    later turns; retained() separately keeps its descendant cleanup references.
+    """
+    return bool(record and record['state'] in {'requested', 'checkpointed', 'paused'})
+
+
 def runtime_binding(home, generation, source_generation):
     """Identify the already-qualified immutable runtime, without preparing it."""
     if not source_generation:
@@ -327,6 +336,58 @@ def with_child(record, reference):
     return updated
 
 
+def _check_child_binding(parent_record, reference, record):
+    if (record.get("kind") != "child" or record["delegation"] != reference["delegation"]
+            or record["workspace"] != reference["workspace"]
+            or any(record[key] != parent_record[key]
+                   for key in ("runtime", "epoch", "interruptionRevision"))):
+        raise ValueError("Saved child no longer belongs to this parent's pause")
+
+
+def children_settled(home, parent_record, check_parent):
+    """Read only this recorded child chain under its existing native writers.
+
+    A terminal child can still own retained descendants. Missing child records
+    are inert only after acquiring their writers. No record is changed here.
+    """
+    from amplifier_foundation.session.shared_state import SharedSessionStore
+    seen = {parent_record["sessionId"]}
+
+    def check_root():
+        check_parent()
+        if read(home, parent_record["sessionId"]) != parent_record:
+            raise ValueError("Saved parent child ownership changed during inspection")
+
+    def settled(parent_record, check_owner):
+        check_owner()
+        for reference in child_references(parent_record):
+            identity = reference["sessionId"]
+            if identity in seen:
+                raise ValueError("Saved child ownership contains a cycle")
+            seen.add(identity)
+            check_owner()
+            held = SharedSessionStore(child_workspace(reference), identity).acquire(app="amplifier-unified")
+            try:
+                def check():
+                    check_owner()
+                    held.check()
+                check()
+                record = read(home, identity)
+                if record is not None:
+                    _check_child_binding(parent_record, reference, record)
+                    if retained(record) or not settled(record, check):
+                        return False
+                check()
+                if read(home, identity) != record:
+                    raise ValueError("Saved child ownership changed during inspection")
+            finally:
+                held.release()
+        check_owner()
+        return True
+
+    return settled(parent_record, check_root)
+
+
 async def cancel_saved_children(home, parent_session_id, check_parent):
     """Revoke retained descendants under their existing native session writers.
 
@@ -360,11 +421,7 @@ async def cancel_saved_children(home, parent_session_id, check_parent):
                     if read(home, identity) is not None:
                         raise ValueError("Saved child appeared during cancellation")
                     continue
-                if (record.get("kind") != "child" or record["delegation"] != reference["delegation"]
-                        or record["workspace"] != reference["workspace"]
-                        or any(record[key] != parent_record[key]
-                               for key in ("runtime", "epoch", "interruptionRevision"))):
-                    raise ValueError("Saved child no longer belongs to this parent's pause")
+                _check_child_binding(parent_record, reference, record)
                 await cancel_children(record, check)
                 check()
                 if read(home, identity) != record:
@@ -390,6 +447,7 @@ class Suspension:
         self.check_writer, self.history_checkpoint = check_writer, checkpoint
         self.quiescent = quiescent
         self.record = read(home, self.identity)
+        self.record_owned = pending(self.record)
         self.requested_epoch = None
         self.resumed_claim = None  # Live confirmation only; never recovered from a claimed file.
         self.stop_revision = interruption_revision()
@@ -404,14 +462,18 @@ class Suspension:
         saved = read(self.home, self.identity)
         if saved != self.record:
             raise ValueError("Saved execution changed; inspect its current owner")
-        if saved and (saved.get('kind') == 'child' or saved["runtime"] != self.binding
-                      or saved["interruptionRevision"] != self.stop_revision):
+        if saved and (saved.get('kind') == 'child' or self.record_owned
+                      and (saved["runtime"] != self.binding
+                           or saved["interruptionRevision"] != self.stop_revision)):
             raise ValueError("Saved execution runtime or Stop authority changed")
         return saved
 
     def store(self, record):
         save(self.home, self.identity, record, self.check)
         self.record = exact(record)
+        # Set before any acknowledgement can fail. This live writer must still
+        # fence its own unknown claim, unlike a later writer loading history.
+        self.record_owned = True
 
     def requested(self):
         return bool(getattr(self.runtime, 'pause_epoch', None))
@@ -434,7 +496,7 @@ class Suspension:
             and (generation_id(saved) is None or
                  (self.runtime.generation or {}).get('id') == generation_id(saved))
             and not self.runtime.pause_epoch and self.runtime.suspended is None)
-        if retained(saved) and not resumed:
+        if self.record_owned and retained(saved) and not resumed:
             if saved["epoch"] != epoch or saved.get('resumeAfterHandoff', False) != resume_after_handoff:
                 raise ValueError("Another pause owns this execution")
             return self.status()
@@ -442,6 +504,9 @@ class Suspension:
             return self.status()  # An old Pause receipt cannot pause the resumed turn again.
         if not isinstance(epoch, str) or not 1 <= len(epoch) <= 128 or not self.can_pause():
             raise ValueError("This execution does not support native suspension")
+        if (saved and not self.record_owned and child_references(saved)
+                and not children_settled(self.home, saved, self.check)):
+            raise ValueError("Earlier delegated work still owns its pause; it was kept")
         self.check()
         self.store({"version": 1, "state": "requested", "epoch": epoch,
                     "sessionId": self.identity, "revision": (saved or {}).get('revision', 0) + 1,
@@ -525,7 +590,7 @@ class Suspension:
 
     def restore(self):
         saved = self.current()
-        if saved and saved["state"] in RETAINED:
+        if pending(saved):
             if saved["state"] != "paused":
                 raise ValueError("Execution suspension is unconfirmed; no work was resumed")
             self.session.coordinator.register_capability("live.suspended_execution", exact(saved["envelope"]))
@@ -534,7 +599,7 @@ class Suspension:
         if state not in {"cancelled", "completed"}:
             raise ValueError("Unknown execution disposition")
         saved = read(self.home, self.identity)
-        if not retained(saved):
+        if not self.record_owned or not retained(saved):
             return
         if saved != self.record or saved['runtime'] != self.binding:
             raise ValueError('The saved execution belongs to another owner')
@@ -559,14 +624,15 @@ class Suspension:
                     or callable(operations) and operations())
 
     def status(self):
-        saved = self.record
+        saved = self.record if self.record_owned else None
         supported = callable(getattr(self.runtime, 'pause_supported', None)) and self.runtime.pause_supported()
         # No saved pause is not a completed execution. Its current native writer
         # can nevertheless prove that there is no work left to hand off.
         quiescent = False
         if saved is None and self.quiescent is not None and self.quiescent() is True:
             self.current()
-            quiescent = True
+            quiescent = (self.record is None or not child_references(self.record)
+                         or children_settled(self.home, self.record, self.check))
         return {"supported": supported, "state": saved["state"] if saved else "running",
                 "canPause": self.can_pause(), "quiescent": quiescent,
                 'resumeAfterHandoff': bool(saved and saved.get('resumeAfterHandoff')),
