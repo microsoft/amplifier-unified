@@ -115,8 +115,11 @@ def publication_status(run, jobs):
         raise ValueError('Missing applicable release job attempt')
     latest = max(job['run_attempt'] for job in applicable)
     matching = [job for job in applicable if job['run_attempt'] == latest]
-    if len(matching) != 1 or matching[0].get('status') != 'completed':
-        raise ValueError('Ambiguous or incomplete release job attempt')
+    if len(matching) != 1:
+        raise ValueError('Ambiguous release job attempt')
+    # The exact publisher run/attempt is already completed and successful.
+    # GitHub can retain an in_progress job status after recording its terminal
+    # conclusion; use that outcome rather than the redundant progress field.
     conclusion = matching[0].get('conclusion')
     if conclusion == 'skipped':
         return 'not-published'

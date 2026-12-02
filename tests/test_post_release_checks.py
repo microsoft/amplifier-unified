@@ -208,10 +208,31 @@ def test_successful_prepare_only_run_stops_before_candidate_or_release_lookup(
                and '/git/ref/' not in call[-1] for call in publication['calls'])
 
 
+@pytest.mark.parametrize('event_name', ['workflow_dispatch', 'workflow_run'])
+@pytest.mark.parametrize('conclusion', ['success', 'skipped'])
+def test_completed_publisher_uses_release_outcome_despite_stale_job_progress(
+    publication, monkeypatch, event_name, conclusion,
+):
+    # Success reproduces the 0.141.20 job shape from every jobs/check-run
+    # endpoint. A skipped outcome must still mean no publication.
+    publication['release_job'].update(
+        status='in_progress', conclusion=conclusion,
+        started_at='2026-12-02T18:20:41Z', completed_at='2026-12-02T18:21:18Z',
+    )
+    if event_name == 'workflow_run':
+        publication['event'].write_text(json.dumps({'workflow_run': publication['exact']}))
+        monkeypatch.setenv('GITHUB_EVENT_NAME', event_name)
+    checks.main()
+    expected = 'published' if conclusion == 'success' else 'not-published'
+    assert f'publication_status={expected}\n' in publication['output'].read_text()
+    assert len(publication['downloads']) == (1 if conclusion == 'success' else 0)
+
+
 @pytest.mark.parametrize('mutation', [
     'missing', 'failed', 'cancelled', 'in-progress', 'duplicate', 'duplicate-failed',
     'other-run', 'other-head', 'unknown-attempt', 'zero-attempt', 'text-attempt',
-    'bool-attempt', 'future-only',
+    'bool-attempt', 'future-only', 'missing-conclusion', 'unknown-conclusion',
+    'timed-out', 'neutral', 'action-required',
 ])
 def test_release_job_must_be_unambiguous_and_bound_before_artifacts(publication, mutation):
     latest = publication['release_job']
@@ -221,6 +242,10 @@ def test_release_job_must_be_unambiguous_and_bound_before_artifacts(publication,
         latest['conclusion'] = 'failure' if mutation == 'failed' else mutation
     elif mutation == 'in-progress':
         latest.update(status='in_progress', conclusion=None)
+    elif mutation in ('missing-conclusion', 'unknown-conclusion', 'timed-out', 'neutral', 'action-required'):
+        latest['conclusion'] = {'missing-conclusion': None, 'unknown-conclusion': 'unknown',
+                                'timed-out': 'timed_out', 'neutral': 'neutral',
+                                'action-required': 'action_required'}[mutation]
     elif mutation.startswith('duplicate'):
         publication['jobs'].append({**latest, 'conclusion': (
             'failure' if mutation == 'duplicate-failed' else 'success')})
