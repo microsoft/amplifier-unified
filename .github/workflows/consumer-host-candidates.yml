@@ -421,7 +421,7 @@ jobs:
                          'publicAcceptance': False}, stream, indent=2)
           PY
       - name: Check the sealed Windows Work worker without installing a service
-        if: matrix.target == 'windows-x86_64' && !inputs.windows_installed_acceptance
+        if: matrix.target == 'windows-aarch64' || (matrix.target == 'windows-x86_64' && !inputs.windows_installed_acceptance)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

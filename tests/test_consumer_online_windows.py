@@ -15,6 +15,7 @@ from tests.test_windows_packaged_host import payload as make_payload
 
 @pytest.fixture
 def private(monkeypatch):
+    monkeypatch.setattr(online.payload, "target", lambda: "windows-x86_64")
     @contextmanager
     def directory(path, *, owned_root, create=False):
         path = Path(path)
@@ -69,9 +70,40 @@ def selected(tmp_path):
 def request(root, selected):
     source, delivery, manifest = selected
     return {'schemaVersion': 1, 'action': 'install', 'destination': str(root), 'payload': str(source),
-            'version': '2.0.0', 'revision': 'b' * 40, 'target': online.TARGET,
+            'version': '2.0.0', 'revision': 'b' * 40, 'target': 'windows-x86_64',
             'channel': 'preview', 'delivery': delivery, 'yes': True, 'repair': True,
             'noOpen': True, 'startup': False}
+
+
+@pytest.mark.parametrize('target', ['windows-x86_64', 'windows-aarch64'])
+def test_native_setup_binds_complete_payload_to_executing_architecture(tmp_path, monkeypatch, target):
+    source = tmp_path / 'verified'
+    delivery = make_payload(source, '2.0.0', 'b' * 40, target=target)
+    monkeypatch.setattr(online.payload, 'target', lambda: target)
+    monkeypatch.setattr(online, 'sys', SimpleNamespace(prefix=str(source / 'python')))
+    monkeypatch.setattr(online, '__file__', str(source / 'python/Lib/site-packages/amplifier_web/consumer_online_windows.py'))
+    value = {'channel': 'preview', 'delivery': delivery, 'version': '2.0.0',
+             'revision': 'b' * 40, 'target': target, 'payload': str(source)}
+    assert online._verified(value)[2]['target'] == target
+    other = 'windows-x86_64' if target == 'windows-aarch64' else 'windows-aarch64'
+    monkeypatch.setattr(online.payload, 'target', lambda: other)
+    with pytest.raises(ValueError, match='release selection'):
+        online._verified(value)
+
+
+@pytest.mark.parametrize(('system', 'machine', 'expected'), [
+    ('win32', 'ARM64', 'windows-aarch64'), ('win32', 'AMD64', 'windows-x86_64'),
+    ('linux', 'aarch64', None), ('darwin', 'arm64', None),
+])
+def test_windows_lifecycle_uses_common_native_target_rule(monkeypatch, system, machine, expected):
+    from amplifier_web import release_channels
+    monkeypatch.setattr(release_channels, 'sys', SimpleNamespace(platform=system))
+    monkeypatch.setattr(release_channels.platform, 'machine', lambda: machine)
+    if expected:
+        assert online.payload.target() == expected
+    else:
+        with pytest.raises(ValueError, match='native interpreter'):
+            online.payload.target()
 
 
 @pytest.mark.asyncio
@@ -207,7 +239,7 @@ async def test_changed_operation_never_enters_native_effect(tmp_path, monkeypatc
 def composed(version='2.0.0', sequence=8, revision='b' * 40):
     from tests.test_release_channels import recipe
     from amplifier_web.release_channels import delivery
-    value = {**recipe(version, sequence), 'target': online.TARGET, 'revision': revision}
+    value = {**recipe(version, sequence), 'target': 'windows-x86_64', 'revision': revision}
     return delivery({'recipe': value})
 
 

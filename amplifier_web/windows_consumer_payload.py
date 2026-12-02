@@ -24,6 +24,15 @@ QUALIFICATION = "consumer-qualified.json"
 MAX_LAUNCHER_BYTES = 1024 * 1024
 
 
+def target():
+    """Use the same native architecture selection as online setup and updates."""
+    from .release_channels import target as selected_target
+    value = selected_target()
+    if not value.startswith("windows-"):
+        raise ValueError("Use this Windows installation's native interpreter.")
+    return value
+
+
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -50,7 +59,7 @@ def read(root, value=None):
             or not re.fullmatch("[a-f0-9]{64}", value["launcherSha256"])):
         raise ValueError("The packaged Windows installation receipt is invalid.")
     locations.paths(root, value)
-    delivery = validate_delivery(value["delivery"], version=value["version"], target="windows-x86_64")
+    delivery = validate_delivery(value["delivery"], version=value["version"], target=target())
     if delivery != value["delivery"]:
         raise ValueError("The native host delivery changed.")
     expected = {"uv": root / "uv/uv.exe", "git": root / "git/cmd/git.exe"}
@@ -76,7 +85,7 @@ def runtime(root, value=None):
     from .consumer_runtime import load_runtime
     value = read(root, value)
     selected = load_runtime(Path(root) / "host", expected_sha256=value["delivery"]["manifestSha256"])
-    if (selected.manifest["target"] != "windows-x86_64" or selected.manifest["version"] != value["version"]
+    if (selected.manifest["target"] != value["delivery"]["target"] or selected.manifest["version"] != value["version"]
             or selected.manifest["source"] != value["revision"]):
         raise ValueError("The packaged host differs from its native setup selection.")
     return selected
@@ -85,7 +94,7 @@ def runtime(root, value=None):
 def repair_snapshot(folder, *, expected_sha256):
     """The common observed-byte proof for a privately bound Windows payload."""
     from .consumer_bundles import repair_snapshot as snapshot
-    return snapshot(folder, expected_sha256=expected_sha256, target="windows-x86_64")
+    return snapshot(folder, expected_sha256=expected_sha256, target=target())
 
 
 def installation(root, value=None):

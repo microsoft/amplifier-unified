@@ -149,13 +149,13 @@ def _maintenance_source(root, selection, folder):
             or not isinstance(selected.get("source"), str)
             or not re.fullmatch("[a-f0-9]{40}", selected["source"])):
         raise ValueError("Setup did not select a complete host package.")
-    delivery = validate_delivery(selected["delivery"], version=selected["version"], target="windows-x86_64")
+    delivery = validate_delivery(selected["delivery"], version=selected["version"], target=payload.target())
     if delivery != selected["delivery"]:
         raise ValueError("The staged delivery differs from Setup's selection.")
     with directory(folder, owned_root=root, create=False):
         runtime = load_runtime(folder, expected_sha256=delivery["manifestSha256"])
     if (runtime.manifest["version"] != selected["version"] or runtime.manifest["source"] != selected["source"]
-            or runtime.manifest["target"] != "windows-x86_64"):
+            or runtime.manifest["target"] != delivery["target"]):
         raise ValueError("The staged package differs from Setup's selection.")
     _maintenance_interpreter(runtime)
     setup = {"root": str(root), "selection": str(selection), "payload": str(folder),

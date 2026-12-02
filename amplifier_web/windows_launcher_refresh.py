@@ -212,8 +212,9 @@ def plan(service, home):
             raise Refused("A complete host launcher requires a complete qualified host update.")
         generations.verify_candidate(target)
         from .consumer_updates import selected_runtime
+        from .windows_consumer_payload import target as native_target
         runtime = selected_runtime(target["folder"], validated)
-        if runtime.manifest["target"] != "windows-x86_64":
+        if runtime.manifest["target"] != native_target():
             raise Refused("The selected launcher update is for another platform.")
         return {"action": "refresh", "packaged": True, "old": old, "target": target,
                 "validated": validated, "graph": validated["componentGraph"], "extras": validated.get("extras", []),
@@ -764,11 +765,11 @@ def _unused_proof(unused, journal):
     """Prove the complete failed copy before transferring disposal ownership."""
     if journal.get("packaged"):
         from .consumer_bundles import validate_bundle
-        from .windows_consumer_payload import repair_snapshot
+        from .windows_consumer_payload import repair_snapshot, target
         digest = journal.get("replacementManifestSha256")
         if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
             raise ValueError("The failed replacement has no selected manifest proof.")
-        validate_bundle(unused, expected_sha256=digest, target="windows-x86_64")
+        validate_bundle(unused, expected_sha256=digest, target=target())
         return {"kind": "unused-launcher", "manifestSha256": digest,
                 "snapshot": repair_snapshot(unused, expected_sha256=digest)}
     from .runtime_environment_retention import inspect_environment

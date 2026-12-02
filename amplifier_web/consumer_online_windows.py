@@ -22,7 +22,6 @@ from . import windows_consumer_payload as payload, windows_consumer_paths as pat
 from . import windows_consumer_adoption as adoption, windows_consumer_upgrade as upgrade
 from . import windows_uninstall as uninstall
 
-TARGET = 'windows-x86_64'
 ROOT_DIRS = ('app', 'shared', 'ownership', 'capture', 'import', 's', 'workspace',
              'cache', 'python', 'python-bin', 'tools', 'tool-bin', 'temp')
 
@@ -152,11 +151,12 @@ def _verified(value):
     from .consumer_updates import validate_delivery
     from .release_channels import channel
     channel(value['channel'])
-    delivery = validate_delivery(value['delivery'], version=value['version'], target=TARGET)
-    if value['target'] != TARGET:
-        raise ValueError('This Windows setup currently requires Windows x64.')
+    target = payload.target()
+    delivery = validate_delivery(value['delivery'], version=value['version'], target=target)
+    if value['target'] != target:
+        raise ValueError('Use the Windows setup for this computer’s architecture.')
     folder = Path(value['payload'])
-    manifest = validate_bundle(folder, expected_sha256=delivery['manifestSha256'], target=TARGET)
+    manifest = validate_bundle(folder, expected_sha256=delivery['manifestSha256'], target=target)
     if manifest['version'] != value['version'] or manifest['source'] != value['revision']:
         raise ValueError('The selected Windows payload identity changed.')
     if Path(sys.prefix) != folder / 'python' or not Path(__file__).resolve().is_relative_to(Path(sys.prefix).resolve()):
@@ -222,7 +222,7 @@ def _initial(root, source, delivery, manifest, value):
         for name in ROOT_DIRS:
             with directory(root / name, owned_root=root, create=True):
                 pass
-        stage_bundle(source, root / 'host', expected_sha256=delivery['manifestSha256'], target=TARGET)
+        stage_bundle(source, root / 'host', expected_sha256=delivery['manifestSha256'], target=delivery['target'])
         _helpers(root, source, manifest)
         launcher = (root / 'bin/amplifier-unified.exe').read_bytes()
         receipt = {'schema': 2, 'kind': payload.KIND, 'version': value['version'], 'revision': value['revision'],
@@ -404,7 +404,7 @@ async def run(value):
             _initial(root, source, delivery, manifest, value)
             python, phase = root / 'host/python/python.exe', 'fresh'
         elif found['kind'] == 'legacy':
-            stage_bundle(source, root / 'host', expected_sha256=delivery['manifestSha256'], target=TARGET)
+            stage_bundle(source, root / 'host', expected_sha256=delivery['manifestSha256'], target=delivery['target'])
             # Earlier Setup already has its verified uv/Git; only add the stable command.
             with directory(root / 'bin', owned_root=root, create=True) as owned:
                 command = (source / 'setup/windows/amplifier-unified.exe').read_bytes()
@@ -413,7 +413,7 @@ async def run(value):
                    'version': value['version'], 'source': value['revision'], 'delivery': delivery})
             python, phase = root / 'host/python/python.exe', 'legacy'
         else:
-            stage_bundle(source, root / 'new', expected_sha256=delivery['manifestSha256'], target=TARGET)
+            stage_bundle(source, root / 'new', expected_sha256=delivery['manifestSha256'], target=delivery['target'])
             _write(root, 'new.json', {'schema': 2, 'kind': payload.KIND, 'version': value['version'],
                                     'source': value['revision'], 'delivery': delivery})
             python, phase = root / 'new/python/python.exe', 'maintenance'
@@ -456,9 +456,9 @@ def continue_finish(request_path):
         if (not isinstance(request, dict) or request.get('schemaVersion') != 1 or request.get('action') != 'install'
                 or request.get('phase') != 'finish' or request.get('kind') != 'consumer'
                 or request.get('root') != str(root) or request.get('operation') != operation
-                or request.get('target') != TARGET):
+                or request.get('target') != payload.target()):
             raise ValueError('The saved setup finish request does not match this installation.')
-        delivery = validate_delivery(request['delivery'], version=request['version'], target=TARGET)
+        delivery = validate_delivery(request['delivery'], version=request['version'], target=payload.target())
         channel(request['channel'])
         started_raw = root_pin.read_private(uninstall.STARTED, limit=1024 * 1024)
         started = {'schema': 1, 'kind': 'online-setup', 'id': operation, 'root': str(root),

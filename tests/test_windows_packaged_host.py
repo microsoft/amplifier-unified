@@ -157,7 +157,7 @@ def test_native_repair_preservation_detects_changed_and_missing_work(native_fixt
     assert subject.preserved_repair_files(tmp_path) == {}
 
 
-def payload(folder, version, revision):
+def payload(folder, version, revision, target="windows-x86_64"):
     site = folder / "python/Lib/site-packages"
     info = site / f"amplifier_unified-{version}.dist-info"
     info.mkdir(parents=True)
@@ -181,14 +181,14 @@ def payload(folder, version, revision):
             files.append({"path": path.relative_to(folder).as_posix(), "size": path.stat().st_size,
                           "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "mode": 0o644})
     manifest = {"schema_version": 1, "product": "amplifier-unified", "version": version, "source": revision,
-        "target": "windows-x86_64", "python": "python/python.exe", "files": files, "features": [],
+        "target": target, "python": "python/python.exe", "files": files, "features": [],
         "runtime": {"schema_version": 1, "sources": "runtime/sources.json", "profiles": ["work"],
                     "local_roots": ["python/Lib/site-packages"]},
         "build_inputs": {"wheels": [{"name": "amplifier-unified", "version": version, "sha256": "c" * 64}]}}
     raw = json.dumps(manifest).encode()
     (folder / "bundle.json").write_bytes(raw)
-    delivery = {"url": f"{updates.artifacts.SOURCE}/releases/download/v{version}/amplifier-unified-{version}-windows-x86_64.zip",
-                "sha256": "f" * 64, "manifestSha256": hashlib.sha256(raw).hexdigest(), "target": "windows-x86_64"}
+    delivery = {"url": f"{updates.artifacts.SOURCE}/releases/download/v{version}/amplifier-unified-{version}-{target}.zip",
+                "sha256": "f" * 64, "manifestSha256": hashlib.sha256(raw).hexdigest(), "target": target}
     return delivery
 
 
@@ -202,11 +202,13 @@ def rows(runtime):
 
 @pytest.fixture
 async def installed(tmp_path, monkeypatch, request):
+    architecture = "windows-aarch64" if getattr(request, "param", None) == "arm64" else "windows-x86_64"
+    monkeypatch.setattr(native, "target", lambda: architecture)
     root, new = tmp_path / "installation", ("2.0.0", "b" * 40)
     old = new if getattr(request, "param", None) == "same-version" else ("1.0.0", "a" * 40)
     home = root / "app"
     (home / "config/services").mkdir(parents=True)
-    delivery = payload(root / "host", *old)
+    delivery = payload(root / "host", *old, target=architecture)
     for file in ("bin/amplifier-unified.exe", "uv/uv.exe", "git/cmd/git.exe"):
         path = root / file
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -290,7 +292,7 @@ async def installed(tmp_path, monkeypatch, request):
         (root / native.QUALIFICATION).write_text(json.dumps(proof))
     save_proof(await updates.qualify_runtime(native.runtime(root), run=process))
     folder = generations.directory(home, new[1], "1" * 32)
-    candidate_delivery = payload(folder / "payload", *new)
+    candidate_delivery = payload(folder / "payload", *new, target=architecture)
     candidate = {"version": new[0], "revision": new[1], "generation": "1" * 32, "consumerBundle": candidate_delivery}
     candidate.update(await updates.qualify_runtime(updates.selected_runtime(folder, candidate), run=process))
     (folder / "validated.json").write_text(json.dumps(candidate))
@@ -369,6 +371,7 @@ async def test_changed_setup_receipt_never_becomes_an_update_target(installed, m
     assert not t.service.events
 
 
+@pytest.mark.parametrize("installed", [None, "arm64"], indirect=True)
 async def test_complete_refresh_runs_from_one_selected_installed_payload(installed):
     t = installed
     original = (t.root / "host/bundle.json").read_bytes()
@@ -419,6 +422,7 @@ async def test_landed_pointer_settlement_failure_restores_original_selection(ins
     assert not refresh.unfinished(t.home)
 
 
+@pytest.mark.parametrize("installed", [None, "arm64"], indirect=True)
 @pytest.mark.parametrize("failure", ["probe", "audit", "health"])
 async def test_failed_complete_refresh_restores_payload_receipt_and_pointer(installed, failure):
     t = installed

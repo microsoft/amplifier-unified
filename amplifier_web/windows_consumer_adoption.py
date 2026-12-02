@@ -378,7 +378,7 @@ async def prepare(destination, selection, *, delivery, revision, version, target
     from .windows_files import address
     from .app_worker_qualification import qualify
     root = address(destination)
-    if target != "windows-x86_64" or type(startup) is not bool:
+    if target != payload.target() or type(startup) is not bool:
         raise ValueError("Use the native Windows package for this installation.")
     previous = _read(root, OPERATION)
     if previous is not None:
@@ -634,7 +634,7 @@ async def _native_setup(root, *, rollback_only=False, observe_only=False, operat
     selected, paused = await _pause_for_setup(root)
     receipt = payload.read(root)
     prepared = await prepare(root, selected, delivery=receipt["delivery"],
-        revision=receipt["revision"], version=receipt["version"], target="windows-x86_64", startup=False,
+        revision=receipt["revision"], version=receipt["version"], target=receipt["delivery"]["target"], startup=False,
         _paused=paused)
     result = await activate(prepared["operation"])
     _, row, _, _ = _operation(prepared["operation"])

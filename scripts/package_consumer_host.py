@@ -301,8 +301,8 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
         raise ValueError("Build and qualify each payload on its native OS and architecture")
     if mac_signing_identity is not None and not target.startswith("darwin-"):
         raise ValueError("macOS runtime signing requires a native macOS target")
-    if windows_bootstrap and target != "windows-x86_64":
-        raise ValueError("Windows setup inputs require their qualified x64 native owner")
+    if windows_bootstrap and not target.startswith("windows-"):
+        raise ValueError("Windows setup inputs require a native Windows producer")
     if not re.fullmatch(r"[0-9a-f]{40}", source):
         raise ValueError("An exact app source commit is required")
     if output.exists() or output.is_symlink():
