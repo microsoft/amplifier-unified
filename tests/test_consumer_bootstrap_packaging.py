@@ -121,12 +121,15 @@ def native_originals(tmp_path, target):
     class Github:
         def __init__(self):
             self.downloads = []
+            self.endpoints = {}
             self.metadata = {row['artifactId']: {'id': row['artifactId'], 'expired': False,
                 'workflow_run': {'id': int(row['runId']), 'head_sha': row['source']},
                 'name': 'online-bootstrap' if key == 'bootstrap' else 'original-native-client'}
                 for key, row in selection.items() if isinstance(row, dict)}
         def json(self, endpoint):
-            return self.metadata[int(endpoint.rsplit('/', 1)[1])]
+            if '/actions/artifacts/' in endpoint:
+                return self.metadata[int(endpoint.rsplit('/', 1)[1])]
+            return self.endpoints.get(endpoint, {})
         def artifact(self, repository, chosen, *, workflows, name, destination):
             self.downloads.append((repository, chosen, workflows, name))
             shutil.copytree(folders[chosen['artifactId']], destination)
@@ -187,6 +190,47 @@ def test_native_inno_workflow_limits_cross_repository_token_to_explicit_manual_c
     assert 'GH_TOKEN' not in job.get('env', {}) and 'GH_TOKEN' not in workflow.get('env', {})
     assert steps[0]['env']['INNO_NATIVE_INPUTS'] == '${{ inputs.native_inputs }}'
     assert '${{ inputs.native_inputs }}' not in steps[0]['run']
+
+
+@pytest.mark.parametrize('changed', [None, 'tree', 'parent', 'reversed-parents', 'single-parent',
+                                    'event', 'failed-run', 'checkout-id', 'head-id'])
+def test_native_inno_binds_original_pr_checkout_without_rewriting_manifest(tmp_path, changed):
+    fixture = inno_fixture()
+    selection, _, client, github = native_originals(tmp_path, 'windows-x86_64')
+    path = client / 'client-manifest.json'
+    manifest = json.loads(path.read_bytes()); manifest['source'] = 'c' * 40
+    path.write_text(json.dumps(manifest)); original = path.read_bytes()
+    repository = 'bkrabach/amplifier-client-windows'
+    run = {'id': 102, 'head_sha': 'b' * 40, 'run_attempt': 1,
+           'repository': {'full_name': repository}, 'head_repository': {'full_name': repository},
+           'path': '.github/workflows/build.yml', 'status': 'completed',
+           'conclusion': 'success', 'event': 'pull_request'}
+    checkout = {'sha': 'c' * 40, 'tree': {'sha': 'd' * 40},
+                'parents': [{'sha': 'a' * 40}, {'sha': 'b' * 40}]}
+    head = {'sha': 'b' * 40, 'tree': {'sha': 'd' * 40}}
+    if changed == 'tree': head['tree']['sha'] = 'e' * 40
+    elif changed == 'parent': checkout['parents'][1]['sha'] = 'e' * 40
+    elif changed == 'reversed-parents': checkout['parents'].reverse()
+    elif changed == 'single-parent': checkout['parents'].pop(0)
+    elif changed == 'event': run['event'] = 'workflow_dispatch'
+    elif changed == 'failed-run': run['conclusion'] = 'failure'
+    elif changed == 'checkout-id': checkout['sha'] = 'e' * 40
+    elif changed == 'head-id': head['sha'] = 'e' * 40
+    github.endpoints = {
+        f'repos/{repository}/actions/runs/102': run,
+        f'repos/{repository}/git/commits/' + 'c' * 40: checkout,
+        f'repos/{repository}/git/commits/' + 'b' * 40: head}
+    if changed:
+        with pytest.raises(ValueError):
+            fixture.native_inputs(json.dumps(selection), tmp_path / 'acquired', github=github)
+    else:
+        _, _, _, arguments, origins = fixture.native_inputs(
+            json.dumps(selection), tmp_path / 'acquired', github=github)
+        assert arguments['client_manifest'].read_bytes() == original
+        assert origins['client']['source'] == 'b' * 40
+        assert origins['client']['checkoutSource'] == 'c' * 40
+        assert origins['client']['checkoutTree'] == 'd' * 40
+    assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize('changed', ['artifact-run', 'artifact-source', 'expired', 'bootstrap-source', 'client-source', 'archive-path'])

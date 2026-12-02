@@ -26,7 +26,8 @@ from package_consumer_inno import compose
 
 def native_inputs(text, work, *, github=None):
     """Acquire exact successful originals through the existing artifact reader."""
-    from consumer_release_handoff import Github, extract_artifact, run_selection
+    from consumer_release_handoff import Github, SOURCE, extract_artifact, run_selection, validate_run
+    from package_consumer_desktop import _client_metadata
     from amplifier_web.consumer_bundles import _object
     if len(text.encode()) > 16 * 1024:
         raise ValueError('Choose bounded original native installer inputs.')
@@ -63,8 +64,27 @@ def native_inputs(text, work, *, github=None):
         raise ValueError('The retained bootstrap differs from its selected source.')
     client = work / 'client'
     manifest = client / 'client-manifest.json'
-    if json.loads(manifest.read_bytes()).get('source') != value['client']['source']:
-        raise ValueError('The retained native client differs from its selected source.')
+    metadata = _client_metadata(manifest, value['target'])
+    chosen = value['client']
+    origins['client']['checkoutSource'] = metadata['source']
+    if metadata['source'] != chosen['source']:
+        # Ordinary PR checkout builds the merge commit; the Actions run names
+        # its head. Keep both identities and accept only the identical source
+        # tree with that exact head as the merge's second parent.
+        repository = 'bkrabach/amplifier-client-windows'
+        run = github.json(f'repos/{repository}/actions/runs/{chosen["runId"]}')
+        validate_run(run, chosen, repository=repository, workflows=['build.yml'])
+        checkout = github.json(f'repos/{repository}/git/commits/{metadata["source"]}')
+        head = github.json(f'repos/{repository}/git/commits/{chosen["source"]}')
+        parents = checkout.get('parents', [])
+        tree = checkout.get('tree', {}).get('sha')
+        if (run.get('event') != 'pull_request' or checkout.get('sha') != metadata['source']
+                or head.get('sha') != chosen['source'] or len(parents) != 2
+                or parents[1].get('sha') != chosen['source']
+                or not isinstance(tree, str) or not SOURCE.fullmatch(tree)
+                or tree != head.get('tree', {}).get('sha')):
+            raise ValueError('The retained native client differs from its selected source.')
+        origins['client']['checkoutTree'] = tree
     archives = list(client.glob('*.zip'))
     if len(archives) != 1:
         raise ValueError('Select the original native client archive.')
