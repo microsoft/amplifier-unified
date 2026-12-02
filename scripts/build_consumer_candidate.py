@@ -264,7 +264,7 @@ def candidate(*, distributions, host_resolution, source, output, frozen_sources=
         output.joinpath('composition').mkdir()
         composition = {'composition_application': common,
                        'runtime_output': output / 'composition' / f'amplifier-runtime-{wheel.version}-{target}.zip',
-                       'windows_bootstrap': target == 'windows-x86_64'}
+                       'windows_bootstrap': target.startswith('windows-')}
     if target.startswith('darwin-') and mac_signing_identity is None:
         raise ValueError('macOS payloads require an explicit signing identity; use - for ad-hoc candidate builds')
     manifest = build(app_wheel=wheel.path, wheelhouse=inputs / 'wheelhouse',

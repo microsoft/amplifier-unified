@@ -12,7 +12,7 @@ import pytest
 
 
 @pytest.fixture
-def subject(tmp_path, monkeypatch):
+def subject(tmp_path, monkeypatch, request):
     path = Path(__file__).parent / 'fixtures/consumer_windows_first_chat.py'
     spec = importlib.util.spec_from_file_location('worker_only_fixture', path)
     module = importlib.util.module_from_spec(spec)
@@ -22,7 +22,8 @@ def subject(tmp_path, monkeypatch):
     python.parent.mkdir(parents=True)
     python.write_bytes(b'fixture, never executed')
     (python.parent / 'pythonw.exe').write_bytes(b'fixture, never executed')
-    manifest = {'source': 'a' * 40, 'target': 'windows-x86_64', 'python': 'python/python.exe'}
+    target = 'windows-aarch64' if getattr(request, 'param', None) == 'arm64' else 'windows-x86_64'
+    manifest = {'source': 'a' * 40, 'target': target, 'python': 'python/python.exe'}
     raw = json.dumps(manifest).encode()
     (payload / 'bundle.json').write_bytes(raw)
     output = tmp_path / 'first-chat'
@@ -79,10 +80,12 @@ def subject(tmp_path, monkeypatch):
     native = SimpleNamespace(firewall=firewall)
     monkeypatch.setattr(module, 'load', lambda name, filename: helpers if filename == 'manual_app_handoff_native.py' else native)
     monkeypatch.setattr(module.sys, 'executable', str(python))
+    monkeypatch.setattr(module, 'native_target', lambda: target)
     return SimpleNamespace(module=module, payload=payload, digest=hashlib.sha256(raw).hexdigest(),
                            output=output, control=control, calls=calls, mode=mode, native_temp=native_temp)
 
 
+@pytest.mark.parametrize('subject', [None, 'arm64'], indirect=True)
 def test_success_runs_real_fixture_in_owned_job_and_removes_only_its_rule_group(subject):
     s = subject
     result = s.module.run(s.payload, s.digest, s.output)
@@ -102,6 +105,14 @@ def test_success_runs_real_fixture_in_owned_job_and_removes_only_its_rule_group(
     assert {path.name for path in s.output.iterdir()} == set(result['retainedReceipts'])
     assert not (s.output / 'settings.yaml').exists()
     assert json.loads((s.control / 'result.json').read_text()) == result
+
+
+def test_worker_refuses_cross_architecture_before_any_owned_effect(subject, monkeypatch):
+    s = subject
+    monkeypatch.setattr(s.module, 'native_target', lambda: 'windows-aarch64')
+    with pytest.raises(ValueError, match='exact sealed Windows payload'):
+        s.module.run(s.payload, s.digest, s.output)
+    assert not s.calls and not s.control.exists() and not s.output.exists()
 
 
 @pytest.mark.parametrize('mode', ['partial-firewall', 'worker', 'timeout', 'partial-proof', 'wrong-source'])

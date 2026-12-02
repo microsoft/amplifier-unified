@@ -18,6 +18,7 @@ from tests.test_windows_packaged_host import payload as make_payload, rows
 
 @pytest.fixture
 def old_installation(tmp_path, monkeypatch):
+    monkeypatch.setattr(payload, "target", lambda: "windows-x86_64")
     root = tmp_path / "install"
     home = root / "app"
     (home / "config/services").mkdir(parents=True)

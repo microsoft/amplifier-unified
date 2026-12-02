@@ -5,6 +5,26 @@ Status: implementation design and qualification record. The
 [Windows installation details](../INSTALL-WINDOWS.md) describe the unsigned preview.
 This document is **not a native Windows support claim**.
 
+### Native Windows ARM setup
+
+Online setup uses the common release target rule for both Windows architectures.
+The executing interpreter, selected delivery, private receipt, repair inventory
+and launcher replacement must agree. Setup does not convert an x64 installation
+to ARM or treat an emulated x64 runtime as native ARM evidence.
+
+The ARM runtime includes the pinned ARM distributions of Python, uv and complete
+Git, including its shell. The stable command is the existing C# source compiled
+as AnyCPU for Windows 11's .NET Framework; x64 keeps its original compiler flag.
+No tool is acquired or resolved on the consumer's computer outside the selected
+complete runtime. The native producer uses `windows-11-arm`, its existing static
+OpenSSL prerequisite and the same sealed Work-worker check as x64.
+
+Compilation, native runtime qualification and actual Inno installation are
+separate results. Fresh setup and repair with retained chats still require the
+ordinary installed service, trust and browser journey on a signed-in Windows
+account. A hosted test that creates an account may run only in the existing
+explicitly opted-in disposable-runner boundary, never on a kept computer.
+
 ## Consumer lifecycle completion
 
 ### Windows app username and password
