@@ -517,6 +517,12 @@ changed manifest or unknown ownership refuse. The existing journal holds a
 compact snapshot of those observed old bytes. A failed replacement restores
 that exact stopped state without calling the damaged app healthy. The new
 payload always passes the full release inventory and runtime qualification.
+For an active app generation, version ordering uses its matching pointer and
+qualification record, not the health of its program files. Setup neither runs
+nor copies that old generation: it retires the exact pointer and leaves the
+generation untouched, including damaged or extra files. Rollback restores that
+pointer without claiming the old app is healthy. Ordinary launcher refresh still
+verifies the active payload because that operation copies it.
 
 After a committed replacement, Setup asks separately whether to start Amplifier.
 On Yes it uses the same entry observation as an ordinary second Setup run: the

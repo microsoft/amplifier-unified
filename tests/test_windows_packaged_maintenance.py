@@ -83,6 +83,62 @@ async def test_setup_updates_baseline_keeps_old_files_and_never_starts(maintenan
     assert journal["setup"]["selection"] == str(t.selection)
 
 
+@pytest.mark.parametrize("damage", ["changed", "missing", "bytecode"])
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_repair_replaces_damaged_active_selection_without_using_its_bytes(maintenance, damage, rollback):
+    from amplifier_web import consumer_online_windows as online
+    from tests.test_consumer_online_windows import composed
+    t = maintenance
+    target = generations.active(t.home)
+    path = target["folder"] / "payload/python/python.exe"
+    if damage == "changed":
+        path.write_bytes(b"damaged active program")
+    elif damage == "missing":
+        path.unlink()
+    else:
+        path = target["folder"] / "payload/python/Lib/site-packages/amplifier_web/__pycache__/old.pyc"
+        path.parent.mkdir()
+        path.write_bytes(b"bytecode from the old scheduled helper")
+    active_bytes = {p: p.read_bytes() for p in target["folder"].rglob("*") if p.is_file()}
+    with pytest.raises((OSError, ValueError)):
+        generations.verify_candidate(target)
+    # The online entry and replacement both use saved selection identity for
+    # ordering. Neither needs to execute or copy the damaged active package.
+    online._not_older({"kind": "consumer", "home": str(t.home)}, composed())
+    before = originals(t)
+    t.fault["audit"] = rollback
+    result = await run(t)
+    assert result["ok"] is not rollback and result["stopPreserved"]
+    assert not result["running"] and not result["ready"] and not result["started"]
+    if rollback:
+        assert result["rolledBack"] and result["settled"]
+        unchanged(t, before)
+        assert generations.active(t.home) == target
+    else:
+        assert result["committed"] and generations.active(t.home) is None
+        assert payload.runtime(t.root).manifest["source"] == t.new[1]
+    assert {p: p.read_bytes() for p in target["folder"].rglob("*") if p.is_file()} == active_bytes
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+    assert not t.service.events and refresh.unfinished(t.home) is None
+
+
+@pytest.mark.parametrize("mismatch", ["qualification", "bootstrap"])
+async def test_repair_still_refuses_unbound_active_selection_before_stop(maintenance, monkeypatch, mismatch):
+    t = maintenance
+    path = t.home / "updates/application-active.json"
+    pointer = json.loads(path.read_text())
+    if mismatch == "qualification":
+        pointer["version"] = "0.9.0"
+    else:
+        pointer["bootstrap"]["prefix"] = str(t.root / "another-installation")
+    path.write_text(json.dumps(pointer))
+    before = originals(t)
+    monkeypatch.setattr(upgrade.service, "command", lambda *args: pytest.fail("Unbound selection must not Stop"))
+    with pytest.raises(ValueError, match="qualification receipt|active app differs"):
+        await run(t, stop=True)
+    unchanged(t, before)
+
+
 def same_release(t):
     """The exact published package can repair itself without another version."""
     (t.home / "updates/application-active.json").unlink()

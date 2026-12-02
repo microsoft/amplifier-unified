@@ -317,11 +317,12 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
                     "ready": False, "stopPreserved": True}
         observed, _ = _stopped(root, home=home)
         guarded = _StoppedService(root, home, owner, observed["xml"])
-        if target is not None:
-            generations.verify_candidate(target)
         # Setup is also the repair route when installed program files are
         # damaged. Preserve their exact observed bytes, not a claim that the
         # old code can run. Private qualification/task identity still passed.
+        # The selected generation is neither copied nor executed: its saved
+        # pointer is retired, its files kept untouched, and rollback restores
+        # that pointer. Only the supplied replacement must pass qualification.
         baseline = {"manifestSha256": original["delivery"]["manifestSha256"],
                     "snapshot": payload.repair_snapshot(root / "host",
                         expected_sha256=original["delivery"]["manifestSha256"])}
