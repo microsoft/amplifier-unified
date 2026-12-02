@@ -285,6 +285,7 @@ jobs:
               "could not import 'pwd': No module named 'pwd'": windows,
               "getifaddrs enumeration is qualified only on Linux/macOS": windows,
               "the values of a Linux installation": windows,
+              "POSIX pointer metadata": windows,
           }
           # An expected failure that this step expects, and whether this runner
           # may have it. A shared settings file that cannot be read ends the
