@@ -3,7 +3,7 @@
   "kind": "unified-web-static-artifact",
   "source": {
     "repository": "https://github.com/microsoft/amplifier-client-web",
-    "revision": "ba8639665ba70ef1bb272d95c85ceb1a4056dddb"
+    "revision": "c792c38a748402b5dc8df7a1285af6accba9026c"
   },
   "sharedInputs": {
     "source": {
