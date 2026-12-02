@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import runpy
+import shlex
 import subprocess
 from types import SimpleNamespace
 
@@ -17,7 +18,7 @@ def test_desktop_shortcut_uses_desktop_quoting_and_preserves_user_edits(tmp_path
     setup["desktop_entry"](launcher, destination)
     text = destination.read_text()
     assert '%%' in text and '\\"' in text and '\\$' in text and '\\`' in text
-    assert ' open\n' in text and 'Terminal=false' in text
+    assert ' open\n' not in text and 'Terminal=false' in text
     icon = destination.with_suffix('.png')
     assert f'Icon={icon}\n' in text
     assert icon.read_bytes() == (ROOT / 'amplifier_web/static/branding/icons/amplifier-icon-128.png').read_bytes()
@@ -28,23 +29,91 @@ def test_desktop_shortcut_uses_desktop_quoting_and_preserves_user_edits(tmp_path
     assert destination.read_text() == "User selected a different command"
 
 
-def test_official_icon_updates_only_the_exact_previous_generated_shortcut(tmp_path):
+@pytest.mark.parametrize('branded', [False, True])
+def test_launch_updates_only_the_exact_previous_generated_shortcut(tmp_path, branded):
     launcher = tmp_path / 'bin/amplifier'
     destination = tmp_path / 'apps/amplifier.desktop'
     destination.parent.mkdir()
+    icon = destination.with_suffix('.png')
+    if branded:
+        icon.write_bytes((ROOT / 'amplifier_web/static/branding/icons/amplifier-icon-128.png').read_bytes())
     destination.write_text('[Desktop Entry]\nType=Application\nName=Amplifier\n'
                            'Comment=Open your local Amplifier host\n'
                            f'Exec="{launcher}" open\nTerminal=false\n'
-                           'Icon=applications-development\nCategories=Development;\n')
+                           f'Icon={icon if branded else "applications-development"}\nCategories=Development;\n')
     setup['desktop_entry'](launcher, destination)
     assert 'Icon=applications-development' not in destination.read_text()
-    icon = destination.with_suffix('.png')
+    assert f'Exec="{launcher}"\n' in destination.read_text()
+    assert ' open\n' not in destination.read_text()
+    before = destination.read_bytes(), icon.read_bytes()
+    setup['desktop_entry'](launcher, destination)
+    assert (destination.read_bytes(), icon.read_bytes()) == before
     icon.write_bytes(b'User selected a different image')
     before = destination.read_bytes()
     with pytest.raises(ValueError, match='preserved'):
         setup['desktop_entry'](launcher, destination)
     assert destination.read_bytes() == before
     assert icon.read_bytes() == b'User selected a different image'
+
+
+@pytest.mark.parametrize('branded', [False, True])
+@pytest.mark.parametrize('customization', ['command', 'comment', 'icon'])
+def test_launch_migration_keeps_customized_old_shortcuts(tmp_path, branded, customization):
+    launcher = tmp_path / 'bin/amplifier'
+    destination = tmp_path / 'apps/amplifier.desktop'
+    destination.parent.mkdir()
+    icon = destination.with_suffix('.png')
+    if branded:
+        icon.write_bytes((ROOT / 'amplifier_web/static/branding/icons/amplifier-icon-128.png').read_bytes())
+    original = ('[Desktop Entry]\nType=Application\nName=Amplifier\n'
+                'Comment=Open your local Amplifier host\n'
+                f'Exec="{launcher}" open\nTerminal=false\n'
+                f'Icon={icon if branded else "applications-development"}\nCategories=Development;\n')
+    edits = {'command': (' open\n', ' --no-open open\n'),
+             'comment': ('Comment=Open your local Amplifier host', 'Comment=My work'),
+             'icon': (f'Icon={icon if branded else "applications-development"}', 'Icon=my-icon')}
+    original = original.replace(*edits[customization])
+    destination.write_text(original)
+    before_icon = icon.read_bytes() if branded else None
+    with pytest.raises(ValueError, match='preserved'):
+        setup['desktop_entry'](launcher, destination)
+    assert destination.read_text() == original
+    assert (icon.read_bytes() if icon.exists() else None) == before_icon
+
+
+@pytest.mark.parametrize('ready', [False, True])
+def test_desktop_click_uses_normal_start_and_health_before_open(tmp_path, monkeypatch, ready):
+    """Exercise the generated command through the CLI; OS service I/O is isolated."""
+    from amplifier_web import cli, deployment_service as service, installation_health as health
+    launcher = tmp_path / 'installed/bin/amplifier-unified'
+    destination = tmp_path / 'apps/amplifier.desktop'
+    setup['desktop_entry'](launcher, destination)
+    command = shlex.split(next(line.removeprefix('Exec=') for line in destination.read_text().splitlines()
+                               if line.startswith('Exec=')))
+    home = tmp_path / 'app'
+    monkeypatch.setattr(cli.sys, 'platform', 'linux')
+    # The stable installed launcher supplies its bound data folder to this CLI.
+    monkeypatch.setattr(cli.sys, 'argv', [command[0], '--data-dir', str(home), *command[1:]])
+    monkeypatch.setattr(service, 'managed', lambda folder: folder == home)
+    monkeypatch.setattr(service, 'install', lambda *args: pytest.fail('Existing service must be reused'))
+    monkeypatch.setattr(cli, '_open_browser', lambda *args, **kw: pytest.fail('Shortcut bypassed normal start'))
+    calls = []
+    def start(name, folder):
+        assert name == 'start' and folder == home
+        calls.append('start')
+    async def status(folder, wait):
+        assert folder == home and wait == 60 and calls == ['start']
+        calls.append('health')
+        return {'ok': ready, 'url': 'http://127.0.0.1:8941', 'message': 'Ready' if ready else 'Not ready'}
+    monkeypatch.setattr(service, 'command', start)
+    monkeypatch.setattr(health, 'status', status)
+    monkeypatch.setattr(cli.webbrowser, 'open', lambda url: calls.append(url))
+    if ready:
+        cli.main()
+    else:
+        with pytest.raises(SystemExit):
+            cli.main()
+    assert calls == ['start', 'health'] + (['http://127.0.0.1:8941'] if ready else [])
 
 
 def test_browser_guide_exports_only_existing_public_certificate(tmp_path):

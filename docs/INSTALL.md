@@ -9,8 +9,8 @@ keeps your existing chats and settings. An internet connection is required.
 | --- | --- |
 | Windows 11, Intel or AMD | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/AmplifierSetup-0.141.4-windows-x86_64.exe) |
 | Windows 11, ARM64 | Not available yet. |
-| Mac, Apple silicon | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/Amplifier-Installer.pkg) |
-| Mac, Intel | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/Amplifier-Installer.pkg) — preview. |
+| Mac, Apple silicon | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/Amplifier-Installer.pkg) |
+| Mac, Intel | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/Amplifier-Installer.pkg) — preview. |
 | Ubuntu, Intel or AMD | [Ubuntu package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/amplifier-setup_0.141.4_amd64.deb) |
 | Ubuntu, ARM64 | [Ubuntu package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/amplifier-setup_0.141.4_arm64.deb) |
 | Ubuntu in WSL 2 | Use the Ubuntu package matching your computer above. |
@@ -36,6 +36,7 @@ certificate for the computer; signing in still requires your account.
 
 Open the downloaded `.deb` with Ubuntu's package installer. After installation,
 open **Set up Amplifier** from the app menu and follow its prompts.
+After setup, open **Amplifier** from the app menu whenever you need it.
 
 For terminal installation, run `sudo apt install ./<downloaded-file>.deb`, then
 run `amplifier-setup` as your usual account, without `sudo`. For access from
