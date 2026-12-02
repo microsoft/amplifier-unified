@@ -33,6 +33,12 @@ def digest(value):
 
 def read(path, *, secret=False):
     path = Path(path)
+    if os.name == "nt":
+        # Native fixtures use the product's NTFS/TokenUser boundary for both
+        # public identity files and secrets, never POSIX mode bits.
+        from amplifier_web.windows_files import directory
+        with directory(path.parent, owned_root=path.parent, create=False) as owned:
+            return owned.read_private(path.name, limit=LIMIT)
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
             or info.st_size > LIMIT or info.st_mode & (0o077 if secret else 0o022)):
