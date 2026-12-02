@@ -16,8 +16,12 @@ const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||fileURLToPath(new URL('..
 const started=Date.now(),errors=[],actions=[],observations={},timings={};
 let log='',browser,otherBrowser,page,phase='fixture-start';
 fixture.stderr.on('data',chunk=>log+=chunk);
-const state=page=>page.evaluate(()=>window.amplifier.getState());
-const action=(page,name,args={})=>page.evaluate(([name,args])=>window.amplifier.dispatch(name,args),[name,args]);
+// A page call that never answers must end this scenario as its own failure, with
+// failure.json and a stopped fixture, not at the runner's time limit: the whole
+// scenario takes less than 20 seconds when every call answers.
+const answered=(label,work)=>{let timer;return Promise.race([work,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error(`${label} did not answer within 60 seconds`)),60_000)})]).finally(()=>clearTimeout(timer))};
+const state=page=>answered('getState',page.evaluate(()=>window.amplifier.getState()));
+const action=(page,name,args={})=>answered(name,page.evaluate(([name,args])=>window.amplifier.dispatch(name,args),[name,args]));
 try{
  const info=await new Promise((resolve,reject)=>{
   let data='';const timer=setTimeout(()=>reject(Error('Fixture timeout: '+log)),30000);

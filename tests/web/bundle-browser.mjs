@@ -1,6 +1,7 @@
 import {showFixtureConversation} from './browser-chat-pages.mjs';
 import {composerOptionsPanel,showComposerOption} from './composer-options-helpers.mjs';
 import {spawn} from 'node:child_process';
+import {once} from 'node:events';
 import {fileURLToPath} from 'node:url';
 import {chromium,expect} from '@playwright/test';
 import assert from 'node:assert/strict';
@@ -56,4 +57,6 @@ try{
  await workspaceDefault.getByRole('button',{name:'Use inherited workspace default',exact:true}).click();await page.waitForFunction(()=>window.amplifier.getState().bundleDefaults.effective==='work');
  await action('view.update',{patch:{workSurface:'chat'}});await action('session.draft',{});assert.equal(await page.evaluate(()=>window.amplifier.getState().selectedSessionId),null);await action('session.create',{});await page.waitForFunction(()=>window.amplifier.getState().sessions.find(s=>s.id===window.amplifier.getState().selectedSessionId)?.bundle==='work');await page.reload();await options.waitFor();await openOptions();await expect(picker().locator('option:checked')).toHaveText('Work');await page.getByRole('button',{name:'Close chat options',exact:true}).click();
  await page.setViewportSize({width:390,height:844});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await openOptions();await page.getByRole('region',{name:'Choose conversation bundle'}).waitFor();assert.ok(await page.evaluate(()=>{const menu=document.querySelector('.a-compact-popover').getBoundingClientRect(),chat=document.querySelector('.a-conversation').getBoundingClientRect();return menu.left>=0&&menu.right<=innerWidth&&menu.top>=0&&menu.bottom<=innerHeight}));await page.screenshot({path:process.env.AMPLIFIER_BUNDLE_SCREENSHOT||'/tmp/amplifier-bundle-mobile.png'});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));assert.deepEqual(errors,[]);console.log('Bundle browser passed: passive next-message choice/reload/cancellation, optional preview, explicit immediate switch, rollback, fork/history/artifact preservation, scoped defaults, reload and narrow layout.');
-}finally{await browser.close();fixture.kill()}
+// Wait until the fixture has ended. A failed step ends Node as soon as this block
+// is done, and a fixture that is still stopping is then left for the runner to stop.
+}finally{await browser.close();if(fixture.exitCode===null&&fixture.signalCode===null){const ended=once(fixture,'exit');fixture.kill('SIGTERM');const timer=setTimeout(()=>fixture.kill('SIGKILL'),5000);try{await ended}finally{clearTimeout(timer)}}}
