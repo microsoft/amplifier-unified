@@ -2258,7 +2258,7 @@ class UpdateManager:
     async def loop(self):
         await self.wait_for_work(3)
         woke = False
-        while not self.closed:
+        while not self.closed and not self.service.closed:
             self.wakeup.clear()
             state = self.service.state['updates']
             sequence = state.get('sequence', {})
@@ -2268,6 +2268,9 @@ class UpdateManager:
                 await self.tick()
             except asyncio.CancelledError: raise
             except Exception as error:
+                from .runtime import RuntimeHostClosingError
+                if self.service.closed and isinstance(error, RuntimeHostClosingError):
+                    return  # Normal shutdown closed admission before async cleanup.
                 from .update_diagnostics import exception_facts, failure_guidance
                 last=self.diagnostics.state.get('latest',{})
                 if last.get('status') not in {'failed','interrupted'} or last.get('id')==previous_event:
@@ -2276,6 +2279,8 @@ class UpdateManager:
                 await self.publish(phase='activating' if self.service.state['updates'].get('pendingRestart') else 'error',error=failure_guidance(self.diagnostics.state.get('lastFailure', {})) or 'Background update failed during '+phase.replace('-',' ')+'. Review its diagnostic receipt; no work was replayed.')
                 if self.diagnostics.state['latest'].get('kind') == 'application':
                     self._storage_policy_due = True
+            if self.service.closed:
+                return
             from .windows_launcher_follow import consider
             await consider(self)  # After the except: a failing tick must not starve an open launcher request.
             # A new host has no proof of the installed components until a pass

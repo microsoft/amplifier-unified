@@ -41,6 +41,87 @@ async def test_application_settlement_uses_maintenance_cadence_not_every_tick(ap
     await asyncio.sleep(0)
     assert calls == ['settle', 'settle-uv', 'cleanup', 'settle', 'settle-uv', 'cleanup']
 
+
+@pytest.mark.parametrize('shutdown', ['before-loop', 'initial-wait', 'tick', 'tick-refusal'])
+async def test_update_loop_stops_when_service_shuts_down(app, monkeypatch, shutdown):
+    from amplifier_web import windows_launcher_follow
+    from amplifier_web.runtime import RuntimeHostClosingError
+    manager = app.update_manager
+    manager.diagnostics.begin('ecosystem')
+    manager.diagnostics.record('ecosystem-validation', 'failed', errorType='RuntimeError')
+    previous_state = json.loads(json.dumps(app.state['updates']))
+    previous_diagnostics = json.loads(json.dumps(manager.diagnostics.state))
+    calls, waits = [], []
+
+    async def wait(delay):
+        waits.append(delay)
+        if shutdown == 'initial-wait':
+            app.begin_shutdown()
+        if len(waits) > 1:
+            manager.closed = True  # Bound a regression without a real sleep.
+
+    async def tick():
+        calls.append('tick')
+        app.begin_shutdown()
+        if shutdown == 'tick-refusal':
+            raise RuntimeHostClosingError()
+
+    async def follow(owner):
+        assert owner is manager
+        calls.append('launcher')
+
+    monkeypatch.setattr(manager, 'wait_for_work', wait)
+    monkeypatch.setattr(manager, 'tick', tick)
+    monkeypatch.setattr(windows_launcher_follow, 'consider', follow)
+    if shutdown == 'before-loop':
+        app.begin_shutdown()
+
+    await manager.loop()
+
+    assert calls == (['tick'] if shutdown in {'tick', 'tick-refusal'} else [])
+    assert app.state['updates'] == previous_state
+    assert manager.diagnostics.state == previous_diagnostics
+
+
+@pytest.mark.parametrize('closing', [False, True], ids=['typed-error-while-open', 'ordinary-error-while-closing'])
+async def test_update_loop_still_records_errors_other_than_shutdown_refusal(app, monkeypatch, closing):
+    from amplifier_web import windows_launcher_follow
+    from amplifier_web.runtime import RuntimeHostClosingError
+    manager = app.update_manager
+    calls, waits = [], []
+    previous_events = len(manager.diagnostics.state['events'])
+
+    async def wait(delay):
+        waits.append(delay)
+        if len(waits) > 1:
+            manager.closed = True
+
+    async def tick():
+        calls.append('tick')
+        if closing:
+            app.begin_shutdown()
+            raise RuntimeError('Ordinary update failure during shutdown')
+        raise RuntimeHostClosingError()
+
+    async def follow(owner):
+        assert owner is manager
+        calls.append('launcher')
+
+    monkeypatch.setattr(manager, 'wait_for_work', wait)
+    monkeypatch.setattr(manager, 'tick', tick)
+    monkeypatch.setattr(windows_launcher_follow, 'consider', follow)
+
+    await manager.loop()
+
+    assert calls == (['tick'] if closing else ['tick', 'launcher'])
+    assert len(manager.diagnostics.state['events']) == previous_events + 1
+    failure = manager.diagnostics.state['lastFailure']
+    assert failure['phase'] == 'background-update'
+    assert failure['status'] == 'failed'
+    assert app.state['updates']['phase'] == 'error'
+    assert app.state['updates']['error']
+
+
 def git(path,*args):
     return subprocess.check_output(['git',*args],cwd=path,text=True,stderr=subprocess.DEVNULL).strip()
 
