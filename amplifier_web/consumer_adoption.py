@@ -106,8 +106,16 @@ def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_
             updates = {**updates, "pendingRestart": None, "activation": None}
         settings = _record(db, "global", "settings")
         live_leases = lease_reader(home)
-        if (working_sessions(SimpleNamespace(state=state)) or (live_leases and not allow_idle_workers)
-                or any((row.get("collaborationGeneration") or {}).get("terminal") is False for row in sessions)):
+        # A cold installer has no in-memory Runtime to ask about a saved pause.
+        # After normal service shutdown, the existing lease/native-writer gates
+        # own exclusion. Keep the continuation untouched instead of treating its
+        # historical work labels as another running process.
+        paused = {row["id"] for row in sessions if row.get("status") == "paused"}
+        stopped_pauses = (paused if paused and not live_leases
+                          and installation_health.service_state(home) == "stopped" else set())
+        active = [row for row in sessions if row["id"] not in stopped_pauses]
+        if (working_sessions(SimpleNamespace(state={"sessions": active})) or (live_leases and not allow_idle_workers)
+                or any((row.get("collaborationGeneration") or {}).get("terminal") is False for row in active)):
             raise ValueError("Wait for existing work and its workers to finish before using this setup.")
         if (any(updates.get(key) for key in ("pendingApp", "pendingRestart", "pendingReplacement",
                                            "pendingRelease", "pendingRollback", "activation"))
@@ -118,7 +126,7 @@ def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_
         for row in sessions:
             held = _configuration_owner(row)
             if ((held and ((row.get("pendingConfiguration") or {}).get("phase") not in {"error", "ready"}
-                           or configuration_work(row)))
+                           or row["id"] not in stopped_pauses and configuration_work(row)))
                     or any(item.get("phase") in {"pending", "unknown"} for item in row.get("worktreeHandoffs", []))):
                 raise ValueError("Existing configuration work needs its original owner before setup.")
             task = row.get("task") or {}

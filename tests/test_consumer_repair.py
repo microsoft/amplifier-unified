@@ -85,6 +85,93 @@ async def prepare(current, delivery, **extra):
         "version": VERSION, "target": TARGET, "selection": found["selection"], **extra})
 
 
+def paused_chat(current, *, between_turns=False):
+    from amplifier_web import execution_suspension as execution
+    root, home, _, before, _ = current
+    frame = {"id": "original-native-frame"}
+    record = {"version": 1, "state": "paused", "epoch": "original-pause",
+              "sessionId": "retained-chat", "revision": 4, "interruptionRevision": 2,
+              "runtime": {"kind": "generation", "generation": "a" * 32},
+              "resumeAfterHandoff": True, "children": [],
+              "envelope": {"session_id": "retained-chat", "epoch": "original-pause",
+                           "generation": {"id": "original-generation"},
+                           "turn": {"continuation": frame}}, "frame": frame}
+    if between_turns:
+        record.pop("frame")
+        record["envelope"].update(version=1, engine="loop-live", generation=None, turn=None,
+            boundary={"history": "b" * 64, "configuration": "c" * 64},
+            jobs=[{"job_id": "original-child", "call_id": "original-tool-call"}])
+    execution.save(home, "retained-chat", record, lambda: None)
+    with sqlite3.connect(home / "app.sqlite3") as db:
+        row = json.loads(db.execute("select value from state_records where kind='session'").fetchone()[0])
+        row.update(status="paused", workspace=str(root / "workspace"),
+            executionSuspension={"state": "paused", "epoch": "original-pause", "interruptionRevision": 2},
+            collaborationGeneration={"id": "original-generation", "terminal": between_turns},
+            workers=[{"id": "original-child", "status": "paused"}],
+            configurationBusy=True, pendingConfiguration={"phase": "error", "effect": "unknown"})
+        db.execute("update state_records set value=? where kind='session'", (json.dumps(row),))
+    control = home / "sessions/retained-chat/control-state.json"
+    before.update({path: path.read_bytes() for path in (home / "app.sqlite3", control)})
+    return record
+
+
+@pytest.mark.parametrize("between_turns", [False, True], ids=["paused-turn", "paused-delegates"])
+async def test_stopped_repair_keeps_paused_execution_without_replaying_it(current, delivery, between_turns):
+    from amplifier_web import execution_suspension as execution
+    root, home, state, before, _ = current
+    record = paused_chat(current, between_turns=between_turns)
+    prepared = await prepare(current, delivery)
+    assert prepared["status"] == "prepared", prepared
+    result = await operations.activate(prepared["operation"])
+    assert result["status"] == "installed" and result["canStart"], result
+    assert state["stops"] == state["starts"] == 0
+    assert execution.read(home, "retained-chat") == record
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+    assert installation.baseline_runtime(home).manifest["source"] == SOURCE
+
+
+@pytest.mark.parametrize("owner", ["running", "unknown", "generation", "other-work"])
+async def test_saved_pause_does_not_hide_live_or_unconfirmed_work(current, delivery, owner):
+    from amplifier_web import generation_leases
+    root, home, state, before, calls = current
+    paused_chat(current, between_turns=True)
+    if owner in {"running", "unknown"}:
+        state["value"] = owner
+    elif owner == "generation":
+        generation_leases.acquire(home, "existing-worker", os.getpid())
+    else:
+        with sqlite3.connect(home / "app.sqlite3") as db:
+            db.execute("insert into state_records values('session',?,?)",
+                       ("other-chat", json.dumps({"id": "other-chat", "status": "working"})))
+        before[home / "app.sqlite3"] = (home / "app.sqlite3").read_bytes()
+    original = (root / installation.RECORD).read_bytes()
+    result = await prepare(current, delivery)
+    reason = "background service" if owner == "unknown" else "existing work"
+    assert result["status"] == "failed" and reason in result["message"]
+    assert not calls and state["stops"] == state["starts"] == 0
+    assert (root / installation.RECORD).read_bytes() == original
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
+async def test_paused_repair_still_requires_real_native_writer_exclusion(current, delivery):
+    from amplifier_foundation.session import SharedSessionStore
+    root, home, state, before, _ = current
+    paused_chat(current, between_turns=True)
+    prepared = await prepare(current, delivery)
+    assert prepared["status"] == "prepared", prepared
+    original = (root / installation.RECORD).read_bytes()
+    held = SharedSessionStore(root / "workspace", "retained-chat", root=root / "ownership").acquire(
+        app="test-detached-writer")
+    try:
+        result = await operations.activate(prepared["operation"])
+    finally:
+        held.release()
+    assert result["status"] == "unknown"
+    assert (root / installation.RECORD).read_bytes() == original
+    assert state["stops"] == state["starts"] == 0
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
 @pytest.mark.parametrize("corruption", ["pointer", "python", "metadata"])
 async def test_same_version_external_repair_preserves_data_and_replaces_corrupt_program(current, delivery, corruption):
     root, home, state, before, calls = current
