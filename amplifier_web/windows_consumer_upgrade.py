@@ -365,9 +365,7 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
                     or payload.read(root) != original or refresh.launcher_facts(owner.launcher) != old
                     or any(_read(root, name) != raw for name, raw in original_files.items())
                     or refresh._current(home / "updates/application-active.json") != pointer
-                    or generations.active(home) != target or app_worker_qualification.prepared(home) != worker
-                    or payload.repair_snapshot(root / "host", expected_sha256=baseline["manifestSha256"])
-                       != baseline["snapshot"]):
+                    or generations.active(home) != target or app_worker_qualification.prepared(home) != worker):
                 raise ValueError("The installation changed while Setup checked the update.")
             return {"action": "refresh", "packaged": True, "setup": True, "old": old, "target": target, "pointer": pointer,
                     "validated": validated, "graph": checked["componentGraph"], "extras": checked["extras"],

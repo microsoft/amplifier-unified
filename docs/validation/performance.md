@@ -124,6 +124,22 @@ returning or raising. No manifest-sized future queue, validation cache or detach
 thread outlives this owner. The full validation after package probes remains: a
 probe that changes the payload must not produce a qualification receipt.
 
+Stopped Windows Setup repair captures the old host's exact observed bytes once
+before qualification and makes one final full inventory/hash comparison before
+publishing its recovery journal. That final comparison follows the asynchronous
+stopped observations; task, operation, selection, pointer, receipt and worker
+witnesses are checked again afterward without yielding before journal publication.
+The ordinary running refresh retains its stop and replan sequence. Exact damaged
+bytes remain the rollback proof, and replacement/post-probe validation is unchanged.
+`test_windows_packaged_maintenance.py` counts two complete old-host passes instead
+of three and covers changes during the stopped observation and final scan, including
+preservation of a completed retry journal. Native repair to 0.141.16 spanned
+1,588.438 seconds from maintenance-child start to finish-child start. Its replacement
+contained 30,149 files and 933,313,818 bytes; old-host scan bytes were not measured.
+The change removes one old-host pass, whose work grows with files and bytes. Neither
+that interval nor cumulative process I/O isolates a scan; native wall-time savings
+remain unmeasured.
+
 Consumer candidate preparation runs extraction/composition, selected-runtime
 validation and the final post-probe inventory off the host loop through the
 existing settled-thread owner. Each operation finishes before the next begins;

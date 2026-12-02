@@ -488,6 +488,11 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
     from .update_diagnostics import probe_record
     if process is None:
         from .updates import process
+
+    async def stopped():
+        if await asyncio.to_thread(service.running):
+            raise RuntimeError("The app is running.")
+
     selected = select() if select is not None else plan(service, home)
     if request is not None:
         _matches_request(selected, request)
@@ -527,8 +532,18 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
     if setup is not None:
         journal["setup"] = setup
         journal["setupTask"] = setup_task
-        if selected.get("setupBaseline") is not None:
-            journal["setupBaseline"] = selected["setupBaseline"]
+        baseline = journal["setupBaseline"] = selected["setupBaseline"]
+        # Setup already owns a stopped installation. Finish its observations
+        # before the one final full scan, then recheck the cheap witnesses.
+        # A changed baseline must not leave an unfinished recovery journal.
+        await stopped()
+        from .windows_consumer_payload import repair_snapshot
+        if repair_snapshot(root / "host", expected_sha256=baseline["manifestSha256"]) != baseline["snapshot"]:
+            raise ValueError("The installation changed while Setup checked the update.")
+        again = select()
+        if (again["action"] != "refresh" or again["new"] != selected["new"] or again["old"] != old
+                or _current(pointer) != _saved_pointer(journal)):
+            raise Refused("The installation changed while Amplifier stopped.")
     # Everything that a rollback needs is saved before the first effect. If this
     # process is ended, the next run puts the previous state back from it.
     if replace_completed is not None and _current(_services(home) / JOURNAL) != replace_completed:
@@ -538,20 +553,17 @@ async def _run(service, home, wait, process, *, request=None, setup=None, setup_
         _automatic_record(home, request, state="stopped", stoppedApp=True, previous=str(previous))
     state = {"step": "stopping Amplifier"}
 
-    async def stopped():
-        if await asyncio.to_thread(service.running):
-            raise RuntimeError("The app is running.")
-
     try:
-        if journal["wasRunning"]:
-            await asyncio.to_thread(service.stop)
-        await stopped()
-        # Decide again with the app stopped: an update could have finished meanwhile.
-        state["step"] = "checking again after the stop"
-        again = select() if select is not None else plan(service, home)
-        if (again["action"] != "refresh" or again["new"] != selected["new"] or again["old"] != old
-                or _current(pointer) != _saved_pointer(journal)):
-            raise Refused("The installation changed while Amplifier stopped.")
+        if setup is None:
+            if journal["wasRunning"]:
+                await asyncio.to_thread(service.stop)
+            await stopped()
+            # Decide again with the app stopped: an update could have finished meanwhile.
+            state["step"] = "checking again after the stop"
+            again = select() if select is not None else plan(service, home)
+            if (again["action"] != "refresh" or again["new"] != selected["new"] or again["old"] != old
+                    or _current(pointer) != _saved_pointer(journal)):
+                raise Refused("The installation changed while Amplifier stopped.")
         state["step"] = "copying the release file"
         if selected.get("packaged"):
             await _refresh_payload(service, home, selected, previous, root, receipts, process, stopped, state)
