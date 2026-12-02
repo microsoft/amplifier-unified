@@ -431,10 +431,13 @@ def complete_host_assets(root, dist, version, revision):
     sys.path.insert(0, str(root / 'scripts'))
     from consumer_release_handoff import require_delivery
     require_delivery(root, dist)
+    # Publisher tooling may advance while the selected release stays immutable.
+    # Keep source/worker checks bound to root; use this publisher's reader.
+    owner = Path(__file__).resolve().with_name('consumer_release_assets.py')
     spec = importlib.util.spec_from_file_location('complete_release_assets', owner)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    paths = module.verify(dist, version=version, revision=revision)
+    paths = module.verify(dist, version=version, revision=revision, root=root)
     if (root / 'scripts/platform_release.py').is_file():
         from consumer_release_handoff import independent_platforms
         if independent_platforms(root):
