@@ -306,7 +306,9 @@ def test_fast_scope_preserves_the_full_python_checks_and_release_smoke():
         'tests/test_installer_script.py', 'tests/test_access_mode.py',
         'tests/test_configuration_authority.py', 'tests/test_host_agent_definitions.py',
         'tests/test_default_capability_policy.py', 'tests/test_reset_retention.py',
-        'tests/test_nightly_results.py']
+        'tests/test_nightly_results.py',
+        'tests/test_default_installed_adapter.py'
+        '::test_residual_helper_expected_counts_match_the_two_current_modules']
     smoke = checks.python_commands('release-smoke')
     assert smoke[0][0] == [checks.sys.executable, 'scripts/release.py', 'plan']
     assert smoke[1][0] == ['uv', 'run', '--no-sync', 'pytest', '-q',
