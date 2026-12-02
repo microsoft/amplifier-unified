@@ -24,7 +24,11 @@ A small public `channels.json` maps each channel and OS/architecture to an immut
 release recipe. That recipe selects exact application, runtime and verification
 inputs by HTTPS URL, size and digest. Publish and check public downloads before
 moving a pointer. Promotion changes one listing and reuses the same packages.
-Platforms advance independently. A failed lookup is explicit; neither GitHub's
+Every application release selects the same app version and source for all declared
+platforms. Build and check their packages in parallel, then promote those selections
+together. A pending platform keeps that application delivery open. Runtime versions
+may differ: reuse each platform's compatible, qualified runtime without rebuilding
+it for an unchanged dependency set. A failed lookup is explicit; neither GitHub's
 Latest marker nor another channel is a fallback. End users need no GitHub account,
 CLI, API access or package-registry connection.
 
@@ -81,8 +85,11 @@ Check channel selection, promotion, withdrawal, concurrent pointer changes and
 channel switching using exact public selections. Qualify fresh install, existing
 install conversion, same-release repair and interrupted repair with preserved
 chats/settings/Stop. Exercise actual native trust and service behavior; mock
-passes do not establish it. Reuse unchanged tests and publish qualified targets
-independently through the [release guide](../validation/release-qualification.md).
+passes do not establish it. Reuse unchanged tests and upload immutable packages as
+they become ready through the [release guide](../validation/release-qualification.md).
+Package upload, all-platform application delivery and actual installation remain
+distinct outcomes. An explicit installer-only or runtime-only correction need not
+change the shared application version.
 
 Keep published old assets usable by installed readers during transition. Remove
 superseded source paths when their consumers move; do not leave parallel setup

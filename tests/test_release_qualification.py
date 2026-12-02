@@ -374,6 +374,10 @@ def test_broad_checks_are_nightly_or_explicit_and_keep_distinct_package_boundari
     assert post['on']['workflow_run'] == {'workflows': ['Publish application release'], 'types': ['completed']}
     assert post['on']['workflow_dispatch']['inputs'] == {'publication_run_id': {
         'description': 'Successful main publisher run whose existing release will be verified',
+        'required': 'false', 'type': 'string'}, 'composed_version': {
+        'description': 'App version to smoke on every declared platform from one Experimental selection',
+        'required': 'false', 'type': 'string'}, 'composed_revision': {
+        'description': 'Exact app source revision for the all-platform composed smoke',
         'required': 'false', 'type': 'string'}, 'recipe_url': {
         'description': 'Exact public composed recipe URL (selects native package smoke instead of wheel smoke)',
         'required': 'false', 'type': 'string'}, 'recipe_sha256': {
@@ -462,9 +466,10 @@ def test_post_release_manual_guard_and_report_share_verified_identity():
                  "github.event.workflow_run.head_repository.full_name == github.repository")
     manual = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
     nightly = "github.event_name == 'schedule' && github.ref == 'refs/heads/main'"
-    assert ' '.join(resolve['if'].split()) == f"({nightly}) || ({manual} && inputs.recipe_url == '') || ({automatic})"
+    ordinary = "inputs.recipe_url == '' && inputs.composed_version == '' && inputs.composed_revision == ''"
+    assert ' '.join(resolve['if'].split()) == f"({nightly}) || ({manual} && {ordinary}) || ({automatic})"
     assert ' '.join(report['if'].split()) == (
-        "always() && inputs.recipe_url == '' && needs.resolve.outputs.publication_status != 'not-published' && "
+        f"always() && {ordinary} && needs.resolve.outputs.publication_status != 'not-published' && "
         "(needs.resolve.result != 'success' || github.event_name != 'workflow_run') && "
         f'(({nightly}) || ({manual}) || ({automatic}))')
     assert resolve['outputs'] == {

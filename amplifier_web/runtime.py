@@ -828,13 +828,15 @@ class RuntimeManager:
                     session.get('workspace'), chat_files_identity(session))
                 if too_long:
                     raise RuntimeStartupError(too_long + ' This attempt did not send your message.')
-                from .execution_suspension import (read as read_suspension, retained, verify_runtime,
+                from .execution_suspension import (read as read_suspension, pending, retained, verify_runtime,
                     runtime_binding, packaged_binding, verify_packaged_runtime)
                 runtime_id = session.get('runtimeSessionId') or session.get('nativeIdentity') or sid
                 suspended = read_suspension(home, runtime_id)
                 packaged_runtime = None
-                if retained(suspended):
-                    if (suspended.get('kind') == 'child' or suspended['state'] != 'paused'
+                if retained(suspended) and suspended.get('kind') == 'child':
+                    raise RuntimeStartupError('A delegated execution cannot be started as a root.')
+                if pending(suspended):
+                    if (suspended['state'] != 'paused'
                             or suspended['interruptionRevision'] != session.get('interruptionRevision', 0)):
                         raise RuntimeStartupError('The saved execution is unconfirmed or was canceled; no work was resumed.')
                     if suspended['runtime'].get('kind') == 'packaged':
@@ -848,7 +850,7 @@ class RuntimeManager:
                     generation = active_release(home).get('current')
                     source_generation = generation
                     execution_runtime = None
-                if (not self.command and not retained(suspended)
+                if (not self.command and not pending(suspended)
                         and (os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
                              or os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256'))):
                     packaged_runtime = await asyncio.to_thread(
@@ -858,7 +860,7 @@ class RuntimeManager:
                     # it never borrows the older component generation's receipt.
                     generation = source_generation = None
                 reservation = acquire(home, generation, os.getpid())
-                if not self.command and packaged_runtime is None and not retained(suspended):
+                if not self.command and packaged_runtime is None and not pending(suspended):
                     from .runtime_profiles import ensure
                     setup_started = time.monotonic()
                     async def preparation_progress(detail):
@@ -2477,22 +2479,28 @@ class RuntimeManager:
 
     def execution_status(self, session):
         """Read this instance's durable disposition without remount or input."""
-        from .execution_suspension import read
+        from .execution_suspension import read, child_references, children_settled, retained
         from .host.config import app_home
         identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
         self._check_execution(session['id'], session)
         record = read(self.home or app_home(), identity)
-        if record is None:
+        if record is None or (record['state'] == 'claimed' and record.get('kind') != 'child'
+                and session['id'] not in self.workers and session['id'] not in self._preparations):
             result = {'supported': False, 'state': 'absent', 'resumeAfterHandoff': False,
                       'released': False, 'quiescent': False}
             # Absence of a pause record alone proves nothing about a writer.
             # Reuse normal stopped ownership; never invent a completed pause.
             try:
                 with self.stopped_boundary(session):
-                    result['quiescent'] = read(self.home or app_home(), identity) is None
+                    result['quiescent'] = (
+                        read(self.home or app_home(), identity) == record
+                        and (record is None or not child_references(record)
+                             or children_settled(self.home or app_home(), record,
+                             lambda: self._check_execution(session['id'], session))))
             except (OSError, ValueError, RuntimeError):
                 pass
-            return result
+            if record is None or result['quiescent']:
+                return result
         if record.get('kind') == 'child':
             raise ValueError('A delegated execution cannot be controlled as a root')
         result = {'supported': True, 'state': record['state'], 'epoch': record['epoch'],
@@ -2501,7 +2509,7 @@ class RuntimeManager:
                   **({'generationId': record['envelope']['generation']['id']}
                      if (record.get('envelope', {}).get('generation') or {}).get('id') else {}),
                   'released': False}
-        if record['interruptionRevision'] != session.get('interruptionRevision', 0):
+        if retained(record) and record['interruptionRevision'] != session.get('interruptionRevision', 0):
             return {**result, 'state': 'cancel-pending', 'resumeAfterHandoff': False}
         if record['state'] != 'paused' or session['id'] in self.workers or session['id'] in self._preparations:
             return result

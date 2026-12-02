@@ -88,6 +88,9 @@ evidence does not imply every Agent Instance or multi-tenant promise is qualifie
    [Constellation's execution controls](https://github.com/microsoft/amplifier-constellation/blob/main/contracts/work-continuity.md#execution-controls).
    The adapter keeps continuation and delegated execution with the instance;
    callers neither inspect private checkpoints nor resend old input to resume.
+   Consuming a checkpoint prevents its replay; it does not bar a later new turn
+   in the same conversation. Historical failure remains diagnostic, while actual
+   pending work and exclusive native ownership retain their authority.
    ACP v1 cancellation ends a turn and session restoration alone does not save
    an in-flight execution. Expose durable pause only through a faithful optional
    capability, using existing controls or an advertised extension. Unified's

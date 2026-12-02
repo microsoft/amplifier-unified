@@ -187,7 +187,8 @@ async def test_saved_uncertainty_never_becomes_no_record_quiescence(tmp_path, ph
 
 
 @pytest.mark.parametrize('pending', [None, 'preparation', 'worker', 'native-writer'])
-def test_absent_pause_needs_existing_stopped_writer_boundary(tmp_path, pending):
+@pytest.mark.parametrize('spent', [False, True])
+def test_absent_or_spent_pause_needs_existing_stopped_writer_boundary(tmp_path, pending, spent):
     from amplifier_foundation.session import SharedSessionStore
     from amplifier_web.runtime import RuntimeManager
 
@@ -196,6 +197,9 @@ def test_absent_pause_needs_existing_stopped_writer_boundary(tmp_path, pending):
     session = {'id': 'original', 'workspace': str(workspace), 'interruptionRevision': 0}
     manager = RuntimeManager()
     manager.home = tmp_path
+    original = {**_paused_record('original'), 'state': 'claimed'} if spent else None
+    if original:
+        saved.save(tmp_path, 'original', original, lambda: None)
     held = None
     if pending == 'preparation':
         manager._preparations['original'] = object()
@@ -205,8 +209,10 @@ def test_absent_pause_needs_existing_stopped_writer_boundary(tmp_path, pending):
         held = SharedSessionStore(workspace, 'original').acquire(app='other-owner')
     try:
         result = manager.execution_status(session)
-        assert result['state'] == 'absent' and result['quiescent'] is (pending is None)
-        assert saved.read(tmp_path, 'original') is None
+        assert result.get('quiescent', False) is (pending is None)
+        if pending is None or not spent:
+            assert result['state'] == 'absent' and 'epoch' not in result
+        assert saved.read(tmp_path, 'original') == original
     finally:
         if held:
             held.release()
@@ -388,6 +394,68 @@ async def test_failed_resume_confirmation_never_authorizes_another_pause(tmp_pat
         assert not effect.calls
     finally:
         await close(state)
+
+
+@pytest.mark.parametrize('disposition', ['claimed', 'completed', 'cancelled'])
+async def test_new_writer_accepts_fresh_input_without_replaying_or_relabeling_old_claim(tmp_path, disposition):
+    provider, effect = Provider(), Effect()
+    original = await pause(tmp_path, provider, effect)
+    try:
+        await original.runtime.resume_paused('maintenance')
+        await provider.request()
+        assert len(effect.calls) == 1
+        # The original worker saved its interrupted history, but never got to
+        # retire its claimed checkpoint. A later input is a different turn.
+        await original.owner.history_checkpoint('interrupted')
+        if disposition != 'claimed':
+            original.owner.finish(disposition)
+        record = saved.read(tmp_path, original.runtime.session_id)
+    finally:
+        await close(original)
+    provider = Provider()
+    newer = {**BINDING, 'generation': 'd' * 32, 'sourceGeneration': 'e' * 32}
+    authority = Authority()
+    authority.stopped = 7
+    fresh = await mount(tmp_path, provider, effect, binding=newer, authority=authority)
+    try:
+        assert provider.requests.empty() and fresh.runtime.generation is None
+        assert fresh.owner.status()['quiescent'] is True
+        assert 'epoch' not in fresh.owner.status()
+        assert not await fresh.owner.claim(record['frame'])
+        await fresh.runtime.submit(Input('user', 'Is it ready for release then?', id='new-input'))
+        request = await provider.request()
+        assert 'original request' in str(request.messages)
+        assert 'Is it ready for release then?' in str(request.messages)
+        await provider.reply('The new turn works')
+        result = await fresh.runtime.wait_for(lambda e: e['type'] == 'generation.finished', 3)
+        assert result['input_ids'] == ['new-input']
+        assert result['generation_id'] != saved.generation_id(record)
+        fresh.owner.finish('completed')
+        assert saved.read(tmp_path, fresh.runtime.session_id) == record
+        assert len(effect.calls) == 1
+        # A new Pause belongs to new work and uses today's runtime/Cancel epoch.
+        await fresh.runtime.submit(Input('user', 'Next work', id='next-input'))
+        await provider.request()
+        await fresh.owner.request('new-pause')
+        await provider.reply(calls=[ToolCall(id='new-call', name='effect', arguments={})])
+        await fresh.runtime.wait_for(lambda e: e['type'] == 'session.suspended', 3)
+        current = saved.read(tmp_path, fresh.runtime.session_id)
+        assert current['epoch'] == 'new-pause' and current['runtime'] == newer
+        assert current['interruptionRevision'] == 7
+        assert len(effect.calls) == 1
+    finally:
+        await close(fresh)
+
+
+@pytest.mark.parametrize('phase', ['requested', 'checkpointed'])
+async def test_fresh_writer_still_refuses_an_unconsumed_incomplete_pause(tmp_path, phase):
+    state = await pause(tmp_path, Provider(), Effect())
+    state.owner.store({**state.owner.record, 'state': phase})
+    record = state.owner.record
+    await close(state)
+    with pytest.raises(ValueError, match='unconfirmed'):
+        await mount(tmp_path, Provider(), Effect())
+    assert saved.read(tmp_path, record['sessionId']) == record
 
 
 @pytest.mark.parametrize('change', ['generation', 'writer', 'stop'])
@@ -583,6 +651,9 @@ async def _process_worker(home):
                                  None if args.get('text') else [ToolCall(id='original-call', name='effect', arguments={})])
                         await target.reply(args.get('text', ''), calls=calls)
                         result = {'accepted': True}
+                    elif operation == 'fixture.checkpoint-interrupted':
+                        await state.owner.history_checkpoint('interrupted')
+                        result = {'effects': len(effect.calls)}
                     else:
                         result = await controls.perform(operation, command.get('arguments'))
                 elif command['op'] == 'stop':
@@ -624,7 +695,8 @@ async def _process_worker(home):
 
 
 @pytest.mark.parametrize('package', [False, True])
-async def test_actual_worker_process_exit_remount_and_stop_fence(tmp_path, monkeypatch, package):
+@pytest.mark.parametrize('interrupted', [False, True])
+async def test_actual_worker_process_exit_remount_and_stop_fence(tmp_path, monkeypatch, package, interrupted):
     import os
     import sys
     from amplifier_web.runtime import RuntimeManager
@@ -696,6 +768,32 @@ async def test_actual_worker_process_exit_remount_and_stop_fence(tmp_path, monke
         replacement = manager.workers[session['id']]
         assert replacement['process'].pid != first_pid
         await manager.control(session['id'], 'fixture.request')
+        if interrupted:
+            # Simulate the reported boundary: the resumed writer saved history
+            # and then exited without settling its spent private claim.
+            assert await manager.control(session['id'], 'fixture.checkpoint-interrupted') == {'effects': 1}
+            claim = saved.read(home, session['id'])
+            assert claim['state'] == 'claimed'
+            replacement['process'].terminate()
+            await replacement['process'].wait()
+            await replacement['reader']
+            manager.update_input_gate = None
+            await manager.start(session, emit)
+            fresh = manager.workers[session['id']]
+            assert fresh['process'].pid not in {first_pid, replacement['process'].pid}
+            await manager._request(session['id'], 'send', text='Fresh request', input_id='fresh-input')
+            request = await manager.control(session['id'], 'fixture.request')
+            assert 'Fresh request' in request['messages']
+            assert await manager.control(session['id'], 'fixture.checkpoint-interrupted') == {'effects': 0}
+            sequence = len(events)
+            await manager.control(session['id'], 'fixture.reply', {'text': 'Fresh reply'})
+            await wait_for(lambda: any(k == 'runtime.generation' and p.get('event') == 'generation.finished'
+                                      for k, p in events[sequence:]))
+            await manager.stop(session['id'])
+            assert fresh['process'].returncode == 0
+            assert saved.read(home, session['id']) == claim
+            assert json.loads((home / 'effects.json').read_text()) == []
+            return
         await manager.control(session['id'], 'fixture.reply', {'text': 'finished'})
         await wait_for(lambda: any(k == 'runtime.generation' and p.get('event') == 'generation.finished' for k, p in events))
         assert saved.read(home, session['id'])['state'] == 'completed'
