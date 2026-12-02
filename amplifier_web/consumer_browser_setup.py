@@ -10,13 +10,14 @@ import ipaddress
 import os
 from pathlib import Path
 import shlex
+import stat
 import subprocess
 import sys
 from urllib.parse import urlsplit
 
 
-def desktop_entry(launcher: Path, destination: Path):
-    """Add a per-user shortcut; never replace a different existing entry."""
+def _desktop_contents(launcher: Path, destination: Path):
+    """One definition of this owner's current and earlier generated shortcuts."""
     if any(ord(char) < 32 or ord(char) == 127 for path in (launcher, destination) for char in str(path)):
         raise ValueError("The installed launcher or shortcut has an invalid path")
     # Desktop Exec is not a shell command. Escape its own quoted-argument and
@@ -35,7 +36,12 @@ def desktop_entry(launcher: Path, destination: Path):
     # An explicit click uses the ordinary launcher: start the owned service,
     # wait for its health, then open it. `open` alone leaves a stopped host down.
     content = branded.replace(f'Exec="{command}" open\n', f'Exec="{command}"\n')
-    recognized = {previous, branded, content}
+    return icon, content, {previous, branded, content}
+
+
+def desktop_entry(launcher: Path, destination: Path):
+    """Add a per-user shortcut; never replace a different existing entry."""
+    icon, content, recognized = _desktop_contents(launcher, destination)
     existed = destination.exists()
     if existed or destination.is_symlink():
         if destination.is_symlink() or destination.read_text() not in recognized:
@@ -59,6 +65,35 @@ def desktop_entry(launcher: Path, destination: Path):
             stream.truncate()
     destination.chmod(0o600)
     return str(destination)
+
+
+def retire_browser_shortcut(launcher: Path, destination: Path):
+    """Native setup retires only this owner's unedited ordinary desktop entry."""
+    _icon, _content, recognized = _desktop_contents(launcher, destination)
+    try:
+        fd = os.open(destination, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                or before.st_mode & 0o022 or before.st_nlink != 1 or before.st_size > 16384):
+            return False
+        if stream.read() not in {text.encode() for text in recognized}:
+            return False
+        try:
+            current = destination.lstat()
+        except OSError:
+            return False
+        fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+        if any(getattr(current, key) != getattr(before, key) for key in fields):
+            return False
+        try:
+            destination.unlink()
+        except OSError:
+            return False
+    # Keep the public icon: a person's separate shortcut may also use it.
+    return True
 
 
 def browser_guidance(result):
@@ -147,7 +182,7 @@ def open_browser(address):
     return opened.returncode == 0
 
 
-def finish(result, *, no_open=False):
+def finish(result, *, no_open=False, native_client=False):
     """Complete ordinary Linux entry; headless and stopped hosts stay quiet."""
     if sys.platform != "linux" or result.get("ok") is not True or result.get("status") not in {"ready", "installed"}:
         return result
@@ -157,15 +192,23 @@ def finish(result, *, no_open=False):
         result["browserSetup"] = guidance
         result["browserTrustVerified"] = False
     display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-    if display:
+    if display or native_client:
         data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
         if not data.is_absolute():
             raise ValueError("The desktop data folder must be absolute")
-        result["shortcut"] = desktop_entry(Path(result["launcher"]), data / "applications/amplifier-unified.desktop")
-    if display and not no_open and result["status"] == "ready" and result.get("service", {}).get("ready") is True:
+        destination = data / "applications/amplifier-unified.desktop"
+        if native_client:
+            result["browserShortcutRetired"] = retire_browser_shortcut(Path(result["launcher"]), destination)
+        else:
+            result["shortcut"] = desktop_entry(Path(result["launcher"]), destination)
+    if display and not no_open and not native_client and result["status"] == "ready" and result.get("service", {}).get("ready") is True:
         result["browserLaunchRequested"] = (open_browser_setup(guidance["guide"]) if guidance is not None
                                            else open_browser(result["network"]["origin"]))
         result["browserEntry"] = "setup-guide" if guidance is not None else "local-address"
+    if native_client:
+        result["nativeClient"] = True
+        result["message"] = "Amplifier is installed. Open Amplifier from Applications."
+        return result
     message = result.get("message", "Amplifier is installed.")
     if result["status"] == "ready" and result.get("service", {}).get("ready") is True:
         message += "\nOpen Amplifier: " + result["network"]["origin"]
