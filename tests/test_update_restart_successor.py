@@ -1,4 +1,5 @@
 from copy import deepcopy
+import asyncio
 import json
 import threading
 from types import SimpleNamespace
@@ -6,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from amplifier_web import __version__, app_updates, update_readiness
-from test_update_readiness import ATTEMPT, REVISION, TARGET, health, listener, make_manager
+from test_update_readiness import ATTEMPT, REVISION, TARGET, HeldOwner, health, listener, make_manager
 
 
 def successor_manager(tmp_path, monkeypatch):
@@ -116,6 +117,88 @@ async def test_startup_qualifies_once_and_confirms_the_actual_listener(tmp_path,
         assert manager.diagnostics.state['lastFailure']==failure
         assert manager.diagnostics.state['latest']['phase']=='restart-superseded'
     finally:
+        await runner.cleanup();sock.close();await service.close()
+
+
+@pytest.mark.parametrize('finish', ['ready', 'timeout', 'cancel', 'changed-target'])
+async def test_cold_successor_provenance_keeps_host_responsive_and_cannot_confirm_late(
+        tmp_path, monkeypatch, finish):
+    from aiohttp import web, ClientSession, ClientTimeout
+    from amplifier_web import app_features
+
+    service, manager, target, failure, calls, _ = successor_manager(tmp_path, monkeypatch)
+    original = app_features.running_application
+    cold = HeldOwner(original(manager), questions=1)
+    completed = threading.Event()
+
+    def running_application(manager):
+        if cold.on_loop:
+            return original(manager)  # Later comparisons reuse the observed payload.
+        try:
+            return cold(manager.home)
+        finally:
+            completed.set()
+
+    monkeypatch.setattr(app_features, 'running_application', running_application)
+
+    async def handle(request):
+        return web.json_response(health(manager))
+
+    runner, site, sock = await listener(manager, handle)
+    await site.start()
+    task = asyncio.create_task(update_readiness.wait_for_readiness(
+        manager, 'fixture-token', timeout=.5 if finish in {'timeout', 'changed-target'} else 5,
+        interval=.01))
+    try:
+        await cold.started(0)
+        async with ClientSession(timeout=ClientTimeout(total=1)) as outside:
+            async with outside.get(f'http://127.0.0.1:{service.port}/api/health') as response:
+                assert response.status == 200 and (await response.json())['ok'] is True
+        # The catalog's inclusive startup timing must not mean it owns this
+        # unrelated installed-package read. Its own refresh can still finish.
+        await asyncio.wait_for(service.history.refresh_catalog(force=False), 1)
+        assert not service.state['sharedHistory']['loading']
+        assert service.state['updates']['pendingRestart'] == target
+        assert not calls  # No metadata or import probe precedes the installed proof.
+        if finish == 'cancel':
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif finish == 'timeout':
+            await asyncio.wait_for(task, 1)
+        else:
+            if finish == 'changed-target':
+                service.state['updates']['pendingRestart'] = {**target, 'attemptId': '9' * 32}
+            cold.go()
+            await asyncio.wait_for(task, 2)
+        if finish == 'ready':
+            assert service.state['updates']['pendingRestart'] is None
+            assert manager.diagnostics.state['latest']['phase'] == 'restart-superseded'
+            assert manager.diagnostics.state['lastFailure'] == failure
+            assert len(calls) == 3
+        else:
+            expected = {**target, 'attemptId': '9' * 32} if finish == 'changed-target' else target
+            assert service.state['updates']['pendingRestart'] == expected
+            assert not any(event['phase'] in {'restart-ack', 'restart-superseded'}
+                           for event in manager.diagnostics.state['events'])
+            if finish != 'changed-target':
+                assert not calls
+                latest = manager.diagnostics.state['latest']
+                assert latest['phase'] == 'restart-readiness'
+                assert latest['status'] == ('interrupted' if finish == 'cancel' else 'failed')
+                assert latest['errorType'] == ('CancelledError' if finish == 'cancel' else 'TimeoutError')
+                if finish == 'cancel':
+                    assert manager.diagnostics.state['lastFailure'] == failure
+                else:
+                    assert manager.diagnostics.state['lastFailure'] == latest
+        before = deepcopy(service.state['updates'])
+        cold.go()
+        assert await asyncio.to_thread(completed.wait, 1)
+        await asyncio.sleep(.01)
+        assert service.state['updates'] == before  # A late read has no continuation.
+    finally:
+        cold.go()
+        task.cancel();await asyncio.gather(task, return_exceptions=True)
         await runner.cleanup();sock.close();await service.close()
 
 

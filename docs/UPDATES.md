@@ -517,9 +517,9 @@ recorded its refusal as a failed update. That record named no reason, and the
 refusal covered every incomplete selected profile, so the record cannot prove
 that only a connection was missing. It keeps its priority as component attention
 until a later component update completes; a separate application success does
-not resolve that attempt. The
-existing rule for an older preparation failure then makes it history. While no
-AI connection is set up, the record's text also names the missing connection,
+not resolve that attempt. The existing rule for an older failure covered by the
+selected qualification then makes it history. While no AI connection is set up,
+the record's text also names the missing connection,
 because a retry cannot start without one; a record of `ai-connection-needed`
 says that already. On such
 an installation the person sets up an AI connection; the update then starts
@@ -862,12 +862,17 @@ Each application update has an attempt ID and separate receipts for candidate in
 
 The update owner publishes one derived `currentStatus` from its current operation,
 desired sources and verified active generation. Earlier diagnostic failures are
-history, not an independent health registry. For an older component preparation
-failure, positive current configuration, recorded/actual graph and exact activation
-evidence can establish current health without matching old requested URL labels
-or update-tier batch counts. This does not rewrite or resolve the historical
-attempt. A missing package, changed configuration/source, newer failure, incomplete
-desired check, partial or uncertain activation remains a current limitation.
+history, not an independent health registry. A component failure predating the
+selected graph's original qualification stays in history when that graph covers
+its scope: the named package/component, or the complete component list of its
+exact original diagnostic group. This is one rule for all phases, whether the
+short completed-batch display still holds the activation or has aged it out.
+Current health requires the recorded/actual graph, lock, configuration and exact
+activation evidence; old requested URL labels and update-tier batch counts are
+not another dependency. This does not rewrite or resolve the historical attempt.
+A missing package, changed configuration/source, newer failure, unknown failure
+scope, incomplete desired check, partial or uncertain activation remains a current
+limitation.
 A package that the generation's record does not name does not end the health
 proof: a connection check can add one. A recorded package that is missing or
 changed ends it. A preparation still compares the installed packages with the
@@ -903,13 +908,17 @@ event only after runtime promotion and installed-state publication. The reader
 requires exact generation and attempt identities, qualification/selection/completion
 ordering, and unchanged installed graph, lock, selection and configuration. It
 refuses conflicting, incomplete or raced evidence. This proves completion, not
-the missing batch's start or scope; no failure is reclassified as recovered.
+the missing batch's start or scope. Coverage of earlier failures comes from the
+selected graph's original qualification, independently of that display history;
+no failure is reclassified as recovered.
 A verified original event can reappear in the bounded overview, without writing
 or reconstructing an original receipt. A selection change releases that retention.
 If neither overview nor bounded journals retain valid original completion,
 a matching selected graph is reported with activation verification unavailable,
-not falsely healthy or a request to reinstall. Newer failures, failed activation and unrelated source
-scope remain actionable. Settings revalidation uses a neutral pending state.
+not falsely healthy or a request to reinstall. Older covered failures stay in
+history even with that neutral limitation. Newer failures, current activation
+errors and unrelated or unknown scope remain actionable. Settings revalidation
+uses a neutral pending state.
 When a verified application restart is newer than unresolved component attention,
 the headline names the successful application update and the earlier component
 issue separately, including the attempt's UTC date. Attention and source/retry

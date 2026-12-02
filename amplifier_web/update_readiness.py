@@ -259,7 +259,9 @@ async def qualify_successor(manager, target):
             or app_updates.version_tuple(identity['version']) <= app_updates.version_tuple(target['version'])):
         return None
     try:
-        app = running_application(manager)
+        # A cold packaged observation verifies the complete payload. Keep that
+        # read off the host loop, within the waiter's existing total deadline.
+        app = await asyncio.to_thread(running_application, manager)
         extras = app_updates.installed_extras()
         if not set(app_updates.supported_extras(target['qualification']['extras'])) <= set(extras):
             return None

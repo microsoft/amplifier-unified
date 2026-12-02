@@ -697,7 +697,7 @@ def test_history_retention_is_not_activation_authority(tmp_path,monkeypatch,case
     value=health.current(u,evidence)
     if case=='legacy-event':
         assert value['status']=='current'
-    elif case in {'evicted','legacy-missing'}:
+    elif case in {'evicted','legacy-missing','activation-failure'}:
         assert value['status']=='unchecked' and not value['actionRequired']
         assert 'activation receipt' in value['detail']
         assert evidence['activationUnknown']
@@ -933,7 +933,7 @@ def settled(**changes):
 
 def generation_proof(**limits):
     """What a health read holds when the selected generation's lock and recorded packages match."""
-    return {'generation': 'a' * 32, 'verifiedAt': 20, 'startedAt': 10, 'configuration': 'b' * 64,
+    return {'generation': 'a' * 32, 'verifiedAt': 20, 'startedAt': 10, 'qualifiedAt': 10, 'configuration': 'b' * 64,
             'attemptId': 'c' * 32, 'packages': {'recorded'}, 'components': {'recorded'}, **limits}
 
 
@@ -1471,8 +1471,11 @@ ADDED_PACKAGE = {'name': 'amplifier-module-provider-ollama', 'version': '1.0.0'}
 
 
 def command_failures(updates):
-    """The record of the PC: a command of an earlier attempt failed; no reason, no package."""
+    """A command failure without a package on the event; its original group holds the scope."""
     for group in updates['diagnostics']['activeFailures'].values():
+        # This fixture turns the captured Foundation refusal into a generic
+        # command failure. Preserve that scope on its original group.
+        group.update(components=[group['latest']['package']], componentCount=1)
         for key in ('reason', 'package'):
             group['latest'].pop(key, None)
         group['latest'].update(phase='ecosystem-runtime-lock', errorType='CommandFailure')
@@ -1561,8 +1564,8 @@ async def test_a_switch_publishes_no_earlier_failure_before_the_proof_of_the_new
 
     def evidence(m, **options):
         # This staging fixture stubs qualification, so the real read finds no
-        # package record. The stand-in keeps the real rule for the time: the
-        # proof is the completed activation of the generation that the pointer names.
+        # package record. The stand-in supplies the qualified scope/time
+        # and completed activation of the generation that the pointer names.
         pointer = active_release(m.home)
         batch = next((row for row in reversed(m.diagnostics.state.get('completedBatches', []))
                       if row.get('revision') == pointer.get('current')
@@ -1572,8 +1575,8 @@ async def test_a_switch_publishes_no_earlier_failure_before_the_proof_of_the_new
         if batch is None:
             return {}
         return {'generation': pointer['current'], 'verifiedAt': batch['completedAt'],
-                'startedAt': batch['startedAt'], 'configuration': 'a' * 64,
-                'attemptId': batch['attemptId'], 'packages': set(), 'components': set()}
+                'startedAt': batch['startedAt'], 'qualifiedAt': batch['startedAt'], 'configuration': 'a' * 64,
+                'attemptId': batch['attemptId'], 'packages': set(), 'components': {'repo'}}
     monkeypatch.setattr(health, 'active_evidence', evidence)
     published = []
     publish = app._publish_changes
@@ -1735,8 +1738,8 @@ async def test_a_health_read_that_began_before_the_switch_shows_no_earlier_failu
         batch = next(row for row in reversed(m.diagnostics.state['completedBatches'])
                      if row.get('revision') == pointer['current'])
         return {'generation': pointer['current'], 'verifiedAt': batch['completedAt'],
-                'startedAt': batch['startedAt'], 'configuration': 'a' * 64,
-                'attemptId': batch['attemptId'], 'packages': set(), 'components': set()}
+                'startedAt': batch['startedAt'], 'qualifiedAt': batch['startedAt'], 'configuration': 'a' * 64,
+                'attemptId': batch['attemptId'], 'packages': set(), 'components': {'repo'}}
     monkeypatch.setattr(health, 'active_evidence', evidence)
 
     async def owner_pass():
@@ -1849,8 +1852,8 @@ async def test_a_switch_that_is_cancelled_before_its_last_publication_leaves_the
         if batch is None or found == 'no proof':
             return {}
         return {'generation': pointer['current'], 'verifiedAt': batch['completedAt'],
-                'startedAt': batch['startedAt'], 'configuration': 'a' * 64,
-                'attemptId': batch['attemptId'], 'packages': set(), 'components': set()}
+                'startedAt': batch['startedAt'], 'qualifiedAt': batch['startedAt'], 'configuration': 'a' * 64,
+                'attemptId': batch['attemptId'], 'packages': set(), 'components': {'repo'}}
     monkeypatch.setattr(health, 'active_evidence', evidence)
     read, reads, steps = health.refresh, [], []
     reached, never, took = asyncio.Event(), asyncio.Event(), []

@@ -250,19 +250,30 @@ def test_the_record_of_0987_reads_as_the_clean_room_showed_it():
     assert named['detail'].startswith('This update needs an AI connection')
 
 
-def test_a_later_completed_component_update_makes_the_record_history():
-    """The existing rule for an older preparation failure. This change adds no other way."""
+@pytest.mark.parametrize('scope', ['complete', 'original-unscoped', 'outside-graph'])
+def test_a_later_completed_component_update_makes_the_record_history(scope):
+    """A later qualified graph covers the exact original scope, never an unknown one."""
     completed = {'generation': 'a' * 32, 'attemptId': 'c' * 32, 'configuration': 'fixture',
-                 'packages': set(), 'components': set(),
-                 'startedAt': RECORDED['at'] + 60, 'verifiedAt': RECORDED['at'] + 120}
+                 'packages': {'amplifier-foundation'}, 'components': {'amplifier-foundation'},
+                 'startedAt': RECORDED['at'] + 60, 'qualifiedAt': RECORDED['at'] + 90,
+                 'verifiedAt': RECORDED['at'] + 120}
     for failure in (RECORDED, NAMED):
         state = recorded(failure)
+        if scope != 'original-unscoped':
+            # A hypothetical complete original batch scope, separate from the
+            # unchanged 0.98.7 captured event whose scope was not retained here.
+            group = state['diagnostics']['activeFailures']['ecosystem:cause']
+            group.update(components=['amplifier-foundation' if scope == 'complete' else 'another-component'],
+                         componentCount=1)
         before = copy.deepcopy(state)
         plain = health.current(state, completed, connection=CONNECTED)
-        assert (plain['status'], plain['title'], plain['actionRequired']) == ('current', 'You\u2019re up to date', False)
+        expected = ('current', 'You\u2019re up to date', False) if scope == 'complete' else (
+            'action-required', COULD_NOT_FINISH, True)
+        assert (plain['status'], plain['title'], plain['actionRequired']) == expected
         assert state == before
-        # An update that completed before the record does not cover it.
-        earlier = {**completed, 'startedAt': RECORDED['at'] - 120, 'verifiedAt': RECORDED['at'] - 60}
+        # A qualification that predates the failure does not cover it.
+        earlier = {**completed, 'startedAt': RECORDED['at'] - 120, 'qualifiedAt': RECORDED['at'] - 90,
+                   'verifiedAt': RECORDED['at'] - 60}
         assert health.current(state, earlier, connection=CONNECTED)['title'] == COULD_NOT_FINISH
 
 
