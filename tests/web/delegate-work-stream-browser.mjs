@@ -249,7 +249,7 @@ async function checkHeader(page,region,label) {
   await expect(copy).toBeEnabled();await expect(copy).toBeInViewport();
 }
 async function checkLatest(page,work,label) {
-  const jump=page.getByRole('button',{name:'Jump to latest messages',exact:true});
+  const jump=page.getByRole('button',{name:'End & follow',exact:true});
   const pane=page.locator('[data-part="messages"]');
   if(await pane.evaluate(el=>el.scrollHeight-el.clientHeight<=80)) {
     await expect(jump).toHaveCount(0);return;

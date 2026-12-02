@@ -13,7 +13,7 @@ const output=process.env.AMPLIFIER_TEST_ARTIFACTS||'/tmp/compact-composer';
 const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||root+'.venv/bin/python',[root+'tests/fixtures/empty_host_ui_server.py','--chat-controls'],{stdio:['ignore','pipe','inherit']});
 const stopFixture=ownFixture(fixture,{label:'Compact composer fixture',timeoutMs:5000});
 let browser,page,primaryError;
-const evidence={geometry:[],coarseGeometry:[],negativeControl:null,negativeControls:[],limits:['Synthetic runtime; no live provider or physical keyboard/audio','Multi-quote implementation is independently owned; Markdown quotes exercise the existing editor, not immutable-node provenance','Pointer media is actual Chromium context emulation, not physical touch-device acceptance','Plain editor bounds follow resizeComposer inline 44/180; compact CSS 32/120 alone is not the effective mounted bound']};
+const evidence={geometry:[],coarseGeometry:[],newChatGeometry:[],negativeControl:null,negativeControls:[],limits:['Synthetic runtime; no live provider or physical keyboard/audio','Multi-quote implementation is independently owned; Markdown quotes exercise the existing editor, not immutable-node provenance','Pointer media is actual Chromium context emulation, not physical touch-device acceptance','Editor bounds follow the mounted conversation budget and inherited typography']};
 try{
  const url=await new Promise((resolve,reject)=>{let text='';const timer=setTimeout(()=>reject(Error('Fixture timeout')),20000);fixture.once('exit',code=>{clearTimeout(timer);reject(Error('Fixture exited '+code))});fixture.stdout.on('data',chunk=>{text+=chunk;for(const line of text.split('\n'))try{const value=JSON.parse(line);if(value.url){clearTimeout(timer);resolve(value.url)}}catch{}})});
  await mkdir(output,{recursive:true});browser=await chromium.launch({headless:true});
@@ -60,15 +60,20 @@ try{
    return Object.fromEntries(Object.keys(patch).map(key=>[key,actual?.[key]]));
   },patch)).toEqual(patch);
  };
- const responsiveReady=target=>target.waitForFunction(()=>{
-  const layout=document.querySelector('[data-part="workspace"]');
-  return layout?.dataset.narrow===String(matchMedia('(max-width:900px)').matches)
-   &&layout.dataset.navigationNarrow===String(matchMedia('(max-width:640px)').matches);
- });
+ const responsiveReady=async target=>{
+  await target.waitForFunction(()=>{
+   const layout=document.querySelector('[data-part="workspace"]');
+   return layout?.dataset.narrow===String(matchMedia('(max-width:900px)').matches)
+    &&layout.dataset.navigationNarrow===String(matchMedia('(max-width:640px)').matches);
+  });
+  // Width can wrap setup controls without changing either breakpoint. Allow
+  // the existing ResizeObserver and its measured composer frame to settle.
+  await target.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))));
+ };
  const measure=async(target=surface)=>target.evaluate(el=>{
   const rect=node=>{const {x,y,width,height}=node.getBoundingClientRect();return {x,y,width,height}};
   const input=el.querySelector('[role=textbox]'),style=getComputedStyle(el),form=el.closest('form'),help=document.getElementById(input.getAttribute('aria-describedby'));
-  const conversation=el.closest('[data-part=conversation]'),conversationStyle=getComputedStyle(conversation);
+  const conversation=el.closest('[data-part=conversation]'),conversationStyle=getComputedStyle(conversation),inputStyle=getComputedStyle(input);
   const button=node=>{const box=rect(node);return {...box,name:node.getAttribute('aria-label')||node.textContent.trim(),
    hit:node.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2)),
    kind:node.matches('.a-model-trigger')?'settings':'action'}};
@@ -76,7 +81,10 @@ try{
    add:rect(el.querySelector('.a-compose-add')),end:rect(el.querySelector('.a-compose-end')),
    options:rect(el.querySelector('.a-model-trigger')),configuration:rect(el.querySelector('.a-compose-configuration')),
    configurationInside:el.contains(form.querySelector('.a-compose-configuration')),form:rect(form),
+   formScroll:{top:form.scrollTop,height:form.scrollHeight,client:form.clientHeight},
    conversationWidth:conversation.getBoundingClientRect().width-parseFloat(conversationStyle.borderLeftWidth)-parseFloat(conversationStyle.borderRightWidth),
+   conversationHeight:conversation.getBoundingClientRect().height,
+   inputLine:parseFloat(inputStyle.lineHeight),inputInsets:['paddingTop','paddingBottom','borderTopWidth','borderBottomWidth'].reduce((sum,key)=>sum+(parseFloat(inputStyle[key])||0),0),
    fine:matchMedia('(pointer:fine)').matches,coarse:matchMedia('(pointer:coarse)').matches,
    viewport:{width:innerWidth,height:innerHeight},inputMin:getComputedStyle(input).minHeight,inputMax:getComputedStyle(input).maxHeight,
    help:help?{...rect(help),text:help.textContent,inside:el.contains(help),visible:help.checkVisibility(),
@@ -98,7 +106,7 @@ try{
   near(m.input.y,m.writing.y,'Editor starts in the writing row');
   assert.ok(m.input.y+m.input.height<=m.writing.y+m.writing.height+.5,'Editor stays inside its writing row');
   near(m.writing.y,m.surface.y+1+padY,'No blank area above writing');
-  if(idle){near(m.input.height,44,'Mounted idle editor has its effective 44px minimum');near(m.writing.height,m.input.height,'No blank writing-row spacer')}
+  if(idle){near(m.input.height,Math.ceil(m.inputLine+m.inputInsets),'Idle editor needs one natural writing line');near(m.writing.height,m.input.height,'No blank writing-row spacer')}
   assert.equal(m.configurationInside,true,'Settings belong inside the composer surface');
   const actionTop=m.writing.y+m.writing.height+gapY;
   for(const [name,box] of [['Add',m.add],['Settings',m.configuration],['End',m.end]]){
@@ -132,6 +140,32 @@ try{
   assert.equal(m.help.position,'absolute');assert.equal(m.help.clip,'rect(0px, 0px, 0px, 0px)');assert.equal(m.help.clipPath,'inset(50%)');
   assert.ok(m.help.width<=1&&m.help.height<=1,'User-requested visible hint is absent');
  };
+ // A truly new chat has workspace and agent controls above the writing rows.
+ // Keep this explicit instead of relying on the fixture's initial selection.
+ const checkNewChat=async target=>{
+  const selected=await target.evaluate(()=>window.amplifier.getState().selectedSessionId);
+  const drafted=await target.evaluate(()=>window.amplifier.dispatch('session.draft',{}));
+  assert.equal(drafted.accepted,true);
+  await expect.poll(()=>target.evaluate(()=>window.amplifier.getState().selectedSessionId)).toBeNull();
+  await expect(target.getByRole('button',{name:'Choose workspace',exact:true})).toBeVisible();
+  await expect(target.getByRole('combobox',{name:'Agent for new chat',exact:true})).toBeEnabled();
+  const clipped=[];
+  for(const height of [844,700]){
+   await target.setViewportSize({width:390,height});await responsiveReady(target);
+   await target.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+   const m=await measure(target.locator('[data-part="composer-surface"]'));evidence.newChatGeometry.push(m);
+   await target.screenshot({path:`${output}/new-chat-${m.coarse?'touch':'mouse'}-390-${height}.png`});
+   try{checkIdle(m);assert.ok(m.formScroll.height<=m.formScroll.client+1,'New-chat controls need no form scrolling');}
+   catch(error){clipped.push({height,error:String(error)});}
+  }
+  assert.deepEqual(clipped,[],'True empty-new-chat controls remain visible and hittable');
+  if(selected)assert.equal((await target.evaluate(id=>window.amplifier.dispatch('session.select',{id}),selected)).accepted,true);
+  await expect.poll(()=>target.evaluate(()=>window.amplifier.getState().selectedSessionId)).toBe(selected);
+ };
+ await checkNewChat(page);
+ const newTouch=await browser.newPage({viewport:{width:390,height:844},hasTouch:true,isMobile:true,extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});
+ try{await newTouch.goto(url);await showFixtureConversation(newTouch,{navPinned:false});await checkNewChat(newTouch);}
+ finally{await newTouch.close();}
  for(const width of [900,520,390,320]){
   await page.setViewportSize({width,height:900});await responsiveReady(page);await clearComposer(input);
   for(const scheme of ['light','dark'])for(const interfaceDetail of ['minimal','standard','detailed']){
@@ -188,10 +222,10 @@ try{
  }finally{await coarseContext.close()}
  await input.fill('Long draft. '.repeat(150));await expect(surface).toHaveAttribute('data-expanded','true');await expect(primary).toBeInViewport();
  const long=await measure();checkRows(long);
- // resizeComposer owns inline 44/180 for ordinary Markdown. Its mounted value
- // overrides compact CSS's 32/min(20dvh,120px); do not assert the unloaded rule.
- assert.equal(long.inputMin,'44px');assert.equal(long.inputMax,'180px');
- assert.ok(long.input.height<=180.5,'Long ordinary draft respects its effective mounted bound');
+ // The mounted budget follows typography and available panel height.
+ assert.ok(Number.isFinite(parseFloat(long.inputMax)));
+ assert.ok(long.input.height<=parseFloat(long.inputMax)+.5,'Long draft respects its mounted writing capacity');
+ assert.ok(long.form.height<=long.conversationHeight/2,'Long draft keeps room for the conversation');
  evidence.longDraft=long;
  await input.evaluate(el=>{el.scrollTop=el.scrollHeight});await page.screenshot({path:output+'/compact-long-320.png'});
  const retained=await input.innerText();await options.click();const menu=page.getByRole('dialog',{name:'Model for this chat',exact:true});await expect(menu).toBeVisible();await page.keyboard.press('Escape');await expect(menu).toHaveCount(0);await expect(options).toBeFocused();assert.equal(await input.innerText(),retained);
