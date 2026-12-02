@@ -179,11 +179,12 @@ def test_withdrawn_application_attempt_is_history_not_current_install_verificati
     'candidate-components', 'candidate-dependencies', 'candidate-worker-start',
     'candidate-components-record', 'candidate-record', 'candidate-components-recheck',
 ])
-def test_obsolete_candidate_failure_does_not_require_an_old_drain_or_restart_receipt(failed_phase):
-    # Captured Spark-2 shape: a manual app upgrade leaves the old updater's
-    # applicationResult, and old failed candidate probes still live in history.
+@pytest.mark.parametrize('failed_revision', ['a' * 40, 'b' * 40])
+def test_obsolete_candidate_failure_does_not_require_an_old_drain_or_restart_receipt(failed_phase, failed_revision):
+    # An external install leaves the old updater's applicationResult and failed
+    # preparations, including a failure to prepare the app now installed.
     # The current app check and selected component proof describe today's state.
-    failure = {'id': '1' * 32, 'attemptId': '2' * 32, 'revision': 'a' * 40,
+    failure = {'id': '1' * 32, 'attemptId': '2' * 32, 'revision': failed_revision,
                'kind': 'application', 'phase': failed_phase, 'status': 'failed',
                'errorType': 'CommandFailure', 'at': 10, 'applicationExtras': []}
     state = {'phase': 'checked', 'error': None, 'available': 0, 'items': [],
@@ -207,22 +208,23 @@ def test_obsolete_candidate_failure_does_not_require_an_old_drain_or_restart_rec
 
 
 @pytest.mark.parametrize('case', [
-    'current-revision', 'missing-failed-revision', 'unchecked', 'failed-check', 'different-check',
+    'missing-failed-revision', 'unchecked', 'failed-check', 'different-check',
     'missing-check-revision', 'error', 'interrupted-state', 'interrupted-candidate',
     'replacement-install', 'replacement-probe', 'restart-request', 'service-restart-request',
     'background-update', 'unknown-phase', 'component', 'pending-replacement',
     'pending-restart', 'pending-app', 'working', 'missing-components',
 ])
-def test_candidate_history_does_not_hide_a_current_target_or_uncertain_outcome(case):
-    failure = {'id': '1' * 32, 'attemptId': '2' * 32, 'revision': 'a' * 40,
-               'kind': 'application', 'phase': 'candidate-probe', 'status': 'failed', 'at': 10}
+@pytest.mark.parametrize('failed_revision', ['a' * 40, 'b' * 40])
+def test_candidate_history_does_not_hide_an_unresolved_or_uncertain_outcome(case, failed_revision):
+    failure = {'id': '1' * 32, 'attemptId': '2' * 32, 'revision': failed_revision,
+               'kind': 'application', 'phase': 'candidate-probe', 'status': 'failed', 'at': 10,
+               'applicationExtras': []}
     state = {'phase': 'checked', 'error': None, 'available': 0, 'items': [],
              'sequence': {'stage': 'complete'},
              'application': {'status': 'current', 'revision': 'b' * 40, 'runningRevision': 'b' * 40},
              'diagnostics': {'lastFailure': failure, 'activeFailures': {'old': {'latest': failure}}}}
     evidence = {'generation': '3' * 32, 'verifiedAt': 21, 'packages': set()}
-    if case == 'current-revision':failure['revision'] = 'b' * 40
-    elif case == 'missing-failed-revision':failure.pop('revision')
+    if case == 'missing-failed-revision':failure.pop('revision')
     elif case == 'unchecked':state['application']['status'] = 'not_checked'
     elif case == 'failed-check':state['application']['status'] = 'check_failed'
     elif case == 'different-check':state['application']['revision'] = 'c' * 40
@@ -248,6 +250,23 @@ def test_candidate_history_does_not_hide_a_current_target_or_uncertain_outcome(c
         assert value['status'] == 'working'
     else:
         assert value['actionRequired']
+    assert state == before
+
+
+@pytest.mark.parametrize('extras', [None, ['decisions-openai'], 'unknown'])
+def test_current_app_revision_does_not_prove_failed_optional_features(extras):
+    failure = {'id': '1' * 32, 'attemptId': '2' * 32, 'revision': 'b' * 40,
+               'kind': 'application', 'phase': 'candidate-dependencies', 'status': 'failed', 'at': 10}
+    if extras is not None:
+        failure['applicationExtras'] = extras
+    state = {'phase': 'checked', 'error': None, 'available': 0, 'items': [],
+             'sequence': {'stage': 'complete'},
+             'application': {'status': 'current', 'revision': 'b' * 40, 'runningRevision': 'b' * 40},
+             'diagnostics': {'lastFailure': failure, 'activeFailures': {'old': {'latest': failure}}}}
+    evidence = {'generation': '3' * 32, 'verifiedAt': 21, 'packages': set()}
+    before = copy.deepcopy(state)
+    value = health.current(state, evidence)
+    assert value['actionRequired'] and value['failureAttemptId'] == failure['attemptId']
     assert state == before
 
 

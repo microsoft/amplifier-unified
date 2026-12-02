@@ -827,7 +827,7 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                 and (not component or component in evidence.get('components', ()))
                 and 0 < row.get('at', 0) < evidence.get('qualifiedAt', 0))
     def obsolete_application(row):
-        # A failed candidate for another revision has no current dependency.
+        # Failed preparation has no current dependency once its app is current.
         # app_updates keeps candidate-* and these preparation phases before its
         # durable pendingReplacement fence. Current/pending/unknown operations
         # above keep precedence; no old attempt is called installed or verified.
@@ -835,18 +835,21 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                 and app.get('status') == 'current' and app.get('revision')
                 and app['revision'] == app.get('runningRevision')
                 and row.get('kind') == 'application' and row.get('status') == 'failed'
-                and row.get('revision') and row['revision'] != app['runningRevision']):
+                and row.get('revision')):
             return False
         failure_phase = row.get('phase') or ''
         if failure_phase.startswith('candidate-') or failure_phase in {
                 'stage', 'host-components', 'host-dependency-extras', 'host-components-record',
                 'target-discovery', 'restart-capability', 'activation-validation', 'replacement-artifact'}:
-            return True
+            # Same-revision optional-feature additions still need their own
+            # completion proof. A channel check proves no requested extra.
+            return row['revision'] != app['runningRevision'] or row.get('applicationExtras') == []
         # A catch-all background failure has no pre-effect meaning by itself.
         # Only its exact maintenance owner's terminal withdrawal retires it.
         drain = state.get('drain') or {}
         target = drain.get('target') or {}
-        return (drain.get('phase') == 'released' and drain.get('result') == 'withdrawn'
+        return (row['revision'] != app['runningRevision']
+                and drain.get('phase') == 'released' and drain.get('result') == 'withdrawn'
                 and row.get('phase') == 'background-update' and row.get('attemptId')
                 and row['attemptId'] == drain.get('attemptId') == target.get('attemptId')
                 and row['revision'] == target.get('revision'))
