@@ -246,6 +246,7 @@ def active_evidence(manager, *, explain_configuration=False, allow_additions=Fal
                     'packages': {row['name'] for row in graph}, 'components': components, **limitation}
         if activation is None:
             return {'generation': generation, 'verifiedAt': terminal['at'],
+                    'qualifiedAt': marker['createdAt'],
                     'configuration': profiles['configuration'], 'attemptId': terminal['attemptId'],
                     'activationReceipt': terminal, 'activationSelection': pointer,
                     'packages': {row['name'] for row in graph}, 'components': components, **limitation}
@@ -813,12 +814,13 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                     and 0 < row.get('at', 0) < application_batch['startedAt'])
         return False
     def older_preparation(row):
-        # An old preparation failure for this verified graph is history even if
-        # the completion receipt has aged out. Activation failures, unknown scope
-        # and any later occurrence still require inspection.
+        # The graph's original validation covers its older preparation failures,
+        # whether or not its activation receipt still exists. It never supplies
+        # a missing batch start. Activation failures, unknown scope and any later
+        # occurrence still require inspection.
         package = row.get('package') or row.get('probe', {}).get('package')
         component = row.get('component')
-        return (evidence.get('activationUnknown') and row.get('kind') == 'ecosystem'
+        return (row.get('kind') == 'ecosystem'
                 and row.get('status') == 'failed'
                 and row.get('phase') in {'ecosystem-stage', 'ecosystem-validation',
                                         'ecosystem-source-policy', 'ecosystem-source-preflight'}

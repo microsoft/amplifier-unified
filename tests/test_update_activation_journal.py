@@ -378,6 +378,62 @@ def test_eight_later_app_completions_do_not_remove_original_activation_authority
     assert diagnostics.state == before
 
 
+@pytest.mark.parametrize('case', [
+    'older', 'at-qualification', 'newer', 'activation', 'unknown-scope',
+    'outside-graph', 'changed-graph', 'configuration', 'current-error',
+])
+def test_retained_activation_keeps_older_qualified_preparation_failures_in_history(tmp_path, monkeypatch, case):
+    manager, stage, _, source = mounted_fixture(tmp_path, monkeypatch)
+    diagnostics = manager.diagnostics
+    state = manager.service.state['updates']
+    selected, original = selected_receipt(manager)
+    qualified_at = json.loads((stage / 'validated.json').read_text())['createdAt']
+    diagnostics.state['completedBatches'] = [copy.deepcopy(selected)]
+    write_journal(diagnostics.path, original)
+    for index in range(8):
+        diagnostics.begin('application', f'{index + 1:040x}', application_extras=[])
+        diagnostics.record('restart-ack', 'succeeded')
+    assert all(row.get('revision') != state['release'] for row in diagnostics.state['completedBatches'])
+    failure = next(iter(diagnostics.state['activeFailures'].values()))['latest']
+    failure.update(phase='ecosystem-source-preflight', package='amplifier-foundation',
+                   at=qualified_at - 1)
+    diagnostics.state['activeFailures'] = {'original': {'latest': failure}}
+    if case == 'at-qualification':
+        failure['at'] = qualified_at
+    elif case == 'newer':
+        failure['at'] = qualified_at + 1
+    elif case == 'activation':
+        failure['phase'] = 'ecosystem-activation'
+    elif case == 'unknown-scope':
+        failure.pop('package')
+    elif case == 'outside-graph':
+        failure['package'] = 'amplifier-unrecorded'
+    elif case == 'changed-graph':
+        source['runtime-installed.json'][0]['version'] = 'changed'
+    elif case == 'configuration':
+        from amplifier_web import runtime_profiles
+        monkeypatch.setattr(runtime_profiles, 'configuration_key', lambda *args: 'f' * 64)
+    elif case == 'current-error':
+        state['error'] = 'The current operation failed.'
+    before = copy.deepcopy(diagnostics.state)
+    journal = diagnostics.path.read_bytes()
+    proof = health.active_evidence(manager)
+    if case in {'changed-graph', 'configuration'}:
+        assert proof == {}
+    else:
+        assert proof['activationReceipt'] == original
+        assert proof['qualifiedAt'] == qualified_at
+        assert 'startedAt' not in proof, 'Qualification never fabricates the missing batch start'
+    value = health.current(state, proof)
+    if case == 'older':
+        assert value['status'] == 'current' and not value['actionRequired']
+        assert 'selectedFailure' not in value
+    else:
+        assert value['actionRequired'] and value['status'] != 'current'
+    assert diagnostics.state == before
+    assert diagnostics.path.read_bytes() == journal
+
+
 @pytest.mark.parametrize('change', ['installed-graph', 'lock', 'configuration', 'pointer-race'])
 def test_journal_completion_does_not_replace_installed_proof_checks(tmp_path, monkeypatch, change):
     value, _, project, source = mounted_fixture(tmp_path, monkeypatch)
