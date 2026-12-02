@@ -13,7 +13,7 @@ from amplifier_web import application_generations as generations
 from amplifier_web import windows_consumer_upgrade as upgrade
 from amplifier_web import windows_consumer_payload as payload
 from amplifier_web import windows_launcher_refresh as refresh
-from tests.test_windows_packaged_host import installed
+from tests.test_windows_packaged_host import installed, final_audit
 
 TASK_SERVICE, TASK_READ = refresh.TaskService, upgrade.service._read
 
@@ -87,7 +87,7 @@ def unchanged(t, before):
 
 
 @pytest.mark.parametrize("active", [False, True])
-async def test_setup_updates_baseline_keeps_old_files_and_never_starts(maintenance, monkeypatch, active):
+async def test_setup_updates_baseline_keeps_old_files_and_never_starts(maintenance, monkeypatch, active, final_audit):
     t = maintenance
     if not active:
         (t.home / "updates/application-active.json").unlink()
@@ -117,6 +117,7 @@ async def test_setup_updates_baseline_keeps_old_files_and_never_starts(maintenan
     journal = refresh.read_json(t.home, refresh.JOURNAL)
     assert journal["done"] is True and journal["result"] == "refreshed"
     assert journal["setup"]["selection"] == str(t.selection)
+    final_audit()
 
 
 @pytest.mark.parametrize("damage", ["changed", "missing", "bytecode"])
@@ -416,8 +417,8 @@ async def test_repair_never_bypasses_unknown_ownership_or_payload_topology(maint
 
 
 @pytest.mark.parametrize("active", [False, True])
-@pytest.mark.parametrize("failure", ["probe", "audit"])
-async def test_failed_setup_restores_exact_pointer_receipts_and_stopped_state(maintenance, active, failure):
+@pytest.mark.parametrize("failure", ["probe", "audit", "proof-graph", "proof-binding"])
+async def test_failed_setup_restores_exact_pointer_receipts_and_stopped_state(maintenance, active, failure, final_audit):
     t = maintenance
     if not active:
         (t.home / "updates/application-active.json").unlink()
@@ -432,7 +433,7 @@ async def test_failed_setup_restores_exact_pointer_receipts_and_stopped_state(ma
         assert not result["ok"] and result["rolledBack"] and result["stopPreserved"]
     unchanged(t, before)
     assert refresh.unfinished(t.home) is None
-    if failure == "audit":
+    if failure != "probe":
         journal = refresh.read_json(t.home, refresh.JOURNAL)
         assert journal["done"] is True and journal["result"] == "rolled-back"
 

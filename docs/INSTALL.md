@@ -11,9 +11,9 @@ keeps your existing chats and settings. An internet connection is required.
 | Windows 11, ARM64 | Not available yet. |
 | Mac, Apple silicon | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/Amplifier-Installer.pkg) |
 | Mac, Intel | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/Amplifier-Installer.pkg) — preview. |
-| Ubuntu, Intel or AMD | [Ubuntu package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/amplifier-setup_0.141.15_amd64.deb) |
+| Ubuntu, Intel or AMD | [Ubuntu desktop package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.21/amplifier-setup_0.141.21_amd64.deb) — preview. |
 | Ubuntu, ARM64 | [Ubuntu package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/amplifier-setup_0.141.15_arm64.deb) |
-| Ubuntu in WSL 2 | Use the Ubuntu package matching your computer above. |
+| Ubuntu in WSL 2 | Use the shell-only [Ubuntu package matching your computer](#wsl). |
 
 The Mac and Windows installers are previews.
 
@@ -34,17 +34,26 @@ certificate for the computer; signing in still requires your account.
 
 ### Linux
 
-Open the downloaded `.deb` with Ubuntu's package installer. After installation,
-open **Set up Amplifier** from the app menu and follow its prompts.
+Open the downloaded `.deb` with Ubuntu's package installer. On Intel or AMD,
+open **Amplifier** from the app menu and follow its setup prompts. This desktop
+preview has been verified for setup over an existing installation.
+
+On ARM64, open **Set up Amplifier** from the app menu and follow its prompts.
 After setup, open **Amplifier** from the app menu whenever you need it.
 
-For terminal installation, run `sudo apt install ./<downloaded-file>.deb`, then
-run `amplifier-setup` as your usual account, without `sudo`. For access from
-another computer, see the [network setup guide](DEPLOYMENT.md).
+You can also install the package from a terminal with
+`sudo apt install ./<downloaded-file>.deb`, then follow the app-menu steps above.
+For shell-only use, choose the [packages below](#wsl) or the
+[installation script](#script-installation). For access from another computer,
+see the [network setup guide](DEPLOYMENT.md).
 
 ### WSL
 
-Install the matching Ubuntu package **inside the WSL 2 distribution** where you
+Choose the shell-only Ubuntu package matching your computer:
+[Intel or AMD (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/amplifier-setup_0.141.15_amd64.deb)
+or [ARM64 (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/amplifier-setup_0.141.15_arm64.deb).
+
+Install it **inside the WSL 2 distribution** where you
 want Amplifier, then run `amplifier-setup` there. The distribution needs systemd.
 Open the address it provides in your Windows browser and follow its certificate
 guidance. WSL and native Windows keep separate installations and chats.
