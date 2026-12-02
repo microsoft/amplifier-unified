@@ -215,8 +215,9 @@ const inspect=async(pane,questionId)=>pane.evaluate((el,id)=>{
   const r=node.getBoundingClientRect();
   return {x:r.x,y:r.y,width:r.width,height:r.height,top:r.top,bottom:r.bottom};
  };
- const section=el.querySelector('[data-part="questions"]');
  const question=id?el.querySelector(`[data-question-id="${CSS.escape(id)}"]`):null;
+ // Every question is its own section of the transcript.
+ const section=question?.closest('[data-part="questions"]')??el.querySelector('[data-part="questions"]');
  const conversation=el.closest('[data-part="conversation"]');
  const state=window.amplifier?.getState();
  const session=state?.sessions?.find(row=>row.id===el.dataset.sessionId);
@@ -273,6 +274,7 @@ const inspect=async(pane,questionId)=>pane.evaluate((el,id)=>{
    activeClass:String(active?.className||'').slice(0,180),
    activeFocusVisible:!!active?.matches?.(':focus-visible'),
    activeInsidePane:!!active&&el.contains(active),
+   activeInsideQuestion:!!active&&!!question&&question.contains(active),
    activeTextarea:active instanceof HTMLTextAreaElement,
    activeIframe:active instanceof HTMLIFrameElement,
    activeIframeCssFocus:active instanceof HTMLIFrameElement&&active.matches(':focus'),
@@ -502,7 +504,7 @@ try{
  assert.ok(created?.id,'The fixture returns the new question identity');
  report.question.id=created.id;
  const question=pane.locator(`[data-question-id="${created.id}"]`);
- const questionSection=pane.locator('[data-part="questions"]');
+ const questionSection=pane.locator('[data-part="questions"]').filter({has:page.locator(`[data-question-id="${created.id}"]`)});
  await expect(question).toBeVisible();
  await expect(question.locator('.a-question-prompt')).toContainText(`${questionMarker}, paragraph 32`);
  await settled();
@@ -515,29 +517,47 @@ try{
  assert.ok(Math.abs(anchorAfter.scrollTop-anchorBefore.scrollTop)<=1,'Question insertion does not change the reader scroll position');
  assert.ok(afterQuestion.geometry.remaining>1,'Question card contributes real overflow to the same pane');
 
- const review=page.getByRole('button',{name:'Review questions',exact:true});
- await review.scrollIntoViewIfNeeded();await settled();
- const beforePointer=await record('before-pointer-review',pane,created.id);
+ // Question cards are rows of the transcript, and the pinned notice with its
+ // "Review questions" button no longer exists. Bring the card into view with
+ // the wheel, as a reader does, and press its own text: the question section
+ // (tabindex=-1) then has the passive, non-visible focus that the notice's
+ // button used to give it.
+ for(let index=0;index<24;index++){
+  const current=await readState(created.id);
+  if(current.geometry.question.top<current.geometry.pane.bottom-160)break;
+  await wheelAtPane(260);
+ }
+ await settled();
+ const beforePointer=await record('before-pointer-focus',pane,created.id);
  assert.equal(beforePointer.focus.questionSectionFocused,false,'Pointer journey begins without manually focusing the question section');
- report.question.pointerActivation='Playwright locator.click on the production Review questions button';
- await review.click();
+ const promptPoint=await question.locator('.a-question-prompt').evaluate(element=>{
+  const view=element.closest('[data-part="messages"]').getBoundingClientRect();
+  const range=document.createRange();range.selectNodeContents(element);
+  const line=[...range.getClientRects()].find(row=>row.width>24&&row.top>=view.top&&row.bottom<=view.bottom);
+  if(!line)return null;
+  const x=line.left+12,y=(line.top+line.bottom)/2;
+  return {x,y,hitsPrompt:element.contains(document.elementFromPoint(x,y))};
+ });
+ assert.equal(promptPoint?.hitsPrompt,true,'A visible line of the question text is the pointer target');
+ report.question.pointerActivation='Mouse press on a visible line of the question text in the production question section';
+ await page.mouse.click(promptPoint.x,promptPoint.y);
  await expect(questionSection).toBeFocused();
  await settled();
- const afterPointer=await record('after-pointer-review',pane,created.id);
- assert.equal(afterPointer.focus.questionSectionFocused,true,'Review questions focuses the real question section');
+ const afterPointer=await record('after-pointer-focus',pane,created.id);
+ assert.equal(afterPointer.focus.questionSectionFocused,true,'A pointer press on question text focuses the real question section');
  assert.equal(afterPointer.focus.paneFocusWithin,true,'Question section remains inside the transcript scroller');
- assert.ok(afterPointer.geometry.remaining>1,'Overflow remains after pointer Review questions');
- assert.equal(afterPointer.overflow.below,'true','Question content continues below the viewport after pointer review');
+ assert.ok(afterPointer.geometry.remaining>1,'Overflow remains after the pointer press');
+ assert.equal(afterPointer.overflow.below,'true','Question content continues below the viewport after the pointer press');
  assert.equal(afterPointer.focus.questionSectionFocusVisible,false,
   'This regression must exercise passive pointer-triggered focus; visible-focus-only coverage is insufficient');
  assertMasked(afterPointer,'Non-visible pointer-triggered section focus');
 
- const scrollQuestionAcrossBottom=async label=>{
+ const scrollQuestionAcrossBottom=async(label,step=260)=>{
   let current=await readState(created.id);
   for(let index=0;index<12;index++){
    const paneBottom=current.geometry.pane.bottom,questionBounds=current.geometry.question;
    if(questionBounds&&questionBounds.top<paneBottom-1&&questionBounds.bottom>paneBottom+1&&current.geometry.remaining>1)break;
-   await wheelAtPane(260);current=await readState(created.id);
+   await wheelAtPane(step);current=await readState(created.id);
   }
   current=await record(label,pane,created.id);
   assert.ok(current.geometry.remaining>1,`${label}: more than one pixel remains below the viewport`);
@@ -546,36 +566,52 @@ try{
   assert.ok(current.geometry.question.bottom>current.geometry.pane.bottom+1,`${label}: question crosses the pane bottom`);
   return current;
  };
- const pointerCrossing=await scrollQuestionAcrossBottom('pointer-review-question-crosses-bottom');
+ const pointerCrossing=await scrollQuestionAcrossBottom('pointer-focus-question-crosses-bottom');
  assert.equal(pointerCrossing.focus.questionSectionFocusVisible,false,
   'Passive question-section focus remains distinct from the keyboard journey');
- assertMasked(pointerCrossing,'Pointer review at the question bottom edge');
- await successShot('question-review-pointer');
+ assertMasked(pointerCrossing,'Pointer focus at the question bottom edge');
+ await successShot('question-pointer-focus');
 
- await review.focus();
- await page.keyboard.press('Tab');await page.keyboard.press('Shift+Tab');
- await expect(review).toBeFocused();
- assert.equal(await review.evaluate(element=>element.matches(':focus-visible')),true,
-  'Keyboard traversal gives the real Review questions button visible focus');
- await page.keyboard.press('Enter');
- await expect(questionSection).toBeFocused();await settled();
- const keyboardStart=await record('after-keyboard-review',pane,created.id);
- assert.equal(keyboardStart.focus.questionSectionFocused,true);
- assert.equal(keyboardStart.focus.questionSectionFocusVisible,true,
-  'Keyboard activation transfers visible focus to the question section');
- assert.ok(keyboardStart.geometry.remaining>1);
- assert.equal(maskActive(keyboardStart),false,'Keyboard-visible question focus suppresses the mask');
- const keyboardCrossing=await scrollQuestionAcrossBottom('keyboard-review-question-crosses-bottom');
- assert.equal(keyboardCrossing.focus.questionSectionFocusVisible,true);
- assert.equal(maskActive(keyboardCrossing),false,'Keyboard-visible focus stays fully unmasked during scrolling');
- await successShot('question-review-keyboard');
+ // Keyboard journey: Tab from the passively focused section to a real button
+ // of the question. It is never activated; its visible focus must lift the mask.
+ const keyboardStops=[];
+ for(let index=0;index<8&&keyboardStops.at(-1)?.tag!=='button';index++){
+  await page.keyboard.press('Tab');
+  keyboardStops.push(await question.evaluate(card=>{
+   const active=document.activeElement;
+   return {tag:active?.tagName?.toLowerCase()||null,name:(active?.getAttribute('aria-label')||active?.textContent||'').trim().slice(0,80),
+    insideQuestion:card.contains(active),focusVisible:!!active?.matches(':focus-visible')};
+  }));
+  assert.equal(keyboardStops.at(-1).insideQuestion,true,'Tab from the question section stays inside the question until it reaches a button');
+ }
+ report.question.keyboardStops=keyboardStops;
+ assert.equal(keyboardStops.at(-1).tag,'button','Keyboard traversal reaches a real button of the question');
+ assert.equal(keyboardStops.at(-1).focusVisible,true,'Keyboard traversal gives that button visible focus');
+ await settled();
+ const keyboardStart=await record('after-keyboard-focus',pane,created.id);
+ assert.equal(keyboardStart.focus.activeTag,'button');
+ assert.equal(keyboardStart.focus.activeFocusVisible,true,'Keyboard focus on a question button is visible focus');
+ assert.equal(keyboardStart.focus.activeInsidePane,true);
+ assert.equal(keyboardStart.focus.activeEditable,false,'The keyboard journey is distinct from active editing');
+ assert.equal(keyboardStart.focus.questionSectionFocused,false);
+ // Revealing a button at the end of the card can reach the transcript's end,
+ // where no fade is due. Wheel back until the question crosses the bottom edge
+ // again, so that the unmasked result is measured with real overflow below.
+ const keyboardCrossing=await scrollQuestionAcrossBottom('keyboard-focus-question-crosses-bottom',-260);
+ assert.equal(keyboardCrossing.focus.activeTag,'button');
+ assert.equal(keyboardCrossing.focus.activeFocusVisible,true);
+ assert.equal(keyboardCrossing.focus.activeInsidePane,true);
+ assert.equal(maskActive(keyboardCrossing),false,'Keyboard-visible focus on a question button suppresses the mask during scrolling');
+ await successShot('question-keyboard-focus');
 
- const editor=question.locator('textarea');
+ const answerText='Synthetic local draft. Do not submit this question.';
+ const editor=question.getByRole('textbox',{name:/^Your answer: /});
  await editor.click();
- await editor.fill('Synthetic local draft. Do not submit this question.');
- await expect(editor).toHaveValue('Synthetic local draft. Do not submit this question.');
- const editing=await record('question-textarea-editing',pane,created.id);
- assert.equal(editing.focus.activeTextarea,true);
+ await editor.fill(answerText);
+ await expect(editor).toContainText(answerText);
+ const editing=await record('question-answer-editing',pane,created.id);
+ assert.equal(editing.focus.activeEditable,true,'The answer editor is the active editing surface');
+ assert.equal(editing.focus.activeInsideQuestion,true);
  assert.equal(editing.focus.activeInsidePane,true);
  assert.equal(maskActive(editing),false,'Active question editing remains fully readable');
  await successShot('question-editor-focused');
@@ -787,9 +823,9 @@ try{
  writeReport();
  console.log(JSON.stringify({
   status:report.status,artifacts,report:join(artifacts,'report.json'),
-  checks:{questionPointerFocus:report.focus.some(row=>row.label==='after-pointer-review'),
-   keyboardFocus:report.focus.some(row=>row.label==='after-keyboard-review'),
-   editorFocus:report.focus.some(row=>row.label==='question-textarea-editing'),
+  checks:{questionPointerFocus:report.focus.some(row=>row.label==='after-pointer-focus'),
+   keyboardFocus:report.focus.some(row=>row.label==='keyboard-focus-question-crosses-bottom'),
+   editorFocus:report.focus.some(row=>row.label==='question-answer-editing'),
    iframeFocus:report.focus.some(row=>row.label==='question-review-iframe-keyboard'),
    historySummary:report.focus.some(row=>row.label==='question-history-summary-keyboard')},
   screenshots:report.screenshots.map(row=>row.file),

@@ -42,6 +42,9 @@ for(const variant of variants){
    const before=await settledAppearance(page);
    evidence.assertion('Explicit This browser profile',before.activeScope,'client');
    const applied=page.waitForResponse(response=>{const request=response.request(),body=request.method()==='POST'?request.postDataJSON():null;return new URL(response.url()).pathname==='/api/actions'&&body?.action==='appearance.preferences.update'&&body.args?.scope==='client'&&body.args?.generation===before.generation&&body.args?.expectedRevision===before.local.revision&&body.args?.patch?.[key]===value});
+   // The control below can fail before this wait is awaited. Without a handler its
+   // later timeout ends Node at once, before the fixture of this variant is stopped.
+   applied.catch(()=>{});
    if(kind==='select')await evidence.action('Choose '+key+'='+value+' through native select (picker gesture not qualified)',()=>control.selectOption(value));else await act('Set '+key+'='+value,control);
    const result=await applied;evidence.assertion('Apply '+key+' HTTP succeeds',result.ok());evidence.assertion('Apply '+key+' accepted',(await result.json()).accepted,true);
    await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().appearance.local.revision)).toBe(before.local.revision+1);
@@ -65,20 +68,24 @@ for(const variant of variants){
    for(const value of ['minimal','detailed','standard']){await setPresentation('interfaceDetail',value,page.getByRole('combobox',{name:'Interface detail',exact:true}));await expect(page.locator('#amp-one')).toHaveAttribute('data-interface-detail',value)}
   });
   await probe('layout',['appearance.layout','appearance.interim'],async()=>{
-   for(const value of ['inline','active','overview','composer'])await setPresentation('planPlacement',value,page.getByLabel('Plan location',{exact:true}));
+   // A plan scrolls with the conversation or shows in the chat overview only; it no longer sits above the composer.
+   const planLocation=page.getByLabel('Plan location',{exact:true});
+   evidence.assertion('Plan location choices',await planLocation.locator('option').evaluateAll(options=>options.map(option=>option.value)),['inline','overview']);
+   await expect(planLocation).toHaveValue('inline');
+   for(const value of ['overview','inline']){await setPresentation('planPlacement',value,planLocation);await expect(planLocation).toHaveValue(value)}
    const collapse=page.getByRole('checkbox',{name:'Collapse earlier updates',exact:true});for(const value of [true,false])await setPresentation('collapseInterimReplies',value,collapse,'checkbox');
    await expect(page.getByRole('group',{name:'Appearance profile',exact:true}).getByRole('button',{name:'This browser',exact:true})).toHaveAttribute('aria-pressed','true');
-   for(const value of ['conversation','work','balanced']){await setPresentation('layout',value,page.getByLabel('Layout',{exact:true}));await expect(page.locator('#amp-one')).toHaveAttribute('data-layout',value)}
+   for(const value of ['conversation','work','balanced']){await setPresentation('layout',value,page.getByRole('combobox',{name:'Layout',exact:true}));await expect(page.locator('#amp-one')).toHaveAttribute('data-layout',value)}
    const decorations=page.getByRole('checkbox',{name:'Show background decorations',exact:true});for(const value of [false,true]){await setPresentation('decorations',value,decorations,'checkbox');await expect(page.locator('#amp-one')).toHaveAttribute('data-decorations',value?'on':'off')}
-   await evidence.action('Reload after accepted preferences',()=>page.reload());await section('appearance');const current=await presentation();for(const [key,value] of Object.entries({scheme:'system',interfaceDetail:'standard',planPlacement:'composer',collapseInterimReplies:false,layout:'balanced',decorations:true}))evidence.assertion('Reload preserves '+key,current[key],value);
+   await evidence.action('Reload after accepted preferences',()=>page.reload());await section('appearance');const current=await presentation();for(const [key,value] of Object.entries({scheme:'system',interfaceDetail:'standard',planPlacement:'inline',collapseInterimReplies:false,layout:'balanced',decorations:true}))evidence.assertion('Reload preserves '+key,current[key],value);
   });
   await probe('notification-defaults',['notifications.phone','notifications.browser'],async()=>{
-   await section('notifications');const badge=page.getByRole('checkbox',{name:/^Finished responses in the app badge/});await expect(badge).not.toBeChecked();evidence.assertion('Badge initially off',(await state()).notificationSettings?.completionBadge??false,false);
+   await section('notifications');const badge=page.getByRole('checkbox',{name:'Response badge',exact:true});await expect(badge).toHaveAccessibleDescription(/^Count finished responses in the app badge\./);await expect(badge).not.toBeChecked();evidence.assertion('Badge initially off',(await state()).notificationSettings?.completionBadge??false,false);
    await act('Open phone notification setup',page.getByText('Set up phone notifications',{exact:true}));await expect(page.getByRole('checkbox',{name:'Include a response preview',exact:true})).not.toBeChecked();evidence.assertion('Response preview initially off',(await state()).notificationSettings?.preview??false,false);
    evidence.assertion('No permission prompt before explicit request',await page.evaluate(()=>window.__notificationRequests),[]);
   });
   await probe('badge-pending',['notifications.badge','settings.save'],async()=>{
-   const badge=page.getByRole('checkbox',{name:/^Finished responses in the app badge/});let held=false;const release=new Promise(resolve=>releaseHeld=resolve);
+   const badge=page.getByRole('checkbox',{name:'Response badge',exact:true});let held=false;const release=new Promise(resolve=>releaseHeld=resolve);
    const handler=async route=>{const body=route.request().postDataJSON();if(body?.action==='notifications.save'&&body.args?.patch?.completionBadge===true){held=true;await release}await route.continue()};await page.route('**/api/actions',handler);
    await act('Enable finished-response badge',badge);await expect.poll(()=>held).toBe(true);await expect(badge).toBeDisabled();await expect(page.getByRole('checkbox',{name:/^On this device/})).toBeDisabled();
    evidence.assertion('One held preference submission',calls.filter(row=>row.action==='notifications.save'&&row.args?.patch?.completionBadge===true).length,1);

@@ -123,7 +123,16 @@ try{
  }
 
  // Exercise a real older browser-detail page, not just scrolling a short DOM.
- await fixturePost('scrollback');await page.reload();await showFixtureConversation(page);
+ await fixturePost('scrollback');
+ // The fixture's answer does not mean that this page has rendered the new rows.
+ // The client saves its reading position when the page goes away. A reload
+ // before the rows are rendered saves a row that the reloaded recent window no
+ // longer holds; the client then keeps that reading position and opens the
+ // history around the row ("Return to latest") instead of the latest messages.
+ // Reload only after the page shows the new window and has noted a row of it.
+ await expect(row('scrollback-94')).toHaveCount(1);await expect(row('voice-stream-user')).toHaveCount(0);
+ await page.waitForFunction(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))));
+ await page.reload();await showFixtureConversation(page);
  await workReady();await expect(pane).toHaveAttribute('aria-busy','false');
  await expect(row('voice-user')).toHaveCount(0);
  // A saved messageFocus record is not an active focused history window after
@@ -166,11 +175,25 @@ try{
  const after=await inspect();assert.equal(after.historyUnchanged,true);assert.equal(after.runtimeSends,0);assert.deepEqual(errors,[]);
  console.log('PASS: first-chunk voice grouping before paint, exact owning work groups, nested final text/actions, no duplicate/orphan drops, spoken/typed/unknown separation, keyboard reveal/reload/paged scrollback/mobile, unchanged original history and zero model sends.');
 }catch(error){
- if(page)console.error('Synthetic fixture diagnostic: '+JSON.stringify(await page.evaluate(()=>{
+ // The diagnostic read has its own time limit: a page that no longer answers
+ // must not keep a failed run from ending.
+ let limit;
+ if(page)console.error('Synthetic fixture diagnostic: '+JSON.stringify(await Promise.race([page.evaluate(()=>{
   const state=window.amplifier?.getState(),session=state?.sessions?.find(row=>row.id===state.selectedSessionId),pane=document.querySelector('.a-messages');
   return {projection:pane?.dataset.workProjection,busy:pane?.getAttribute('aria-busy'),messageWindow:session?.messageWindow,
    executionWindow:session?.executionWindow,messageCount:session?.messages?.length,focus:state?.view?.messageFocus,
    historyControls:document.querySelector('.a-session-history')?.textContent,workGroups:pane?.querySelectorAll('[data-voice-work-group]').length};
- }).catch(()=>({pageUnavailable:true}))));
+ }).catch(()=>({pageUnavailable:true})),new Promise(resolve=>{limit=setTimeout(()=>resolve({pageUnavailable:true,timedOut:true}),5000)})]).finally(()=>clearTimeout(limit))));
  throw error;
-}finally{await browser?.close();fixture.kill('SIGTERM');}
+}finally{
+ try{await browser?.close()}
+ finally{
+  // End cleanly also when a step failed: wait for the fixture's own exit.
+  if(fixture.exitCode===null&&fixture.signalCode===null){
+   const exited=new Promise(resolve=>fixture.once('exit',resolve));
+   fixture.kill('SIGTERM');
+   const forced=setTimeout(()=>fixture.kill('SIGKILL'),10000);
+   await exited;clearTimeout(forced);
+  }
+ }
+}

@@ -1,4 +1,5 @@
 import './composer-test-helpers.mjs';
+import {ownFixture} from './fixture-lifecycle.mjs';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {mkdir,writeFile} from 'node:fs/promises';
@@ -7,7 +8,11 @@ import assert from 'node:assert/strict';
 import {chromium,expect} from '@playwright/test';
 
 const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||fileURLToPath(new URL('../../.venv/bin/python',import.meta.url)),[fileURLToPath(new URL('../../tests/fixtures/active_client_performance_server.py',import.meta.url))],{stdio:['ignore','pipe','inherit']});
+const stopFixture=ownFixture(fixture,{label:'Active client performance fixture'});
 let browser,terminal,stopCompanion=true,companionTask,api,result,primaryError,diagnosticsBefore,diagnosticsAfter;
+// A call that never answers must end this scenario as its own failure, with its
+// evidence written and its fixture stopped, not at the runner's time limit.
+const answered=(label,work,seconds=60)=>{let timer;return Promise.race([work,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(`${label} did not answer within ${seconds} seconds`)),seconds*1000)})]).finally(()=>clearTimeout(timer))};
 const clientRequests=[],samples=[],companionSamples=[],diagnosticErrors=[],cleanupErrors=[],browsers=[];
 const singleProcess=process.env.DTU_CHROMIUM_SINGLE_PROCESS==='1';
 const retain=(rows,row)=>{rows.push(row);if(rows.length>128)rows.shift()};
@@ -44,13 +49,21 @@ try{
   page.on('request',r=>{const path=new URL(r.url()).pathname;if(path==='/api/state')stateReads[i]++;if(path==='/api/view'){views.add(r);counts.pending++;counts.max=Math.max(counts.max,counts.pending)}});
   const done=r=>{if(views.delete(r))counts.pending--};page.on('requestfinished',done);page.on('requestfailed',done);
   await page.goto(url);await page.waitForFunction(()=>window.amplifier?.getState()?.client?.id);
-  await page.evaluate(id=>window.amplifier.dispatch('session.select',{id}),sessions[i<2?0:1]);
+  await answered('session.select',page.evaluate(id=>window.amplifier.dispatch('session.select',{id}),sessions[i<2?0:1]));
+  // This host has no AI connection, so its first client opens Settings with
+  // "Welcome to Amplifier", and a later client can. The app behind open Settings
+  // takes no input: close Settings as a person would, and type only in a chat
+  // that nothing covers.
+  const settings=page.locator('.a-settings-experience'),welcomed=()=>page.evaluate(()=>window.amplifier.getState().view.panel==='settings');
+  if(i===0)await expect.poll(welcomed).toBe(true);
+  if(await welcomed()){await expect(settings.getByText('Welcome to Amplifier',{exact:true})).toBeVisible();await page.getByRole('button',{name:'Close panel',exact:true}).click()}
+  await expect.poll(welcomed).toBe(false);await expect(settings).toHaveCount(0);
   await page.getByRole('textbox',{name:'Message Amplifier'}).fill('Retained draft '+i);
   await page.waitForFunction(text=>window.amplifier.getState().view.draft===text,'Retained draft '+i);
  }
  await api('/api/clients/attach',{clientId:'performance-terminal',kind:'tui',protocolVersion:1});
  terminal=new AbortController();
- const stream=await fetch(url+'/api/sessions/'+sessions[0]+'/events',{headers:{...headers,'X-Amplifier-Client':'performance-terminal'},signal:terminal.signal});assert.equal(stream.status,200);
+ const stream=await answered('Terminal event stream',fetch(url+'/api/sessions/'+sessions[0]+'/events',{headers:{...headers,'X-Amplifier-Client':'performance-terminal'},signal:terminal.signal}),15);assert.equal(stream.status,200);
  let terminalFrames=0;const drain=(async()=>{try{for await(const chunk of stream.body)terminalFrames+=new TextDecoder().decode(chunk).split('event: snapshot').length-1}catch(error){if(error.name!=='AbortError')throw error}})();
  assert.equal((await api('/fixture/metrics')).subscriptions,5);
  await api('/api/clients/attach',{clientId:'performance-companion',kind:'native',protocolVersion:1});
@@ -94,7 +107,7 @@ try{
   let start=performance.now();await api('/api/health');health.push(performance.now()-start);
   start=performance.now();assert.equal((await api('/fixture/admit',{id:'synthetic-admission-'+i})).allowed,true);admissions.push(performance.now()-start);
   const readsBefore=stateReads[i%4];
-  start=performance.now();const receipt=await pages[i%4].evaluate(n=>window.amplifier.dispatch('view.update',{patch:{navExpanded:n%2===0}}),i);actions.push(performance.now()-start);
+  start=performance.now();const receipt=await answered('view.update',pages[i%4].evaluate(n=>window.amplifier.dispatch('view.update',{patch:{navExpanded:n%2===0}}),i));actions.push(performance.now()-start);
   Object.assign(sample,{healthMs:health.at(-1),admissionMs:admissions.at(-1),actionMs:actions.at(-1),endedAtMs:Date.now(),stateAcknowledgement:Object.hasOwn(receipt,'stateRevision'),stateRecoveryReads:stateReads[i%4]-readsBefore});retain(samples,sample);
   // Each client's value repeats after its first sample. No-op receipts must
   // not wait for unrelated streaming revisions or trigger the 1.5s recovery.
@@ -126,7 +139,9 @@ try{
 }catch(error){primaryError=error;throw error}
 finally{
  stopCompanion=true;
- for(const cleanup of [()=>companionTask,async()=>{if(api)diagnosticsAfter=await api('/fixture/diagnostics')},()=>terminal?.abort(),()=>Promise.all(browsers.map(value=>value.close())),()=>fixture.kill()]){
+ // The last step waits until the fixture has ended. A failed step ends Node as soon
+ // as this block is done, and a fixture that is still stopping is then left behind.
+ for(const cleanup of [()=>companionTask,async()=>{if(api)diagnosticsAfter=await api('/fixture/diagnostics')},()=>terminal?.abort(),()=>answered('Browser close',Promise.all(browsers.map(value=>value.close())),15),()=>stopFixture()]){
   try{await cleanup()}catch(error){cleanupErrors.push({name:error.name,message:error.message.slice(0,1000)})}
  }
  await evidence().catch(error=>diagnosticErrors.push(error.message.slice(0,1000)));

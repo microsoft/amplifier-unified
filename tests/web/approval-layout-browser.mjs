@@ -18,7 +18,10 @@ let browser,page,logs='',failure;
 const results=[];
 fixture.stderr.on('data',chunk=>logs+=chunk);
 const unwrap=raw=>raw?.action==='shell.command'?(raw.args.command||raw.args):raw;
-const columnMatches=({approvals,composer})=>Math.abs(approvals.x-composer.x)<=1&&Math.abs(approvals.width-composer.width)<=1;
+// Each pending request is its own row of the transcript. Every row must share
+// the column of the composer's visible surface.
+const columnMatches=({approvals,composer})=>approvals.length>0&&approvals.every(card=>
+ Math.abs(card.x-composer.x)<=1&&Math.abs(card.width-composer.width)<=1);
 const near=(a,b)=>Math.abs(a-b)<=0.5;
 const sameGeometry=(a,b)=>typeof a==='number'&&typeof b==='number'?near(a,b)
  :a&&b&&typeof a==='object'&&typeof b==='object'
@@ -39,9 +42,14 @@ const layoutMatches=(s,e)=>{
   if(!s.canvas.rendered||s.canvas.hidden||!near(s.canvas.bounds.x,right(s.chat)+gap)||!near(right(s.canvas.bounds),e.width))return false;
  }else if(s.canvas.rendered||!near(right(s.chat),e.width))return false;
  if(e.chatWidth!==undefined&&!near(s.chat.width,e.chatWidth))return false;
- const width=Math.min(760,s.chatContent.width-(s.chatContent.width<=520?28:48)),x=s.chatContent.x+(s.chatContent.width-width)/2;
- return columnMatches(s)&&[s.approvals,s.composer].every(box=>near(box.x,x)&&near(box.width,width))
-  &&s.approvals.height>0&&s.approvals.height<=e.height*.3+1;
+ // This browser's default chat width is 820px, less the edges of a narrower
+ // transcript. The transcript and the composer each keep one scrollbar gutter
+ // beside that column. A request is no longer a capped card above the composer,
+ // so its height has no share-of-viewport limit.
+ const edge=s.transcript.width<=520?14:24,column=Math.min(820,s.transcript.width-edge*2),
+  width=column-s.transcript.gutter,x=s.chatContent.x+(s.chatContent.width-column)/2;
+ return columnMatches(s)&&[...s.approvals,s.composer].every(box=>near(box.x,x)&&near(box.width,width))
+  &&s.approvals.every(box=>box.height>0)&&s.requests.every(ids=>ids.length===1);
 };
 try{
  const ready=await new Promise((resolve,reject)=>{
@@ -65,25 +73,31 @@ try{
  const act=(action,args)=>page.evaluate(([action,args])=>window.amplifier.dispatch(action,args),[action,args]);
  const patch=values=>act('view.update',{patch:values});
  const check=()=>page.request.get(ready.url+'/fixture/check').then(response=>{assert.equal(response.ok(),true);return response.json()});
- const card=page.locator('[data-part=approvals]');
+ const cards=page.locator('[data-part=approvals]'),pane=page.locator('[data-part=messages]');
  const geometry=()=>page.evaluate(()=>{
   const rect=el=>{const r=el.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height}};
   const workspace=document.querySelector('[data-part=workspace]'),nav=document.querySelector('#workspace-navigation'),
-   canvas=document.querySelector('#workspace-canvas'),card=document.querySelector('[data-part=approvals]'),c=card.getBoundingClientRect(),
+   canvas=document.querySelector('#workspace-canvas'),cards=[...document.querySelectorAll('[data-part=approvals]')],
+   pane=document.querySelector('[data-part=messages]'),p=pane.getBoundingClientRect(),paneStyle=getComputedStyle(pane),
    chat=document.querySelector('[data-part=conversation]'),chatBox=chat.getBoundingClientRect(),chatStyle=getComputedStyle(chat),
    left=parseFloat(chatStyle.borderLeftWidth)+parseFloat(chatStyle.paddingLeft),right=parseFloat(chatStyle.borderRightWidth)+parseFloat(chatStyle.paddingRight);
+  // The transcript is the scroll container of every request. Its client box,
+  // without the scrollbar gutter, is what a control must stay inside.
+  const clip={left:p.left+pane.clientLeft,top:p.top+pane.clientTop,right:p.left+pane.clientLeft+pane.clientWidth,bottom:p.top+pane.clientTop+pane.clientHeight};
   return {viewport:{width:innerWidth,height:innerHeight},scheme:document.querySelector('#amp-one').dataset.themeScheme,
    panelGap:parseFloat(getComputedStyle(workspace).columnGap),
    narrow:workspace.dataset.narrow==='true',navigationNarrow:workspace.dataset.navigationNarrow==='true',canvasOpen:workspace.dataset.canvasOpen==='true',canvasOverlay:workspace.dataset.canvasOverlay==='true',
    workspace:rect(workspace),nav:{docked:nav.dataset.docked==='true',hidden:nav.hidden,inert:nav.inert,rendered:!!nav.getClientRects().length,bounds:rect(nav)},
    canvas:{hidden:!canvas||canvas.hidden,rendered:!!canvas?.getClientRects().length,bounds:canvas?rect(canvas):null},
-   approvals:rect(card),composer:rect(document.querySelector('[data-part=composer]')),chat:rect(chat),
+   approvals:cards.map(rect),requests:cards.map(card=>[...card.querySelectorAll('[data-approval-id]')].map(node=>node.dataset.approvalId)),
+   composer:rect(document.querySelector('[data-part=composer-surface]')),chat:rect(chat),
    chatContent:{x:chatBox.x+left,width:chatBox.width-left-right},
-   approvalScrollTop:card.scrollTop,controls:[...card.querySelectorAll('button[data-action="approval.respond"]')].map(button=>{
+   transcript:{x:clip.left,y:clip.top,width:pane.clientWidth,height:pane.clientHeight,scrollTop:pane.scrollTop,
+    gutter:pane.offsetWidth-pane.clientWidth-Math.round(parseFloat(paneStyle.borderLeftWidth)+parseFloat(paneStyle.borderRightWidth))},
+   controls:cards.flatMap(card=>[...card.querySelectorAll('button[data-action="approval.respond"]')]).map(button=>{
     const r=button.getBoundingClientRect(),hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
     return {id:button.closest('[data-approval-id]').dataset.approvalId,label:button.textContent.trim(),bounds:rect(button),focused:document.activeElement===button,
-     reachable:r.width>0&&r.height>0&&r.left>=c.left+card.clientLeft&&r.right<=c.left+card.clientLeft+card.clientWidth+1
-      &&r.top>=c.top+card.clientTop&&r.bottom<=c.top+card.clientTop+card.clientHeight+1
+     reachable:r.width>0&&r.height>0&&r.left>=clip.left&&r.right<=clip.right+1&&r.top>=clip.top&&r.bottom<=clip.bottom+1
       &&r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight&&button.contains(hit)};
    })};
  });
@@ -110,25 +124,28 @@ try{
    const controls=evidence.after.controls.filter(button=>button.id===ready.grant);
    assert.deepEqual(controls.map(button=>button.label),['Allow','Deny']);
    assert.ok(controls.every(button=>button.reachable)&&controls[1].focused,record.label+': captured actions fully reachable');
-  }else assert.equal(evidence.after.approvalScrollTop,0,record.label+': captured top of content');
+  }else{
+   const first=evidence.after.approvals[0],view=evidence.after.transcript;
+   assert.ok(first.y>=view.y-1&&first.y<view.y+view.height,record.label+': captured top of content');
+  }
   evidence.status='passed';
  };
  const visibleControl=async button=>{
   await expect(button).toBeFocused();
   await expect.poll(()=>button.evaluate(element=>{
-   const r=element.getBoundingClientRect(),card=element.closest('[data-part=approvals]'),c=card.getBoundingClientRect();
+   const r=element.getBoundingClientRect(),pane=element.closest('[data-part=messages]'),c=pane.getBoundingClientRect();
    const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
-   return r.width>0&&r.height>0&&r.left>=c.left+card.clientLeft&&r.right<=c.left+card.clientLeft+card.clientWidth+1
-    &&r.top>=c.top+card.clientTop&&r.bottom<=c.top+card.clientTop+card.clientHeight+1
+   return r.width>0&&r.height>0&&r.left>=c.left+pane.clientLeft&&r.right<=c.left+pane.clientLeft+pane.clientWidth+1
+    &&r.top>=c.top+pane.clientTop&&r.bottom<=c.top+pane.clientTop+pane.clientHeight+1
     &&r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight&&element.contains(hit);
   })).toBe(true);
  };
  const probe=async(label,expected)=>{
   const record={label,status:'incomplete',expected,phases:{}};results.push(record);
   const bounds=await settledLayout(expected,label);
-  assert.ok(bounds.approvals.x>=bounds.chat.x&&bounds.approvals.x+bounds.approvals.width<=bounds.chat.x+bounds.chat.width+1,label+': within conversation');
+  assert.ok(bounds.approvals.every(card=>card.x>=bounds.chat.x&&card.x+card.width<=bounds.chat.x+bounds.chat.width+1),label+': within conversation');
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),label+': no page overflow');
-  assert.ok(await card.evaluate(el=>el.scrollWidth<=el.clientWidth+1),label+': no approval overflow');
+  assert.ok(await cards.evaluateAll(nodes=>nodes.every(el=>el.scrollWidth<=el.clientWidth+1)),label+': no approval overflow');
   for(const identity of ['layout-object','layout-string']){
    const details=page.locator(`[data-approval-id="${identity}"] pre`);
    await expect(details).toContainText('DETAILS END');
@@ -137,6 +154,7 @@ try{
   }
   // Focus and Tab must reveal both actions, not just create off-screen DOM nodes.
   // Never activate a permission response, including the synthetic one.
+  let firstStop;
   for(const [index,identity] of ['layout-object','layout-string',ready.grant].entries()){
    const approval=page.locator(`[data-approval-id="${identity}"]`);
    const note=approval.getByRole('textbox',{name:'Note to Amplifier (optional)',exact:true});
@@ -151,6 +169,7 @@ try{
    // The optional note is an exact reading/editing stop before the actions.
    // Keep it empty and verify both directions without dispatching a decision.
    await expect(note).toBeFocused();await expect(note).toHaveValue('');
+   if(index===0)firstStop=await pane.evaluate(el=>el.scrollTop);
    await page.keyboard.press('Tab');await visibleControl(allow);
    await page.keyboard.press('Shift+Tab');await expect(note).toBeFocused();
    await page.keyboard.press('Tab');
@@ -159,26 +178,28 @@ try{
    await page.keyboard.press('Shift+Tab');await visibleControl(allow);
    await page.keyboard.press('Tab');await visibleControl(deny);
   }
-  assert.ok(await card.evaluate(el=>el.scrollTop>0),label+': lower requests reachable by keyboard');
+  assert.ok(await pane.evaluate((el,first)=>el.scrollTop>first,firstStop),label+': lower requests reachable by keyboard');
   await capture(record,'actions');
-  await card.evaluate(el=>{document.activeElement?.blur();el.scrollTop=0});
+  await cards.first().evaluate(el=>{document.activeElement?.blur();el.scrollIntoView({block:'start'})});
   await capture(record,'content');
   record.status='passed';
  };
- await page.goto(ready.url);await showFixtureConversation(page);await patch({navPinned:true});await expect(card).toBeVisible();
- await expect(card.locator('[data-approval-id]')).toHaveCount(3);
+ await page.goto(ready.url);await showFixtureConversation(page);await patch({navPinned:true});
+ await expect(cards).toHaveCount(3);await expect(page.locator('[data-approval-id]')).toHaveCount(3);
+ for(const index of [0,1,2])await expect(cards.nth(index)).toBeVisible();
  const before=await check();
  await probe('desktop-light',{width:1600,height:1000,scheme:'light',navWidth:240});
- // Negative control restores the exact old width/margin behavior. A rendered
- // check that also accepts this state cannot protect the reported regression.
- const oldWidth=await page.addStyleTag({content:'#amp-one.a-chat-shell.a-approachable-shell .a-approvals{width:auto;max-width:none;margin-inline:18px;overflow-wrap:normal}'});
+ // Negative control stretches the requests across the conversation, as the old
+ // full-width card was. A rendered check that also accepts this state cannot
+ // protect the reported regression.
+ const stretched=await page.addStyleTag({content:'#amp-one .a-messages{padding-inline:18px!important}#amp-one .a-messages>.a-approvals{max-width:none!important}'});
  try{
-  await expect(card).toHaveCSS('max-width','none');
-  await expect(card).toHaveCSS('margin-left','18px');
-  const bounds=await geometry();assert.equal(columnMatches(bounds),false,'Old full-width behavior must be rejected');
-  assert.ok(bounds.approvals.width>bounds.composer.width+100,'Negative control must actually stretch on desktop');
-  results.push({label:'old-width-negative-control',status:'rejected',...bounds});
- }finally{await oldWidth.evaluate(el=>el.remove())}
+  await expect(pane).toHaveCSS('padding-left','18px');
+  for(const index of [0,1,2])await expect(cards.nth(index)).toHaveCSS('max-width','none');
+  const bounds=await geometry();assert.equal(columnMatches(bounds),false,'Requests stretched across the conversation must be rejected');
+  assert.ok(bounds.approvals.every(card=>card.width>bounds.composer.width+100),'Negative control must actually stretch on desktop');
+  results.push({label:'stretched-requests-negative-control',status:'rejected',...bounds});
+ }finally{await stretched.evaluate(el=>el.remove())}
  let navWidth=240;
  for(const scheme of ['light','dark']){
   await patch({scheme});
@@ -198,12 +219,12 @@ try{
   await probe(scheme+'-split-360',{width:1600,height:1000,scheme,navWidth,canvasOpen:true,chatWidth:360});
   await act('canvas.close',{});
  }
- await page.reload();await expect(card.locator('[data-approval-id]')).toHaveCount(3);
+ await page.reload();await expect(page.locator('[data-approval-id]')).toHaveCount(3);
  const after=await check();
  assert.deepEqual(after,before,'Resize, keyboard inspection and reload must preserve approvals/grants');
  assert.deepEqual(responses,[],'Layout inspection must never dispatch approval.respond');
  assert.deepEqual(errors,[],'No browser exceptions');
- console.log('PASS: approval reading column, long details, keyboard-visible actions, desktop/narrow/short/split layouts, light/dark, old-width negative control, pending state retained.');
+ console.log('PASS: approval reading column, long details, keyboard-visible actions, desktop/narrow/short/split layouts, light/dark, stretched-requests negative control, pending state retained.');
 }catch(error){failure=error;console.error(error.stack);console.error(logs)}
 finally{
  await browser?.close();

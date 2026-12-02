@@ -102,7 +102,8 @@ try{
  };
  for(const width of [320,216]){
   await act('view.update',{patch:{navWidth:width,navPinned:true,navExpanded:true}});
-  await oneRow();await resetScroll();
+  // The age change above reloads the rows, and an empty list cannot scroll.
+  await oneRow();await settled();await resetScroll();
   const positions=()=>sidebar.evaluate(node=>Object.fromEntries(['.a-sidebar-modes','.a-nav-search-launch','.a-chat-age-filter','.a-work-footer'].map(selector=>[selector,node.querySelector(selector).getBoundingClientRect().top])));
   const top=await positions();await scroller.evaluate(node=>{node.scrollTop=node.scrollHeight});
   await expect.poll(()=>scroller.evaluate(node=>node.scrollTop)).toBeGreaterThan(0);
@@ -303,12 +304,18 @@ try{
  const composer=page.getByRole('textbox',{name:'Message Amplifier'});await expect(composer).toBeVisible();
  await composer.fill('Keep my draft through both sidebar views');
  const chosen=(await state()).selectedSessionId;
- const breadcrumb=page.getByRole('navigation',{name:'Breadcrumb',exact:true});
- await expect(breadcrumb.getByRole('button',{name:'Home',exact:true})).toHaveCount(0);
+ // The chat header is one title heading. The Breadcrumb landmark and its
+ // workspace shortcut were removed as redundant with the sidebar, which keeps
+ // the workspace name below each chat title (checked above).
+ await expect(page.getByRole('navigation',{name:'Breadcrumb',exact:true})).toHaveCount(0);
  const current=await state(),workspace=current.workspaces.find(row=>row.id===current.selectedWorkspaceId);
- assert.ok(workspace,'The selected fixture chat has a workspace breadcrumb');
- await expect(breadcrumb.getByRole('button',{name:workspace.name,exact:true})).toBeVisible();
- await expect(breadcrumb.locator('[aria-current=page]')).toHaveText(current.sessions.find(row=>row.id===chosen).title);
+ assert.ok(workspace,'The selected fixture chat has a workspace');
+ const heading=page.locator('header').getByRole('heading',{level:1});
+ await expect(heading).toHaveText(current.sessions.find(row=>row.id===chosen).title);
+ await expect(heading).toHaveAttribute('aria-current','page');
+ await expect(heading).toHaveAttribute('data-session-id',chosen);
+ await expect(page.locator('header .a-work-heading').getByRole('button')).toHaveCount(0);
+ await expect(page.locator('header').getByRole('button',{name:workspace.name,exact:true})).toHaveCount(0);
  for(const [control,key] of [[brand,'Enter'],[brand,'Space'],[homeButton,'Enter']]){
   await control.focus();await page.keyboard.press(key);await ready();
   await expect(homeButton).toHaveAttribute('aria-current','page');
@@ -317,7 +324,7 @@ try{
   await sidebar.locator(`[data-session-id="${chosen}"] .a-nav-chat-select`).click();
   await expect(composer).toContainText('Keep my draft through both sidebar views');
  }
- report.checks.push('Brand is a native Amplifier Home button; Enter/Space and site Home preserve the selected chat/draft; Breadcrumb keeps workspace and title, not Home');
+ report.checks.push('Brand is a native Amplifier Home button; Enter/Space and site Home preserve the selected chat/draft; the chat header is its title heading, with no Breadcrumb, workspace shortcut or Home');
  await switchTo('Browse');await switchTo('Status');await settled();await goHome();
  await expect(sidebar.locator('.a-nav-chat-select[aria-current=page]')).toHaveCount(0);
  await expect(page.locator('header')).not.toContainText('Home');
@@ -344,7 +351,7 @@ try{
  await switchTo('Status');await settled();await sidebar.locator('.a-nav-chat-select').first().click();await expect(sidebar).toBeHidden();await expect(composer).toBeVisible();
  for(const width of [320,390,820]){
   await page.setViewportSize({width,height:900});await expect(homeButton).toBeVisible();
-  const toggleBox=await page.locator('#navigation-toggle').boundingBox(),homeBox=await homeButton.boundingBox(),titleBox=await breadcrumb.locator('[aria-current=page]').boundingBox();
+  const toggleBox=await page.locator('#navigation-toggle').boundingBox(),homeBox=await homeButton.boundingBox(),titleBox=await heading.boundingBox();
   assert.ok(Math.abs(homeBox.y+homeBox.height/2-toggleBox.y-toggleBox.height/2)<1,'Home stays on the site-navigation row');
   assert.ok(titleBox.width>0,'The destination title retains readable space');
   if(width<=760)assert.ok(titleBox.y>=homeBox.y+homeBox.height,'The title stays below site navigation on phones');

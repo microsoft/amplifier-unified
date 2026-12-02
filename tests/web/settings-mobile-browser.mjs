@@ -4,6 +4,7 @@ import {settingsToolObservations} from './settings-tool-observations.mjs';
 import {settingsSections} from '../../.build/web-client/src/settings-navigation.js';
 import {createSettingsReloadObservation} from './settings-reload-observation.mjs';
 import {spawn} from 'node:child_process';
+import {once} from 'node:events';
 import {mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -19,6 +20,10 @@ try{
  const errors=[];page.on('pageerror',e=>errors.push(e.message));
  const root=page.locator('.a-settings-experience'),footer=page.locator('.a-settings-mobile-actions'),state=()=>page.evaluate(()=>window.amplifier.getState());
  const route=key=>expect(root).toHaveAttribute('data-settings-route',key);
+ // The host confirms this client's writes in order, one at a time. Most Settings
+ // navigation is painted before that receipt; a provider edit is not, so it waits
+ // behind every earlier write. This returns when the host has confirmed them all.
+ const settled=async()=>{let timer;try{const receipt=await Promise.race([page.evaluate(()=>window.amplifier.dispatch('view.update',{patch:{}})),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Earlier Settings writes were not confirmed within 60 seconds')),60000)})]);assert.equal(receipt.accepted,true)}finally{clearTimeout(timer)}};
  const back=async()=>{const before=await root.getAttribute('data-settings-route');await page.locator('.a-settings-mobile-head button').first().click();await page.waitForFunction(previous=>document.querySelector('.a-settings-experience')?.dataset.settingsRoute!==previous,before);};
  await page.goto(base);await page.waitForSelector('#amp-one');await openSettingsDialog(page);await route('index');
  assert.equal(await page.locator('.a-dialog-head').isVisible(),false);assert.equal(await root.locator('.a-settings-sidebar>button').count(),settingsSections.length);
@@ -33,12 +38,16 @@ try{
  for(let i=0;i<8;i++){await page.locator('#provider-model').fill('mobile-unsaved-model');await page.evaluate(()=>history.back());await route('providers');await page.evaluate(()=>history.forward());await route('providers/detail');}
  assert.equal(await page.locator('#provider-key').inputValue(),'mobile-private-never-share');assert.equal(await page.locator('#provider-model').inputValue(),'mobile-unsaved-model');
  assert.ok(!JSON.stringify(await state()).includes('mobile-private-never-share'));assert.ok(!JSON.stringify(await page.evaluate(()=>history.state)).includes('mobile-private-never-share'));
- await back();await providers.getByRole('button',{name:'Preference order',exact:true}).click();await route('providers/order');
+ // The order editor opens below the list at once and gets its own page when the
+ // host confirms the view. Work on that page: until then the route is still the
+ // list's, and it says nothing about a Cancel or a Save.
+ await settled();await back();await providers.getByRole('button',{name:'Preference order',exact:true}).click();await route('providers/order');
  await page.getByLabel('Position of one',{exact:true}).selectOption({value:'2'});await footer.getByRole('button',{name:'Cancel',exact:true}).click();await route('providers');assert.deepEqual((await state()).setup.providers.map(p=>p.id),['one','two','three']);
- await providers.getByRole('button',{name:'Preference order',exact:true}).click();await page.getByLabel('Position of one',{exact:true}).selectOption({value:'2'});await footer.getByRole('button',{name:'Save order',exact:true}).click();await route('providers');assert.deepEqual((await state()).setup.providers.map(p=>p.id),['two','three','one']);
+ await providers.getByRole('button',{name:'Preference order',exact:true}).click();await route('providers/order');await page.getByLabel('Position of one',{exact:true}).selectOption({value:'2'});await footer.getByRole('button',{name:'Save order',exact:true}).click();await route('providers');
+ await expect.poll(async()=>(await state()).setup.providers.map(p=>p.id)).toEqual(['two','three','one']);
 
  // Touch drag has a lifted preview and insertion line; Back retains the unfinished order.
- await providers.getByRole('button',{name:'Preference order',exact:true}).click();
+ await providers.getByRole('button',{name:'Preference order',exact:true}).click();await route('providers/order');
  const order=providers.locator('.a-order-editor'),ids=()=>order.locator('[data-order-id]').evaluateAll(rows=>rows.map(row=>row.dataset.orderId));
  const cdp=await page.context().newCDPSession(page),from=await order.getByRole('button',{name:'Reorder two',exact:true}).boundingBox(),to=await order.locator('[data-order-id=one]').boundingBox();
  const touch=async(type,x,y)=>cdp.send('Input.dispatchTouchEvent',{type,touchPoints:type==='touchEnd'?[]:[{x,y,id:1}]});
@@ -46,8 +55,8 @@ try{
  await touch('touchMove',from.x+from.width/2,to.y+to.height/2);
  await expect(page.locator('.a-order-floating')).toBeVisible();await expect(order.locator('.a-order-insertion')).toBeVisible();
  const preview=await ids();assert.deepEqual(preview,['three','one','two']);await touch('touchEnd');await expect.poll(ids).toEqual(preview);
- await back();await providers.getByRole('button',{name:'Preference order',exact:true}).click();assert.deepEqual(await ids(),preview);
- await footer.getByRole('button',{name:'Cancel',exact:true}).click();assert.deepEqual((await state()).setup.providers.map(p=>p.id),['two','three','one']);
+ await back();await providers.getByRole('button',{name:'Preference order',exact:true}).click();await route('providers/order');await expect.poll(ids).toEqual(preview);
+ await footer.getByRole('button',{name:'Cancel',exact:true}).click();await route('providers');assert.deepEqual((await state()).setup.providers.map(p=>p.id),['two','three','one']);
  await openSettingsPage(page,'routing');await route('routing');await page.locator('[data-collection-id=general]>button').click();await route('routing/role/general');await page.locator('.a-routing-candidates [data-collection-id="0"]>button').click();await route('routing/choice/general');
  await page.getByLabel('general model 1',{exact:true}).fill('mobile-routing-*');await page.screenshot({path:join(evidence,'settings-mobile-choice.png')});await back();await route('routing/role/general');await back();await route('routing');
  await footer.getByRole('button',{name:'Save active profile',exact:true}).click();await expect(page.getByText('Routing profile saved and selected.',{exact:true})).toBeVisible();assert.equal((await state()).setup.matrix.roles.general.candidates[0].model,'mobile-routing-*');
@@ -113,11 +122,15 @@ try{
   select:async()=>{await providers.locator('[data-collection-id=two]>button').click();assert.equal(await page.locator('#provider-key').inputValue(),'mobile-private-never-share')},
  });
  await route('providers/detail');
- // An optimistic detail is not a saved route. Keep immediate-reload coverage
+ // An unconfirmed detail is not a saved route. Keep immediate-reload coverage
  // with a real request held before HTTP forwarding, then retire it by abort only.
+ // The editor shows the selected connection at once, before the host confirms.
  await reloadObservation.pending({
   back:async()=>{await back();await route('providers')},
-  select:()=>providers.locator('[data-collection-id=two]>button').click(),
+  select:async()=>{
+   const name=page.getByLabel('Provider instance name',{exact:true});await expect(name).toBeHidden();
+   await providers.locator('[data-collection-id=two]>button').click();await expect(name).toBeVisible();await expect(name).toHaveValue('two');
+  },
  });
  await reloadObservation.save();reloadObservation.dispose();
  await route('providers');await back();await route('advanced');await back();await route('index');
@@ -131,4 +144,6 @@ try{
  await expect(page.getByRole('searchbox',{name:'Filter loaded modules',exact:true})).toBeVisible();await expect(page.getByRole('checkbox',{name:'Enable context-simple',exact:true})).toBeChecked();await expect(page.getByRole('checkbox',{name:'Enable context-simple',exact:true})).toBeDisabled();await page.screenshot({path:join(evidence,'settings-mobile-modules.png')});
  assert.deepEqual(errors,[]);console.log('Mobile Settings: index, browser Back/Forward, private drafts, nested routing, footer actions, ordering, catalog selection and all destinations at 5 widths passed.');
 }catch(error){if(reloadObservation)try{await reloadObservation.save(error)}catch{console.error('[settings-reload:evidence-write-failed]')}if(page)await page.screenshot({path:join(evidence,'settings-mobile-failure.png')});throw error;}
-finally{reloadObservation?.dispose();await browser?.close();fixture.kill('SIGTERM');}
+// Wait until the fixture has ended. A failed step ends Node as soon as this block
+// is done, and a fixture that is still stopping is then left for the runner to stop.
+finally{reloadObservation?.dispose();try{await browser?.close()}finally{if(fixture.exitCode===null&&fixture.signalCode===null){const ended=once(fixture,'exit');fixture.kill('SIGTERM');const timer=setTimeout(()=>fixture.kill('SIGKILL'),5000);try{await ended}finally{clearTimeout(timer)}}}}

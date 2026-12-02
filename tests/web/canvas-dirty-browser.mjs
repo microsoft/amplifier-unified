@@ -146,8 +146,14 @@ try {
  report.checks.push({name:'Tabs/Compact/Auto wide-short-wide changes preserve unsaved React input, mount token, dirty flag and exact lease',status:'passed',mount,before});
  await action('view.update',{patch:{canvasWidth:800}});
  await expect(panel.locator('.a-canvas-content')).toHaveAttribute('data-details-overlay','false');
- assert.equal(await details.locator('.a-canvas-inspector-head').evaluate(el=>getComputedStyle(el).position),'static','Wide inspector header keeps its original non-sticky layout');
+ // A wide header pins only while focus is inside it, so that a scroll offset
+ // kept from the narrow sheet cannot hide the focused Close button. Without
+ // that focus it keeps its original non-sticky layout.
+ const headPosition=()=>details.locator('.a-canvas-inspector-head').evaluate(el=>getComputedStyle(el).position);
+ await closeDetails().focus();await expect(closeDetails()).toBeFocused();
+ assert.equal(await headPosition(),'sticky','Wide inspector header pins while its Close button has focus');
  await primary.click();await expect(primary).toBeFocused();
+ assert.equal(await headPosition(),'static','Wide inspector header keeps its original non-sticky layout');
  await page.setViewportSize({width:390,height:850});
  await expect(panel.locator('.a-canvas-content')).toHaveAttribute('data-details-overlay','true');
  await expect(closeDetails()).toBeFocused();

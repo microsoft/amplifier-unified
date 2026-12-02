@@ -170,6 +170,9 @@ try{
   try{const receipt=JSON.parse(pane?.dataset.workProjection);return receipt.status==='ready'&&receipt.current===true&&!pane.querySelector('[data-part="work-projection-status"]')}catch{return false}
  });
  const action=(name,args={})=>page.evaluate(([name,args])=>window.amplifier.dispatch(name,args),[name,args]);
+ // "End & follow" returns to the end and keeps following new content until the
+ // reader scrolls back. It replaced the one-time "Jump to latest messages".
+ const endAndFollow=page.getByRole('button',{name:'End & follow',exact:true});
  const scrollBack=async()=>{const box=await pane.boundingBox();await page.mouse.move(box.x+box.width/2,box.y+box.height/2);await page.mouse.wheel(0,-1200);await page.waitForFunction(()=>{const p=document.querySelector('.a-messages');return p.scrollHeight-p.scrollTop-p.clientHeight>500});await page.waitForTimeout(150)};
  await atBottom();
  assert.equal(requests.filter(path=>path==='/api/state').length,0,'stream supplies the initial baseline without a duplicate GET');
@@ -258,7 +261,7 @@ try{
  await page.mouse.move(0,0);await page.waitForTimeout(200);
  assert.equal(await targetMessage.locator('.a-message-actions').evaluate(n=>getComputedStyle(n).opacity),'1');
  await page.evaluate(()=>document.querySelector('#amp-one').dataset.interfaceDetail='standard');
- await page.getByRole('button',{name:'Jump to latest messages'}).click();await atBottom();
+ await endAndFollow.click();await atBottom();
  const sessionId=await page.evaluate(()=>window.amplifier.getState().selectedSessionId);
  try{await page.evaluate(sessionId=>{
   const pane=document.querySelector('.a-messages'),rows=[],marks=[],gaps=[],counts={};
@@ -360,7 +363,19 @@ try{
  },sessionId)}catch(error){try{console.error('SCROLL-FLOW-EVIDENCE-GAP','arm',error.name)}catch{}}
  await input.fill(Array.from({length:7},(_,i)=>`New multiline message ${i+1}`).join('\n'));
  await markScrollFlow('after-fill');
- assert.ok((await input.boundingBox()).height>=175);
+ // A long draft grows the editor only as far as the reading space allows. At
+ // least three full lines stay in view, the other lines scroll inside the
+ // editor, and the conversation keeps three quarters of this tall panel.
+ const drafted=await input.evaluate(editor=>{
+  const height=node=>node.getBoundingClientRect().height,style=getComputedStyle(editor);
+  return {editor:height(editor),content:editor.scrollHeight,view:editor.clientHeight,line:parseFloat(style.lineHeight),
+   insets:parseFloat(style.paddingTop)+parseFloat(style.paddingBottom),
+   panel:height(editor.closest('.a-conversation')),messages:height(document.querySelector('.a-messages'))};
+ });
+ assert.ok(drafted.line>0&&drafted.editor>=drafted.line*3+drafted.insets-1,'A multiline draft shows at least three full lines: '+JSON.stringify(drafted));
+ assert.ok(drafted.content>=drafted.line*7,'The editor holds all seven lines: '+JSON.stringify(drafted));
+ assert.ok(drafted.content>drafted.view,'Lines beyond the reading-space limit scroll inside the editor: '+JSON.stringify(drafted));
+ assert.ok(drafted.messages>=drafted.panel*.75-2,'The draft leaves three quarters of the panel to the conversation: '+JSON.stringify(drafted));
  await scrollBack();
  await markScrollFlow('after-scrollback');
  // Streamed canonical acceptance must precede the delayed HTTP receipt.
@@ -490,9 +505,13 @@ try{
  const replyStart=await readingPosition();
  await grow();await page.waitForTimeout(300);
  await checkReading(replyStart,'streaming should stop following at the submitted message');
- await page.getByRole('button',{name:'Jump to latest messages'}).click();await atBottom();
+ await endAndFollow.click();await atBottom();
+ const followedFrom=await pane.evaluate(element=>element.scrollTop);
  await grow();await page.waitForTimeout(300);
- assert.ok(await pane.evaluate(element=>element.scrollHeight-element.scrollTop-element.clientHeight)>80,'jumping is a one-time action, not continuous follow: '+JSON.stringify(await pane.evaluate(element=>({top:element.scrollTop,height:element.scrollHeight,viewport:element.clientHeight}))));
+ assert.ok(await pane.evaluate(element=>element.scrollHeight-element.scrollTop-element.clientHeight)<3,'End & follow keeps the end in view while the response grows: '+JSON.stringify(await pane.evaluate(element=>({top:element.scrollTop,height:element.scrollHeight,viewport:element.clientHeight}))));
+ assert.ok(await pane.evaluate(element=>element.scrollTop)>followedFrom+80,'The followed response really grew');
+ await expect(endAndFollow).toHaveCount(0);
+ // Deliberate scrollback ends that following.
  await scrollBack();
  const savedPosition=await readingPosition();
  await grow();await page.waitForTimeout(200);
@@ -532,7 +551,7 @@ try{
  readingChecks.push({message:'rejected real 80px reading shift',before:beforeShift,after:afterShift});
  await pane.evaluate((element,top)=>element.scrollTop=top,beforeShift.scrollTop);
  assertReading(beforeShift,await readingPosition(),'restore after reading-shift countercheck');
- await page.getByRole('button',{name:'Jump to latest messages'}).click();await atBottom();
+ await endAndFollow.click();await atBottom();
  const afterJump=await readingPosition();
  assert.throws(()=>assertReading(beforeShift,afterJump,'deliberate latest jump'),/deliberate latest jump/);
  readingChecks.push({message:'rejected real jump to latest',before:beforeShift,after:afterJump});
@@ -540,7 +559,9 @@ try{
  assertReading(beforeShift,await readingPosition(),'restore after latest-jump countercheck');
  // A stream-only movement must also fail when the identified message and
  // raw pane position remain unchanged; neither can substitute for visibility.
- const stream=pane.locator(':scope > .a-assistant:not([data-message-id])');
+ // Move the text inside the streaming row, not the row: the row is itself a
+ // reading anchor of the scroll owner, which would scroll to keep it in place.
+ const stream=pane.locator(':scope > .a-assistant:not([data-message-id]) > .a-message-body');
  const transform=await stream.evaluate(element=>element.style.transform);
  await stream.evaluate(element=>element.style.transform='translateY(80px)');
  const shiftedStream=await readingPosition();
@@ -591,7 +612,7 @@ try{
  assert.equal(await readComposerDraft(input),'Keep this draft while I check another chat');
  assert.deepEqual(errors,[]);
  console.log('Streaming reading positions:',JSON.stringify(readingChecks));
- console.log('Chat navigator tooltip removal, visible turns, preview placement/resize and scroll browser checks passed: delayed send receipt, reply start anchoring, jump button, streaming scrollback, draft preservation and reading position on chat switch/reload.');
+ console.log('Chat navigator tooltip removal, visible turns, preview placement/resize and scroll browser checks passed: delayed send receipt, reply start anchoring, End & follow, streaming scrollback, draft preservation and reading position on chat switch/reload.');
 }catch(error){primaryFailure=error;throw error}
 finally{
  let cleanupFailure,heldRoutesSettled=false;

@@ -298,12 +298,15 @@ export async function createSettingsReloadObservation(page,directory){
    await page.route('**/api/actions',handler);
    try{
     stage='pending:held-detail';
+    // The provider editor paints its own unconfirmed draft (select() checks it).
+    // The shared view is not projected ahead of the host's receipt, so the route
+    // and the history depth stay at the confirmed list while the write is held.
     await select();
-    await expect(root,marker(stage)).toHaveAttribute('data-settings-route','providers/detail');
     await expect.poll(()=>held.length,{message:marker(stage)+' request not intercepted before HTTP forwarding'}).toBe(1);
     assert.ok(held[0].commandId,marker(stage)+' no real held command ID');
+    await expect(root,marker(stage)).toHaveAttribute('data-settings-route','providers');
     record.before=await presentation();
-    assert.equal(record.before.historyMarker?.index,4,marker(stage)+' optimistic detail history depth');
+    assert.equal(record.before.historyMarker?.index,3,marker(stage)+' unconfirmed detail changed history depth');
     record.oldClient=await readClient(identity.clientId,stage);
     assertConfirmed(record.oldClient,record.listCommand,stage);
     assertProviderRoute(record.oldClient,false,stage+':last-confirmed-list');

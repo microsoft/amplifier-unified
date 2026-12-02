@@ -45,6 +45,17 @@ try{
  await expect(toggle).not.toBeChecked();await toggle.check();
  await expect(toggle).toBeChecked();await page.getByRole('button',{name:'Close panel',exact:true}).click();
  const group=page.locator('[data-interim-group]'),header=group.locator('button.a-execution-turn-line').first();
+ // A reload restores the saved reading position, which can be above the end;
+ // folding of earlier updates stays deferred there. Writing scrollTop does not
+ // settle that: the client can restore the saved position again afterwards.
+ // Return to the end as a reader does, with the control that the page shows
+ // whenever the reader is away from the end.
+ const resumeFollowing=async()=>{
+  const end=page.getByRole('button',{name:'End & follow',exact:true});
+  await expect(header.or(end).first()).toBeVisible();
+  if(await end.isVisible())await end.click();
+  await expect(header).toBeVisible();
+ };
  await expect(group).toHaveCount(1);await expect(header).toHaveAttribute('aria-expanded','false');
  await expect(page.getByText('Checking the first detail.',{exact:true})).toHaveCount(0);
  await expect(page.getByText('The final conclusion.',{exact:true})).toBeVisible();
@@ -68,7 +79,7 @@ try{
  await page.locator('.a-messages [data-message-id]').first().waitFor();
  // Reload may restore a reading position above the tail, where automatic
  // regrouping is deliberately deferred. Resume following before asserting.
- await page.locator('.a-messages').evaluate(n=>{n.scrollTop=n.scrollHeight;n.dispatchEvent(new Event('scroll'))});
+ await resumeFollowing();
  await expect(header).toHaveAttribute('aria-expanded','false');
  // Another browser has its own presentation choice.
  otherBrowser=await chromium.launch(launchOptions);
@@ -123,8 +134,7 @@ try{
  // Reconnect restores reading position independently of completion. Explicitly
  // return to the latest rendered frame, without changing the reading guard.
  await page.getByRole('textbox',{name:'Message Amplifier'}).focus();
- await page.locator('.a-messages').evaluate(el=>{el.scrollTop=0});
- await page.locator('.a-messages').evaluate(el=>{el.scrollTop=el.scrollHeight});
+ await resumeFollowing();
  await expect(page.getByText('Invalid request: This message is no longer available. Refresh the chat navigator.',{exact:true})).toHaveCount(0);
  await expect(header).toBeVisible();
  page.off('request',observeNavigation);
@@ -247,7 +257,7 @@ try{
   // A later ordinary Latest action diagnoses deferral; it never replaces the
   // failed automatic-grouping oracle or turns this run into a pass.
   try{
-   await page.getByRole('button',{name:'Jump to latest messages',exact:true}).click({timeout:3000});
+   await page.getByRole('button',{name:'End & follow',exact:true}).click({timeout:3000});
    console.log('INTERIM-RESTART-AFTER-LATEST',JSON.stringify({groups:await group.count()}));
   }catch(error){console.error('INTERIM-RESTART-LATEST-GAP',error.name)}
   throw restartFailure;
@@ -293,7 +303,7 @@ try{
  await expect(page.locator(`[data-message-id="${finalMessage.id}"]`)).toBeAttached();
  await expect.poll(()=>page.evaluate(({sid,generation,id})=>window.amplifier.getState().sessions.find(row=>row.id===sid)?.messages.some(message=>message.generationId===generation&&message.response?.status==='completed'&&message.response.finalMessageIds?.includes(id)),{sid:started.alpha,generation:longProgress.generationId,id:finalMessage.id})).toBe(true);
  await expect(group,'scrollback defers automatic folding after terminal render').toHaveCount(0);
- await page.getByRole('button',{name:'Jump to latest messages',exact:true}).click();
+ await page.getByRole('button',{name:'End & follow',exact:true}).click();
  await expect(group).toHaveCount(1);
  await openAppearance();
  const rejectSave=async route=>{
@@ -321,4 +331,16 @@ try{
   catch(captureError){console.error('Failure screenshot unavailable:',captureError.name)}
  }
  console.error('Fixture:',log);throw error;
-}finally{await otherBrowser?.close();await browser.close();fixture.kill('SIGTERM');}
+}finally{
+ try{await otherBrowser?.close();await browser.close()}
+ finally{
+  // End cleanly also when a step failed: an uncaught error ends this process at
+  // once, so wait here for the fixture's own exit instead of leaving it behind.
+  if(fixture.exitCode===null&&fixture.signalCode===null){
+   const exited=new Promise(resolve=>fixture.once('exit',resolve));
+   fixture.kill('SIGTERM');
+   const forced=setTimeout(()=>fixture.kill('SIGKILL'),10000);
+   await exited;clearTimeout(forced);
+  }
+ }
+}

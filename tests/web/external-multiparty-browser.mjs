@@ -143,7 +143,7 @@ try{
  await expect(page.getByRole('article',{name:'Beta activity'})).toContainText('beta unfinished draft');
  await send('pending while busy','Send now');
  await expect.poll(async()=>(await observe()).sessions.find(row=>row.id===sharedId).externalAgent.pendingCount).toBe(2);
- await page.getByRole('button',{name:'Stop response',exact:true}).click();await idle(sharedId);
+ await page.getByRole('button',{name:'Cancel response',exact:true}).click();await idle(sharedId);
  const sharedStopped=await observe(),stoppedRoom=sharedStopped.sessions.find(row=>row.id===sharedId);
  assert.equal(stoppedRoom.messages.filter(row=>row.partial).length,2);
  assert.ok(stoppedRoom.messages.filter(row=>row.partial).every(row=>!row.roomSequence));
@@ -195,7 +195,7 @@ try{
  await composer.fill('wait-for-stop');await page.getByRole('button',{name:'Send message',exact:true}).click();
  await expect(recipient).toBeDisabled();
  await page.waitForFunction(()=>{const state=window.amplifier.getState();return state.sessions.find(row=>row.id===state.selectedSessionId)?.streaming==='Reply: '});
- await page.getByRole('button',{name:'Stop response',exact:true}).click();
+ await page.getByRole('button',{name:'Cancel response',exact:true}).click();
  await expect(recipient).toBeEnabled();
  const stopped=await observe();
  assert.equal(stopped.peers['legacy-alpha'].filter(row=>row.kind==='cancel').length,1);

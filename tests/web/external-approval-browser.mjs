@@ -63,7 +63,7 @@ try{
  assert.equal(final.peers['legacy-alpha'].filter(row=>row.kind==='permission-cancelled').length,1);
  assert.equal(final.peers['legacy-alpha'].filter(row=>row.kind==='permission').length,3);
  await send('permission-options');await expect(card).toHaveCount(1);
- await page.getByRole('button',{name:'Stop response',exact:true}).click();
+ await page.getByRole('button',{name:'Cancel response',exact:true}).click();
  await expect.poll(async()=>(await observe()).sessions.find(row=>row.id===sid)?.status).toBe('stopped');
  await expect(card).toHaveCount(0);
  const stopped=await observe();

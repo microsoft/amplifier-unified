@@ -72,20 +72,20 @@ try{
  await action('view.update',{patch:{draft:'An agent supplied draft'}});await expect(composer).toHaveDraft('An agent supplied draft');await matches('Send message','conversation.send','arrow-up');await action('view.update',{patch:{draft:''}});await matches('End voice call','call.end','x');
  await page.getByLabel('Attach files',{exact:true}).setInputFiles({name:'note.txt',mimeType:'text/plain',buffer:Buffer.from('Attachment-only message')});await page.getByRole('button',{name:'Remove note.txt'}).waitFor();await matches('Send message','conversation.send','arrow-up');await expect(primary).toBeEnabled();
  await page.getByRole('button',{name:'Remove note.txt'}).click();await matches('End voice call','call.end','x');
- await activity('working');await matches('End voice call','call.end','x');await primary.click();await matches('Stop response','conversation.stop','x');assert.deepEqual((await inspect()).stopped,[],'Ending voice does not cancel background work');
+ await activity('working');await matches('End voice call','call.end','x');await primary.click();await matches('Cancel response','conversation.stop','x');assert.deepEqual((await inspect()).stopped,[],'Ending voice does not cancel background work');
  await composer.fill('A correction');await matches('Send now','conversation.send','arrow-up');
- const draftStop=page.getByRole('button',{name:'Stop response',exact:true});await expect(draftStop).toBeVisible();await expect(draftStop).toBeEnabled();
+ const draftStop=page.getByRole('button',{name:'Cancel response',exact:true});await expect(draftStop).toBeVisible();await expect(draftStop).toBeEnabled();
  await draftStop.click();await expect(composer).toHaveDraft('A correction');await expect.poll(async()=>(await inspect()).stopped).toEqual([sid]);
- await activity('working');await clearComposer(composer);await matches('Stop response','conversation.stop','x');
+ await activity('working');await clearComposer(composer);await matches('Cancel response','conversation.stop','x');
  await primary.focus();await page.keyboard.press('Space');await expect.poll(async()=>(await inspect()).stopped).toEqual([sid,sid]);await matches('Start voice call','call.start','audio-lines');
- await activity('idle',[{id:'worker',status:'running',title:'Background worker'}]);await matches('Stop response','conversation.stop','x');await activity('stopping');await expect(primary).toBeDisabled();await activity('idle');await matches('Start voice call','call.start','audio-lines');
+ await activity('idle',[{id:'worker',status:'running',title:'Background worker'}]);await matches('Cancel response','conversation.stop','x');await activity('stopping');await expect(primary).toBeDisabled();await activity('idle');await matches('Start voice call','call.start','audio-lines');
  await page.evaluate(()=>window.denyMicrophone=true);await primary.click();await expect(page.getByText(/Microphone access was declined/)).toBeVisible();await matches('Start voice call','call.start','audio-lines');await expect(primary).toBeEnabled();await page.evaluate(()=>window.denyMicrophone=false);
  await page.getByRole('button',{name:'Dismiss error',exact:true}).click();
  await action('view.update',{patch:{navPinned:false,navExpanded:false}});
  for(const width of [1280,390,320]){
   await page.setViewportSize({width,height:900});await clearComposer(composer);await activity('idle');await matches('Start voice call','call.start','audio-lines');const box=await primary.boundingBox();await page.screenshot({path:output+`/voice-${width}.png`});
   await composer.fill('Ready to send');await matches('Send message','conversation.send','arrow-up');assert.deepEqual(await primary.boundingBox(),box);await page.screenshot({path:output+`/send-${width}.png`});
-  await clearComposer(composer);await activity('working');await matches('Stop response','conversation.stop','x');assert.deepEqual(await primary.boundingBox(),box);await expect(primary).toBeInViewport();assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await page.screenshot({path:output+`/cancel-${width}.png`});
+  await clearComposer(composer);await activity('working');await matches('Cancel response','conversation.stop','x');assert.deepEqual(await primary.boundingBox(),box);await expect(primary).toBeInViewport();assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await page.screenshot({path:output+`/cancel-${width}.png`});
  }
  assert.deepEqual(errors,[]);assert.equal(calls.filter(row=>row.action==='conversation.send').length,1);
  discovery=(await inspect()).discovery;

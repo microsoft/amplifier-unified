@@ -89,12 +89,17 @@ try{
   assert.deepEqual(inputActions,['conversation.retry'],'Status events and reload must never resend');
   return saved;
  };
- const status=original.locator('.a-input-status'),duration=status.locator('.a-input-duration');
+ // The client shows a status line in a message only for a failed turn; pending
+ // delivery has its own indicator. Received, working and finished turns keep
+ // their exact host evidence in the browser projection and show no status line,
+ // no timer and no delivery notice in the message.
+ const quiet=async()=>{
+  await expect(original.locator('.a-input-status,.a-input-duration,.a-message-delivery')).toHaveCount(0);
+  assert.doesNotMatch(await original.innerText(),/Received|Working|Turn finished|Status unknown|Delivery is still uncertain/);
+ };
  const noEvidence={version:1,inputId:'original-fixture-input',phase:'unknown',basis:'no_evidence'};
  const received=async()=>{
-  await expect(status).toHaveAttribute('data-input-phase','received');
-  await expect(status.locator('summary > [aria-live="polite"][aria-atomic="true"]')).toHaveText('Received');
-  await expect(duration).toHaveCount(0);
+  await quiet();
   assert.deepEqual((await retained()).inputStatus,noEvidence);
  };
  await received();
@@ -122,10 +127,8 @@ try{
  const working={version:1,inputId:'original-fixture-input',generationId:started.generation_id,
   phase:'working',basis:'generation_started',startedAt:started.observedAt,updatedAt:started.observedAt};
  const workingObserved=async()=>{
-  await expect(status).toHaveAttribute('data-input-phase','working');
-  await expect(status.locator('summary > [aria-live="polite"][aria-atomic="true"]')).toHaveText('Working');
-  await expect(duration).toBeVisible();await expect(duration).toHaveText(/ · \d+:\d{2}/);
   await expect.poll(async()=>(await savedInput())?.inputStatus).toEqual(working);
+  await quiet();
   const epoch=await page.evaluate(()=>window.amplifier.getState().sessions.find(s=>s.id===window.amplifier.getState().selectedSessionId).interruptionRevision);
   assert.equal(started.interruptionRevision,epoch);
   await retained();
@@ -139,20 +142,15 @@ try{
  assert.equal(finished.interruptionRevision,started.interruptionRevision);
  assert.deepEqual(finished.input_ids,['original-fixture-input']);assert.deepEqual(finished.active_job_ids,[]);
  assert.ok(finished.observedAt>=started.observedAt);
- const seconds=Math.floor(finished.observedAt-started.observedAt);
- const elapsed=`${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`;
  const done={...working,phase:'done',basis:'generation_finished',updatedAt:finished.observedAt,endedAt:finished.observedAt};
  const finishedObserved=async()=>{
-  await expect(status).toHaveAttribute('data-input-phase','done');
-  await expect(status.locator('summary > [aria-live="polite"][aria-atomic="true"]')).toHaveText('Turn finished');
-  await expect(duration).toHaveText(` · ${elapsed}`);
-  await expect(duration).toHaveAttribute('aria-label',`Observed elapsed time ${elapsed}`);
   await expect.poll(async()=>(await savedInput())?.inputStatus).toEqual(done);
+  await quiet();
   await retained();
  };
  await finishedObserved();
  await page.reload();await showFixtureConversation(page);
- await finishedObserved(); // A terminal duration remains fixed, not a newly running timer.
+ await finishedObserved(); // The terminal start and end remain the host's exact values after reload.
  assert.deepEqual((await inspect()).statusEvents.map(row=>row.step),['ambient','unrelated','started','finished']);
  await screenshot('message-delivery-input-status-finished-mobile');
  // Hold exactly the first send POST. The second rendered Send captures A and
@@ -240,6 +238,6 @@ try{
   await page.unrouteAll({behavior:'wait'});
  }
  assert.deepEqual(errors,[]);
- console.log('Delivery recovery and actual-server input status passed: exact passive receipt, cancel/confirmation negatives, one confirmed retry, Received without timer despite ambient/unrelated work, exact observed Working/start across active reload, fixed Turn finished duration across reload, original input/attachment/draft, no resend and mobile bounds.');
+ console.log('Delivery recovery and actual-server input status passed: exact passive receipt, cancel/confirmation negatives, one confirmed retry, no status line or timer in the message while received, working or finished, received evidence unchanged by ambient/unrelated work, exact observed working start across active reload, fixed finished start and end across reload, original input/attachment/draft, no resend and mobile bounds.');
 }catch(error){originalError=error;throw error}
 finally{await finishFixture({label:'Message delivery fixture',close:[['Browser',()=>browser?.close()]],stop,originalError})}

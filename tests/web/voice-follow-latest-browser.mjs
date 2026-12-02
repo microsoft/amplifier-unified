@@ -207,7 +207,8 @@ try {
  assert.deepEqual(exactReading(await readingPosition()),exactReading(otherReading),'The other conversation reading anchor remains after Work settles');
  assert.equal(await top(),otherReading.scrollTop,'Call updates must not scroll a different conversation');
  await action('session.select',{id:call});await workReady();await checkReading(heldReading,'Returning to the call preserves its original paused reading goal');
- await page.getByRole('button',{name:'Jump to latest messages'}).click();await bottom();await append(call,2);await bottom();
+ // "End & follow" is the control that returns to the end; in a call it resumes following speech.
+ await page.getByRole('button',{name:'End & follow',exact:true}).click();await bottom();await append(call,2);await bottom();
  await page.setViewportSize({width:390,height:844});await append(call,2);await bottom();
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
  await page.screenshot({path:'/tmp/unified-voice-follow-latest-mobile.png'});

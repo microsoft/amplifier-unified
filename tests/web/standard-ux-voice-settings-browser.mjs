@@ -48,7 +48,10 @@ for(const variant of variants){
   await probe('select-preview',['voice.setup'],async()=>{
    await act('Open speaking voice choices',page.getByRole('button',{name:'Choose a voice',exact:true}));
    await evidence.action('Filter voice choices',()=>page.getByRole('searchbox',{name:'Find a voice',exact:true}).fill('Cedar'));
-   await act('Choose Cedar explicitly',page.getByRole('radio',{name:/^Cedar /}));
+   // The option's name is the voice name alone; its description is the accessible description.
+   const cedar=page.getByRole('radio',{name:'Cedar',exact:true});
+   await expect(cedar).toHaveAccessibleDescription(/\S/);
+   await act('Choose Cedar explicitly',cedar);
    await expect.poll(async()=>(await state()).settings.voiceName).toBe('cedar');
    await expect(page.locator('.a-voice-current')).toContainText('Cedar');
    evidence.assertion('Selecting a voice does not create sample',(await inspect()).samples,[]);
