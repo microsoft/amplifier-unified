@@ -274,8 +274,19 @@ async def qualify_successor(manager, target):
         if packaged is not None:
             revision = await release_revision(app_updates.github_read, tag)
             current = current_delivery(manager.home)
-            delivery = await release_delivery(identity['version'], revision, packaged.manifest['target'],
-                composed=isinstance(current, dict) and current.get('kind') == 'composed')
+            if isinstance(current, dict) and current.get('kind') == 'composed':
+                from . import release_channels
+                from .consumer_updates import validate_delivery
+                platform = packaged.manifest['target']
+                url = (f"{app_updates.SOURCE}/releases/download/{tag}/"
+                       f"amplifier-release-{identity['version']}-{platform}.json")
+                raw = await asyncio.to_thread(release_channels.read_public, url)
+                delivery = validate_delivery(release_channels.delivery({
+                    'recipe': release_channels.decode(raw)}), version=identity['version'], target=platform)
+                if delivery['recipe']['revision'] != revision:
+                    return None
+            else:
+                delivery = await release_delivery(identity['version'], revision, packaged.manifest['target'])
             if delivery != current:
                 return None
         else:
