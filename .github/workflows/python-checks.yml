@@ -17,6 +17,7 @@ on:
           - managed-removal-recovery
           - fresh-cleanup-native
           - prepared-runtime-native
+          - consumer-online-native
           - shared-work-continuity
           - manager-exception-boundary
           - remote-test-origins
@@ -54,7 +55,7 @@ permissions:
   contents: read
 jobs:
   python:
-    if: ${{ !inputs.core_wheels && inputs.suite != 'remote-test-origins' && inputs.suite != 'cold-control-restore' && inputs.suite != 'goal-peer-publisher-0410' && inputs.suite != 'updater-omitted-ref' && inputs.suite != 'updater-public-selected-source' && inputs.suite != 'updater-synthetic-acquisition' && inputs.suite != 'updater-expanded-lock' && inputs.suite != 'fresh-cleanup-native' && inputs.suite != 'prepared-runtime-native' }}
+    if: ${{ !inputs.core_wheels && inputs.suite != 'remote-test-origins' && inputs.suite != 'cold-control-restore' && inputs.suite != 'goal-peer-publisher-0410' && inputs.suite != 'updater-omitted-ref' && inputs.suite != 'updater-public-selected-source' && inputs.suite != 'updater-synthetic-acquisition' && inputs.suite != 'updater-expanded-lock' && inputs.suite != 'fresh-cleanup-native' && inputs.suite != 'prepared-runtime-native' && inputs.suite != 'consumer-online-native' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     # One runner cannot finish the full suite inside its limit. Six jobs share
@@ -1069,6 +1070,67 @@ jobs:
         with:
           name: fresh-cleanup-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: output/fresh-cleanup-native/
+          if-no-files-found: error
+          retention-days: 14
+
+  consumer-online-native:
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.core_wheels && inputs.suite == 'consumer-online-native' }}
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - name: Record the exact Mac source before preparation
+        run: |
+          python - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          assert sys.platform == 'darwin', 'This selection requires native macOS'
+          output = Path('output/consumer-online-native')
+          output.mkdir(parents=True)
+          git = lambda *args: subprocess.check_output(['git', *args], text=True).strip()
+          (output / 'selection.json').write_text(json.dumps({
+              'suite': 'consumer-online-native', 'fullSuite': False,
+              'revision': git('rev-parse', 'HEAD'), 'tree': git('rev-parse', 'HEAD^{tree}'),
+              'platform': sys.platform, 'runId': os.environ['GITHUB_RUN_ID'],
+              'runAttempt': os.environ['GITHUB_RUN_ATTEMPT']}, indent=2) + '\n')
+          PY
+      - name: Prepare the ordinary locked test dependencies
+        run: uv sync --locked --group dev --group artifacts
+      - name: Check only the two real temporary-alias composition cases
+        run: |
+          uv run --no-sync python -m pytest -q -ra \
+            --junitxml=output/consumer-online-native/junit.xml \
+            'tests/test_consumer_online.py::test_online_setup_composes_under_an_aliased_system_temp[recommended]' \
+            'tests/test_consumer_online.py::test_online_setup_composes_under_an_aliased_system_temp[preview]'
+      - name: Require both native cases without skips
+        run: |
+          python - <<'PY'
+          import json, xml.etree.ElementTree as ET
+          from pathlib import Path
+          output = Path('output/consumer-online-native')
+          rows = list(ET.parse(output / 'junit.xml').getroot().iter('testcase'))
+          expected = ['test_online_setup_composes_under_an_aliased_system_temp[' + channel + ']'
+                      for channel in ('recommended', 'preview')]
+          assert sorted(row.get('name', '') for row in rows) == sorted(expected)
+          assert not any(row.find(kind) is not None for row in rows for kind in ('failure', 'error', 'skipped'))
+          result = json.loads((output / 'selection.json').read_text())
+          result.update(passed=True, cases=expected, skips=0,
+              scope='Native composition and alias guards; not installer, browser, trust or model acceptance')
+          (output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+          PY
+      - name: Retain native results and failed prerequisites
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: consumer-online-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: output/consumer-online-native/
           if-no-files-found: error
           retention-days: 14
 

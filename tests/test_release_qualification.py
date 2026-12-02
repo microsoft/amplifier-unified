@@ -972,12 +972,12 @@ def test_manual_python_selection_is_fixed_and_preserves_full_and_core_modes():
     workflow = yaml.load((ROOT / '.github/workflows/python-checks.yml').read_text(), Loader=yaml.BaseLoader)
     selection = workflow['on']['workflow_dispatch']['inputs']['suite']
     assert selection['type'] == 'choice' and selection['default'] == 'full'
-    assert selection['options'] == ['full', 'inline-chat-card', 'queued-configuration', 'security-redaction', 'patch-placement-recovery', 'patch-placement-native', 'managed-removal-recovery', 'fresh-cleanup-native', 'prepared-runtime-native', 'shared-work-continuity', 'manager-exception-boundary', 'remote-test-origins', 'shared-work-native', 'cold-control-restore', 'goal-peer-publisher-0410', 'updater-omitted-ref', 'updater-public-selected-source', 'updater-synthetic-acquisition', 'updater-expanded-lock', 'native-child-fixtures', 'question-answer-resume', 'question-answer-installed', 'live-first-send', 'live-first-accepted-graph', 'model-request-recovery', 'uncounted-rebuild-journal']
+    assert selection['options'] == ['full', 'inline-chat-card', 'queued-configuration', 'security-redaction', 'patch-placement-recovery', 'patch-placement-native', 'managed-removal-recovery', 'fresh-cleanup-native', 'prepared-runtime-native', 'consumer-online-native', 'shared-work-continuity', 'manager-exception-boundary', 'remote-test-origins', 'shared-work-native', 'cold-control-restore', 'goal-peer-publisher-0410', 'updater-omitted-ref', 'updater-public-selected-source', 'updater-synthetic-acquisition', 'updater-expanded-lock', 'native-child-fixtures', 'question-answer-resume', 'question-answer-installed', 'live-first-send', 'live-first-accepted-graph', 'model-request-recovery', 'uncounted-rebuild-journal']
     assert workflow['on']['workflow_call']['inputs'] == {'revision': {'type': 'string', 'required': 'true'}}
     assert workflow['on']['workflow_call']['secrets'] == {'LOOP_LIVE_CI_READ_KEY': {'required': 'true'}}
     assert workflow['permissions'] == {'contents': 'read'}
     jobs = workflow['jobs']
-    assert jobs['python']['if'] == "${{ !inputs.core_wheels && inputs.suite != 'remote-test-origins' && inputs.suite != 'cold-control-restore' && inputs.suite != 'goal-peer-publisher-0410' && inputs.suite != 'updater-omitted-ref' && inputs.suite != 'updater-public-selected-source' && inputs.suite != 'updater-synthetic-acquisition' && inputs.suite != 'updater-expanded-lock' && inputs.suite != 'fresh-cleanup-native' && inputs.suite != 'prepared-runtime-native' }}"
+    assert jobs['python']['if'] == "${{ !inputs.core_wheels && inputs.suite != 'remote-test-origins' && inputs.suite != 'cold-control-restore' && inputs.suite != 'goal-peer-publisher-0410' && inputs.suite != 'updater-omitted-ref' && inputs.suite != 'updater-public-selected-source' && inputs.suite != 'updater-synthetic-acquisition' && inputs.suite != 'updater-expanded-lock' && inputs.suite != 'fresh-cleanup-native' && inputs.suite != 'prepared-runtime-native' && inputs.suite != 'consumer-online-native' }}"
     assert jobs['python']['env']['CHECK_SUITE'] == "${{ inputs.suite || 'full' }}"
     assert jobs['core-wheels']['if'] == "${{ inputs.core_wheels && (!inputs.suite || inputs.suite == 'full') }}"
     remote = jobs['remote-test-origins']
@@ -1053,6 +1053,59 @@ def test_manual_python_selection_is_fixed_and_preserves_full_and_core_modes():
     assert 'native ordinary tool completion stale-config stop native-unknown native-stop' in live['run']
     assert "('failure', 'error', 'skipped')" in live['run'] and "row['cleanupConfirmed']" in live['run']
     assert "direct['vcs_info']['commit_id']" in live['run']
+
+
+def test_consumer_online_native_is_a_fixed_mac_selection_with_normal_test_isolation():
+    import shlex
+    workflow = yaml.load((ROOT / '.github/workflows/python-checks.yml').read_text(), Loader=yaml.BaseLoader)
+    job = workflow['jobs']['consumer-online-native']
+    assert job['if'] == "${{ github.event_name == 'workflow_dispatch' && !inputs.core_wheels && inputs.suite == 'consumer-online-native' }}"
+    assert job['runs-on'] == 'macos-15' and job['timeout-minutes'] == '15'
+    steps = job['steps']
+    assert steps[0]['with'] == {'ref': '${{ github.sha }}', 'persist-credentials': 'false'}
+    assert next(s for s in steps if s.get('uses', '').startswith('actions/setup-python@'))['with']['python-version'] == '3.13'
+    assert any(s.get('run') == 'uv sync --locked --group dev --group artifacts' for s in steps)
+    commands = '\n'.join(s.get('run', '') for s in steps)
+    assert '--noconftest' not in commands and 'secrets.' not in str(job)
+    check = next(s for s in steps if s.get('name') == 'Check only the two real temporary-alias composition cases')
+    arguments = shlex.split(check['run'].replace('\\\n', ''))
+    assert arguments[:8] == ['uv', 'run', '--no-sync', 'python', '-m', 'pytest', '-q', '-ra']
+    assert arguments[8:] == ['--junitxml=output/consumer-online-native/junit.xml',
+        'tests/test_consumer_online.py::test_online_setup_composes_under_an_aliased_system_temp[recommended]',
+        'tests/test_consumer_online.py::test_online_setup_composes_under_an_aliased_system_temp[preview]']
+    assert steps[-1]['if'] == 'always()' and steps[-1]['uses'].startswith('actions/upload-artifact@')
+
+
+@pytest.mark.parametrize('change', ['none', 'missing', 'duplicate', 'skipped', 'failure', 'error'])
+def test_consumer_online_native_result_requires_both_passing_cases(tmp_path, monkeypatch, change):
+    import xml.etree.ElementTree as ET
+    workflow = yaml.load((ROOT / '.github/workflows/python-checks.yml').read_text(), Loader=yaml.BaseLoader)
+    step = next(s for s in workflow['jobs']['consumer-online-native']['steps']
+                if s.get('name') == 'Require both native cases without skips')
+    script = step['run'].split("python - <<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+    output = tmp_path / 'output/consumer-online-native'
+    output.mkdir(parents=True)
+    (output / 'selection.json').write_text(json.dumps({'revision': 'a' * 40, 'platform': 'darwin'}))
+    suite = ET.Element('testsuite')
+    for channel in ('recommended', 'preview'):
+        ET.SubElement(suite, 'testcase', name='test_online_setup_composes_under_an_aliased_system_temp[' + channel + ']')
+    if change == 'missing':
+        suite.remove(suite[-1])
+    elif change == 'duplicate':
+        suite[-1].set('name', suite[0].get('name'))
+    elif change != 'none':
+        ET.SubElement(suite[0], change)
+    (output / 'junit.xml').write_bytes(ET.tostring(suite))
+    monkeypatch.chdir(tmp_path)
+    if change != 'none':
+        with pytest.raises(AssertionError):
+            exec(compile(script, 'native-result', 'exec'), {})
+        assert not (output / 'result.json').exists()
+    else:
+        exec(compile(script, 'native-result', 'exec'), {})
+        result = json.loads((output / 'result.json').read_text())
+        assert result['passed'] is True and result['skips'] == 0 and len(result['cases']) == 2
+        assert result['revision'] == 'a' * 40 and result['platform'] == 'darwin'
 
 
 def test_goal_peer_publisher_is_exclusive_fixed_manual_and_preserves_failure_evidence():
@@ -1211,7 +1264,7 @@ def test_cold_control_restore_is_exclusive_manual_locked_and_bounded():
     assert workflow['permissions'] == {'contents': 'read'}
     jobs = workflow['jobs']
     assert set(jobs) == {'python', 'core-wheels', 'remote-test-origins', 'incompatible-selection',
-                         'cold-control-restore', 'goal-peer-publisher-0410', 'fresh-cleanup-native', 'prepared-runtime-native',
+                         'cold-control-restore', 'goal-peer-publisher-0410', 'fresh-cleanup-native', 'prepared-runtime-native', 'consumer-online-native',
                          'updater-omitted-ref', 'updater-public-selected-source',
                          'updater-synthetic-acquisition', 'updater-expanded-lock'}
     job = jobs['cold-control-restore']
