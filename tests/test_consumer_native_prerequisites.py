@@ -243,3 +243,28 @@ def test_binding_probe_refuses_local_execution_without_creating_resources(tmp_pa
     with pytest.raises(ValueError, match="hosted Windows ARM"):
         binding_probe.probe(tmp_path / "output", tmp_path / "work")
     assert list(tmp_path.iterdir()) == []
+
+
+def test_binding_probe_uses_exact_original_transitive_records_without_the_parent_build(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    blocks = []
+    for name, version, dependencies in [("bindgen", "0.70.1", ["helper 1.0.0"]),
+                                         ("clang-sys", "1.8.1", ["helper 2.0.0"]),
+                                         ("helper", "1.0.0", []), ("helper", "2.0.0", []),
+                                         ("primp", "0.15.0", ["bindgen", "clang-sys"])]:
+        blocks.append(f'[[package]]\nname = "{name}"\nversion = "{version}"\nchecksum = "original-{name}-{version}"\n'
+                      + 'dependencies = ' + json.dumps(dependencies) + '\n\n')
+    lock = 'version = 3\n\n' + ''.join(blocks)
+    (source / "Cargo.lock").write_text(lock)
+    result = binding_probe.probe_project(source, tmp_path / "probe")
+    assert (source / "Cargo.lock").read_text() == lock
+    assert {(row["name"], row["version"]) for row in result["packages"]} == {
+        ("bindgen", "0.70.1"), ("clang-sys", "1.8.1"), ("helper", "1.0.0"), ("helper", "2.0.0")}
+    subset = (tmp_path / "probe/Cargo.lock").read_text()
+    assert all(block in subset for block in blocks[:4]) and blocks[4] not in subset
+    assert 'features = ["runtime"]' in (tmp_path / "probe/Cargo.toml").read_text()
+    assert 'default-features = false' in (tmp_path / "probe/Cargo.toml").read_text()
+    (source / "Cargo.lock").write_text(lock.replace('"helper 1.0.0"', '"helper"'))
+    with pytest.raises(ValueError, match="Ambiguous original dependency"):
+        binding_probe.probe_project(source, tmp_path / "ambiguous")

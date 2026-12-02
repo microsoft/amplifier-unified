@@ -26,9 +26,9 @@ LOCKED = {
     "bindgen": ("0.70.1", "f49d8fed880d473ea71efb9bf597651e77201bdd4893efe54c9e5d65ae04ce6f"),
     "clang-sys": ("1.8.1", "0b023947811758c97c59bf9d1c188fd619ad4718dcaa767947df1cadb14f39f4"),
 }
-# Exact reduced header in rust-lang/rust-bindgen#3275. Build only the two locked
-# libraries from primp's unchanged manifest/lock, then link this diagnostic with
-# rustc. No primp, BoringSSL, OpenSSL or application materialization is performed.
+# Exact reduced header in rust-lang/rust-bindgen#3275. The diagnostic's dependency
+# lock is a byte-identical subset of primp's original lock, with only this local
+# root added. No primp, BoringSSL, OpenSSL or application build is performed.
 PROBE = r'''
 fn main() {
     let output = std::env::args().nth(1).expect("bindings output required");
@@ -85,6 +85,45 @@ def library_identity(path):
             "machine": hex(machine), "nativeArm64": machine == 0xAA64}
 
 
+def probe_project(source, destination):
+    """Use original package records, without selecting a Cargo build dependency as a root."""
+    original = (source / "Cargo.lock").read_text()
+    prefix, *blocks = original.split("[[package]]\n")
+    packages = {}
+    for block in blocks:
+        row, = tomllib.loads("[[package]]\n" + block)["package"]
+        identity = row["name"], row["version"]
+        if identity in packages:
+            raise ValueError("Ambiguous original locked package")
+        packages[identity] = row, block
+    pending = [(name, selection[0]) for name, selection in LOCKED.items()]
+    selected = {}
+    while pending:
+        identity = pending.pop()
+        if identity in selected:
+            continue
+        row, block = packages[identity]
+        selected[identity] = block
+        for dependency in row.get("dependencies", []):
+            parts = dependency.split()
+            matches = [key for key in packages if key[0] == parts[0] and (len(parts) == 1 or key[1] == parts[1])]
+            if len(matches) != 1:
+                raise ValueError("Ambiguous original dependency: " + dependency)
+            pending.extend(matches)
+    destination.mkdir()
+    # boring-sys2 enables bindgen's runtime feature with defaults disabled.
+    manifest = ('[package]\nname = "consumer-arm-bindgen-probe"\nversion = "0.0.0"\nedition = "2021"\n'
+                '[dependencies]\nbindgen = { version = "=0.70.1", default-features = false, features = ["runtime"] }\n'
+                'clang-sys = { version = "=1.8.1", features = ["runtime"] }\n')
+    (destination / "Cargo.toml").write_text(manifest)
+    root = '[[package]]\nname = "consumer-arm-bindgen-probe"\nversion = "0.0.0"\ndependencies = ["bindgen", "clang-sys"]\n\n'
+    (destination / "Cargo.lock").write_text(prefix + ''.join("[[package]]\n" + selected[key] for key in sorted(selected)) + root)
+    (destination / "src").mkdir()
+    (destination / "src/main.rs").write_text(PROBE, encoding="utf-8")
+    return {"packages": [{"name": key[0], "version": key[1], "checksum": packages[key][0]["checksum"]}
+                         for key in sorted(selected)], "lockSha256": digest(destination / "Cargo.lock")}
+
+
 def run(command, *, env, cwd, log, timeout):
     with log.open("xb") as stream:
         result = subprocess.run([str(value) for value in command], env=env, cwd=cwd,
@@ -115,37 +154,27 @@ def probe(output, work):
         result["rust"] = subprocess.check_output(["rustc", "-vV"], env=env, text=True, timeout=30)
         if "host: aarch64-pc-windows-msvc" not in result["rust"]:
             raise ValueError("The diagnostic Rust host is not native ARM64")
+        candidates = [("default", None),
+                      ("standalone", Path(env.get("ProgramFiles", "C:/Program Files")) / "LLVM/bin/libclang.dll"),
+                      ("visual-studio", Path(env["VSINSTALLDIR"]) / "VC/Tools/Llvm/ARM64/bin/libclang.dll")]
+        result["installedLibraries"] = [library_identity(path) for _, path in candidates if path is not None and path.is_file()]
         source = work / "source"
         with urllib.request.urlopen(SOURCE, timeout=60) as response:
             raw = response.read(8 * 1024 * 1024)
         result["sourceArchiveSha256"] = SOURCE_SHA256
         result["originalSources"] = source_files(raw, source)
+        project = work / "probe"
+        result["probeDependencies"] = probe_project(source, project)
+        shutil.copyfile(project / "Cargo.lock", output / "diagnostic-subset.lock")
         build = work / "target"
-        run(["cargo", "build", "--locked", "--manifest-path", source / "Cargo.toml",
-             "--target", "aarch64-pc-windows-msvc", "--target-dir", build,
-             "-p", "bindgen@0.70.1", "-p", "clang-sys@1.8.1"],
+        run(["cargo", "build", "--locked", "--manifest-path", project / "Cargo.toml",
+             "--target", "aarch64-pc-windows-msvc", "--target-dir", build],
             env=env, cwd=work, log=output / "locked-library-build.log", timeout=480)
         if result["originalSources"] != {name: digest(source / name) for name in result["originalSources"]}:
             raise ValueError("The diagnostic changed original primp source or lock")
-        dependencies = build / "aarch64-pc-windows-msvc/debug/deps"
-        libraries = {}
-        for name in ("bindgen", "clang_sys"):
-            files = list(dependencies.glob("lib" + name + "-*.rlib"))
-            if len(files) != 1:
-                raise ValueError("Expected one locked binding library: " + name)
-            libraries[name] = files[0]
-        rust = work / "probe.rs"
-        rust.write_text(PROBE, encoding="utf-8")
-        executable = work / "bindgen-probe.exe"
-        run(["rustc", "--edition=2021", "--target=aarch64-pc-windows-msvc", rust,
-             "-L", "dependency=" + str(dependencies),
-             "--extern", "bindgen=" + str(libraries["bindgen"]),
-             "--extern", "clang_sys=" + str(libraries["clang_sys"]),
-             "-C", "linker=" + env["CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER"], "-o", executable],
-            env=env, cwd=work, log=output / "probe-compile.log", timeout=120)
-        candidates = [("default", None),
-                      ("standalone", Path(env.get("ProgramFiles", "C:/Program Files")) / "LLVM/bin/libclang.dll"),
-                      ("visual-studio", Path(env["VSINSTALLDIR"]) / "VC/Tools/Llvm/ARM64/bin/libclang.dll")]
+        if digest(project / "Cargo.lock") != result["probeDependencies"]["lockSha256"]:
+            raise ValueError("The diagnostic changed its original dependency subset")
+        executable = build / "aarch64-pc-windows-msvc/debug/consumer-arm-bindgen-probe.exe"
         for name, library in candidates:
             row = {"selection": name}
             result["probes"].append(row)
