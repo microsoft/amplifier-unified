@@ -37,6 +37,11 @@ class ExecutionRuntime(Runtime):
     def record(self, session, state, epoch):
         identity = session.get('runtimeSessionId') or session['id']
         old = saved.read(self.app.data_dir, identity)
+        if old and saved.between_turns(old.get('envelope')):
+            saved.save(self.app.data_dir, identity, {**old, 'state': state,
+                'revision': old['revision'] + 1,
+                'resumeAfterHandoff': False if state == 'claimed' else old['resumeAfterHandoff']}, lambda: None)
+            return
         frame = {'id': 'original-native-frame'}
         saved.save(self.app.data_dir, identity, {
             'version': 1, 'sessionId': identity, 'state': state, 'epoch': epoch,
@@ -50,9 +55,11 @@ class ExecutionRuntime(Runtime):
 
     async def event(self, kind, epoch):
         session = self.app._session()
+        record = saved.read(self.app.data_dir, session.get('runtimeSessionId') or session['id'])
         await self.app.on_runtime_event('runtime.suspension', {
             'sessionId': session['id'], 'event': kind, 'epoch': epoch,
-            'generation_id': 'generation', 'interruptionRevision': session.get('interruptionRevision', 0),
+            'generation_id': saved.generation_id(record),
+            'interruptionRevision': session.get('interruptionRevision', 0),
             'runtimeOwnerId': self.workers[session['id']]['runtimeOwnerId']})
 
     async def control(self, sid, operation, arguments, *, guard):
@@ -74,8 +81,13 @@ class ExecutionRuntime(Runtime):
                 await self.event('session.suspended', epoch)
         elif self.confirm:
             self.record(session, 'claimed', epoch)
-            await self.event('session.resuming', epoch)
-            await self.event('session.execution_resumed', epoch)
+            between = saved.between_turns(saved.read(self.app.data_dir,
+                session.get('runtimeSessionId') or session['id']).get('envelope'))
+            # Between turns the native owner claims before restoring its jobs;
+            # the loop's informational resuming event follows that confirmation.
+            for event in (('session.execution_resumed', 'session.resuming') if between else
+                          ('session.resuming', 'session.execution_resumed')):
+                await self.event(event, epoch)
         if self.after_control:
             await self.after_control(operation)
         if self.lose_ack:
@@ -91,6 +103,9 @@ class ExecutionRuntime(Runtime):
         self.started.append(session['id'])
         self.snapshots.append(copy.deepcopy(session))
         self.workers[session['id']] = {'runtimeOwnerId': 'restored-owner'}
+        record = saved.read(self.app.data_dir, session.get('runtimeSessionId') or session['id'])
+        if record and saved.between_turns(record.get('envelope')):
+            await self.event('session.suspended', record['epoch'])
         guard()
 
 
@@ -120,6 +135,197 @@ async def resume(app, epoch, identity='resume', **options):
     args = {'sessionId': app._session()['id'], 'epoch': epoch, 'interruptionRevision': 0}
     args.update(options.pop('args', {}))
     return await app.dispatch('conversation.resume', args, command_id=identity, include_state=False, **options)
+
+
+async def between_pause(active, *, settled_parent=False):
+    """A completed parent with its original delegated job paused for maintenance."""
+    app, runtime, session = active
+    sid, epoch = session['id'], 'original-maintenance-epoch'
+    await app.on_runtime_event('runtime.generation', {
+        'sessionId': sid, 'rootSessionId': sid, 'runtimeOwnerId': 'owner',
+        'event': 'generation.finished', 'generation_id': 'generation',
+        'input_ids': ['original'], 'disposition': 'manager_turn_finished',
+        'active_job_ids': ['original-job'], 'observedAt': time.time()})
+    if settled_parent:
+        await app.on_runtime_event('runtime.status', {
+            'sessionId': sid, 'runtimeOwnerId': 'owner', 'event': 'session.idle', 'status': 'idle'})
+    assert session['collaborationGeneration']['terminal'] is True
+    child = {'sessionId': 'original-child', 'workspace': session['workspace'],
+             'delegation': {'parent_session_id': sid, 'child_session_id': 'original-child',
+                            'tool_call_id': 'original-call'}}
+    record = {'version': 1, 'sessionId': sid, 'epoch': epoch, 'revision': 4,
+        'state': 'paused', 'interruptionRevision': 0, 'resumeAfterHandoff': True,
+        'runtime': {'kind': 'fixture', 'source': 'exact-original-runtime'}, 'children': [child],
+        'envelope': {'version': 1, 'engine': 'loop-live', 'session_id': sid, 'epoch': epoch,
+                     'generation': None, 'turn': None,
+                     'boundary': {'history': 'a' * 64, 'configuration': 'b' * 64},
+                     'jobs': [{'job_id': 'original-job', 'call_id': 'original-call'}]}}
+    saved.save(app.data_dir, sid, record, lambda: None)
+    await runtime.event('session.pause_requested', epoch)
+    await runtime.event('session.suspended', epoch)
+    app.state.setdefault('updates', {})['drain'] = {
+        'phase': 'released', 'attemptId': 'original-update', 'result': 'installed',
+        'workers': {sid: {'epoch': epoch, 'resumeRequested': True,
+                          'resumeResult': {'state': 'unconfirmed'}}}}
+    session.update(configurationPending=True, nextMessageRevision=9,
+                   pendingModelSelection={'instance': 'future', 'model': 'future-model'})
+    return record
+
+
+@pytest.mark.parametrize('cold', [False, True])
+@pytest.mark.parametrize('settled_parent', [False, True])
+async def test_resume_retained_between_turn_work_without_reopening_parent(active, monkeypatch, cold, settled_parent):
+    app, runtime, session = active
+    record = await between_pause(active, settled_parent=settled_parent)
+    preserved = copy.deepcopy({key: session[key] for key in
+        ('execution', 'messages', 'collaborationGeneration', 'pendingModelSelection',
+         'configurationPending', 'nextMessageRevision')})
+    drain = copy.deepcopy(app.state['updates']['drain'])
+    monkeypatch.setattr(app, '_admit_session', lambda *a: pytest.fail('No new input admission'))
+    if cold:
+        runtime.workers.clear()
+    receipt = await resume(app, record['epoch'])
+    assert receipt['result']['completed'] and receipt['result']['state'] == 'working'
+    assert receipt['result']['generationId'] is None
+    assert receipt['result']['boundaryKind'] == 'between-turns'
+    assert {key: session[key] for key in preserved} == preserved
+    assert app.state['updates']['drain'] == drain
+    assert session['status'] == 'working'
+    claimed = saved.read(app.data_dir, session['id'])
+    assert claimed == {**record, 'state': 'claimed', 'revision': record['revision'] + 1,
+                       'resumeAfterHandoff': False}
+    duplicate = await resume(app, record['epoch'])
+    assert duplicate['duplicate'] and duplicate['result'] == receipt['result']
+    assert len(runtime.controls) == 1 and not runtime.sent
+    assert runtime.started == ([session['id']] if cold else [])
+
+
+@pytest.mark.parametrize('change', ['empty', 'epoch', 'claimed', 'cancelled', 'completed', 'stop',
+    'active-parent', 'owner', 'no-release', 'manual', 'unreadable'])
+async def test_between_turn_resume_requires_original_planned_pause(active, monkeypatch, change):
+    app, runtime, session = active
+    record = await between_pause(active)
+    epoch = record['epoch']
+    if change == 'empty':
+        record['children'], record['envelope']['jobs'] = [], []
+    elif change == 'epoch':
+        epoch = 'other-epoch'
+    elif change in {'claimed', 'cancelled', 'completed'}:
+        record['state'] = change
+    elif change == 'stop':
+        session['interruptionRevision'] += 1
+    elif change == 'active-parent':
+        ensure_turn(session, 'new-parent', 'New input')
+    elif change == 'owner':
+        runtime.workers[session['id']]['runtimeOwnerId'] = 'other-owner'
+    elif change == 'no-release':
+        runtime.workers.clear()
+        status = runtime.execution_status(session)
+        monkeypatch.setattr(runtime, 'execution_status', lambda session: {**status, 'released': False})
+    elif change == 'manual':
+        record['resumeAfterHandoff'] = False
+    else:
+        monkeypatch.setattr(runtime, 'execution_status', lambda session: (_ for _ in ()).throw(ValueError('unreadable')))
+    saved.save(app.data_dir, session['id'], record, lambda: None)
+    with pytest.raises(AppError):
+        await resume(app, epoch)
+    assert not runtime.controls and not runtime.started and not runtime.sent
+    assert app.db.execute('SELECT 1 FROM commands WHERE id=?', ('resume',)).fetchone() is None
+
+
+@pytest.mark.parametrize('change', ['runtime-binding', 'history', 'child', 'revision', 'plan',
+    'stop', 'worker', 'placement', 'parent'])
+async def test_between_turn_resume_rechecks_native_boundary_at_dispatch(active, monkeypatch, change):
+    app, runtime, session = active
+    record = await between_pause(active)
+
+    async def alter():
+        if change == 'runtime-binding':
+            record['runtime']['source'] = 'another-runtime'
+        elif change == 'history':
+            record['envelope']['boundary']['history'] = 'c' * 64
+        elif change == 'child':
+            record['children'][0]['workspace'] += '-different'
+        elif change == 'revision':
+            record['revision'] += 1
+        elif change == 'plan':
+            record['resumeAfterHandoff'] = False
+        elif change == 'stop':
+            session['interruptionRevision'] += 1
+        elif change == 'worker':
+            runtime.workers[session['id']] = {'runtimeOwnerId': 'another-owner'}
+        elif change == 'placement':
+            monkeypatch.setattr(app.portability, 'write_context', lambda sid: 'another-placement')
+        else:
+            ensure_turn(session, 'replacement', 'Different turn')
+        saved.save(app.data_dir, session['id'], record, lambda: None)
+
+    runtime.before_control = alter
+    result = await resume(app, record['epoch'])
+    assert result['result']['state'] == 'superseded'
+    assert not runtime.controls and not runtime.started and not runtime.sent
+    duplicate = await resume(app, record['epoch'])
+    assert duplicate['duplicate'] and not runtime.controls
+
+
+@pytest.mark.parametrize('lost_ack', [False, True])
+async def test_between_turn_resume_observes_claim_not_ack_and_never_replays(active, lost_ack):
+    app, runtime, session = active
+    record = await between_pause(active)
+    parent = copy.deepcopy(session['execution'])
+    runtime.confirm, runtime.lose_ack = False, lost_ack
+    receipt = await resume(app, record['epoch'])
+    assert receipt['result']['completed'] is False and session['status'] == 'paused'
+    observed = await resume(app, record['epoch'])
+    assert observed['duplicate'] and observed['result']['completed'] is False
+    assert len(runtime.controls) == 1
+    runtime.record(session, 'claimed', record['epoch'])
+    await runtime.event('session.resuming', record['epoch'])
+    await runtime.event('session.execution_resumed', record['epoch'])
+    proved = await resume(app, record['epoch'])
+    assert proved['duplicate'] and proved['result']['completed']
+    assert len(runtime.controls) == 1 and not runtime.sent
+    assert session['execution'] == parent
+
+
+async def test_between_turn_lost_resume_survives_host_restart_without_replay(active, tmp_path):
+    app, runtime, session = active
+    record = await between_pause(active)
+    runtime.confirm, runtime.lose_ack = False, True
+    assert not (await resume(app, record['epoch']))['result']['completed']
+    await app.close()
+    transport = ExecutionRuntime(tmp_path / 'app')
+    restored = transport.app = AppService(tmp_path / 'app', transport, workspace=tmp_path)
+    try:
+        receipt = await resume(restored, record['epoch'])
+        assert receipt['duplicate'] and not receipt['result']['completed']
+        assert saved.read(app.data_dir, session['id']) == record
+        assert not transport.controls and not transport.started and not transport.sent
+    finally:
+        await restored.close()
+
+
+@pytest.mark.parametrize('change', ['revision', 'history', 'runtime'])
+async def test_between_turn_resume_does_not_bless_changed_claim(active, change):
+    app, runtime, session = active
+    record = await between_pause(active)
+
+    async def alter(operation):
+        current = saved.read(app.data_dir, session['id'])
+        if change == 'revision':
+            current['revision'] += 1
+        elif change == 'history':
+            current['envelope']['boundary']['history'] = 'c' * 64
+        else:
+            current['runtime']['source'] = 'replacement-runtime'
+        saved.save(app.data_dir, session['id'], current, lambda: None)
+
+    runtime.after_control = alter
+    receipt = await resume(app, record['epoch'])
+    assert not receipt['result']['completed']
+    duplicate = await resume(app, record['epoch'])
+    assert duplicate['duplicate'] and not duplicate['result']['completed']
+    assert len(runtime.controls) == 1 and not runtime.sent
 
 
 async def test_pause_resume_keeps_original_turn_and_settings_without_global_cas(active, monkeypatch):
@@ -557,5 +763,98 @@ async def test_public_actions_use_actual_native_process_and_resume_original_turn
         await until(lambda: session['collaborationGeneration'].get('terminal'))
         await runtime.stop(sid)
         assert json.loads((tmp_path / 'effects.json').read_text()) == [{}]
+    finally:
+        await app.close()
+
+
+async def test_public_resume_remounts_actual_between_turn_child_once(tmp_path, monkeypatch):
+    """Use the maintenance pause, then recover through the existing public action."""
+    import os
+    import sys
+    from pathlib import Path
+    import test_execution_suspension as native
+
+    monkeypatch.setenv('PYTHONPATH', str(Path(native.__file__).resolve().parents[1])
+                      + os.pathsep + os.environ.get('PYTHONPATH', ''))
+    generation = 'a' * 32
+    directory = tmp_path / 'updates/releases' / generation
+    directory.mkdir(parents=True)
+    for name in ('runtime.toml', 'runtime.lock', 'runtime-installed.json', 'validated.json'):
+        (directory / name).write_text('{}')
+    (directory / 'runtime-project.json').write_text(json.dumps({'project': 'q-' + generation}))
+    binding = saved.runtime_binding(tmp_path, generation, generation)
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+
+    def manager():
+        runtime = RuntimeManager(command=[sys.executable, '-B', '-u', native.__file__, '--worker',
+                                          str(tmp_path), '--between-turns'], startup_timeout=5)
+        runtime.home = tmp_path
+        return runtime
+
+    async def until(predicate):
+        async with asyncio.timeout(5):
+            while not predicate():
+                await asyncio.sleep(.01)
+
+    runtime = manager()
+    app = AppService(tmp_path, runtime, workspace=workspace)
+    try:
+        await app.dispatch('session.create', {})
+        session = app._session()
+        sid = session['id']
+        session['runtimeSessionId'] = 'original-native-session'
+        await runtime.start(session, app.on_runtime_event)
+        row = runtime.workers[sid]
+        row['execution_runtime'] = binding
+        ensure_turn(session, 'original-input', 'Original task')
+        await runtime._request(sid, 'send', text='parent original request', input_id='original-input')
+        await runtime.control(sid, 'fixture.request')
+        await runtime.control(sid, 'fixture.reply', {'calls': [{
+            'id': 'original-child-call', 'name': 'delegate', 'arguments': {'agent': 'worker',
+            'instruction': 'child original request', 'context_depth': 'none', 'async': True}}]})
+        await runtime.control(sid, 'fixture.request')
+        await runtime.control(sid, 'fixture.child.request')
+        await runtime.control(sid, 'fixture.reply', {'text': 'parent completed'})
+        await until(lambda: session['collaborationGeneration'].get('terminal'))
+        await runtime.control(sid, 'execution.pause', {'epoch': 'children', 'resumeAfterHandoff': True})
+        await runtime.control(sid, 'fixture.child.reply')
+        await until(lambda: session['status'] == 'paused')
+        parent = copy.deepcopy(session['execution']['turns'][0])
+        assert session['collaborationGeneration']['terminal'] is True
+        app.state['updates']['drain'] = {'phase': 'released', 'attemptId': 'original-update',
+            'workers': {sid: {'epoch': 'children', 'resumeRequested': True,
+                              'resumeResult': {'state': 'unconfirmed'}}}}
+        drain = copy.deepcopy(app.state['updates']['drain'])
+        first_pid = row['process'].pid
+        await app.close()
+        assert row['process'].returncode == 0
+        record = saved.read(tmp_path, 'original-native-session')
+        assert saved.between_turns(record['envelope']) and record['resumeAfterHandoff']
+        child_id = record['children'][0]['sessionId']
+        runtime = manager()
+        app = AppService(tmp_path, runtime, workspace=workspace)
+        session = app._session(sid)
+        args = {'sessionId': sid, 'epoch': 'children', 'interruptionRevision': 0}
+        resumed = await app.dispatch('conversation.resume', args, command_id='resume-child', include_state=False)
+        assert resumed['accepted'] and resumed['result']['state'] != 'superseded', resumed
+        request = await runtime.control(sid, 'fixture.child.request')
+        assert request['messages'].count('child original request') == 1
+        await until(lambda: session['status'] == 'working')
+        observed = await app.dispatch('conversation.resume', args, command_id='resume-child', include_state=False)
+        assert observed['duplicate'] and observed['result']['completed'], observed
+        assert session['executionSuspension']['state'] == 'working'
+        assert session['execution']['turns'] == [parent]
+        assert app.state['updates']['drain'] == drain
+        assert saved.read(tmp_path, child_id)['state'] == 'claimed'
+        assert runtime.workers[sid]['process'].pid != first_pid
+        await runtime.control(sid, 'fixture.child.reply', {'text': 'child completed'})
+        request = await runtime.control(sid, 'fixture.request')
+        assert request['messages'].count('parent original request') == 1
+        await runtime.control(sid, 'fixture.reply', {'text': 'report completed'})
+        await until(lambda: saved.read(tmp_path, 'original-native-session')['state'] == 'completed')
+        await runtime.stop(sid)
+        assert json.loads((tmp_path / 'effects.json').read_text()) == [{}]
+        assert saved.read(tmp_path, child_id)['state'] == 'completed'
     finally:
         await app.close()

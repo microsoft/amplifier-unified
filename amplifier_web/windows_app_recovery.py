@@ -240,7 +240,7 @@ async def confirm(manager, health):
     """Prove an old serving host after rollback, never credit the failed update."""
     import asyncio
     from . import app_component_graph as components, app_updates, application_generations as generations
-    from . import windows_service, windows_task_runtime
+    from . import consumer_updates, windows_service, windows_task_runtime
     from .auth import data_identity
     from .update_readiness import _observed_artifact
     # The owner question starts a PowerShell process that asks the Task
@@ -268,8 +268,12 @@ async def confirm(manager, health):
     if (not run or run["pid"] != os.getpid() or run["phase"] != "listening"
             or run["run"] == value["restart"]["run"]["run"]):
         return False
-    graph = await components.read_graph(app_updates.process, sys.executable,
-        **({"artifact": value["artifact"]} if value["artifact"] is not None else {}))
+    packaged = await asyncio.to_thread(consumer_updates.running_runtime, manager.home)
+    if packaged is not None:
+        graph = await consumer_updates.read_graph(app_updates.process, packaged)
+    else:
+        graph = await components.read_graph(app_updates.process, sys.executable,
+            **({"artifact": value["artifact"]} if value["artifact"] is not None else {}))
     if graph != value["graph"] or app_updates.installed_extras() != value["extras"]:
         return False
     proof = {"app": next(row for row in graph if row["name"] == "amplifier-unified"),

@@ -118,6 +118,13 @@ def suspension_event(session, payload, *, current_owner=None):
             or session.get('status') in {'stopped', 'stopping'}):
         return False
     prior = session.get('executionSuspension') or {}
+    if (stage == 'resuming' and prior.get('state') == 'working'
+            and prior.get('epoch') == epoch and prior.get('runtimeOwnerId') == owner
+            and prior.get('interruptionRevision') == payload.get('interruptionRevision', 0)
+            and prior.get('generationId') == payload.get('generation_id')):
+        # Between turns the native claim is confirmed before jobs are restored.
+        # Its later progress event cannot undo that same confirmed continuation.
+        return False
     if 'generation_id' in payload and payload['generation_id'] is None:
         # This instance is holding delegated work/queued input between turns.
         # The parent remains completed: no synthetic turn or execution node.

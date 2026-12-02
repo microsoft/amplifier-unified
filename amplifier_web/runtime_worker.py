@@ -1238,12 +1238,7 @@ class Worker:
             with startup_timing.phase('worker.ownership.register'):
                 await self.ownership.register()
             self.capture_manager_failures()
-            token = self.bind_activation()
-            try:
-                self.execution = asyncio.create_task(self.session.execute(""))
-            finally:
-                self.activation_gate.reset(token)
-            self.execution.add_done_callback(self.executed)
+            await self.start_execution()
             report["tools"] = list(self.session.coordinator.get("tools"))
             # Keep absolute module sources and full mount plans on disk. The UI
             # gets a compact capability report, not credentials or config blobs.
@@ -1549,6 +1544,28 @@ class Worker:
             # Unsupported immutable plugins keep their original execution.
             # Absence of this optional observation is not a diagnosed cause.
             return
+
+    async def start_execution(self):
+        """Do not admit host commands before native setup and pause restoration."""
+        token = self.bind_activation()
+        try:
+            self.execution = asyncio.create_task(self.session.execute(""))
+        finally:
+            self.activation_gate.reset(token)
+        ready = asyncio.create_task(self.runtime.wait_for(
+            lambda event: event['type'] == 'session.ready', timeout=None))
+        try:
+            await asyncio.wait((ready, self.execution), return_when=asyncio.FIRST_COMPLETED)
+            if self.execution.done():
+                self.execution.result()
+                raise RuntimeError('The native execution ended before worker readiness')
+            await ready
+        finally:
+            ready.cancel()
+            await asyncio.gather(ready, return_exceptions=True)
+        # Startup owns failures before readiness. Once ready, ordinary execution
+        # failure reporting and shutdown belong to the existing callback.
+        self.execution.add_done_callback(self.executed)
 
     def executed(self, task):
         if self.ownership.yielding:

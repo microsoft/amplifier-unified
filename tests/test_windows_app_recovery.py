@@ -536,6 +536,54 @@ def rolled_back_host(transaction, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", [None, "wheel-hash", "source-revision"])
+async def test_packaged_rollback_confirms_only_its_qualified_wheels(transaction, monkeypatch, tmp_path, change):
+    from amplifier_web import app_component_graph as components, app_updates, consumer_updates
+    from amplifier_web.consumer_runtime import load_runtime
+    from test_windows_packaged_host import payload, rows
+    legacy_reader = components.read_graph
+    host = rolled_back_host(transaction, monkeypatch)
+    monkeypatch.setattr(components, "read_graph", legacy_reader)
+    monkeypatch.setattr(service, "update_owner", lambda home: transaction.spec)
+    folder = tmp_path / "packaged"
+    delivery = payload(folder, "1.0.0", "1" * 40)
+    packaged = load_runtime(folder, expected_sha256=delivery["manifestSha256"])
+    metadata = rows(packaged)
+    if change == "wheel-hash":
+        metadata[0]["direct"]["archive_info"]["hashes"]["sha256"] = "0" * 64
+    elif change == "source-revision":
+        metadata[0]["stamp"]["revision"] = "0" * 40
+    monkeypatch.setattr(consumer_updates, "running_runtime", lambda home: packaged)
+    probes = []
+    async def process(*args, **kwargs):
+        probes.append((args, kwargs))
+        return json.dumps(metadata)
+    monkeypatch.setattr(app_updates, "process", process)
+    before = copy.deepcopy(host.state)
+    receipt = copy.deepcopy(transaction.state["receipt"])
+    if change is not None:
+        with pytest.raises(ValueError):
+            await recovery.confirm(host.manager, host.health)
+        assert host.state == before and not host.saved and not host.events
+        assert not host.manager.wakeup.is_set()
+    else:
+        assert await recovery.confirm(host.manager, host.health) is True
+        assert host.state["pendingRestart"] is None and host.state["phase"] == "error"
+        assert host.state["settingsPreserved"] and host.manager.wakeup.is_set()
+        assert "applicationResult" not in host.state
+        result = host.state["applicationRecovery"]
+        assert result["phase"] == "restart-rollback"
+        assert result["failedTarget"] == transaction.restart["target"]
+        assert result["qualification"]["app"] == transaction.old["graph"][0]
+        assert len(host.saved) == 1
+        assert [event[0] for event in host.events] == [("replacement-recovery", "succeeded")]
+    assert transaction.state["receipt"] == receipt
+    assert len(probes) == 1
+    assert probes[0][0] == (str(packaged.python), "-B", "-I", "-c", components.GRAPH_PROBE)
+    assert probes[0][1]["env"]["AMPLIFIER_CONSUMER_BUNDLE_SHA256"] == packaged.sha256
+
+
+@pytest.mark.asyncio
 async def test_the_loop_runs_while_the_owner_question_of_a_rollback_confirmation_runs(transaction, monkeypatch):
     import asyncio
     host = rolled_back_host(transaction, monkeypatch)
