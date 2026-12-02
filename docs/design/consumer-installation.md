@@ -84,6 +84,14 @@ lease boundary still exclude writers before replacement. Changed holds, active
 work and pending or unknown workspace handoffs refuse the old preparation;
 installation never clears a hold or retries its configuration operation.
 
+A saved pause is also dormant after normal service shutdown and exit of the
+worker processes. Cold Setup uses its existing service, generation-lease and
+native-writer boundaries; it does not require an in-memory runtime to reinterpret
+the paused turn or its delegates. Replacement preserves their continuation and
+held configuration byte for byte. A running or unconfirmed service, live worker
+lease or conflicting native writer still refuses replacement. Setup never
+resumes the work itself.
+
 A script service can be installed before its first worker creates the registered
 session-ownership folder. POSIX Setup retains that absence instead of creating a
 placeholder. Discovery binds the exact generated service path, missing suffix and

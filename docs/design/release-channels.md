@@ -66,6 +66,10 @@ preservation, service registration and authenticated readiness retain their
 existing owners. Package scripts do not guess a person's account or run their
 host as administrator.
 
+The selected installation backend owns phase deadlines and recovery. The neutral
+bootstrap waits for that owner's result; it adds no overall deadline that can
+terminate the owner while a maintenance or finish child is still running.
+
 ## Certificate trust
 
 Mac setup uses machine-wide trust for the exact installation's local HTTPS CA,
