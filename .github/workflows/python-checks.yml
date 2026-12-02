@@ -18,6 +18,7 @@ on:
           - fresh-cleanup-native
           - prepared-runtime-native
           - consumer-online-native
+          - consumer-native-toolchain
           - shared-work-continuity
           - manager-exception-boundary
           - remote-test-origins
@@ -55,7 +56,7 @@ permissions:
   contents: read
 jobs:
   python:
-    if: ${{ !inputs.core_wheels && inputs.suite != 'remote-test-origins' && inputs.suite != 'cold-control-restore' && inputs.suite != 'goal-peer-publisher-0410' && inputs.suite != 'updater-omitted-ref' && inputs.suite != 'updater-public-selected-source' && inputs.suite != 'updater-synthetic-acquisition' && inputs.suite != 'updater-expanded-lock' && inputs.suite != 'fresh-cleanup-native' && inputs.suite != 'prepared-runtime-native' && inputs.suite != 'consumer-online-native' }}
+    if: ${{ !inputs.core_wheels && inputs.suite != 'remote-test-origins' && inputs.suite != 'cold-control-restore' && inputs.suite != 'goal-peer-publisher-0410' && inputs.suite != 'updater-omitted-ref' && inputs.suite != 'updater-public-selected-source' && inputs.suite != 'updater-synthetic-acquisition' && inputs.suite != 'updater-expanded-lock' && inputs.suite != 'fresh-cleanup-native' && inputs.suite != 'prepared-runtime-native' && inputs.suite != 'consumer-online-native' && inputs.suite != 'consumer-native-toolchain' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     # One runner cannot finish the full suite inside its limit. Six jobs share
@@ -1131,6 +1132,35 @@ jobs:
         with:
           name: consumer-online-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: output/consumer-online-native/
+          if-no-files-found: error
+          retention-days: 14
+
+  consumer-native-toolchain:
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.core_wheels && inputs.suite == 'consumer-native-toolchain' }}
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+          architecture: arm64
+      - name: Identify installed libclang and reproduce the exact locked binding behavior
+        shell: pwsh
+        run: |
+          python -I -S -B tests/fixtures/consumer_arm_bindgen_probe.py --output "$env:GITHUB_WORKSPACE/output/consumer-native-toolchain" --work "$env:RUNNER_TEMP/consumer-native-toolchain"
+          if ($LASTEXITCODE -ne 0) { throw 'Native toolchain diagnosis failed; inspect the original result.' }
+      - name: Retain finite toolchain evidence including original failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: consumer-native-toolchain-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: output/consumer-native-toolchain/
           if-no-files-found: error
           retention-days: 14
 

@@ -1,10 +1,13 @@
 import importlib.util
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
+import tarfile
 
 import pytest
 
@@ -185,3 +188,58 @@ def test_wrong_architecture_or_missing_compiler_fails_before_materialization(tmp
     with pytest.raises(ValueError, match=match):
         native.developer_environment(tmp_path, base)
     assert len(calls) == 2
+
+
+probe_spec = importlib.util.spec_from_file_location("arm_bindgen_probe", Path(__file__).parent / "fixtures/consumer_arm_bindgen_probe.py")
+binding_probe = importlib.util.module_from_spec(probe_spec)
+probe_spec.loader.exec_module(binding_probe)
+
+
+def test_bindgen_probe_preserves_original_source_and_rejects_other_locked_dependencies(tmp_path, monkeypatch):
+    def source(version="0.70.1"):
+        lock = '\n'.join(f'[[package]]\nname = "{name}"\nversion = "{version if name == "bindgen" else selected[0]}"\nchecksum = "{selected[1]}"'
+                         for name, selected in binding_probe.LOCKED.items())
+        files = {"Cargo.toml": b"[package]\nname='primp'\nversion='0.15.0'\n", "Cargo.lock": lock.encode(), "src/lib.rs": b"// unchanged original"}
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w:gz") as archive:
+            for name, raw in files.items():
+                member = tarfile.TarInfo("primp-0.15.0/" + name)
+                member.size = len(raw)
+                archive.addfile(member, io.BytesIO(raw))
+        raw = output.getvalue()
+        monkeypatch.setattr(binding_probe, "SOURCE_SHA256", hashlib.sha256(raw).hexdigest())
+        return raw, files
+
+    raw, files = source()
+    selected = binding_probe.source_files(raw, tmp_path / "original")
+    assert selected == {name: hashlib.sha256(value).hexdigest() for name, value in files.items()}
+    assert {name: (tmp_path / "original" / name).read_bytes() for name in files} == files
+    with pytest.raises(ValueError, match="digest differs"):
+        binding_probe.source_files(raw + b"changed", tmp_path / "changed")
+    raw, _ = source("0.72.1")
+    with pytest.raises(ValueError, match="original primp lock"):
+        binding_probe.source_files(raw, tmp_path / "different-lock")
+
+
+@pytest.mark.parametrize("machine, native_arm", [(0xAA64, True), (0x8664, False), (0x14c, False)])
+def test_binding_diagnostic_records_native_library_architecture(tmp_path, machine, native_arm):
+    raw = bytearray(128)
+    raw[:2] = b"MZ"
+    struct.pack_into("<I", raw, 0x3c, 64)
+    raw[64:68] = b"PE\0\0"
+    struct.pack_into("<H", raw, 68, machine)
+    path = tmp_path / "libclang.dll"
+    path.write_bytes(raw)
+    identity = binding_probe.library_identity(path)
+    assert identity["nativeArm64"] is native_arm
+    assert identity["sha256"] == hashlib.sha256(raw).hexdigest()
+    path.write_bytes(b"not a library")
+    with pytest.raises(ValueError, match="PE library"):
+        binding_probe.library_identity(path)
+
+
+def test_binding_probe_refuses_local_execution_without_creating_resources(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_ACTIONS", "false")
+    with pytest.raises(ValueError, match="hosted Windows ARM"):
+        binding_probe.probe(tmp_path / "output", tmp_path / "work")
+    assert list(tmp_path.iterdir()) == []
