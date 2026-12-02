@@ -21,10 +21,22 @@ try{
  await page.goto(url);await page.waitForSelector('#amp-one');await showFixtureConversation(page);
  const draft=page.getByRole('textbox',{name:'Message Amplifier'});await draft.fill('Preserve this draft');
  const original=page.locator('.a-message').filter({hasText:'Saved message 20:'});
+ // The chat opens on its recent page. Reach this older source through the
+ // same bounded paging control as a reader, without preloading all history.
+ const loadOriginal=async()=>{
+  for(let pages=0;pages<2&&await original.count()===0;pages++){
+   const count=await page.locator('.a-message').count();
+   await page.getByRole('button',{name:'Load earlier conversation',exact:true}).click();
+   await expect.poll(()=>page.locator('.a-message').count()).toBeGreaterThan(count);
+  }
+  await expect(original).toHaveCount(1);
+ };
+ await loadOriginal();
  await original.getByRole('button',{name:'Reply to message',exact:true}).click();
  await page.getByLabel('Quoted reply',{exact:true}).waitFor();assert.ok((await readComposerDraft(draft)).includes('Preserve this draft'));
  await page.reload();await page.getByLabel('Quoted reply',{exact:true}).waitFor();assert.ok((await readComposerDraft(draft)).includes('Preserve this draft'));
  await page.getByRole('button',{name:'Remove quote',exact:true}).click();await page.getByLabel('Quoted reply',{exact:true}).waitFor({state:'hidden'});assert.equal((await readComposerDraft(draft)).trim(),'Preserve this draft');
+ await loadOriginal();
  await original.getByRole('button',{name:'Reply to message',exact:true}).click();
  await page.getByRole('button',{name:'Send message',exact:true}).click();
  await page.waitForFunction(()=>{const s=window.amplifier.getState(),c=s.sessions.find(x=>x.id===s.selectedSessionId);return c?.status==='idle'&&c.messages.some(m=>m.text.includes('Preserve this draft')&&m.replyTo?.version===2)});
@@ -40,6 +52,10 @@ try{
  // Reload discards locally expanded history. The quote opens its original by loading older presentation pages.
  await page.reload();await page.locator('.a-reply-quote').waitFor();await sent.locator('.a-quoted-source').click();
  await page.waitForFunction(()=>document.activeElement?.dataset?.messageId&&document.activeElement.textContent.includes('Saved message 20:'));
+ // Source navigation opens a bounded history window. Return normally before
+ // interacting with the newer reply; it is not part of that older window.
+ await page.getByRole('button',{name:'Return to latest',exact:true}).click();
+ await expect(sent).toBeVisible();
  // Quote an assistant message at phone width and verify touch picker and draft removal.
  await page.setViewportSize({width:390,height:844});
  await sent.getByRole('button',{name:'React to message',exact:true}).click();
@@ -202,7 +218,7 @@ try{
  const stopResponse=page.waitForResponse(response=>response.request().method()==='POST'&&
   new URL(response.url()).pathname==='/api/actions'&&response.request().postDataJSON()?.action==='conversation.stop'&&
   response.request().postDataJSON()?.args?.sessionId===before.sessionId&&response.request().headers()['x-amplifier-client']===stopState.client.id);
- await page.getByRole('button',{name:'Stop response',exact:true}).click();
+ await page.getByRole('button',{name:'Cancel response',exact:true}).click();
  const stopReceipt=await (await stopResponse).json();assert.equal(stopReceipt.accepted,true);
  assert.ok(stopReceipt.stateRevision>stopHeldReceipt.stateRevision);
  await expect.poll(async()=>(await state()).revision).toBeGreaterThanOrEqual(stopReceipt.stateRevision);
