@@ -136,16 +136,17 @@ def reference_snapshot(home, workspaces, *, process_text=None, on_text=None, inc
         # Bodies are consumed one at a time, not retained in the snapshot.
         # Bound each read; the existing subprocess deadline bounds the complete
         # pass. An aggregate byte cap makes unrelated saved work block updates.
-        if path.stat().st_size > REFERENCE_FILE_BYTES:
+        size = path.stat().st_size
+        if size > REFERENCE_FILE_BYTES:
             raise ValueError('Runtime reference file exceeds its inspection limit')
         if include_execution and path.name == 'control-state.json':
             from .execution_suspension import stable_bytes
             raw = stable_bytes(path)
         else:
             with path.open('rb') as stream:
-                raw = stream.read(REFERENCE_FILE_BYTES + 1)
-        if len(raw) > REFERENCE_FILE_BYTES:
-            raise ValueError('Runtime reference file exceeds its inspection limit')
+                raw = stream.read(size + 1)
+        if len(raw) != size:
+            raise ValueError('Runtime references changed during inspection')
         text = raw.decode('utf-8')
         del raw
         if pattern:

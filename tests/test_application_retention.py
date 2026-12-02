@@ -414,6 +414,7 @@ async def test_many_copies_scan_each_saved_configuration_once_per_batch(app_mana
 
 
 def test_application_reference_scan_bounds_each_body_not_saved_work_total(app_manager, monkeypatch):
+    from contextlib import contextmanager
     import tracemalloc
     from amplifier_web import runtime_environment_retention as environments
     manager, _, _ = app_manager
@@ -421,10 +422,17 @@ def test_application_reference_scan_bounds_each_body_not_saved_work_total(app_ma
     limit = 128 * 1024
     monkeypatch.setattr(environments, 'REFERENCE_FILE_BYTES', limit)
     original, reads = Path.open, []
+    @contextmanager
     def opened(path, mode='r', *args, **kwargs):
-        if path.name == 'configuration.json' and mode == 'rb':
-            reads.append((str(path), path.stat().st_size))
-        return original(path, mode, *args, **kwargs)
+        with original(path, mode, *args, **kwargs) as stream:
+            if path.name == 'configuration.json' and mode == 'rb':
+                def read(size):
+                    raw = stream.read(size)
+                    reads.append((str(path), len(raw), size))
+                    return raw
+                yield SimpleNamespace(read=read)
+            else:
+                yield stream
     monkeypatch.setattr(Path, 'open', opened)
     measurements = []
     for count in (2, 32):
@@ -443,10 +451,11 @@ def test_application_reference_scan_bounds_each_body_not_saved_work_total(app_ma
             tracemalloc.stop()
         assert snapshot['protected'] == [target]
         assert environments.references_unchanged(snapshot)
-        assert len(reads) == len({path for path, _ in reads}) == count
-        assert sum(size for _, size in reads) > limit
-        assert max(size for _, size in reads) < limit
-        measurements.append({'files': count, 'readBytes': sum(size for _, size in reads), 'peakBytes': peak})
+        assert len(reads) == len({path for path, _, _ in reads}) == count
+        assert sum(size for _, size, _ in reads) > limit
+        assert max(size for _, size, _ in reads) < limit
+        assert all(requested == size + 1 for _, size, requested in reads)
+        measurements.append({'files': count, 'readBytes': sum(size for _, size, _ in reads), 'peakBytes': peak})
     # Growing the saved corpus must grow only witness metadata, not retained
     # bodies or repeated parsing per target. Both passes inspect every source.
     assert measurements[1]['peakBytes'] < measurements[0]['peakBytes'] + 512 * 1024
@@ -479,7 +488,7 @@ def test_application_reference_scan_bounds_a_file_growing_after_stat(app_manager
                 stream.write(b'x' * 2048)
         return original(path, mode, *args, **kwargs)
     monkeypatch.setattr(Path, 'open', opened)
-    with pytest.raises(ValueError, match='reference file exceeds'):
+    with pytest.raises(ValueError, match='changed during inspection'):
         applications.references(manager.home, [], [str(manager.home / 'old-bootstrap')])
 
 
