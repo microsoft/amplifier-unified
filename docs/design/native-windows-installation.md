@@ -59,8 +59,15 @@ signed-in account, recording its actual elevation. It requires the exact current
 SID/session and absent installation, data and application tasks before admission.
 It reuses the same retained Inno, native-model, trust and continuity checks, with
 the current account's private-file boundary for the temporary API connection.
+Its run-scoped private folder is below normal `LOCALAPPDATA\Temp`, outside
+the installation and data folders. Preparation exercises native private
+creation/read/removal before the secret-bearing step; the runner's separate
+work volume is not a substitute for that current-user boundary. Neither token
+default-owner changes nor existing folder permission repair are used.
 Cleanup uses the product's uninstall only for that admitted fresh installation;
 it never signs out, deletes or changes the runner account/profile or RDP policy.
+The temporary private files and empty directory are removed through their exact
+validated handles; an unknown entry or changed folder refuses cleanup.
 This mode does not establish standard-user, wizard or rendered-browser acceptance.
 
 Online ARM runtime/recipe publication uses `consumer_composition`,

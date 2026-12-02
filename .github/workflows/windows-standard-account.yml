@@ -226,7 +226,7 @@ jobs:
           CURRENT_ACCOUNT: ${{ inputs.current_account }}
         run: |
           if ($env:ACCOUNT_ONLY -eq 'true' -and $env:CURRENT_ACCOUNT -eq 'true') { throw 'Choose only one account mode.' }
-          python -I -B tests/fixtures/consumer_inno_native.py prepare --target "$env:TARGET" --version "$env:EXPECTED_VERSION" --revision "$env:EXPECTED_REVISION" --original "$env:RUNNER_TEMP/inno-original"
+          python -I -B tests/fixtures/consumer_inno_native.py prepare --target "$env:TARGET" --version "$env:EXPECTED_VERSION" --revision "$env:EXPECTED_REVISION" --original "$env:RUNNER_TEMP/inno-original" ${{ inputs.current_account && '--current-account' || '' }}
           if ($LASTEXITCODE -ne 0) { throw 'The selected online installer preparation failed.' }
       - name: Actual fresh install, real chat, repair and same-chat response
         if: ${{ !inputs.account_only }}

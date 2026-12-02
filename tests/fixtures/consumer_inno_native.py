@@ -118,12 +118,22 @@ def prepare(args):
     (stage / "prepared.json").write_text(json.dumps(prepared), encoding="utf-8")
     account.save("prepared.json", prepared)
     account.save("inno-compiled.json", compiled)
-    return True
+    return prepare_current(prepared) if getattr(args, "current_account", False) else True
+
+
+def current_folder():
+    """Normal user storage, independent of the hosted runner's work volume."""
+    run, attempt = (os.environ.get(name, "") for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
+    account.need(all(re.fullmatch(r"[1-9][0-9]*", value) for value in (run, attempt)),
+                 "Use one exact hosted run and attempt")
+    base = account.installation_folder().parent
+    account.need(base.is_absolute(), "Use the normal absolute current-user local folder")
+    return base / "Temp" / ("amplifier-inno-" + run + "-" + attempt)
 
 
 def current_private(stage, *, create=False):
     files = load("inno_private_files", Path(stage) / "amplifier_web/windows_files.py")
-    root = Path(stage) / "current-account"
+    root = current_folder()
     return files.directory(root, owned_root=root, create=create)
 
 
@@ -140,8 +150,8 @@ def current_tasks(sid):
     return ["AmplifierUnified-" + sid, "AmplifierUnifiedLauncher-" + sid]
 
 
-def current_fresh(prepared):
-    """Admit a fresh current-account trial before any installer or key file."""
+def current_empty(prepared):
+    """Fresh-state guard, also repeated immediately before installer admission."""
     token, root = current_token(), account.installation_folder()
     account.need((Path(prepared["stage"]), Path(prepared["exchange"])) == account.folders()
                  and root.is_absolute(), "Use this run's prepared folders and normal installation root")
@@ -155,13 +165,37 @@ def current_fresh(prepared):
     account.need(not any(account.task("state", name)["exists"] for name in current_tasks(token["sid"])),
                  "The hosted account already has an Amplifier task")
     account.need(account.saved("ownership.json") is None, "Never mix current and created account custody")
+    return token, root
+
+
+def current_fresh(prepared):
+    """Exercise native private custody during preparation, before the key step."""
+    token, root = current_empty(prepared)
     stage = Path(prepared["stage"])
-    account.need(not os.path.lexists(stage / "current-account"), "Never replay current-account admission")
+    account.need(not os.path.lexists(current_folder()), "Never replay current-account admission")
     identity = {"schemaVersion": 1, "token": token, "root": str(root), "fresh": True,
+                "privateRoot": str(current_folder()),
                 "selection": {key: prepared[key] for key in ("target", "version", "revision")}}
     with current_private(stage, create=True) as private:
         private.publish_private("identity.json", json.dumps(identity).encode())
+        probe = b'current-account-private-admission\n'
+        private.publish_private("probe.json", probe)
+        account.need(private.read_private("probe.json", limit=64 * 1024) == probe,
+                     "The native private-file admission probe changed")
+        private.remove_private("probe.json", hashlib.sha256(probe).hexdigest())
     return identity
+
+
+def prepare_current(prepared):
+    report = {"ok": False, "scope": "native private custody only; no API credential or installer"}
+    try:
+        report["privateRoot"] = str(current_folder())
+        report["identity"] = current_fresh(prepared)
+        report.update(ok=True, privateFileRoundTrip=True)
+    except BaseException as error:
+        report.update(failure(error))
+    account.save("inno-admission.json", report)
+    return report["ok"]
 
 
 def current_identity(stage, prepared):
@@ -171,13 +205,14 @@ def current_identity(stage, prepared):
         identity = json.loads(private.read_private("identity.json", limit=64 * 1024))
     account.need(identity == {"schemaVersion": 1, "token": current_token(),
                  "root": str(account.installation_folder()), "fresh": True,
+                 "privateRoot": str(current_folder()),
                  "selection": {key: prepared[key] for key in ("target", "version", "revision")}},
                  "The admitted hosted account, session or selection changed")
     return identity
 
 
 def remove_current_secret(stage):
-    if not os.path.lexists(Path(stage) / "current-account"):
+    if not os.path.lexists(current_folder()):
         return
     with current_private(stage) as private:
         try:
@@ -215,7 +250,8 @@ def run_current():
               "browserScope": "normal browser-open acknowledgment; rendered UI not asserted",
               "modelScope": "real OpenAI API, one fresh and one retained-chat nonce"}
     try:
-        report["identity"] = current_fresh(prepared)
+        report["identity"] = current_identity(stage, prepared)
+        current_empty(prepared)
         report["platform"] = {"build": sys.getwindowsversion().build,
                               "productType": sys.getwindowsversion().product_type}
         with current_private(stage) as private:
@@ -240,7 +276,7 @@ def run_current():
                 remove_current_secret(stage)
         except BaseException as error:
             report.update(ok=False, credentialCleanup=failure(error))
-        report["privateCredentialRemoved"] = not os.path.lexists(stage / "current-account/connection.json")
+        report["privateCredentialRemoved"] = not os.path.lexists(current_folder() / "connection.json")
         report["ok"] = report["ok"] and report["privateCredentialRemoved"]
         account.save("inno-result.json", report)
     return report["ok"]
@@ -527,18 +563,48 @@ def current_uninstall(stage, prepared, steps):
             "runnerAccountRetained": True, "runnerSessionRetained": True}
 
 
+def remove_current_state(stage, prepared):
+    """Delete only our exact private files and their empty directory handle."""
+    current_identity(stage, prepared)
+    files = load("inno_private_cleanup", Path(stage) / "amplifier_web/windows_files.py")
+    root = current_folder()
+    with current_private(stage) as private:
+        expected = private._pins[-1][2]
+        for name in ("probe.json", "identity.json"):
+            try:
+                raw = private.read_private(name, limit=64 * 1024)
+            except FileNotFoundError:
+                continue
+            if name == "probe.json":
+                account.need(raw == b'current-account-private-admission\n', "The private probe changed")
+            private.remove_private(name, hashlib.sha256(raw).hexdigest())
+    api = files._API()
+    handle = api.open(root, directory=True, cleanup=True, exclusive=True)
+    try:
+        api.validate_acl(handle, private=True)
+        account.need(files._identity(api.info(handle, root, directory=True)) == expected,
+                     "The owned temporary folder changed; removal refused")
+        # FileDispositionInfo removes this exact empty object; no tree walk.
+        delete = files.BYTE(1)
+        api.ok(api.SetFileInformationByHandle(handle, 4, files.C.byref(delete), files.C.sizeof(delete)))
+    finally:
+        api.close(handle)
+
+
 def cleanup_current():
     stage, exchange = account.folders()
     report = {"ok": False, "scope": "owned installation only; current account/profile/session retained"}
     try:
-        if not os.path.lexists(stage / "current-account/identity.json"):
-            report.update(ok=True, admitted=False)
+        if not os.path.lexists(current_folder() / "identity.json"):
+            absent = not os.path.lexists(current_folder())
+            report.update(ok=absent, admitted=False, privateDirectoryRemoved=absent)
         else:
             prepared = selected(account.saved("prepared.json"))
             identity = current_identity(stage, prepared)
             remove_current_secret(stage)
             root = Path(identity["root"])
             if os.path.lexists(root):
+                account.need((exchange / "fresh.started").is_file(), "No owned installation phase started")
                 report["uninstall"] = current_child(prepared, root / "host/python/python.exe", "cleanup", timeout=6 * 60)
             deadline = time.monotonic() + 240
             while os.path.lexists(root) and time.monotonic() < deadline:
@@ -547,11 +613,13 @@ def cleanup_current():
             account.need(not any(account.task("state", name)["exists"] for name in current_tasks(identity["token"]["sid"])),
                          "An owned application task remains")
             current_identity(stage, prepared)
+            remove_current_state(stage, prepared)
+            account.need(not os.path.lexists(current_folder()), "The owned temporary folder remains")
             report.update(ok=True, installationAbsent=True, applicationTasksAbsent=True,
-                          runnerAccountRetained=True, runnerSessionRetained=True)
+                          runnerAccountRetained=True, runnerSessionRetained=True, privateDirectoryRemoved=True)
     except BaseException as error:
         report.update(failure(error))
-    report["privateCredentialRemoved"] = not os.path.lexists(stage / "current-account/connection.json")
+    report["privateCredentialRemoved"] = not os.path.lexists(current_folder() / "connection.json")
     report["ok"] = report["ok"] and report["privateCredentialRemoved"]
     account.save("inno-cleanup.json", report)
     return report["ok"]
@@ -590,8 +658,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.account_only and args.operation != "run":
         parser.error("--account-only applies only to run")
-    if args.current_account and args.operation not in {"run", "cleanup"}:
-        parser.error("--current-account applies only to run/cleanup")
+    if args.current_account and args.operation not in {"prepare", "run", "cleanup"}:
+        parser.error("--current-account applies only to prepare/run/cleanup")
     if args.operation == "standard" and args.phase == "cleanup":
         parser.error("The standard account keeps its existing cleanup owner")
     if args.operation == "standard":
