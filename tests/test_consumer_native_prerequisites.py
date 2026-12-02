@@ -268,3 +268,66 @@ def test_binding_probe_uses_exact_original_transitive_records_without_the_parent
     (source / "Cargo.lock").write_text(lock.replace('"helper 1.0.0"', '"helper"'))
     with pytest.raises(ValueError, match="Ambiguous original dependency"):
         binding_probe.probe_project(source, tmp_path / "ambiguous")
+
+
+def binding_fixture(tmp_path, monkeypatch, *, content=b"official archive", machine=0xAA64,
+                    version="21.1.8", headers=True):
+    extractor = tmp_path / "installed-7z.exe"
+    extractor.write_bytes(b"installed extractor")
+    monkeypatch.setattr(native.shutil, "which", lambda *args, **kwargs: str(extractor))
+    monkeypatch.setattr(native, "CLANG_BYTES", len(b"official archive"))
+    monkeypatch.setattr(native, "CLANG_SHA256", hashlib.sha256(b"official archive").hexdigest())
+    monkeypatch.setattr(native.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(content))
+    calls = []
+
+    def extract(command, **kwargs):
+        calls.append(command)
+        assert command[0] == str(extractor) and command[1] == "x"
+        assert command[-3:] == ["bin/clang.exe", "bin/libclang.dll", "lib/clang/21/include/*"]
+        prefix = Path(next(arg[2:] for arg in command if arg.startswith("-o")))
+        (prefix / "bin").mkdir()
+        raw = bytearray(128)
+        raw[:2] = b"MZ"; struct.pack_into("<I", raw, 0x3c, 64)
+        raw[64:68] = b"PE\0\0"; struct.pack_into("<H", raw, 68, machine)
+        for name in ("clang.exe", "libclang.dll"):
+            (prefix / "bin" / name).write_bytes(raw)
+        if headers:
+            path = prefix / "lib/clang/21/include/stddef.h"
+            path.parent.mkdir(parents=True); path.write_text("original matching header")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(native.subprocess, "run", extract)
+    monkeypatch.setattr(native.subprocess, "check_output", lambda *args, **kwargs: "clang version " + version + "\n")
+    return calls
+
+
+def test_pinned_binding_tools_are_extracted_not_installed_and_survive_materialization(tmp_path, monkeypatch):
+    from scripts.materialize_consumer_inputs import build_environment
+
+    calls = binding_fixture(tmp_path, monkeypatch)
+    environment, receipt = native.binding_environment(tmp_path, {})
+    assert len(calls) == 1
+    assert environment == {"LIBCLANG_PATH": str(tmp_path / "bindgen-clang/bin/libclang.dll"),
+                           "CLANG_PATH": str(tmp_path / "bindgen-clang/bin/clang.exe")}
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+    assert {key: build_environment()[key] for key in environment} == environment
+    assert receipt["version"] == "21.1.8" and receipt["machine"] == "ARM64"
+    assert receipt["archiveRemoved"] and not (tmp_path / native.CLANG_ARCHIVE).exists()
+    assert {row["path"] for row in receipt["files"]} == {
+        "bin/clang.exe", "bin/libclang.dll", "lib/clang/21/include/stddef.h"}
+    assert receipt["librarySha256"] == native.digest(environment["LIBCLANG_PATH"])
+
+
+@pytest.mark.parametrize("kwargs,match,extracted", [
+    ({"content": b"changed archive!"}, "published digest", False),
+    ({"content": b"longer unofficial archive"}, "pinned size", False),
+    ({"machine": 0x8664}, "not native ARM64", True),
+    ({"version": "22.1.8"}, "differs from pinned LLVM", True),
+    ({"headers": False}, "matching resource headers", True),
+])
+def test_changed_binding_tool_inputs_fail_before_any_payload_build(tmp_path, monkeypatch, kwargs, match, extracted):
+    calls = binding_fixture(tmp_path, monkeypatch, **kwargs)
+    with pytest.raises(ValueError, match=match):
+        native.binding_environment(tmp_path, {})
+    assert bool(calls) is extracted
