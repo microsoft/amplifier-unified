@@ -11,8 +11,8 @@ keeps your existing chats and settings. An internet connection is required.
 | Windows 11, ARM64 | Not available yet. |
 | Mac, Apple silicon | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/Amplifier-Installer.pkg) |
 | Mac, Intel | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/Amplifier-Installer.pkg) — preview. |
-| Ubuntu, Intel or AMD | [Ubuntu package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/amplifier-setup_0.141.4_amd64.deb) |
-| Ubuntu, ARM64 | [Ubuntu package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/amplifier-setup_0.141.4_arm64.deb) |
+| Ubuntu, Intel or AMD | [Ubuntu package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/amplifier-setup_0.141.15_amd64.deb) |
+| Ubuntu, ARM64 | [Ubuntu package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/amplifier-setup_0.141.15_arm64.deb) |
 | Ubuntu in WSL 2 | Use the Ubuntu package matching your computer above. |
 
 The Mac and Windows installers are previews.
@@ -78,7 +78,7 @@ or certificate step, share the message with IT.
 ## Script installation
 
 Bash remains available for Mac, Ubuntu and WSL:
-[download install.sh](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/install.sh)
+[download install.sh](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/install.sh)
 and follow the [script steps](DEPLOYMENT.md#script-installation).
 
 For custom services or other manual setups, see the
