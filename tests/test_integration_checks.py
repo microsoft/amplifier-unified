@@ -315,6 +315,10 @@ def test_fast_scope_preserves_the_full_python_checks_and_release_smoke():
     assert smoke[0][0] == [checks.sys.executable, 'scripts/release.py', 'plan']
     assert smoke[1][0] == ['uv', 'run', '--no-sync', 'pytest', '-q',
         'tests/test_release_notes.py::test_packaged_history_has_current_release_and_retains_initial_changes']
+    # The commands above name their files. This one collects every test file.
+    assert checks.collection_command('full') == [
+        'uv', 'run', '--no-sync', 'pytest', '-q', '--collect-only', '-p', 'no:cacheprovider', 'tests']
+    assert checks.collection_command('release-smoke') is None
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Fast checks run on Ubuntu with owned process groups')
@@ -462,11 +466,48 @@ Path('result.json').write_text(json.dumps(checks.parallel_fast_checks('full')))
 
 
 def test_failed_lane_command_stops_its_remaining_checks(monkeypatch, tmp_path):
+    monkeypatch.setattr(checks, 'collection_command', lambda scope: None)
     monkeypatch.setattr(checks, 'python_commands', lambda scope: [
         ([sys.executable, '-c', 'raise SystemExit(7)'], tmp_path),
         ([sys.executable, '-c', "from pathlib import Path; Path('not-run').touch()"], tmp_path)])
     assert checks.run_fast_lane('python', 'full') == 7
     assert not (tmp_path / 'not-run').exists()
+
+
+@pytest.mark.parametrize('tests_code,collected', [(0, 0), (0, 2), (7, 0)])
+def test_collection_of_every_test_file_runs_beside_the_python_tests(
+        monkeypatch, tmp_path, capfd, tests_code, collected):
+    # Each side writes its own file and then waits for the other's file. Both
+    # end without the status 97 only when they ran at the same time.
+    meet = '''import sys, time
+from pathlib import Path
+Path(sys.argv[1]).touch()
+deadline = time.monotonic() + 10
+while not Path(sys.argv[2]).exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit(97)
+    time.sleep(.01)
+'''
+    (tmp_path / 'report.txt').write_text('tests/test_a.py::test_a\n\n' + (
+        '==== ERRORS ====\nERROR collecting tests/test_b.py\n' if collected else '1 test collected in 0.01s\n'))
+    monkeypatch.setattr(checks, 'ROOT', tmp_path)
+    monkeypatch.setattr(checks, 'python_commands', lambda scope: [
+        ([sys.executable, '-c', meet + f'raise SystemExit({tests_code})',
+          'tests.started', 'collection.started'], tmp_path)])
+    monkeypatch.setattr(checks, 'collection_command', lambda scope: [
+        sys.executable, '-c', meet + f'print(Path("report.txt").read_text(), end="")\nraise SystemExit({collected})',
+        'collection.started', 'tests.started'])
+    assert checks.run_fast_lane('python', 'full') == (tests_code or collected)
+    shown = capfd.readouterr().out
+    # The list of cases stays out of the log. A failure shows its errors, and
+    # a complete collection shows how many cases it found, also after a failed test.
+    assert 'tests/test_a.py::test_a' not in shown
+    assert ('ERROR collecting tests/test_b.py' in shown) == bool(collected)
+    assert ('1 test collected in 0.01s' in shown) == (not collected)
+    # The frontend lane collects nothing.
+    monkeypatch.setattr(checks, 'frontend_commands', lambda scope: [])
+    assert checks.run_fast_lane('frontend', 'full') == 0
+    assert 'collection' not in capfd.readouterr().out
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Ubuntu cancellation uses process groups; /proc observes exit')
