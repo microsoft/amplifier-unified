@@ -403,13 +403,16 @@ def test_a_selected_generation_is_never_verified_by_setups_record(setup_record):
 @pytest.mark.parametrize('scope', [{'package': 'amplifier-core'}, {'component': 'amplifier-core'}, {}])
 def test_setups_record_does_not_supersede_a_recorded_failure(setup_record, scope):
     failure = {'kind': 'ecosystem', 'status': 'failed', 'at': 5, 'phase': 'ecosystem-validation', **scope}
-    state = {**CHECKED, 'diagnostics': {'activeFailures': {'one': {'latest': failure}}}}
+    # The original group supplies the generic event's complete scope. Even
+    # knowing that scope cannot turn setup's package inventory into qualification.
+    group = {'kind': 'ecosystem', 'latest': failure, 'components': ['amplifier-core'], 'componentCount': 1}
+    state = {**CHECKED, 'diagnostics': {'activeFailures': {'one': group}}}
     status = reported(setup_record, state)
     assert status['actionRequired'] is True and status['status'] != 'current'
     assert status['title'] == 'Update could not finish'
     assert status['component'] == (scope.get('package') or scope.get('component'))
     # Control: a later qualified and activated generation that holds it does supersede the failure.
-    generation = {'generation': 'a' * 32, 'startedAt': 8, 'verifiedAt': 9, 'attemptId': 'x',
+    generation = {'generation': 'a' * 32, 'startedAt': 8, 'qualifiedAt': 8.5, 'verifiedAt': 9, 'attemptId': 'x',
                   'configuration': 'c' * 64, 'packages': {'amplifier-core'}, 'components': {'amplifier-core'}}
     assert health.current(state, generation)['detail'] == QUALIFIED
 
