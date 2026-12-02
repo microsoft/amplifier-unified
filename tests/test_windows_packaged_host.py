@@ -319,6 +319,52 @@ async def installed(tmp_path, monkeypatch, request):
                            service=Service(), fault=fault, old=old, new=new)
 
 
+@pytest.fixture
+def final_audit(installed, monkeypatch):
+    """Observe the real qualification owner behind the substituted subprocess."""
+    t = installed
+    process, inventory = t.process, updates.load_runtime
+    audits, inventories = [], []
+    async def observed(*argv, **options):
+        result = await process(*argv, **options)
+        if "amplifier_web.windows_consumer" in argv:
+            audits.append((list(map(str, argv)), options))
+            if t.fault.get("proof-graph") or t.fault.get("proof-binding"):
+                path = t.root / native.QUALIFICATION
+                proof = json.loads(path.read_text())
+                if t.fault.get("proof-graph"):
+                    checked = proof["qualification"]
+                    checked["componentGraph"].append({"name": "unexpected-package", "version": "1.0.0"})
+                    checked["componentDigest"] = updates.components.digest(
+                        updates.components.validate_graph(checked["componentGraph"]))
+                else:
+                    proof["receiptDigest"] = "0" * 64
+                path.write_text(json.dumps(proof))
+                if t.fault.get("proof-graph"):
+                    # This is a valid, bound proof. Only comparison with the
+                    # selected app can reject its different component graph.
+                    assert native.qualification(t.root) == proof
+        return result
+    def counted(folder, **options):
+        inventories.append((Path(folder), options["expected_sha256"]))
+        return inventory(folder, **options)
+    t.process = observed
+    monkeypatch.setattr(updates, "load_runtime", counted)
+    def check():
+        from amplifier_web.app_updates import PROBE
+        runtime = native.runtime(t.root)
+        assert len(audits) == 1
+        command, options = audits[0]
+        assert command == [str(runtime.python), "-B", "-I", "-m", "amplifier_web.windows_consumer",
+                           "--root", str(t.root), "--audit"]
+        assert all(options["env"][key] == value for key, value in runtime.environment().items())
+        for code in (PROBE, updates.components.GRAPH_PROBE):
+            assert sum(call[:5] == [str(runtime.python), "-B", "-I", "-c", code]
+                       for call in t.calls) == 1
+        assert inventories.count((t.root / "host", runtime.sha256)) == 1
+    return check
+
+
 async def test_native_setup_selection_is_private_and_bound_to_inventory(installed):
     t = installed
     assert native.record(t.home)["bootstrap"] == str(t.root / "host/python")
@@ -372,7 +418,7 @@ async def test_changed_setup_receipt_never_becomes_an_update_target(installed, m
 
 
 @pytest.mark.parametrize("installed", [None, "arm64"], indirect=True)
-async def test_complete_refresh_runs_from_one_selected_installed_payload(installed):
+async def test_complete_refresh_runs_from_one_selected_installed_payload(installed, final_audit):
     t = installed
     original = (t.root / "host/bundle.json").read_bytes()
     target = generations.active(t.home)
@@ -391,6 +437,7 @@ async def test_complete_refresh_runs_from_one_selected_installed_payload(install
     assert target["folder"].is_dir()
     assert not any('print("compatible")' in part for call in t.calls for part in call)
     assert not refresh.unfinished(t.home)
+    final_audit()
 
 
 async def test_complete_refresh_removes_pointer_before_starting_successor(installed):
@@ -423,8 +470,8 @@ async def test_landed_pointer_settlement_failure_restores_original_selection(ins
 
 
 @pytest.mark.parametrize("installed", [None, "arm64"], indirect=True)
-@pytest.mark.parametrize("failure", ["probe", "audit", "health"])
-async def test_failed_complete_refresh_restores_payload_receipt_and_pointer(installed, failure):
+@pytest.mark.parametrize("failure", ["probe", "audit", "health", "proof-graph", "proof-binding"])
+async def test_failed_complete_refresh_restores_payload_receipt_and_pointer(installed, final_audit, failure):
     t = installed
     saved = {p: p.read_bytes() for p in (t.root / "host/bundle.json", t.root / native.RECEIPT,
              t.root / native.QUALIFICATION, t.home / "updates/application-active.json")}

@@ -160,6 +160,14 @@ The change removes one old-host pass, whose work grows with files and bytes. Nei
 that interval nor cumulative process I/O isolates a scan; native wall-time savings
 remain unmeasured.
 
+Final Windows payload replacement uses the installed audit's bound proof for its
+component comparison inside the existing rollback transaction. Focused tests count
+one installed probe, graph query and post-probe inventory, instead of two. This
+removes one duplicate pass over the replacement's files and bytes; the audit still
+checks the installed identity and detects probe-time payload changes. Invalid
+proof or a different component graph still rolls back. Native elapsed-time savings
+have not been measured.
+
 Consumer candidate preparation runs extraction/composition, selected-runtime
 validation and the final post-probe inventory off the host loop through the
 existing settled-thread owner. Each operation finishes before the next begins;

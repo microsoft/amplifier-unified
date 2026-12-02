@@ -631,7 +631,7 @@ async def _refresh_payload(service, home, selected, previous, root, receipts, pr
     from . import application_generations as generations
     from .consumer_bundles import stage_bundle
     from .consumer_runtime import load_runtime
-    from .consumer_updates import qualify_runtime
+    from .windows_consumer_payload import qualification
     prefix, validated = Path(service.launcher), selected["validated"]
     delivery = validated["consumerBundle"]
     await stopped()
@@ -652,9 +652,6 @@ async def _refresh_payload(service, home, selected, previous, root, receipts, pr
         expected_sha256=delivery["manifestSha256"], target=delivery["target"]))
     runtime = load_runtime(prefix.parent, expected_sha256=delivery["manifestSha256"])
     state["step"] = "checking the new launcher"
-    qualified = await qualify_runtime(runtime, run=process)
-    if qualified["componentDigest"] != validated["componentDigest"]:
-        raise ValueError("The complete launcher's packages differ from the active app.")
     fresh = launcher_facts(prefix)
     if fresh["revision"] != selected["new"]["revision"] or fresh["version"] != selected["new"]["version"]:
         raise ValueError("The complete launcher identity is not the expected one.")
@@ -665,9 +662,12 @@ async def _refresh_payload(service, home, selected, previous, root, receipts, pr
     await _settled(_write, root, root / "consumer-install.json", json.dumps(receipt))
     await process(runtime.python, "-B", "-I", "-m", "amplifier_web.windows_consumer", "--root", str(root),
                   "--audit", env={**os.environ, **runtime.environment()}, timeout=300)
+    # The installed audit owns package probes, the final inventory check and
+    # their receipt. Compare its bound result inside this rollback transaction.
+    qualified = qualification(root)["qualification"]
+    if qualified["componentDigest"] != validated["componentDigest"]:
+        raise ValueError("The complete launcher's packages differ from the active app.")
     if selected.get("setup"):
-        from .windows_consumer_payload import qualification
-        qualification(root)
         await stopped()
         if _current(home / "updates/application-active.json") is not None:
             raise generations.BindingChanged("The application selection changed during Setup.")
