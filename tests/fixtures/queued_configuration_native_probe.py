@@ -730,15 +730,15 @@ async def targeted_saved(app, runtime, owner, action, root, bundle, scenario, ca
     settings = override_path(record['attempts'][0]['nativeSessionId']).read_bytes()
     sealed = receipt_path(record['attempts'][0], home=app.data_dir).read_bytes()
     target_inputs = []
+    write = runtime._write
+    async def observed_write(row, data):
+        if row.get('runtime_id') == record['attempts'][0]['nativeSessionId']:
+            if data['op'] in {'send', 'retry', 'resume', 'worker.message', 'worker.steer'}:
+                target_inputs.append(data['op'])
+        return await write(row, data)
+    runtime._write = observed_write
     if nested_revocation:
         assert record['request']['config']['agents'] == json.loads(settings)['agents']
-        write = runtime._write
-        async def observed_write(row, data):
-            if row.get('runtime_id') == record['attempts'][0]['nativeSessionId']:
-                if data['op'] in {'send', 'retry', 'resume', 'worker.message', 'worker.steer'}:
-                    target_inputs.append(data['op'])
-            return await write(row, data)
-        runtime._write = observed_write
     await action('session.create', {'title': 'Native Full recovery operator',
         'bundle': str(bundle), 'select': False}, 'native-manager-create')
     manager = next(row for row in app.state['sessions'] if row['id'] != sid)
@@ -825,23 +825,19 @@ async def targeted_saved(app, runtime, owner, action, root, bundle, scenario, ca
     assert override_path(record['attempts'][0]['nativeSessionId']).read_bytes() == settings
     assert receipt_path(record['attempts'][0], home=app.data_dir).read_bytes() == sealed
     assert owner['messages'] == original_messages
-    if nested_revocation:
-        # Native startup may report ready before the post-preparation authority
-        # guard rejects recovery. Worker readiness is not input admission or
-        # verified configuration success.
-        assert owner['status'] in {'ready', 'idle'}, owner['status']
-    else:
-        assert owner['status'] == 'idle'
+    # A remounted worker can report ready without starting a turn. Verify the
+    # targeted recovery's no-input outcome independently of that display state
+    # and of the mounted/revoked configuration result checked above.
+    assert owner['status'] in {'ready', 'idle'}, owner['status']
     assert record['request']['source'].get('continuation'), 'Targeted fixture must exercise an enrolled settings continuation'
     assert current.get('boundary', {}).get('ready')
-    if nested_revocation:
-        assert owner['task'] == original_task
-        assert owner['collaborationGeneration'] == original_generation
-        assert owner.get('interruptionRevision', 0) == original_stop
-        assert not target_inputs
-        assert current['recoveryNoInput']
-        assert not app.db.execute('SELECT 1 FROM commands WHERE id=?',
-            ('configuration-wait:' + record['id'],)).fetchone()
+    assert owner['task'] == original_task
+    assert owner['collaborationGeneration'] == original_generation
+    assert owner.get('interruptionRevision', 0) == original_stop
+    assert not target_inputs
+    assert current['recoveryNoInput']
+    assert not app.db.execute('SELECT 1 FROM commands WHERE id=?',
+        ('configuration-wait:' + record['id'],)).fetchone()
     later = calls.read_bytes()[len(original_calls):].splitlines()
     assert later and all(json.loads(line)['pid'] == manager_process.pid for line in later)
     assert evidence(current['attempts'][0], home=app.data_dir)['effect'] == 'saved_not_mounted'

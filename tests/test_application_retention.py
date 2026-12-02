@@ -662,7 +662,8 @@ def test_done_refresh_journal_recovers_missing_cleanup_list_but_unfinished_retai
 
 
 def test_damaged_windows_backup_uses_exact_saved_snapshot_and_removes_only_its_kept_proof(app_manager, monkeypatch, tmp_path):
-    from amplifier_web import windows_launcher_refresh as refresh, windows_consumer_payload as native
+    from amplifier_web import windows_launcher_refresh as refresh
+    from amplifier_web.consumer_bundles import repair_snapshot
     manager, current, _ = app_manager
     store = tmp_path / 'installation'
     path = store / 'launcher-99.0.0-12345678'
@@ -676,7 +677,10 @@ def test_damaged_windows_backup_uses_exact_saved_snapshot_and_removes_only_its_k
     (path / 'bundle.json').write_text(json.dumps(value))
     digest = hashlib.sha256((path / 'bundle.json').read_bytes()).hexdigest()
     python.write_bytes(b'known damaged bytes')
-    proof = {'manifestSha256': digest, 'snapshot': native.repair_snapshot(path, expected_sha256=digest)}
+    # This portable retention fixture observes saved Windows bytes; it does not
+    # select a runnable payload for this test process's native platform.
+    proof = {'manifestSha256': digest, 'snapshot': repair_snapshot(
+        path, expected_sha256=digest, target=value['target'])}
     current['bootstrap'] = str(store / 'host/python')
     monkeypatch.setattr(refresh, 'TaskService', lambda home: SimpleNamespace(launcher=Path(current['bootstrap'])))
     monkeypatch.setattr(refresh, '_WINDOWS', False)

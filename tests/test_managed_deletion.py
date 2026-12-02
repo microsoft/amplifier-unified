@@ -105,6 +105,8 @@ async def test_confirmation_expiry_changes_and_active_work_refuse(app):
 
 @pytest.mark.parametrize('state', ['requested', 'checkpointed', 'paused', 'claimed'])
 async def test_idle_view_cannot_delete_retained_execution_before_owner_cancels(app, state):
+    from unittest.mock import AsyncMock
+
     from amplifier_web.execution_suspension import Suspension, read
     from amplifier_web.host.config import write_private
 
@@ -113,7 +115,8 @@ async def test_idle_view_cannot_delete_retained_execution_before_owner_cancels(a
     frame = {'id': 'frame-1', 'tool': {'arguments': {'api_key': 'private-fixture'}}}
     binding = {'kind': 'generation', 'generation': 'a' * 32,
                'sourceGeneration': 'a' * 32, 'receipts': {}}
-    record = {'version': 1, 'state': state, 'epoch': 'pause-1', 'sessionId': sid,
+    record = {'version': 1, 'state': 'paused' if state == 'claimed' else state,
+              'epoch': 'pause-1', 'sessionId': sid,
               'revision': 1, 'interruptionRevision': 0, 'runtime': binding,
               'frame': frame, 'children': [],
               'envelope': {'session_id': sid, 'epoch': 'pause-1',
@@ -122,6 +125,17 @@ async def test_idle_view_cannot_delete_retained_execution_before_owner_cancels(a
     directory.mkdir(parents=True, exist_ok=True)
     private = directory / 'control-state.json'
     write_private(private, json.dumps({'executionSuspension': record}))
+    checks = []
+    runtime = SimpleNamespace(stop_requested=False, pause_epoch=None, suspended=None, emit=AsyncMock())
+    owner = Suspension(app.data_dir, SimpleNamespace(session_id=sid), runtime,
+                       binding=binding, interruption_revision=lambda: 0,
+                       check_writer=lambda: checks.append('held-native-writer'), checkpoint=None)
+    if state == 'claimed':
+        # The original writer consumes the checkpoint; loading its claim later
+        # does not transfer authority to cancel that execution.
+        assert await owner.claim(frame)
+        checks.clear()
+    assert read(app.data_dir, sid)['state'] == state
     before = private.read_bytes()
     row['status'] = 'idle'  # A closed worker or restored view is not cancellation.
 
@@ -131,10 +145,12 @@ async def test_idle_view_cannot_delete_retained_execution_before_owner_cancels(a
         managed_deletion._idle(app, [], {sid})  # Native history need not have an open view.
     assert private.read_bytes() == before and Path(row['workspace']).is_dir()
 
-    checks = []
-    owner = Suspension(app.data_dir, SimpleNamespace(session_id=sid), SimpleNamespace(),
-                       binding=binding, interruption_revision=lambda: 0,
-                       check_writer=lambda: checks.append('held-native-writer'), checkpoint=None)
+    if state == 'claimed':
+        later = Suspension(app.data_dir, SimpleNamespace(session_id=sid), runtime,
+                           binding=binding, interruption_revision=lambda: 0,
+                           check_writer=lambda: checks.append('later-native-writer'), checkpoint=None)
+        later.finish('cancelled')
+        assert not checks and private.read_bytes() == before
     owner.finish('cancelled')
     assert checks and read(app.data_dir, sid)['state'] == 'cancelled'
     assert read(app.data_dir, sid)['frame'] == frame
