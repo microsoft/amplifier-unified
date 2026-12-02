@@ -115,6 +115,8 @@ def _parse() -> argparse.Namespace:
     from .reset import options
     options(reset)
     doctor = subcommands.add_parser("doctor", help="Check installation and settings")
+    doctor.add_argument("--repair-paused", metavar="SESSION_ID",
+                        help="Reconcile one saved pause while its installed service is stopped")
     for diagnostic in (doctor, service):
         diagnostic.add_argument("--verbose", action="store_true", help="Show technical details")
         diagnostic.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
@@ -708,12 +710,13 @@ def _open_background_service(args, data_dir):
 
 
 def main():
-    # Recognize recovery without importing application dependencies or following
-    # a potentially broken generation pointer. All other commands retain the
-    # active generation's parser (including options added since the bootstrap).
+    # Recognize explicit repair before following an older/broken active pointer.
+    # Reset remains dependency-free; saved-pause repair uses this package with
+    # the existing runtime. Other commands retain the active generation's parser.
     probe = argparse.ArgumentParser(add_help=False, exit_on_error=False)
     _connection_options(probe)
     probe.add_argument("command", nargs="?")
+    probe.add_argument("--repair-paused")
     try:
         recovery, _ = probe.parse_known_args(sys.argv[1:])
     except argparse.ArgumentError:
@@ -721,6 +724,20 @@ def main():
     if recovery is not None and recovery.command == "reset":
         from .reset import run
         return run(_parse())
+    if recovery is not None and recovery.command == "doctor" and recovery.repair_paused:
+        # Deliberately use this package's repair, even when the installed active
+        # generation predates it. Never replace that generation or start a host.
+        import json
+        from .execution_repair import repair_paused
+        args = _parse()
+        try:
+            result = repair_paused(_data_dir(args.data_dir), args.repair_paused)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise SystemExit(str(exc)) from None
+        print(json.dumps(result) if args.json else
+              f"Saved pause reconciled ({result['workersReconciled']} worker records changed). "
+              "The service remains stopped; start it normally to continue its existing update.")
+        return
     from .host_dependencies import prepare_environment
     prepare_environment()
     from .application_generations import delegate

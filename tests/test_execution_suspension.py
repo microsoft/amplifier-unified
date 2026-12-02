@@ -1036,7 +1036,11 @@ def test_between_turn_projection_never_reopens_completed_parent(tmp_path, comple
     turn = {'id': 'original', 'generationId': 'generation', 'runtimeOwnerId': 'original-owner',
             'phase': 'completed', 'endedAt': 1}
     session = {'id': 'native', 'status': 'working', 'interruptionRevision': 2,
-               'execution': {'currentTurnId': 'original', 'turns': [copy.deepcopy(turn)], 'nodes': []}}
+               'execution': {'currentTurnId': 'original', 'turns': [copy.deepcopy(turn)], 'nodes': []},
+               'workers': [{'id': 'paused-job', 'kind': 'job', 'callId': 'call',
+                            'runtimeOwnerId': 'original-owner', 'status': 'running', 'event': 'job.paused'},
+                           {'id': 'other-job', 'runtimeOwnerId': 'other-owner', 'status': 'running'},
+                           {'id': 'finished-job', 'runtimeOwnerId': 'original-owner', 'status': 'completed'}]}
     payload = {'runtimeOwnerId': 'original-owner', 'event': 'session.pause_requested',
                'epoch': 'epoch', 'interruptionRevision': 2, 'generation_id': None}
     assert not suspension_event(session, payload, current_owner='different-owner')
@@ -1046,6 +1050,7 @@ def test_between_turn_projection_never_reopens_completed_parent(tmp_path, comple
     paused = {**payload, 'event': 'session.suspended'}
     assert suspension_event(session, paused, current_owner='original-owner')
     assert session['execution']['turns'] == [turn]
+    assert [row['status'] for row in session['workers']] == ['paused', 'running', 'completed']
     saved.save(tmp_path, 'native', _between_record(), lambda: None)
     assert restore_suspension(session, tmp_path)
     assert session['execution']['turns'] == [turn] and session['status'] == 'paused'
@@ -1056,6 +1061,66 @@ def test_between_turn_projection_never_reopens_completed_parent(tmp_path, comple
     assert 'generationId' not in session['executionSuspension']
     session['interruptionRevision'] += 1
     assert not restore_suspension(session, tmp_path)
+
+
+@pytest.mark.parametrize('between', [False, True])
+@pytest.mark.parametrize('kind', ['job', 'session'])
+@pytest.mark.parametrize('mismatch', [None, 'owner', 'identity', 'call', 'terminal', 'epoch', 'cancel'])
+def test_restore_paused_delegation_uses_exact_saved_owner_and_work(tmp_path, between, kind, mismatch):
+    import copy
+    from amplifier_web.execution import restore_suspension
+    record = _between_record() if between else _paused_record()
+    record['envelope']['jobs'] = [{'job_id': 'job', 'call_id': 'call'}]
+    record['children'] = [{'sessionId': 'child', 'workspace': str(tmp_path), 'delegation': {
+        'parent_session_id': 'native', 'child_session_id': 'child', 'tool_call_id': 'call'}}]
+    saved.save(tmp_path, 'native', record, lambda: None)
+    worker = {'id': 'job' if kind == 'job' else 'child', 'kind': kind, 'callId': 'call',
+              'runtimeOwnerId': 'owner', 'status': 'running'}
+    marker = {'state': 'paused', 'epoch': 'epoch', 'runtimeOwnerId': 'owner'}
+    if not between:
+        marker['generationId'] = 'generation'
+    session = {'id': 'native', 'status': 'paused', 'interruptionRevision': 2,
+               'executionSuspension': marker, 'workers': [worker],
+               'execution': {'currentTurnId': 'original', 'turns': [{'id': 'original',
+                   'phase': 'completed' if between else 'paused',
+                   'generationId': 'generation', **({'endedAt': 1} if between else {})}], 'nodes': []}}
+    if mismatch == 'owner':
+        worker['runtimeOwnerId'] = 'other-owner'
+    elif mismatch == 'identity':
+        worker['id'] = 'other-job'
+    elif mismatch == 'call':
+        worker['callId'] = 'reused-job-new-call'
+    elif mismatch == 'terminal':
+        worker['status'] = 'error'
+    elif mismatch == 'epoch':
+        marker['epoch'] = 'another-pause'
+    elif mismatch == 'cancel':
+        session['interruptionRevision'] += 1
+    original = copy.deepcopy(session)
+    assert restore_suspension(session, tmp_path) is (mismatch not in {'epoch', 'cancel'})
+    assert worker['status'] == ('paused' if mismatch is None else original['workers'][0]['status'])
+    assert session['execution'] == original['execution']
+    assert saved.read(tmp_path, 'native') == record  # Projection only; no continuation repair or replay.
+
+
+def test_between_turn_pause_releases_update_gate_only_after_native_release(tmp_path):
+    from amplifier_web.execution import suspension_event
+    from amplifier_web.update_blockers import blockers
+    session = {'id': 'native', 'status': 'working', 'interruptionRevision': 2,
+               'workers': [{'id': 'job', 'kind': 'job', 'callId': 'call',
+                            'runtimeOwnerId': 'owner', 'status': 'running', 'event': 'job.paused'}],
+               'execution': {'turns': []}}
+    status = {'supported': True, 'state': 'paused', 'epoch': 'epoch', 'released': False}
+    runtime = SimpleNamespace(workers={}, _preparations={}, has_pending_operations=lambda: False,
+                              execution_status=lambda row: status)
+    service = SimpleNamespace(state={'sessions': [session]}, runtime=runtime)
+    event = {'runtimeOwnerId': 'owner', 'event': 'session.pause_requested',
+             'epoch': 'epoch', 'interruptionRevision': 2, 'generation_id': None}
+    assert suspension_event(session, event, current_owner='owner')
+    assert suspension_event(session, {**event, 'event': 'session.suspended'}, current_owner='owner')
+    assert [row['kind'] for row in blockers(service)] == ['conversation']
+    status['released'] = True
+    assert blockers(service) == []
 
 
 async def test_cold_cancel_uses_original_writer_and_cannot_resume(tmp_path):

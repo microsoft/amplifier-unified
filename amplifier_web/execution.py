@@ -96,6 +96,17 @@ def bind_runtime_turn(session, payload):
             turn['generationId'] = gen
 
 
+def _pause_owned_workers(session, owner, identities=None):
+    """Project the confirmed owner boundary, leaving unrelated outcomes intact."""
+    if not owner:
+        return
+    for worker in session.get('workers', []):
+        if (worker.get('runtimeOwnerId') == owner and worker.get('status') in LIVE_PHASES
+                and (identities is None or
+                     (worker.get('kind'), worker.get('id'), worker.get('callId')) in identities)):
+            worker['status'] = 'paused'
+
+
 def suspension_event(session, payload, *, current_owner=None):
     """Project the native suspension boundary without inventing turn completion."""
     stages = {'session.pause_requested': 'pausing', 'session.suspended': 'paused',
@@ -129,6 +140,8 @@ def suspension_event(session, payload, *, current_owner=None):
         session['status'] = stage
         session['executionSuspension'] = {'state': stage, 'epoch': epoch,
             'runtimeOwnerId': owner, 'interruptionRevision': session.get('interruptionRevision', 0)}
+        if stage == 'paused':
+            _pause_owned_workers(session, owner)
         return True
     tree = current_execution(session)
     turn = next((row for row in tree.get('turns', []) if row['id'] == tree.get('currentTurnId')), None)
@@ -147,9 +160,7 @@ def suspension_event(session, payload, *, current_owner=None):
         if stage == 'working' and payload.get('runtimeOwnerId'):
             turn['runtimeOwnerId'] = payload['runtimeOwnerId']
     if stage == 'paused':
-        for worker in session.get('workers', []):
-            if worker.get('runtimeOwnerId') == owner and worker.get('status') in LIVE_PHASES:
-                worker['status'] = 'paused'
+        _pause_owned_workers(session, owner)
     session['executionSuspension'] = {'state': stage, 'epoch': epoch,
         'generationId': turn['generationId'], 'runtimeOwnerId': owner,
         'interruptionRevision': session.get('interruptionRevision', 0)}
@@ -173,17 +184,23 @@ def restore_suspension(session, home):
             or generation_id(record) != marker.get('generationId')
             or session.get('status') in {'stopped', 'stopping'}):
         return False
-    if generation_id(record) is None:
-        session['status'] = 'paused'
-        session['executionSuspension'] = {**marker, 'state': 'paused'}
-        return True
-    tree = current_execution(session)
-    turn = next((row for row in tree.get('turns', []) if row['id'] == tree.get('currentTurnId')), None)
-    if not turn or turn.get('generationId') != marker['generationId'] or turn.get('endedAt'):
-        return False
+    if generation_id(record) is not None:
+        tree = current_execution(session)
+        turn = next((row for row in tree.get('turns', []) if row['id'] == tree.get('currentTurnId')), None)
+        if not turn or turn.get('generationId') != marker['generationId'] or turn.get('endedAt'):
+            return False
+        turn['phase'] = 'paused'
     session['status'] = 'paused'
     session['executionSuspension'] = {**marker, 'state': 'paused'}
-    turn['phase'] = 'paused'
+    # Older hosts saved job.paused as running, especially after the parent turn
+    # finished. Recover the projection from this exact saved continuation only.
+    identities = {('job', row.get('job_id'), row.get('call_id'))
+                  for row in record['envelope'].get('jobs', [])
+                  if isinstance(row, dict) and all(isinstance(row.get(key), str) and row[key]
+                                                 for key in ('job_id', 'call_id'))}
+    identities.update(('session', row['sessionId'], row['delegation']['tool_call_id'])
+                      for row in record.get('children', []))
+    _pause_owned_workers(session, marker.get('runtimeOwnerId'), identities)
     return True
 
 
