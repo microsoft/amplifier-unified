@@ -1059,6 +1059,9 @@ def test_between_turn_projection_never_reopens_completed_parent(tmp_path, comple
     assert suspension_event(session, resumed, current_owner='replacement')
     assert session['execution']['turns'] == [turn]
     assert 'generationId' not in session['executionSuspension']
+    confirmed = copy.deepcopy(session)
+    assert not suspension_event(session, {**resumed, 'event': 'session.resuming'}, current_owner='replacement')
+    assert session == confirmed and session['status'] == 'working'
     session['interruptionRevision'] += 1
     assert not restore_suspension(session, tmp_path)
 
@@ -1172,6 +1175,9 @@ def test_suspension_projection_rejects_stale_owner_and_stop_and_preserves_restar
     assert not suspension_event(session, {**resumed, 'epoch': 'other'}, current_owner='replacement')
     assert suspension_event(session, resumed, current_owner='replacement')
     assert session['execution']['turns'][0]['runtimeOwnerId'] == 'replacement'
+    confirmed = copy.deepcopy(session)
+    assert not suspension_event(session, {**resumed, 'event': 'session.resuming'}, current_owner='replacement')
+    assert session == confirmed and session['status'] == 'working'
     assert not suspension_event(session, {**payload, 'event': 'session.suspended'})
     session['interruptionRevision'] += 1
     assert not suspension_event(session, resumed, current_owner='replacement')

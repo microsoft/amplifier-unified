@@ -41,13 +41,36 @@ def _authority(service, session, origin, caller):
 
 def _same_execution(session, target, boundary):
     turn, active = _turn(session), session.get("collaborationGeneration") or {}
-    return (_source(session) == target
-        and session.get("interruptionRevision", 0) == boundary["interruptionRevision"]
-        and session.get("status") not in {"stopped", "stopping"}
-        and turn.get("id") == boundary["turnId"] and not turn.get("endedAt")
+    if (_source(session) != target
+            or session.get("interruptionRevision", 0) != boundary["interruptionRevision"]
+            or session.get("status") in {"stopped", "stopping"}):
+        return False
+    if boundary.get("boundaryKind") == "between-turns":
+        # The parent finished normally; only the retained native work continues.
+        marker = session.get("executionSuspension") or {}
+        return (marker.get("epoch") == boundary["epoch"] and marker.get("generationId") is None
+                and turn.get("id") == boundary["turnId"]
+                and (not turn or bool(turn.get("endedAt"))
+                     or active.get("terminal") is True and turn.get("generationId") == active.get("id"))
+                and (not active or active.get("terminal") is True))
+    return (turn.get("id") == boundary["turnId"] and not turn.get("endedAt")
         and turn.get("generationId") == boundary["generationId"]
         and active.get("id") == boundary["generationId"] and not active.get("terminal")
         and active.get("interruptionRevision", 0) == boundary["interruptionRevision"])
+
+
+def _between_pause(service, session):
+    from .execution_suspension import between_turns, digest, read
+    record = read(service.data_dir, _source(session)["nativeIdentity"])
+    if (not record or record.get("kind", "root") != "root"
+            or not between_turns(record.get("envelope"))
+            or not (record["children"] or record["envelope"].get("jobs"))):
+        raise ValueError("No retained delegated continuation")
+    # Native claim changes disposition, not these original execution inputs.
+    # Keep only their digest in the existing public command receipt.
+    identity = digest({key: record[key] for key in (
+        "sessionId", "epoch", "interruptionRevision", "runtime", "envelope", "children")})
+    return record, identity
 
 
 def _observe(service, receipt):
@@ -69,6 +92,12 @@ def _observe(service, receipt):
                 or native.get("generationId") != result["generationId"]
                 or native.get("interruptionRevision") != result["interruptionRevision"]):
             return {**receipt, "result": observed}
+        if result.get("boundaryKind") == "between-turns":
+            record, identity = _between_pause(service, session)
+            if (identity != result["pauseDigest"] or record["state"] != native.get("state")
+                    or record["revision"] != native.get("revision")
+                    or record["revision"] != result["pauseRevision"] + (record["state"] == "claimed")):
+                return {**receipt, "result": observed}
         marker = session.get("executionSuspension") or {}
         same_marker = (marker.get("epoch") == result["epoch"]
                        and marker.get("generationId") == result["generationId"]
@@ -135,11 +164,22 @@ async def dispatch(service, action, args, origin, command_id, caller, *, include
         generation = args.get("generationId") or (session.get("executionSuspension") or {}).get("generationId")
         boundary = {"sessionId": sid, "generationId": generation, "turnId": turn.get("id"),
                     "interruptionRevision": args["interruptionRevision"]}
-        if not generation or not turn.get("runtimeOwnerId") or not _same_execution(session, target, boundary):
+        between = action == "conversation.resume" and generation is None
+        if between:
+            try:
+                record, identity = _between_pause(service, session)
+            except (ValueError, OSError):
+                raise AppError("The saved pause cannot be confirmed. Nothing was resumed.", 409) from None
+            if record["state"] != "paused" or record.get("resumeAfterHandoff") is not True:
+                raise AppError("The saved pause cannot be confirmed. Nothing was resumed.", 409)
+            boundary.update(boundaryKind="between-turns", pauseDigest=identity,
+                            pauseRevision=record["revision"], epoch=args["epoch"])
+        if (not between and (not generation or not turn.get("runtimeOwnerId"))
+                or not _same_execution(session, target, boundary)):
             raise AppError("The original run has ended or changed. Nothing was restarted.", 409)
         worker = getattr(runtime, "workers", {}).get(sid)
         worker_owner = worker.get("runtimeOwnerId") if worker else None
-        turn_owner = turn["runtimeOwnerId"]
+        turn_owner = turn.get("runtimeOwnerId")
         marker = session.get("executionSuspension") or {}
         if action == "conversation.pause":
             if (session.get("executionSuspensionSupported") is not True
@@ -162,6 +202,7 @@ async def dispatch(service, action, args, origin, command_id, caller, *, include
                     or native.get("state") != "paused" or native.get("epoch") != epoch
                     or native.get("generationId") != generation
                     or native.get("interruptionRevision") != args["interruptionRevision"]
+                    or between and worker and marker.get("runtimeOwnerId") != worker_owner
                     or not worker and native.get("released") is not True):
                 raise AppError("The saved pause cannot be confirmed. Nothing was resumed.", 409)
         result = {**boundary, "epoch": epoch, "state": "requested", "completed": False,
@@ -180,9 +221,18 @@ async def dispatch(service, action, args, origin, command_id, caller, *, include
             admission_check()
         work_guard(service, action, args, origin, caller, final=True)
         if (service.closed or service.runtime is not runtime or not _same_execution(session, target, boundary)
-                or _turn(session).get("runtimeOwnerId") != turn_owner
+                or not between and _turn(session).get("runtimeOwnerId") != turn_owner
                 or service.portability.write_context(sid) != placement):
             raise AppError("The original execution changed before this request could be applied.", 409)
+        if between:
+            try:
+                record, identity = _between_pause(service, session)
+            except (ValueError, OSError):
+                raise AppError("The saved pause changed before Resume.", 409) from None
+            if (record["state"] != "paused" or identity != boundary["pauseDigest"]
+                    or record["revision"] != boundary["pauseRevision"]
+                    or record.get("resumeAfterHandoff") is not True):
+                raise AppError("The saved pause changed before Resume.", 409)
         marker = session.get("executionSuspension") or {}
         if action == "conversation.pause":
             if (getattr(runtime, "workers", {}).get(sid) is not worker
@@ -192,7 +242,8 @@ async def dispatch(service, action, args, origin, command_id, caller, *, include
                 raise AppError("The running owner changed before Pause.", 409)
         elif (marker.get("epoch") != epoch or marker.get("state") != "paused"
                 or worker is not None and (getattr(runtime, "workers", {}).get(sid) is not worker
-                                          or worker.get("runtimeOwnerId") != worker_owner)
+                                          or worker.get("runtimeOwnerId") != worker_owner
+                                          or between and marker.get("runtimeOwnerId") != worker_owner)
                 or work_paused(service.state) or update_held(service) or service.assignments.blocked(session)):
             raise AppError("The saved pause changed before Resume.", 409)
 

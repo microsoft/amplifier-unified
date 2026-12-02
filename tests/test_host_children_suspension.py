@@ -147,6 +147,7 @@ async def close(current):
 
 async def start_live(state, provider, *, identity='original-parent', binding=None, authority=None):
     """Same real child/writer fixture, driven by the actual live parent loop."""
+    from amplifier_foundation.session.activation import ActivationGate
     from amplifier_module_loop_live.job_store import JobStore
     from amplifier_web.runtime_worker import Worker
     current = await start(state, identity=identity, binding=binding,
@@ -171,17 +172,19 @@ async def start_live(state, provider, *, identity='original-parent', binding=Non
     current.owner.history_checkpoint = checkpoint
     worker = Worker()
     worker.session, worker.runtime, worker.shared_handle = current.parent, current.runtime, current.held
+    worker.activation_gate = ActivationGate()
+    worker.activation = worker.activation_gate.activate()
     worker.suspension = current.owner
     current.owner.quiescent = worker.idle
     current.owner.install()
     current.runtime.observer = worker.observe
-    current.task = asyncio.create_task(current.parent.execute(''))
     try:
-        await current.runtime.wait_for(lambda event: event['type'] == 'session.ready', 3)
+        await worker.start_execution()
     except BaseException:
-        if current.task.done():
-            current.task.result()
+        current.task = worker.execution
+        await close(current)
         raise
+    current.task = worker.execution
     current.session, current.worker, current.ledger = current.parent, worker, ledger
     return current
 
@@ -203,6 +206,65 @@ async def finished_parent(state, current, provider, *, pause_at_completion=False
     finished = await current.runtime.wait_for(lambda event: event['type'] == 'generation.finished', 3)
     assert current.runtime.generation is None and finished['active_job_ids']
     return finished
+
+
+async def test_worker_ready_waits_for_actual_between_turn_restore(fixture, monkeypatch):
+    from amplifier_module_loop_live.orchestrator import BundleLiveOrchestrator
+    from amplifier_web.runtime_controls import RuntimeControls
+    state, provider = fixture, Provider()
+    current = await start_live(state, provider)
+    try:
+        await current.runtime.wait_for(lambda event: event['type'] == 'session.ready', 3)
+        await finished_parent(state, current, provider)
+        await current.owner.request('maintenance', resume_after_handoff=True)
+        await state.provider.reply(calls=[ToolCall(id='effect-call', name='effect', arguments={})])
+        await current.runtime.wait_for(lambda event: event['type'] == 'session.suspended', 3)
+        record = read(state.home, 'original-parent')
+        assert record['envelope']['generation'] is record['envelope']['turn'] is None
+        await current.runtime.release_paused('maintenance')
+        await asyncio.wait_for(current.task, 3)
+    finally:
+        await close(current)
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    mount = BundleLiveOrchestrator._mount_live_tools
+    async def delayed_mount(loop, tools, coordinator):
+        if coordinator.session_id == 'original-parent':
+            entered.set()
+            await release.wait()
+        await mount(loop, tools, coordinator)
+    monkeypatch.setattr(BundleLiveOrchestrator, '_mount_live_tools', delayed_mount)
+    replacement = asyncio.create_task(start_live(state, provider))
+    current = None
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        # The native execution exists, but its retained envelope is not restored.
+        # This is the production worker-ready boundary, with no fixture wait.
+        assert not replacement.done(), 'Worker was ready before native pause restoration'
+        assert read(state.home, 'original-parent') == record
+        assert not state.effect.arguments and provider.requests.empty()
+        release.set()
+        current = await asyncio.wait_for(replacement, 3)
+        assert current.runtime.suspended is not None
+        assert current.runtime.pause_epoch == 'maintenance'
+        await RuntimeControls(current.session, current.runtime).perform(
+            'execution.resume', {'epoch': 'maintenance'})
+        request = await state.provider.request()
+        assert str(request.messages).count('original child request') == 1
+        assert state.effect.arguments == [{}] and provider.requests.empty()
+        assert read(state.home, 'original-parent')['state'] == 'claimed'
+        assert not any(event['type'] == 'generation.started' for event in current.runtime.events)
+        await state.provider.reply('Child completed normally')
+        await provider.request()
+        await provider.reply('New report turn completed')
+        await current.runtime.wait_for(lambda event: event['type'] == 'generation.finished', 3)
+        assert read(state.home, 'original-parent')['state'] == 'completed'
+        assert len(state.completions) == 1 and state.effect.arguments == [{}]
+    finally:
+        release.set()
+        if current is None:
+            current = await asyncio.wait_for(replacement, 3)
+        await close(current)
 
 
 @pytest.mark.parametrize('pause_at_completion', [False, True])

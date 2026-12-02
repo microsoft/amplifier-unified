@@ -1,4 +1,5 @@
 """Worker-stamped app arguments cross the service boundary, not just query_history."""
+import asyncio
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,6 +13,78 @@ from amplifier_web.service import AppError, AppService
 
 
 TRANSPORT_FIELDS = {'_generationId', '_runtimeSessionId', '_inputBindings', '_inputClients'}
+
+
+def starting_worker(execute):
+    runtime = pytest.importorskip('amplifier_module_loop_live.runtime')
+    activation = pytest.importorskip('amplifier_foundation.session.activation')
+    worker = Worker()
+    worker.runtime = runtime.Runtime('startup-fixture')
+    worker.session = SimpleNamespace(execute=execute)
+    worker.shared_handle = object()
+    worker.activation_gate = activation.ActivationGate()
+    worker.activation = worker.activation_gate.activate()
+    return worker
+
+
+@pytest.mark.parametrize('outcome', ['failure', 'ended', 'cancelled'])
+async def test_native_startup_termination_never_waits_for_ready_or_reports_twice(monkeypatch, outcome):
+    published = []
+    monkeypatch.setattr('amplifier_web.runtime_worker.publish', published.append)
+    async def execute(prompt):
+        if outcome == 'failure':
+            raise ValueError('native startup failed')
+        if outcome == 'cancelled':
+            raise asyncio.CancelledError
+        return 'native execution ended'
+    worker = starting_worker(execute)
+    before = asyncio.all_tasks()
+    error = {'failure': ValueError, 'ended': RuntimeError, 'cancelled': asyncio.CancelledError}[outcome]
+    with pytest.raises(error):
+        await asyncio.wait_for(worker.start_execution(), 1)
+    assert worker.execution.done()
+    assert not published  # Worker.start owns startup diagnostics, not executed().
+    assert not (asyncio.all_tasks() - before)
+
+
+async def test_cancelled_native_startup_joins_ready_waiter_and_keeps_existing_cleanup_owner(monkeypatch):
+    entered, keep_running = asyncio.Event(), asyncio.Event()
+    published = []
+    monkeypatch.setattr('amplifier_web.runtime_worker.publish', published.append)
+    async def execute(prompt):
+        entered.set()
+        await keep_running.wait()
+    worker = starting_worker(execute)
+    before = asyncio.all_tasks()
+    startup = asyncio.create_task(worker.start_execution())
+    await asyncio.wait_for(entered.wait(), 1)
+    startup.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await startup
+    assert not worker.execution.done()
+    assert asyncio.all_tasks() - before == {worker.execution}
+    # Worker._run already cancels and joins both startup and execution on exit.
+    worker.execution.cancel()
+    await asyncio.gather(worker.execution, return_exceptions=True)
+    assert not published and not (asyncio.all_tasks() - before)
+
+
+async def test_native_ready_then_failure_uses_normal_execution_failure_owner(monkeypatch):
+    fail = asyncio.Event()
+    published = []
+    monkeypatch.setattr('amplifier_web.runtime_worker.publish', published.append)
+    async def execute(prompt):
+        await worker.runtime.emit('session.ready')
+        await fail.wait()
+        raise ValueError('failure after readiness')
+    worker = starting_worker(execute)
+    await asyncio.wait_for(worker.start_execution(), 1)
+    assert not worker.execution.done() and not published
+    fail.set()
+    await asyncio.wait_for(worker.shutdown.wait(), 1)
+    assert len(published) == 1
+    assert published[0]['type'] == 'runtime.error'
+    assert published[0]['failureSource'] == 'execution'
 
 
 def coordinator(session_id):

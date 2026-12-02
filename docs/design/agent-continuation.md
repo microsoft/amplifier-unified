@@ -145,6 +145,17 @@ turn is active or completed. Restart reconciles older running projections only
 for the same owner and exact jobs or children in the saved pause. This changes no
 native outcome and never substitutes for the runtime's release proof.
 
+Worker readiness waits for the native loop's existing ready event, after it has
+restored the saved execution. An execution that ends during startup fails that
+startup instead of admitting an early Resume. No delay or retry decides readiness.
+If an earlier maintenance Resume failed before claiming the saved work, the
+existing `conversation.resume` action can continue that exact between-turn pause.
+It checks the original epoch, Cancel revision, owner and retained work, and uses
+the normal native claim. It neither replays the completed parent input nor changes
+the earlier updater receipt. Normal execution events own the current display;
+later progress cannot reverse a confirmed Resume for the same execution. The
+earlier failure remains diagnostic. This adds no consumer Pause/Resume control.
+
 History validation grows with the admitted parent's transcript bytes. Native
 capture hashes it once, and resume validates immediately before and after its
 asynchronous host claim. An inert restored mount does not repeat that scan. The
