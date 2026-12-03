@@ -422,7 +422,7 @@ async def reset(manager,args,command_id=None):
             # The action outcome is already durable; cancellation stops further
             # delivery, not the successful reset or its completed thread work.
             return True
-        detail = ('Selected app data reset. The latest reset recovery set is retained privately; older successful sets were removed.'
+        detail = ('Selected app data reset. The latest recovery set for each reset scope is retained privately; older matching sets were removed.'
                   if result['cleanupComplete'] else 'Reset succeeded; older-backup cleanup incomplete. Retry maintenance.resetCleanup after resolving the reported errors.')
         if result.get('reviewRequired'):
             detail += ' Unresolved attempts or ambiguous legacy recovery copies remain; review them explicitly.'

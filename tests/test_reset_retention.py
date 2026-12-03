@@ -27,8 +27,8 @@ def populate(owner, operation):
             (path / "private-state.tar.gz").write_text("fixture archive")
 
 
-def completed(owner, origin="in-app", tool=None):
-    operation = owner.begin(origin, tool_root=tool)
+def completed(owner, origin="in-app", tool=None, *, coverage="legacy"):
+    operation = owner.begin(origin, tool_root=tool, coverage=coverage)
     populate(owner, operation)
     owner.succeed(operation)
     return operation
@@ -57,6 +57,126 @@ def test_shared_keep_one_physically_removes_all_old_members(tmp_path, origins):
             old_paths = current
         assert owner.state["sequence"] == 3
     assert (manual / "private-state.tar.gz").read_text() == "manual backup"
+
+
+@pytest.mark.parametrize("order", [("legacy", "preferences"), ("preferences", "legacy")])
+def test_different_recovery_coverage_keeps_each_latest_intact_set(tmp_path, order):
+    with policy.lease(tmp_path) as owner:
+        first = {coverage: completed(owner, coverage=coverage) for coverage in order}
+        report = owner.cleanup()
+        assert report["retainedByCoverage"] == first
+        assert report["retainedOperationId"] == first[order[-1]]
+        assert all(path.exists() for operation in first.values() for path in members(owner, operation))
+        # Neither family acquires authority to retire the other's recovery.
+        successor = completed(owner, coverage=order[0])
+        report = owner.cleanup()
+        expected = {**first, order[0]: successor}
+        assert report["retainedByCoverage"] == expected
+        assert not any(path.exists() for path in members(owner, first[order[0]]))
+        assert all(path.exists() for operation in expected.values() for path in members(owner, operation))
+        before = (owner.root / "state.json").read_bytes()
+        assert owner.cleanup() == report
+        assert (owner.root / "state.json").read_bytes() == before
+
+
+def test_preference_intent_versions_the_ledger_without_rewriting_legacy_identity(tmp_path):
+    with policy.lease(tmp_path) as owner:
+        legacy = completed(owner)
+        row = owner.state["operations"][legacy]
+        assert "coverage" not in row and owner.state["version"] == 1
+        before = json.dumps(row, sort_keys=True)
+        markers = {path / policy.MARKER: (path / policy.MARKER).read_bytes() for path in members(owner, legacy)}
+        preferences = owner.begin("in-app", coverage="preferences")
+        saved = json.loads((owner.root / "state.json").read_bytes())
+        assert saved["version"] == 2 and saved["operations"][preferences]["state"] == "pending"
+        assert saved["operations"][preferences]["coverage"] == "preferences"
+        assert json.dumps(saved["operations"][legacy], sort_keys=True) == before
+        assert all(path.read_bytes() == content for path, content in markers.items())
+        assert all(json.loads((path / policy.MARKER).read_bytes())["version"] == 1
+                   for path in members(owner, preferences))
+        # Exercise the prior keep-one reader's version guard before the point
+        # where that owner would select the globally latest reset for cleanup.
+        def previous_reader():
+            if saved.get("version") != 1:
+                raise ValueError("Unrecognized reset recovery state; retained for explicit review")
+            pytest.fail("An unaware cleanup owner accepted scoped recovery")
+        with pytest.raises(ValueError, match="Unrecognized reset recovery state"):
+            previous_reader()
+        owner.fail(preferences)
+    with policy.lease(tmp_path) as reopened:
+        result = reopened.cleanup()
+        assert result["retainedByCoverage"] == {"legacy": legacy}
+        assert result["preservedUnresolved"] == [preferences]
+        assert all(path.exists() for path in members(reopened, legacy))
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_failed_scoped_intent_save_creates_no_recovery_members(tmp_path, monkeypatch, committed):
+    with policy.lease(tmp_path) as owner:
+        completed(owner)
+        before = (owner.root / "state.json").read_bytes()
+        paths = set((tmp_path / "backups").iterdir())
+        write = policy._write
+        def fail_save(path, state):
+            assert state["version"] == 2
+            assert any(row.get("coverage") == "preferences" and row["members"] == []
+                       for row in state["operations"].values())
+            if committed:
+                write(path, state)
+            raise OSError("scoped intent could not be saved")
+        monkeypatch.setattr(policy, "_write", fail_save)
+        with pytest.raises(OSError, match="scoped intent"):
+            owner.begin("in-app", coverage="preferences")
+        if committed:
+            saved = json.loads((owner.root / "state.json").read_bytes())
+            assert saved["version"] == 2
+            assert any(row.get("coverage") == "preferences" and row["state"] == "pending"
+                       for row in saved["operations"].values())
+        else:
+            assert (owner.root / "state.json").read_bytes() == before
+        assert set((tmp_path / "backups").iterdir()) == paths
+
+
+@pytest.mark.parametrize("coverage", [None, False, "all", [], {}])
+def test_unknown_recovery_coverage_refuses_without_cleanup(tmp_path, coverage):
+    with policy.lease(tmp_path) as owner:
+        old = completed(owner)
+        latest = completed(owner)
+        paths = [path for operation in (old, latest) for path in members(owner, operation)]
+        with pytest.raises(ValueError, match="coverage"):
+            owner.begin("in-app", coverage=coverage)
+        owner.state["operations"][old]["coverage"] = coverage
+        owner.save()
+        with pytest.raises(ValueError, match="coverage"):
+            owner.cleanup()
+        assert all(path.exists() for path in paths)
+
+
+@pytest.mark.parametrize("defect", ["old-version", "cli-origin"])
+def test_preferences_cannot_enter_legacy_ledger_or_cli_coverage(tmp_path, defect):
+    with policy.lease(tmp_path) as owner:
+        old = completed(owner)
+        latest = completed(owner, coverage="preferences")
+        if defect == "old-version":
+            owner.state["version"] = 1
+        else:
+            owner.state["operations"][latest]["origin"] = "cli"
+        owner.save()
+        with pytest.raises(ValueError, match="versioned ledger|in-app owner"):
+            owner.cleanup()
+        assert all(path.exists() for operation in (old, latest) for path in members(owner, operation))
+
+
+@pytest.mark.parametrize("damaged", ["legacy", "preferences"])
+def test_incomplete_retained_family_blocks_all_deletion(tmp_path, damaged):
+    with policy.lease(tmp_path) as owner:
+        old = {coverage: completed(owner, coverage=coverage) for coverage in ("legacy", "preferences")}
+        kept = {coverage: completed(owner, coverage=coverage) for coverage in ("legacy", "preferences")}
+        (members(owner, kept[damaged])[0] / "private-state.tar.gz").unlink()
+        with pytest.raises((ValueError, OSError)):
+            owner.cleanup()
+        assert all(path.exists() for operation in old.values() for path in members(owner, operation))
+        assert all(owner.state["operations"][operation]["cleanup"] == "retained" for operation in old.values())
 
 
 def test_pending_failed_and_legacy_never_become_disposable(tmp_path):
