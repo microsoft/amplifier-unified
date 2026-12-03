@@ -6,6 +6,7 @@ database, pauses work, registers a service or handles certificate trust itself.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,24 @@ import tempfile
 
 from . import release_channels as channels
 from .consumer_composition import compose
+from . import update_diagnostics as diagnostics
+
+
+FAILURE_PHASES = {"validate", "resolve", "prepare", "discover", "install", "result-write"}
+
+
+def _failure_line(result):
+    """Small installer-log projection, never a copy of backend output."""
+    phase = result.get("failurePhase")
+    if not isinstance(phase, str) or phase not in FAILURE_PHASES:
+        return None
+    error = result.get("errorType")
+    code = result.get("osError")
+    location = result.get("failureLocation")
+    return "|".join(("AmplifierSetupFailure", phase,
+                     error if isinstance(error, str) and error in diagnostics.ERROR_TYPES else "-",
+                     code if isinstance(code, str) and code in errno.errorcode.values() else "-",
+                     location if diagnostics.failure_location(location) else "-"))
 
 
 def default_destination():
@@ -68,6 +87,7 @@ def _prepare(selection, folder):
 
 
 def install(args):
+    args._phase = "validate"
     if hasattr(os, "getuid") and os.getuid() == 0:
         raise ValueError("Run Amplifier setup as the account that will use it, not as administrator.")
     native_client = getattr(args, "native_client", False)
@@ -78,25 +98,31 @@ def install(args):
         raise ValueError("Choose an absolute installation folder.")
     # The neutral bootstrap cannot execute an old or damaged installation to
     # discover its choice. A verified channel package supplies that reader.
+    args._phase = "resolve"
     selection = channels.resolve(args.channel or channels.DEFAULT)
     # macOS's /tmp (and some TMPDIR values) aliases a physical directory.
     # Allocate our workspace there; keep composition's destination checks strict.
+    args._phase = "prepare"
     temporary_root = Path(tempfile.gettempdir()).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=temporary_root) as temporary:
         folder = Path(temporary)
         initial = folder / "initial"
         initial.mkdir(mode=0o700)
         inputs, prepared = _prepare(selection, initial)
+        args._phase = "discover"
         found = _backend(prepared["python"], {"schemaVersion": 1, "action": "discover",
                          "destination": str(destination)}, folder / "discover.json")
         if found.get("ok") is False or found.get("status") == "unknown":
-            return found
+            return {**found, "failurePhase": "discover"}
+        args._phase = "resolve"
         chosen = channels.channel(args.channel or found.get("channel") or channels.DEFAULT)
         if chosen != selection["channel"]:
             selection = channels.resolve(chosen)
+            args._phase = "prepare"
             chosen_folder = folder / "selected"
             chosen_folder.mkdir(mode=0o700)
             inputs, prepared = _prepare(selection, chosen_folder)
+        args._phase = "install"
         yes = args.yes
         if not yes and not args.json and sys.stdin.isatty():
             yes = input("Install Amplifier and keep your chats and settings? [y/N] ").strip().lower() in {"y", "yes"}
@@ -119,6 +145,8 @@ def install(args):
         if args.no_start:
             request["startup"] = False
         result = _backend(prepared["python"], request, folder / "install.json")
+        if result.get("ok") is False or result.get("status") not in {"ready", "installed"}:
+            result = {**result, "failurePhase": "install"}
         return {**result, "channel": chosen, "release": {
             **{key: recipe[key] for key in ("version", "revision", "target", "sequence")},
             "recipe": selection["artifact"]}}
@@ -140,20 +168,36 @@ def main(argv=None):
     parser.add_argument("--windows-desktop", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--windows-desktop-sha256", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    args._phase = "validate"
     try:
         if args.result_file and not args.result_file.is_absolute():
             raise ValueError("The setup result file must be an absolute path.")
         result = install(args)
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
         result = {"schemaVersion": 1, "ok": False, "status": "failed",
+                  "failurePhase": args._phase, **diagnostics.exception_facts(error),
                   "message": (str(error) if isinstance(error, ValueError) else
                               "Setup could not finish. Check the connection and any saved installation result before trying again.")}
+    exit_code = 1 if result.get("ok") is False else (0 if result.get("status") in {"ready", "installed"} else 2)
+    failure = result
     if args.result_file:
-        _write_new(args.result_file, result)
-    print(json.dumps(result, sort_keys=True) if args.json else result.get("message", result.get("status", "")))
-    if result.get("ok") is False:
-        return 1
-    return 0 if result.get("status") in {"ready", "installed"} else 2
+        try:
+            _write_new(args.result_file, result)
+        except (OSError, ValueError, TypeError) as error:
+            # Installation may have succeeded. Keep that outcome; never retry
+            # effects or overwrite an earlier result to repair reporting.
+            failure = {"failurePhase": "result-write", **diagnostics.exception_facts(error)}
+            result = {**result, "resultFileError": failure}
+            exit_code = 1
+        if exit_code:
+            line = _failure_line(failure)
+            if line:
+                print(line, file=sys.stderr)
+    message = result.get("message", result.get("status", ""))
+    if "resultFileError" in result:
+        message = "Setup could not save its result. Check the installation before trying again."
+    print(json.dumps(result, sort_keys=True) if args.json else message)
+    return exit_code
 
 
 if __name__ == "__main__":

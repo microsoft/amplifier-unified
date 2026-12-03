@@ -1,5 +1,6 @@
 """Packaging only: no installer executes against the test machine's account."""
 import importlib.util
+import errno
 import json
 from pathlib import Path
 import shutil
@@ -15,6 +16,75 @@ from scripts import package_consumer_bootstrap as shared
 from scripts import package_consumer_inno as inno
 from scripts import package_consumer_ubuntu as ubuntu
 from tests.test_online_installer_script import fixture_bootstrap
+
+
+@pytest.mark.parametrize('change', ['original', 'new', 'missing', 'extra', 'duplicate'])
+def test_bootstrap_accepts_only_complete_original_or_current_inventory(tmp_path, change):
+    archive, _ = fixture_bootstrap(tmp_path)
+    with zipfile.ZipFile(archive) as package:
+        entries = {name: package.read(name) for name in package.namelist()}
+    if change == 'original':
+        entries.pop('amplifier_web/update_diagnostics.py')
+    elif change == 'missing':
+        entries.pop('amplifier_web/consumer_bundles.py')
+    elif change == 'extra':
+        entries['private.txt'] = b'not an input'
+    selected = tmp_path / 'selected.pyz'
+    with zipfile.ZipFile(selected, 'x') as package:
+        for name, value in entries.items():
+            package.writestr(name, value)
+        if change == 'duplicate':
+            with pytest.warns(UserWarning, match='Duplicate name'):
+                package.writestr('bootstrap.json', entries['bootstrap.json'])
+    if change in {'original', 'new'}:
+        assert shared.bootstrap(selected, shared.digest(selected))['version'] == '1.2.3'
+        # Retained original composition is still supported without rebuilding it.
+        result = inno.compose(archive=selected, archive_sha256=shared.digest(selected),
+                              target='windows-x86_64', output=tmp_path / 'inno')
+        assert result['bootstrapSha256'] == shared.digest(selected)
+    else:
+        with pytest.raises(ValueError, match='inventory'):
+            shared.bootstrap(selected, shared.digest(selected))
+
+
+def test_real_bootstrap_reports_failure_with_only_stdlib_available(tmp_path):
+    archive = tmp_path / 'real.pyz'
+    shared.build(archive, version='1.2.3', source='a' * 40)
+    result_file = tmp_path / 'result.json'
+    result = subprocess.run([sys.executable, '-I', '-S', '-B', str(archive),
+        '--yes', '--json', '--destination', 'relative', '--result-file', str(result_file)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 1
+    value = json.loads(result.stdout)
+    assert value == json.loads(result_file.read_bytes())
+    assert value['failurePhase'] == 'validate' and value['errorType'] == 'ValueError'
+    assert result.stderr.startswith('AmplifierSetupFailure|validate|ValueError|-|amplifier_web.consumer_online:')
+    assert result.stderr.count('\n') == 1
+
+
+def test_inno_keeps_failure_exit_and_logs_only_validated_closed_facts(tmp_path):
+    from amplifier_web.update_diagnostics import ERROR_TYPES
+    archive, selected = fixture_bootstrap(tmp_path)
+    output = tmp_path / 'inno'
+    inno.compose(archive=archive, archive_sha256=selected['sha256'], target='windows-x86_64', output=output)
+    definitions = (output / 'selection.iss').read_text()
+    assert inno.define('FailureErrorTypes', '|' + '|'.join(['-', *sorted(ERROR_TYPES)]) + '|') in definitions
+    assert inno.define('FailureOSCodes', '|' + '|'.join(['-', *sorted(set(errno.errorcode.values()))]) + '|') in definitions
+    source = (output / 'setup.iss').read_text()
+    assert 'function GetCustomSetupExitCode: Integer;' in source
+    assert 'if SetupFailed then Result := 1;' in source
+    step = source[source.index('procedure CurStepChanged'):]
+    assert step.index('SetupFailed := True;') < step.index('PreparePython;')
+    assert step.index("RaiseException('Amplifier setup did not complete.');") < step.index('SetupFailed := False;')
+    assert step.count('SetupFailed := False;') == 1
+    assert "finally\n    Log('AmplifierSetupWrapper|'" in step
+    assert 'if FailureLine(Output.StdErr[Index]) then begin\n            Log(Output.StdErr[Index]);\n            Break;' in step
+    assert step.count('Log(') == 2 and 'Output.StdOut' not in step
+    assert "SuppressibleMsgBox('Amplifier setup did not finish. For help, share the Setup log.'" in step
+    assert "if Length(Line) > 384 then Exit;" in source
+    assert "if Length(Value) > 240 then Exit;" in source
+    assert "(Length(Value) > 7)" in source
+    assert "'{#FailureErrorTypes}'" in source and "'{#FailureOSCodes}'" in source
 
 
 def test_bootstrap_is_reproducible_runnable_and_hash_bound(tmp_path):

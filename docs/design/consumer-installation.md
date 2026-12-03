@@ -187,6 +187,17 @@ owner's bounded, redacted explanation; it is excluded from app state and exporte
 diagnostics. Both files retain the first failure and are diagnostic evidence, never
 recovery authority. An unavailable diagnostic write does not mask the original failure.
 
+The online bootstrap reports the actual failed phase and the existing
+`update_diagnostics.exception_facts` fields. When its caller requests a result
+file, one bounded stderr marker projects only the fixed phase, known error type,
+OS error code and validated code location. Inno validates those fields before
+keeping them in its ordinary Setup log, together with wrapper phase, started,
+exit-code and output-capture facts. It never logs raw child output, result JSON,
+messages, requests or local paths. A post-install failure keeps Setup's exit
+nonzero even when Inno catches the callback exception. Failure to save the result
+is reported separately from the installation outcome; it neither overwrites an
+earlier result nor repeats installation. Temporary-file cleanup stays unchanged.
+
 For a completed POSIX consumer installation, explicit preparation may replace a
 finished prior Setup operation. The same operation record owns a private repair
 folder containing the staged program, the original installation record and raw

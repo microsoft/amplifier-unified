@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import re
 from pathlib import Path
@@ -76,6 +77,10 @@ def compose(*, archive, archive_sha256, target, output, compiler=None, sign_tool
     definitions = {"BootstrapVersion": metadata["version"], "Target": target,
                    "AllowedArchitecture": "arm64" if target == "windows-aarch64" else "x64compatible",
                    "PythonURL": asset["url"], "PythonSHA256": asset["sha256"], "PythonSize": asset["size"]}
+    sys.path.insert(0, str(ROOT))
+    from amplifier_web.update_diagnostics import ERROR_TYPES
+    definitions["FailureErrorTypes"] = "|" + "|".join(["-", *sorted(ERROR_TYPES)]) + "|"
+    definitions["FailureOSCodes"] = "|" + "|".join(["-", *sorted(set(errno.errorcode.values()))]) + "|"
     native_inputs = (client, client_manifest, prerequisite, prerequisite_manifest)
     desktop = None
     if any(value is not None for value in native_inputs):

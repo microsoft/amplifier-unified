@@ -10,6 +10,7 @@ import sys
 
 from . import release_channels
 from .consumer_bundles import _object
+from .update_diagnostics import exception_facts
 
 
 async def run(value):
@@ -82,6 +83,7 @@ def main(argv=None):
     parser.add_argument("--request", type=Path, required=True)
     parser.add_argument("--native-client", action="store_true")
     args = parser.parse_args(argv)
+    phase = "validate"
     try:
         raw = args.request.read_bytes()
         if len(raw) > 128 * 1024:
@@ -89,9 +91,12 @@ def main(argv=None):
         value = json.loads(raw, object_pairs_hook=_object)
         if not isinstance(value, dict) or args.native_client != value.get("nativeClient", False):
             raise ValueError("The native setup mode does not match its request.")
+        if value.get("schemaVersion") == 1 and value.get("action") in ("discover", "install"):
+            phase = value["action"]
         result = asyncio.run(run(value))
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
-        result = {"schemaVersion": 1, "ok": False, "status": "failed", "message": str(error)}
+        result = {"schemaVersion": 1, "ok": False, "status": "failed", "message": str(error),
+                  "failurePhase": phase, **exception_facts(error)}
     print(json.dumps(result, sort_keys=True))
     return 1 if result.get("ok") is False else 0
 

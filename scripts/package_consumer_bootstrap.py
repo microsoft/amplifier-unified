@@ -13,7 +13,8 @@ from urllib.parse import urlsplit
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ("release_channels", "consumer_composition", "consumer_bundles", "consumer_online")
+ORIGINAL_MODULES = ("release_channels", "consumer_composition", "consumer_bundles", "consumer_online")
+MODULES = (*ORIGINAL_MODULES, "update_diagnostics")
 TARGETS = {
     "darwin-aarch64": "aarch64-apple-darwin", "darwin-x86_64": "x86_64-apple-darwin",
     "linux-aarch64": "aarch64-unknown-linux-gnu", "linux-x86_64": "x86_64-unknown-linux-gnu",
@@ -54,8 +55,12 @@ def bootstrap(path, expected_sha256):
         raise ValueError("The shared setup bootstrap differs from its selected checksum")
     with zipfile.ZipFile(path) as package:
         expected = {"__main__.py", "amplifier_web/__init__.py", "LICENSE", "bootstrap.json"}
-        expected.update(f"amplifier_web/{name}.py" for name in MODULES)
-        if len(package.namelist()) != len(expected) or set(package.namelist()) != expected:
+        expected.update(f"amplifier_web/{name}.py" for name in ORIGINAL_MODULES)
+        # Native composition may reuse an immutable original bootstrap. New
+        # builds always include diagnostics; no other partial inventory is valid.
+        names = package.namelist()
+        if (len(names) != len(set(names)) or set(names) not in (
+                expected, expected | {"amplifier_web/update_diagnostics.py"})):
             raise ValueError("The shared setup bootstrap has an unexpected source inventory")
         metadata = json.loads(package.read("bootstrap.json"))
     if metadata.get("schemaVersion") != 1 or metadata.get("pythonMinimum") != "3.13":
