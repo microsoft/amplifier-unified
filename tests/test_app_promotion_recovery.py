@@ -224,6 +224,90 @@ async def test_successful_cold_probe_keeps_normal_managed_restart(promoted):
     promoted.restart.assert_awaited_once_with(promoted.manager)
 
 
+@pytest.mark.parametrize("outcome", ["ready", "scan-error", "cancel", "cancel-worker-error",
+                                    "changed-pointer", "changed-replacement", "pending-restart"])
+async def test_promoted_payload_read_keeps_loop_usable_and_settles_before_release(
+        promoted, monkeypatch, outcome):
+    import threading
+    from test_update_readiness import HeldOwner
+
+    manager, service = promoted.manager, promoted.service
+    promoted.candidate_failure = None
+    original = generations.executable
+    held = HeldOwner(None, questions=1)
+    completed = threading.Event()
+
+    def read(target):
+        held(None)
+        try:
+            if outcome in {"scan-error", "cancel-worker-error"}:
+                raise ValueError("The promoted payload changed during verification")
+            return original(target)
+        finally:
+            completed.set()
+
+    monkeypatch.setattr(generations, "executable", read)
+    task = asyncio.create_task(app_updates.activate(manager))
+    try:
+        await held.started(0)
+        assert await asyncio.wait_for(asyncio.sleep(0, result="heartbeat"), 1) == "heartbeat"
+        pointer = generations.active(manager.home)
+        assert pointer is not None and not task.done() and not completed.is_set()
+        assert manager.lock.locked() and manager._replacing
+        assert saved_updates(service)["pendingReplacement"]
+        assert work_paused(service.state) and not promoted.probe_calls
+        promoted.restart.assert_not_awaited()
+        if outcome.startswith("cancel"):
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done() and not completed.is_set()
+                assert manager.lock.locked() and manager._replacing
+                assert generations.active(manager.home) == pointer
+                assert saved_updates(service)["pendingReplacement"]
+        elif outcome == "changed-pointer":
+            path = manager.home / "updates/application-active.json"
+            changed = json.loads(path.read_text())
+            changed["bootstrap"]["digest"] = "another-bootstrap"
+            path.write_text(json.dumps(changed))
+        elif outcome == "changed-replacement":
+            # In-place mutation must not also alter the comparison snapshot.
+            service.state["updates"]["pendingReplacement"]["attemptId"] = "newer-attempt"
+        elif outcome == "pending-restart":
+            service.state["updates"]["pendingRestart"] = {"attemptId": "other-restart"}
+        held.go()
+        if outcome.startswith("cancel"):
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert generations.active(manager.home) == pointer
+            assert saved_updates(service)["pendingReplacement"]
+            assert service.state["updates"]["phase"] == "interrupted"
+            assert not promoted.probe_calls  # No late verification or rollback after Cancel.
+        else:
+            await task
+            if outcome == "ready":
+                promoted.restart.assert_awaited_once_with(manager)
+                assert service.state["updates"]["pendingRestart"]
+            elif outcome == "scan-error":
+                assert generations.active(manager.home) is None
+                assert not work_paused(service.state)
+                assert "restored" in service.state["updates"]["detail"].lower()
+                assert promoted.probe_calls == [promoted.old_python]
+            else:
+                assert generations.active(manager.home) is not None
+                assert service.state["updates"]["pendingReplacement"]
+                assert all(python == promoted.old_python for python in promoted.probe_calls)
+        assert completed.is_set() and not manager.lock.locked()
+        if outcome != "ready":
+            promoted.restart.assert_not_awaited()
+            assert service.state["updates"]["phase"] in {"error", "interrupted"}
+            if outcome != "scan-error":
+                assert work_paused(service.state)
+    finally:
+        held.go()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @pytest.mark.parametrize("promoted", [None, "generation", "consumer"], indirect=True)
 @pytest.mark.parametrize("outcome", ["missing-current-proof", "restart", "restore", "changed-current-proof"])
 async def test_windows_recovery_uses_current_installation_not_historical_manual_record(

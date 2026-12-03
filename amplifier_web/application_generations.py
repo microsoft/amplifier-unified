@@ -540,8 +540,11 @@ def delegate(argv=None):
         return
     # The private generation's interpreter and packages must still agree. The
     # serving host performs its separate health/readiness qualification too.
-    python = executable(target)
-    verify_candidate(target)
+    runtime = verify_candidate(target)
+    # Consumer verification already resolved the interpreter through a complete
+    # inventory. Keep the post-probe inventory below: the graph child may have
+    # changed payload bytes, so its earlier runtime is not launch authority.
+    python = runtime.python if runtime is not None else executable(target)
     packaged = environment(target)
     if packaged:
         os.environ.update(packaged)

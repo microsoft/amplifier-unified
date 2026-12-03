@@ -928,7 +928,17 @@ async def _activate(manager, *, force=None, holds=None):
             target = manager.diagnostics.sync('replacement-promote', promote, manager.home, validated, bootstrap)
             promoted = target
             from .application_generations import executable as generation_executable
-            installed_python = generation_executable(target)
+            from .consumer_setup_operations import _settled_thread
+            expected_replacement = copy.deepcopy(replacement)
+            # A complete payload read must not block health/Cancel or outlive
+            # the replacement owner when it is cancelled.
+            installed_python = await manager.diagnostics.run('replacement-executable',
+                _settled_thread, generation_executable, target)
+            async with manager.service.lock:
+                state = manager.service.state['updates']
+                if (state.get('pendingReplacement') != expected_replacement
+                        or state.get('pendingRestart') or active(manager.home) != target):
+                    raise ValueError('The application launch target or replacement changed during verification')
         else:
             await manager.diagnostics.run('replacement-install',process,uv,'tool','install','--force',*resolution_args,install_requirement(release['revision'],extras,artifact),env=git_environment(),timeout=900)
             # The serving interpreter may belong to an older active generation.
