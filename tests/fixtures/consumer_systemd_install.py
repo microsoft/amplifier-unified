@@ -2171,6 +2171,7 @@ class RetainedUpdate(InstalledJourney):
         return self.api(method, path, payload, **kwargs)
 
     def require_idle(self):
+        from amplifier_web.update_blockers import configuration_work
         updates = self.saved_record('global', 'updates') or {}
         drain = updates.get('drain') or {}
         management = self.saved_record('global', 'management') or {}
@@ -2182,7 +2183,14 @@ class RetainedUpdate(InstalledJourney):
         for sid in self.original['preservation']:
             row = self.host.session(sid)
             work_preservation(row)
-            if not row or row.get('status') == 'running' or row.get('execution'):
+            # Host.session includes execution:null for an absent optional tree.
+            # Retain a real historical tree (including its usage object) and use
+            # the existing activity owner; object presence is not running work.
+            # The complete original row must still match the stopped witness,
+            # so changed/unknown execution cannot be admitted as historical.
+            current = {key: value for key, value in row.items() if key != 'execution' or value is not None}
+            if (row != self.original.get('sessions', {}).get(sid)
+                    or configuration_work(current) is not None):
                 raise ValueError('An original chat has active or unknown work')
 
     def original_protected(self):

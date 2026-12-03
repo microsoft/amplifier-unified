@@ -2022,3 +2022,221 @@ def test_retained_cleanup_refuses_foreign_chat_before_clearing_any_draft(role):
     chats[role] = 'old-original'
     with pytest.raises(ValueError, match='only the two new'):
         proof.cleanup_chats(SimpleNamespace(require_no_inference=lambda: None, requests=[]), chats, retain=True)
+
+
+@pytest.fixture
+def actual_retained_idle_rows():
+    # Exact three Host.session rows from stopped cbf0329f and independently
+    # observed unchanged by admission-refusal bd91cf1a. The complete usage
+    # object is deliberately retained: a nonempty historical tree is not work.
+    return {'5df78934-bd1c-5984-b104-a02c7f798b30': {'archivedAt': None,
+                                          'collaborationGeneration': None,
+                                          'execution': {'aggregateUsage': {'cacheReadTokens': 0,
+                                                                           'cacheWriteTokens': 0,
+                                                                           'calls': 0,
+                                                                           'costPendingCalls': 0,
+                                                                           'costType': 'unavailable',
+                                                                           'costUsd': 0.0,
+                                                                           'estimatedCalls': 0,
+                                                                           'grossInputTokens': 0,
+                                                                           'grossTotalTokens': 0,
+                                                                           'inputTokens': 0,
+                                                                           'metricKnownCalls': {'cacheReadTokens': 0,
+                                                                                                'cacheWriteTokens': 0,
+                                                                                                'grossInputTokens': 0,
+                                                                                                'grossTotalTokens': 0,
+                                                                                                'inputTokens': 0,
+                                                                                                'outputTokens': 0,
+                                                                                                'reasoningTokens': 0,
+                                                                                                'totalTokens': 0},
+                                                                           'outputTokens': 0,
+                                                                           'pricedCalls': 0,
+                                                                           'reasoningTokens': 0,
+                                                                           'tokenPendingCalls': 0,
+                                                                           'tokenUnknownCalls': 0,
+                                                                           'totalTokens': 0,
+                                                                           'unknownCalls': 0},
+                                                        'currentTurnId': None,
+                                                        'nodes': [],
+                                                        'retiredUsageNodes': [],
+                                                        'turns': []},
+                                          'generations': None,
+                                          'id': '5df78934-bd1c-5984-b104-a02c7f798b30',
+                                          'interruptionRevision': 0,
+                                          'messages': [],
+                                          'nativeProject': None,
+                                          'nextMessage': None,
+                                          'nextMessageRevision': None,
+                                          'queuedMessages': None,
+                                          'runtimeSessionId': None,
+                                          'selection': {'instance': 'installed-014142-to-014143',
+                                                        'model': 'gpt-4.1-mini'},
+                                          'status': 'interrupted',
+                                          'title': 'Owned installed update work',
+                                          'workspace': '/home/lifecycle42/Installed Amplifier '
+                                                       '014142/app/chats/5df78934-bd1c-5984-b104-a02c7f798b30/files'},
+ 'a54465a3-a534-54ca-8fbd-d1550df013cb': {'archivedAt': None,
+                                          'collaborationGeneration': None,
+                                          'execution': None,
+                                          'generations': None,
+                                          'id': 'a54465a3-a534-54ca-8fbd-d1550df013cb',
+                                          'interruptionRevision': 1,
+                                          'messages': [],
+                                          'nativeProject': None,
+                                          'nextMessage': None,
+                                          'nextMessageRevision': None,
+                                          'queuedMessages': {'items': [{'attachments': [],
+                                                                        'canSendNow': True,
+                                                                        'configuration': {'bundle': 'work',
+                                                                                          'selection': {'instance': 'installed-014142-to-014143',
+                                                                                                        'model': 'gpt-4.1-mini'}},
+                                                                        'createdAt': 1796320652.8331156,
+                                                                        'id': '082ec4a0-6785-52c4-b8d0-8280fb836f89',
+                                                                        'text': 'Keep this new maintenance input '
+                                                                                'held.'}],
+                                                             'revision': 2,
+                                                             'status': 'held'},
+                                          'runtimeSessionId': None,
+                                          'selection': {'instance': 'installed-014142-to-014143',
+                                                        'model': 'gpt-4.1-mini'},
+                                          'status': 'stopped',
+                                          'title': 'Owned preference maintenance',
+                                          'workspace': '/home/lifecycle42/Installed Amplifier '
+                                                       '014142/app/chats/a54465a3-a534-54ca-8fbd-d1550df013cb/files'},
+ 'dbbe0191-456a-5fa3-90f5-513a5189d566': {'archivedAt': None,
+                                          'collaborationGeneration': None,
+                                          'execution': None,
+                                          'generations': None,
+                                          'id': 'dbbe0191-456a-5fa3-90f5-513a5189d566',
+                                          'interruptionRevision': 1,
+                                          'messages': [],
+                                          'nativeProject': None,
+                                          'nextMessage': None,
+                                          'nextMessageRevision': None,
+                                          'queuedMessages': {'items': [{'attachments': [],
+                                                                        'canSendNow': True,
+                                                                        'configuration': {'bundle': 'work',
+                                                                                          'selection': {'instance': 'installed-014142-to-014143',
+                                                                                                        'model': 'gpt-4.1-mini'}},
+                                                                        'createdAt': 1796315897.976988,
+                                                                        'id': '26b068b8-a417-5fec-b19f-d03ac413afbe',
+                                                                        'text': 'Keep this original held input '
+                                                                                'unsent.'}],
+                                                             'revision': 2,
+                                                             'status': 'held'},
+                                          'runtimeSessionId': None,
+                                          'selection': {'instance': 'installed-014142-to-014143',
+                                                        'model': 'gpt-4.1-mini'},
+                                          'status': 'stopped',
+                                          'title': 'Owned installed update held',
+                                          'workspace': '/home/lifecycle42/Installed Amplifier '
+                                                       '014142/app/chats/dbbe0191-456a-5fa3-90f5-513a5189d566/files'}}
+
+
+@pytest.fixture
+def retained_idle(actual_retained_idle_rows):
+    import copy
+    f = public_fixture()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.original = {'sessions': copy.deepcopy(actual_retained_idle_rows),
+                      'preservation': {sid: f.proof_api().digest(f.work_preservation(row))
+                                       for sid, row in actual_retained_idle_rows.items()}}
+    proof.host = SimpleNamespace(session=lambda sid: actual_retained_idle_rows.get(sid))
+    proof.saved_record = lambda kind, key: {'phase': 'installed', 'drain': {'phase': 'released'}} if key == 'updates' else {}
+    return f, proof, actual_retained_idle_rows
+
+
+def test_retained_idle_accepts_actual_interrupted_tree_and_both_held_chats(retained_idle):
+    import copy
+    from amplifier_web.update_blockers import configuration_work
+    f, proof, actual_retained_idle_rows = retained_idle
+    for row in actual_retained_idle_rows.values():
+        canonical = {key: value for key, value in row.items() if key != 'execution' or value is not None}
+        assert configuration_work(canonical) is None
+    before = copy.deepcopy(actual_retained_idle_rows)
+    proof.require_idle()
+    assert actual_retained_idle_rows == before == proof.original['sessions']
+    assert proof.original['preservation']['5df78934-bd1c-5984-b104-a02c7f798b30'] == '341b760918a0be03bc3c7409e8a62ca4027cbe7d6d6dc86e2dcad7c48d3d167a'
+
+
+@pytest.mark.parametrize('status', ['running', 'working', 'starting', 'stopping', 'paused', 'unknown', 'ready', None])
+def test_retained_idle_refuses_nonquiescent_status_even_in_original_witness(retained_idle, status):
+    f, proof, rows = retained_idle
+    sid = next(iter(rows))
+    # Equality to stopped evidence alone never grants activity authority.
+    rows[sid]['status'] = proof.original['sessions'][sid]['status'] = status
+    with pytest.raises(ValueError, match='active or unknown work'):
+        proof.require_idle()
+
+
+@pytest.mark.parametrize('status', ['idle', 'error', 'stopped'])
+def test_retained_idle_refuses_changed_quiescent_status(retained_idle, status):
+    f, proof, rows = retained_idle
+    rows[next(iter(rows))]['status'] = status
+    with pytest.raises(ValueError, match='active or unknown work'):
+        proof.require_idle()
+
+
+@pytest.mark.parametrize('change', ['current-turn', 'running-turn', 'queued-turn', 'pending-node', 'unknown-node',
+    'removed-tree', 'empty-tree', 'usage', 'held-input', 'stop', 'identity', 'missing-chat', 'missing-original'])
+def test_retained_idle_refuses_any_changed_original_work_or_preservation(retained_idle, change):
+    f, proof, rows = retained_idle
+    sid = next(iter(rows))
+    row = rows[sid]
+    if change == 'current-turn': row['execution']['currentTurnId'] = 'new'
+    if change == 'running-turn': row['execution']['turns'] = [{'id': 'new', 'phase': 'running'}]
+    if change == 'queued-turn': row['execution']['turns'] = [{'id': 'new', 'phase': 'queued'}]
+    if change == 'pending-node': row['execution']['nodes'] = [{'id': 'new', 'phase': 'pending'}]
+    if change == 'unknown-node': row['execution']['nodes'] = [{'id': 'new', 'phase': 'unknown'}]
+    if change == 'removed-tree': row['execution'] = None
+    if change == 'empty-tree': row['execution'] = {}
+    if change == 'usage': row['execution']['aggregateUsage']['calls'] = 1
+    if change == 'held-input': rows['a54465a3-a534-54ca-8fbd-d1550df013cb']['queuedMessages']['items'][0]['text'] = 'changed'
+    if change == 'stop': row['interruptionRevision'] += 1
+    if change == 'identity': row['id'] = 'new'
+    if change == 'missing-chat': rows.pop(sid)
+    if change == 'missing-original': proof.original['sessions'].pop(sid)
+    with pytest.raises(ValueError):
+        proof.require_idle()
+
+
+def test_retained_idle_refuses_running_turn_even_if_original_witness_matches(retained_idle):
+    import copy
+    f, proof, rows = retained_idle
+    sid = next(iter(rows))
+    rows[sid]['execution']['turns'] = [{'id': 'active', 'phase': 'running'}]
+    proof.original['sessions'][sid] = copy.deepcopy(rows[sid])
+    with pytest.raises(ValueError, match='active or unknown work'):
+        proof.require_idle()
+
+
+@pytest.mark.parametrize('owner,phase', [('updates', phase) for phase in
+    ('checking', 'staging', 'installing', 'activating', 'awaiting_restart', 'interrupted', 'error')]
+    + [('management', phase) for phase in ('working', 'queued', 'unknown')])
+def test_retained_idle_keeps_existing_operation_fences_with_historical_chat(retained_idle, owner, phase):
+    f, proof, rows = retained_idle
+    proof.saved_record = lambda kind, key: {'phase': phase} if key == owner else {}
+    with pytest.raises(ValueError, match='existing operation'):
+        proof.require_idle()
+
+
+@pytest.mark.parametrize('blocker', ['runtime', 'configuration', 'operation'])
+def test_retained_idle_still_requires_authenticated_runtime_blockers_before_any_action(retained_idle, monkeypatch, blocker):
+    f, proof, rows = retained_idle
+    proof.value = {'baseline': {}, 'provider': {
+        'id': f.CASE, 'module': 'provider-openai', 'baseUrl': 'http://127.0.0.1:44051/v1'}}
+    proof.record = {}
+    proof.health = lambda target: {'dataIdentity': 'same'}
+    proof.retained_protected = proof.original_protected = lambda: {'same': True}
+    proof.state = lambda: {'settings': {'updates': {'autoCheck': False, 'autoInstall': False}},
+                          'updates': {'blockers': [{'kind': blocker, 'state': 'unknown'}]}}
+    proof.action = proof.effect = proof.seed_chats = lambda *a, **kw: pytest.fail('No action before actual runtime authority')
+    monkeypatch.setattr(f.InstalledMaintenance, 'attach', lambda *a: pytest.fail('No new client before actual runtime authority'))
+    monkeypatch.setattr(f, 'service_state', lambda: {'MainPID': '123', 'ActiveState': 'active'})
+    class Listener:
+        def __init__(self, **kw): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+    monkeypatch.setattr(f, 'NoInference', Listener)
+    with pytest.raises(ValueError, match='retained state or update preferences'):
+        proof.run()
