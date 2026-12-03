@@ -2531,6 +2531,216 @@ def test_retained_after_check_constructor_and_terminal_keep_original_journal_imm
         active.terminal_record(terminal)
 
 
+@pytest.fixture
+def retained_after_work(retained_after_check, monkeypatch):
+    import copy
+    import os
+    f, proof, seed, check_descriptor, freeze_check, current = retained_after_check
+    for value in (proof.value, seed['request']):
+        value.update(root=str(proof.root), uid=os.getuid())
+    seed['journey']['requestDigest'] = f.proof_api().digest(seed['request'])
+    freeze_check()
+    proof.after_check = f.retained_check_original(proof.value, check_descriptor)
+    request = copy.deepcopy(seed['request'])
+    prior = copy.deepcopy(seed['journey'])
+    prior.update(phase='after-check', errorType='RuntimeError', error='The app did not return a bounded successful response.',
+        effects={}, originalCheck=copy.deepcopy(check_descriptor), controller={'pid': 360, 'birth': '278127787'})
+    current['commands']['work'] = [True, {'accepted': True, 'revision': 266}]
+    prior['actions']['work'] = {'id': f.retained_id('work'), 'action': 'runtime.control', 'status': 'accepted',
+        'receipt': {**current['commands']['work'][1], 'hostInstanceId': 'same', 'stateRevision': 266}}
+    directory = proof.output / 'owned-work'
+    directory.mkdir(mode=0o700)
+    info = directory.stat()
+    work = {'schemaVersion': 1, 'uid': os.getuid(), 'directory': str(directory), 'seconds': 480,
+        'nonce': '0420135844dd42b7b22a47225101a9d6', 'python': str(proof.root / 'bootstrap/python/bin/python3.13'),
+        'fixtureSha256': request['fixtureHashes']['consumer_systemd_install.py']}
+    ready = {'pid': 380, 'birth': '278129226', 'nonce': work['nonce'],
+             'directoryDevice': info.st_dev, 'directoryInode': info.st_ino}
+    result = {'callId': f.RETAINED_OLD_CALL, 'result': {'success': False, 'error': None, 'output': {
+        'returncode': 1, 'stdout': '', 'stderr': 'TimeoutError: The owned command reached its fixed bound without release\n'}}}
+    current['rows']['work'].update(status='ready', execution={'currentTurnId': None, 'nodes': [], 'turns': []})
+    terminal = dict.fromkeys(('readOnly', 'controllerExited', 'workProcessExited', 'listenerClosed',
+        'remainingElevenAbsent', 'originalsEqual', 'protectedEqual', 'independentProfilesEqual'), True)
+    terminal.update(workWitness=ready, releaseExists=False, completedExists=False, health=prior['beforeHealth'],
+        service=prior['beforeService'], workManagement={'phase': 'ready', 'error': None},
+        originalCheckIntent=current['updates']['intentRevision'], originalCheckTiming=current['updates']['checkTiming'],
+        ownerPhase='available', ownerPending=dict.fromkeys(('pendingApp', 'pendingRelease', 'pendingReplacement', 'pendingRestart')),
+        workRuntimeResult=result, workRuntimeRow={'tool.invoke': result}, workSession=copy.deepcopy(current['rows']['work']),
+        commandReceipts=copy.deepcopy(current['commands']))
+    rows = {'request': request, 'journey': prior, 'work': work, 'ready': ready,
+            'controller': {'exitCode': 1}, 'terminal': {'exitCode': 0, 'stderr': '', 'result': terminal}}
+    descriptor = {}
+    def freeze():
+        binding = {}
+        parents = {'inputs': Path(proof.value['home']) / (f.RETAINED_UPDATE + '-inputs'),
+                   'output': proof.output, 'work': directory}
+        for name, (location, filename, _) in f.RETAINED_WORK_ORIGINALS.items():
+            if name == 'terminal': terminal['originalJourneySha256'] = descriptor['journey']['sha256']
+            path = parents[location] / filename
+            f.proof_api().write(path, rows[name])
+            sha = f.proof_api().digest(path.read_bytes())
+            descriptor[name] = {'path': str(path), 'sha256': sha}
+            binding[name] = location, filename, sha
+        monkeypatch.setattr(f, 'RETAINED_WORK_ORIGINALS', binding)
+    freeze()
+    proof.after_work = f.retained_work_original(proof.value, descriptor)
+    current['nextWork'] = [False, None]
+    current['runtime'] = copy.deepcopy(terminal['workRuntimeRow'])
+    current['management'] = {f.retained_id('work'): copy.deepcopy(terminal['workManagement'])}
+    old_command = proof.host.command
+    proof.host.command = lambda identity: tuple(current['nextWork']) if identity == f.RETAINED_NEXT_WORK else old_command(identity)
+    proof.saved_record = lambda kind, identity: current['runtime'] if kind == 'runtime' else current['management']
+    return f, proof, rows, descriptor, freeze, current
+
+
+def test_retained_after_work_admits_exact_natural_failure_without_reinterpreting_it(retained_after_work):
+    f, proof, rows, descriptor, _, current = retained_after_work
+    original = f.retained_work_original(proof.value, descriptor)
+    assert original['terminal']['workRuntimeResult']['result']['success'] is False
+    assert original['terminal']['workManagement']['phase'] == 'ready'
+    assert proof.require_work_observer_original() == available_public_update(proof.value['target'])
+    assert proof.action_id('work') == f.RETAINED_NEXT_WORK != f.retained_id('work')
+    assert all(proof.action_id(step) == f.retained_id(step) for step in f.RETAINED_STEPS if step != 'work')
+    assert proof.work_spec(True)['directory'] == str(proof.output / 'owned-work-after-observer')
+    assert proof.work_spec(True)['nonce'] == '4e1be962aa4950ad924f691795c15338'
+    assert proof.work_spec(True)['seconds'] == 480
+    assert current['runtime'] == rows['terminal']['result']['workRuntimeRow']
+
+
+@pytest.mark.parametrize('change', ['request-scope', 'request-companion', 'old-action', 'extra-action', 'effect',
+    'phase', 'failure', 'controller-exit', 'terminal-exit', 'released', 'completed', 'work-pending', 'work-result',
+    'call', 'bool-returncode', 'stderr', 'runtime-row', 'session-history', 'old-receipt', 'remaining-receipt',
+    'nonce', 'work-bound', 'old-fixture', 'witness', 'terminal-health', 'original-check', 'descriptor', 'bytes', 'alias'])
+def test_retained_after_work_refuses_changed_or_unknown_predecessor(retained_after_work, change):
+    f, proof, rows, descriptor, freeze, _ = retained_after_work
+    terminal = rows['terminal']['result']
+    if change == 'request-scope': rows['request']['provider']['id'] = 'other'
+    if change == 'request-companion': rows['request']['fixtureHashes']['consumer_wsl_service_update.py'] = 'other'
+    if change == 'old-action': rows['journey']['actions']['work']['id'] = f.RETAINED_NEXT_WORK
+    if change == 'extra-action': rows['journey']['actions']['app'] = {}
+    if change == 'effect': rows['journey']['effects']['release-owned-command'] = {}
+    if change == 'phase': rows['journey']['phase'] = 'journey'
+    if change == 'failure': rows['journey']['status'] = 'complete'
+    if change == 'controller-exit': rows['controller']['exitCode'] = 0
+    if change == 'terminal-exit': rows['terminal']['exitCode'] = 1
+    if change == 'released': terminal['releaseExists'] = True
+    if change == 'completed': terminal['completedExists'] = True
+    if change == 'work-pending': terminal['workManagement']['phase'] = 'working'
+    if change == 'work-result': terminal['workRuntimeResult']['result']['success'] = True
+    if change == 'call': terminal['workRuntimeResult']['callId'] = 'other'
+    if change == 'bool-returncode': terminal['workRuntimeResult']['result']['output']['returncode'] = True
+    if change == 'stderr': terminal['workRuntimeResult']['result']['output']['stderr'] = 'unknown'
+    if change == 'runtime-row': terminal['workRuntimeRow'] = {}
+    if change == 'session-history': terminal['workSession']['messages'] = [{'text': 'new input'}]
+    if change == 'old-receipt': terminal['commandReceipts']['work'][1]['revision'] += 1
+    if change == 'remaining-receipt': terminal['commandReceipts']['app'] = [True, {}]
+    if change == 'nonce': rows['work']['nonce'] = '0' * 32
+    if change == 'work-bound': rows['work']['seconds'] += 1
+    if change == 'old-fixture': rows['work']['fixtureSha256'] = 'other'
+    if change == 'witness': terminal['workWitness'] = {}
+    if change == 'terminal-health': terminal['health'] = {}
+    if change == 'original-check': rows['journey']['originalCheck']['request']['sha256'] = '0' * 64
+    freeze()
+    if change == 'descriptor': descriptor['journey']['sha256'] = '0' * 64
+    if change == 'bytes': Path(descriptor['journey']['path']).write_text('{}')
+    if change == 'alias':
+        path = Path(descriptor['work']['path'])
+        path.rename(path.with_name('retained.json')); path.symlink_to(path.with_name('retained.json'))
+    with pytest.raises((ValueError, RuntimeError)):
+        f.retained_work_original(proof.value, descriptor)
+
+
+@pytest.mark.parametrize('change', ['controller', 'old-controller', 'child', 'service', 'health', 'intent', 'timing',
+    'pending', 'blocker', 'target', 'preferences', 'work-row', 'held-row', 'runtime', 'management', 'call',
+    'draft', 'profiles', 'next-command', 'next-directory', 'released', 'completed', 'directory-inode',
+    'directory-mode', 'old-command', 'unused-command'])
+def test_retained_after_work_rechecks_terminal_and_absence_before_any_effect(retained_after_work, monkeypatch, change):
+    f, proof, _, _, _, current = retained_after_work
+    if change in ('controller', 'old-controller', 'child'):
+        owner = proof.after_work['journey']['controller'] if change == 'controller' else (
+            proof.after_check[0]['controller'] if change == 'old-controller' else proof.after_work['ready'])
+        monkeypatch.setattr(f, 'process_birth', lambda pid: owner['birth'] if pid == owner['pid'] else None)
+    if change == 'service': current['service']['MainPID'] = '999'
+    if change == 'health': current['health']['instanceId'] = 'different'
+    if change == 'intent': current['updates']['intentRevision'] += 1
+    if change == 'timing': current['updates']['checkTiming']['finishedAt'] += 1
+    if change == 'pending': current['updates']['pendingApp'] = {'unknown': True}
+    if change == 'blocker': current['updates']['blockers'] = [{'kind': 'runtime'}]
+    if change == 'target': current['updates']['application']['revision'] = 'other'
+    if change == 'preferences':
+        state = proof.state()
+        state['settings']['updates']['autoCheck'] = True
+        proof.state = lambda: state
+    if change in ('work-row', 'held-row'): current['rows'][change.split('-')[0]]['title'] = 'changed'
+    if change == 'runtime': current['runtime'] = None
+    if change == 'management': current['management'] = {}
+    if change == 'call': current['runtime']['tool.invoke']['callId'] = 'other'
+    if change == 'draft': current['snapshot']['heldInputAndDraft'] = 'changed'
+    if change == 'profiles': current['profiles'] = {}
+    if change == 'next-command': current['nextWork'] = [True, {}]
+    if change == 'next-directory': (proof.output / 'owned-work-after-observer').symlink_to('/missing')
+    if change in ('released', 'completed'):
+        (proof.output / 'owned-work' / ('release.json' if change == 'released' else 'completed.json')).symlink_to('/missing')
+    if change == 'directory-inode':
+        path = proof.output / 'owned-work'; path.rename(path.with_name('old-work')); path.mkdir(mode=0o700)
+    if change == 'directory-mode': (proof.output / 'owned-work').chmod(0o755)
+    if change == 'old-command': current['commands']['work'][1]['revision'] += 1
+    if change == 'unused-command': current['commands']['app'] = [True, {}]
+    with pytest.raises((ValueError, RuntimeError)):
+        proof.require_work_observer_original()
+    assert not (proof.output / 'after-work-observer.json').exists()
+
+
+def test_retained_after_work_constructor_tail_and_final_lineage_preserve_originals(retained_after_work, monkeypatch):
+    from amplifier_web import consumer_installation, consumer_setup_operations, application_generations
+    f, proof, rows, descriptor, _, _ = retained_after_work
+    original_bytes = {key: Path(item['path']).read_bytes() for key, item in descriptor.items()}
+    proof.host.home = proof.root / 'app'
+    binding = {'installed': {'same': True}, 'operation': {'same': True}, 'protected': {'connections': 'same'}}
+    monkeypatch.setattr(f, 'retained_request', lambda value: value)
+    monkeypatch.setattr(f, 'retained_evidence', lambda value: binding)
+    monkeypatch.setattr(f, 'installed44_admitted', lambda *a: None)
+    monkeypatch.setattr(f.proof_api(), 'Host', lambda home: proof.host)
+    monkeypatch.setattr(consumer_installation, 'record', lambda home: binding['installed'])
+    monkeypatch.setattr(consumer_setup_operations, 'read', lambda path: binding['operation'])
+    monkeypatch.setattr(application_generations, 'binding_bytes', lambda home: None)
+    for name in ('require_idle', 'health', 'state', 'protected', 'independent_profiles', 'saved_record'):
+        method = getattr(proof, name)
+        monkeypatch.setattr(f.RetainedUpdate, name, lambda self, *a, method=method: method(*a))
+    monkeypatch.setattr(f.RetainedUpdate, 'retained_protected', lambda self: {'all': 'same'})
+    monkeypatch.setattr(f.RetainedUpdate, 'original_protected', lambda self: {'all': 'same'})
+    active = f.RetainedUpdate(proof.value, {}, after_work=descriptor)
+    assert active.path == proof.output / 'after-work-observer.json'
+    assert active.record['previousActions'] == rows['journey']['actions']
+    assert 'work' not in active.record['actions'] and len(active.record['actions']) == 8
+    assert active.record['previousToolCallId'] == f.RETAINED_OLD_CALL
+    with pytest.raises(ValueError, match='never replay'):
+        f.RetainedUpdate(proof.value, {}, after_work=descriptor)
+    effects = []
+    active.action = active.seed_chats = active.effect = lambda *a, **kw: pytest.fail('No prior action or lifecycle replay')
+    active.exercise_update = lambda provider, chats, before, **kw: effects.append((chats, before, kw))
+    class Listener:
+        def __init__(self, **kw): assert kw == {'port': 44051}
+        def __enter__(self): return self
+        def __exit__(self, *a): effects.append('closed')
+    monkeypatch.setattr(f, 'NoInference', Listener)
+    active.continue_after_check()
+    assert effects == [(rows['journey']['chats'], rows['journey']['preservedBefore'], {'already_checked': True}), 'closed']
+    assert active.record['status'] == 'awaiting-stable-settlement'
+    active.record.update(controller={'pid': 999, 'birth': '999'}, cleanup={'providerUnchanged': True},
+        toolResult={'callId': 'successor-call', 'result': {'success': True, 'output': {'returncode': 0}}})
+    active.record['actions']['work'] = {'id': f.RETAINED_NEXT_WORK}
+    active.save()
+    terminal = {'path': str(active.path), 'sha256': f.proof_api().digest(active.path.read_bytes()),
+                'pid': 999, 'birth': '999', 'exitCode': 0}
+    assert active.terminal_record(terminal) == active.record
+    active.record['toolResult']['callId'] = f.RETAINED_OLD_CALL
+    active.save(); terminal['sha256'] = f.proof_api().digest(active.path.read_bytes())
+    with pytest.raises(ValueError, match='lineage'):
+        active.terminal_record(terminal)
+    assert all(Path(descriptor[key]['path']).read_bytes() == raw for key, raw in original_bytes.items())
+
+
 def retained_detail_transport(updates, *, revision=17):
     """Exercise the real typed page/preview producer without an installation."""
     from urllib.parse import parse_qs, urlsplit

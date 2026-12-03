@@ -2054,6 +2054,16 @@ RETAINED_CHECK_ORIGINALS = {
     'check': ('check-refusal-readonly.json', '7c3a2e2bb5f68a59333ebb5538f681a3e168641256c92a4ab9e5cea65d311722'),
     'protected': ('post-check-protected-readonly.json', '59e259b493bc64360cd3245455de6ad65b3d1519c087ddaea359fb9506ad1ac8'),
 }
+RETAINED_WORK_ORIGINALS = {
+    'request': ('inputs', 'request-after-check-detail.json', '40776845b64cf5e6ff58b769a9e8c3412987173f945caf3c367be9e2ef844b25'),
+    'journey': ('output', 'after-check.json', 'bb4a7341e67da0d8152bd4fa54262d83cc82d5c1ab8bd48a3bddaf92d6a97a8d'),
+    'work': ('work', 'request.json', 'ea9d600b74c4cbe1ddbce38476de408ba5074efdaf509c4ab092f7d318e73327'),
+    'ready': ('work', 'ready.json', '11f3edab6be08d28e5e9a39ebcfb2eb41113e92d1a9ffdcb6b903660fc0d9d65'),
+    'controller': ('inputs', 'work-observer-controller-terminal.json', '8d2222c37f883c3249370b26d14a2e9dfd8aeb24bced0e7569f80ee41d30af7f'),
+    'terminal': ('inputs', 'work-observer-natural-terminal.json', 'aa0a4428897122d7ecdc94f533d568497e536bd2cc0deb4012a5cd130f919412'),
+}
+RETAINED_NEXT_WORK = '7c70cb16-389e-5e99-85b1-1a22363c7197'
+RETAINED_OLD_CALL = '7c2e3fdd-1526-4719-a9be-79f905209ce1'
 
 
 def retained_id(step):
@@ -2180,6 +2190,73 @@ def retained_check_original(value, descriptor):
             or protected.get('independentProfiles') != prior['originalProfiles']):
         raise ValueError('The original check lacks terminal and preserved-state proof')
     return prior, check, protected
+
+
+def retained_work_original(value, descriptor):
+    """The one failed observer and its naturally expired work, never a retry."""
+    closed(descriptor, RETAINED_WORK_ORIGINALS, 'original work observer')
+    parents = {'inputs': Path(value['home']) / (RETAINED_UPDATE + '-inputs'),
+               'output': Path(value['output']), 'work': Path(value['output']) / 'owned-work'}
+    found = {}
+    for name, (location, filename, sha) in RETAINED_WORK_ORIGINALS.items():
+        path = parents[location] / filename
+        if descriptor[name] != {'path': str(path), 'sha256': sha} or path.resolve() != path:
+            raise ValueError('The exact original work observer identity changed')
+        raw = proof_api().read(path, secret=True)
+        if proof_api().digest(raw) != sha:
+            raise ValueError('An immutable original work observer input changed')
+        found[name] = json.loads(raw)
+    request, prior, work, witness = (found[key] for key in ('request', 'journey', 'work', 'ready'))
+    revised = {**request, 'fixtureHashes': {**request['fixtureHashes'],
+        **{key: value['fixtureHashes'][key] for key in ('consumer_systemd_install.py', 'consumer_api_model.py')}}}
+    checked = retained_check_original(value, prior.get('originalCheck'))
+    seed, check, protected = checked
+    terminal = found['terminal'].get('result') or {}
+    if (revised != value or prior.get('requestDigest') != proof_api().digest(request)
+            or prior.get('case') != RETAINED_UPDATE or prior.get('phase') != 'after-check'
+            or prior.get('status') != 'failed-or-unknown' or prior.get('errorType') != 'RuntimeError'
+            or prior.get('error') != 'The app did not return a bounded successful response.'
+            or prior.get('effects') != {} or found['controller'].get('exitCode') != 1
+            or set(prior.get('actions', {})) != set(RETAINED_STEPS[:9])
+            or any(prior.get(key) != seed[key] for key in
+                   ('beforeHealth', 'beforeService', 'chats', 'preservedBefore', 'originalProfiles'))
+            or any(prior['actions'][key] != seed['actions'][key] for key in RETAINED_STEPS[:8])
+            or prior['actions']['work'].get('id') != retained_id('work')
+            or prior['actions']['work'].get('action') != 'runtime.control'
+            or prior['actions']['work'].get('status') != 'accepted'):
+        raise ValueError('This is not the original bounded work observer failure')
+    if (work != {'schemaVersion': 1, 'uid': value['uid'], 'directory': str(parents['work']),
+                 'nonce': '0420135844dd42b7b22a47225101a9d6', 'seconds': 480,
+                 'python': str(Path(value['root']) / 'bootstrap/python/bin/python3.13'),
+                 'fixtureSha256': request['fixtureHashes']['consumer_systemd_install.py']}
+            or witness.get('nonce') != work['nonce'] or terminal.get('workWitness') != witness
+            or found['terminal'].get('exitCode') != 0 or found['terminal'].get('stderr') != ''
+            or terminal.get('originalJourneySha256') != descriptor['journey']['sha256']
+            or any(terminal.get(key) is not True for key in ('readOnly', 'controllerExited', 'workProcessExited',
+                'listenerClosed', 'remainingElevenAbsent', 'originalsEqual', 'protectedEqual', 'independentProfilesEqual'))
+            or terminal.get('releaseExists') is not False or terminal.get('completedExists') is not False
+            or terminal.get('health') != prior['beforeHealth'] or terminal.get('service') != prior['beforeService']
+            or terminal.get('workManagement') != {'phase': 'ready', 'error': None}
+            or terminal.get('originalCheckIntent') != check['updates']['intentRevision']
+            or terminal.get('originalCheckTiming') != check['updates']['checkTiming']
+            or terminal.get('ownerPhase') != 'available' or not no_pending(terminal.get('ownerPending', {}))):
+        raise ValueError('The original work has no exact natural-terminal proof')
+    result = terminal.get('workRuntimeResult') or {}
+    body, output = result.get('result') or {}, (result.get('result') or {}).get('output') or {}
+    if (result.get('callId') != RETAINED_OLD_CALL or body.get('success') is not False or body.get('error') is not None
+            or type(output.get('returncode')) is not int or output['returncode'] != 1 or output.get('stdout') != ''
+            or not output.get('stderr', '').endswith('TimeoutError: The owned command reached its fixed bound without release\n')
+            or terminal.get('workRuntimeRow') != {'tool.invoke': result}
+            or work_preservation(terminal.get('workSession')) != work_preservation(protected['newChats']['work'])):
+        raise ValueError('The original timed-out work result or protected chat changed')
+    for step in RETAINED_STEPS:
+        expected = [False, None]
+        if step in prior['actions']:
+            expected = [True, {key: item for key, item in prior['actions'][step]['receipt'].items()
+                               if key not in ('hostInstanceId', 'stateRevision')}]
+        if terminal.get('commandReceipts', {}).get(step) != expected:
+            raise ValueError('The original nine receipts or eleven unused actions changed')
+    return {**found, 'checked': checked, 'terminal': terminal}
 
 
 class RetainedUpdatesDetail:
@@ -2338,7 +2415,7 @@ class RetainedUpdatesDetail:
 
 class RetainedUpdate(InstalledJourney):
     """One retained44 action original; later verify is read-only after controller exit."""
-    def __init__(self, value, resource, *, terminal=None, after_check=None):
+    def __init__(self, value, resource, *, terminal=None, after_check=None, after_work=None):
         from amplifier_web import consumer_installation, consumer_setup_operations, application_generations
         self.value = retained_request(value)
         self.original = retained_evidence(value)
@@ -2346,11 +2423,12 @@ class RetainedUpdate(InstalledJourney):
         installed44_admitted(value, resource, selected, self.original['protected']['connections'])
         self.root, self.output = Path(value['root']), Path(value['output'])
         self.client, self.active_work = retained_id('client'), None
-        self.attached = terminal is not None or after_check is not None
+        self.attached = terminal is not None or after_check is not None or after_work is not None
         self.host = proof_api().Host(self.root / 'app')
         self.read_only = terminal is not None
-        self.path = self.output / ('verify.json' if terminal else 'after-check.json' if after_check else 'journey.json')
-        if self.path.exists() or not terminal and not after_check and self.output.exists():
+        self.path = self.output / ('verify.json' if terminal else 'after-work-observer.json' if after_work
+                                   else 'after-check.json' if after_check else 'journey.json')
+        if os.path.lexists(self.path) or not terminal and not after_check and not after_work and self.output.exists():
             raise ValueError('The original phase exists; never replay it')
         if terminal:
             self.prior = self.terminal_record(terminal)
@@ -2365,6 +2443,21 @@ class RetainedUpdate(InstalledJourney):
         self.require_idle()
         if self.retained_protected() != self.original_protected():
             raise ValueError('The stopped original protected state changed before admission')
+        if after_work:
+            import copy
+            self.after_work = retained_work_original(value, after_work)
+            self.after_check = self.after_work['checked']
+            self.require_work_observer_original()
+            prior = self.after_work['journey']
+            self.record = {key: copy.deepcopy(prior[key]) for key in
+                           ('beforeHealth', 'beforeService', 'chats', 'preservedBefore', 'originalProfiles')}
+            self.record.update(schemaVersion=1, case=RETAINED_UPDATE, phase='after-work-observer',
+                requestDigest=proof_api().digest(value), originalWork=after_work,
+                previousActions=copy.deepcopy(prior['actions']), previousToolCallId=RETAINED_OLD_CALL,
+                actions=copy.deepcopy(self.after_check[0]['actions']), status='started', effects={},
+                cleanup='not attempted', controller={'pid': os.getpid(), 'birth': process_birth(os.getpid())})
+            self.save()
+            return
         if after_check:
             import copy
             self.after_check = retained_check_original(value, after_check)
@@ -2394,7 +2487,7 @@ class RetainedUpdate(InstalledJourney):
     def action_id(self, step):
         if step not in RETAINED_STEPS:
             raise ValueError('This retained case owns no such mutation')
-        return retained_id(step)
+        return RETAINED_NEXT_WORK if step == 'work' and getattr(self, 'after_work', None) else retained_id(step)
 
     def save(self):
         import copy
@@ -2557,6 +2650,9 @@ class RetainedUpdate(InstalledJourney):
     def work_spec(self, already_checked):
         if not already_checked:
             raise ValueError('Public45 must be checked before bounded work begins')
+        if getattr(self, 'after_work', None):
+            return {**super().work_spec(False), 'directory': str(self.output / 'owned-work-after-observer'),
+                    'nonce': '4e1be962aa4950ad924f691795c15338'}
         return {**super().work_spec(False), 'nonce': '0420135844dd42b7b22a47225101a9d6'}
 
     def work_ready(self, witness, value):
@@ -2615,8 +2711,54 @@ class RetainedUpdate(InstalledJourney):
                     raise ValueError('The original accepted command receipt changed')
         return selected
 
+    def require_work_observer_original(self):
+        seen = self.after_work
+        prior, terminal, witness = seen['journey'], seen['terminal'], seen['ready']
+        for owner in (self.after_check[0]['controller'], prior['controller'], witness):
+            if process_birth(owner['pid']) == owner['birth']:
+                raise ValueError('An original observer or bounded work process is still running')
+        directory = Path(seen['work']['directory'])
+        fd = private_directory(directory)
+        try:
+            info = os.fstat(fd)
+            if (directory.resolve() != directory
+                    or (info.st_dev, info.st_ino) != (witness['directoryDevice'], witness['directoryInode'])
+                    or any(os.path.lexists(directory / name) for name in ('release.json', 'completed.json'))):
+                raise ValueError('The original expired work directory or signals changed')
+        finally:
+            os.close(fd)
+        self.require_idle()
+        state = self.state()
+        updates = state['updates']
+        if (service_state() != prior['beforeService'] or self.health(self.value['baseline']) != prior['beforeHealth']
+                or not preferences_off(state) or updates.get('blockers') or not no_pending(updates)
+                or any(updates.get(key) != self.after_check[1]['updates'].get(key)
+                       for key in ('intentRevision', 'lastCheck', 'lastAttempt', 'checkTiming'))):
+            raise ValueError('The original check, host or current admission changed')
+        selected = checked_application(state, self.value['target'])
+        chats = prior['chats']
+        if (selected is None or self.protected(chats['held']) != prior['preservedBefore']
+                or self.independent_profiles() != prior['originalProfiles']
+                or self.host.session(chats['held']) != self.after_check[2]['newChats']['held']
+                or self.host.session(chats['work']) != terminal['workSession']
+                or self.saved_record('runtime', chats['work']) != terminal['workRuntimeRow']
+                or (self.saved_record('global', 'managementResults') or {}).get(retained_id('work')) != terminal['workManagement']
+                or self.host.command(RETAINED_NEXT_WORK) != (False, None)
+                or os.path.lexists(self.output / 'owned-work-after-observer')):
+            raise ValueError('The terminal work, protected state or new work absence changed')
+        for step in RETAINED_STEPS:
+            if self.host.command(retained_id(step)) != tuple(terminal['commandReceipts'][step]):
+                raise ValueError('An original receipt changed or a remaining action already exists')
+        return selected
+
     def continue_after_check(self):
-        self.record['publicSelection'] = self.require_checked_original()
+        if getattr(self, 'after_work', None):
+            # Re-read immutable predecessors immediately before the one new
+            # listener/work tail. No old request or command is ever replayed.
+            self.after_work = retained_work_original(self.value, self.record['originalWork'])
+            self.record['publicSelection'] = self.require_work_observer_original()
+        else:
+            self.record['publicSelection'] = self.require_checked_original()
         self.save()
         with NoInference(port=continuation_port(self.value['provider'])) as provider:
             self.exercise_update(provider, self.record['chats'], self.record['preservedBefore'], already_checked=True)
@@ -2716,7 +2858,8 @@ class RetainedUpdate(InstalledJourney):
     def terminal_record(self, descriptor):
         import re
         closed(descriptor, ('path', 'sha256', 'pid', 'birth', 'exitCode'), 'original controller terminal')
-        if (descriptor['path'] not in {str(self.output / 'journey.json'), str(self.output / 'after-check.json')}
+        if (descriptor['path'] not in {str(self.output / name) for name in
+                                      ('journey.json', 'after-check.json', 'after-work-observer.json')}
                 or descriptor['exitCode'] != 0
                 or type(descriptor['exitCode']) is not int or type(descriptor['pid']) is not int
                 or descriptor['pid'] <= 1 or not re.fullmatch('[1-9][0-9]*', str(descriptor['birth']))
@@ -2731,6 +2874,13 @@ class RetainedUpdate(InstalledJourney):
             if prior.get('phase') != 'after-check':
                 raise ValueError('The original continuation identity changed')
             retained_check_original(self.value, prior.get('originalCheck'))
+        if Path(descriptor['path']).name == 'after-work-observer.json':
+            original = retained_work_original(self.value, prior.get('originalWork'))
+            if (prior.get('phase') != 'after-work-observer' or prior.get('previousActions') != original['journey']['actions']
+                    or prior.get('previousToolCallId') != RETAINED_OLD_CALL
+                    or prior.get('actions', {}).get('work', {}).get('id') != RETAINED_NEXT_WORK
+                    or prior.get('toolResult', {}).get('callId') == RETAINED_OLD_CALL):
+                raise ValueError('The successor work lineage changed')
         if (prior.get('status') != 'awaiting-stable-settlement' or prior.get('listenerClosed') is not True
                 or prior.get('requestDigest') != proof_api().digest(self.value)
                 or prior.get('controller') != {'pid': descriptor['pid'], 'birth': descriptor['birth']}
@@ -2766,21 +2916,25 @@ def main():
         parser = argparse.ArgumentParser(description='One retained44-to45 Wait/Cancel journey, then passive final verification')
         parser.add_argument('--retained-public-update', type=Path, required=True)
         parser.add_argument('--resource', type=Path, required=True)
-        parser.add_argument('--phase', choices=('journey', 'after-check', 'verify'), required=True)
+        parser.add_argument('--phase', choices=('journey', 'after-check', 'after-work-observer', 'verify'), required=True)
         parser.add_argument('--terminal', type=Path)
         parser.add_argument('--original-check', type=Path)
+        parser.add_argument('--original-work', type=Path)
         args = parser.parse_args()
         if (args.phase == 'verify') != (args.terminal is not None):
             raise ValueError('Only passive final verification consumes the original terminal descriptor')
         if (args.phase == 'after-check') != (args.original_check is not None):
             raise ValueError('Only the bounded after-check continuation consumes that original')
+        if (args.phase == 'after-work-observer') != (args.original_work is not None):
+            raise ValueError('Only the distinct work-observer tail consumes that original')
         value = json.loads(proof_api().read(args.retained_public_update, secret=True))
         resource = json.loads(proof_api().read(args.resource, secret=True))
         terminal = json.loads(proof_api().read(args.terminal, secret=True)) if args.terminal else None
         original_check = json.loads(proof_api().read(args.original_check, secret=True)) if args.original_check else None
-        proof = RetainedUpdate(value, resource, terminal=terminal, after_check=original_check)
+        original_work = json.loads(proof_api().read(args.original_work, secret=True)) if args.original_work else None
+        proof = RetainedUpdate(value, resource, terminal=terminal, after_check=original_check, after_work=original_work)
         try:
-            proof.verify() if terminal else proof.continue_after_check() if original_check else proof.run()
+            proof.verify() if terminal else proof.continue_after_check() if original_check or original_work else proof.run()
         except BaseException as error:
             proof.record.update(status='failed-or-unknown', errorType=type(error).__name__, error=str(error))
             proof.save()
