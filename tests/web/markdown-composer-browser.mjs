@@ -48,11 +48,15 @@ try{
    textContext.font=style.font;
    const textWidth=textContext.measureText(el.selectedOptions[0].textContent).width;
    const available=el.clientWidth-parseFloat(style.paddingInlineStart)-parseFloat(style.paddingInlineEnd);
+   // What the picker needs for its longest label, and what separates it from the actions.
+   const widestLabel=Math.max(...[...el.options].map(option=>textContext.measureText(option.textContent).width));
+   const pickerChrome=parseFloat(style.paddingInlineStart)+parseFloat(style.paddingInlineEnd)+parseFloat(style.borderLeftWidth)+parseFloat(style.borderRightWidth);
+   const rowGap=parseFloat(getComputedStyle(row).columnGap)||0;
    const canvas=document.createElement('canvas');canvas.width=canvas.height=1;const ctx=canvas.getContext('2d');
    const rgba=color=>{ctx.clearRect(0,0,1,1);ctx.fillStyle=color;ctx.fillRect(0,0,1,1);return [...ctx.getImageData(0,0,1,1).data]};
    const luminance=color=>rgba(color).slice(0,3).map(value=>{const c=value/255;return c<=.04045?c/12.92:((c+.055)/1.055)**2.4}).reduce((sum,c,i)=>sum+c*[.2126,.7152,.0722][i],0);
    const contrast=(a,b)=>{const x=luminance(a),y=luminance(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05)};
-   return {current,textWidth,available,paint,palette,lineAlpha:rgba(palette.line)[3],textContrast:contrast(palette.ink,palette.soft),borderContrast:contrast(palette.line,palette.soft),
+   return {current,textWidth,available,widestLabel,pickerChrome,rowGap,viewportWidth:innerWidth,paint,palette,lineAlpha:rgba(palette.line)[3],textContrast:contrast(palette.ink,palette.soft),borderContrast:contrast(palette.line,palette.soft),
     row:rect(row),buttons:[...row.querySelectorAll('button')].map(rect),popupOverflow:popup.scrollWidth>popup.clientWidth,pageOverflow:document.documentElement.scrollWidth>innerWidth};
   });
   assert.equal(evidence.paint.boxSizing,'border-box');assert.equal(evidence.paint.padding,'6px');assert.equal(evidence.paint.radius,'8px');
@@ -67,10 +71,27 @@ try{
   assert.equal(evidence.paint.ink,evidence.palette.ink);assert.ok(evidence.textContrast>=4.5,'Selector text remains readable against the tint');
   const box=evidence.current.select;assert.ok(box.width>0&&box.height>=36);
   if(label.startsWith('390px'))assert.ok(evidence.paint.fontSize>=16,'Narrow native select retains non-zooming readable text');
+  // Responsive row. The five actions always share one line. The picker is
+  // beside them on that line when the toolbar can hold both, and on the next
+  // line inside the toolbar when it cannot; it never takes the next line while
+  // it would fit.
+  const firstAction=evidence.buttons[0],lastAction=evidence.buttons.at(-1);
+  assert.equal(evidence.buttons.length,5);
   for(const button of evidence.buttons){
    assert.ok(Math.abs(box.height-button.height)<=4,'Control heights stay visually coherent '+JSON.stringify({label,box,button,paint:evidence.paint}));
-   assert.ok(Math.abs(box.y+box.height/2-button.y-button.height/2)<=.5,'Select and formatting buttons share a centerline');
+   assert.ok(button.width>=36&&button.height>=36,'Formatting buttons keep their targets');
+   assert.ok(Math.abs(button.y+button.height/2-firstAction.y-firstAction.height/2)<=.5,'Formatting buttons share one centerline');
   }
+  const besideActions=Math.abs(box.y+box.height/2-firstAction.y-firstAction.height/2)<=.5;
+  if(besideActions)assert.ok(box.x>=lastAction.x+lastAction.width-.5,'A select beside the formatting buttons follows them');
+  else{
+   assert.ok(box.y>=firstAction.y+firstAction.height-.5,'A select that does not fit beside the formatting buttons is on the next line');
+   assert.ok(box.y+box.height<=evidence.row.y+evidence.row.height+.5,'The select on the next line stays inside the toolbar row');
+   const besideWidth=lastAction.x+lastAction.width-firstAction.x+evidence.rowGap+evidence.widestLabel+evidence.pickerChrome;
+   assert.ok(besideWidth>evidence.row.width,'The select takes the next line only when the row cannot hold it beside the buttons '+JSON.stringify({label,besideWidth,row:evidence.row.width}));
+  }
+  const toolbarBox=evidence.current.popup;
+  assert.ok(toolbarBox.x>=0&&toolbarBox.x+toolbarBox.width<=evidence.viewportWidth+.5,'The toolbar stays inside the viewport');
   for(const control of [box,...evidence.buttons])assert.ok(control.x>=evidence.row.x-.5&&control.x+control.width<=evidence.row.x+evidence.row.width+.5,'All controls fit the toolbar row');
   assert.equal(evidence.popupOverflow,false,'The selector does not overflow its toolbar');
   if(focused){await expect(select).toBeFocused();assert.equal(evidence.paint.focusVisible,true);assert.deepEqual(evidence.paint.outline,{width:'2px',style:'solid',color:evidence.palette.accent,offset:'1px'})}
