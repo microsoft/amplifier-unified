@@ -1649,13 +1649,65 @@ class InstalledMaintenance(InstalledJourney):
 
     def require_preserved(self, before, label):
         current = self.protected_maintenance()
-        if current != before:
-            changed = sorted(key for key in before if before[key] != current.get(key))
+        compared = current
+        setup_consumption = None
+        if label == 'external-repair':
+            setup_consumption = self.repair_setup_consumption(before, current)
+            compared = {**current, 'settings': setup_consumption['previousSettingsSha256']}
+        if compared != before:
+            changed = sorted(key for key in before if before[key] != compared.get(key))
             self.record['preservationFailure'] = {'phase': label, 'changedOwners': changed}
             self.save()
             raise ValueError('Independent state changed during ' + label + ': ' + ', '.join(changed))
-        self.record.setdefault('preservation', []).append({'phase': label, 'sha256': proof_api().digest(current)})
+        self.record.setdefault('preservation', []).append({'phase': label, 'sha256': proof_api().digest(current),
+            **({'setupChannelConsumption': setup_consumption} if setup_consumption else {})})
         self.save()
+
+    def repair_setup_consumption(self, before, current):
+        """Only normal Start's consumption of this exact completed Repair may differ."""
+        import re
+        from amplifier_web import consumer_installation, consumer_setup_operations, release_channel_settings
+        effect = self.record['effects'].get('repair-once') or {}
+        result = effect.get('result') or {}
+        selected = result.get('operation') or {}
+        previous = self.record.get('repairChannelSetupBefore')
+        if (effect.get('status') != 'completed' or effect.get('terminal') is not True
+                or effect.get('exitCode') != 0 or result.get('ok') is not True
+                or result.get('status') != 'installed' or result.get('canStart') is not True
+                or selected != self.record.get('repairOperation') or selected.get('root') != str(self.root)
+                or not re.fullmatch('[a-f0-9]{32}', str(selected.get('id')))
+                or not re.fullmatch('[a-f0-9]{32}', str(previous)) or previous == selected['id']
+                or result.get('root') != str(self.root) or result.get('home') != str(self.host.home)
+                or result.get('channel') != 'recommended'
+                or result.get('version') != '0.141.44' or result.get('revision') != MAINTENANCE_SOURCE
+                or (result.get('release') or {}).get('version') != '0.141.44'
+                or (result.get('release') or {}).get('revision') != MAINTENANCE_SOURCE
+                or effect.get('resultFile') != str(self.output / 'repair-once-result.json')):
+            raise ValueError('No exact completed original Repair authorizes a setup consumption')
+        if json.loads(proof_api().read(Path(effect['resultFile']), secret=True)) != result:
+            raise ValueError('The private original Repair result changed')
+        installed = consumer_installation.record(self.host.home)
+        choice = release_channel_settings._setup_choice(self.host.home)
+        operation = consumer_setup_operations.read(self.root / consumer_setup_operations.RECORD)
+        expected = {'operation': selected['id'], 'channel': 'recommended',
+                    'version': '0.141.44', 'revision': MAINTENANCE_SOURCE}
+        if (installed.get('root') != str(self.root) or installed.get('home') != str(self.host.home)
+                or choice != expected or operation.get('id') != selected['id']
+                or operation.get('phase') not in {'installed', 'ready'}):
+            raise ValueError('The private installed setup choice differs from the original Repair')
+        settings = self.saved_record('global', 'settings').copy()
+        for key in ('suggestedMessages', 'suggestedMessagesRevision'):
+            settings.pop(key, None)
+        updates = settings.get('updates') or {}
+        if (proof_api().digest(settings) != current['settings'] or updates.get('channel') != 'recommended'
+                or updates.get('channelSetupOperation') != selected['id']):
+            raise ValueError('Startup did not consume the exact completed Repair channel choice')
+        restored = {**settings, 'updates': {**updates, 'channelSetupOperation': previous}}
+        restored_hash = proof_api().digest(restored)
+        if restored_hash != before['settings']:
+            raise ValueError('A setting other than the exact Repair consumption changed')
+        return {'previous': previous, 'current': selected['id'], 'channel': 'recommended',
+                'previousSettingsSha256': restored_hash, 'currentSettingsSha256': current['settings']}
 
     def defaults(self, step, before):
         from amplifier_web.appearance_preferences import DEFAULTS
@@ -1881,6 +1933,8 @@ class InstalledMaintenance(InstalledJourney):
                 raise ValueError('The serving app did not assess this exact external Repair target')
             binding = consumer_installation.record(self.host.home)
             old_operation = consumer_setup_operations.read(self.root / consumer_setup_operations.RECORD)
+            self.record['repairChannelSetupBefore'] = self.saved_record('global', 'settings')['updates'].get('channelSetupOperation')
+            self.save()
             service = service_state()
             cancelled, _ = self.repair('repair-cancel', 'cancel', preserved=protected)
             if consumer_installation.record(self.host.home) != binding or service_state() != service:

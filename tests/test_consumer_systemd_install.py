@@ -1441,3 +1441,113 @@ def test_actual_receipt_projection_rejects_changes_without_dropping_fields(row, 
     elif change == 'missing-revision': del delivered['stateRevision']
     else: delivered['stateRevision'] = True
     assert not f.maintenance_receipt_matches(row['saved'], delivered, host)
+
+
+@pytest.fixture
+def repair_consumption(tmp_path, monkeypatch):
+    import copy
+    from amplifier_web import consumer_installation, consumer_setup_operations
+    f = public_fixture()
+    proof = f.InstalledMaintenance.__new__(f.InstalledMaintenance)
+    proof.root = Path('/home/lifecycle42/Installed Amplifier 014142')
+    proof.output = tmp_path
+    proof.path = tmp_path / 'new-fixture-ledger.json'
+    proof.host = SimpleNamespace(home=proof.root / 'app')
+    # Actual retained pre/post settings from the completed installed44 Repair.
+    previous = '2721c21f0fda41f6be3ef699a9c9542d'
+    replacement = 'dbaef7c553754e638daae5ea551af329'
+    before_settings = {'bundle': 'work', 'fallbackVoice': 'gpt-realtime-2.1', 'fallbackVoiceName': '',
+        'preferredVoice': 'gpt-live-1', 'updates': {'autoCheck': False, 'autoInstall': False,
+        'channel': 'recommended', 'channelSetupOperation': previous, 'intervalHours': 4},
+        'voiceInterruptions': True, 'voiceName': 'marin',
+        'workspace': '/home/lifecycle42/Installed Amplifier 014142/workspace', 'workspaces': {}}
+    settings = copy.deepcopy(before_settings)
+    settings['updates']['channelSetupOperation'] = replacement
+    settings.update(suggestedMessages=False, suggestedMessagesRevision=2)
+    selected = {'id': replacement, 'root': str(proof.root)}
+    result = {'ok': True, 'status': 'installed', 'canStart': True, 'channel': 'recommended',
+        'root': str(proof.root), 'home': str(proof.host.home), 'operation': selected,
+        'version': '0.141.44', 'revision': f.MAINTENANCE_SOURCE,
+        'release': {'version': '0.141.44', 'revision': f.MAINTENANCE_SOURCE}}
+    result_path = tmp_path / 'repair-once-result.json'
+    f.proof_api().write(result_path, result)
+    proof.record = {'effects': {'repair-once': {'status': 'completed', 'terminal': True, 'exitCode': 0,
+        'result': result, 'resultFile': str(result_path)}}, 'repairOperation': selected,
+        'repairChannelSetupBefore': previous}
+    installed = {'root': str(proof.root), 'home': str(proof.host.home),
+        'version': '0.141.44', 'revision': f.MAINTENANCE_SOURCE}
+    operation = {'id': replacement, 'root': str(proof.root), 'home': str(proof.host.home),
+        'phase': 'installed', 'releaseChannel': 'recommended',
+        'version': '0.141.44', 'revision': f.MAINTENANCE_SOURCE}
+    # Exercise the real canonical _setup_choice projection from these exact
+    # private owner records, without an installation or any service effects.
+    monkeypatch.setattr(consumer_installation, 'record', lambda home, **kwargs: installed)
+    monkeypatch.setattr(consumer_setup_operations, 'read', lambda path: operation)
+    original_exists = Path.exists
+    monkeypatch.setattr(Path, 'exists', lambda path: True if path in {
+        proof.host.home / consumer_installation.BINDING, proof.root / consumer_setup_operations.RECORD}
+        else original_exists(path))
+    proof.saved_record = lambda kind, identity: copy.deepcopy(settings)
+    before = {'settings': f.proof_api().digest(before_settings), 'chats': {'original': 'unchanged'},
+              'config': {'tls': 'unchanged'}, 'ownedDraft': 'Keep this private maintenance draft unsent.'}
+    current = copy.deepcopy(before)
+    def protection():
+        filtered = {key: value for key, value in settings.items()
+                    if key not in ('suggestedMessages', 'suggestedMessagesRevision')}
+        return {**current, 'settings': f.proof_api().digest(filtered)}
+    proof.protected_maintenance = protection
+    return SimpleNamespace(f=f, proof=proof, before=before, current=current, settings=settings,
+        previous=previous, replacement=replacement, result=result, result_path=result_path,
+        installed=installed, operation=operation)
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Installed Linux Repair private result and canonical setup choice')
+def test_external_repair_accepts_only_exact_consumed_setup_choice(repair_consumption):
+    s = repair_consumption
+    s.proof.require_preserved(s.before, 'external-repair')
+    receipt = s.proof.record['preservation'][-1]['setupChannelConsumption']
+    assert receipt == {'previous': s.previous, 'current': s.replacement, 'channel': 'recommended',
+        'previousSettingsSha256': s.before['settings'],
+        'currentSettingsSha256': s.proof.protected_maintenance()['settings']}
+    assert receipt['previousSettingsSha256'] != receipt['currentSettingsSha256']
+    assert s.settings['updates']['channelSetupOperation'] == s.replacement
+
+
+@pytest.mark.parametrize('change', ['other-preference', 'other-update-preference', 'channel', 'wrong-marker',
+    'wrong-previous', 'unknown-result', 'result-file', 'wrong-operation', 'starting-operation',
+    'operation-channel', 'operation-source', 'operation-home', 'installed-root', 'result-home', 'other-scope'])
+@pytest.mark.skipif(sys.platform != 'linux', reason='Installed Linux Repair private result and canonical setup choice')
+def test_external_repair_does_not_generalize_its_one_allowed_setting_change(repair_consumption, change):
+    s = repair_consumption
+    if change == 'other-preference': s.settings['voiceName'] = 'different'
+    elif change == 'other-update-preference': s.settings['updates']['autoInstall'] = True
+    elif change == 'channel': s.settings['updates']['channel'] = 'preview'
+    elif change == 'wrong-marker': s.settings['updates']['channelSetupOperation'] = 'a'*32
+    elif change == 'wrong-previous': s.proof.record['repairChannelSetupBefore'] = 'a'*32
+    elif change == 'unknown-result': s.proof.record['effects']['repair-once']['terminal'] = False
+    elif change == 'result-file': s.result_path.write_text('{}')
+    elif change == 'wrong-operation': s.operation['id'] = 'a'*32
+    elif change == 'starting-operation': s.operation['phase'] = 'starting'
+    elif change == 'operation-channel': s.operation['releaseChannel'] = 'preview'
+    elif change == 'operation-source': s.operation['revision'] = 'a'*40
+    elif change == 'operation-home': s.operation['home'] += '-different'
+    elif change == 'installed-root': s.installed['root'] += '-different'
+    elif change == 'result-home': s.result['home'] += '-different'
+    else: s.current['chats']['original'] = 'changed'
+    with pytest.raises(ValueError):
+        s.proof.require_preserved(s.before, 'external-repair')
+    assert not s.proof.record.get('preservation')
+
+
+@pytest.mark.parametrize('phase', ['abandoned-preview', 'stale-no-effect', 'reset-completed',
+    'normal-restart-result', 'repair-cancel-before-decision', 'repair-stale-decision-before-decision',
+    'repair-once-before-decision'])
+@pytest.mark.skipif(sys.platform != 'linux', reason='Installed Linux Repair private result and canonical setup choice')
+def test_setup_consumption_stays_strict_before_completed_repair(repair_consumption, phase):
+    s = repair_consumption
+    with pytest.raises(ValueError, match='Independent state changed'):
+        s.proof.require_preserved(s.before, phase)
+    assert s.proof.record['preservationFailure']['changedOwners'] == ['settings']
+    s.settings['updates']['channelSetupOperation'] = s.previous
+    s.proof.require_preserved(s.before, phase)
+    assert 'setupChannelConsumption' not in s.proof.record['preservation'][-1]
