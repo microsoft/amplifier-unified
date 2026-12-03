@@ -822,3 +822,211 @@ async def test_oversized_legacy_placement_restores_qualified_model_steps_from_co
     finally:
         await owner.close()
         db.close()
+
+
+# The interest loop ticks once a second. For a conversation no web client shows
+# it releases interest; for one a client shows it requests a refresh. Neither is
+# a change of the conversation, so neither may refuse an explicit read in flight.
+
+async def _held_read(owner, before=None):
+    """Start an explicit read and return once it waits inside the projector."""
+    started = len(owner.projector.inputs)
+    task = asyncio.create_task(owner.read('s', before))
+    while len(owner.projector.inputs) == started and not task.done():
+        await asyncio.sleep(0)
+    assert len(owner.projector.inputs) == started + 1
+    return task
+
+
+async def _turns(count=3):
+    """Let already scheduled tasks and their callbacks run; nothing is released."""
+    for _ in range(count):
+        await asyncio.sleep(0)
+
+
+async def _settle(owner, *tasks):
+    if owner.projector.gate is not None:
+        owner.projector.gate.set()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('page', ['latest', 'older'])
+async def test_released_interest_does_not_refuse_a_read_in_flight(tmp_path, monkeypatch, page):
+    owner, _, _, _ = fixture(tmp_path, monkeypatch)
+    task = None
+    try:
+        before = None
+        if page == 'older':
+            before = (await owner.read('s'))['before']
+            # As after the page bound retired the conversation's latest page.
+            owner.current.pop('s')
+        owner.projector.gate = asyncio.Event()
+        task = await _held_read(owner, before)
+        fence = owner.epochs['s']
+        owner.retain_interest(set())
+        assert owner.epochs.get('s') == fence
+        owner.projector.gate.set()
+        assert (await task)['items']
+        assert not owner._reading and not owner._active_reads
+        if page == 'latest':
+            assert owner.status['s']['status'] == 'ready' and owner.status['s']['current'] is True
+        else:
+            # With no read in flight, released interest retires the fence as before.
+            owner.retain_interest(set())
+            assert 's' not in owner.epochs
+    finally:
+        await _settle(owner, *([task] if task else []))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['invalidate', 'owner', 'source', 'close'])
+async def test_real_changes_still_refuse_a_read_that_outlived_released_interest(tmp_path, monkeypatch, change):
+    owner, session, _, service = fixture(tmp_path, monkeypatch)
+    owner.projector.gate = asyncio.Event()
+    task = await _held_read(owner)
+    try:
+        owner.retain_interest(set())
+        if change == 'invalidate':
+            owner.invalidate({'s'})
+        elif change == 'owner':
+            replacement = dict(session)
+            service._session = lambda identity, hydrate=False: replacement
+        elif change == 'source':
+            session['nativeIdentity'] = 'replacement'
+        else:
+            owner.projector.gate.set()
+            await owner.close()
+        owner.projector.gate.set()
+        with pytest.raises(ValueError, match='changed'):
+            await task
+        assert not owner.pages and not owner.current
+    finally:
+        await _settle(owner, task)
+
+
+@pytest.mark.asyncio
+async def test_interest_refresh_yields_to_an_explicit_read_in_flight(tmp_path, monkeypatch):
+    owner, _, _, _ = fixture(tmp_path, monkeypatch)
+    owner.projector.gate = asyncio.Event()
+    task = await _held_read(owner)
+    try:
+        attempt = owner.diagnostics.records['s']
+        owner.retain_interest({'s'})
+        refresh = owner.request('s')
+        await _turns()
+        # It ended on its own turn, without reading and without waiting.
+        assert refresh.done() and refresh.result() is None
+        assert len(owner.projector.inputs) == 1
+        assert 's' not in owner.status and 's' not in owner.retry_at and not owner.pending
+        assert owner.diagnostics.records['s'] is attempt and not attempt.get('_superseded')
+        owner.projector.gate.set()
+        assert (await task)['items']
+        receipt = owner.status['s']['receipt']
+        assert owner.status['s'] == {'status': 'ready', 'current': True, 'receipt': receipt}
+        # The next tick finds the window that read published and reuses it.
+        assert (await owner.request('s'))['items']
+        assert len(owner.projector.inputs) == 1
+        assert owner.status['s'] == {'status': 'ready', 'current': True, 'receipt': receipt}
+    finally:
+        await _settle(owner, task)
+
+
+@pytest.mark.asyncio
+async def test_interest_refresh_scheduled_before_an_explicit_read_yields_when_it_runs(tmp_path, monkeypatch):
+    owner, _, _, _ = fixture(tmp_path, monkeypatch)
+    owner.projector.gate = asyncio.Event()
+    refresh = owner.request('s')  # Scheduled; it has not run yet.
+    try:
+        # Released only after the scheduled refresh has had its turn.
+        asyncio.get_running_loop().call_soon(owner.projector.gate.set)
+        assert (await owner.read('s'))['items']  # Starts before the refresh runs.
+        assert refresh.done() and refresh.result() is None
+        assert len(owner.projector.inputs) == 1
+        assert owner.status['s']['status'] == 'ready' and owner.status['s']['current'] is True
+        assert not owner._reading and not owner._active_reads
+    finally:
+        await _settle(owner, refresh)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('earlier', ['explicit', 'refresh'])
+async def test_newer_explicit_read_still_supersedes_an_earlier_read(tmp_path, monkeypatch, earlier):
+    owner, _, _, _ = fixture(tmp_path, monkeypatch)
+    owner.projector.gate = asyncio.Event()
+    if earlier == 'explicit':
+        first = await _held_read(owner)
+    else:
+        first = owner.request('s')
+        await _turns()
+        assert not first.done() and len(owner.projector.inputs) == 1
+    newer = await _held_read(owner)
+    try:
+        owner.projector.gate.set()
+        if earlier == 'explicit':
+            with pytest.raises(ValueError, match='changed'):
+                await first
+        else:
+            assert await first is None
+        assert (await newer)['items']
+        assert owner.status['s']['status'] == 'ready' and owner.status['s']['current'] is True
+        assert len(owner.pages) == 1
+    finally:
+        await _settle(owner, first, newer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('replacement', ['owner', 'source', 'epoch'])
+async def test_interest_refresh_does_not_yield_to_an_obsolete_explicit_read(tmp_path, monkeypatch, replacement):
+    owner, session, _, service = fixture(tmp_path, monkeypatch)
+    owner.projector.gate = asyncio.Event()
+    task = await _held_read(owner)
+    refresh = None
+    try:
+        if replacement == 'owner':
+            current = dict(session)
+            service._session = lambda identity, hydrate=False: current
+        elif replacement == 'source':
+            session['nativeIdentity'] = 'replacement'
+        else:
+            owner.invalidate({'s'})
+        refresh = owner.request('s')
+        await _turns()
+        # The refresh reads for itself.
+        assert not refresh.done() and len(owner.projector.inputs) == 2
+        owner.projector.gate.set()
+        with pytest.raises(ValueError, match='changed'):
+            await task
+        await asyncio.gather(refresh, return_exceptions=True)
+        assert not owner._active_reads
+    finally:
+        await _settle(owner, task, *([refresh] if refresh else []))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ending', ['failure', 'cancelled'])
+async def test_read_in_flight_marker_ends_with_the_read(tmp_path, monkeypatch, ending):
+    owner, _, _, _ = fixture(tmp_path, monkeypatch)
+    owner.projector.gate = asyncio.Event()
+    if ending == 'failure':
+        async def failing(inputs, *, key):
+            owner.projector.inputs.append(inputs)
+            await owner.projector.gate.wait()
+            raise OSError('private source unavailable')
+        monkeypatch.setattr(owner.projector, 'project', failing)
+    task = await _held_read(owner)
+    try:
+        assert owner._reading == {'s': 1}
+        owner.retain_interest(set())
+        assert 's' in owner.epochs
+        if ending == 'cancelled':
+            task.cancel()
+        owner.projector.gate.set()
+        await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled() if ending == 'cancelled' else isinstance(task.exception(), OSError)
+        assert not owner._reading and not owner._active_reads
+        owner.retain_interest(set())
+        assert 's' not in owner.epochs
+    finally:
+        await _settle(owner, task)

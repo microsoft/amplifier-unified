@@ -101,7 +101,11 @@ client stream and do not write canonical history.
 
 A published invalidation or owner/source replacement supersedes a pending read;
 it does not count as a failed worker or introduce a failure backoff. The existing
-interest loop may request the current owner again. Genuine read failures retain
+interest loop may request the current owner again. Releasing interest and the
+interest loop's own refresh are not changes of the conversation: neither refuses
+an explicit read in flight whose owner, source and fence are unchanged. The
+refresh yields to that read and asks again on its next tick; a newer explicit
+read still supersedes an earlier one. Genuine read failures retain
 their visible retry state and backoff. A quiet, exact-source cache reuse restores
 the retained page's accepted receipt as well as its current status; it cannot
 claim readiness without that receipt or publish an obsolete owner's result.
