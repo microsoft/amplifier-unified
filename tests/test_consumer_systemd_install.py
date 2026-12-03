@@ -641,3 +641,340 @@ async def test_seed_uses_actual_public_action_schemas_and_saved_stop_queue(tmp_p
         assert not app.tasks
     finally:
         await app.close()
+
+
+@pytest.fixture
+def maintenance_request():
+    f = public_fixture()
+    return {'schemaVersion': 1, 'case': f.MAINTENANCE_CASE, 'home': '/home/lifecycle42',
+        'uid': 20073, 'root': '/home/lifecycle42/Installed Amplifier 014142',
+        'output': '/home/lifecycle42/' + f.MAINTENANCE_CASE, 'port': 18461,
+        'release': {'version': '0.141.44', 'source': f.MAINTENANCE_SOURCE, 'manifestSha256': 'a'*64,
+                    'publicGateSha256': 'b'*64, 'adoptionReceiptSha256': 'c'*64},
+        'provider': {'id': f.CASE, 'module': 'provider-openai', 'baseUrl': 'http://127.0.0.1:18873/v1'},
+        'priorStoppedSha256': f.STOPPED43_SHA, 'settingsSha256': 'd'*64,
+        'fixtureHashes': {name: 'e'*64 for name in f.FIXTURES}}
+
+
+@pytest.mark.parametrize('change', [
+    lambda v: v.update(schemaVersion=True), lambda v: v.update(uid=0),
+    lambda v: v.update(root='/home/lifecycle42/other'),
+    lambda v: v.update(output='/home/lifecycle42/installed-014142-to-014143'),
+    lambda v: v.update(priorStoppedSha256='0'*64),
+    lambda v: v['release'].update(version='0.141.43'),
+    lambda v: v['release'].update(source='d'*40),
+    lambda v: v['release'].update(publicGateSha256=None),
+    lambda v: v['release'].update(adoptionReceiptSha256=None),
+    lambda v: v['release'].update(manifestSha256=None),
+    lambda v: v['provider'].update(baseUrl='https://api.openai.com/v1'),
+    lambda v: v['provider'].update(id='new-connection'),
+    lambda v: v['fixtureHashes'].pop('consumer_api_model.py'),
+    lambda v: v.update(force=True)])
+def test_maintenance_requires_closed_adopted_release_before_effects(maintenance_request, monkeypatch, change):
+    f = public_fixture()
+    assert f.maintenance_request(maintenance_request) is maintenance_request
+    change(maintenance_request)
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: pytest.fail('No process'))
+    monkeypatch.setattr(Path, 'mkdir', lambda *a, **kw: pytest.fail('No output'))
+    with pytest.raises(ValueError):
+        f.InstalledMaintenance(maintenance_request, {})
+
+
+@pytest.mark.parametrize('result', [None, {}, {'phase': 'error', 'error': 'unknown'},
+    {'phase': 'error', 'preferenceEffect': 'started'}, {'phase': 'ready', 'error': 'still failed'}])
+def test_maintenance_never_infers_completion_or_no_effect(result):
+    f = public_fixture()
+    with pytest.raises(ValueError):
+        f.maintenance_result(result)
+    with pytest.raises(ValueError):
+        f.maintenance_result(result, no_effect=True)
+    assert f.maintenance_result({'phase': 'ready', 'error': None}) == {'phase': 'ready', 'error': None}
+    assert f.maintenance_result({'phase': 'error', 'error': 'stale', 'preferenceEffect': 'none'}, no_effect=True)
+
+
+def test_original_result_detail_keeps_closed_no_effect_field():
+    f = public_fixture()
+    value = {'phase': 'error', 'error': 'stale', 'preferenceEffect': 'none'}
+    detail = {'type': 'object', 'total': 3, 'nextOffset': None,
+              'items': [{'key': key, 'value': item} for key, item in value.items()]}
+    assert f.maintenance_detail(detail) == value
+    with pytest.raises(ValueError):
+        f.maintenance_detail({**detail, 'nextOffset': 2, 'items': detail['items'][:2]})
+    with pytest.raises(ValueError):
+        f.maintenance_detail({**detail, 'items': [detail['items'][0]]*3})
+
+
+def repair_plan():
+    return {'schemaVersion': 1, 'event': 'plan', 'token': 'a'*32, 'action': 'repair',
+            'channel': 'recommended', 'version': '0.141.44', 'installedVersion': '0.141.44',
+            'canConfirm': True, 'requiresPrivateFolder': False, 'message': 'Repair Amplifier'}
+
+
+@pytest.mark.parametrize('change', [lambda v: v.update(version='0.141.45'),
+    lambda v: v.update(installedVersion='0.141.43'), lambda v: v.update(action='update'),
+    lambda v: v.update(channel='experimental'), lambda v: v.update(canConfirm=False),
+    lambda v: v.update(requiresPrivateFolder=True), lambda v: v.update(token=None),
+    lambda v: v.update(override=True)])
+def test_repair_driver_refuses_a_different_real_offer(change):
+    f = public_fixture()
+    plan = repair_plan()
+    assert f.repair_offer(plan) == 'a'*32
+    change(plan)
+    with pytest.raises(ValueError):
+        f.repair_offer(plan)
+
+
+@pytest.mark.parametrize('mode,code,result', [
+    ('cancel', 2, {'ok': True, 'status': 'cancelled'}),
+    ('stale', 1, {'ok': False, 'status': 'failed', 'failurePhase': 'confirm'}),
+    ('confirm', 0, {'ok': True, 'status': 'installed', 'canStart': True, 'channel': 'recommended',
+                    'release': {'version': '0.141.44', 'revision': '948574db553786ee5f9e544a221682c639d05a84'}})])
+def test_repair_terminal_is_exact_mode_exit_and_private_result(mode, code, result):
+    f = public_fixture()
+    frame = {'schemaVersion': 1, 'event': 'result', 'result': result}
+    assert f.repair_outcome(mode, code, frame, result) == result
+    with pytest.raises(ValueError):
+        f.repair_outcome(mode, code+1, frame, result)
+    with pytest.raises(ValueError):
+        f.repair_outcome(mode, code, frame, {**result, 'unknown': True})
+
+
+@pytest.mark.parametrize('failed_write', [False, True])
+async def test_installed_maintenance_seed_reset_stale_and_durable_restart_use_actual_owners(tmp_path, monkeypatch, failed_write):
+    import asyncio
+    import time
+    from jsonschema import validate
+    from amplifier_web.agent_state import read_state
+    from amplifier_web import deployment_service
+    from amplifier_web.management import Management
+    from amplifier_web.service import AppService, ACTION_DEFINITIONS
+    from test_service import Runtime
+    f = public_fixture()
+    f.time = SimpleNamespace(monotonic=time.monotonic, sleep=lambda delay: time.sleep(min(delay, .005)))
+    root = tmp_path / 'installation'
+    monkeypatch.setattr(deployment_service, 'registration', lambda home: (root / 'owned.service', b'original registration'))
+    app = AppService(root / 'app', Runtime(), workspace=tmp_path)
+    app.management = Management(app)
+    shared = root / 'shared'; shared.mkdir(mode=0o700)
+    (shared / 'settings.yaml').write_text('providers: []\n')
+    proof = f.InstalledMaintenance.__new__(f.InstalledMaintenance)
+    proof.root, proof.output = root, tmp_path / 'evidence'
+    proof.output.mkdir(mode=0o700)
+    proof.path = proof.output / 'maintenance.json'
+    proof.record = {'actions': {}, 'effects': {}}
+    proof.client = f.maintenance_id('client')
+    app.clients.attach(proof.client)
+    app._save_changes()
+    proof.host = f.proof_api().Host.__new__(f.proof_api().Host)
+    proof.host.home = app.data_dir
+    loop = asyncio.get_running_loop()
+    calls = []
+    async def dispatch(payload):
+        validate(payload['args'], ACTION_DEFINITIONS[payload['action']][1])
+        calls.append(payload)
+        with app.clients.bind(proof.client):
+            return await app.dispatch(payload['action'], payload['args'], origin='ui',
+                command_id=payload['id'], include_state=False)
+    proof.api = lambda method, path, payload=None: asyncio.run_coroutine_threadsafe(
+        dispatch(payload), loop).result(timeout=10)
+    try:
+        sid = await asyncio.to_thread(proof.seed)
+        before = await asyncio.to_thread(proof.preferences, 'before')
+        protected = await asyncio.to_thread(proof.protected_maintenance)
+        assert protected['ownedDraft'] == 'Keep this private maintenance draft unsent.'
+        assert app._session(sid)['queuedMessages']['status'] == 'held'
+        assert app._session(sid)['interruptionRevision'] == 1
+        token = await asyncio.to_thread(proof.preview, 'stale-preview')
+        await asyncio.to_thread(proof.action, 'ordinary-edit', 'appearance.preferences.update', {
+            'scope': 'shared', 'expectedRevision': before['appearance']['revision'], 'patch': {'scheme': 'light'}})
+        intentional = await asyncio.to_thread(proof.preferences, 'changed')
+        refused = await asyncio.to_thread(proof.apply_preferences, 'stale-apply', token, no_effect=True)
+        assert refused['preferenceEffect'] == 'none'
+        assert proof.retention() is None
+        assert await asyncio.to_thread(proof.preferences, 'after-stale') == intentional
+        token = await asyncio.to_thread(proof.preview, 'fresh-preview')
+        if failed_write:
+            original = app.management.notifications.reset_presentation
+            def unknown_write(expected):
+                original(expected)
+                raise OSError('Unknown notification write outcome')
+            monkeypatch.setattr(app.management.notifications, 'reset_presentation', unknown_write)
+            with pytest.raises(ValueError, match='failed or unknown'):
+                await asyncio.to_thread(proof.apply_preferences, 'apply-once', token)
+            result = app.state['managementResults'][proof.action_id('apply-once')]
+            assert result['phase'] == 'error' and 'preferenceEffect' not in result
+            row = next(iter(proof.retention()['operations'].values()))
+            assert row['state'] == 'unresolved' and row['preferenceEffect'] == 'started'
+            with pytest.raises(RuntimeError, match='never replay'):
+                await asyncio.to_thread(proof.apply_preferences, 'apply-once', token)
+            return
+        completed = await asyncio.to_thread(proof.apply_preferences, 'apply-once', token)
+        assert completed == {'phase': 'ready', 'error': None}
+        operation, ledger = await asyncio.to_thread(proof.committed_reset, None)
+        archive = proof.archive(operation)
+        assert archive['members'] == ['preferences.json'] and archive['notificationDeliveryCopied'] is False
+        await asyncio.to_thread(proof.defaults, 'defaults', intentional)
+        await asyncio.to_thread(proof.require_preserved, protected, 'reset')
+        retained_id = proof.record['actions']['apply-once']['id']
+        await app.close()
+        app = AppService(root / 'app', Runtime(), workspace=tmp_path)
+        app.management = Management(app)
+        old_client = proof.client
+        proof.client = f.maintenance_id('resumed-client')
+        app.clients.attach(proof.client, resume=old_client)
+        app._save_changes()
+        def detail(method, path, payload=None):
+            assert method == 'GET' and '&limit=3' in path
+            identity = path.split('/managementResults/')[1].split('&')[0]
+            with app.clients.bind(proof.client):
+                return read_state(app.state_context(), {'path': '/managementResults/' + identity, 'limit': 3},
+                                  resolve=app.state_resource, directory=app.directory)
+        proof.api = detail
+        assert proof.result_after_restart('apply-once') == completed
+        assert proof.result_after_restart('stale-apply') == refused
+        assert proof.retention() == ledger
+        assert app.state['managementResults'][retained_id] == completed
+        await asyncio.to_thread(proof.require_preserved, protected, 'restart')
+        assert len([row for row in calls if row['action'] == 'maintenance.reset' and row['args'].get('apply')]) == 2
+        assert not any(row['action'] in {'providers.save', 'providers.remove'} for row in calls)
+    finally:
+        await app.close()
+
+
+@pytest.fixture
+def maintenance_admission(maintenance_request, monkeypatch):
+    import hashlib
+    import os
+    import amplifier_web
+    from amplifier_web import consumer_installation, deployment_service
+    f = public_fixture()
+    value = maintenance_request
+    root = Path(value['root'])
+    observed = {'birth': '1234', 'namespace': 'net:[4]', 'source': f.MAINTENANCE_SOURCE,
+                'version': '0.141.44', 'manifest': value['release']['manifestSha256'], 'registration': True}
+    resource = {'schemaVersion': 1, 'guestUuid': f.GUEST, 'taskId': f.TASK, 'uid': 20073,
+                'home': value['home'], 'managerNamespace': 'net:[4]', 'initNamespace': 'net:[4]',
+                'managerPid': 123, 'managerBirth': '1234'}
+    raw = b'fixed test source'
+    value['settingsSha256'] = hashlib.sha256(raw).hexdigest()
+    value['fixtureHashes'] = {name: value['settingsSha256'] for name in f.FIXTURES}
+    api = f.proof_api()
+    monkeypatch.setattr(api, 'read', lambda *a, **kw: raw)
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    monkeypatch.setattr(os, 'getuid', lambda: 20073)
+    monkeypatch.setattr(Path, 'home', lambda: Path(value['home']))
+    monkeypatch.setattr(Path, 'resolve', lambda path, **kw: path)
+    monkeypatch.setattr(Path, 'stat', lambda path, **kw: SimpleNamespace(st_uid=20073))
+    monkeypatch.setattr(os, 'readlink', lambda path: observed['namespace'] if path == '/proc/self/ns/net'
+                        else pytest.fail('No peer namespace access'))
+    monkeypatch.setattr(f, 'process_birth', lambda pid: observed['birth'] if pid == 123 else None)
+    monkeypatch.setattr(sys, 'executable', str(root / 'bootstrap/python/bin/python3'))
+    monkeypatch.setattr(amplifier_web, '__file__', str(root / 'bootstrap/app/amplifier_web/__init__.py'))
+    monkeypatch.setattr(consumer_installation, 'installed_target', lambda home: {'record': {'identity': 'actual'}})
+    monkeypatch.setattr(consumer_installation, 'baseline_runtime', lambda home: SimpleNamespace(
+        python=root / 'bootstrap/python/bin/python3', sha256=observed['manifest'],
+        manifest={'version': observed['version'], 'source': observed['source']}))
+    monkeypatch.setattr(consumer_installation, 'paths', lambda root, record: {
+        'home': root / 'app', 'shared': root / 'shared', 'workspace': root / 'workspaces', 'ownership': root / 'ownership'})
+    monkeypatch.setattr(deployment_service, 'registration', lambda home: ('existing', {'id': 'owned'}))
+    monkeypatch.setattr(deployment_service, 'registration_targets', lambda *a, **kw: observed['registration'])
+    monkeypatch.setattr(Path, 'mkdir', lambda *a, **kw: pytest.fail('No output during admission'))
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: pytest.fail('No service effect'))
+    return f, value, resource, observed
+
+
+def test_maintenance_admission_uses_installed_payload_and_self_namespace(maintenance_admission):
+    f, value, resource, _ = maintenance_admission
+    assert f.maintenance_admitted(value, resource) is value
+
+
+@pytest.mark.parametrize('field,value', [('birth', '999'), ('namespace', 'net:[9]'),
+    ('source', 'd'*40), ('version', '0.141.43'), ('manifest', 'd'*64), ('registration', False)])
+def test_maintenance_changed_guest_or_installed_binding_refuses(maintenance_admission, field, value):
+    f, request, resource, observed = maintenance_admission
+    observed[field] = value
+    with pytest.raises(ValueError):
+        f.maintenance_admitted(request, resource)
+
+
+def test_maintenance_manager_cannot_change_during_payload_check(maintenance_admission, monkeypatch):
+    f, value, resource, _ = maintenance_admission
+    births = iter(['1234', '999'])
+    monkeypatch.setattr(f, 'process_birth', lambda pid: next(births))
+    with pytest.raises(ValueError, match='changed while'):
+        f.maintenance_admitted(value, resource)
+
+
+def test_maintenance_preexisting_command_refuses_without_send(tmp_path):
+    f = public_fixture()
+    proof = f.InstalledMaintenance.__new__(f.InstalledMaintenance)
+    proof.path = tmp_path / 'maintenance.json'
+    proof.record = {'actions': {}}
+    proof.host = SimpleNamespace(command=lambda identity: (True, None))
+    proof.api = lambda *a, **kw: pytest.fail('No replay')
+    with pytest.raises(RuntimeError, match='never replay'):
+        proof.action('apply-once', 'maintenance.reset', {})
+    assert not proof.path.exists()
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='The assigned installed fixture uses Linux process birth and pipe selectors')
+@pytest.mark.parametrize('mode', ['cancel', 'stale', 'confirm', 'changed-offer'])
+def test_maintenance_real_pipes_use_original_plan_once_and_retain_terminal(tmp_path, monkeypatch, mode):
+    import os
+    f = public_fixture()
+    proof = f.InstalledMaintenance.__new__(f.InstalledMaintenance)
+    proof.output = tmp_path; proof.path = tmp_path / 'maintenance.json'
+    proof.record = {'actions': {}, 'effects': {}}
+    proof.host = SimpleNamespace(home=tmp_path / 'app')
+    proof.require_idle = lambda: None
+    proof.require_preserved = lambda *a: None
+    plan = repair_plan()
+    if mode == 'changed-offer':
+        plan['version'] = '0.141.45'
+    original_popen = subprocess.Popen
+    children = []
+    def launch(command, **kwargs):
+        assert command[:6] == [sys.executable, '-B', '-I', '-m', 'amplifier_web.consumer_online', '--repair']
+        assert '--confirm-pipe' in command and '--yes' not in command
+        script = '''import json, os, sys
+from pathlib import Path
+plan = json.loads(sys.argv[1]); destination = Path(sys.argv[2])
+print(json.dumps(plan), flush=True)
+raw = sys.stdin.readline()
+decision = json.loads(raw) if raw else {'decision':'cancel'}
+if decision.get('token') != plan['token'] and decision['decision'] != 'cancel':
+    result = {'ok':False, 'status':'failed', 'failurePhase':'confirm'}; code = 1
+elif decision['decision'] == 'cancel':
+    result = {'ok':True, 'status':'cancelled'}; code = 2
+else:
+    result = {'ok':True, 'status':'installed', 'canStart':True, 'channel':'recommended',
+        'release':{'version':'0.141.44', 'revision':sys.argv[3]}}; code = 0
+fd = os.open(destination, os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600)
+with os.fdopen(fd, 'w') as stream: json.dump(result, stream)
+print(json.dumps({'schemaVersion':1, 'event':'result', 'result':result}), flush=True)
+sys.exit(code)
+'''
+        child = original_popen([sys.executable, '-I', '-c', script, json.dumps(plan),
+                               command[-1], f.MAINTENANCE_SOURCE], **kwargs)
+        children.append(child)
+        return child
+    monkeypatch.setattr(subprocess, 'Popen', launch)
+    try:
+        if mode == 'changed-offer':
+            with pytest.raises(ValueError, match='offer changed'):
+                proof.repair('repair', 'confirm', preserved={})
+            effect = proof.record['effects']['repair']
+            assert effect['status'] == 'refused-offer' and 'decisionIssued' not in effect
+            assert effect['exitCode'] == 2
+        else:
+            token, result = proof.repair('repair', mode, stale_token='b'*32 if mode == 'stale' else None, preserved={})
+            assert token == plan['token']
+            assert proof.record['effects']['repair']['status'] == 'completed'
+            with pytest.raises(ValueError, match='already exists'):
+                proof.repair('repair', mode, preserved={})
+        assert len(children) == 1 and children[0].poll() is not None
+        assert proof.record['effects']['repair']['terminal'] is True
+    finally:
+        for process in children:
+            if process.poll() is None:
+                process.kill(); process.communicate(timeout=5)  # This test child only, never installed Repair.
