@@ -229,6 +229,33 @@ try{
   }
   assert.equal(checked,samples,label+': every rendered text-bearing element measured');
  };
+ // A keyboard focus ring is a visible boundary wherever it is drawn. Outside its
+ // element it keeps the checks below. Inside, it must be no farther in than its
+ // own width, be the topmost paint in the middle of its band on every side, and
+ // not be cut by the viewport or by an ancestor that clips.
+ const ringGeometry=(locator,closest)=>locator.evaluate((target,closest)=>{
+  const el=closest?target.closest(closest):target,style=getComputedStyle(el),box=el.getBoundingClientRect();
+  const width=parseFloat(style.outlineWidth),offset=parseFloat(style.outlineOffset),inward=Math.max(0,-offset);
+  const name=node=>node?(node.dataset?.part||(typeof node.className==='string'&&node.className)||node.tagName):'nothing';
+  // An outside ring paints beyond the border box; check its whole extent,
+  // and only the axes each ancestor clips, against that ancestor's padding box.
+  const reach=offset+width,outer={left:box.left-reach,top:box.top-reach,right:box.right+reach,bottom:box.bottom+reach},cut=[];
+  if(outer.left<0||outer.top<0||outer.right>innerWidth||outer.bottom>innerHeight)cut.push('viewport');
+  for(let node=el.parentElement;node&&node!==document.documentElement;node=node.parentElement){
+   const clip=getComputedStyle(node),across=clip.overflowX!=='visible',down=clip.overflowY!=='visible';if(!across&&!down)continue;
+   const edge=node.getBoundingClientRect(),left=edge.left+parseFloat(clip.borderLeftWidth),top=edge.top+parseFloat(clip.borderTopWidth),
+    right=edge.right-parseFloat(clip.borderRightWidth),bottom=edge.bottom-parseFloat(clip.borderBottomWidth);
+   if(across&&(outer.left<left-.5||outer.right>right+.5)||down&&(outer.top<top-.5||outer.bottom>bottom+.5))cut.push(name(node));
+  }
+  const depth=inward-width/2,x=(box.left+box.right)/2,y=(box.top+box.bottom)/2;
+  const covered=inward?[[x,box.top+depth],[x,box.bottom-depth],[box.left+depth,y],[box.right-depth,y]]
+   .map(([px,py])=>document.elementFromPoint(px,py)).filter(top=>top!==el).map(name):[];
+  return {node:name(el),style:style.outlineStyle,width,offset,inward,cut,covered};
+ },closest);
+ const ringProblems=ring=>[
+  ...(ring.style==='solid'&&ring.width>=2?[]:['not a solid ring of at least 2px']),
+  ...(ring.inward<=ring.width?[]:[`${ring.inward}px inside, farther than its ${ring.width}px width`]),
+  ...ring.cut.map(by=>'cut by '+by),...ring.covered.map(by=>'covered by '+by)];
  const focus=async(locator,label)=>{
   await locator.focus();await page.keyboard.press('Tab');await page.keyboard.press('Shift+Tab');
   await expect(locator).toBeFocused();await expect(locator).toBeInViewport();
@@ -237,14 +264,16 @@ try{
   const sample=await paint(locator);
   assert.equal(sample.focusVisible,true,label+': real keyboard :focus-visible');
   assert.notEqual(sample.outlineStyle,'none');assert.ok(sample.outlineWidth>=2,label+': visible focus width');
-  assert.ok(sample.outlineOffset>=0,label+': outside focus ring');
-  // Exclude the button's own fill. An offset outline is on its parent paint.
-  const surroundings=backing(sample.ancestors.slice(1),label+' outline surroundings');
+  const ring=await ringGeometry(locator);
+  assert.deepEqual(ringProblems(ring),[],label+': visible focus ring '+JSON.stringify(ring));
+  // An outside ring is on its parent's paint, so exclude the control's own fill.
+  // A ring inside the control is on that fill.
+  const surroundings=backing(ring.inward?sample.ancestors:sample.ancestors.slice(1),label+' outline surroundings');
   assert.ok(sample.contexts.every(row=>Number(row.opacity)===1&&row.filter==='none'&&row.blend==='normal'),
    label+': unsupported focus paint compositing');
   const outlineRatio=ratio(over(rgb(sample.outline),surroundings),surroundings);
   check('focus',{label,outlineRatio,minimum:3,surroundings,...sample});
-  assert.ok(outlineRatio>=3,`${label}: external outline contrast ${outlineRatio.toFixed(2)} < 3`);
+  assert.ok(outlineRatio>=3,`${label}: focus ring contrast ${outlineRatio.toFixed(2)} < 3`);
  };
  const noOverflow=async(locator,label)=>{
   const geometry=await locator.evaluate(el=>({scroll:el.scrollWidth,client:el.clientWidth}));
@@ -252,6 +281,7 @@ try{
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'No page horizontal overflow');
   return geometry;
  };
+ let ringControlsRun=false;
  const composerFocus=async label=>{
   await input.focus();await page.keyboard.press('Tab');await page.keyboard.press('Shift+Tab');
   await expect(input).toBeFocused();await expect(input).toBeInViewport();
@@ -267,8 +297,26 @@ try{
   assert.equal(boundary.editorOutline,'none',label+': no nested rectangle around text');
   assert.equal(boundary.surfaceFocusWithin,true);
   assert.equal(boundary.surfaceOutline,'solid');assert.ok(boundary.surfaceOutlineWidth>=2);
-  assert.ok(boundary.surfaceOutlineOffset>=0,'Composer boundary retains its visible external focus ring');
-  check('composer-focus',{label,...boundary});
+  const ring=await ringGeometry(input,'[data-part="composer-surface"]');
+  assert.deepEqual(ringProblems(ring),[],label+': composer boundary keeps a visible focus ring '+JSON.stringify(ring));
+  check('composer-focus',{label,...boundary,ring});
+  if(!ringControlsRun){
+   // Controls, once: the same oracle rejects a ring pushed farther inside than
+   // its width and a ring with something on top of it.
+   ringControlsRun=true;
+   const deep=await page.addStyleTag({content:'#amp-one [data-part="composer-surface"]:focus-within{outline-offset:-9px!important}'});
+   const deepRing=await ringGeometry(input,'[data-part="composer-surface"]');await deep.evaluate(node=>node.remove());
+   assert.ok(ringProblems(deepRing).some(problem=>problem.includes('farther than its')),label+': control, a ring 9px inside is rejected '+JSON.stringify(deepRing));
+   const coveredRing=await input.evaluate((target,closest)=>{
+    const box=target.closest(closest).getBoundingClientRect(),cover=document.createElement('div');
+    cover.id='ready-ring-cover';cover.style.cssText=`position:fixed;z-index:2147483647;left:${box.left}px;top:${box.top-2}px;width:${box.width}px;height:6px;background:Canvas`;
+    document.body.append(cover);return true;
+   },'[data-part="composer-surface"]').then(()=>ringGeometry(input,'[data-part="composer-surface"]'));
+   await page.evaluate(()=>document.getElementById('ready-ring-cover').remove());
+   assert.ok(ringProblems(coveredRing).some(problem=>problem.startsWith('covered by')),label+': control, a covered ring is rejected '+JSON.stringify(coveredRing));
+   assert.deepEqual(ringProblems(await ringGeometry(input,'[data-part="composer-surface"]')),[],label+': the ring is visible again after the controls');
+   check('composer-focus-controls',{label,deepRing,coveredRing});
+  }
  };
  const fade=()=>pane.evaluate(el=>{
   const s=getComputedStyle(el);
