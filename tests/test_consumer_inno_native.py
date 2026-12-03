@@ -191,6 +191,66 @@ def test_inno_unknown_or_overlong_facts_do_not_become_a_success_or_cause():
         case.inno_log_facts(b"\xffinvalid")
 
 
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])
+def test_closed_bootstrap_and_wrapper_reports_survive_private_log_projection(encoding):
+    # Exact producer grammar at 77602816; private output around it is not evidence.
+    raw = ("private message and token\n"
+           "2026-12-03 00:10:00.123   AmplifierSetupFailure|discover|PermissionError|EACCES|amplifier_web.windows_files:validate_acl:258\n"
+           "2026-12-03 00:10:00.124   AmplifierSetupWrapper|bootstrap|1|1|0\n"
+           "private stdout and settings\n").encode(encoding)
+    assert case.inno_log_facts(raw) == {"status": "recognized-facts", "events": [], "limited": False,
+        "bootstrapFailure": {"failurePhase": "discover", "errorType": "PermissionError", "osError": "EACCES",
+                             "failureLocation": "amplifier_web.windows_files:validate_acl:258"},
+        "wrapper": {"phase": "bootstrap", "started": True, "exitCode": 1, "captureError": False}}
+
+
+@pytest.mark.parametrize("line", [
+    "AmplifierSetupFailure|discover|PrivateTokenError|EACCES|-",
+    "AmplifierSetupFailure|private-path|ValueError|EACCES|-",
+    "AmplifierSetupFailure|install|ValueError|PRIVATE_TOKEN|-",
+    "AmplifierSetupFailure|prepare|ValueError|-|C:\\private\\secret.py:5",
+    "AmplifierSetupFailure|prepare|ValueError|-|amplifier_web.consumer_online:_prepare:5|secret",
+    "AmplifierSetupFailure|prepare|ValueError|-|amplifier_web.consumer_online:_prepare:12345678",
+    "AmplifierSetupFailure|prepare|ValueError|-|" + "a" * 385,
+    "private message AmplifierSetupFailure|discover|ValueError|-|-",
+    "AmplifierSetupFailure|discover|ValueError|-|- trailing secret",
+    "AmplifierSetupWrapper|private-stage|1|1|0",
+    "AmplifierSetupWrapper|bootstrap|2|1|0",
+    "AmplifierSetupWrapper|bootstrap|1|1|2",
+    "AmplifierSetupWrapper|bootstrap|1|2147483648|0",
+    "AmplifierSetupWrapper|bootstrap|1|-2147483649|0",
+    "AmplifierSetupWrapper|bootstrap|1|+1|0",
+    "AmplifierSetupWrapper|bootstrap|1|01|0",
+    "AmplifierSetupWrapper|bootstrap|1|-0|0",
+    "AmplifierSetupWrapper|bootstrap|1|1|0|private",
+])
+def test_marker_like_private_text_and_out_of_contract_values_are_not_exported(line):
+    assert case.inno_log_marker(line) is None
+    assert case.inno_log_facts(line.encode()) == {"status": "unclassified", "events": [], "limited": False}
+
+
+def test_first_closed_markers_remain_bounded_and_do_not_turn_reporting_failure_into_install_failure():
+    raw = (b"Process exit code: 0\n" * 33
+           + b"AmplifierSetupFailure|result-write|PermissionError|EACCES|-\n"
+           + b"AmplifierSetupFailure|install|ValueError|-|-\n"
+           + b"AmplifierSetupWrapper|bootstrap|1|1|0\n")
+    report = case.inno_log_facts(raw)
+    assert report["limited"] and len(report["events"]) == 32 and report["duplicateMarkers"]
+    assert report["bootstrapFailure"] == {
+        "failurePhase": "result-write", "errorType": "PermissionError", "osError": "EACCES"}
+    assert report["wrapper"]["exitCode"] == 1
+    assert "ok" not in report and "installed" not in report
+
+
+def test_unavailable_exception_facts_and_wrapper_preparation_are_not_invented_causes():
+    assert case.inno_log_marker("AmplifierSetupFailure|install|-|-|-") == {
+        "bootstrapFailure": {"failurePhase": "install"}}
+    assert case.inno_log_marker("AmplifierSetupWrapper|prepare-webview|0|0|0") == {
+        "wrapper": {"phase": "prepare-webview", "started": False, "exitCode": 0, "captureError": False}}
+    assert case.inno_log_marker("AmplifierSetupWrapper|bootstrap|1|-2147483648|1") == {
+        "wrapper": {"phase": "bootstrap", "started": True, "exitCode": -2147483648, "captureError": True}}
+
+
 @pytest.fixture
 def installer_log_case(tmp_path, monkeypatch):
     root, installer, private_root = tmp_path / "Amplifier", tmp_path / "original.exe", tmp_path / "private"
@@ -221,6 +281,35 @@ def installer_log_case(tmp_path, monkeypatch):
     monkeypatch.setattr(case, "retained_install_failures", lambda *args: {"status": "absent", "records": []})
     return SimpleNamespace(stage=tmp_path, root=root, log=private_root / "fresh-inno.log", events=events,
         prepared={"installer": str(installer), "installerSha256": case.sha(installer), "channel": "recommended"})
+
+
+@pytest.mark.parametrize("python_present", [False, True])
+def test_new_nonzero_installer_outcome_is_diagnosed_once_before_raising(installer_log_case, monkeypatch, python_present):
+    c, calls, original_need = installer_log_case, [], case.account.need
+    def run(command, **kwargs):
+        calls.append(command)
+        c.log.write_bytes(b"AmplifierSetupFailure|result-write|PermissionError|EACCES|-\n"
+                          b"AmplifierSetupWrapper|bootstrap|1|1|0\nprivate stdout token\n")
+        c.root.mkdir()
+        if python_present:
+            (c.root / "host/python").mkdir(parents=True)
+            (c.root / "host/python/python.exe").write_bytes(b"installed")
+        return SimpleNamespace(returncode=1, stdout=b"secret stdout", stderr=b"secret stderr")
+    def need(value, message):
+        if message == "The actual Inno installer did not finish":
+            assert c.events == [("created", "fresh-inno.log"), ("removed", "fresh-inno.log")]
+            assert not c.log.exists()
+        return original_need(value, message)
+    monkeypatch.setattr(case.subprocess, "run", run)
+    monkeypatch.setattr(case.account, "need", need)
+    with pytest.raises(AssertionError, match="installer did not finish"):
+        case.install(c.stage, c.stage, "fresh", c.prepared, current_account=True)
+    report = json.loads((c.stage / "fresh-install-diagnostic.json").read_bytes())
+    assert len(calls) == 1 and report["exitCode"] == 1 and report["pythonPresent"] is python_present
+    assert report["boundary"] == "installer-exited" and report["privateLog"]["removed"]
+    assert report["privateLog"]["bootstrapFailure"]["failurePhase"] == "result-write"
+    assert report["privateLog"]["wrapper"]["exitCode"] == 1
+    assert "secret" not in json.dumps(report) and "private stdout" not in json.dumps(report)
 
 
 @pytest.mark.parametrize("outcome", ["missing-python", "nonzero", "timeout", "invalid-log", "oversized-log"])

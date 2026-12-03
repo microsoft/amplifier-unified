@@ -480,6 +480,38 @@ def native_checks(root, prepared, exchange):
     return report
 
 
+def inno_log_marker(line):
+    """Consume setup.iss's closed markers, never a substring of child output."""
+    line = re.sub(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} {2,}", "", line, count=1)
+    if len(line) > 384:
+        return None
+    parts = line.split("|")
+    if len(parts) != 5:
+        return None
+    if parts[0] == "AmplifierSetupFailure":
+        _, phase, error, code, location = parts
+        if (phase not in {"validate", "resolve", "prepare", "discover", "install", "result-write"}
+                or error not in diagnostics.ERROR_TYPES | {"-"}
+                or code not in {*errno.errorcode.values(), "-"}
+                or location != "-" and not diagnostics.failure_location(location)):
+            return None
+        return {"bootstrapFailure": {"failurePhase": phase, **{
+            key: value for key, value in (("errorType", error), ("osError", code), ("failureLocation", location))
+            if value != "-"}}}
+    if parts[0] == "AmplifierSetupWrapper":
+        _, phase, started, code, capture = parts
+        if (phase not in {"prepare-python", "prepare-webview", "bootstrap"}
+                or started not in {"0", "1"} or capture not in {"0", "1"}
+                or not re.fullmatch(r"0|-?[1-9][0-9]{0,9}", code)):
+            return None
+        exit_code = int(code)
+        if not -(2**31) <= exit_code < 2**31:
+            return None
+        return {"wrapper": {"phase": phase, "started": started == "1",
+                            "exitCode": exit_code, "captureError": capture == "1"}}
+    return None
+
+
 def inno_log_facts(raw):
     """Inno's log is not a result API. Export only known labels and numbers."""
     account.need(len(raw) <= 1024 * 1024, "The private installer log exceeded its read boundary")
@@ -496,8 +528,17 @@ def inno_log_facts(raw):
         "Setup could not confirm its result. Check its saved operation before trying again.": "backend-response-invalid",
         "Setup could not finish. Check the connection and any saved installation result before trying again.": "bootstrap-unspecified",
     }
-    events, limited = [], False
+    events, markers, limited, duplicate = [], {}, False, False
     for line in text.splitlines():
+        marker = inno_log_marker(line)
+        if marker:
+            key, value = next(iter(marker.items()))
+            if key in markers:
+                duplicate = True
+            else:
+                # Keep the first closed report even if earlier legacy numeric
+                # facts fill their separate bound. Neither is an acceptance.
+                markers[key] = value
         facts = [{"reportedStage": value} for key, value in stages.items() if key in line]
         for key, pattern in (
                 ("processExitCode", r"\bProcess exit code: (-?[0-9]{1,10})\b"),
@@ -513,7 +554,8 @@ def inno_log_facts(raw):
                 events.append(value)
             else:
                 limited = True
-    return {"status": "recognized-facts" if events else "unclassified", "events": events, "limited": limited}
+    return {"status": "recognized-facts" if events or markers else "unclassified",
+            "events": events, "limited": limited, **markers, **({"duplicateMarkers": True} if duplicate else {})}
 
 
 def retained_install_failures(stage, root):
@@ -603,6 +645,7 @@ def install(stage, exchange, phase, prepared, *, current_account=False):
                "/NOOPEN", "/NOSTART", "/CHANNEL=" + channel]
     report = {"phase": phase, "boundary": "before-launch", "exitCode": None, "pythonPresent": False, "privateLogCreated": False,
               "scope": "safe diagnostic facts only; not installed application acceptance"}
+    diagnosed = False
     try:
         if current_account:
             with current_private(stage) as private:
@@ -612,6 +655,9 @@ def install(stage, exchange, phase, prepared, *, current_account=False):
         report["boundary"] = "installer-running"
         result = subprocess.run(command, timeout=20 * 60, capture_output=True)
         report.update(boundary="installer-exited", exitCode=result.returncode, pythonPresent=python.is_file())
+        if current_account:
+            install_diagnostic(stage, root, phase, report)
+            diagnosed = True
         account.need(result.returncode == 0, "The actual Inno installer did not finish")
         report["boundary"] = "installed-python" if report["pythonPresent"] else "missing-python"
         account.need(report["pythonPresent"], "Setup did not leave its native installed Python")
@@ -621,7 +667,7 @@ def install(stage, exchange, phase, prepared, *, current_account=False):
     finally:
         if current_account:
             report["seconds"] = round(time.monotonic() - started, 3)
-            if report["privateLogCreated"]:
+            if report["privateLogCreated"] and not diagnosed:
                 install_diagnostic(stage, root, phase, report)
             (exchange / (phase + "-install-diagnostic.json")).write_text(json.dumps(report), encoding="utf-8")
     if current_account:
