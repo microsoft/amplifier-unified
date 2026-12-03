@@ -9,6 +9,7 @@ import html
 import ipaddress
 import os
 from pathlib import Path
+import re
 import shlex
 import stat
 import subprocess
@@ -136,7 +137,7 @@ def browser_guidance(result):
     # hash of the PEM transport formatting. The guide is created on this host.
     fingerprint = result["network"]["caFingerprint"]
     guide = folder / "index.html"
-    text = _guide_text(origin, fingerprint)
+    text = _guide_text(origin, fingerprint, exported)
     previous = _read(guide).decode("utf-8") if guide.exists() or guide.is_symlink() else None
     if previous is not None and previous != text:
         # This file is generated guidance, not installation identity. A normal
@@ -148,7 +149,8 @@ def browser_guidance(result):
         if not before or not marker or not ending or urlsplit(previous_origin).scheme != "https":
             raise ValueError("The existing browser setup guide differs; it was preserved")
         validate_origin(previous_origin)
-        if previous != _guide_text(previous_origin, fingerprint):
+        if previous not in {_guide_text(previous_origin, fingerprint),
+                            _guide_text(previous_origin, fingerprint, exported)}:
             raise ValueError("The existing browser setup guide differs; it was preserved")
     if previous != text:
         if previous is not None and _read(guide).decode("utf-8") != previous:
@@ -158,12 +160,42 @@ def browser_guidance(result):
             "trustChanged": False, "browserVerified": False}
 
 
-def _guide_text(origin, fingerprint):
+def _guide_text(origin, fingerprint, public_certificate=None):
+    # Without a path, retain the exact earlier authored text for recognition.
+    # New guides use only the public export already checked by this owner.
+    ubuntu = ""
+    if public_certificate is not None:
+        if re.fullmatch(r"(?:[0-9A-F]{2}:){31}[0-9A-F]{2}", fingerprint) is None:
+            raise ValueError("The public certificate fingerprint is not SHA-256")
+        destination = "/usr/local/share/ca-certificates/amplifier-" + fingerprint.replace(":", "").lower() + ".crt"
+        inspect = ("ca_file=" + shlex.quote(str(public_certificate)) + "\n"
+                   'openssl x509 -in "$ca_file" -noout -fingerprint -sha256')
+        install = ("ca_dest=" + shlex.quote(destination) + "\n"
+                   'if [ -e "$ca_dest" ] || [ -L "$ca_dest" ]; then\n'
+                   '  printf \'%s\\n\' "Stop: $ca_dest already exists; do not replace it." >&2\n'
+                   '  false\n'
+                   'else\n'
+                   '  sudo install -d -m 0755 /usr/local/share/ca-certificates &&\n'
+                   '  sudo install -m 0644 -- "$ca_file" "$ca_dest" &&\n'
+                   '  sudo update-ca-certificates\n'
+                   'fi')
+        verify = 'openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt "$ca_file"'
+        ubuntu = ("<h2>Ubuntu: allow Amplifier’s secure connection</h2>"
+                  "<p>Open Terminal on this Ubuntu computer and run:</p><pre><code>" + html.escape(inspect) + "</code></pre>"
+                  "<p>Compare the SHA-256 fingerprint with the value above. Continue only if they match.</p>"
+                  "<p>In the same Terminal, add this public certificate to Ubuntu’s certificate store:</p><pre><code>" + html.escape(install) + "</code></pre>"
+                  "<p>Enter your Ubuntu password when asked; no characters appear as you type. Stop on an error. "
+                  "If the certificate file already exists, leave it in place and check trust below.</p>"
+                  "<p>Check that Ubuntu trusts the certificate:</p><pre><code>" + html.escape(verify) + "</code></pre>"
+                  "<p>The result should end with <strong>OK</strong>. If it does not, ask this computer’s administrator for help.</p>"
+                  "<p>Save your work, fully quit Amplifier, then reopen it from Applications and sign in. "
+                  "If you use a browser, quit and reopen that too; it may have separate certificate settings. "
+                  "These steps inside WSL apply to Linux apps in that distribution, not a Windows browser.</p>")
     return ("<!doctype html><meta charset=utf-8><title>Amplifier browser setup</title>"
             "<h1>Your Amplifier host uses HTTPS</h1><p>The host is installed. This installer has not changed your computer's certificate trust.</p>"
             '<p><a href="amplifier-ca.crt">Open or save this host’s public certificate</a> and use your operating system or browser certificate settings to trust it for websites. '
             "Your system may ask you to approve that change. Linux browsers differ in which certificate store they use.</p>"
-            "<p>Compare the certificate’s SHA-256 fingerprint with this value before adding it:</p><pre>" + html.escape(fingerprint) + "</pre>"
+            "<p>Compare the certificate’s SHA-256 fingerprint with this value before adding it:</p><pre>" + html.escape(fingerprint) + "</pre>" + ubuntu +
             '<p><a href="' + html.escape(origin, quote=True) + '">Open Amplifier</a> after setup. Do not bypass a certificate warning. '
             "PWA installation is available when your browser accepts the secure connection.</p>"
             "<p>This file contains public certificate material only. It does not sign you in or establish that another device can reach this host.</p>")
