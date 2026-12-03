@@ -668,9 +668,15 @@ def managed_module_source(tmp_path, monkeypatch):
     metadata = root / '.amplifier_cache_meta.json'
     metadata.write_text(json.dumps({'git_url': url, 'ref': 'main', 'commit': commit}))
     monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(home))
-    return SimpleNamespace(home=home, root=root, module=module, code=code, git=git,
+    yield SimpleNamespace(home=home, root=root, module=module, code=code, git=git,
         url=url, commit=commit, metadata=metadata,
         portable='git+' + url + '@' + commit + '#subdirectory=' + module.relative_to(root).as_posix())
+    # Two cases mount this module in the test process, each from its own
+    # store, and Core refuses to import a package that is already loaded from
+    # another path. Forget it, so that the second case in a process can mount.
+    import sys
+    for name in [name for name in sys.modules if name == package.name or name.startswith(package.name + '.')]:
+        del sys.modules[name]
 
 
 @pytest.mark.parametrize('spelling', ['path', 'file', 'file-subdirectory'])
