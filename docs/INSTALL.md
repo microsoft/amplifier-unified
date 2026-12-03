@@ -9,8 +9,8 @@ keeps your existing chats and settings. An internet connection is required.
 | --- | --- |
 | Windows 11, Intel or AMD | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/AmplifierSetup-0.141.15-windows-x86_64.exe) |
 | Windows 11, ARM64 | Not available yet. |
-| Mac, Apple silicon | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/Amplifier-Installer.pkg) |
-| Mac, Intel | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/Amplifier-Installer.pkg) — preview. |
+| Mac, Apple silicon | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.21/Amplifier-Installer.pkg) |
+| Mac, Intel | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.21/Amplifier-Installer.pkg) — preview. |
 | Ubuntu, Intel or AMD | [Ubuntu desktop package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.21/amplifier-setup_0.141.21_amd64.deb) — preview. |
 | Ubuntu, ARM64 | [Ubuntu package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/amplifier-setup_0.141.15_arm64.deb) |
 | Ubuntu in WSL 2 | Use the shell-only [Ubuntu package matching your computer](#wsl). |
@@ -31,6 +31,7 @@ follow the short [Windows guide](INSTALL-WINDOWS.md#windows-or-edge-holds-the-do
 Open the downloaded `.pkg`, follow Installer, and approve its security prompts.
 The package is signed and notarized. New installations trust Amplifier's local
 certificate for the computer; signing in still requires your account.
+After setup, open **Amplifier** from Applications.
 
 ### Linux
 
