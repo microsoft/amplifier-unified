@@ -12,7 +12,6 @@
   },
   "browser": {
     "fails": {
-      "access-mode": "Stale since 0.136.0: \"Send now\" steers, and steer() in tests/fixtures/coordination_ui_server.py reads message['steering']['allowNextTurn'], which the product no longer sets. Needs a fixture change and new steering assertions.",
       "bundle": "A failed bundle switch rolls back and records \"The candidate failed to load\" in the action status, but the page does not show that text. Failing in the nightly since 0.65.0. Not decided whether the product or the scenario is right.",
       "canvas-chrome": "Stale since 0.121.0: /fixture/activity in tests/fixtures/empty_host_ui_server.py writes execution.plan, but the browser shows only the plan the agent reported, so the Plan section is missing.",
       "composer-return": "Owned by the selected web client. \"Model settings remains an actual hit target\" is false. Passed at 0.134.4; cause not examined yet.",

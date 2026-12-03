@@ -54,7 +54,9 @@ try{
  const secondApproval=page.locator(`[data-approval-id="${secondGrant.id}"]`);
  await expect(secondApproval).toBeVisible();
  await openSettingsPage(page,'access-approvals',{activate:(_label,control,options)=>control.click(options)});
- const controls=page.getByRole('region',{name:'Access and approvals'});
+ // This Settings page holds the app-wide default; the per-chat controls keep
+ // the name "Access and approvals".
+ const controls=page.getByRole('region',{name:'App default for access & approvals',exact:true});
  await expect(controls).toBeVisible();
  await expect(controls.getByLabel('Access scope')).toHaveCount(0);
  await controls.getByLabel('Access mode',{exact:true}).selectOption('full');
@@ -79,17 +81,20 @@ try{
  assert.equal(await page.evaluate(()=>window.amplifier.getState().selectedSessionId),current.selected);
  assert.equal(await page.evaluate(id=>window.amplifier.getState().sessions.find(s=>s.id===id).fileAccessPending,current.selected),true);
  await composer.fill('Please finish the current check before changing anything else.');
- await page.getByRole('button',{name:'Send message',exact:true}).click();
- await expect.poll(async()=>(await inspect()).sent.filter(row=>row.kind==='human-context').length).toBe(1);
- const observed=await inspect(),steered=observed.sent.find(row=>row.kind==='human-context');
+ await page.getByRole('button',{name:'Send now',exact:true}).click();
+ // While a response is active the composer's Send now is a live direction to
+ // that response: the host steers it, and sends no second ordinary input.
+ await expect.poll(async()=>(await inspect()).sent.filter(row=>row.kind==='human-steer').length).toBe(1);
+ const observed=await inspect(),steered=observed.sent.find(row=>row.kind==='human-steer');
+ assert.equal(observed.sent.filter(row=>row.kind==='human-context').length,0);
  const submitted=submissions.find(row=>row.id===steered.inputId);
  assert.ok(submitted,'The real composer submitted this exact input identity');
  assert.equal(Object.hasOwn(submitted.args,'expectedGenerationId'),false);
  assert.equal(Object.hasOwn(submitted.args,'allowNextTurn'),false);
  assert.equal(observed.contexts[current.selected].generationId,originalGeneration);
  assert.ok(observed.contexts[current.selected].inputIds.includes(steered.inputId));
- assert.ok(observed.events.some(row=>row.kind==='runtime.status'&&row.event==='input.delivered'
-  &&row.input_id===steered.inputId&&row.generation_id===originalGeneration&&row.delivery==='request_boundary'));
+ assert.ok(observed.events.some(row=>row.kind==='runtime.steering'&&row.event==='steering.applied'
+  &&row.input_id===steered.inputId&&row.target_generation_id===originalGeneration));
  assert.equal(await page.evaluate(id=>window.amplifier.getState().sessions.find(s=>s.id===id).fileAccessPending,current.selected),true,'Guidance does not apply the pending file policy');
  await expect(page.getByText('Not sent',{exact:true})).toHaveCount(0);
  const expiredResponse=await call('capability.request',{sessionId:current.selected,effects:['file_access'],scopes:['local'],reason:'Will expire at Stop'},'stale-request');
