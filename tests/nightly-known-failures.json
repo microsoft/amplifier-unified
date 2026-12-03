@@ -15,7 +15,6 @@
     "unstable": {
       "cross-workspace-handoff": "In about 1 of 8 runs since 0.138.11, also on the hosted runner, the canvas.show action of phase failed-open-guard never answers (cross-workspace-handoff-browser.mjs:363). The scenario then fails by itself after 60 seconds and writes failure.json. Not seen in 30 runs at 0.138.10. Cause not found.",
       "execution-actions": "Failed and then passed in one hosted run of 2026-12-01: an expected object with `current: true` and a `recent-events` receipt did not match what the page reported (execution-actions-browser.mjs:30). Cause not examined.",
-      "grouped-work-inspector": "Its fixture control sometimes answers 400 \"The requested conversation changed. Open it again.\" Failed on 3 of the 4 nights that reached it. May be a real race in the product.",
       "input-status": "Owned by the selected web client. Compares an exact list of actions and on most runs finds the passive computers.list that the computer chooser of 0.137.0 sends; it passed in 1 of 8 hosted runs of 2026-12-01.",
       "navigation": "On some runs the script reads `.index` of a row that is not there yet (navigation-browser.mjs:64, \"Cannot read properties of undefined\"). In the hosted runs of 2026-12-01 it failed and then passed in one run and failed twice in a row in another. Looks like a race in the script.",
       "navigation-details-context": "On some runs the message box does not have focus where the scenario expects it (4 of 9 nights; failed twice in a row in one hosted run of 2026-12-01). Cause not examined.",
@@ -27,8 +26,6 @@
       "sidebar-reading": "New with 0.140.0. Failed and then passed in hosted run 46751528850: a page action was refused with \"Shell composition changed. Inspect and prepare against its current revision.\" (sidebar-reading-browser.mjs:34). Cause not examined.",
       "state-transport": "On some runs `color-scheme` is \"light dark\" where \"dark\" is expected (3 of the last 7 nights; failed and then passed in one hosted run of 2026-12-01). Cause not examined.",
       "storage-cleanup-settings": "The alert in \"Saved test evidence\" is sometimes not found. Cause not found.",
-      "suggestion-readiness": "Failed in 2 of 4 hosted runs of 2026-12-01: the \"Use suggested message\" button did not appear. Cause not examined.",
-      "tool-details": "Failed and then passed in hosted run 46751528850: its fixture control answered 400 \"The requested conversation changed. Open it again.\" (tool-details-browser.mjs:15), as it does for grouped-work-inspector. May be a real race in the product.",
       "tool-previews": "Failed and then passed in one hosted run of 2026-12-01 (46667001363): an expected object did not match what the page reported (tool-previews-browser.mjs:25). Cause not examined."
     }
   },
