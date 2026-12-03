@@ -43,7 +43,16 @@ try{
  await action('canvas.show',{kind:'markdown',title:'Preserved artifact',content:'# Keep this artifact'});await action('canvas.close',{});await openOptions();await action('bundle.switch',{sessionId:source,bundle:'work'});
  await page.waitForFunction(()=>window.amplifier.getState().sessions.find(s=>s.id===window.amplifier.getState().selectedSessionId)?.bundle==='work');assert.ok(await page.getByText('Keep my original history.',{exact:true}).isVisible());
  await action('bundle.switch',{sessionId:source,bundle:'anchors'});await page.waitForFunction(()=>window.amplifier.getState().sessions.find(s=>s.id===window.amplifier.getState().selectedSessionId)?.bundle==='anchors');
- await action('bundle.switch',{sessionId:source,bundle:'broken'});await page.getByText('candidate failed',{exact:false}).first().waitFor();assert.equal(await page.evaluate(()=>window.amplifier.getState().sessions.find(s=>s.id===window.amplifier.getState().selectedSessionId).bundle),'anchors');
+ // A switch that fails keeps the chat's bundle, and the reason is shown where
+ // the bundle is chosen: as a status line with the bundle picker in the chat's
+ // model dialog. The dialog reads the chat's settings again after each switch.
+ await action('bundle.switch',{sessionId:source,bundle:'broken'});
+ await page.waitForFunction(()=>window.amplifier.getState().sessions.find(s=>s.id===window.amplifier.getState().selectedSessionId)?.bundleChange?.phase==='error');
+ const refused=await page.evaluate(()=>{const s=window.amplifier.getState(),session=s.sessions.find(row=>row.id===s.selectedSessionId);return {bundle:session.bundle,change:session.bundleChange}});
+ assert.equal(refused.bundle,'anchors');assert.equal(refused.change.bundle,'broken');assert.ok(refused.change.error.length>10);
+ await openOptions();
+ await expect(picker()).toHaveValue('anchors');
+ await expect(composerOptionsPanel(page).getByRole('status').filter({hasText:refused.change.error})).toBeVisible();
  // Preview/fork remain shared actions and advanced settings, outside the compact picker.
  await action('bundle.preview',{sessionId:source,bundle:'anchors-work'});await page.waitForFunction(()=>window.amplifier.getState().sessions.find(s=>s.id===window.amplifier.getState().selectedSessionId)?.bundlePreview?.bundle==='anchors-work');
  await action('bundle.fork',{sessionId:source,bundle:'anchors-work'});await page.waitForFunction(source=>window.amplifier.getState().selectedSessionId!==source,source);assert.equal(await page.evaluate(source=>window.amplifier.getState().sessions.find(s=>s.id===source).bundle,source),'anchors');assert.ok(await page.getByText('Keep my original history.',{exact:true}).isVisible());assert.ok(await page.evaluate(()=>window.amplifier.getState().canvasArtifacts.some(a=>a.sessionId===window.amplifier.getState().selectedSessionId&&a.title==='Preserved artifact')));
@@ -56,7 +65,13 @@ try{
  await workspaceDefault.locator('select').selectOption('work-amp-dev');await page.waitForFunction(()=>window.amplifier.getState().bundleDefaults.effective==='work-amp-dev');
  await workspaceDefault.getByRole('button',{name:'Use inherited workspace default',exact:true}).click();await page.waitForFunction(()=>window.amplifier.getState().bundleDefaults.effective==='work');
  await action('view.update',{patch:{workSurface:'chat'}});await action('session.draft',{});assert.equal(await page.evaluate(()=>window.amplifier.getState().selectedSessionId),null);await action('session.create',{});await page.waitForFunction(()=>window.amplifier.getState().sessions.find(s=>s.id===window.amplifier.getState().selectedSessionId)?.bundle==='work');await page.reload();await options.waitFor();await openOptions();await expect(picker().locator('option:checked')).toHaveText('Work');await page.getByRole('button',{name:'Close chat options',exact:true}).click();
- await page.setViewportSize({width:390,height:844});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await openOptions();await page.getByRole('region',{name:'Choose conversation bundle'}).waitFor();assert.ok(await page.evaluate(()=>{const menu=document.querySelector('.a-compact-popover').getBoundingClientRect(),chat=document.querySelector('.a-conversation').getBoundingClientRect();return menu.left>=0&&menu.right<=innerWidth&&menu.top>=0&&menu.bottom<=innerHeight}));await page.screenshot({path:process.env.AMPLIFIER_BUNDLE_SCREENSHOT||'/tmp/amplifier-bundle-mobile.png'});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));assert.deepEqual(errors,[]);console.log('Bundle browser passed: passive next-message choice/reload/cancellation, optional preview, explicit immediate switch, rollback, fork/history/artifact preservation, scoped defaults, reload and narrow layout.');
+ await page.setViewportSize({width:390,height:844});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await openOptions();await page.getByRole('region',{name:'Choose conversation bundle'}).waitFor();
+ // Showing the bundle section makes the menu taller, and the menu is placed
+ // again one frame later. Wait for that placement, then require it to hold.
+ const menuInside=()=>page.evaluate(()=>{const menu=document.querySelector('.a-compact-popover').getBoundingClientRect();return menu.left>=0&&menu.right<=innerWidth&&menu.top>=0&&menu.bottom<=innerHeight});
+ await expect.poll(menuInside,{timeout:1000}).toBe(true);
+ await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+ assert.ok(await menuInside());await page.screenshot({path:process.env.AMPLIFIER_BUNDLE_SCREENSHOT||'/tmp/amplifier-bundle-mobile.png'});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));assert.deepEqual(errors,[]);console.log('Bundle browser passed: passive next-message choice/reload/cancellation, optional preview, explicit immediate switch, rollback, fork/history/artifact preservation, scoped defaults, reload and narrow layout.');
 // Wait until the fixture has ended. A failed step ends Node as soon as this block
 // is done, and a fixture that is still stopping is then left for the runner to stop.
 }finally{await browser.close();if(fixture.exitCode===null&&fixture.signalCode===null){const ended=once(fixture,'exit');fixture.kill('SIGTERM');const timer=setTimeout(()=>fixture.kill('SIGKILL'),5000);try{await ended}finally{clearTimeout(timer)}}}
