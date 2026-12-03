@@ -1,9 +1,7 @@
 {
   "schemaVersion": 1,
   "readiness": {
-    "fails": {
-      "message-outbox": "Owned by the selected web client. Waits for a button named \"Send message\"; while a response is active the button is \"Send now\" since 0.136.0."
-    },
+    "fails": {},
     "unstable": {
       "delegate-activity": "Failed in 1 of 4 hosted trial runs of 2026-12-01: the fixture operation historical-delegate-record answered 400 (delegate-activity-browser.mjs:164). Two other scripts failed on timing in the same run. Cause not examined.",
       "imported-naming": "Failed in 1 of 4 hosted trial runs of 2026-12-01, and intermittently on a loaded machine: right after the history refresh the fixture does not find the imported chat in the directory (imported_naming_ui_server.py:58). Looks like a race between discovery and the directory index.",
@@ -19,24 +17,18 @@
       "canvas-chrome": "Stale since 0.121.0: /fixture/activity in tests/fixtures/empty_host_ui_server.py writes execution.plan, but the browser shows only the plan the agent reported, so the Plan section is missing.",
       "canvas-refresh-catchup": "A toolbar layout check fails; the result depends on the browser's default font. Cause not examined further.",
       "composer-return": "Owned by the selected web client. \"Model settings remains an actual hit target\" is false. Passed at 0.134.4; cause not examined yet.",
-      "context-degradation": "Owned by the selected web client. Compares an exact list of actions and now finds the passive computers.list that the computer chooser of 0.137.0 sends.",
       "dormant-controls": "After a failed model-settings read the picker shows only the saved choice, the error and \"Retry model settings\", so the bundle cannot be changed there by keyboard as the scenario expects. Not decided whether that is intended since 0.136.0.",
       "immediate-direction": "Part `tool`: a direction sent while a tool runs on a native-steering model is refused (\"Message not delivered\") where it used to wait for the tool and join the run. The other seven parts pass. Likely a product defect since 0.136.0 (queued messages).",
-      "legacy-outbox-notice": "Owned by the selected web client. Compares an exact list of actions and now finds the passive computers.list that the computer chooser of 0.137.0 sends.",
-      "message-outbox": "Owned by the selected web client. Waits for a button named \"Send message\"; while a response is active the button is \"Send now\" since 0.136.0.",
       "multi-quote": "The 320x768 enlarged-text case does not activate the editor height budget. Not decided whether the product or the scenario is right.",
       "new-chat": "With the label updated to \"Send now\", that button sits 26 px left of and 2 px above the Stop button's box, which the scenario requires to be identical. Not decided whether the product or the scenario is right.",
       "provider-native": "Stale: tests/fixtures/provider_native_ui_server.py allows only the child command [python, -I, path] and #2580 added -B; its helper provider-native-readiness.mjs also reads setup.providerCatalogs, removed in 0.136.0.",
       "provider-selection": "Stale since 0.136.0: five steps click \"Refresh this connection\", which moved from the chat picker to Settings > AI connections, and two expected texts no longer exist. The journey has to go through Settings.",
-      "retained-activity": "Owned by the selected web client. Requires that passive details send no action and now finds the passive computers.list that the computer chooser of 0.137.0 sends.",
       "session-health-module-failure": "The banner is taller than the 120 px that the scenario allows; the height depends on the browser's default font. Cause not examined further.",
-      "shared-room": "Owned by the selected web client. Waits for a button named \"Send message\"; while a response is active the button is \"Send now\" since 0.136.0.",
       "sidebar-controls": "Owned by the selected web client. Compares an exact list of actions and now finds the passive computers.list that the computer chooser of 0.137.0 sends."
     },
     "unstable": {
       "artifact-one-surface": "Failed in 3 of 4 hosted runs of 2026-12-01: pressing Enter on \"Preview in chat\" is accepted by the host, but the inline preview does not reappear within 30 seconds. Failing in the nightly since 0.92.1. Likely an intermittent product defect.",
       "cross-workspace-handoff": "In about 1 of 8 runs since 0.138.11, also on the hosted runner, the canvas.show action of phase failed-open-guard never answers (cross-workspace-handoff-browser.mjs:363). The scenario then fails by itself after 60 seconds and writes failure.json. Not seen in 30 runs at 0.138.10. Cause not found.",
-      "delivery-new-chat": "Owned by the selected web client. Requires that Close sends no action and on most runs finds a passive externalAgents.list; it passed in 1 of 8 hosted runs of 2026-12-01. Cause not examined.",
       "execution-actions": "Failed and then passed in one hosted run of 2026-12-01: an expected object with `current: true` and a `recent-events` receipt did not match what the page reported (execution-actions-browser.mjs:30). Cause not examined.",
       "grouped-work-inspector": "Its fixture control sometimes answers 400 \"The requested conversation changed. Open it again.\" Failed on 3 of the 4 nights that reached it. May be a real race in the product.",
       "input-status": "Owned by the selected web client. Compares an exact list of actions and on most runs finds the passive computers.list that the computer chooser of 0.137.0 sends; it passed in 1 of 8 hosted runs of 2026-12-01.",

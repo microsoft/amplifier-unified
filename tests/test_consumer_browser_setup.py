@@ -1,8 +1,11 @@
 import asyncio
 import hashlib
+import html
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -193,7 +196,47 @@ def _local_https_guide(tmp_path):
     return value, result
 
 
-def test_normal_address_change_refreshes_only_generated_guide(tmp_path):
+def _previous_guide_text(origin, fingerprint):
+    """Frozen authored bytes from before the Ubuntu system-trust instructions."""
+    return ("<!doctype html><meta charset=utf-8><title>Amplifier browser setup</title>"
+            "<h1>Your Amplifier host uses HTTPS</h1><p>The host is installed. This installer has not changed your computer's certificate trust.</p>"
+            '<p><a href="amplifier-ca.crt">Open or save this host’s public certificate</a> and use your operating system or browser certificate settings to trust it for websites. '
+            "Your system may ask you to approve that change. Linux browsers differ in which certificate store they use.</p>"
+            "<p>Compare the certificate’s SHA-256 fingerprint with this value before adding it:</p><pre>" + html.escape(fingerprint) + "</pre>"
+            '<p><a href="' + html.escape(origin, quote=True) + '">Open Amplifier</a> after setup. Do not bypass a certificate warning. '
+            "PWA installation is available when your browser accepts the secure connection.</p>"
+            "<p>This file contains public certificate material only. It does not sign you in or establish that another device can reach this host.</p>")
+
+
+def test_ubuntu_guide_uses_exact_public_certificate_with_shell_and_html_escaping(tmp_path, monkeypatch):
+    value, result = _local_https_guide(tmp_path / "Ubuntu user's \"$HOME\" $(echo no) & <notes>")
+    guide = Path(result['guide']).read_text()
+    commands = [html.unescape(text) for text in re.findall(r'<pre><code>(.*?)</code></pre>', guide, re.S)]
+    assert len(commands) == 3
+    assert shlex.split(commands[0].splitlines()[0]) == ['ca_file=' + result['publicCertificate']]
+    fingerprint = value['network']['caFingerprint'].replace(':', '').lower()
+    assert shlex.split(commands[1].splitlines()[0]) == [
+        'ca_dest=/usr/local/share/ca-certificates/amplifier-' + fingerprint + '.crt']
+    assert str(Path(result['publicCertificate'])) not in guide
+    assert 'sudo' not in commands[0]
+    assert 'Compare the SHA-256 fingerprint' in guide and 'Enter your Ubuntu password' in guide
+    assert 'fully quit Amplifier' in guide and 'not a Windows browser' in guide
+    assert shlex.split(commands[2]) == [
+        'openssl', 'verify', '-CAfile', '/etc/ssl/certs/ca-certificates.crt', '$ca_file']
+    monkeypatch.setattr(browser.subprocess, 'run', lambda *_args, **_kwargs: pytest.fail('guide generation must not change trust'))
+    assert browser.browser_guidance(value) == result
+    assert result['trustChanged'] is False and result['browserVerified'] is False
+
+
+@pytest.mark.parametrize('fingerprint', ['AA:BB', 'AA:' * 32 + 'AA', '../other', '<script>'])
+def test_ubuntu_guide_refuses_a_fingerprint_that_cannot_name_the_exact_ca(fingerprint):
+    with pytest.raises(ValueError, match='fingerprint'):
+        browser._guide_text('https://localhost:8941', fingerprint, Path('/public/amplifier-ca.crt'))
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('port', [8941, 18465])
+def test_normal_address_change_refreshes_only_generated_guide(tmp_path, legacy, port):
     from amplifier_web.consumer_network import existing_network
     from amplifier_web.deployment import load_server_config, save_server_config
     value, first = _local_https_guide(tmp_path)
@@ -201,13 +244,17 @@ def test_normal_address_change_refreshes_only_generated_guide(tmp_path):
     guide, certificate = Path(first['guide']), Path(first['publicCertificate'])
     before_certificate = certificate.read_bytes()
     before_key = (home / 'config/tls/ca.key').read_bytes()
+    if legacy:
+        guide.write_text(_previous_guide_text(value['network']['origin'], first['caFingerprint']))
     config = load_server_config(home)
-    config.update(port=18465, public_origins=['https://localhost:18465'])
+    config.update(port=port, public_origins=[f'https://localhost:{port}'])
     save_server_config(home, config)
     value['network'] = existing_network(home)
     result = browser.browser_guidance(value)
-    assert 'href="https://localhost:18465"' in guide.read_text()
-    assert 'href="https://localhost:8941"' not in guide.read_text()
+    assert f'href="https://localhost:{port}"' in guide.read_text()
+    if port != 8941:
+        assert 'href="https://localhost:8941"' not in guide.read_text()
+    assert 'Ubuntu: allow Amplifier’s secure connection' in guide.read_text()
     assert certificate.read_bytes() == before_certificate
     assert (home / 'config/tls/ca.key').read_bytes() == before_key
     assert result['caFingerprint'] == first['caFingerprint']
@@ -218,10 +265,13 @@ def test_normal_address_change_refreshes_only_generated_guide(tmp_path):
     assert guide.stat().st_ino == after.st_ino and guide.stat().st_mtime_ns == after.st_mtime_ns
 
 
+@pytest.mark.parametrize('legacy', [False, True])
 @pytest.mark.parametrize('change', ['edited', 'invalid-origin', 'fingerprint', 'certificate', 'symlink', 'hardlink', 'foreign'])
-def test_guide_refresh_preserves_unrecognized_or_unowned_files(tmp_path, monkeypatch, change):
+def test_guide_refresh_preserves_unrecognized_or_unowned_files(tmp_path, monkeypatch, change, legacy):
     value, result = _local_https_guide(tmp_path)
     guide, certificate = Path(result['guide']), Path(result['publicCertificate'])
+    if legacy:
+        guide.write_text(_previous_guide_text(value['network']['origin'], result['caFingerprint']))
     if change == 'edited':
         guide.write_text(guide.read_text() + 'User notes')
     elif change == 'invalid-origin':
@@ -243,6 +293,36 @@ def test_guide_refresh_preserves_unrecognized_or_unowned_files(tmp_path, monkeyp
     with pytest.raises(ValueError):
         browser.browser_guidance(value)
     assert guide.read_bytes() == before_guide and certificate.read_bytes() == before_certificate
+
+
+def test_guide_from_a_different_export_path_is_not_rewritten(tmp_path):
+    value, result = _local_https_guide(tmp_path)
+    guide = Path(result['guide'])
+    other = browser._guide_text(value['network']['origin'], result['caFingerprint'],
+                                tmp_path / 'other/amplifier-ca.crt')
+    guide.write_text(other)
+    with pytest.raises(ValueError, match='guide differs'):
+        browser.browser_guidance(value)
+    assert guide.read_text() == other
+
+
+def test_legacy_guide_upgrade_preserves_an_edit_between_private_reads(tmp_path, monkeypatch):
+    from amplifier_web import consumer_setup_discovery as discovery
+    value, result = _local_https_guide(tmp_path)
+    guide = Path(result['guide'])
+    previous = _previous_guide_text(value['network']['origin'], result['caFingerprint'])
+    guide.write_text(previous)
+    original_read, reads = discovery._read, []
+    def changing(path):
+        if path == guide:
+            reads.append(path)
+            if len(reads) == 2:
+                guide.write_text(previous + 'User notes')
+        return original_read(path)
+    monkeypatch.setattr(discovery, '_read', changing)
+    with pytest.raises(ValueError, match='guide changed'):
+        browser.browser_guidance(value)
+    assert guide.read_text() == previous + 'User notes'
 
 
 @pytest.mark.parametrize('platform,native_mode', [('posix', False), ('nt', False), ('posix', True)])
