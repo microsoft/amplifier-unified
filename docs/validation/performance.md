@@ -124,6 +124,23 @@ returning or raising. No manifest-sized future queue, validation cache or detach
 thread outlives this owner. The full validation after package probes remains: a
 probe that changes the payload must not produce a qualification receipt.
 
+Consumer generation launch uses the interpreter from its existing graph
+verification, reducing complete inventories from three to two: one before the
+graph probe and one afterward. Focused cases count those reads and still refuse
+same-size byte changes and added files after the probe, while retaining legacy
+launch, arguments and environment. The delegate runs from the installed stable
+launcher, so normal Windows launcher refresh or POSIX stable settlement must
+deliver this code before that launch path benefits.
+
+After application promotion, executable verification runs off the host loop
+through the existing settled-thread owner. Cancellation waits for that read to
+finish; the exact launch pointer and replacement/restart fences are rechecked
+before probing. Focused cases prove a usable heartbeat, repeated cancellation,
+late failure and guarded recovery. The earlier pre-drain payload read remains
+synchronous. Alienware's 0.141.38 update had a 142.899-second gap between promotion
+and the replacement probe, but no per-call trace attributes it to this read.
+Neither change establishes a live latency improvement or adds a cache.
+
 Application update target discovery runs the existing serving-payload and
 installation reads off the host event loop. Both still validate the full required
 input and compare the serving interpreter with the installed launcher; no result
