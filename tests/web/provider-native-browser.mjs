@@ -214,7 +214,11 @@ try{
   assert.equal(canonical.hostInstanceId,client.hostInstanceId);
   const row={client:value.client,revision:value.revision,configurationRevision:value.configurationRevision||0,
    selectedSessionId:value.selectedSessionId,view:{panel:value.view?.panel,setupJourney:value.view?.setupJourney,newSessionDraft:value.view?.newSessionDraft},
-   setup:{...Object.fromEntries(['providers','providerCatalogs','providersWorkspace','providersRequestedWorkspace','providersLocation','providersLoadedAt'].map(key=>[key,value.setup?.[key]]))},
+   setup:{...Object.fromEntries(['providers','providersWorkspace','providersRequestedWorkspace','providersLocation','providersLoadedAt'].map(key=>[key,value.setup?.[key]]))},
+   // Model lists are shared by account: one entry per catalog key, and each
+   // configured connection names its key. Keep exactly the entries the
+   // configured connections point to, under those keys.
+   modelCatalogs:Object.fromEntries((value.setup?.providers||[]).filter(row=>row.sharedCatalogKey&&value.modelCatalogs?.[row.sharedCatalogKey]).map(row=>[row.sharedCatalogKey,value.modelCatalogs[row.sharedCatalogKey]])),
    defaults:value.draftDefaults?.[managedKey]||null,defaultsKey:managedKey,canonical};
   discoverySnapshots.push(row);await appendFile(evidence+'/discovery-state.jsonl',JSON.stringify(row)+'\n');
   return row;
@@ -293,7 +297,12 @@ try{
   for(const [name,mutate,reason] of [
    ['old-snapshot',row=>{row.revision=binding.minimumRevision-1},'stale revision'],
    ['wrong-scope',row=>{row.setup.providersLocation={kind:'workspace'}},'catalog scope'],
-   ['empty-provider-snapshot',row=>{row.setup.providers=[];row.setup.providerCatalogs={}},'provider rows'],
+   ['empty-provider-snapshot',row=>{row.setup.providers=[];row.modelCatalogs={}},'provider rows'],
+   ['missing-shared-catalog',row=>{delete row.modelCatalogs[row.setup.providers.find(p=>p.id==='native-b').sharedCatalogKey]},'catalog settlement'],
+   ['unloaded-shared-catalog',row=>{const entry=row.modelCatalogs[row.setup.providers.find(p=>p.id==='native-a').sharedCatalogKey];entry.phase='unloaded';entry.models=[]},'catalog settlement'],
+   ['failed-shared-catalog',row=>{const entry=row.modelCatalogs[row.setup.providers.find(p=>p.id==='native-a').sharedCatalogKey];entry.phase='error';entry.failedAt=1},'catalog settlement'],
+   ['catalog-under-another-key',row=>{const b=row.setup.providers.find(p=>p.id==='native-b');row.modelCatalogs.other=row.modelCatalogs[b.sharedCatalogKey];delete row.modelCatalogs[b.sharedCatalogKey]},'catalog settlement'],
+   ['two-connections-one-key',row=>{row.setup.providers.find(p=>p.id==='native-b').sharedCatalogKey=row.setup.providers.find(p=>p.id==='native-a').sharedCatalogKey},'catalog settlement'],
    ['wrong-operation',row=>{row.canonical.setup.operations['providers.list:'].commandId='old-operation'},'list currentness'],
    ['old-configuration',row=>{row.configurationRevision--},'stale revision'],
   ]){
@@ -436,9 +445,9 @@ try{
   await flush();return session.id;
  }
  await page.goto(url);
- await page.locator('.a-adaptive-home').getByRole('button',{name:'New chat',exact:true}).click();
- // Do not race first-use discovery with the measured composer journey.
- // In this fresh fixture the actual onboarding control, not a hidden view patch,
+ // The host reads its configured connections and their model lists when it
+ // starts, as it does outside a fixture, so first use opens by itself over
+ // the home page. The actual onboarding control, not a hidden view patch,
  // completes setup once a configured connection is visibly ready.
  const setupJourney=page.getByRole('region',{name:'Get started',exact:true});
  await expect(setupJourney.getByRole('heading',{name:'Your first connection is ready',exact:true})).toBeVisible();
@@ -621,7 +630,9 @@ try{
    for(const row of catalogProcesses){
     assert.equal(row.returncode,0);assert.equal(row.procAbsent,true);
     assert.deepEqual(row.script,origin.accountCatalog);
-    assert.deepEqual(row.requestedCommand,[process.env.AMPLIFIER_TEST_PYTHON,'-I',origin.accountCatalog.path]);
+    // The product's own launch: isolated, and without bytecode writing because
+    // this fixture's host runs that way (PYTHONDONTWRITEBYTECODE above).
+    assert.deepEqual(row.requestedCommand,[process.env.AMPLIFIER_TEST_PYTHON,'-I','-B',origin.accountCatalog.path]);
     assert.deepEqual(row.command,[process.env.AMPLIFIER_TEST_PYTHON,'-I',origin.fixture.path,'--account-catalog',evidence+'/fixture']);
     const parent=cleanup.processes.find(value=>value.pid===row.parent.pid);
     assert.ok(parent,'Catalog belongs to a tracked worker/probe');

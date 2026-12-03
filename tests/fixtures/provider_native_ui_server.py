@@ -289,7 +289,9 @@ CATALOG_ENVIRONMENT = {'PATH', 'SYSTEMROOT', 'WINDIR', 'LANG', 'LC_ALL', 'TZ',
 def observe_account_catalog(root, policy):
     """Instrument only the exact isolated helper; never replace its metadata."""
     original = subprocess.Popen
-    requested = [sys.executable, '-I', policy['accountCatalog']['path']]
+    # The product starts its account-catalog helper isolated, and without
+    # bytecode writing when the host itself runs that way (decision_accounts).
+    requested = [sys.executable, '-I', *(['-B'] if sys.dont_write_bytecode else []), policy['accountCatalog']['path']]
     launched = [sys.executable, '-I', policy['fixture']['path'], '--account-catalog', str(root)]
     authorized = contextvars.ContextVar('observed_account_catalog_launch', default=None)
 
@@ -676,7 +678,7 @@ async def main(root):
         asyncio.create_subprocess_exec = observed_spawn
         runtime = RuntimeManager(command=command, startup_timeout=90)
         app = await create_app(root / 'app', workspace=str(root / 'workspace'), runtime=runtime,
-                               voice=False, background_updates=False, preload_providers=False)
+                               voice=False, background_updates=False, preload_providers=True)
         service = app['service']
         runtime.app_bridge = service.app_bridge
         original_event, original_control = service.on_runtime_event, runtime.control
