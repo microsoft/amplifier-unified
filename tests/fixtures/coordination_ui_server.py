@@ -97,8 +97,7 @@ class Runtime:
         context = self.contexts[session['id']]
         if not context['active'] or target != context['generationId']:
             return {'accepted': False, 'reason': 'The scripted generation ended.'}
-        self.sent.append({'sessionId':session['id'], 'text':text, 'inputId':input_id,
-                          'kind':'human-steer', 'allowNextTurn':message['steering']['allowNextTurn']})
+        self.sent.append({'sessionId':session['id'], 'text':text, 'inputId':input_id, 'kind':'human-steer'})
         context['inputIds'].append(input_id)
         await self.event('runtime.steering', {'sessionId':session['id'], 'event':'steering.applied',
             'input_id':input_id, 'target_generation_id':target}, emit)
