@@ -118,11 +118,15 @@ class OfflineWorker(Worker):
             await case.checkpoint()
             record = json.loads(case.adapter.path.read_bytes())
             assert record['summary']
-            record.pop('unifiedPortableOrigin', None)
+            # A complete note without an origin proof travels with a model change
+            # (contracts/model-request-recovery.v1.md). A proof that does not match
+            # the selected connection must not, so the refused change this fixture
+            # serves keeps a cause the contract still names.
+            record['unifiedPortableOrigin'] = '0' * 64
             record['sha256'] = digest({k: v for k, v in record.items() if k != 'sha256'})
             case.adapter.path.write_text(json.dumps(record), encoding='utf-8')
             case.adapter._accepted_record = copy.deepcopy(record)
-            case.adapter.portable.created = None  # Keep this fixture genuinely legacy through retirement.
+            case.adapter.portable.created = None  # Retirement must not replace it with this connection's own proof.
         elif (DIRECTORY / 'over-call-limit').exists():
             assert case.context.config.get('summary_max_calls', 16) == 16
             await append_recovery_evidence(case.context, ['extra-' + str(i) for i in range(24)])
