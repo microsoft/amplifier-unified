@@ -38,6 +38,10 @@ on:
         description: Use the existing signed-in hosted ARM account; not standard-user acceptance
         type: boolean
         default: false
+      retained_native_only:
+        description: Check the retained ARM native workspace only; no Setup or model credential
+        type: boolean
+        default: false
       target:
         description: Native platform for the online installer
         type: choice
@@ -64,6 +68,7 @@ on:
       - tests/fixtures/consumer_inno_native.py
       - tests/fixtures/consumer_api_model.py
       - tests/test_consumer_inno_native.py
+      - tests/test_consumer_inno_workspace.py
       - tests/fixtures/windows_start_again_native.py
       - tests/fixtures/windows_setup_native.py
       - tests/windows/native_setup.Tests.cs
@@ -91,7 +96,7 @@ permissions:
   actions: read
 jobs:
   windows-standard-account:
-    if: ${{ !inputs.online_installer && !inputs.account_only && !inputs.current_account }}
+    if: ${{ !inputs.online_installer && !inputs.account_only && !inputs.current_account && !inputs.retained_native_only }}
     name: Consumer journey as a standard user
     runs-on: windows-latest
     timeout-minutes: 115
@@ -179,10 +184,60 @@ jobs:
         timeout-minutes: 8
         shell: bash
         run: |
-          uv run --no-sync pytest -q -ra -p no:cacheprovider tests/test_windows_standard_account.py tests/test_consumer_inno_native.py | tee "$RUNNER_TEMP/portable-checks.log"
+          uv run --no-sync pytest -q -ra -p no:cacheprovider tests/test_windows_standard_account.py tests/test_consumer_inno_native.py tests/test_consumer_inno_workspace.py | tee "$RUNNER_TEMP/portable-checks.log"
           tail -n 1 "$RUNNER_TEMP/portable-checks.log" | grep -E '^[0-9]+ passed(, [0-9]+ warnings?)? in [0-9.]+s( \([0-9:]+\))?$'
+  retained-native-workspace:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.retained_native_only }}
+    name: Retained ARM native workspace only
+    runs-on: windows-11-arm
+    timeout-minutes: 21
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - name: Refuse combined installer or account modes
+        timeout-minutes: 1
+        shell: pwsh
+        env:
+          OTHER_MODE: ${{ inputs.online_installer || inputs.account_only || inputs.current_account }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          if ($env:OTHER_MODE -eq 'true' -or $env:TARGET -ne 'windows-aarch64') { throw 'Choose only the retained native ARM check.' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+          path: fixture
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 2
+        with:
+          ref: 1ce1441ea19839e8f8cbb1209252b8987d8dfc08
+          persist-credentials: false
+          path: native-reader
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        timeout-minutes: 3
+        with:
+          python-version: '3.13'
+          architecture: arm64
+      - name: Acquire the retained native bytes and run only their workspace check
+        timeout-minutes: 6
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
+        run: |
+          python -I -B fixture/tests/fixtures/consumer_inno_native.py retained-native --validator-root "$env:GITHUB_WORKSPACE/native-reader" --receipt "$env:RUNNER_TEMP/retained-native-workspace.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Retained native workspace failed; inspect its finite receipt.' }
+      - name: Retain only the safe native workspace result
+        if: always()
+        timeout-minutes: 2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: retained-native-workspace-windows-aarch64
+          path: ${{ runner.temp }}/retained-native-workspace.json
+          if-no-files-found: warn
+          retention-days: 7
   online-installer:
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.online_installer || inputs.account_only || inputs.current_account) }}
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.retained_native_only && (inputs.online_installer || inputs.account_only || inputs.current_account) }}
     name: ${{ inputs.account_only && 'Owned account sign-in only' || inputs.current_account && 'Current hosted account install and repair' || 'Actual Inno install and repair' }} (${{ inputs.target }})
     runs-on: ${{ inputs.target == 'windows-aarch64' && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 110

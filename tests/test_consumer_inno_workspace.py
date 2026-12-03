@@ -1,0 +1,366 @@
+"""Retained ARM workspace checks stay separate from installation and credentials."""
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import sys
+import zipfile
+
+import pytest
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("retained_inno_workspace", ROOT / "tests/fixtures/consumer_inno_native.py")
+case = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(case)
+READER = "1ce1441ea19839e8f8cbb1209252b8987d8dfc08"
+ORIGINAL = {
+    "runId": "47005206039", "attempt": 1,
+    "source": "c34afabe8bec5f422c10ea16b8180cef66d27c8d", "artifactId": 15672107429,
+    "transportSha256": "5f2deb40326ebb071a7690bcec340cbc0d7a415214ce73fd791ab055bb6eb6ff",
+}
+DESKTOP = {
+    "source": ORIGINAL["source"], "version": "0.1.0-preview.5", "target": "windows-aarch64",
+    "entrypoint": "Amplifier.exe",
+    "manifestSha256": "decf0a6e3eba462f6dc8b2fbf511797c253998314caf4631ed1524d13664ba92",
+}
+REQUIRED = ("passed", "realWebView2", "serverStopped", "windowsClosed",
+            "privateProfileRemoved", "integratedHeader", "realZoom")
+
+
+def arm_executable(path):
+    header = bytearray(64)
+    header[:2] = b"MZ"
+    header[60:64] = (64).to_bytes(4, "little")
+    path.write_bytes(header + b"PE\x00\x00\x64\xaa")
+
+
+@pytest.fixture
+def retained(tmp_path, monkeypatch):
+    canonical, local, validator = (tmp_path / name for name in ("Temp", "local", "reader"))
+    canonical.mkdir(); local.mkdir(); validator.mkdir()
+    results = local / "Microsoft/Amplifier for Windows Preview/native-checks"
+    state = SimpleNamespace(canonical=canonical, results=results, validator=validator,
+        receipt=tmp_path / "receipt.json", calls=[], acquisitions=[], inventories=[], references=[],
+        selection=dict(DESKTOP), workspace={key: True for key in REQUIRED}, native=None,
+        token={"logonType": 10, "desktopSession": 1})
+    # Only the fixture sees a Windows interpreter; pytest's process stays Linux.
+    monkeypatch.setattr(case, "sys", SimpleNamespace(platform="win32", version_info=(3, 13)))
+    monkeypatch.setattr(case.sysconfig, "get_platform", lambda: "win-arm64")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.delenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("GH_TOKEN", "private-artifact-token")
+    monkeypatch.setenv("GITHUB_TOKEN", "private-other-token")
+    monkeypatch.setattr(case.account, "token_facts", lambda: dict(state.token))
+    monkeypatch.setattr(case, "retained_native_temp", lambda: canonical)
+    def source_info(native, digest, target):
+        assert native == state.native and digest == DESKTOP["manifestSha256"] and target == DESKTOP["target"]
+        state.inventories.append(native)
+        return dict(state.selection), None, None
+    def references(paths):
+        assert paths == [str(state.native)]
+        return list(state.references)
+    def reader(root):
+        assert root == validator
+        return SimpleNamespace(source_info=source_info), references
+    monkeypatch.setattr(case, "retained_native_validator", reader)
+    def acquire(work, *, github=None):
+        state.acquisitions.append((work, github))
+        native = work / "native"
+        native.mkdir()
+        arm_executable(native / "Amplifier.exe")
+        state.native = native
+        return native, dict(ORIGINAL)
+    monkeypatch.setattr(case, "retained_native_inputs", acquire)
+    def run(command, **options):
+        state.calls.append((command, options))
+        assert command[0] == str(state.native / "Amplifier.exe") and options["cwd"] == state.native
+        assert options["stdout"] == options["stderr"] == case.subprocess.DEVNULL
+        assert not any(name in case.os.environ for name in (
+            "GH_TOKEN", "GITHUB_TOKEN", "CONSUMER_QUALIFICATION_OPENAI_API_KEY"))
+        if command[1] == "--workspace-self-test":
+            (results / "workspace.json").write_text(json.dumps(state.workspace))
+            (results / "workspace-failure.txt").write_text("private native text must stay private")
+        else:
+            assert command[1] == "--webview2-status"
+        return SimpleNamespace(returncode=0)
+    state.run = run
+    monkeypatch.setattr(case.subprocess, "run", run)
+    for name in ("install", "post", "prepare_current", "cleanup_current"):
+        monkeypatch.setattr(case, name, lambda *args, **kwargs: pytest.fail("Installer or model flow was entered"))
+    return state
+
+
+def test_retained_workspace_executes_only_two_original_commands_without_credentials(retained):
+    n = retained
+    assert case.RETAINED_NATIVE_SOURCE == READER and case.RETAINED_NATIVE_ORIGINAL == ORIGINAL
+    assert case.INSTALLERS["windows-aarch64"]["desktop"] == DESKTOP
+    result = case.run_retained_native(n.validator, n.receipt, github="selected-reader")
+    assert result["ok"] is True and result["setupExecuted"] is False and result["modelCredentialUsed"] is False
+    assert result["selection"] == DESKTOP and result["inventoryUnchanged"] is True
+    assert [command[1:] for command, _ in n.calls] == [["--webview2-status"], ["--workspace-self-test"]]
+    assert [options["timeout"] for _, options in n.calls] == [30, 180]
+    assert len(n.acquisitions) == 1 and n.acquisitions[0][1] == "selected-reader"
+    assert len(n.inventories) == 2 and all(result["cleanup"].values())
+    assert not n.results.exists() and not n.native.parent.exists()
+    assert json.loads(n.receipt.read_text()) == result
+    assert "private" not in json.dumps(result).replace("privateProfileRemoved", "")
+
+
+@pytest.mark.parametrize("guard", ["platform", "architecture", "python", "actions", "hosted", "key", "empty-key",
+                                  "network-logon", "session-zero", "session-bool"])
+def test_admission_refuses_before_artifact_or_native_effects(retained, monkeypatch, guard):
+    n = retained
+    if guard == "platform": case.sys.platform = "linux"
+    elif guard == "architecture": monkeypatch.setattr(case.sysconfig, "get_platform", lambda: "win-amd64")
+    elif guard == "python": case.sys.version_info = (3, 14)
+    elif guard == "actions": monkeypatch.setenv("GITHUB_ACTIONS", "false")
+    elif guard == "hosted": monkeypatch.setenv("RUNNER_ENVIRONMENT", "self-hosted")
+    elif guard in ("key", "empty-key"):
+        monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "private-model-key" if guard == "key" else "")
+    elif guard == "network-logon": n.token["logonType"] = 3
+    elif guard == "session-zero": n.token["desktopSession"] = 0
+    else: n.token["desktopSession"] = True
+    result = case.run_retained_native(n.validator, n.receipt)
+    assert result["ok"] is False and result["error"]["errorType"] == "AssertionError"
+    assert n.acquisitions == n.calls == [] and not n.results.exists()
+    assert "private-model-key" not in n.receipt.read_text()
+
+
+@pytest.mark.parametrize("occupied", ["receipt", "results"])
+def test_existing_result_is_preserved_without_replay(retained, occupied):
+    n = retained
+    if occupied == "receipt":
+        n.receipt.write_text("original finite result")
+        with pytest.raises(AssertionError, match="overwrite"):
+            case.run_retained_native(n.validator, n.receipt)
+        assert n.receipt.read_text() == "original finite result"
+    else:
+        n.results.mkdir(parents=True)
+        (n.results / "old.json").write_text("prior output")
+        assert case.run_retained_native(n.validator, n.receipt)["ok"] is False
+        assert (n.results / "old.json").read_text() == "prior output"
+    assert n.acquisitions == n.calls == []
+
+
+@pytest.mark.parametrize("changed", ["selection", "architecture", "existing-process"])
+def test_unverified_or_active_native_input_never_executes(retained, monkeypatch, changed):
+    n = retained
+    acquire = case.retained_native_inputs
+    def changed_input(work, **kwargs):
+        value = acquire(work, **kwargs)
+        if changed == "selection": n.selection["source"] = "0" * 40
+        elif changed == "architecture":
+            executable = n.native / "Amplifier.exe"
+            executable.write_bytes(executable.read_bytes()[:-2] + b"\x64\x86")
+        else: n.references.append({"pid": 77})
+        return value
+    monkeypatch.setattr(case, "retained_native_inputs", changed_input)
+    result = case.run_retained_native(n.validator, n.receipt)
+    assert result["ok"] is False and n.calls == []
+    if changed == "existing-process": assert n.native.exists()
+
+
+@pytest.mark.parametrize("phase", ["--webview2-status", "--workspace-self-test"])
+@pytest.mark.parametrize("outcome", ["nonzero", "timeout"])
+def test_failed_command_keeps_safe_result_and_never_replays(retained, monkeypatch, phase, outcome):
+    n = retained
+    n.workspace.update(passed=False, failureType="InvalidDataException", message="private native explanation")
+    def run(command, **options):
+        result = n.run(command, **options)
+        if command[1] == phase:
+            if outcome == "timeout":
+                raise case.subprocess.TimeoutExpired(command, options["timeout"], output=b"private output")
+            return SimpleNamespace(returncode=1)
+        return result
+    monkeypatch.setattr(case.subprocess, "run", run)
+    result = case.run_retained_native(n.validator, n.receipt)
+    assert result["ok"] is False and result["phase"] == phase
+    assert len(n.calls) == (1 if phase == "--webview2-status" else 2)
+    if phase == "--workspace-self-test":
+        assert result["workspace"]["passed"] is False
+        assert result["workspace"]["failureType"] == "InvalidDataException"
+        assert result["workspace"]["resultStatus"] == "read"
+    assert all(result["cleanup"].values())
+    assert not any(text in n.receipt.read_text() for text in ("private native", "private output", "private-artifact-token"))
+
+
+@pytest.mark.parametrize("content,status", [(None, "missing"), (b"private malformed output", "invalid"),
+                                          (b"[]", "invalid"), (b"x" * 65537, "too-large")])
+def test_exit_zero_without_valid_workspace_proof_is_not_a_pass(retained, monkeypatch, content, status):
+    n = retained
+    def run(command, **options):
+        result = n.run(command, **options)
+        if command[1] == "--workspace-self-test":
+            path = n.results / "workspace.json"
+            path.unlink()
+            if content is not None: path.write_bytes(content)
+        return result
+    monkeypatch.setattr(case.subprocess, "run", run)
+    result = case.run_retained_native(n.validator, n.receipt)
+    assert result["ok"] is False and result["workspace"] == {"resultStatus": status}
+    assert result["commands"][-1]["exitCode"] == 0
+    assert "private malformed output" not in n.receipt.read_text()
+
+
+@pytest.mark.parametrize("missing", ["serverStopped", "windowsClosed", "privateProfileRemoved", "integratedHeader"])
+def test_incomplete_native_proof_is_red(retained, missing):
+    retained.workspace[missing] = False
+    result = case.run_retained_native(retained.validator, retained.receipt)
+    assert result["ok"] is False and result["workspace"][missing] is False
+
+
+@pytest.mark.parametrize("left", ["process", "profile", "inventory", "result-identity"])
+def test_cleanup_uncertainty_cannot_turn_into_success_or_delete_foreign_state(retained, monkeypatch, left):
+    n = retained
+    sentinel = None
+    def run(command, **options):
+        nonlocal sentinel
+        result = n.run(command, **options)
+        if command[1] == "--workspace-self-test":
+            if left == "process": n.references.append({"pid": 88, "path": "private process path"})
+            elif left == "profile":
+                sentinel = n.canonical / "Amplifier-workspace-check-remaining"
+                sentinel.mkdir()
+            elif left == "inventory": n.selection["manifestSha256"] = "0" * 64
+            else:
+                n.results.rename(n.results.with_name("owned-result-before-replacement"))
+                n.results.mkdir()
+                sentinel = n.results / "foreign.txt"
+                sentinel.write_text("another owner")
+        return result
+    monkeypatch.setattr(case.subprocess, "run", run)
+    result = case.run_retained_native(n.validator, n.receipt)
+    assert result["ok"] is False
+    if left == "process":
+        assert result["cleanup"]["nativeProcessesAbsent"] is False and n.native.exists()
+    elif left == "profile": assert result["cleanup"]["newPrivateProfilesAbsent"] is False
+    elif left == "inventory": assert result["inventoryUnchanged"] is False and n.native.exists()
+    else: assert result["cleanup"]["error"]["errorType"] == "AssertionError"
+    if sentinel is not None: assert sentinel.exists()
+    assert "private process path" not in n.receipt.read_text()
+
+
+def test_preexisting_profile_is_neither_owned_nor_a_cleanup_failure(retained):
+    previous = retained.canonical / "Amplifier-workspace-check-existing"
+    previous.mkdir()
+    assert case.run_retained_native(retained.validator, retained.receipt)["ok"] is True
+    assert previous.is_dir()
+
+
+@pytest.fixture
+def acquisition(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import consumer_release_handoff
+    # Preserve interpreter import paths while the fixture adds its scripts owner.
+    monkeypatch.setattr(case, "sys", SimpleNamespace(path=list(sys.path)))
+    manifest = b"exact test manifest"
+    digest = hashlib.sha256(manifest).hexdigest()
+    monkeypatch.setitem(case.INSTALLERS["windows-aarch64"]["desktop"], "manifestSha256", digest)
+    state = SimpleNamespace(item={"id": ORIGINAL["artifactId"], "expired": False,
+        "name": "unsigned-windows-preview-arm64", "workflow_run": {"id": int(ORIGINAL["runId"]),
+        "head_sha": ORIGINAL["source"]}, "digest": "sha256:" + ORIGINAL["transportSha256"]},
+        origin=dict(ORIGINAL), calls=[], content=manifest, embedded=None, archives=1)
+    def metadata(endpoint):
+        state.calls.append(("metadata", endpoint))
+        return state.item
+    def artifact(repository, chosen, **options):
+        state.calls.append(("artifact", repository, dict(chosen), options))
+        original = options["destination"]
+        original.mkdir()
+        (original / "client-manifest.json").write_bytes(state.content)
+        for i in range(state.archives):
+            with zipfile.ZipFile(original / f"native-{i}.zip", "w") as archive:
+                archive.writestr("Amplifier.exe", b"retained fixture executable")
+                if state.embedded is not None: archive.writestr("client-manifest.json", state.embedded)
+        return state.origin
+    state.github = SimpleNamespace(json=metadata, artifact=artifact)
+    state.work = tmp_path
+    return state
+
+
+def test_acquisition_selects_only_the_fixed_native_original_and_preserves_manifest(acquisition):
+    a = acquisition
+    native, origin = case.retained_native_inputs(a.work, github=a.github)
+    assert origin == ORIGINAL and (native / "client-manifest.json").read_bytes() == a.content
+    _, repository, selected, options = a.calls[-1]
+    assert repository == "bkrabach/amplifier-client-windows" and selected == ORIGINAL
+    assert options["workflows"] == ["build.yml"] and options["name"] == "unsigned-windows-preview-arm64"
+    assert (native / "Amplifier.exe").read_bytes() == b"retained fixture executable"
+
+
+@pytest.mark.parametrize("change", [{"id": 1}, {"expired": True}, {"name": "different"},
+    {"workflow_run": {"id": 1, "head_sha": ORIGINAL["source"]}},
+    {"workflow_run": {"id": int(ORIGINAL["runId"]), "head_sha": "0" * 40}}, {"digest": "sha256:" + "0" * 64}])
+def test_changed_original_metadata_is_refused_before_acquisition(acquisition, change):
+    acquisition.item.update(change)
+    with pytest.raises(AssertionError, match="changed or expired"):
+        case.retained_native_inputs(acquisition.work, github=acquisition.github)
+    assert [call[0] for call in acquisition.calls] == ["metadata"]
+
+
+@pytest.mark.parametrize("change", ["artifact", "transport", "manifest", "embedded", "missing-archive", "two-archives"])
+def test_changed_acquired_bytes_never_become_native_input(acquisition, change):
+    a = acquisition
+    if change == "artifact": a.origin["artifactId"] = 1
+    elif change == "transport": a.origin["transportSha256"] = "0" * 64
+    elif change == "manifest": a.content = b"changed manifest"
+    elif change == "embedded": a.embedded = b"changed embedded manifest"
+    elif change == "missing-archive": a.archives = 0
+    else: a.archives = 2
+    with pytest.raises(AssertionError):
+        case.retained_native_inputs(a.work, github=a.github)
+
+
+@pytest.mark.parametrize("changed", [None, "revision", "dirty", "foreign-import"])
+def test_validator_requires_exact_clean_source_and_actual_import_owner(tmp_path, monkeypatch, changed):
+    import amplifier_web
+    files = tmp_path / "amplifier_web"
+    files.mkdir()
+    modules = {}
+    for name in ("windows_consumer_desktop", "application_retention"):
+        path = files / (name + ".py")
+        path.write_text("# source owner\n")
+        modules[name] = SimpleNamespace(__file__=str(path), __name__="amplifier_web." + name)
+        monkeypatch.setattr(amplifier_web, name, modules[name], raising=False)
+    modules["application_retention"].process_references = lambda paths: []
+    if changed == "foreign-import":
+        path = tmp_path / "foreign.py"
+        path.write_text("# other source\n")
+        modules["windows_consumer_desktop"].__file__ = str(path)
+    def output(command, **options):
+        assert options["cwd"] == tmp_path
+        if command[1] == "rev-parse": return ("0" * 40 if changed == "revision" else READER) + "\n"
+        assert command == ["git", "status", "--porcelain", "--untracked-files=no"]
+        return b" M tracked.py" if changed == "dirty" else b""
+    monkeypatch.setattr(case.subprocess, "check_output", output)
+    monkeypatch.setattr(case, "sys", SimpleNamespace(path=list(sys.path)))
+    if changed:
+        with pytest.raises(AssertionError): case.retained_native_validator(tmp_path)
+    else:
+        desktop, references = case.retained_native_validator(tmp_path)
+        assert desktop is modules["windows_consumer_desktop"] and references([]) == []
+
+
+def test_retained_workflow_has_no_model_key_installer_or_ambiguous_reader():
+    workflow = yaml.load((ROOT / ".github/workflows/windows-standard-account.yml").read_text(), Loader=yaml.BaseLoader)
+    jobs = workflow["jobs"]
+    job = jobs["retained-native-workspace"]
+    assert job["runs-on"] == "windows-11-arm" and "inputs.retained_native_only" in job["if"]
+    assert "!inputs.retained_native_only" in jobs["online-installer"]["if"]
+    assert "!inputs.retained_native_only" in jobs["windows-standard-account"]["if"]
+    checkouts = [step["with"] for step in job["steps"] if "actions/checkout@" in step.get("uses", "")]
+    assert checkouts == [{"persist-credentials": "false", "path": "fixture"},
+                         {"ref": READER, "persist-credentials": "false", "path": "native-reader"}]
+    commands = [step.get("run", "") for step in job["steps"]]
+    assert any("OTHER_MODE" in command and "windows-aarch64" in command for command in commands)
+    encoded = json.dumps(job)
+    assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in encoded
+    assert "consumer_inno_native.py retained-native" in encoded
+    assert not any(text in encoded for text in ("--workspace-self-test", "prepare --target", "workspace*.txt", "pip install"))
+    upload = next(step for step in job["steps"] if "actions/upload-artifact@" in step.get("uses", ""))
+    assert upload["if"] == "always()" and upload["with"]["path"] == "${{ runner.temp }}/retained-native-workspace.json"

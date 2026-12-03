@@ -9,6 +9,8 @@ server and private profile must close before repair. No normal tray entry is
 started. Legacy x64 browser acknowledgment is not rendered UI acceptance.
 The opt-in current-account path keeps the already signed-in runner account;
 its elevated-account evidence never qualifies the standard-user path.
+The retained-native mode uses only original native bytes and synthetic loopback
+pages. It needs no installation, service, account change or model credential.
 """
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import time
 import traceback
 import uuid
@@ -50,6 +53,12 @@ INSTALLERS = {
                     "manifestSha256": "decf0a6e3eba462f6dc8b2fbf511797c253998314caf4631ed1524d13664ba92"},
         "webview2Sha256": "10fd2720374297d03886c70bb3ef26dcdf985d55b30ef885da05233037fa0375",
     },
+}
+RETAINED_NATIVE_SOURCE = "1ce1441ea19839e8f8cbb1209252b8987d8dfc08"
+RETAINED_NATIVE_ORIGINAL = {
+    "runId": "47005206039", "attempt": 1,
+    "source": "c34afabe8bec5f422c10ea16b8180cef66d27c8d", "artifactId": 15672107429,
+    "transportSha256": "5f2deb40326ebb071a7690bcec340cbc0d7a415214ce73fd791ab055bb6eb6ff",
 }
 
 
@@ -458,6 +467,160 @@ def native_result(path, required):
             "IOException", "UnauthorizedAccessException", "COMException", "ArgumentException",
             "ArgumentOutOfRangeException", "ObjectDisposedException", "WebView2RuntimeNotFoundException",
         } else "unrecognized"
+    return report
+
+
+def retained_native_validator(root):
+    """Use the accepted reader as source only, never pretend it is installed."""
+    root = Path(root).resolve(strict=True)
+    account.need(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+                 == RETAINED_NATIVE_SOURCE, "The canonical native reader source changed")
+    account.need(not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=root),
+                 "The canonical native reader checkout changed")
+    sys.path.insert(0, str(root))
+    from amplifier_web import windows_consumer_desktop as desktop, application_retention
+    for module in (desktop, application_retention):
+        account.need(Path(module.__file__).resolve(strict=True) == root / "amplifier_web" / (module.__name__.split(".")[-1] + ".py"),
+                     "The native reader must come from the selected source checkout")
+    return desktop, application_retention.process_references
+
+
+def retained_native_temp():
+    helper = load("retained_native_paths", ROOT / "tests/fixtures/manual_app_handoff_native.py")
+    return helper.canonical_temp()
+
+
+def retained_native_inputs(work, *, github=None):
+    """Read the one original native artifact; no compiler or Setup input."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from consumer_release_handoff import Github, extract_artifact
+    chosen = RETAINED_NATIVE_ORIGINAL
+    github = github or Github()
+    repository, name = "bkrabach/amplifier-client-windows", "unsigned-windows-preview-arm64"
+    item = github.json(f"repos/{repository}/actions/artifacts/{chosen['artifactId']}")
+    account.need(item.get("id") == chosen["artifactId"] and item.get("expired") is False
+                 and item.get("name") == name
+                 and item.get("workflow_run", {}).get("id") == int(chosen["runId"])
+                 and item.get("workflow_run", {}).get("head_sha") == chosen["source"]
+                 and item.get("digest") == "sha256:" + chosen["transportSha256"],
+                 "The retained native original changed or expired")
+    original = work / "original"
+    origin = github.artifact(repository, chosen, workflows=["build.yml"], name=name, destination=original)
+    account.need(origin.get("artifactId") == chosen["artifactId"]
+                 and origin.get("transportSha256") == chosen["transportSha256"],
+                 "The acquired native original changed")
+    archives = list(original.glob("*.zip"))
+    account.need(len(archives) == 1, "Choose the one retained native archive")
+    native = work / "native"
+    extract_artifact(archives[0], native)
+    manifest = original / "client-manifest.json"
+    account.need(sha(manifest) == INSTALLERS["windows-aarch64"]["desktop"]["manifestSha256"],
+                 "The retained native manifest changed")
+    target = native / "client-manifest.json"
+    if target.exists():
+        account.need(sha(target) == sha(manifest), "The embedded native manifest changed")
+    else:
+        shutil.copyfile(manifest, target)
+    return native, origin
+
+
+def run_retained_native(validator_root, receipt, *, github=None):
+    """One synthetic ARM workspace check from retained bytes, without Setup."""
+    receipt = Path(receipt)
+    account.need(not os.path.lexists(receipt), "Never overwrite a native-only result")
+    report = {"ok": False, "scope": "retained native ARM synthetic workspace only",
+              "validatorSource": RETAINED_NATIVE_SOURCE, "original": dict(RETAINED_NATIVE_ORIGINAL),
+              "validatorVerified": False,
+              "setupExecuted": False, "modelCredentialUsed": False, "commands": []}
+    work = results = native = None
+    work_identity = result_identity = None
+    references = desktop = None
+    expected = INSTALLERS["windows-aarch64"]["desktop"]
+    profile_before = set()
+    try:
+        account.need(sys.platform == "win32" and sysconfig.get_platform() == "win-arm64"
+                     and sys.version_info[:2] == (3, 13)
+                     and os.environ.get("GITHUB_ACTIONS") == "true"
+                     and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+                     "Use the existing native ARM disposable hosted runner")
+        account.need("CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ,
+                     "The native-only check must not receive a model credential")
+        token = account.token_facts()
+        account.need(token.get("logonType") in (2, 10) and type(token.get("desktopSession")) is int
+                     and token["desktopSession"] > 0, "Use the existing interactive hosted account")
+        desktop, references = retained_native_validator(validator_root)
+        report["validatorVerified"] = True
+        canonical = retained_native_temp()
+        profile_before = set(canonical.glob("Amplifier-workspace-check-*"))
+        results = Path(os.environ["LOCALAPPDATA"]) / "Microsoft/Amplifier for Windows Preview/native-checks"
+        account.need(not os.path.lexists(results), "Never reuse earlier native-check output")
+        work = Path(tempfile.mkdtemp(prefix="amplifier-retained-native-", dir=canonical))
+        work_identity = (work.stat().st_dev, work.stat().st_ino)
+        report["phase"] = "original-native"
+        native, report["acquisition"] = retained_native_inputs(work, github=github)
+        os.environ.pop("GH_TOKEN", None)
+        os.environ.pop("GITHUB_TOKEN", None)
+        report["phase"] = "canonical-inventory"
+        selection, _, _ = desktop.source_info(native, expected["manifestSha256"], expected["target"])
+        account.need(selection == expected, "The retained native selection changed")
+        report["selection"] = selection
+        account.need(not references([str(native)]), "A retained native process is already running")
+        executable = native / "Amplifier.exe"
+        with executable.open("rb") as stream:
+            header = stream.read(64)
+            account.need(len(header) == 64 and header[:2] == b"MZ", "The retained native PE header is missing")
+            offset = int.from_bytes(header[60:64], "little")
+            account.need(64 <= offset < 1024 * 1024, "The retained native PE header is not bounded")
+            stream.seek(offset)
+            account.need(stream.read(6) == b"PE\x00\x00\x64\xaa", "The retained executable is not ARM64")
+        results.mkdir(parents=True, exist_ok=False)
+        result_identity = (results.stat().st_dev, results.stat().st_ino)
+        required = ("passed", "realWebView2", "serverStopped", "windowsClosed",
+                    "privateProfileRemoved", "integratedHeader", "realZoom")
+        for argument, limit in (("--webview2-status", 30), ("--workspace-self-test", 180)):
+            report["phase"] = argument
+            try:
+                result = subprocess.run([str(executable), argument], cwd=native,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=limit)
+                report["commands"].append({"argument": argument, "exitCode": result.returncode, "exited": True})
+            finally:
+                if argument == "--workspace-self-test":
+                    report["workspace"] = native_result(results / "workspace.json", required)
+            account.need(result.returncode == 0, "The retained native workspace did not succeed")
+        account.need(all(report["workspace"].get(key) is True for key in required),
+                     "The native workspace or its cleanup is incomplete")
+        report["ok"] = True
+    except BaseException as error:
+        report["error"] = failure(error)
+    finally:
+        os.environ.pop("GH_TOKEN", None)
+        os.environ.pop("GITHUB_TOKEN", None)
+        cleanup = report["cleanup"] = {"resultDirectoryOwned": result_identity is not None,
+                                        "artifactWorkspaceOwned": work_identity is not None}
+        try:
+            absent = native is None or not references([str(native)])
+            cleanup["nativeProcessesAbsent"] = absent
+            if native is not None:
+                selection, _, _ = desktop.source_info(native, expected["manifestSha256"], expected["target"])
+                report["inventoryUnchanged"] = selection == expected
+                account.need(report["inventoryUnchanged"], "The retained native inventory changed")
+            cleanup["newPrivateProfilesAbsent"] = work is None or set(work.parent.glob("Amplifier-workspace-check-*")) <= profile_before
+            account.need(absent, "A retained native process remains; preserve its files")
+            for path, identity, key in ((results, result_identity, "resultDirectoryRemoved"),
+                                        (work, work_identity, "artifactWorkspaceRemoved")):
+                if identity is not None:
+                    info = path.lstat()
+                    account.need(not path.is_symlink() and (info.st_dev, info.st_ino) == identity,
+                                 "An owned native-check directory changed; preserve it")
+                    shutil.rmtree(path)
+                cleanup[key] = identity is None or not os.path.lexists(path)
+        except BaseException as error:
+            cleanup["error"] = failure(error)
+        report["ok"] = report["ok"] and all(cleanup.get(key) is True for key in (
+            "nativeProcessesAbsent", "newPrivateProfilesAbsent", "resultDirectoryRemoved", "artifactWorkspaceRemoved"))
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        with receipt.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream)
     return report
 
 
@@ -1070,7 +1233,9 @@ def cleanup():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "run", "cleanup", "standard", "current"))
+    parser.add_argument("operation", choices=("prepare", "run", "cleanup", "standard", "current", "retained-native"))
+    parser.add_argument("--validator-root", type=Path)
+    parser.add_argument("--receipt", type=Path)
     parser.add_argument("--target", choices=("windows-x86_64", "windows-aarch64"))
     parser.add_argument("--version")
     parser.add_argument("--revision")
@@ -1083,6 +1248,12 @@ if __name__ == "__main__":
     mode.add_argument("--account-only", action="store_true")
     mode.add_argument("--current-account", action="store_true")
     args = parser.parse_args()
+    if args.operation == "retained-native":
+        if (not args.validator_root or not args.receipt or args.account_only or args.current_account
+                or any(value is not None for value in (args.target, args.version, args.revision, args.channel,
+                                                       args.original, args.stage, args.exchange, args.phase))):
+            parser.error("The retained-native check requires its exact reader source and a new receipt")
+        raise SystemExit(0 if run_retained_native(args.validator_root, args.receipt)["ok"] else 1)
     if args.account_only and args.operation != "run":
         parser.error("--account-only applies only to run")
     if args.current_account and args.operation not in {"prepare", "run", "cleanup"}:
