@@ -6,6 +6,7 @@ database, pauses work, registers a service or handles certificate trust itself.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import errno
 import json
 import os
@@ -223,7 +224,55 @@ def _install_request(args, destination, selection, inputs, prepared):
     return request
 
 
+@contextmanager
+def _repair_target(home):
+    """Hold this CLI's existing data folder while the verified owner prepares."""
+    if home is None:
+        yield None
+        return
+    if os.name != "posix" or sys.platform not in {"linux", "darwin"}:
+        raise ValueError("Use Amplifier Setup to repair this installation.")
+    home = Path(home)
+    info = home.lstat()
+    if (not home.is_absolute() or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid() or info.st_mode & 0o022
+            or home.resolve(strict=True) != home):
+        raise ValueError("Repair needs this account's existing Amplifier data folder.")
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        witness = (info.st_dev, info.st_ino, info.st_mode, info.st_uid)
+        opened = os.fstat(fd)
+        if witness != (opened.st_dev, opened.st_ino, opened.st_mode, opened.st_uid):
+            raise ValueError("The Amplifier data folder changed. Check the installation before repairing it.")
+        yield home, fd, witness
+    finally:
+        os.close(fd)
+
+
+def _check_repair_target(target, found, original=None):
+    if target is None:
+        return
+    home, fd, witness = target
+    current, opened = home.lstat(), os.fstat(fd)
+    if (any((info.st_dev, info.st_ino, info.st_mode, info.st_uid) != witness for info in (current, opened))
+            or home.resolve(strict=True) != home):
+        raise ValueError("The Amplifier data folder changed. Check the installation before repairing it.")
+    if (found.get("kind") not in {"script", "consumer"} or found.get("home") != str(home)
+            or not isinstance(found.get("root"), str) or not Path(found["root"]).is_absolute()
+            or not isinstance(found.get("selection"), dict)):
+        raise ValueError("Setup did not find this Amplifier installation. Its files were kept.")
+    if original is not None and any(found.get(key) != original.get(key)
+                                   for key in ("kind", "root", "home", "selection", "operation")):
+        raise ValueError("The installation changed while preparing Repair. Check its current setup before continuing.")
+
+
 def install(args):
+    args._phase = "validate"
+    with _repair_target(getattr(args, "_expected_home", None)) as target:
+        return _install(args, target)
+
+
+def _install(args, target):
     args._phase = "validate"
     if hasattr(os, "getuid") and os.getuid() == 0:
         raise ValueError("Run Amplifier setup as the account that will use it, not as administrator.")
@@ -257,6 +306,7 @@ def install(args):
                          "destination": str(destination)}, folder / "discover.json")
         if found.get("ok") is False or found.get("status") == "unknown":
             return {**found, "failurePhase": "discover"}
+        _check_repair_target(target, found)
         chosen = channels.channel(args.channel or found.get("channel") or channels.DEFAULT)
         explicit_channel = args.channel is not None
         request_number = 0
@@ -272,6 +322,7 @@ def install(args):
             request_number += 1
             if planned.get("ok") is False:
                 return {**planned, "failurePhase": "plan"}
+            _check_repair_target(target, planned, found)
             if not explicit_channel and planned.get("channel", channels.DEFAULT) != chosen:
                 raise ValueError("The saved update channel changed. Check Setup again to use its current choice.")
             plan = _read_plan(planned.get("plan"), selection)
@@ -309,6 +360,7 @@ def install(args):
                         "message": "Confirm making this Amplifier folder private. Run Setup interactively or include --make-shared-private.",
                         "plan": plan, "operation": planned.get("operation")}
             _check_result_parent(args)
+            _check_repair_target(target, planned, found)
             request.update(action="install", yes=True, selection=planned.get("selection"),
                            confirmation=planned["confirmation"])
             if private_consent:
@@ -323,7 +375,7 @@ def install(args):
                 "recipe": selection["artifact"]}}
 
 
-def main(argv=None):
+def main(argv=None, *, expected_home=None):
     parser = argparse.ArgumentParser(description="Install or repair Amplifier. Your chats and settings are kept.")
     parser.add_argument("--channel", choices=channels.CHANNELS)
     parser.add_argument("--destination")
@@ -340,6 +392,7 @@ def main(argv=None):
     parser.add_argument("--windows-desktop", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--windows-desktop-sha256", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    args._expected_home = expected_home
     args._pipe_result_directory = None
     try:
         return _complete(args)

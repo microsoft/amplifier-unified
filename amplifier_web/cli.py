@@ -113,6 +113,12 @@ def _parse() -> argparse.Namespace:
     browsers.add_argument("--stdin", action="store_true", help="password: read one password line from standard input")
     setup_tls = subcommands.add_parser("setup-tls", help="Create or inspect the app-owned local CA")
     setup_tls.add_argument("mode", nargs="?", choices=["status", "default", "force", "export"], default="default")
+    repair = subcommands.add_parser("repair", help="Repair this installation, keeping chats and settings")
+    repair.add_argument("--yes", action="store_true", help="Confirm the verified repair plan")
+    repair.add_argument("--no-start", action="store_true", help="Leave Amplifier stopped after repair")
+    repair.add_argument("--json", action="store_true")
+    repair.add_argument("--make-shared-private", action="store_true",
+                        help="Allow Setup to make its recognized shared Amplifier folder private")
     reset = subcommands.add_parser("reset", help="Reinstall a clean app and runtime while preserving user data")
     from .reset import options
     options(reset)
@@ -749,6 +755,16 @@ def main():
         recovery, _ = probe.parse_known_args(sys.argv[1:])
     except argparse.ArgumentError:
         recovery = None
+    if recovery is not None and recovery.command == "repair":
+        args = _parse()
+        if browser_entry.is_windows():
+            raise SystemExit("Open Amplifier Setup and choose Repair. Your chats and settings will be kept.")
+        from .consumer_online import main as repair
+        options = ["--repair", "--adopt-existing"]
+        for name in ("yes", "no_start", "json", "make_shared_private", "no_open"):
+            if getattr(args, name):
+                options.append("--" + name.replace("_", "-"))
+        return repair(options, expected_home=_data_dir(args.data_dir))
     if recovery is not None and recovery.command == "reset":
         from .reset import run
         return run(_parse())

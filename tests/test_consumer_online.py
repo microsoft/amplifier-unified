@@ -173,6 +173,116 @@ def bootstrap_inputs(monkeypatch, tmp_path):
             '--result-file', str(tmp_path / 'result.json')]
 
 
+@pytest.fixture
+def repair_entry(bootstrap_inputs, monkeypatch, tmp_path):
+    if os.name != 'posix':
+        pytest.skip('Bound shell Repair is a POSIX entry')
+    home = tmp_path.resolve() / 'existing-data'
+    home.mkdir(mode=0o700)
+    original = {'kind': 'consumer', 'status': 'installed', 'root': str(tmp_path / 'installed'),
+                'home': str(home), 'operation': None,
+                'selection': {'schemaVersion': 1, 'identity': 'a' * 64}}
+    calls, changes = [], {}
+    recipe = {'version': '1.2.3', 'revision': 'a' * 40, 'target': 'linux-aarch64', 'sequence': 3}
+    monkeypatch.setattr(consumer_online.channels, 'resolve', lambda channel: {
+        'channel': channel, 'recipe': recipe, 'artifact': {'url': 'unused'}})
+    def backend(python, request, path):
+        calls.append(dict(request))
+        action = request['action']
+        change = changes.get(action)
+        if callable(change):
+            change()
+            change = None
+        if action == 'install':
+            return {'schemaVersion': 1, 'ok': True, 'status': 'installed'}
+        result = {'schemaVersion': 1, 'ok': True, **original, 'channel': 'preview', **(change or {})}
+        if action == 'plan':
+            return consumer_online_setup.plan_result(request, result, {'test': 'original'}, None)
+        return result
+    monkeypatch.setattr(consumer_online, '_backend', backend)
+    return home, original, calls, changes, [*bootstrap_inputs, '--repair', '--adopt-existing']
+
+
+@pytest.mark.parametrize('no_start', [False, True])
+def test_repair_entry_preserves_home_channel_and_start_intent(repair_entry, capsys, no_start):
+    home, original, calls, _, arguments = repair_entry
+    if no_start:
+        arguments.append('--no-start')
+    assert consumer_online.main(arguments, expected_home=home) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result['channel'] == 'preview'
+    assert [call['action'] for call in calls] == ['discover', 'plan', 'install']
+    final = calls[-1]
+    assert final['selection'] == original['selection']
+    assert final['repair'] and final['adoptExisting']
+    assert final['channel'] == 'preview'
+    assert final.get('startup') is (False if no_start else None)
+    assert final['makeSharedPrivate'] is False and 'privateFolderConsent' not in final
+
+
+@pytest.mark.parametrize('change', [
+    {'kind': 'fresh'}, {'home': '/another-home'}, {'root': 'relative'}, {'selection': None},
+])
+def test_repair_entry_refuses_another_or_missing_installation_before_plan(repair_entry, capsys, change):
+    home, _, calls, changes, arguments = repair_entry
+    changes['discover'] = change
+    assert consumer_online.main(arguments, expected_home=home) == 1
+    assert json.loads(capsys.readouterr().out)['failurePhase'] == 'discover'
+    assert [call['action'] for call in calls] == ['discover']
+
+
+@pytest.mark.parametrize('change', [
+    {'root': '/another-root'}, {'kind': 'script'}, {'home': '/another-home'},
+    {'selection': {'schemaVersion': 1, 'identity': 'b' * 64}},
+    {'operation': {'id': 'b' * 32, 'root': '/another-root'}},
+])
+def test_repair_entry_refuses_changed_discovery_before_confirmation(repair_entry, capsys, change):
+    home, _, calls, changes, arguments = repair_entry
+    changes['plan'] = change
+    assert consumer_online.main(arguments, expected_home=home) == 1
+    assert json.loads(capsys.readouterr().out)['failurePhase'] == 'plan'
+    assert [call['action'] for call in calls] == ['discover', 'plan']
+
+
+@pytest.mark.parametrize('moment', ['discover', 'plan', 'confirmation'])
+def test_repair_entry_keeps_original_folder_pinned_through_confirmation(repair_entry, monkeypatch, capsys, moment):
+    home, _, calls, changes, arguments = repair_entry
+    def replace():
+        home.rename(home.with_name('original-data'))
+        home.mkdir(mode=0o700)
+    if moment == 'confirmation':
+        arguments.remove('--yes')
+        arguments.remove('--json')
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', lambda _: (replace() or 'yes'))
+    else:
+        changes[moment] = replace
+    assert consumer_online.main(arguments, expected_home=home) == 1
+    capsys.readouterr()
+    result = json.loads(Path(arguments[arguments.index('--result-file') + 1]).read_text())
+    assert result['failurePhase'] == ('confirm' if moment == 'confirmation' else moment)
+    assert all(call['action'] != 'install' for call in calls)
+    assert home.with_name('original-data').is_dir()
+
+
+@pytest.mark.parametrize('condition', ['missing', 'symlink', 'writable', 'foreign'])
+def test_repair_entry_refuses_unowned_target_before_acquisition(repair_entry, monkeypatch, capsys, condition):
+    home, _, calls, _, arguments = repair_entry
+    if condition == 'missing':
+        home.rmdir()
+    elif condition == 'symlink':
+        home.rmdir()
+        home.symlink_to(home.parent, target_is_directory=True)
+    elif condition == 'writable':
+        home.chmod(0o775)
+    else:
+        monkeypatch.setattr(consumer_online.os, 'getuid', lambda: home.stat().st_uid + 1)
+    monkeypatch.setattr(consumer_online.channels, 'resolve', lambda *_: pytest.fail('No acquisition'))
+    assert consumer_online.main(arguments, expected_home=home) == 1
+    assert json.loads(capsys.readouterr().out)['failurePhase'] == 'validate'
+    assert calls == []
+
+
 @pytest.mark.parametrize('phase', ['resolve', 'prepare', 'discover', 'plan', 'install'])
 def test_bootstrap_reports_actual_phase_without_private_error_text(bootstrap_inputs, monkeypatch, tmp_path, capsys, phase):
     def fail(*args):
@@ -194,7 +304,7 @@ def test_bootstrap_reports_actual_phase_without_private_error_text(bootstrap_inp
     assert json.loads((tmp_path / 'result.json').read_bytes()) == result
     assert result['failurePhase'] == phase and result['errorType'] == 'PermissionError'
     assert result['osError'] == 'EACCES'
-    owner = 'prepare' if phase == 'prepare' else 'install'
+    owner = 'prepare' if phase == 'prepare' else '_install'
     assert result['failureLocation'].startswith(f'amplifier_web.consumer_online:{owner}:')
     assert output.err.startswith(f'AmplifierSetupFailure|{phase}|PermissionError|EACCES|')
     assert output.err.count('\n') == 1

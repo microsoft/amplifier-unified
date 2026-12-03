@@ -23,11 +23,15 @@ folders in place.
 The installers can keep a recognized earlier installation's data. If you prefer
 the script, follow [script installation and repair](DEPLOYMENT.md#script-installation).
 
-If your installed command still works, you can also run:
+If your installed command still works on macOS or Linux, you can also run:
 
 ```sh
-amplifier-unified reset
+amplifier-unified repair
 ```
 
-Confirm the repair when asked.
+Confirm the verified repair plan when asked. This uses your saved update channel
+and keeps an already stopped installation stopped. For a custom data folder,
+put `--data-dir /path/to/your/data` before `repair`.
+
+The older `reset` command remains available for
 [Advanced recovery](DEPLOYMENT.md#advanced-repair).
