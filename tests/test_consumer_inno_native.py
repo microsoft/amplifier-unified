@@ -22,6 +22,11 @@ ARM_DESKTOP = {
     "manifestSha256": "decf0a6e3eba462f6dc8b2fbf511797c253998314caf4631ed1524d13664ba92",
 }
 ARM_WEBVIEW_SHA256 = "10fd2720374297d03886c70bb3ef26dcdf985d55b30ef885da05233037fa0375"
+X64_DESKTOP = {
+    "source": "91bee2384b02007790cf521b82f760ee07746cdb", "version": "0.1.0-preview.5",
+    "target": "windows-x86_64", "entrypoint": "Amplifier.exe",
+    "manifestSha256": "08bd84d28629582f1f04a22470280ab620276ef5b6ca47e7afab1aa951b4e01e",
+}
 
 
 @pytest.mark.parametrize("target", ["windows-x86_64", "windows-aarch64"])
@@ -494,7 +499,7 @@ def test_missing_or_unreadable_retained_records_are_explicit_not_plain_read_fall
 @pytest.mark.parametrize("target,changed", [
     (target, changed) for target in ("windows-x86_64", "windows-aarch64")
     for changed in (None, "bytes", "target", "version", "source", "bootstrap")
-] + [("windows-aarch64", changed) for changed in
+] + [(target, changed) for target in ("windows-x86_64", "windows-aarch64") for changed in
      ("desktop-source", "desktop-manifest", "desktop-target", "webview2-digest", "webview2-signature")])
 def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeypatch, target, changed):
     original = tmp_path / "original/online-bootstrap"
@@ -510,8 +515,8 @@ def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeyp
                 "target": target, "source": binding["source"], "compiled": True,
                 "nativeInstallQualified": False, "bootstrapSha256": case.sha(bootstrap),
                 "sha256": expected, "file": "original Windows producer path"}
-    if target == "windows-aarch64":
-        compiled.update(desktop=dict(ARM_DESKTOP), webview2={"sha256": ARM_WEBVIEW_SHA256,
+    desktop = ARM_DESKTOP if target == "windows-aarch64" else X64_DESKTOP
+    compiled.update(desktop=dict(desktop), webview2={"sha256": ARM_WEBVIEW_SHA256,
             "signature": "Valid", "publisher": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
             "bytes": 1846536, "product": "microsoft-edge-webview2-bootstrapper",
             "schema_version": 1, "file": "MicrosoftEdgeWebview2Setup.exe",
@@ -560,18 +565,17 @@ def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeyp
         assert saved["prepared.json"]["version"] == application["version"]
         assert saved["prepared.json"]["revision"] == application["revision"]
         assert saved["inno-compiled.json"]["version"] == binding["version"]
-        if target == "windows-aarch64":
-            assert saved["prepared.json"]["desktop"] == saved["inno-compiled.json"]["desktop"] == ARM_DESKTOP
-            assert saved["inno-compiled.json"]["webview2"]["sha256"] == ARM_WEBVIEW_SHA256
+        assert saved["prepared.json"]["desktop"] == saved["inno-compiled.json"]["desktop"] == desktop
+        assert saved["inno-compiled.json"]["webview2"]["sha256"] == ARM_WEBVIEW_SHA256
 
 
 def test_online_lane_binds_retained_arm_and_x64_originals_without_compilation():
     workflow = yaml.load((ROOT / ".github/workflows/windows-standard-account.yml").read_text(), Loader=yaml.BaseLoader)
     job = workflow["jobs"]["online-installer"]
-    assert job["env"]["ORIGINAL_RUN"] == "${{ inputs.target == 'windows-aarch64' && '47015964346' || '46871138583' }}"
-    assert job["env"]["ORIGINAL_ARTIFACT"] == "${{ inputs.target == 'windows-aarch64' && '15676314427' || '15596809816' }}"
-    assert "27338c611f48e749c0c9575d3be4f4cdd1dcf1df" in job["env"]["ORIGINAL_SOURCE"]
-    assert "2a3a7510789c678926d795f8876db7b64230433c4f0ac45c6b31e80d70b472a2" in job["env"]["ORIGINAL_DIGEST"]
+    assert job["env"]["ORIGINAL_RUN"] == "${{ inputs.target == 'windows-aarch64' && '47015964346' || '47016892106' }}"
+    assert job["env"]["ORIGINAL_ARTIFACT"] == "${{ inputs.target == 'windows-aarch64' && '15676314427' || '15677957705' }}"
+    assert job["env"]["ORIGINAL_SOURCE"] == "27338c611f48e749c0c9575d3be4f4cdd1dcf1df"
+    assert job["env"]["ORIGINAL_DIGEST"] == "${{ inputs.target == 'windows-aarch64' && 'sha256:2a3a7510789c678926d795f8876db7b64230433c4f0ac45c6b31e80d70b472a2' || 'sha256:215ee7b9833fa3734ef56e2823dddcf9d578f59f39b87f11cdaa315908070b5e' }}"
     download = next(step for step in job["steps"] if "download-artifact" in step.get("uses", ""))
     assert download["with"]["artifact-ids"] == "${{ env.ORIGINAL_ARTIFACT }}"
     assert download["with"]["run-id"] == "${{ env.ORIGINAL_RUN }}"
@@ -580,10 +584,12 @@ def test_online_lane_binds_retained_arm_and_x64_originals_without_compilation():
     assert "package_consumer_inno" not in text and "--compiler" not in text and ".bootstrap-owner" not in text
     assert case.INSTALLERS == {
         "windows-x86_64": {
-            "version": "0.141.4",
-            "source": "9b751f3a7d313a46971b96be9416c56c9e4f6476",
-            "bootstrapSha256": "a9fe9c81f4971a6040716f66a8780b20c13958fb01e740082aae805caa22acf4",
-            "sha256": "3a53e2c9d622a9483fce092f058c8d5082ba73b702b86033c9a72bb5ac09988d",
+            "version": "0.141.27",
+            "source": "1ce1441ea19839e8f8cbb1209252b8987d8dfc08",
+            "bootstrapSha256": "4aebf0579b116abf675dbe7e5ba07c46b727506dfb771e4f276a2ba3d9d8126e",
+            "sha256": "88b59c2f2ca6e38faac5f602e9a11452d69e310f36242e454e14b90b4009f1b3",
+            "desktop": X64_DESKTOP,
+            "webview2Sha256": ARM_WEBVIEW_SHA256,
         },
         "windows-aarch64": {
             "version": "0.141.27",
@@ -601,6 +607,56 @@ def test_emulated_x64_python_cannot_qualify_an_arm_model_journey(monkeypatch):
     monkeypatch.setattr(case, "bound_host", lambda *args: pytest.fail("A nonnative host must not be touched"))
     with pytest.raises(AssertionError, match="native to the selected Windows target"):
         case.model(None, None, "seed", {"target": "windows-aarch64"}, None)
+
+
+def test_x64_fresh_scope_does_not_replay_arm_foreground_tests():
+    assert case.phases({"target": "windows-x86_64"}) == ("fresh", "seed", "repair", "retained")
+    assert case.entry_scope({"target": "windows-x86_64"}) == {
+        "browserScope": "not opened",
+        "nativeScope": "installed x64 native inventory and process absence; entry, rendering and foreground not tested"}
+    assert case.phases({"target": "windows-aarch64"}) == ("fresh", "native", "seed", "repair", "retained")
+    assert "installed ARM/WebView2/header/zoom" in case.entry_scope({"target": "windows-aarch64"})["nativeScope"]
+
+
+@pytest.mark.parametrize("seed", [None, {"finished": False, "ok": True}, {"finished": True, "ok": False},
+    {"finished": True, "ok": True},
+    {"finished": True, "ok": True, "nativeInventory": {"selection": X64_DESKTOP, "verified": True, "processesAbsent": False}},
+    {"finished": True, "ok": True, "nativeInventory": {"selection": ARM_DESKTOP, "verified": True, "processesAbsent": True}}])
+def test_x64_repair_requires_actual_fresh_seed_and_exact_native_inventory(tmp_path, monkeypatch, seed):
+    root, installer = tmp_path / "Amplifier", tmp_path / "original.exe"
+    root.mkdir()
+    installer.write_bytes(b"original installer")
+    if seed is not None:
+        (tmp_path / "seed.json").write_text(json.dumps(seed))
+    monkeypatch.setattr(case.account, "installation_folder", lambda: root)
+    monkeypatch.setattr(case, "native_before_repair", lambda *args: pytest.fail("Unqualified seed reached the process probe"))
+    monkeypatch.setattr(case.subprocess, "run", lambda *args, **kwargs: pytest.fail("Unqualified seed reached Setup"))
+    with pytest.raises(AssertionError, match="fresh"):
+        case.install(tmp_path, tmp_path, "repair", {"target": "windows-x86_64", "installer": str(installer),
+                     "installerSha256": case.sha(installer), "channel": "recommended"})
+
+
+def test_x64_repair_rechecks_absence_after_verified_seed(tmp_path, monkeypatch):
+    root, installer = tmp_path / "Amplifier", tmp_path / "original.exe"
+    (root / "host/python").mkdir(parents=True)
+    (root / "host/python/python.exe").write_bytes(b"installed python")
+    installer.write_bytes(b"original installer")
+    (tmp_path / "seed.json").write_text(json.dumps({"finished": True, "ok": True,
+        "nativeInventory": {"selection": X64_DESKTOP, "verified": True, "processesAbsent": True}}))
+    monkeypatch.setattr(case.account, "installation_folder", lambda: root)
+    calls = []
+    def absence(selected_root):
+        assert selected_root == root
+        calls.append("absence")
+    def run(command, **options):
+        assert command[0] == str(installer) and calls == ["absence"]
+        calls.append("repair")
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(case, "native_before_repair", absence)
+    monkeypatch.setattr(case.subprocess, "run", run)
+    assert case.install(tmp_path, tmp_path, "repair", {"target": "windows-x86_64", "installer": str(installer),
+        "installerSha256": case.sha(installer), "channel": "recommended"})["ok"] is True
+    assert calls == ["absence", "repair"]
 
 
 @pytest.fixture
@@ -946,9 +1002,19 @@ def test_repair_probe_does_not_find_itself_in_canonical_process_search(tmp_path,
     assert len(calls) == 1 and searched == [[desktop]]
 
 
-def test_arm_model_preparation_does_not_launch_browser_or_persistent_tray(installed_native, monkeypatch):
+@pytest.mark.parametrize("target", ["windows-aarch64", "windows-x86_64"])
+def test_combined_model_preparation_verifies_inventory_without_browser_or_tray(installed_native, monkeypatch, target):
     from amplifier_web import windows_consumer
     n, opened = installed_native, []
+    expected = ARM_DESKTOP if target == "windows-aarch64" else X64_DESKTOP
+    n.prepared.update(target=target, desktop=dict(expected))
+    n.descriptor.clear()
+    n.descriptor.update(expected)
+    monkeypatch.setattr(case.sysconfig, "get_platform", lambda: "win-arm64" if target == "windows-aarch64" else "win-amd64")
+    def verified(root, selection):
+        assert root == n.root and selection == expected
+        n.verification.append((root, selection))
+    monkeypatch.setattr(n.desktop, "verified", verified)
     async def launch(root, *, open_browser):
         assert root == n.root
         opened.append(open_browser)
@@ -958,10 +1024,12 @@ def test_arm_model_preparation_does_not_launch_browser_or_persistent_tray(instal
     monkeypatch.setattr(case.api, "Host", lambda home: SimpleNamespace(home=home))
     monkeypatch.setattr(case, "healthy", lambda *args: None)
     # Stop at the original retained-chat ledger boundary; no model emulation or request.
+    steps = SimpleNamespace(report={})
     with pytest.raises(FileNotFoundError):
-        case.model(n.exchange, n.exchange, "retained", n.prepared, SimpleNamespace(report={}))
+        case.model(n.exchange, n.exchange, "retained", n.prepared, steps)
     assert opened == [False]
-    assert n.verification == [(n.root, ARM_DESKTOP)]
+    assert n.verification == [(n.root, expected)]
+    assert steps.report["nativeInventory"] == {"selection": expected, "verified": True, "processesAbsent": True}
     assert n.calls == []
 
 

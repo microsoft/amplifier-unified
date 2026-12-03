@@ -1,4 +1,7 @@
 name: Windows standard account
+# The description below covers the original standard-account job. The separate
+# online-installer job runs the actual Inno file, fresh/repair and API chat.
+# Its x64 Server results do not qualify Windows 11 or native foreground UI.
 # What the consumer installation does for a standard Windows account: a user
 # who is not a member of Administrators.
 #
@@ -253,10 +256,10 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUTF8: '1'
       AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER: '1'
-      ORIGINAL_RUN: ${{ inputs.target == 'windows-aarch64' && '47015964346' || '46871138583' }}
-      ORIGINAL_SOURCE: ${{ inputs.target == 'windows-aarch64' && '27338c611f48e749c0c9575d3be4f4cdd1dcf1df' || '9b751f3a7d313a46971b96be9416c56c9e4f6476' }}
-      ORIGINAL_ARTIFACT: ${{ inputs.target == 'windows-aarch64' && '15676314427' || '15596809816' }}
-      ORIGINAL_DIGEST: ${{ inputs.target == 'windows-aarch64' && 'sha256:2a3a7510789c678926d795f8876db7b64230433c4f0ac45c6b31e80d70b472a2' || 'sha256:1d7ce92409cd153542d166cbd5858b04d9432ec163bba78a138ab535aff2e7f3' }}
+      ORIGINAL_RUN: ${{ inputs.target == 'windows-aarch64' && '47015964346' || '47016892106' }}
+      ORIGINAL_SOURCE: '27338c611f48e749c0c9575d3be4f4cdd1dcf1df'
+      ORIGINAL_ARTIFACT: ${{ inputs.target == 'windows-aarch64' && '15676314427' || '15677957705' }}
+      ORIGINAL_DIGEST: ${{ inputs.target == 'windows-aarch64' && 'sha256:2a3a7510789c678926d795f8876db7b64230433c4f0ac45c6b31e80d70b472a2' || 'sha256:215ee7b9833fa3734ef56e2823dddcf9d578f59f39b87f11cdaa315908070b5e' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         timeout-minutes: 2

@@ -6,7 +6,8 @@ not qualify wizard interaction. Model phases use the installed native Python
 and pinned local HTTPS. The test answers the exact native certificate question.
 Combined ARM packages execute their installed native self-tests, whose windows,
 server and private profile must close before repair. No normal tray entry is
-started. Legacy x64 browser acknowledgment is not rendered UI acceptance.
+started. Combined x64 coverage checks the installed native inventory, not native
+entry or rendering; the RDP task is not proof of foreground eligibility.
 The opt-in current-account path keeps the already signed-in runner account;
 its elevated-account evidence never qualifies the standard-user path.
 The retained-native mode uses only original native bytes and synthetic loopback
@@ -38,10 +39,14 @@ ROOT = Path(__file__).resolve().parents[2]
 SELF = "tests/fixtures/consumer_inno_native.py"
 INSTALLERS = {
     "windows-x86_64": {
-        "version": "0.141.4",
-        "source": "9b751f3a7d313a46971b96be9416c56c9e4f6476",
-        "bootstrapSha256": "a9fe9c81f4971a6040716f66a8780b20c13958fb01e740082aae805caa22acf4",
-        "sha256": "3a53e2c9d622a9483fce092f058c8d5082ba73b702b86033c9a72bb5ac09988d",
+        "version": "0.141.27",
+        "source": "1ce1441ea19839e8f8cbb1209252b8987d8dfc08",
+        "bootstrapSha256": "4aebf0579b116abf675dbe7e5ba07c46b727506dfb771e4f276a2ba3d9d8126e",
+        "sha256": "88b59c2f2ca6e38faac5f602e9a11452d69e310f36242e454e14b90b4009f1b3",
+        "desktop": {"source": "91bee2384b02007790cf521b82f760ee07746cdb", "version": "0.1.0-preview.5",
+                    "target": "windows-x86_64", "entrypoint": "Amplifier.exe",
+                    "manifestSha256": "08bd84d28629582f1f04a22470280ab620276ef5b6ca47e7afab1aa951b4e01e"},
+        "webview2Sha256": "10fd2720374297d03886c70bb3ef26dcdf985d55b30ef885da05233037fa0375",
     },
     "windows-aarch64": {
         "version": "0.141.27",
@@ -357,8 +362,7 @@ def run_current():
     report = {"schemaVersion": 1, "ok": False, "selection": prepared,
               "scope": "existing signed-in hosted account; not standard-user acceptance",
               "installerMode": "Inno /SILENT, visible progress; wizard interaction not tested",
-              "browserScope": "not opened; installed ARM native self-tests use synthetic pages",
-              "nativeScope": "installed ARM/WebView2/header/zoom; no normal tray entry or real-account native sign-in",
+              **entry_scope(prepared),
               "modelScope": "real OpenAI API, one fresh and one retained-chat nonce"}
     try:
         report["identity"] = current_identity(stage, prepared)
@@ -407,8 +411,7 @@ def run(*, account_only=False):
               "browserScope": "normal browser-open acknowledgment; rendered UI not asserted",
               "modelScope": "real OpenAI API, one fresh and one retained-chat nonce"}
     if INSTALLERS[prepared["target"]].get("desktop"):
-        report.update(browserScope="not opened; installed ARM native self-tests use synthetic pages",
-                      nativeScope="installed ARM/WebView2/header/zoom; no normal tray entry or real-account native sign-in")
+        report.update(entry_scope(prepared))
     if account_only:
         report.update(scope="account-sign-in-only", installerMode="not run", browserScope="not run",
                       modelScope="not run", installerQualified=False)
@@ -463,7 +466,15 @@ def admit(stage, exchange, phase):
 
 def phases(prepared):
     return (("fresh", "native", "seed", "repair", "retained")
-            if INSTALLERS[prepared["target"]].get("desktop") else ("fresh", "seed", "repair", "retained"))
+            if prepared["target"] == "windows-aarch64" else ("fresh", "seed", "repair", "retained"))
+
+
+def entry_scope(prepared):
+    if prepared["target"] == "windows-aarch64":
+        return {"browserScope": "not opened; installed ARM native self-tests use synthetic pages",
+                "nativeScope": "installed ARM/WebView2/header/zoom; no normal tray entry or real-account native sign-in"}
+    return {"browserScope": "not opened",
+            "nativeScope": "installed x64 native inventory and process absence; entry, rendering and foreground not tested"}
 
 
 def native_absent(root):
@@ -1011,8 +1022,15 @@ def install(stage, exchange, phase, prepared, *, current_account=False):
     channel = prepared.get("channel")
     account.need(channel in {"experimental", "preview", "recommended"}, "Select an explicit release channel")
     if phase == "repair" and INSTALLERS[prepared["target"]].get("desktop"):
-        checked = account.read_json(exchange / "native.json")
-        account.need(checked and checked.get("finished") and checked.get("ok"), "Native acceptance must finish before repair")
+        prior = "native" if prepared["target"] == "windows-aarch64" else "seed"
+        checked = account.read_json(exchange / (prior + ".json"))
+        account.need(checked and checked.get("finished") and checked.get("ok"),
+                     "Native acceptance must finish before repair" if prior == "native"
+                     else "The fresh installed inventory and chat must be verified before repair")
+        if prior == "seed":
+            account.need(checked.get("nativeInventory") == {
+                "selection": INSTALLERS[prepared["target"]]["desktop"], "verified": True, "processesAbsent": True},
+                "The fresh x64 native inventory was not verified")
         native_before_repair(root)
     started = time.monotonic()
     # Actual unchanged EXE, downloads and bootstrap. NOSTART isolates install
@@ -1137,8 +1155,9 @@ def model(stage, exchange, phase, prepared, steps, *, current_account=False):
                                   "scope": "real Windows question; app preamble recorded by fixture"}
     combined = bool(INSTALLERS[prepared["target"]].get("desktop"))
     if combined:
-        native_selection(root, prepared)
+        installed_desktop = native_selection(root, prepared)
         native_absent(root)
+        steps.report["nativeInventory"] = {"selection": installed_desktop, "verified": True, "processesAbsent": True}
     else:
         opened = asyncio.run(consumer.launch(root, open_browser=True))
         account.need(opened.get("browser", {}).get("opened") is True, "The ordinary browser entry was not acknowledged")
