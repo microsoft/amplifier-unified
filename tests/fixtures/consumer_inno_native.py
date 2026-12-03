@@ -128,6 +128,39 @@ def failure(error):
         for frame in traceback.extract_tb(error.__traceback__)[-10:]]}
 
 
+def retained_process_failure(error, source):
+    """Project only the pinned reader's closed refusal, never native error text."""
+    result = failure(error)
+    if source != "1ce1441ea19839e8f8cbb1209252b8987d8dfc08" or type(error) is not ValueError:
+        return result
+    message = str(error)
+    if len(message) > 512:
+        return result
+    match = re.fullmatch(r"Windows CIM process inspection failed: code=(-?[0-9]{1,10})", message)
+    if match:
+        code = int(match[1])
+        if -(2**31) <= code < 2**31:
+            result["processInspection"] = {"source": source, "kind": "cim", "code": code}
+        return result
+    match = re.fullmatch(
+        r"Owned Windows process inspection incomplete: pid=([1-9][0-9]{0,9}) "
+        r"name=[A-Za-z0-9_. -]{1,128} missingImage=(True|False) missingCommand=(True|False)"
+        r"(?: nativeOperation=(OpenProcess|GetProcessTimes|QueryFullProcessImageNameW|"
+        r"NtQueryInformationProcess|CloseHandle)(?: winerror=([0-9]{1,10}))?"
+        r"(?: native_status=([0-9]{1,10}))?)?", message)
+    if match:
+        pid, image, command, operation, winerror, status = match.groups()
+        numbers = {key: int(value) for key, value in (("pid", pid), ("winerror", winerror),
+                                                     ("native_status", status)) if value is not None}
+        if all(0 <= value <= 0xffffffff for value in numbers.values()) and (image == "True" or command == "True"):
+            facts = {"source": source, "kind": "native", **numbers,
+                     "missingImage": image == "True", "missingCommand": command == "True"}
+            if operation is not None:
+                facts["nativeOperation"] = operation
+            result["processInspection"] = facts
+    return result
+
+
 def selected(value):
     if (not isinstance(value, dict) or value.get("target") not in {"windows-x86_64", "windows-aarch64"}
             or not re.fullmatch(r"\d+\.\d+\.\d+", value.get("version", ""))
@@ -730,12 +763,27 @@ def run_retained_native(validator_root, receipt, *, github=None, native_selectio
         try:
             absent = native is None or not references([str(native)])
             cleanup["nativeProcessesAbsent"] = absent
+        except BaseException as error:
+            cleanup["error"] = retained_process_failure(
+                error, RETAINED_NATIVE_SOURCE if report["validatorVerified"] else None)
+        # Independent read-only facts remain useful when one observer refuses.
+        # None of them substitutes for process absence or permits deletion.
+        try:
             if native is not None:
                 selection, _, _ = desktop.source_info(native, expected["manifestSha256"], expected["target"])
                 report["inventoryUnchanged"] = selection == expected
                 account.need(report["inventoryUnchanged"], "The retained native inventory changed")
+        except BaseException as error:
+            cleanup["inventoryError"] = failure(error)
+        try:
             cleanup["newPrivateProfilesAbsent"] = work is None or set(work.parent.glob("Amplifier-workspace-check-*")) <= profile_before
-            account.need(absent, "A retained native process remains; preserve its files")
+        except BaseException as error:
+            cleanup["profileInspectionError"] = failure(error)
+        try:
+            account.need(cleanup.get("nativeProcessesAbsent") is True
+                         and (native is None or report.get("inventoryUnchanged") is True)
+                         and cleanup.get("newPrivateProfilesAbsent") is True,
+                         "Native cleanup observations are incomplete; preserve the owned directories")
             for path, identity, key in ((results, result_identity, "resultDirectoryRemoved"),
                                         (work, work_identity, "artifactWorkspaceRemoved")):
                 if identity is not None:
@@ -745,7 +793,7 @@ def run_retained_native(validator_root, receipt, *, github=None, native_selectio
                     shutil.rmtree(path)
                 cleanup[key] = identity is None or not os.path.lexists(path)
         except BaseException as error:
-            cleanup["error"] = failure(error)
+            cleanup.setdefault("error", failure(error))
         report["ok"] = report["ok"] and all(cleanup.get(key) is True for key in (
             "nativeProcessesAbsent", "newPrivateProfilesAbsent", "resultDirectoryRemoved", "artifactWorkspaceRemoved"))
         receipt.parent.mkdir(parents=True, exist_ok=True)

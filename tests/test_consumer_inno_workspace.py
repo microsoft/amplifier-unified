@@ -489,8 +489,79 @@ def test_cleanup_uncertainty_cannot_turn_into_success_or_delete_foreign_state(re
     elif left == "profile": assert result["cleanup"]["newPrivateProfilesAbsent"] is False
     elif left == "inventory": assert result["inventoryUnchanged"] is False and n.native.exists()
     else: assert result["cleanup"]["error"]["errorType"] == "AssertionError"
+    assert n.native.exists()
     if sentinel is not None: assert sentinel.exists()
     assert "private process path" not in n.receipt.read_text()
+
+
+def test_cleanup_process_refusal_keeps_independent_postchecks_and_original_native_failure(retained, monkeypatch):
+    n = retained
+    reader = case.retained_native_validator
+    calls = []
+    def validator(root):
+        desktop, references, compose = reader(root)
+        def inspect(paths):
+            calls.append(paths)
+            if n.calls:
+                raise ValueError("Owned Windows process inspection incomplete: pid=42 name=private.exe "
+                                 "missingImage=False missingCommand=True nativeOperation=OpenProcess winerror=5")
+            return references(paths)
+        return desktop, inspect, compose
+    def run(command, **options):
+        result = n.run(command, **options)
+        if command[1] == "--workspace-self-test":
+            n.workspace.update(passed=False, failureType="InvalidOperationException")
+            (n.results / "workspace.json").write_text(json.dumps(n.workspace))
+            return SimpleNamespace(returncode=1)
+        return result
+    monkeypatch.setattr(case, "retained_native_validator", validator)
+    monkeypatch.setattr(case.subprocess, "run", run)
+    result = case.run_retained_native(n.validator, n.receipt)
+    assert result["ok"] is False and result["error"]["errorType"] == "AssertionError"
+    assert result["workspace"]["failureType"] == "InvalidOperationException"
+    assert result["cleanup"]["error"]["processInspection"] == {
+        "source": READER, "kind": "native", "pid": 42, "missingImage": False,
+        "missingCommand": True, "nativeOperation": "OpenProcess", "winerror": 5}
+    assert "nativeProcessesAbsent" not in result["cleanup"]  # Still unknown, never false exit proof.
+    assert result["inventoryUnchanged"] is True and result["cleanup"]["newPrivateProfilesAbsent"] is True
+    assert len(n.inventories) == len(calls) == 2 and len(n.calls) == 2
+    assert n.results.is_dir() and n.native.is_dir()
+    assert "resultDirectoryRemoved" not in result["cleanup"] and "artifactWorkspaceRemoved" not in result["cleanup"]
+    assert "private.exe" not in n.receipt.read_text()
+
+
+@pytest.mark.parametrize("refused", ["inventory", "profiles"])
+def test_cleanup_read_only_refusal_never_deletes_owned_state(retained, monkeypatch, refused):
+    n = retained
+    if refused == "inventory":
+        reader = case.retained_native_validator
+        def validator(root):
+            desktop, references, compose = reader(root)
+            def source_info(*args):
+                if n.calls:
+                    raise PermissionError("private inventory path")
+                return desktop.source_info(*args)
+            return SimpleNamespace(source_info=source_info), references, compose
+        monkeypatch.setattr(case, "retained_native_validator", validator)
+    else:
+        glob = Path.glob
+        def profiles(path, pattern):
+            if path == n.canonical and pattern == "Amplifier-workspace-check-*" and n.calls:
+                raise PermissionError("private profile path")
+            return glob(path, pattern)
+        monkeypatch.setattr(Path, "glob", profiles)
+    result = case.run_retained_native(n.validator, n.receipt)
+    assert result["ok"] is False and result["cleanup"]["nativeProcessesAbsent"] is True
+    if refused == "inventory":
+        assert result["cleanup"]["inventoryError"]["errorType"] == "PermissionError"
+        assert result["cleanup"]["newPrivateProfilesAbsent"] is True
+        assert "inventoryUnchanged" not in result
+    else:
+        assert result["cleanup"]["profileInspectionError"]["errorType"] == "PermissionError"
+        assert result["inventoryUnchanged"] is True
+        assert "newPrivateProfilesAbsent" not in result["cleanup"]
+    assert n.results.is_dir() and n.native.is_dir()
+    assert not any(value in n.receipt.read_text() for value in ("private inventory path", "private profile path"))
 
 
 def test_preexisting_profile_is_neither_owned_nor_a_cleanup_failure(retained):

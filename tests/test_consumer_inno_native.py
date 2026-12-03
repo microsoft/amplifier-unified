@@ -59,6 +59,78 @@ def test_failure_retains_location_without_arbitrary_private_message():
     assert "secret" not in json.dumps(value) and "provider response" not in json.dumps(value)
 
 
+def test_retained_process_failure_projects_the_actual_canonical_refusal(monkeypatch):
+    from amplifier_web import application_retention, windows_task_runtime
+    @contextmanager
+    def denied(pid, **options):
+        assert pid == 42 and options == {"query_only": True, "command_line": True}
+        error = PermissionError("private process, command line and credentials")
+        error.native_operation, error.winerror, error.native_status = "NtQueryInformationProcess", 5, 0xc0000022
+        raise error
+        yield
+    monkeypatch.setattr(windows_task_runtime, "process", denied)
+    try:
+        application_retention._windows_process_missing({
+            "pid": 42, "name": "private.exe", "missingImage": True, "missingCommand": False})
+    except ValueError as error:
+        result = case.retained_process_failure(error, case.RETAINED_NATIVE_SOURCE)
+    assert result["processInspection"] == {
+        "source": case.RETAINED_NATIVE_SOURCE, "kind": "native", "pid": 42,
+        "missingImage": True, "missingCommand": False, "nativeOperation": "NtQueryInformationProcess",
+        "winerror": 5, "native_status": 0xc0000022}
+    assert result["errorType"] == "ValueError"
+    assert result["frames"][-1]["function"] == "_windows_process_missing"
+    assert not any(value in json.dumps(result) for value in ("private", "credentials", "command line"))
+
+
+@pytest.mark.parametrize("code", [-(2**31), -2146233087, 0, 2**31 - 1])
+def test_retained_process_failure_projects_canonical_numeric_cim_error(code):
+    from amplifier_web import application_retention
+    with pytest.raises(ValueError) as caught:
+        application_retention._windows_process_text(json.dumps({"error": "cim", "code": code}), pids=[42])
+    assert case.retained_process_failure(caught.value, case.RETAINED_NATIVE_SOURCE)["processInspection"] == {
+        "source": case.RETAINED_NATIVE_SOURCE, "kind": "cim", "code": code}
+
+
+def test_retained_process_failure_can_report_missing_fields_without_native_code():
+    error = ValueError("Owned Windows process inspection incomplete: pid=4294967295 name=unreported "
+                       "missingImage=True missingCommand=True")
+    assert case.retained_process_failure(error, case.RETAINED_NATIVE_SOURCE)["processInspection"] == {
+        "source": case.RETAINED_NATIVE_SOURCE, "kind": "native", "pid": 0xffffffff,
+        "missingImage": True, "missingCommand": True}
+
+
+@pytest.mark.parametrize("message", [
+    "private response",
+    "x" * 513,
+    "Windows CIM process inspection failed: code=2147483648",
+    "Windows CIM process inspection failed: code=-2147483649",
+    "Windows CIM process inspection failed: code=5 private response",
+    "Windows CIM process inspection failed: code=5\n",
+    "Owned Windows process inspection incomplete: pid=0 name=owned.exe missingImage=True missingCommand=True",
+    "Owned Windows process inspection incomplete: pid=4294967296 name=owned.exe missingImage=True missingCommand=True",
+    "Owned Windows process inspection incomplete: pid=1 name=owned.exe missingImage=False missingCommand=False",
+    "Owned Windows process inspection incomplete: pid=1 name=C:/private.exe missingImage=True missingCommand=True",
+    "Owned Windows process inspection incomplete: pid=1 name=owned.exe missingImage=True missingCommand=True private text",
+    "Owned Windows process inspection incomplete: pid=1 name=owned.exe missingImage=True missingCommand=True nativeOperation=private",
+    "Owned Windows process inspection incomplete: pid=1 name=owned.exe missingImage=True missingCommand=True winerror=5",
+    "Owned Windows process inspection incomplete: pid=1 name=owned.exe missingImage=True missingCommand=True nativeOperation=OpenProcess winerror=4294967296",
+    "Owned Windows process inspection incomplete: pid=1 name=owned.exe missingImage=True missingCommand=True nativeOperation=OpenProcess native_status=-1",
+])
+def test_retained_process_failure_never_exports_unrecognized_or_unbounded_text(message):
+    result = case.retained_process_failure(ValueError(message), case.RETAINED_NATIVE_SOURCE)
+    assert result == {"errorType": "ValueError", "frames": []}
+
+
+@pytest.mark.parametrize("source,error", [
+    ("a" * 40, ValueError("Windows CIM process inspection failed: code=5")),
+    (None, ValueError("Windows CIM process inspection failed: code=5")),
+    (case.RETAINED_NATIVE_SOURCE, RuntimeError("Windows CIM process inspection failed: code=5")),
+])
+def test_retained_process_failure_requires_exact_reader_source_and_exception(source, error):
+    assert case.retained_process_failure(error, source) == {"errorType": type(error).__name__, "frames": []}
+
+
 def test_uncertain_action_has_one_saved_id_and_is_never_replayed(tmp_path, monkeypatch):
     calls = []
     def request(*args):
