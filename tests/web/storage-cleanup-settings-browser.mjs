@@ -40,7 +40,13 @@ try{
   fixture.stdout.on('data',data);fixture.once('exit',exited);fixture.once('error',failed);
  });
  browser=await chromium.launch({headless:true,...(process.env.DTU_CHROMIUM_SINGLE_PROCESS==='1'?{args:['--no-zygote','--single-process','--disable-gpu']}: {})});
- const context=await browser.newContext({viewport:{width:1100,height:900},
+ // This scenario intercepts /api/actions with page.route to lose one answer.
+ // The app's service worker claims the page, and while it controls the page
+ // page.route does not see every request: the request then reaches the host,
+ // the loss never happens and no alert is due. Playwright's guidance for
+ // contexts that intercept requests is to block service workers. Nothing here
+ // asserts anything about the worker.
+ const context=await browser.newContext({viewport:{width:1100,height:900},serviceWorkers:'block',
   extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});
  const page=await context.newPage();page.setDefaultTimeout(10000);
  const errors=[];page.on('pageerror',error=>errors.push(error.message));
