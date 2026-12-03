@@ -108,7 +108,8 @@ def test_activation_retention_limit_alone_is_neutral_and_not_reinstallation():
 
 @pytest.mark.parametrize('phase', ['restart-superseded', 'restart-reconcile'])
 @pytest.mark.parametrize('case', ['verified', 'different-attempt', 'different-target', 'different-result',
-    'different-running-app', 'missing-reconciliation', 'missing-result', 'later-failure',
+    'later-app', 'later-app-without-component-proof',
+    'missing-reconciliation', 'missing-result', 'later-failure',
     'unordered-result', 'unknown-time', 'malformed-reconciliation', 'contradictory-target',
     'feature-request', 'pending-restart', 'pending-replacement', 'current-error'])
 def test_current_repair_uses_its_durable_reconciliation_not_a_fabricated_restart_batch(phase, case):
@@ -130,7 +131,8 @@ def test_current_repair_uses_its_durable_reconciliation_not_a_fabricated_restart
     if case == 'different-attempt':failure['attemptId'] = '3' * 32
     elif case == 'different-target':failure['revision'] = 'c' * 40
     elif case == 'different-result':state['applicationResult']['revision'] = 'c' * 40
-    elif case == 'different-running-app':state['application']['runningRevision'] = 'c' * 40
+    elif case in {'later-app', 'later-app-without-component-proof'}:
+        state['application'].update(current='0.141.24', revision='c' * 40, runningRevision='c' * 40)
     elif case == 'missing-reconciliation':state.pop('reconciliation')
     elif case == 'missing-result':state.pop('applicationResult')
     elif case == 'later-failure':failure['at'] = 22
@@ -143,9 +145,16 @@ def test_current_repair_uses_its_durable_reconciliation_not_a_fabricated_restart
     elif case == 'pending-replacement':state['pendingReplacement'] = {'unconfirmed': True}
     elif case == 'current-error':state['error'] = 'A current operation failed.'
     before = copy.deepcopy(state)
-    value = health.current(state, {'setupRecord': True, 'packageCount': 3})
-    assert (value['status'] == 'current') is (case == 'verified')
-    assert value['actionRequired'] is (case != 'verified')
+    proof = {} if case == 'later-app-without-component-proof' else {'setupRecord': True, 'packageCount': 3}
+    value = health.current(state, proof)
+    assert (value['status'] == 'current') is (case in {'verified', 'later-app'})
+    assert value['actionRequired'] is (case not in {'verified', 'later-app'})
+    if case in {'later-app', 'later-app-without-component-proof'}:
+        assert 'selectedFailure' not in value
+        assert 'restart was verified' not in value['detail']
+    if case == 'later-app-without-component-proof':
+        assert value['status'] == 'unverified'
+        assert value['title'] == 'Component verification is incomplete'
     assert state == before and not state['diagnostics']['completedBatches']
     assert failure['status'] == 'failed'
 

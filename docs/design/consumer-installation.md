@@ -240,6 +240,10 @@ graph, import probe and authenticated listener before retiring that wait. For a
 split release it compares the immutable public recipe with the serving recipe,
 not today's channel selection or a legacy complete ZIP. The earlier attempt stays
 failed in history; an uncertain replacement or requested feature remains fenced.
+The readiness owner's exact reconciliation keeps that earlier failure covered
+after later installations. Its historical coverage does not verify the newly
+running application or replace current component proof. New failures and pending
+or uncertain operations retain their own attention and recovery requirements.
 
 Older POSIX script installations use the same post-acknowledgement maintenance
 cadence but keep their uv installation owner. Their environments contain paths

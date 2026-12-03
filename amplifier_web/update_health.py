@@ -847,13 +847,14 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
             return (0 < row.get('at', 0) < evidence.get('qualifiedAt', 0)
                 or setup_current and row.get('status') == 'failed'
                 and 0 < row.get('at', 0) < state['lastCheck'])
-        if (row.get('kind') == 'application' and application_reconciled and application_verified
+        if (row.get('kind') == 'application' and application_reconciled
                 and row.get('attemptId') == reconciliation['attemptId']
                 and row.get('revision') == reconciled_target['revision']
                 and row.get('applicationExtras') == []
                 and 0 < row.get('at', 0) < reconciliation['verifiedAt']):
-            # Readiness owns this durable current outcome. It deliberately
-            # writes no historical restart-ack batch for the superseded attempt.
+            # Readiness owns this durable coverage of the exact earlier failure.
+            # A later installation does not undo it or gain current-app proof
+            # from it. No historical restart-ack batch is fabricated.
             return True
         if row.get('kind') == 'application' and application_completed:
             from .update_diagnostics import sanitized_application_extras
