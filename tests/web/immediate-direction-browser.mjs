@@ -165,6 +165,7 @@ for(const scenario of (process.argv.length>2?process.argv.slice(2):['native','or
    await expect(deliveryLine).toContainText('Not sent. The run ended or could not accept the message.');
    await expect(deliveryLine).toContainText(reason);
    const during=await inspect();
+   await expect(message).not.toContainText('Turn failed');
    assert.equal(count(during,'response.steer'),0);assert.equal(count(during,'response.create'),1);
    assert.equal(during.toolRunning,true,'The running tool is not interrupted');
    assert.equal(during.session.status,'working');assert.equal(during.session.collaborationGeneration.id,parent);

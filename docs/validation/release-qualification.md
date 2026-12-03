@@ -138,6 +138,12 @@ Recommended recipe and the bridge is complete. The app waits for its new reader
 to reach the stable launcher before taking a composed update. Package assets,
 channel promotion and installer readiness remain separate receipts.
 
+Fence a channel write with its exact Git parent and retained catalog. Do not
+refresh the ordinary public URL solely to recheck an unchanged parent immediately
+before writing. After the fast-forward, verify that URL through the normal reader;
+if it still serves the prior catalog, retain its cache expiry and check after that
+expiry. No cache-busting URL or API-only result substitutes for consumer readback.
+
 Record common-app build, native runtime build, shell compilation, signing,
 public smoke and real installation times separately. The initial Windows online
 shell qualification compiled both x64 and ARM in **29 seconds** from dispatch to
@@ -157,6 +163,18 @@ approval on Windows Server; it did not qualify the Windows 11 wizard or rendered
 browser. Keep shell-build, installed-journey and full-run clocks distinct. Reuse
 the same installer while qualifying application fixes; do not rebuild it simply
 to advance its version.
+
+Application 0.141.31 took **11m08.7s** from preparation at **06:13:44.347 UTC**
+through [installed-package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47049744977)
+at **06:24:53 UTC** on December 3, 2026. The five-minute target was missed by
+**6m08.7s**: preparation took **153.7s**, PR creation to Fast start **18s**,
+[required Fast checks](https://github.com/microsoft/amplifier-unified/actions/runs/47048775218)
+**198s**, post-check merge work **39s**, automatic publisher startup **4s**, and
+[publication through smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47049303236)
+**256s**. The later [six-platform composition smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47051658483)
+passed once in **5m29s**, including runner queues; compatible runtime bytes were
+reused. Its six result archives totaled **3,526 bytes**. These are separate clocks
+and establish neither a full installer journey nor live device adoption.
 
 ### Publish platforms in parallel
 
