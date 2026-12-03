@@ -220,6 +220,32 @@ def test_repair_entry_preserves_home_channel_and_start_intent(repair_entry, caps
     assert final['makeSharedPrivate'] is False and 'privateFolderConsent' not in final
 
 
+def test_native_repair_can_require_the_same_existing_home(repair_entry, capsys):
+    home, original, calls, _, arguments = repair_entry
+    assert consumer_online.main([*arguments, '--existing-home', str(home)]) == 0
+    assert json.loads(capsys.readouterr().out)['channel'] == 'preview'
+    assert calls[-1]['selection'] == original['selection']
+    assert calls[-1]['repair'] is True and calls[-1]['adoptExisting'] is True
+
+
+@pytest.mark.parametrize('omitted', ['--repair', '--adopt-existing'])
+def test_existing_home_never_authorizes_a_fresh_install(repair_entry, monkeypatch, capsys, omitted):
+    home, _, calls, _, arguments = repair_entry
+    arguments.remove(omitted)
+    monkeypatch.setattr(consumer_online.channels, 'resolve', lambda *_: pytest.fail('No acquisition'))
+    assert consumer_online.main([*arguments, '--existing-home', str(home)]) == 1
+    assert json.loads(capsys.readouterr().out)['failurePhase'] == 'validate'
+    assert calls == []
+
+
+def test_existing_home_cannot_be_overridden_by_another_entry(repair_entry, capsys):
+    home, _, calls, _, arguments = repair_entry
+    with pytest.raises(SystemExit) as refused:
+        consumer_online.main([*arguments, '--existing-home', str(home)], expected_home=home)
+    assert refused.value.code == 2 and calls == []
+    capsys.readouterr()
+
+
 @pytest.mark.parametrize('change', [
     {'kind': 'fresh'}, {'home': '/another-home'}, {'root': 'relative'}, {'selection': None},
 ])

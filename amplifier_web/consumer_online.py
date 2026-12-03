@@ -280,6 +280,8 @@ def _install(args, target):
     _check_result_parent(args)
     if getattr(args, "native_client", False) and sys.platform != "linux":
         raise ValueError("This native setup mode is for the Ubuntu app.")
+    if target is not None and (not args.repair or not args.adopt_existing):
+        raise ValueError("An existing data folder must be repaired as the same installation.")
     destination = Path(args.destination) if args.destination else default_destination()
     if not destination.is_absolute():
         raise ValueError("Choose an absolute installation folder.")
@@ -379,6 +381,7 @@ def main(argv=None, *, expected_home=None):
     parser = argparse.ArgumentParser(description="Install or repair Amplifier. Your chats and settings are kept.")
     parser.add_argument("--channel", choices=channels.CHANNELS)
     parser.add_argument("--destination")
+    parser.add_argument("--existing-home", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--repair", action="store_true")
     parser.add_argument("--adopt-existing", action="store_true")
     parser.add_argument("--make-shared-private", action="store_true")
@@ -392,7 +395,9 @@ def main(argv=None, *, expected_home=None):
     parser.add_argument("--windows-desktop", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--windows-desktop-sha256", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    args._expected_home = expected_home
+    if expected_home is not None and args.existing_home is not None:
+        parser.error("Choose one existing installation to repair.")
+    args._expected_home = expected_home if expected_home is not None else args.existing_home
     args._pipe_result_directory = None
     try:
         return _complete(args)
