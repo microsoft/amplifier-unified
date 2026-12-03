@@ -111,7 +111,7 @@ begin
   if not TakeField(Line, Value, '|') then Exit;
   if Value <> 'AmplifierSetupFailure' then Exit;
   if not TakeField(Line, Value, '|') then Exit;
-  if (Value = '') or (Pos('|' + Value + '|', '|validate|resolve|prepare|discover|install|result-write|') = 0) then Exit;
+  if (Value = '') or (Pos('|' + Value + '|', '|validate|resolve|prepare|discover|plan|confirm|install|result-write|') = 0) then Exit;
   if not TakeField(Line, Value, '|') then Exit;
   if (Value = '') or (Pos('|' + Value + '|', '{#FailureErrorTypes}') = 0) then Exit;
   if not TakeField(Line, Value, '|') then Exit;
