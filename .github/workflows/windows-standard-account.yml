@@ -190,10 +190,10 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUTF8: '1'
       AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER: '1'
-      ORIGINAL_RUN: ${{ inputs.target == 'windows-aarch64' && '46974563600' || '46871138583' }}
-      ORIGINAL_SOURCE: ${{ inputs.target == 'windows-aarch64' && 'f2746576ae96611a24f3761f0599a93c7d1561c4' || '9b751f3a7d313a46971b96be9416c56c9e4f6476' }}
-      ORIGINAL_ARTIFACT: ${{ inputs.target == 'windows-aarch64' && '15657072009' || '15596809816' }}
-      ORIGINAL_DIGEST: ${{ inputs.target == 'windows-aarch64' && 'sha256:5c55d4a12823f18515d991a808b873334861ea5a27b36f97bca5b92654a5de04' || 'sha256:1d7ce92409cd153542d166cbd5858b04d9432ec163bba78a138ab535aff2e7f3' }}
+      ORIGINAL_RUN: ${{ inputs.target == 'windows-aarch64' && '47007776326' || '46871138583' }}
+      ORIGINAL_SOURCE: ${{ inputs.target == 'windows-aarch64' && '9cbfaa507923cce2f1de8f0766ee7e38c01db36c' || '9b751f3a7d313a46971b96be9416c56c9e4f6476' }}
+      ORIGINAL_ARTIFACT: ${{ inputs.target == 'windows-aarch64' && '15673811277' || '15596809816' }}
+      ORIGINAL_DIGEST: ${{ inputs.target == 'windows-aarch64' && 'sha256:49fe77f822640fe09630315da2c17a65d1dffde053fad01914bd9df67460e06e' || 'sha256:1d7ce92409cd153542d166cbd5858b04d9432ec163bba78a138ab535aff2e7f3' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         timeout-minutes: 2

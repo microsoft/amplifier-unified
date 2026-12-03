@@ -17,9 +17,9 @@ spec.loader.exec_module(case)
 
 ARM_APPLICATION = {"version": "0.141.22", "revision": "607f542f3a05a9c6af9c41c2489bb7b4e32c641a"}
 ARM_DESKTOP = {
-    "source": "639e40fb89a78b748b9da6bde0ac118b0b485e97", "version": "0.1.0-preview.4",
+    "source": "c34afabe8bec5f422c10ea16b8180cef66d27c8d", "version": "0.1.0-preview.5",
     "target": "windows-aarch64", "entrypoint": "Amplifier.exe",
-    "manifestSha256": "39b5c9de93e3bbf7de070834c6bd91d8b6a08d57b3b6501623740f00c429c9a4",
+    "manifestSha256": "decf0a6e3eba462f6dc8b2fbf511797c253998314caf4631ed1524d13664ba92",
 }
 ARM_WEBVIEW_SHA256 = "10fd2720374297d03886c70bb3ef26dcdf985d55b30ef885da05233037fa0375"
 
@@ -496,10 +496,10 @@ def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeyp
 def test_online_lane_binds_retained_arm_and_x64_originals_without_compilation():
     workflow = yaml.load((ROOT / ".github/workflows/windows-standard-account.yml").read_text(), Loader=yaml.BaseLoader)
     job = workflow["jobs"]["online-installer"]
-    assert job["env"]["ORIGINAL_RUN"] == "${{ inputs.target == 'windows-aarch64' && '46974563600' || '46871138583' }}"
-    assert job["env"]["ORIGINAL_ARTIFACT"] == "${{ inputs.target == 'windows-aarch64' && '15657072009' || '15596809816' }}"
-    assert "f2746576ae96611a24f3761f0599a93c7d1561c4" in job["env"]["ORIGINAL_SOURCE"]
-    assert "5c55d4a12823f18515d991a808b873334861ea5a27b36f97bca5b92654a5de04" in job["env"]["ORIGINAL_DIGEST"]
+    assert job["env"]["ORIGINAL_RUN"] == "${{ inputs.target == 'windows-aarch64' && '47007776326' || '46871138583' }}"
+    assert job["env"]["ORIGINAL_ARTIFACT"] == "${{ inputs.target == 'windows-aarch64' && '15673811277' || '15596809816' }}"
+    assert "9cbfaa507923cce2f1de8f0766ee7e38c01db36c" in job["env"]["ORIGINAL_SOURCE"]
+    assert "49fe77f822640fe09630315da2c17a65d1dffde053fad01914bd9df67460e06e" in job["env"]["ORIGINAL_DIGEST"]
     download = next(step for step in job["steps"] if "download-artifact" in step.get("uses", ""))
     assert download["with"]["artifact-ids"] == "${{ env.ORIGINAL_ARTIFACT }}"
     assert download["with"]["run-id"] == "${{ env.ORIGINAL_RUN }}"
@@ -514,10 +514,10 @@ def test_online_lane_binds_retained_arm_and_x64_originals_without_compilation():
             "sha256": "3a53e2c9d622a9483fce092f058c8d5082ba73b702b86033c9a72bb5ac09988d",
         },
         "windows-aarch64": {
-            "version": "0.141.21",
-            "source": "733783541a325f06c5b5c45cc225b6c8823221dc",
-            "bootstrapSha256": "86a3ad4a6f056d5a63df4497d7be8be24b0f59f90e9e76be69d81cc50239d5e4",
-            "sha256": "bc029cae3df933febd12945865c2674bcbca265a260822529cccad8a14badd42",
+            "version": "0.141.27",
+            "source": "1ce1441ea19839e8f8cbb1209252b8987d8dfc08",
+            "bootstrapSha256": "4aebf0579b116abf675dbe7e5ba07c46b727506dfb771e4f276a2ba3d9d8126e",
+            "sha256": "93e9780095775e971483037fcf15ea3073d27d6ef08ce197b840105f04470892",
             "desktop": ARM_DESKTOP,
             "webview2Sha256": ARM_WEBVIEW_SHA256,
         },
