@@ -92,8 +92,8 @@ try{
  await landing.getByRole('button',{name:'Home appearance',exact:true}).click();
  report.appearanceChoices=[];
  await settledAppearance(page);
- for(const [detail,level] of [['Focused','minimal'],['Everything','detailed'],['Balanced','standard']]){
-  const choice=landing.getByRole('group',{name:'Appearance detail'}).getByRole('button',{name:detail,exact:true});
+ for(const [detail,level] of [['Focused','minimal'],['Detailed','detailed'],['Balanced','standard']]){
+  const choice=landing.getByRole('group',{name:'App display detail'}).getByRole('button',{name:detail,exact:true});
   await choice.click();
   await expect(choice).toHaveAttribute('aria-pressed','true');
   await expect(page.locator('#amp-one')).toHaveAttribute('data-interface-detail',level);
@@ -222,7 +222,9 @@ try{
  const workspaceChat=await workspaceCards().getAttribute('data-session-id');
  await workspaceCards().locator('.a-work-card-open').click();
  await expect(page.getByRole('textbox',{name:'Message Amplifier'})).toBeVisible();
- await page.getByRole('navigation',{name:'Breadcrumb'}).getByRole('button').last().click();await workspaceReady();
+ // The chat header has no workspace shortcut any more (the client removed its
+ // Breadcrumb as redundant with the sidebar). Return the way the later steps do.
+ await act('view.update',{patch:{workSurface:'workspace',workWorkspaceId:workspaceId}});await workspaceReady();
  await expect(landing).toHaveAttribute('data-view','focus');await expect(workspaceCards()).toHaveAttribute('data-session-id',workspaceChat);
  await page.screenshot({path:join(output,'workspace-focus.png')});
  report.checks.push('Workspace Chats uses Home grouped cards and all three views, with one toolbar below tabs and no nested Home identity; Work/Files/Details retain their separate content and have no chat toolbar or demand; workspace Focus survives chat visits');
