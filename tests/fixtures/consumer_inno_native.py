@@ -477,12 +477,18 @@ def retained_native_validator(root):
                  == RETAINED_NATIVE_SOURCE, "The canonical native reader source changed")
     account.need(not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=root),
                  "The canonical native reader checkout changed")
-    sys.path.insert(0, str(root))
+    sys.path[:0] = [str(root), str(root / "scripts")]
     from amplifier_web import windows_consumer_desktop as desktop, application_retention
+    import package_consumer_bootstrap as bootstrap
+    import package_consumer_desktop as packaging
+    import package_consumer_inno as inno
     for module in (desktop, application_retention):
         account.need(Path(module.__file__).resolve(strict=True) == root / "amplifier_web" / (module.__name__.split(".")[-1] + ".py"),
                      "The native reader must come from the selected source checkout")
-    return desktop, application_retention.process_references
+    for module in (bootstrap, packaging, inno):
+        account.need(Path(module.__file__).resolve(strict=True) == root / "scripts" / (module.__name__ + ".py"),
+                     "The native composer and its helpers must come from the selected source checkout")
+    return desktop, application_retention.process_references, inno._desktop
 
 
 def retained_native_temp():
@@ -490,8 +496,8 @@ def retained_native_temp():
     return helper.canonical_temp()
 
 
-def retained_native_inputs(work, *, github=None):
-    """Read the one original native artifact; no compiler or Setup input."""
+def retained_native_inputs(work, compose, *, github=None):
+    """Compose the original native inventory through its pinned packaging owner."""
     sys.path.insert(0, str(ROOT / "scripts"))
     from consumer_release_handoff import Github, extract_artifact
     chosen = RETAINED_NATIVE_ORIGINAL
@@ -511,17 +517,20 @@ def retained_native_inputs(work, *, github=None):
                  "The acquired native original changed")
     archives = list(original.glob("*.zip"))
     account.need(len(archives) == 1, "Choose the one retained native archive")
-    native = work / "native"
-    extract_artifact(archives[0], native)
+    client = work / "native-client"
+    extract_artifact(archives[0], client)
     manifest = original / "client-manifest.json"
-    account.need(sha(manifest) == INSTALLERS["windows-aarch64"]["desktop"]["manifestSha256"],
-                 "The retained native manifest changed")
-    target = native / "client-manifest.json"
-    if target.exists():
-        account.need(sha(target) == sha(manifest), "The embedded native manifest changed")
-    else:
-        shutil.copyfile(manifest, target)
-    return native, origin
+    # Producer metadata is not the installed inventory. Use the same owner and
+    # original prerequisite inputs as Inno composition, without compiling or
+    # executing either Setup or WebView2.
+    output = work / "composed"
+    output.mkdir()
+    expected = INSTALLERS["windows-aarch64"]
+    selected, runtime = compose(client, manifest, original / "MicrosoftEdgeWebview2Setup.exe",
+        original / "webview2-manifest.json", output, "windows-aarch64")
+    account.need(selected == expected["desktop"] and runtime.get("sha256") == expected["webview2Sha256"],
+                 "The composed original native selection changed")
+    return output / "native", origin
 
 
 def run_retained_native(validator_root, receipt, *, github=None):
@@ -548,7 +557,7 @@ def run_retained_native(validator_root, receipt, *, github=None):
         token = account.token_facts()
         account.need(token.get("logonType") in (2, 10) and type(token.get("desktopSession")) is int
                      and token["desktopSession"] > 0, "Use the existing interactive hosted account")
-        desktop, references = retained_native_validator(validator_root)
+        desktop, references, compose = retained_native_validator(validator_root)
         report["validatorVerified"] = True
         canonical = retained_native_temp()
         profile_before = set(canonical.glob("Amplifier-workspace-check-*"))
@@ -557,7 +566,7 @@ def run_retained_native(validator_root, receipt, *, github=None):
         work = Path(tempfile.mkdtemp(prefix="amplifier-retained-native-", dir=canonical))
         work_identity = (work.stat().st_dev, work.stat().st_ino)
         report["phase"] = "original-native"
-        native, report["acquisition"] = retained_native_inputs(work, github=github)
+        native, report["acquisition"] = retained_native_inputs(work, compose, github=github)
         os.environ.pop("GH_TOKEN", None)
         os.environ.pop("GITHUB_TOKEN", None)
         report["phase"] = "canonical-inventory"

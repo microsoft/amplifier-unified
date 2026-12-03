@@ -66,9 +66,11 @@ def retained(tmp_path, monkeypatch):
         return list(state.references)
     def reader(root):
         assert root == validator
-        return SimpleNamespace(source_info=source_info), references
+        return SimpleNamespace(source_info=source_info), references, state.compose
+    state.compose = object()
     monkeypatch.setattr(case, "retained_native_validator", reader)
-    def acquire(work, *, github=None):
+    def acquire(work, compose, *, github=None):
+        assert compose is state.compose
         state.acquisitions.append((work, github))
         native = work / "native"
         native.mkdir()
@@ -151,8 +153,8 @@ def test_existing_result_is_preserved_without_replay(retained, occupied):
 def test_unverified_or_active_native_input_never_executes(retained, monkeypatch, changed):
     n = retained
     acquire = case.retained_native_inputs
-    def changed_input(work, **kwargs):
-        value = acquire(work, **kwargs)
+    def changed_input(work, compose, **kwargs):
+        value = acquire(work, compose, **kwargs)
         if changed == "selection": n.selection["source"] = "0" * 40
         elif changed == "architecture":
             executable = n.native / "Amplifier.exe"
@@ -258,13 +260,22 @@ def acquisition(tmp_path, monkeypatch):
     import consumer_release_handoff
     # Preserve interpreter import paths while the fixture adds its scripts owner.
     monkeypatch.setattr(case, "sys", SimpleNamespace(path=list(sys.path)))
-    manifest = b"exact test manifest"
-    digest = hashlib.sha256(manifest).hexdigest()
+    # The producer's manifest describes a build. Only the canonical composer
+    # creates the installed file inventory; these are deliberately different.
+    metadata = {"schema_version": 1, "product": "amplifier-client-windows",
+        "source": ORIGINAL["source"], "version": DESKTOP["version"],
+        "targets": [DESKTOP["target"]], "entrypoint": "Amplifier.exe"}
+    payload = b"retained fixture executable"
+    inventory = json.dumps({**metadata, "files": [{"path": "Amplifier.exe", "size": len(payload),
+        "sha256": hashlib.sha256(payload).hexdigest()}]}, sort_keys=True).encode() + b"\n"
+    digest = hashlib.sha256(inventory).hexdigest()
     monkeypatch.setitem(case.INSTALLERS["windows-aarch64"]["desktop"], "manifestSha256", digest)
     state = SimpleNamespace(item={"id": ORIGINAL["artifactId"], "expired": False,
         "name": "unsigned-windows-preview-arm64", "workflow_run": {"id": int(ORIGINAL["runId"]),
         "head_sha": ORIGINAL["source"]}, "digest": "sha256:" + ORIGINAL["transportSha256"]},
-        origin=dict(ORIGINAL), calls=[], content=manifest, embedded=None, archives=1)
+        origin=dict(ORIGINAL), calls=[], content=json.dumps(metadata).encode(), inventory=inventory,
+        selection={**DESKTOP, "manifestSha256": digest}, archives=1, composition_calls=[],
+        runtime={"sha256": case.INSTALLERS["windows-aarch64"]["webview2Sha256"]})
     def metadata(endpoint):
         state.calls.append(("metadata", endpoint))
         return state.item
@@ -273,20 +284,40 @@ def acquisition(tmp_path, monkeypatch):
         original = options["destination"]
         original.mkdir()
         (original / "client-manifest.json").write_bytes(state.content)
+        (original / "MicrosoftEdgeWebview2Setup.exe").write_bytes(b"original prerequisite bytes")
+        (original / "webview2-manifest.json").write_text(json.dumps(state.runtime))
         for i in range(state.archives):
             with zipfile.ZipFile(original / f"native-{i}.zip", "w") as archive:
-                archive.writestr("Amplifier.exe", b"retained fixture executable")
-                if state.embedded is not None: archive.writestr("client-manifest.json", state.embedded)
+                archive.writestr("Amplifier.exe", payload)
         return state.origin
+    def compose(client, manifest, prerequisite, prerequisite_manifest, output, target):
+        state.composition_calls.append((client, manifest, prerequisite, prerequisite_manifest, output, target))
+        assert client == tmp_path / "native-client" and target == DESKTOP["target"]
+        assert manifest == tmp_path / "original/client-manifest.json"
+        assert manifest.read_bytes() == state.content and "files" not in json.loads(state.content)
+        assert prerequisite == manifest.parent / "MicrosoftEdgeWebview2Setup.exe"
+        assert prerequisite.read_bytes() == b"original prerequisite bytes"
+        assert prerequisite_manifest == manifest.parent / "webview2-manifest.json"
+        assert json.loads(prerequisite_manifest.read_bytes()) == state.runtime
+        native = output / "native"
+        native.mkdir()
+        (native / "Amplifier.exe").write_bytes((client / "Amplifier.exe").read_bytes())
+        (native / "client-manifest.json").write_bytes(state.inventory)
+        return state.selection, state.runtime
+    state.compose = compose
     state.github = SimpleNamespace(json=metadata, artifact=artifact)
     state.work = tmp_path
     return state
 
 
-def test_acquisition_selects_only_the_fixed_native_original_and_preserves_manifest(acquisition):
+def test_acquisition_composes_producer_metadata_through_owner_with_original_sidecars(acquisition):
     a = acquisition
-    native, origin = case.retained_native_inputs(a.work, github=a.github)
-    assert origin == ORIGINAL and (native / "client-manifest.json").read_bytes() == a.content
+    assert hashlib.sha256(a.content).hexdigest() != a.selection["manifestSha256"]
+    native, origin = case.retained_native_inputs(a.work, a.compose, github=a.github)
+    assert origin == ORIGINAL and native == a.work / "composed/native"
+    assert (native / "client-manifest.json").read_bytes() == a.inventory
+    assert (a.work / "original/client-manifest.json").read_bytes() == a.content
+    assert len(a.composition_calls) == 1
     _, repository, selected, options = a.calls[-1]
     assert repository == "bkrabach/amplifier-client-windows" and selected == ORIGINAL
     assert options["workflows"] == ["build.yml"] and options["name"] == "unsigned-windows-preview-arm64"
@@ -299,24 +330,45 @@ def test_acquisition_selects_only_the_fixed_native_original_and_preserves_manife
 def test_changed_original_metadata_is_refused_before_acquisition(acquisition, change):
     acquisition.item.update(change)
     with pytest.raises(AssertionError, match="changed or expired"):
-        case.retained_native_inputs(acquisition.work, github=acquisition.github)
+        case.retained_native_inputs(acquisition.work, acquisition.compose, github=acquisition.github)
     assert [call[0] for call in acquisition.calls] == ["metadata"]
+    assert not acquisition.composition_calls
 
 
-@pytest.mark.parametrize("change", ["artifact", "transport", "manifest", "embedded", "missing-archive", "two-archives"])
+@pytest.mark.parametrize("change", ["artifact", "transport", "missing-archive", "two-archives"])
 def test_changed_acquired_bytes_never_become_native_input(acquisition, change):
     a = acquisition
     if change == "artifact": a.origin["artifactId"] = 1
     elif change == "transport": a.origin["transportSha256"] = "0" * 64
-    elif change == "manifest": a.content = b"changed manifest"
-    elif change == "embedded": a.embedded = b"changed embedded manifest"
     elif change == "missing-archive": a.archives = 0
     else: a.archives = 2
     with pytest.raises(AssertionError):
-        case.retained_native_inputs(a.work, github=a.github)
+        case.retained_native_inputs(a.work, a.compose, github=a.github)
+    assert not a.composition_calls
 
 
-@pytest.mark.parametrize("changed", [None, "revision", "dirty", "foreign-import"])
+@pytest.mark.parametrize("field", ["source", "version", "target", "entrypoint", "manifestSha256", "webview2Sha256"])
+def test_composed_inventory_and_prerequisite_must_match_exact_installer_selection(acquisition, field):
+    a = acquisition
+    if field == "webview2Sha256": a.runtime["sha256"] = "0" * 64
+    else: a.selection[field] = "changed"
+    with pytest.raises(AssertionError, match="composed original native selection changed"):
+        case.retained_native_inputs(a.work, a.compose, github=a.github)
+    assert len(a.composition_calls) == 1
+
+
+def test_canonical_composer_refusal_is_not_replaced_by_raw_metadata(acquisition):
+    a = acquisition
+    def refuse(*arguments):
+        a.composition_calls.append(arguments)
+        raise ValueError("Original metadata, client or prerequisite refused")
+    with pytest.raises(ValueError, match="refused"):
+        case.retained_native_inputs(a.work, refuse, github=a.github)
+    assert len(a.composition_calls) == 1 and not (a.work / "composed/native").exists()
+
+
+@pytest.mark.parametrize("changed", [None, "revision", "dirty", "windows_consumer_desktop",
+    "application_retention", "package_consumer_inno", "package_consumer_desktop", "package_consumer_bootstrap"])
 def test_validator_requires_exact_clean_source_and_actual_import_owner(tmp_path, monkeypatch, changed):
     import amplifier_web
     files = tmp_path / "amplifier_web"
@@ -328,10 +380,18 @@ def test_validator_requires_exact_clean_source_and_actual_import_owner(tmp_path,
         modules[name] = SimpleNamespace(__file__=str(path), __name__="amplifier_web." + name)
         monkeypatch.setattr(amplifier_web, name, modules[name], raising=False)
     modules["application_retention"].process_references = lambda paths: []
-    if changed == "foreign-import":
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in ("package_consumer_bootstrap", "package_consumer_desktop", "package_consumer_inno"):
+        path = scripts / (name + ".py")
+        path.write_text("# composer source owner\n")
+        modules[name] = SimpleNamespace(__file__=str(path), __name__=name)
+        monkeypatch.setitem(sys.modules, name, modules[name])
+    modules["package_consumer_inno"]._desktop = object()
+    if changed in modules:
         path = tmp_path / "foreign.py"
         path.write_text("# other source\n")
-        modules["windows_consumer_desktop"].__file__ = str(path)
+        modules[changed].__file__ = str(path)
     def output(command, **options):
         assert options["cwd"] == tmp_path
         if command[1] == "rev-parse": return ("0" * 40 if changed == "revision" else READER) + "\n"
@@ -342,8 +402,9 @@ def test_validator_requires_exact_clean_source_and_actual_import_owner(tmp_path,
     if changed:
         with pytest.raises(AssertionError): case.retained_native_validator(tmp_path)
     else:
-        desktop, references = case.retained_native_validator(tmp_path)
+        desktop, references, compose = case.retained_native_validator(tmp_path)
         assert desktop is modules["windows_consumer_desktop"] and references([]) == []
+        assert compose is modules["package_consumer_inno"]._desktop
 
 
 def test_retained_workflow_has_no_model_key_installer_or_ambiguous_reader():
