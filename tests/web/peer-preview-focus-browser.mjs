@@ -31,7 +31,18 @@ async function exercise(width,dismiss){
   const article=page.locator(`[data-message-id="${facts.originals[0]}"]`),source=article.getByRole('button',{name:'Preview source chat: Navigation design',exact:true}),disclosure=article.locator('.a-peer-summary');
   const pane=page.getByRole('log',{name:'Conversation messages',exact:true}),composer=page.getByRole('textbox',{name:'Message Amplifier',exact:true});
   await page.evaluate(async()=>{const s=window.amplifier.getState();const r=await window.amplifier.dispatch('attachment.add',{sessionId:s.selectedSessionId,name:'focus-retained.txt',base64:btoa('Synthetic draft attachment')});if(!r.accepted)throw Error('Attachment not accepted');window.peerFocusDocument=crypto.randomUUID()});
-  await composer.focus();await composer.press('Home');await composer.press('ArrowRight');await composer.press('ArrowRight');await composer.press('ArrowRight');await composer.press('Shift+ArrowRight');
+  await composer.focus();
+  // The composer is a ProseMirror editor. When it gets focus, its focus handler
+  // (prosemirror-view 1.42.6, src/input.ts, handlers.focus) starts a 20 ms
+  // timer. When that runs, the editor compares the page's selection with the
+  // one it last recorded and, if they differ, writes its stored selection back.
+  // Keys sent inside that window move the caret in the page and can be undone
+  // by it; a person cannot type that soon after focus. This timer is created
+  // after the editor's own and has the same delay, so it ends after the editor
+  // has settled. It is a precondition of the selection below, made once; it is
+  // not a retry and nothing is selected again.
+  await page.evaluate(()=>new Promise(resolve=>setTimeout(resolve,20)));
+  await composer.press('Home');await composer.press('ArrowRight');await composer.press('ArrowRight');await composer.press('ArrowRight');await composer.press('Shift+ArrowRight');
   const selection=()=>composer.evaluate(n=>{
    const selected=getSelection();if(!selected?.rangeCount||!n.contains(selected.anchorNode)||!n.contains(selected.focusNode))return null;
    const offset=(node,pos)=>{const r=document.createRange();r.selectNodeContents(n);r.setEnd(node,pos);return r.toString().length};
