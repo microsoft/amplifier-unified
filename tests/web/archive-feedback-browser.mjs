@@ -542,7 +542,7 @@ if(process.env.AMPLIFIER_TEST_PR36==='1'){
 const root=process.env.AMPLIFIER_TEST_ROOT||fileURLToPath(new URL('../../',import.meta.url));
 const output=process.env.AMPLIFIER_TEST_OUTPUT||'/tmp/archive-feedback';
 await mkdir(output,{recursive:true});
-const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||root+'/.venv/bin/python',[root+'/tests/fixtures/empty_host_ui_server.py'],{stdio:['ignore','pipe','inherit']});
+const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||root+'/.venv/bin/python',[root+'/tests/fixtures/empty_host_ui_server.py','--synthetic-discovery'],{stdio:['ignore','pipe','inherit']});
 const stopFixture=ownFixture(fixture,{label:'Archive feedback fixture'});
 let browser,page,release,releaseNavigation,failure;
 try{
