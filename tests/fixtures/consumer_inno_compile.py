@@ -159,7 +159,7 @@ def directory_identity(first, second):
 
 
 def win32_path(name, value=None):
-    """Read ordinary Win32 TEMP or an existing genuine short name; no policy writes."""
+    """Read ordinary Win32 TEMP or an existing name spelling; no policy writes."""
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     buffer = ctypes.create_unicode_buffer(32768)
     if name == 'GetTempPathW' and value is None:
@@ -167,8 +167,8 @@ def win32_path(name, value=None):
         call.argtypes = [ctypes.c_uint32, ctypes.c_wchar_p]
         call.restype = ctypes.c_uint32
         size = call(len(buffer), buffer)
-    elif name == 'GetShortPathNameW' and value is not None:
-        call = kernel.GetShortPathNameW
+    elif name in {'GetShortPathNameW', 'GetLongPathNameW'} and value is not None:
+        call = getattr(kernel, name)
         call.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
         call.restype = ctypes.c_uint32
         size = call(str(value), buffer, len(buffer))
@@ -183,7 +183,8 @@ def win32_path(name, value=None):
 
 def source_case(role, path, checksum, target, source_info):
     from amplifier_web.update_diagnostics import exception_facts
-    if role not in {'canonical-long', 'inherited-temp', 'win32-temp', 'system-short-path', 'canonical-recheck'}:
+    if role not in {'canonical-long', 'inherited-temp', 'win32-temp', 'system-short-path',
+                    'expanded-canonical', 'expanded-short', 'canonical-recheck'}:
         raise ValueError('Unknown source-path diagnostic role.')
     result = {'role': role, 'pathRole': 'native-source',
               'lexicalReasons': path_reasons(str(Path(path) / 'client-manifest.json'))}
@@ -276,10 +277,22 @@ def run_source_path_probe(receipt, native, *, github=None):
                         and alias.get('error', {}).get('failureLocation', '').startswith(
                             'amplifier_web.windows_files:_component:'))
                     result['outcome'] = 'reproduced' if result['deliberateRefusalReproduced'] else 'unexpected-alias-result'
+                    result['phase'] = 'long-path-spellings'
+                    for role, spelling in (('expanded-canonical', folder), ('expanded-short', short)):
+                        expanded = win32_path('GetLongPathNameW', spelling)
+                        same = directory_identity(expanded, folder)
+                        if not same:
+                            raise ValueError('The expanded name changed the owned native directory.')
+                        checked = observe(role, expanded)
+                        checked.update(identityEqual=True, reparseAbsent=True)
+                        if checked.get('selection') != selected:
+                            raise ValueError('The expanded native source did not preserve its inventory.')
+                    result['longPathExpansionQualified'] = True
                 result['phase'] = 'canonical-recheck'
                 last = observe('canonical-recheck', folder)
                 result['inventoryUnchanged'] = last.get('selection') == selected
-                result['ok'] = result.get('deliberateRefusalReproduced', False) and result['inventoryUnchanged']
+                result['ok'] = (result.get('deliberateRefusalReproduced', False)
+                    and result.get('longPathExpansionQualified', False) and result['inventoryUnchanged'])
     except (OSError, ValueError, RuntimeError, AssertionError, subprocess.SubprocessError) as error:
         result['error'] = exception_facts(error)
         result['ok'] = False

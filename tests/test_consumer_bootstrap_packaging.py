@@ -155,6 +155,16 @@ def test_inno_source_wraps_same_bootstrap_and_native_download(tmp_path, target, 
     assert 'SetupIconFile=amplifier-windows.ico' in template
     assert (output / 'amplifier-windows.ico').read_bytes() == shared.branding('amplifier-windows.ico').read_bytes()
     assert (output / 'notices/Amplifier-branding-LICENSE.txt').read_bytes() == shared.branding('LICENSE').read_bytes()
+    # Only Inno's own extracted native source is expanded. The backend reader
+    # still receives the exact manifest selection and owns path validation.
+    native = template.split('function NativeSourceDirectory: String;', 1)[1].split('\nend;', 1)[0]
+    assert "GetLongPathNameW(ExpandConstant('{tmp}\\native'), Result, Length(Result))" in native
+    assert 'SetLength(Result, 32768);' in native
+    assert '(Size = 0) or (Size >= Cardinal(Length(Result)))' in native
+    assert native.index('RaiseException(') < native.index('SetLength(Result, Size);')
+    assert "external 'GetLongPathNameW@kernel32.dll stdcall';" in template
+    assert ' --windows-desktop "\' + NativeSourceDirectory + \'' in template
+    assert ' --windows-desktop-sha256 {#DesktopManifestSHA256}' in template
 
 
 def inno_fixture():
@@ -356,6 +366,28 @@ def test_native_path_probe_identity_observes_actual_objects_not_just_spelling(tm
     assert linked.is_symlink() and ordinary_file.read_bytes() == b'not a directory'
 
 
+@pytest.mark.parametrize('returned', ['valid', 0, 32768, 32769])
+def test_long_path_winapi_refuses_failed_or_truncated_results(tmp_path, monkeypatch, returned):
+    fixture = inno_fixture()
+    calls = []
+    selected = tmp_path / 'long-native-name'
+    def get_long(value, buffer, capacity):
+        calls.append((value, capacity))
+        buffer.value = str(selected)
+        return len(buffer.value) if returned == 'valid' else returned
+    monkeypatch.setattr(fixture.ctypes, 'WinDLL', lambda *a, **k: SimpleNamespace(
+        GetLongPathNameW=get_long), raising=False)
+    monkeypatch.setattr(fixture.ctypes, 'get_last_error', lambda: 3, raising=False)
+    monkeypatch.setattr(fixture.ctypes, 'WinError', lambda code: OSError(code, 'path unavailable'), raising=False)
+    short = tmp_path / 'NATIVE~1'
+    if returned == 'valid':
+        assert fixture.win32_path('GetLongPathNameW', short) == selected
+    else:
+        with pytest.raises(OSError if returned == 0 else ValueError):
+            fixture.win32_path('GetLongPathNameW', short)
+    assert calls == [(str(short), 32768)]
+
+
 def test_native_path_case_keeps_refusal_location_but_never_private_exception_text(tmp_path):
     fixture = inno_fixture()
     from amplifier_web.windows_files import _component
@@ -453,6 +485,57 @@ def test_native_path_probe_cleans_and_keeps_unavailable_alias_unqualified(tmp_pa
     encoded = receipt.read_text()
     for forbidden in (str(tmp_path), 'private-artifact-token', 'private-github-token'):
         assert forbidden not in encoded
+
+
+@pytest.mark.parametrize('changed', [None, 'identity', 'inventory', 'api-error'])
+def test_native_path_probe_requires_long_expansion_identity_and_inventory(tmp_path, monkeypatch, changed):
+    fixture = inno_fixture()
+    selection, _, github = native_probe_originals(tmp_path)
+    account_temp, runner_temp = source_path_probe_environment(tmp_path, monkeypatch, fixture)
+    from amplifier_web import windows_consumer_desktop, windows_files
+    reader, identity = windows_consumer_desktop.source_info, fixture.directory_identity
+    state = {}
+    # Portable orchestration only: Windows must supply the genuine alias and
+    # actual file IDs in the hosted probe. Real inventory reads remain active.
+    def observed_path(name, value=None):
+        if name == 'GetTempPathW': return account_temp
+        if name == 'GetShortPathNameW':
+            state.update(folder=value, alias=value.parent / 'NATIVE~1')
+            return state['alias']
+        assert name == 'GetLongPathNameW'
+        state['expanded'] = value
+        if value == state['alias'] and changed == 'api-error':
+            raise OSError(errno.EACCES, 'private fixture message')
+        assert value in (state['alias'], state['folder'])
+        return state['folder']
+    def same_directory(first, second):
+        if first == state.get('alias'): return True  # Only the Win32 alias boundary is substituted.
+        if state.get('expanded') is not None and state['expanded'] == state['alias'] and changed == 'identity': return False
+        return identity(first, second)
+    def source_info(path, *args):
+        if path == state.get('alias'): windows_files._component('NATIVE~1')
+        if state.get('expanded') is not None and state['expanded'] == state['alias'] and changed == 'inventory':
+            (path / 'Amplifier.exe').write_bytes(b'changed after expansion')
+        return reader(path, *args)
+    monkeypatch.setattr(fixture, 'win32_path', observed_path)
+    monkeypatch.setattr(fixture, 'directory_identity', same_directory)
+    monkeypatch.setattr(windows_consumer_desktop, 'source_info', source_info)
+    receipt = tmp_path / 'result.json'
+    result = fixture.run_source_path_probe(receipt, json.dumps(selection), github=github)
+    assert result['deliberateRefusalReproduced'] is True
+    assert result['ok'] is (changed is None)
+    assert result['cleanup'] == {'artifactWorkspaceRemoved': True, 'nativeWorkspaceRemoved': True}
+    assert not list(account_temp.iterdir()) and not list(runner_temp.iterdir())
+    assert result['setupExecuted'] is False and result['nativeExecuted'] is False
+    expanded = [row for row in result['cases'] if row['role'].startswith('expanded-')]
+    if changed is None:
+        assert result['longPathExpansionQualified'] is True and result['inventoryUnchanged'] is True
+        assert [row['role'] for row in expanded] == ['expanded-canonical', 'expanded-short']
+        assert all(row['identityEqual'] and row['reparseAbsent'] and row['status'] == 'accepted'
+                   and row['selection'] == selection['desktop'] for row in expanded)
+    else:
+        assert result.get('longPathExpansionQualified') is not True and 'error' in result
+    assert str(tmp_path) not in receipt.read_text() and 'private fixture message' not in receipt.read_text()
 
 
 @pytest.mark.parametrize('model_key', ['', 'synthetic-private-key'])
