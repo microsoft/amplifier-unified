@@ -662,6 +662,14 @@ def launch(root, args):
     # The existing service installer records this stable public command rather
     # than a previous uv installation found elsewhere on the person's PATH.
     os.environ["PATH"] = os.pathsep.join((str(root / "bin"), os.environ.get("PATH", "")))
+    if args and args[0] == "--consumer-computer-setup":
+        if len(args) != 2:
+            raise ValueError("Choose the saved local computer setup request.")
+        import asyncio
+        from .consumer_setup_operations import local_computer, read_computer_request
+        request = read_computer_request(args[1])
+        print(json.dumps(asyncio.run(local_computer(root, request)), sort_keys=True))
+        return
     if args == ["--consumer-wsl-keepalive"]:
         import asyncio
         from .consumer_wsl import keepalive

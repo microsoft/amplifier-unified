@@ -1099,7 +1099,605 @@ def release_work(value, witness):
     return {'signalWritten': True, 'pid': witness['pid'], 'birth': witness['birth']}
 
 
+MAINTENANCE_CASE = 'installed-preference-maintenance-014144'
+MAINTENANCE_SOURCE = '948574db553786ee5f9e544a221682c639d05a84'
+STOPPED43_SHA = 'e4e33c77d6283c8187344e3b81d0b13412a100a405e6cd3b0bdd1a514431d99a'
+ORIGINAL_CHATS = ('dbbe0191-456a-5fa3-90f5-513a5189d566', '5df78934-bd1c-5984-b104-a02c7f798b30')
+
+
+def maintenance_id(step):
+    import uuid
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, MAINTENANCE_CASE + ':' + step))
+
+
+def maintenance_request(value):
+    import re
+    closed(value, ('schemaVersion', 'case', 'home', 'uid', 'root', 'output', 'port',
+                   'release', 'provider', 'priorStoppedSha256', 'settingsSha256', 'fixtureHashes'),
+           'installed maintenance request')
+    if (type(value['schemaVersion']) is not int or value['schemaVersion'] != 1
+            or value['case'] != MAINTENANCE_CASE or value['uid'] != 20073
+            or value['home'] != '/home/lifecycle42' or value['port'] != 18461
+            or value['root'] != value['home'] + '/Installed Amplifier 014142'
+            or value['output'] != value['home'] + '/' + MAINTENANCE_CASE
+            or value['priorStoppedSha256'] != STOPPED43_SHA):
+        raise ValueError('This is not the stopped original guest and distinct maintenance case')
+    release = closed(value['release'], ('version', 'source', 'manifestSha256',
+                                        'publicGateSha256', 'adoptionReceiptSha256'), 'installed44 release')
+    if (release['version'] != '0.141.44' or release['source'] != MAINTENANCE_SOURCE
+            or any(not re.fullmatch('[a-f0-9]{64}', str(release[key]))
+                   for key in ('manifestSha256', 'publicGateSha256', 'adoptionReceiptSha256'))
+            or not re.fullmatch('[a-f0-9]{64}', str(value['settingsSha256']))):
+        raise ValueError('Bind actual public44 and completed installed44 adoption before this case')
+    continuation_port(value['provider'])  # Reuse only the original synthetic listener, never its input.
+    hashes = closed(value['fixtureHashes'], FIXTURES, 'fixture sources')
+    if any(not re.fullmatch('[a-f0-9]{64}', str(item)) for item in hashes.values()):
+        raise ValueError('Every fixture companion needs its exact tested source')
+    return value
+
+
+def maintenance_admitted(value, resource):
+    """Fresh identity proof; no boot, service command, HTTP or output before it."""
+    import re
+    value = maintenance_request(value)
+    closed(resource, ('schemaVersion', 'guestUuid', 'taskId', 'uid', 'home',
+                      'managerNamespace', 'initNamespace', 'managerPid', 'managerBirth'), 'resource proof')
+    if (sys.platform != 'linux' or os.getuid() != 20073 or str(Path.home()) != value['home']
+            or type(resource['schemaVersion']) is not int or resource['schemaVersion'] != 1
+            or resource['guestUuid'] != GUEST or resource['taskId'] != TASK
+            or resource['uid'] != 20073 or resource['home'] != value['home']
+            or type(resource['managerPid']) is not int or resource['managerPid'] <= 1
+            or not re.fullmatch('[1-9][0-9]*', str(resource['managerBirth']))
+            or not re.fullmatch(r'net:\[[1-9][0-9]*\]', str(resource['managerNamespace']))
+            or resource['managerNamespace'] != resource['initNamespace']
+            or os.readlink('/proc/self/ns/net') != resource['managerNamespace']
+            or process_birth(resource['managerPid']) != resource['managerBirth']
+            or Path(f"/proc/{resource['managerPid']}").stat().st_uid != 20073):
+        raise ValueError('The fresh owned guest/user-manager identity is not confirmed')
+    for key in ('root', 'output'):
+        path = Path(value[key])
+        if path.resolve() != path or path.parent.stat().st_uid != 20073:
+            raise ValueError('The maintenance path changed or belongs to another account')
+    for name, expected in value['fixtureHashes'].items():
+        if hashlib.sha256(proof_api().read(Path(__file__).with_name(name))).hexdigest() != expected:
+            raise ValueError('A maintained fixture companion changed')
+    from amplifier_web import consumer_installation as owner, deployment_service as service
+    import amplifier_web
+    root = Path(value['root'])
+    installed = owner.installed_target(root / 'app')
+    runtime = owner.baseline_runtime(root / 'app')
+    locations = owner.paths(root, installed['record'])
+    if (str(locations['home']) != str(root / 'app') or locations['shared'] != root / 'shared'
+            or Path(sys.executable).resolve() != runtime.python.resolve()
+            or not Path(amplifier_web.__file__).resolve().is_relative_to(root / 'bootstrap')
+            or (runtime.manifest['version'], runtime.manifest['source']) != ('0.141.44', MAINTENANCE_SOURCE)
+            or runtime.sha256 != value['release']['manifestSha256']
+            or hashlib.sha256(proof_api().read(root / 'shared/settings.yaml')).hexdigest() != value['settingsSha256']):
+        raise ValueError('Use the actual stable installed44 interpreter, payload and retained settings')
+    registration = service.registration(root / 'app')
+    if not service.registration_targets(registration[1], home=root / 'app', launcher=root / 'bin/amplifier-unified',
+            workspace=locations['workspace'], ownership=locations['ownership']):
+        raise ValueError('The original owned service registration changed')
+    if process_birth(resource['managerPid']) != resource['managerBirth']:
+        raise ValueError('The admitted user manager changed while checking the installation')
+    return value
+
+
+def maintenance_result(value, *, no_effect=False):
+    if (not isinstance(value, dict) or (no_effect and
+            (value.get('phase'), value.get('preferenceEffect')) != ('error', 'none'))
+            or not no_effect and (value.get('phase') != 'ready' or value.get('error') is not None)):
+        raise ValueError('The original maintenance outcome is failed or unknown')
+    return value
+
+
+def maintenance_detail(value):
+    if (value.get('type') != 'object' or value.get('nextOffset') is not None
+            or not isinstance(value.get('items'), list) or value.get('total') != len(value['items'])
+            or len(value['items']) not in (2, 3)):
+        raise ValueError('The original result detail is incomplete')
+    result = {row['key']: row['value'] for row in value['items']}
+    if len(result) != len(value['items']):
+        raise ValueError('The original result detail contains repeated fields')
+    return result
+
+
+def repair_offer(frame):
+    import re
+    closed(frame, ('schemaVersion', 'event', 'token', 'action', 'channel', 'version',
+                  'installedVersion', 'canConfirm', 'requiresPrivateFolder', 'message'), 'Repair plan frame')
+    if (type(frame['schemaVersion']) is not int or frame['schemaVersion'] != 1 or frame['event'] != 'plan'
+            or not re.fullmatch('[a-f0-9]{32}', str(frame['token']))
+            or frame['action'] != 'repair' or frame['channel'] != 'recommended'
+            or frame['version'] != '0.141.44' or frame['installedVersion'] != '0.141.44'
+            or frame['canConfirm'] is not True or frame['requiresPrivateFolder'] is not False):
+        raise ValueError('The real Repair offer changed; do not confirm or substitute a release')
+    return frame['token']
+
+
+def repair_outcome(mode, code, frame, saved):
+    closed(frame, ('schemaVersion', 'event', 'result'), 'Repair result frame')
+    if frame['schemaVersion'] != 1 or frame['event'] != 'result' or frame['result'] != saved:
+        raise ValueError('Repair result frame and its private original disagree')
+    if mode == 'cancel':
+        valid = code == 2 and saved.get('ok') is True and saved.get('status') == 'cancelled'
+    elif mode == 'stale':
+        valid = (code == 1 and saved.get('ok') is False and saved.get('status') == 'failed'
+                 and saved.get('failurePhase') == 'confirm')
+    elif mode == 'confirm':
+        valid = (code == 0 and saved.get('ok') is True and saved.get('status') == 'installed'
+                 and saved.get('canStart') is True and saved.get('channel') == 'recommended'
+                 and (saved.get('release') or {}).get('version') == '0.141.44'
+                 and (saved.get('release') or {}).get('revision') == MAINTENANCE_SOURCE)
+    else:
+        valid = False
+    if not valid:
+        raise ValueError('The original Repair did not reach its selected terminal outcome')
+    return saved
+
+
+class InstalledMaintenance(InstalledJourney):
+    """One scoped Reset and intact same-version external Repair, never replay."""
+    def __init__(self, value, resource):
+        self.value = maintenance_admitted(value, resource)
+        self.root, self.output = Path(value['root']), Path(value['output'])
+        self.client = maintenance_id('client')
+        self.host = proof_api().Host(self.root / 'app')
+        self.health(value['release'])
+        self.require_idle()
+        if self.output.exists():
+            raise ValueError('The original maintenance already exists; observe without replay')
+        self.output.mkdir(mode=0o700)
+        self.path = self.output / 'maintenance.json'
+        self.record = {'schemaVersion': 1, 'case': MAINTENANCE_CASE, 'requestDigest': proof_api().digest(value),
+                       'status': 'started', 'actions': {}, 'effects': {}, 'cleanup': 'not attempted'}
+        self.save()
+
+    def action_id(self, step):
+        return maintenance_id(step)
+
+    def api(self, method, path, payload=None):
+        return self.host.http(method, path + ('&' if '?' in path else '?') + 'clientId=' + self.client, payload)
+
+    def action(self, step, action, args):
+        identity = self.action_id(step)
+        if self.host.command(identity)[0] or step in self.record['actions']:
+            raise RuntimeError('An original maintenance action already exists; never replay')
+        self.record['actions'][step] = {'id': identity, 'action': action, 'status': 'issued'}
+        self.save()
+        receipt = proof_api().accepted(self.api('POST', '/api/actions', {'id': identity, 'action': action, 'args': args}))
+        self.record['actions'][step].update(status='accepted', receipt=receipt)
+        self.save()
+        return receipt
+
+    def state(self):
+        return self.api('GET', '/api/state')
+
+    def require_idle(self):
+        updates = self.saved_record('global', 'updates') or {}
+        if (not no_pending(updates) or updates.get('phase') in {'checking', 'staging', 'installing', 'awaiting_restart'}
+                or (self.saved_record('global', 'management') or {}).get('phase') in {'working', 'queued'}):
+            raise ValueError('Existing maintenance is not terminal; no new effect is permitted')
+        for sid in ORIGINAL_CHATS:
+            row = self.host.session(sid)
+            work_preservation(row)
+            if row.get('status') == 'running':
+                raise ValueError('Original work is still active')
+
+    def terminal(self, step, *, no_effect=False):
+        identity = self.record['actions'][step]['id']
+        deadline = time.monotonic() + 180
+        while True:
+            result = (self.saved_record('global', 'managementResults') or {}).get(identity)
+            if result and result.get('phase') in {'ready', 'error'}:
+                maintenance_result(result, no_effect=no_effect)
+                self.record['actions'][step]['terminal'] = result
+                self.save()
+                return result
+            if time.monotonic() >= deadline:
+                raise TimeoutError('The original maintenance result remains unknown; no replay')
+            time.sleep(.5)
+
+    def attach(self, step, *, resume=None):
+        result = self.effect(step, lambda: self.host.http('POST', '/api/clients/attach', {
+            'clientId': self.client, 'kind': 'web', 'protocolVersion': 1, 'includeState': False,
+            **({'resumeClientId': resume} if resume else {})}))
+        if result.get('clientId') != self.client or not result.get('hostInstanceId') or not result.get('historyScope'):
+            raise ValueError('The authenticated client scope was not confirmed')
+        return result
+
+    def preferences(self, step):
+        result = self.action(step, 'appearance.preferences.read', {})['result']
+        settings = self.saved_record('global', 'settings')
+        from amplifier_web.notifications import Notifications
+        return {'appearance': result['shared'], 'suggestedMessages': settings['suggestedMessages'],
+                'suggestedMessagesRevision': settings['suggestedMessagesRevision'],
+                'notifications': Notifications(self.host.home).read()}
+
+    def retention(self):
+        path = self.host.home / 'reset-recovery/state.json'
+        return json.loads(proof_api().read(path, secret=True)) if path.exists() else None
+
+    def protected_maintenance(self):
+        from contextlib import closing
+        from amplifier_web import deployment_service
+        state = self.saved_record('global', 'settings').copy()
+        for key in ('suggestedMessages', 'suggestedMessagesRevision'):
+            state.pop(key, None)
+        files = {}
+        for number, path in enumerate((self.host.home / 'config').rglob('*')):
+            if number >= 256:
+                raise ValueError('The disposable configuration exceeds its bounded proof')
+            if path.is_symlink():
+                raise ValueError('An independent private configuration became a link')
+            if path.is_file() and path != self.host.home / 'config/notifications.json':
+                files[str(path.relative_to(self.host.home))] = proof_api().digest(proof_api().read(path))
+        from amplifier_web.notifications import Notifications, PRESENTATION_DEFAULTS
+        notification = Notifications(self.host.home).read()
+        notification = {key: item for key, item in notification.items() if key not in PRESENTATION_DEFAULTS}
+        with closing(self.host.database()) as db:
+            client_rows = db.execute('SELECT id,value FROM client_views LIMIT 101').fetchall()
+            shell_rows = db.execute("SELECT kind,id,value FROM shell_records WHERE kind NOT IN ('change','command') LIMIT 1001").fetchall()
+            if len(client_rows) > 100 or len(shell_rows) > 1000:
+                raise ValueError('The disposable profile evidence exceeds its bounded proof')
+            clients = {key: proof_api().digest(json.loads(raw)) for key, raw in client_rows
+                       if key not in {maintenance_id('client'), maintenance_id('resumed-client')}}
+            shell = {kind + ':' + identity: proof_api().digest(json.loads(raw)) for kind, identity, raw in shell_rows
+                if (kind, identity) != ('preferences', 'shared-reference-v2')
+                and identity not in {maintenance_id('client'), maintenance_id('resumed-client')}}
+            own = db.execute('SELECT value FROM client_views WHERE id=?', (self.client,)).fetchone()
+            own = json.loads(own[0]) if own else {}
+        chats = {sid: proof_api().digest(work_preservation(self.host.session(sid)))
+                 for sid in (*ORIGINAL_CHATS, maintenance_id('held-chat')) if self.host.session(sid)}
+        registration, contents = deployment_service.registration(self.host.home)
+        return {'chats': chats, 'settings': proof_api().digest(state), 'config': files,
+                'serviceRegistration': {'path': str(registration), 'sha256': proof_api().digest(contents)},
+                'connections': proof_api().digest(proof_api().read(self.root / 'shared/settings.yaml')),
+                'notificationDelivery': proof_api().digest(notification), 'otherClients': clients, 'otherAppearance': shell,
+                'ownedDraft': (own.get('drafts') or {}).get(maintenance_id('held-chat')),
+                'selectedSessionId': own.get('selectedSessionId')}
+
+    def preview(self, step):
+        self.action(step, 'maintenance.reset', {'parts': ['preferences']})
+        self.terminal(step)
+        result = (self.saved_record('global', 'maintenance') or {}).get('resetPreview') or {}
+        if (result.get('parts') != ['preferences'] or result.get('changes') !=
+                ['Global appearance', 'Suggested messages', 'Notification presentation']
+                or len(result.get('confirmationToken', '')) != 32):
+            raise ValueError('The actual preference preview differs from its explicit scope')
+        return result['confirmationToken']
+
+    def apply_preferences(self, step, token, *, no_effect=False):
+        self.action(step, 'maintenance.reset', {'parts': ['preferences'], 'apply': True,
+                    'confirmation': 'RESET', 'confirmationToken': token})
+        # The live terminal publication is deliberately not read. Completion
+        # is confirmed from the exact durable command before normal restart.
+        return self.terminal(step, no_effect=no_effect)
+
+    def seed(self):
+        sid = maintenance_id('held-chat')
+        if self.host.session(sid):
+            raise ValueError('The new diagnostic chat already exists; never repeat its seed')
+        result = self.action('held-chat', 'session.create', {'id': sid,
+            'title': 'Owned preference maintenance', 'bundle': 'work', 'location': {'kind': 'managed'},
+            'select': False, 'selection': {'instance': CASE, 'model': 'gpt-4.1-mini'}})
+        if result.get('sessionId') != sid:
+            raise ValueError('The new chat did not retain its requested identity')
+        self.action('held-naming', 'session.naming', {'id': sid, 'automatic': False})
+        self.action('held-stop', 'conversation.stop', {'sessionId': sid})
+        self.action('held-input', 'conversation.send', {'sessionId': sid, 'deliveryMode': 'after_turn',
+            'text': 'Keep this new maintenance input held.',
+            'expectedInterruptionRevision': self.host.session(sid)['interruptionRevision']})
+        self.action('held-draft', 'view.update', {'sessionId': sid,
+            'patch': {'draft': 'Keep this private maintenance draft unsent.'}})
+        row = self.host.session(sid)
+        work_preservation(row)
+        queue = row.get('queuedMessages') or {}
+        if queue.get('status') != 'held' or len(queue.get('items') or []) != 1:
+            raise ValueError('The new diagnostic input is not held')
+        before = self.preferences('read-before-seed')
+        if before['notifications'].get('enabled') is not False:
+            raise ValueError('Notification delivery must already be disabled in this owned trial')
+        self.action('appearance-seed', 'appearance.preferences.update', {'scope': 'shared',
+            'expectedRevision': before['appearance']['revision'],
+            'patch': {'scheme': 'dark', 'density': 'compact', 'accent': '#123456'}})
+        self.action('suggestions-seed', 'settings.update', {'patch': {'suggestedMessages': True},
+            'expectedSuggestedMessagesRevision': before['suggestedMessagesRevision']})
+        # Presentation only. Never seed, remove or copy a delivery credential.
+        self.action('notifications-seed', 'notifications.save', {'patch': {
+            'desktop': False, 'preview': True, 'completionBadge': True, 'needsInput': True}})
+        self.terminal('notifications-seed')
+        return sid
+
+    def require_preserved(self, before, label):
+        current = self.protected_maintenance()
+        if current != before:
+            changed = sorted(key for key in before if before[key] != current.get(key))
+            self.record['preservationFailure'] = {'phase': label, 'changedOwners': changed}
+            self.save()
+            raise ValueError('Independent state changed during ' + label + ': ' + ', '.join(changed))
+        self.record.setdefault('preservation', []).append({'phase': label, 'sha256': proof_api().digest(current)})
+        self.save()
+
+    def defaults(self, step, before):
+        from amplifier_web.appearance_preferences import DEFAULTS
+        from amplifier_web.notifications import PRESENTATION_DEFAULTS
+        after = self.preferences(step)
+        expected = {**DEFAULTS, 'executionVisibility': {'step': True, 'turn': True, 'conversation': True}}
+        if (after['appearance']['values'] != expected or after['suggestedMessages'] is not False
+                or after['suggestedMessagesRevision'] != before['suggestedMessagesRevision'] + 1
+                or any(after['notifications'].get(key) != value for key, value in PRESENTATION_DEFAULTS.items())):
+            raise ValueError('The three named preference owners did not reach their actual defaults')
+        return after
+
+    def committed_reset(self, before):
+        deadline = time.monotonic() + 90
+        while True:
+            state = self.retention()
+            added = set((state or {}).get('operations', {})) - set((before or {}).get('operations', {}))
+            if len(added) > 1:
+                raise ValueError('More than one Reset recovery operation was created')
+            if added:
+                identity = next(iter(added))
+                row = state['operations'][identity]
+                if row.get('state') == 'successful' and row.get('preferenceEffect') == 'committed':
+                    if row.get('coverage') != 'preferences':
+                        raise ValueError('The recovery record covers a different operation')
+                    return identity, state
+                if row.get('state') == 'unresolved':
+                    raise ValueError('The original Reset retains an unresolved recovery record')
+            if time.monotonic() >= deadline:
+                raise TimeoutError('The original Reset recovery record has not settled')
+            time.sleep(.25)
+
+    def archive(self, identity):
+        import io
+        import tarfile
+        from amplifier_web.notifications import PRESENTATION_DEFAULTS
+        raw = proof_api().read(self.host.home / 'backups' / identity / 'private-state.tar.gz', secret=True)
+        with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as archive:
+            members = archive.getmembers()
+            if len(members) != 1 or members[0].name != 'preferences.json' or not members[0].isfile() or members[0].size > 2*1024*1024:
+                raise ValueError('The Reset archive contains unrelated private state')
+            value = json.loads(archive.extractfile(members[0]).read())
+        closed(value, ('version', 'scope', 'operationId', 'before'), 'preference preimage')
+        closed(value['before'], ('home', 'appearance', 'suggestions', 'notifications'), 'preference participants')
+        notification = closed(value['before']['notifications'], ('present', 'parent', 'identity', 'sha256', 'presentation'),
+                              'notification presentation preimage')
+        if (value['version'] != 1 or value['scope'] != 'preferences' or value['operationId'] != identity
+                or set(notification['presentation']) != set(PRESENTATION_DEFAULTS)):
+            raise ValueError('The Reset archive is not bound to the three scoped owners')
+        return {'sha256': proof_api().digest(raw), 'members': ['preferences.json'],
+                'operationId': identity, 'notificationDeliveryCopied': False}
+
+    def result_after_restart(self, step):
+        identity = self.record['actions'][step]['id']
+        detail = self.api('GET', '/api/state/detail?path=/managementResults/' + identity + '&limit=3')
+        result = maintenance_detail(detail)
+        if result != self.record['actions'][step]['terminal']:
+            raise ValueError('The original durable outcome changed across restart')
+        return result
+
+    def start(self, step):
+        def start_once():
+            native([self.root / 'bin/amplifier-unified', 'service', 'start', '--json'], timeout=180)
+            self.host = proof_api().Host(self.root / 'app')
+            return self.health(self.value['release'])
+        return self.effect(step, start_once)
+
+    def repair(self, step, mode, *, stale_token=None, preserved):
+        """Drive only the actual installer's closed pipe; never force/kill/retry."""
+        import selectors
+        result_path = self.output / (step + '-result.json')
+        if step in self.record['effects'] or result_path.exists():
+            raise ValueError('The original external Repair already exists')
+        self.record['effects'][step] = {'status': 'issued', 'resultFile': str(result_path)}
+        self.save()
+        command = [sys.executable, '-B', '-I', '-m', 'amplifier_web.consumer_online', '--repair',
+            '--adopt-existing', '--existing-home', str(self.host.home), '--confirm-pipe', '--no-open',
+            '--no-start', '--result-file', str(result_path)]
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        original = self.record['effects'][step]
+        original.update(pid=process.pid, birth=process_birth(process.pid))
+        self.save()
+        buffers, frames, stderr = {process.stdout: b''}, [], bytearray()
+        deadline = time.monotonic() + 600
+        rejected = None
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            selector.register(process.stderr, selectors.EVENT_READ)
+            while selector.get_map() or process.poll() is None:
+                if time.monotonic() >= deadline:
+                    original.update(status='unknown', processMayStillRun=process.poll() is None)
+                    self.save()
+                    raise TimeoutError('Original Repair exceeded its bound; observe its saved result, never repeat')
+                for key, _ in selector.select(.2):
+                    chunk = os.read(key.fileobj.fileno(), 8192)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    if key.fileobj is process.stderr:
+                        stderr.extend(chunk)
+                        if len(stderr) > 32768:
+                            raise ValueError('Repair diagnostics exceeded the fixed bound')
+                        continue
+                    buffers[process.stdout] += chunk
+                    if len(buffers[process.stdout]) > 128*1024:
+                        raise ValueError('Repair frame exceeded the fixed bound')
+                    while b'\n' in buffers[process.stdout]:
+                        line, buffers[process.stdout] = buffers[process.stdout].split(b'\n', 1)
+                        frame = json.loads(line)
+                        frames.append(frame)
+                        if len(frames) == 1:
+                            try:
+                                token = repair_offer(frame)
+                                self.require_preserved(preserved, step + '-before-decision')
+                                self.require_idle()
+                            except (ValueError, RuntimeError) as error:
+                                # EOF is the supported pre-effect Cancel. Keep
+                                # the actual resulting original before refusal.
+                                rejected = error
+                                process.stdin.close()
+                                continue
+                            original['plan'] = frame
+                            decision = {'schemaVersion': 1, 'token': stale_token if mode == 'stale' else token,
+                                        'decision': 'cancel' if mode == 'cancel' else 'confirm'}
+                            original['decisionIssued'] = decision
+                            self.save()
+                            process.stdin.write((json.dumps(decision) + '\n').encode())
+                            process.stdin.flush()
+                            process.stdin.close()
+                        elif len(frames) != 2 or frame.get('event') != 'result':
+                            raise ValueError('Unexpected additional Repair frame')
+        code = process.wait(timeout=1)
+        process.stdout.close(); process.stderr.close()
+        if not process.stdin.closed:
+            process.stdin.close()
+        original.update(exitCode=code, terminal=True, stderrBytes=len(stderr), stderrSha256=proof_api().digest(bytes(stderr)))
+        self.save()
+        if rejected:
+            original.update(status='refused-offer', result=frames[-1] if frames else None)
+            self.save()
+            raise rejected
+        if len(frames) != 2 or buffers[process.stdout]:
+            raise ValueError('Original Repair did not return its closed terminal frames')
+        saved = json.loads(proof_api().read(result_path, secret=True))
+        outcome = repair_outcome(mode, code, frames[1], saved)
+        original.update(status='completed', result=outcome)
+        self.save()
+        return original['plan']['token'], outcome
+
+    def run(self):
+        from amplifier_web import consumer_installation, consumer_setup_operations
+        with NoInference(port=continuation_port(self.value['provider'])) as provider:
+            first_client = self.attach('attach-client')
+            before_health = self.health(self.value['release'])
+            originals = {sid: proof_api().digest(work_preservation(self.host.session(sid))) for sid in ORIGINAL_CHATS}
+            sid = self.seed()
+            provider.require_no_inference()
+            protected = self.protected_maintenance()
+            if (any(protected['chats'][key] != value for key, value in originals.items())
+                    or protected['ownedDraft'] != 'Keep this private maintenance draft unsent.'):
+                raise ValueError('Seeding changed an original chat or did not save the private draft')
+            self.record.update(protected=protected, beforeHealth=before_health, clientScope=first_client)
+            self.save()
+            journal_before = self.retention()
+            seeded = self.preferences('read-seeded')
+            self.preview('preview-abandoned')
+            self.require_preserved(protected, 'abandoned-preview')
+            if self.retention() != journal_before or self.preferences('read-abandoned') != seeded:
+                raise ValueError('A preview changed preferences or created a recovery operation')
+            token = self.preview('preview-stale')
+            self.action('change-after-preview', 'appearance.preferences.update', {'scope': 'shared',
+                'expectedRevision': seeded['appearance']['revision'], 'patch': {'scheme': 'light'}})
+            intentional = self.preferences('read-intentional-change')
+            self.apply_preferences('stale-apply', token, no_effect=True)
+            if self.retention() != journal_before or self.preferences('read-refused') != intentional:
+                raise ValueError('The explicitly refused Reset changed preferences or recovery state')
+            self.require_preserved(protected, 'stale-no-effect')
+            token = self.preview('preview-fresh')
+            self.apply_preferences('apply-once', token)
+            identity, journal_after = self.committed_reset(journal_before)
+            if (self.saved_record('global', 'maintenance') or {}).get('operationId') != identity:
+                raise ValueError('The durable Reset result and recovery operation differ')
+            self.record.update(resetOperation=identity, recoveryArchive=self.archive(identity))
+            self.defaults('read-defaults', intentional)
+            self.require_preserved(protected, 'reset-completed')
+            provider.require_no_inference()
+            self.effect('normal-stop-after-reset', lambda: stopped(self.root))
+            restarted = self.start('normal-start-after-reset')
+            if restarted.get('instanceId') == before_health.get('instanceId'):
+                raise ValueError('Normal restart did not produce an authenticated successor')
+            previous = self.client
+            self.client = maintenance_id('resumed-client')
+            resumed = self.attach('attach-resumed-client', resume=previous)
+            if resumed['historyScope'] != first_client['historyScope']:
+                raise ValueError('Restart changed the authenticated history scope')
+            self.result_after_restart('apply-once')
+            self.result_after_restart('stale-apply')
+            if self.retention() != journal_after:
+                raise ValueError('Observing an original result changed the recovery ledger')
+            self.defaults('read-restarted-defaults', intentional)
+            self.require_preserved(protected, 'normal-restart-result')
+            self.action('repair-info', 'maintenance.repairInfo', {})
+            self.terminal('repair-info')
+            info = (self.saved_record('global', 'maintenance') or {}).get('repairInfo') or {}
+            if (info.get('status') != 'available' or info.get('platform') != 'linux'
+                    or info.get('channel') != 'recommended'
+                    or (info.get('installation') or {}).get('root') != str(self.root)
+                    or (info.get('installation') or {}).get('home') != str(self.host.home)):
+                raise ValueError('The serving app did not assess this exact external Repair target')
+            binding = consumer_installation.record(self.host.home)
+            old_operation = consumer_setup_operations.read(self.root / consumer_setup_operations.RECORD)
+            service = service_state()
+            cancelled, _ = self.repair('repair-cancel', 'cancel', preserved=protected)
+            if consumer_installation.record(self.host.home) != binding or service_state() != service:
+                raise ValueError('Cancelled Repair changed software or its service')
+            self.repair('repair-stale-decision', 'stale', stale_token=cancelled, preserved=protected)
+            if consumer_installation.record(self.host.home) != binding or service_state() != service:
+                raise ValueError('Stale Repair confirmation changed software or its service')
+            _, repaired = self.repair('repair-once', 'confirm', preserved=protected)
+            if service_state().get('MainPID') != '0' or service_state().get('ActiveState') != 'inactive':
+                raise ValueError('No-start Repair did not preserve the stopped outcome')
+            runtime = consumer_installation.baseline_runtime(self.host.home)
+            if runtime.sha256 != self.value['release']['manifestSha256']:
+                raise ValueError('Repair did not validate the exact public44 payload')
+            operation = repaired.get('operation') or {}
+            saved = consumer_setup_operations.read(self.root / consumer_setup_operations.RECORD)
+            if (operation.get('root') != str(self.root) or not operation.get('id')
+                    or operation['id'] == old_operation['id'] or saved['id'] != operation['id']
+                    or saved.get('phase') != 'installed' or saved.get('revision') != MAINTENANCE_SOURCE):
+                raise ValueError('Repair did not retain a new exact completed no-start operation')
+            self.record['repairOperation'] = operation
+            self.start('normal-start-after-repair')
+            self.attach('reattach-after-repair')
+            self.result_after_restart('apply-once')
+            if self.retention() != journal_after:
+                raise ValueError('Repair changed the retained Reset recovery record')
+            self.defaults('read-repaired-defaults', intentional)
+            self.require_preserved(protected, 'external-repair')
+            provider.require_no_inference()
+            # Only this case's draft/chat are cleaned through their owners.
+            self.action('clear-owned-draft', 'view.update', {'sessionId': sid, 'patch': {'draft': ''}})
+            self.action('archive-owned-chat', 'session.archive', {'id': sid})
+            if not self.host.archived(sid) or self.protected_maintenance()['ownedDraft'] not in (None, ''):
+                raise ValueError('The owned draft/chat cleanup is not confirmed')
+            work_preservation(self.host.session(sid))
+            held = self.host.session(sid).get('queuedMessages') or {}
+            if held.get('status') != 'held' or len(held.get('items') or []) != 1:
+                raise ValueError('Archiving drained the new held input')
+            for original, expected in originals.items():
+                if proof_api().digest(work_preservation(self.host.session(original))) != expected:
+                    raise ValueError('Cleanup changed an original chat')
+            provider.require_no_inference()
+            self.record['providerRequests'] = provider.requests
+            self.effect('normal-stop-after-maintenance', lambda: stopped(self.root))
+        self.record.update(status='complete', cleanup='new draft cleared; new chat archived; listener closed; service stopped',
+            limits=['Linux ARM installed API/systemd only; no graphical, Mac or Windows qualification.',
+                    'Normal restart and missed terminal publication, not crash/unknown-write recovery.',
+                    'Intact same-version external Repair; no damaged-file claim.',
+                    'Original chats, held inputs, synthetic provider and recovery journals retained.',
+                    'No model inference, real API key, new trust or device grant.'])
+        self.save()
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == '--installed-maintenance':
+        parser = argparse.ArgumentParser(description='One genuine installed44 preference Reset and external Repair')
+        parser.add_argument('--installed-maintenance', type=Path, required=True)
+        parser.add_argument('--resource', type=Path, required=True)
+        args = parser.parse_args()
+        value = json.loads(proof_api().read(args.installed_maintenance, secret=True))
+        resource = json.loads(proof_api().read(args.resource, secret=True))
+        proof = InstalledMaintenance(value, resource)
+        try:
+            proof.run()
+        except BaseException as error:
+            proof.record.update(status='failed-or-unknown', errorType=type(error).__name__, error=str(error),
+                                cleanup='no effect replay, stop or repair after uncertain outcome; owner inspection required')
+            proof.save()
+            raise
+        return
     if len(sys.argv) > 1 and sys.argv[1] == '--owned-work':
         if len(sys.argv) != 3:
             raise ValueError('One exact owned-work request is required')

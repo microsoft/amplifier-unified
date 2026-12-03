@@ -776,6 +776,157 @@ async def start(operation):
     return _result(saved)
 
 
+def read_computer_request(path):
+    """Read only the native caller's one private, bounded request file."""
+    from .consumer_bundles import _object
+    try:
+        if not isinstance(path, str) or not Path(path).is_absolute():
+            raise ValueError
+        path = installation._root(path)
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            directory = os.fstat(parent)
+            if directory.st_uid != os.getuid() or stat.S_IMODE(directory.st_mode) != 0o700:
+                raise ValueError
+            descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+            with os.fdopen(descriptor, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                        or before.st_nlink != 1 or stat.S_IMODE(before.st_mode) != 0o600
+                        or before.st_size > 16384):
+                    raise ValueError
+                raw = stream.read(16385)
+                after = os.fstat(stream.fileno())
+                named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                named_parent = path.parent.lstat()
+                installation._root(path)
+                fields = ("st_dev", "st_ino", "st_uid", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+                if (len(raw) != before.st_size or any(getattr(info, key) != getattr(before, key)
+                        for info in (after, named) for key in fields)
+                        or not stat.S_ISDIR(named_parent.st_mode)
+                        or (named_parent.st_dev, named_parent.st_ino, named_parent.st_uid, named_parent.st_mode)
+                        != (directory.st_dev, directory.st_ino, directory.st_uid, directory.st_mode)):
+                    raise ValueError
+            return json.loads(raw, object_pairs_hook=_object)
+        finally:
+            os.close(parent)
+    except (OSError, ValueError, TypeError):
+        raise ValueError("The private local computer request could not be verified.") from None
+
+
+def _computer_request(root, value):
+    from .deployment import validate_origin
+    if (sys.platform != "darwin" or not isinstance(value, dict)
+            or set(value) != {"schemaVersion", "action", "operation", "home", "origin", "requestId", "mode"}
+            or type(value["schemaVersion"]) is not int or value["schemaVersion"] != 1
+            or value["action"] != "local-computer" or not isinstance(value["mode"], str)
+            or value["mode"] not in {"connect", "observe"}
+            or not isinstance(value["requestId"], str)
+            or not re.fullmatch("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", value["requestId"])
+            or not isinstance(value["operation"], dict) or set(value["operation"]) != {"id", "root"}
+            or not isinstance(value["operation"]["id"], str)
+            or not re.fullmatch("[a-f0-9]{32}", value["operation"]["id"])
+            or value["operation"]["root"] != str(root)
+            or not isinstance(value["home"], str) or not Path(value["home"]).is_absolute()
+            or str(installation._root(value["home"])) != value["home"]
+            or not isinstance(value["origin"], str) or len(value["origin"]) > 2048
+            or not value["origin"].startswith("https://")):
+        raise ValueError("Choose this installation's saved local computer request.")
+    try:
+        if validate_origin(value["origin"]) != value["origin"]:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise ValueError("Choose this installation's saved local computer request.") from None
+
+
+def _computer_selection(root, value, *, admitted=False):
+    from . import deployment, deployment_service as services, installation_health
+    from .consumer_network import existing_network
+    home = installation.installation_home(root)
+    # Prove the executing installed owner once. Subsequent checks keep the
+    # exact record/selection witnesses without rescanning the sealed payload
+    # after every awaited request. They never admit a different installation.
+    current = installation.record(home) if admitted else installation.installed_target(home)["record"]
+    saved = read(root / RECORD)
+    if (not isinstance(saved, dict) or saved.get("schemaVersion") != 1
+            or not re.fullmatch("[a-f0-9]{32}", str(saved.get("id")))
+            or saved.get("phase") not in {"ready", "installed"}
+            or saved.get("kind") not in {"fresh", "script", "consumer"}
+            or any(saved.get(key) != current.get(key) for key in ("root", "home", "launcher", "version", "revision"))
+            or str(home) != value["home"] or current.get("root") != str(root)
+            or (value["mode"] == "connect" and (saved["id"] != value["operation"]["id"]
+                or saved["kind"] != "fresh" or saved.get("repair") or saved.get("settlement")))):
+        raise ValueError("The completed installation no longer matches this setup request.")
+    network = existing_network(home)
+    if (not network["origin"].startswith("https://") or network["origin"] != value["origin"]
+            or not isinstance(saved.get("network"), dict) or not isinstance(current.get("network"), dict)
+            or any(saved["network"].get(key) != network.get(key)
+                   or current["network"].get(key) != network.get(key)
+                   for key in ("origin", "caFingerprint", "caCertificate"))):
+        raise ValueError("The installed local connection changed.")
+    locations = installation.paths(root, current)
+    registration = services.registration(home)
+    if not services.registration_targets(registration[1], home=home, launcher=current["launcher"],
+            workspace=locations["workspace"], ownership=locations["ownership"]):
+        raise ValueError("The service belongs to another installation.")
+    expected = installation_health.started_identity(home,
+        {key: current[key] for key in ("version", "revision")})
+    if value["mode"] == "connect" and expected != {key: saved[key] for key in ("version", "revision")}:
+        raise ValueError("The application changed after fresh setup.")
+    return {"installed": current, "operation": saved, "network": network,
+            "registration": registration, "expected": expected,
+            "config": deployment.load_server_config(home, create=False),
+            "directories": {key: installation._directory_identity(path)
+                            for key, path in {"root": root, **locations}.items()}}
+
+
+async def local_computer(root, value):
+    """Continue one explicit native choice through the verified installed owner.
+
+    Setup and authentication are not repeated. The host's original command
+    receipt is the effect authority; an absent reply never authorizes Connect.
+    """
+    from . import installation_health
+    import yaml
+    root = installation._root(root)
+    _computer_request(root, value)
+    import fcntl
+    result = {"schemaVersion": 1, "action": "local-computer", "requestId": value["requestId"],
+              "installation": {"root": str(root), "home": value["home"], "origin": value["origin"]},
+              "status": "unavailable", "ready": False,
+              "message": "Open Amplifier on this Mac and check its local computer setup."}
+    try:
+        installation._directory_identity(root)
+        lock_path = root / ".consumer-setup-operation.lock"
+        before = lock_path.lstat()
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                or before.st_nlink != 1 or stat.S_IMODE(before.st_mode) != 0o600 or before.st_size):
+            raise ValueError("The setup lock is not this installation's private lock.")
+        # Acquire the existing setup lock without FileLock's create/truncate.
+        # A raced pathname must not create or truncate an unrelated file.
+        descriptor = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = os.fstat(descriptor)
+            fields = ("st_dev", "st_ino", "st_uid", "st_mode", "st_nlink", "st_size")
+            if any(getattr(held, key) != getattr(before, key) for key in fields):
+                raise ValueError("The setup lock changed.")
+            selected = _computer_selection(root, value)
+            def revalidate():
+                named = lock_path.lstat()
+                if (any(getattr(named, key) != getattr(held, key) for key in fields)
+                        or _computer_selection(root, value, admitted=True) != selected):
+                    raise ValueError("The installed setup changed while it was being checked.")
+            observed = await installation_health.local_computer(
+                Path(value["home"]), expected=selected["expected"], origin=value["origin"],
+                request_id=value["requestId"], mode=value["mode"], revalidate=revalidate)
+            return {**result, **observed}
+        finally:
+            os.close(descriptor)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, TimeoutError, yaml.YAMLError):
+        return result
+
+
 async def local_browser_trust(value):
     """Admit native trust consent only for the currently ready local identity."""
     from .consumer_network import local_browser_material

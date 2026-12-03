@@ -284,6 +284,7 @@ On December 3, 2026, the retained clocks for 0.141.42 and 0.141.43 began at
 | --- | --- | --- | --- |
 | 0.141.42 ([package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47142191116), [native smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47144239869)) | **42m16s** | **37m16s** | **59m09.8s** |
 | 0.141.43 ([package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47147128750), [native smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47149122896)) | **20m42s** | **15m42s** | **37m46.4s** |
+| 0.141.44 ([package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47162169633), [native smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47163235293)) | **34m07.8s** | **29m07.8s** | **45m17.1s** |
 
 Full delivery ends at the ordinary public reader's confirmation of all 18
 selections, after six native package checks; it does not include live adoption or
@@ -293,6 +294,14 @@ and **11m25s**; required Fast execution took **13m21s across three heads** and
 **5m26.6s** and **5m17.6s** to full delivery. Local builds took only **9.365s** and
 **9.200s**, with compatible runtimes reused. Keep these waits and corrections on
 the total clock rather than presenting build time as release time.
+
+The 0.141.44 clock began at **16:51:37.237538 UTC** and reached package smoke at
+**17:25:45 UTC**, then all 18 ordinary selections at **17:36:54.344702 UTC**.
+Its corrected Fast check took **4m54s**; automatic publication through package
+smoke took **3m40s** from **17:22:05 UTC**. Original documentation/assertion
+failures, their corrections and the installed Wait defect integration remain
+on the same clock. The five-minute target was missed; installed Repair, Reset
+and live adoption remain separate outcomes.
 
 The 0.141.43 local nightly-checker run retained **82 passes and three failures**
 on unchanged inputs: its fake commands were bypassed and real dependency checks

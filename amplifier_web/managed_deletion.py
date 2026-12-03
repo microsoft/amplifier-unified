@@ -506,7 +506,9 @@ def _cleanup_db(db, plan):
         value = json.loads(encoded)
         if (_mentions(value, ids) or identity in assignments or value.get('commandAction') == RECORD
                 and value.get('assignmentId') in assignments):
-            db.execute('UPDATE commands SET receipt=? WHERE id=?', (_json({'accepted': False, 'deleted': True, 'error': 'This conversation was permanently deleted. Its work was not replayed.'}), identity))
+            from .computers import deleted_connection_fence
+            db.execute('UPDATE commands SET receipt=? WHERE id=?', (_json({'accepted': False, 'deleted': True, 'error': 'This conversation was permanently deleted. Its work was not replayed.',
+                **deleted_connection_fence(identity, value)}), identity))
     for table, column in (('output_receipts','value'), ('feedback_requests','receipt'), ('feedback_followups','receipt')):
         if table not in tables:
             continue
