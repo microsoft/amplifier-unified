@@ -61,7 +61,9 @@ try{
  assert.deepEqual(await details.locator('code').allTextContents(),[initial.quietSession,initial.paths.one]);await page.keyboard.press('Escape');
  await chatSearch.fill('');await expect(recent.locator('.a-nav-chat')).toHaveCount(40);
  await recent.getByRole('button',{name:'Show more conversations'}).click();
- await expect.poll(async()=>(await snapshot()).sidebarNavigation.search.index).toBe(1);
+ // The snapshot has no search entry for a moment while the view update is
+ // applied. A throw would end the poll; an absent entry is not yet index 1.
+ await expect.poll(async()=>(await snapshot()).sidebarNavigation.search?.index).toBe(1);
  assert.equal(await recent.locator('.a-nav-chat').count(),40);assert.equal((await info()).state.selectedSessionId,selected);
  await recent.locator('summary').click();await recent.getByRole('group',{name:'Filter work',exact:true}).getByRole('button',{name:/^Needs you/}).click();
  await expect(recent.locator('.a-nav-chat')).toHaveCount(2);
