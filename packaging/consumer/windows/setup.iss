@@ -36,6 +36,74 @@ Source: "MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: ignoreversion
 #endif
 
 [Code]
+var SetupFailed: Boolean;
+
+function TakeField(var Text, Value: String; Separator: String): Boolean;
+var At: Integer;
+begin
+  At := Pos(Separator, Text);
+  Result := At > 0;
+  if Result then begin
+    Value := Copy(Text, 1, At - 1);
+    Delete(Text, 1, At);
+  end;
+end;
+
+function Identifier(Value: String): Boolean;
+var Index: Integer;
+begin
+  Result := False;
+  if Length(Value) = 0 then Exit;
+  for Index := 1 to Length(Value) do
+    if Pos(Value[Index], 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_') = 0 then
+      if (Index = 1) or (Pos(Value[Index], '0123456789') = 0) then Exit;
+  Result := True;
+end;
+
+function CodeLocation(Value: String): Boolean;
+var ModuleName, FunctionName, Part: String; Index: Integer;
+begin
+  Result := Value = '-';
+  if Result then Exit;
+  if Length(Value) > 240 then Exit;
+  if not TakeField(Value, ModuleName, ':') then Exit;
+  if not TakeField(Value, FunctionName, ':') then Exit;
+  if (not Identifier(FunctionName)) or (Length(Value) < 1) or (Length(Value) > 7) then Exit;
+  for Index := 1 to Length(Value) do
+    if Pos(Value[Index], '0123456789') = 0 then Exit;
+  // Only the canonical serializer's code identity, never a file or source line.
+  ModuleName := ModuleName + '.';
+  if not TakeField(ModuleName, Part, '.') then Exit;
+  if (Part <> 'amplifier_web') and (Part <> 'amplifier_foundation') and (Part <> 'amplifier_core') then Exit;
+  while ModuleName <> '' do begin
+    if not TakeField(ModuleName, Part, '.') then Exit;
+    if not Identifier(Part) then Exit;
+  end;
+  Result := True;
+end;
+
+function FailureLine(Line: String): Boolean;
+var Value: String;
+begin
+  Result := False;
+  if Length(Line) > 384 then Exit;
+  if not TakeField(Line, Value, '|') then Exit;
+  if Value <> 'AmplifierSetupFailure' then Exit;
+  if not TakeField(Line, Value, '|') then Exit;
+  if (Value = '') or (Pos('|' + Value + '|', '|validate|resolve|prepare|discover|install|result-write|') = 0) then Exit;
+  if not TakeField(Line, Value, '|') then Exit;
+  if (Value = '') or (Pos('|' + Value + '|', '{#FailureErrorTypes}') = 0) then Exit;
+  if not TakeField(Line, Value, '|') then Exit;
+  if (Value = '') or (Pos('|' + Value + '|', '{#FailureOSCodes}') = 0) then Exit;
+  Result := CodeLocation(Line);
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if SetupFailed then Result := 1;
+end;
+
 function HasParameter(Name: String): Boolean;
 var Index: Integer;
 begin
@@ -113,28 +181,46 @@ end;
 #endif
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var ExitCode, Index: Integer; Output: TExecOutput; Started: Boolean; Message: String;
+var ExitCode, Index: Integer; Output: TExecOutput; Started, CaptureError: Boolean; Phase: String;
 begin
   if CurStep <> ssPostInstall then Exit;
-  WizardForm.StatusLabel.Caption := 'Preparing Amplifier setup...';
-  // Inno's ordinary extractor handles each compression layer. The download's
-  // ExternalSize is its compressed size, never a guessed extracted size.
-  PreparePython;
+  // An exception in this callback must not leave a successful Setup exit code.
+  SetupFailed := True;
+  Started := False;
+  CaptureError := False;
+  ExitCode := 0;
+  Phase := 'prepare-python';
+  try
+    WizardForm.StatusLabel.Caption := 'Preparing Amplifier setup...';
+    // Inno's ordinary extractor handles each compression layer. The download's
+    // ExternalSize is its compressed size, never a guessed extracted size.
+    PreparePython;
 #ifdef DesktopManifestSHA256
-  PrepareWebView;
+    Phase := 'prepare-webview';
+    PrepareWebView;
 #endif
-  WizardForm.StatusLabel.Caption := 'Setting up Amplifier...';
-  Started := ExecAndCaptureOutput(ExpandConstant('{tmp}\python\python.exe'),
-    SetupArguments, ExpandConstant('{tmp}'), SW_HIDE,
-    ewWaitUntilTerminated, ExitCode, Output);
-  if (not Started) or (ExitCode <> 0) or Output.Error then begin
-    // Do not copy product output into the potentially shared installer log.
-    Message := 'Amplifier setup did not finish. Check the saved setup operation before trying again.';
-    if Started and (not Output.Error) then
-      for Index := 0 to GetArrayLength(Output.StdOut) - 1 do
-        if (Length(Output.StdOut[Index]) > 0) and (Length(Output.StdOut[Index]) < 2048) then
-          Message := Output.StdOut[Index];
-    SuppressibleMsgBox(Message, mbError, MB_OK, IDOK);
-    RaiseException('Amplifier setup did not complete.');
+    Phase := 'bootstrap';
+    WizardForm.StatusLabel.Caption := 'Setting up Amplifier...';
+    Started := ExecAndCaptureOutput(ExpandConstant('{tmp}\python\python.exe'),
+      SetupArguments, ExpandConstant('{tmp}'), SW_HIDE,
+      ewWaitUntilTerminated, ExitCode, Output);
+    CaptureError := Output.Error;
+    if (not Started) or (ExitCode <> 0) or CaptureError then begin
+      // Only one strictly validated projection survives temporary-file cleanup.
+      // Never copy raw stdout/stderr, result JSON or messages into the Setup log.
+      if Started and (not CaptureError) then
+        for Index := 0 to GetArrayLength(Output.StdErr) - 1 do
+          if FailureLine(Output.StdErr[Index]) then begin
+            Log(Output.StdErr[Index]);
+            Break;
+          end;
+      // Inno also logs message-box text, including suppressed messages.
+      SuppressibleMsgBox('Amplifier setup did not finish. For help, share the Setup log.', mbError, MB_OK, IDOK);
+      RaiseException('Amplifier setup did not complete.');
+    end;
+    SetupFailed := False;
+  finally
+    Log('AmplifierSetupWrapper|' + Phase + '|' + IntToStr(Ord(Started)) + '|' +
+      IntToStr(ExitCode) + '|' + IntToStr(Ord(CaptureError)));
   end;
 end;

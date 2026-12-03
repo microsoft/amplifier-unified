@@ -76,6 +76,32 @@ The existing client script still strips and redeems launcher tickets. Its old
 failure status is hidden; the server shows the current next step separately.
 The earlier password-only and no-local-form descriptions below are historical.
 
+### Native workspace entry
+
+The installed native Windows app uses the same one-use owner browser grant as
+the ordinary launcher. After its web view is ready, it calls its bound launcher
+with `--data-dir <home> open --native-json`, optionally adding `--next` with a
+safe same-origin relative path, query and fragment. The existing
+`auth.validate_next_path` owns that destination rule; invalid supplied values
+are refused rather than silently changed to `/`.
+
+This private mode writes exactly one bounded
+`{"schemaVersion":1,"url":"https://localhost:<port>/login#ticket=<grant>"}`
+result to a redirected output pipe. Terminal or file output, server overrides
+and `--no-open` are refused. It opens no browser, starts no service and changes
+no trust or settings. Stable-launcher and selected-application validation remain
+in place. The existing saved browser origin supplies the issue request's Host
+and Origin and the returned address; HTTPS transport still uses numeric
+loopback with the existing private leaf pin, owner credential and host identity
+checks. Only health may be retried; grant issuance is attempted once.
+
+The native caller verifies that exact origin and consumes the result only in
+memory. It must not save the grant in preferences, window destinations,
+activation records, fallback URLs or diagnostics, or replay it after an
+uncertain request. An already retained authenticated view needs no new grant.
+Redemption keeps the existing optional first-password setup. This is a paired
+client/host boundary; source tests alone do not qualify installed native entry.
+
 The current user goal is a normal downloadable Windows application, not a
 developer bootstrap command. Installation must supply its private prerequisites;
 an information worker must not need WSL, Python, uv, Git, PowerShell 7, a compiler,

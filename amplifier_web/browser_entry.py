@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import ipaddress
+import json
 import math
 from pathlib import Path
 import re
@@ -1236,14 +1237,17 @@ async def password_page(request):
     raise web.HTTPSeeOther("/" if request.query.get("first") == "1" else PASSWORD_PATH + "?done=set", headers=headers)
 
 
-async def owner_browser_url(data_dir: Path, config: dict, *, wait=0.0, pause=1.0, waiting=None) -> str:
+async def owner_browser_url(data_dir: Path, config: dict, *, wait=0.0, pause=1.0, waiting=None,
+                            browser_origin=None, next_path="/") -> str:
     """Pinned owner request; no redirect/proxy/HTTP fallback or uncertain reissue.
 
     The privately read leaf is pinned before the control bearer is read or
     sent. The returned URL contains a single-use grant, never the control
-    bearer. Callers must not print it or include browser backend exceptions
-    in output. The caller is `open`: it prints the host's own reason for a
-    refusal, and it never names itself or the Start menu.
+    bearer. Callers must not log it or include browser backend exceptions in
+    output. Ordinary `open` passes it directly to the browser; its explicit
+    native mode returns it only through the child process's private pipe.
+    A native view keeps its configured browser origin (usually localhost),
+    while transport still uses the privately pinned numeric loopback address.
 
     For up to `wait` seconds, a host that does not answer, or that answers as
     another package version, is asked again: it is restarting. `waiting` is
@@ -1259,8 +1263,12 @@ async def owner_browser_url(data_dir: Path, config: dict, *, wait=0.0, pause=1.0
     call: a pause that ends late (a PC that slept) ends the call late.
     """
     import aiohttp
-    from .auth import data_identity
+    from .auth import data_identity, validate_next_path
+    from .deployment import validate_origin
     from .update_readiness import running_identity
+    if (not isinstance(next_path, str) or validate_next_path(next_path) != next_path
+            or len(json.dumps(next_path)) > 2048):
+        raise BrowserEntryUnavailable("Choose a safe relative workspace destination.")
     urls, pin = _owner_probe_targets(data_dir, config)
     if not isinstance(pin, aiohttp.Fingerprint) or len(pin.fingerprint) != 32:
         raise BrowserEntryUnavailable("Windows owner browser entry requires an exact SHA-256 TLS leaf pin.")
@@ -1268,6 +1276,22 @@ async def owner_browser_url(data_dir: Path, config: dict, *, wait=0.0, pause=1.0
             and urlsplit(url).hostname in {"127.0.0.1", "::1"}]
     if not urls:
         raise BrowserEntryUnavailable("No pinned HTTPS loopback listener is configured.")
+    if browser_origin is not None:
+        try:
+            parsed = urlsplit(browser_origin)
+            if (validate_origin(browser_origin) != browser_origin or parsed.scheme != "https"
+                    or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
+                    or parsed.port != config["port"]):
+                raise ValueError("Not this local browser origin")
+            if parsed.hostname == "localhost":
+                if browser_origin not in config["public_origins"]:
+                    raise ValueError("Not a configured browser origin")
+            else:
+                urls = [url for url in urls if url.removesuffix("/api/health") == browser_origin]
+                if not urls:
+                    raise ValueError("Not a configured loopback listener")
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise BrowserEntryUnavailable("The native browser address is not this installation's HTTPS loopback origin.") from None
     sid = current_owner_sid()
     token = _control_token(data_dir, sid)
     package = _package_identity(running_identity())
@@ -1282,9 +1306,11 @@ async def owner_browser_url(data_dir: Path, config: dict, *, wait=0.0, pause=1.0
             for url in urls:
                 if repeated and time.monotonic() >= deadline:
                     break  # The wait is over: no further health request starts.
-                origin = url.removesuffix("/api/health")
+                origin = browser_origin or url.removesuffix("/api/health")
+                request_headers = ({**headers, "Host": urlsplit(origin).netloc}
+                                   if browser_origin is not None else headers)
                 try:
-                    async with client.get(url, ssl=pin, allow_redirects=False, headers=headers) as response:
+                    async with client.get(url, ssl=pin, allow_redirects=False, headers=request_headers) as response:
                         if response.status != 200:
                             continue
                         health = await response.json()
@@ -1297,10 +1323,12 @@ async def owner_browser_url(data_dir: Path, config: dict, *, wait=0.0, pause=1.0
                 except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
                     continue
                 try:
-                    async with client.post(origin + ISSUE_PATH, ssl=pin, allow_redirects=False,
-                                           headers={**headers, "Origin": origin}, json={
+                    async with client.post(url.removesuffix("/api/health") + ISSUE_PATH,
+                                           ssl=pin, allow_redirects=False,
+                                           headers={**request_headers, "Origin": origin}, json={
                                                "instanceId": health["instanceId"], "dataIdentity": health["dataIdentity"],
-                                               "version": version, "revision": revision, "ownerSid": sid}) as response:
+                                               "version": version, "revision": revision, "ownerSid": sid,
+                                               **({"next": next_path} if next_path != "/" else {})}) as response:
                         if response.status != 200:
                             raise BrowserEntryUnavailable(await _refusal(response) or REFUSED)
                         result = await response.json()
