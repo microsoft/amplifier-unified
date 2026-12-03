@@ -910,6 +910,12 @@ def test_online_lane_is_opt_in_and_only_one_step_receives_model_key():
     assert diagnostic["run"].splitlines()[0] == "python -I -B tests/fixtures/consumer_inno_native.py run --account-only"
     assert cleanup["if"] == upload["if"] == "always()"
     assert cleanup["run"].splitlines()[0] == "python -I -B tests/fixtures/consumer_inno_native.py cleanup ${{ inputs.current_account && '--current-account' || '' }}"
+    commands = cleanup["run"]
+    assert commands.index("$cleanupExit = $LASTEXITCODE") < commands.index("verify-cleanup --current-account")
+    assert commands.index("$verificationExit = $LASTEXITCODE") < commands.index("if ($cleanupExit -ne 0 -or $verificationExit -ne 0)")
+    assert commands.count("consumer_inno_native.py cleanup ") == 1
+    assert "if ($cleanupExit -eq 0)" not in commands  # Verification runs after a failed action too.
+    assert "if ('${{ inputs.current_account }}' -eq 'true')" in commands
     assert not cleanup.get("env") and not upload.get("env")
     preparation = job["steps"][index - 1]
     assert "--current-account" in preparation["run"]
@@ -1156,6 +1162,8 @@ def test_current_cleanup_without_admission_never_touches_existing_installation(c
     c = current_case
     c.root.mkdir()
     assert case.cleanup_current()
+    assert "inno-cleanup.json" not in c.saved
+    assert case.verify_current_cleanup()
     assert c.root.is_dir() and c.calls == [] and c.saved["inno-cleanup.json"]["admitted"] is False
 
 
@@ -1167,6 +1175,7 @@ def test_state_appearing_after_preparation_refuses_installer_and_cleanup(current
     monkeypatch.setattr(case, "current_child", lambda *args, **kwargs: pytest.fail("A foreign installation was touched"))
     assert not case.run_current()
     assert not case.cleanup_current()
+    assert not case.verify_current_cleanup()
     assert c.root.is_dir() and "connection.json" not in c.private
 
 
@@ -1178,6 +1187,7 @@ def test_current_cleanup_preserves_changed_identity_and_key(current_case, monkey
     monkeypatch.setattr(case, "current_token", lambda: {**CURRENT, "desktopSession": 9})
     monkeypatch.setattr(case, "current_child", lambda *args, **kwargs: pytest.fail("Uninstall was attempted"))
     assert not case.cleanup_current()
+    assert not case.verify_current_cleanup()
     assert c.private["connection.json"] == b"private-key"
 
 
@@ -1199,26 +1209,114 @@ def test_current_run_retains_original_failure_when_credential_cleanup_refuses(cu
 
 
 def test_current_cleanup_uses_product_uninstall_and_retains_account(current_case, monkeypatch):
-    c, phases = current_case, []
+    c, phases, parent_exited = current_case, [], False
     case.current_fresh(c.prepared)
     c.root.mkdir()
     (c.exchange / "fresh.started").write_text("123")
     def child(prepared, program, phase, **kwargs):
         phases.append(phase)
-        c.root.rmdir()
-        return {"ok": True, "certificateAbsent": True}
+        assert program == c.root / "host/python/python.exe"
+        result = {"ok": True, "finished": True, "certificateAbsent": True, "uninstall": {"afterExit": True}}
+        c.saved["inno-cleanup-child.json"] = result
+        return result
     monkeypatch.setattr(case, "current_child", child)
+    monkeypatch.setattr(case.time, "sleep", lambda seconds: pytest.fail("The uninstall parent must not wait for itself to exit"))
     assert case.cleanup_current()
     assert phases == ["cleanup"]
+    assert c.root.is_dir() and c.private_root.is_dir()  # afterExit means started, not completed.
+    assert "inno-cleanup.json" not in c.saved and "installationAbsent" not in c.saved["inno-cleanup-action.json"]
+    parent_exited = True  # The workflow ends the action process before starting its verifier.
+    def finish_after_exit(seconds):
+        assert parent_exited and seconds == 3
+        c.root.rmdir()
+    monkeypatch.setattr(case.time, "sleep", finish_after_exit)
+    monkeypatch.setattr(case, "current_child", lambda *a, **kw: pytest.fail("The verifier must never repeat uninstall"))
+    assert case.verify_current_cleanup()
     assert c.saved["inno-cleanup.json"]["runnerAccountRetained"] is True
     assert not c.private_root.exists() and c.saved["inno-cleanup.json"]["privateDirectoryRemoved"] is True
+
+
+@pytest.fixture
+def current_cleanup_action(current_case, monkeypatch):
+    c = current_case
+    case.current_fresh(c.prepared)
+    c.root.mkdir()
+    (c.exchange / "fresh.started").write_text("123")
+    child = {"ok": True, "finished": True, "certificateAbsent": True, "uninstall": {"afterExit": True}}
+    monkeypatch.setattr(case.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(case.account, "read_json", lambda path: child if path.name == "cleanup.json" else None)
+    monkeypatch.setattr(case.time, "sleep", lambda *a: pytest.fail("An invalid action must not reach final waiting"))
+    assert case.cleanup_current()
+    monkeypatch.setattr(case.subprocess, "run", lambda *a, **kw: pytest.fail("Uninstall must not be repeated"))
+    return c
+
+
+@pytest.mark.parametrize("changed", ["missing-action", "failed-action", "credential", "admission", "identity",
+    "root", "selection", "no-install-start", "missing-child", "changed-child", "unfinished-child",
+    "failed-child", "no-after-exit", "unknown-uninstall"])
+def test_cleanup_verifier_requires_exact_admitted_action_and_child(current_cleanup_action, changed):
+    c = current_cleanup_action
+    action = c.saved["inno-cleanup-action.json"]
+    if changed == "missing-action": del c.saved["inno-cleanup-action.json"]
+    elif changed == "failed-action": action["ok"] = False
+    elif changed == "credential": action["privateCredentialRemoved"] = False
+    elif changed == "admission": del action["admitted"]
+    elif changed == "identity": del action["identity"]
+    elif changed == "root": action["identity"]["root"] = str(c.home)
+    elif changed == "selection": action["identity"]["selection"]["revision"] = "0" * 40
+    elif changed == "no-install-start": (c.exchange / "fresh.started").unlink()
+    elif changed == "missing-child": del c.saved["inno-cleanup-child.json"]
+    elif changed == "changed-child": c.saved["inno-cleanup-child.json"] = {**action["uninstall"], "changed": True}
+    elif changed == "unfinished-child": action["uninstall"]["finished"] = False
+    elif changed == "failed-child": action["uninstall"]["ok"] = False
+    elif changed == "no-after-exit": action["uninstall"]["uninstall"]["afterExit"] = False
+    else: action["uninstallRequired"] = "unknown"
+    assert not case.verify_current_cleanup()
+    assert c.root.is_dir() and c.private_root.is_dir() and "identity.json" in c.private
+    assert not any(call[0] == "empty-directory-disposition" for call in c.calls)
+
+
+def test_cleanup_verifier_does_not_promote_after_exit_started_to_completion(current_cleanup_action, monkeypatch):
+    c = current_cleanup_action
+    ticks = iter((0, 241))
+    monkeypatch.setattr(case.time, "monotonic", lambda: next(ticks))
+    assert not case.verify_current_cleanup()
+    assert c.saved["inno-cleanup.json"]["actionOk"] is True
+    assert "installationAbsent" not in c.saved["inno-cleanup.json"]
+    assert c.root.is_dir() and c.private_root.is_dir()
+
+
+def test_cleanup_verifier_keeps_private_identity_when_an_application_task_remains(current_cleanup_action, monkeypatch):
+    c = current_cleanup_action
+    c.root.rmdir()  # The existing after-exit helper finished; task absence is still required.
+    monkeypatch.setattr(case.account, "task", lambda *a: {"exists": True})
+    assert not case.verify_current_cleanup()
+    assert "identity.json" in c.private and c.private_root.is_dir()
+
+
+def test_cleanup_action_cannot_replay_uninstall_or_overwrite_its_original_receipt(current_cleanup_action):
+    c = current_cleanup_action
+    original = json.dumps(c.saved)
+    assert not case.cleanup_current()
+    assert json.dumps(c.saved) == original
+
+
+@pytest.mark.parametrize("arguments", [[], ["--stage", "foreign"], ["--exchange", "foreign"],
+    ["--receipt", "foreign"], ["--phase", "cleanup"], ["--target", "windows-aarch64"]])
+def test_cleanup_verification_accepts_no_caller_selected_paths_or_other_mode(arguments):
+    options = ["--current-account", *arguments] if arguments else []
+    result = case.subprocess.run([sys.executable, "-I", "-B", str(Path(case.__file__)), "verify-cleanup", *options],
+                                 capture_output=True, timeout=10)
+    assert result.returncode == 2
+    assert b"only this run's saved current-account action" in result.stderr
 
 
 def test_private_cleanup_refuses_changed_directory_handle(current_case):
     c = current_case
     assert case.prepare_current(c.prepared)
     c.native["identity"] = (1, 2, 4)
-    assert not case.cleanup_current()
+    assert case.cleanup_current()
+    assert not case.verify_current_cleanup()
     assert c.private_root.is_dir()
     assert not any(call[0] == "empty-directory-disposition" for call in c.calls)
     assert ("close", 10) in c.calls
@@ -1229,7 +1327,8 @@ def test_private_cleanup_never_walks_or_removes_unknown_entries(current_case):
     assert case.prepare_current(c.prepared)
     unknown = c.private_root / "unrecognized.txt"
     unknown.write_text("preserve")
-    assert not case.cleanup_current()
+    assert case.cleanup_current()
+    assert not case.verify_current_cleanup()
     assert unknown.read_text() == "preserve"
 
 
@@ -1457,7 +1556,14 @@ def test_failed_cleanup_child_is_not_overwritten_by_outer_cleanup(current_case, 
     monkeypatch.setattr(case.account, "read_json", lambda path: failed)
     assert not case.cleanup_current()
     assert c.saved["inno-cleanup-child.json"] == failed
-    assert c.saved["inno-cleanup.json"]["errorType"] == "AssertionError"
+    action = dict(c.saved["inno-cleanup-action.json"])
+    monkeypatch.setattr(case.subprocess, "run", lambda *a, **kw: pytest.fail("Failed uninstall was replayed"))
+    assert not case.verify_current_cleanup()
+    assert c.saved["inno-cleanup-action.json"] == action
+    assert c.saved["inno-cleanup-child.json"] == failed
+    assert c.saved["inno-cleanup.json"]["actionOk"] is False
+    assert c.saved["inno-cleanup.json"]["errorType"] == action["errorType"] == "AssertionError"
+    assert c.root.is_dir() and c.private_root.is_dir()
 
 
 def test_launcher_custody_records_closed_native_facts_and_closes_handles(current_case, monkeypatch):

@@ -1251,20 +1251,65 @@ def remove_current_state(stage, prepared):
 
 
 def cleanup_current():
+    """Request uninstall, then exit so its after-exit helper can finish."""
     stage, exchange = account.folders()
-    report = {"ok": False, "scope": "owned installation only; current account/profile/session retained"}
+    # A failed action keeps its original receipt; verification never retries it.
+    if account.saved("inno-cleanup-action.json") is not None:
+        return False
+    report = {"ok": False, "scope": "uninstall action only; final cleanup requires a separate verifier"}
     try:
         if not os.path.lexists(current_folder() / "identity.json"):
             absent = not os.path.lexists(current_folder())
-            report.update(ok=absent, admitted=False, privateDirectoryRemoved=absent)
+            report.update(ok=absent, admitted=False)
         else:
             prepared = selected(account.saved("prepared.json"))
             identity = current_identity(stage, prepared)
+            report.update(admitted=True, identity=identity)
             remove_current_secret(stage)
             root = Path(identity["root"])
-            if os.path.lexists(root):
+            report["uninstallRequired"] = os.path.lexists(root)
+            if report["uninstallRequired"]:
                 account.need((exchange / "fresh.started").is_file(), "No owned installation phase started")
                 report["uninstall"] = current_child(prepared, root / "host/python/python.exe", "cleanup", timeout=6 * 60)
+            report["ok"] = True
+    except BaseException as error:
+        report.update(failure(error))
+    report["privateCredentialRemoved"] = not os.path.lexists(current_folder() / "connection.json")
+    report["ok"] = report["ok"] and report["privateCredentialRemoved"]
+    account.save("inno-cleanup-action.json", report)
+    return report["ok"]
+
+
+def verify_current_cleanup():
+    """Run in a later runner-Python process, never the uninstall child's parent."""
+    stage, exchange = account.folders()
+    report = {"ok": False, "scope": "owned installation only; current account/profile/session retained"}
+    try:
+        action = account.saved("inno-cleanup-action.json")
+        report["actionOk"] = isinstance(action, dict) and action.get("ok") is True
+        account.need(report["actionOk"] and action.get("privateCredentialRemoved") is True,
+                     "The original cleanup action did not complete; no replay")
+        if action.get("admitted") is False:
+            account.need(not os.path.lexists(current_folder()), "Unadmitted private state remains")
+            report.update(ok=True, admitted=False, privateDirectoryRemoved=True)
+        else:
+            account.need(action.get("admitted") is True, "The cleanup action has no admitted identity")
+            prepared = selected(account.saved("prepared.json"))
+            identity = current_identity(stage, prepared)
+            account.need(identity == action.get("identity"), "The cleanup action's admitted identity changed")
+            uninstall = action.get("uninstall")
+            if action.get("uninstallRequired") is True:
+                account.need((exchange / "fresh.started").is_file()
+                             and isinstance(uninstall, dict) and uninstall == account.saved("inno-cleanup-child.json")
+                             and uninstall.get("ok") is True and uninstall.get("finished") is True
+                             and uninstall.get("uninstall", {}).get("afterExit") is True,
+                             "The original uninstall child is incomplete or changed")
+                report["uninstall"] = uninstall
+            else:
+                account.need(action.get("uninstallRequired") is False and uninstall is None
+                             and account.saved("inno-cleanup-child.json") is None,
+                             "The cleanup action's uninstall result changed")
+            root = Path(identity["root"])
             deadline = time.monotonic() + 240
             while os.path.lexists(root) and time.monotonic() < deadline:
                 time.sleep(3)
@@ -1303,7 +1348,7 @@ def cleanup():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "run", "cleanup", "standard", "current", "retained-native"))
+    parser.add_argument("operation", choices=("prepare", "run", "cleanup", "verify-cleanup", "standard", "current", "retained-native"))
     parser.add_argument("--validator-root", type=Path)
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--target", choices=("windows-x86_64", "windows-aarch64"))
@@ -1326,8 +1371,12 @@ if __name__ == "__main__":
         raise SystemExit(0 if run_retained_native(args.validator_root, args.receipt)["ok"] else 1)
     if args.account_only and args.operation != "run":
         parser.error("--account-only applies only to run")
-    if args.current_account and args.operation not in {"prepare", "run", "cleanup"}:
-        parser.error("--current-account applies only to prepare/run/cleanup")
+    if args.current_account and args.operation not in {"prepare", "run", "cleanup", "verify-cleanup"}:
+        parser.error("--current-account applies only to prepare/run/cleanup/verify-cleanup")
+    if args.operation == "verify-cleanup" and (not args.current_account or any(value is not None for value in
+            (args.validator_root, args.receipt, args.target, args.version, args.revision, args.channel,
+             args.original, args.stage, args.exchange, args.phase))):
+        parser.error("Cleanup verification uses only this run's saved current-account action")
     if args.operation == "standard" and args.phase == "cleanup":
         parser.error("The standard account keeps its existing cleanup owner")
     if args.operation == "standard":
@@ -1336,6 +1385,7 @@ if __name__ == "__main__":
     result = (current(args.stage, args.exchange, args.phase) if args.operation == "current" else
               run_current() if args.operation == "run" and args.current_account else
               cleanup_current() if args.operation == "cleanup" and args.current_account else
+              verify_current_cleanup() if args.operation == "verify-cleanup" else
               prepare(args) if args.operation == "prepare" else run(account_only=args.account_only)
               if args.operation == "run" else globals()[args.operation]())
     raise SystemExit(0 if result else 1)

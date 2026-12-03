@@ -313,7 +313,14 @@ jobs:
         shell: pwsh
         run: |
           python -I -B tests/fixtures/consumer_inno_native.py cleanup ${{ inputs.current_account && '--current-account' || '' }}
-          if ($LASTEXITCODE -ne 0) { throw 'Owned online-installer resources remain; inspect cleanup.json.' }
+          $cleanupExit = $LASTEXITCODE
+          $verificationExit = 0
+          if ('${{ inputs.current_account }}' -eq 'true') {
+            # Uninstall's final helper waits for the preceding Python parent to exit.
+            python -I -B tests/fixtures/consumer_inno_native.py verify-cleanup --current-account
+            $verificationExit = $LASTEXITCODE
+          }
+          if ($cleanupExit -ne 0 -or $verificationExit -ne 0) { throw 'Owned online-installer cleanup is incomplete; inspect inno-cleanup-action.json, inno-cleanup-child.json and inno-cleanup.json.' }
       - name: Retain finite results and original installer identities
         if: always()
         timeout-minutes: 2
