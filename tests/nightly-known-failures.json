@@ -23,7 +23,6 @@
       "new-chat": "With the label updated to \"Send now\", that button sits 26 px left of and 2 px above the Stop button's box, which the scenario requires to be identical. Not decided whether the product or the scenario is right.",
       "provider-native": "Stale: tests/fixtures/provider_native_ui_server.py allows only the child command [python, -I, path] and #2580 added -B; its helper provider-native-readiness.mjs also reads setup.providerCatalogs, removed in 0.136.0.",
       "provider-selection": "Stale since 0.136.0: five steps click \"Refresh this connection\", which moved from the chat picker to Settings > AI connections, and two expected texts no longer exist. The journey has to go through Settings.",
-      "session-health-module-failure": "The banner is taller than the 120 px that the scenario allows; the height depends on the browser's default font. Cause not examined further.",
       "sidebar-controls": "Owned by the selected web client. Compares an exact list of actions and now finds the passive computers.list that the computer chooser of 0.137.0 sends."
     },
     "unstable": {

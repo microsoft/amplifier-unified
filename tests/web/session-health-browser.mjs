@@ -54,7 +54,41 @@ try{
   await expect(banner.getByRole('button',{name:'Create recovery copy',exact:true})).toBeVisible();
   if(activeWorker)await expect(banner.getByRole('button',{name:'Create recovery copy',exact:true})).toBeDisabled();
  }else{
-  assert.ok((await banner.boundingBox()).height<120);
+  // No pixel cap: the notice's height follows the font and the 44 px target of
+  // its one action. What has to hold is that it is the short message with its
+  // details folded away, that it shows no raw failure data, and that the message
+  // and the action can be read and used where they are.
+  const noticeFacts=()=>banner.evaluate(node=>{
+   const clip=element=>{
+    let r={left:0,right:innerWidth,top:0,bottom:innerHeight};
+    for(let p=element.parentElement;p;p=p.parentElement){
+     const s=getComputedStyle(p),b=p.getBoundingClientRect();
+     if(/auto|scroll|hidden|clip/.test(s.overflowX)){r.left=Math.max(r.left,b.left+p.clientLeft);r.right=Math.min(r.right,b.left+p.clientLeft+p.clientWidth)}
+     if(/auto|scroll|hidden|clip/.test(s.overflowY)){r.top=Math.max(r.top,b.top+p.clientTop);r.bottom=Math.min(r.bottom,b.top+p.clientTop+p.clientHeight)}
+    }
+    return r;
+   };
+   const inside=(r,c)=>r.left>=c.left-1&&r.right<=c.right+1&&r.top>=c.top-1&&r.bottom<=c.bottom+1;
+   const message=node.querySelector('.a-conversation-trouble-content>span'),details=node.querySelector('details'),summary=details.querySelector('summary');
+   const text=document.createRange();text.selectNodeContents(message);
+   const lines=[...text.getClientRects()],target=summary.getBoundingClientRect(),limit=clip(node),box=node.getBoundingClientRect();
+   const hit=document.elementFromPoint(target.left+target.width/2,target.top+target.height/2);
+   const composerBox=document.querySelector('[data-part="composer"]').getBoundingClientRect();
+   return {folded:!details.open,
+    messageReadable:lines.length>0&&lines.every(r=>inside(r,limit)),
+    actionUsable:target.width>=44&&target.height>=44&&inside(target,limit)&&!!hit&&summary.contains(hit),
+    clearOfComposer:box.bottom<=composerBox.top+1||box.top>=composerBox.bottom-1,
+    shownDetailActions:[...details.querySelectorAll('button')].filter(button=>button.checkVisibility()).length};
+  });
+  const notice=await noticeFacts();
+  assert.deepEqual(notice,{folded:true,messageReadable:true,actionUsable:true,clearOfComposer:true,shownDetailActions:0});
+  for(const raw of ['RuntimeStartupError','invalid_module_metadata','hook-fixture','Traceback'])await expect(banner).not.toContainText(raw);
+  await expect(composer).toHaveDraft(draft);
+  // The reading can fail: with its details opened the notice is not the short form.
+  await banner.locator('details').evaluate(node=>{node.open=true});
+  const opened=await noticeFacts();assert.equal(opened.folded,false);assert.ok(opened.shownDetailActions>0);
+  await banner.locator('details').evaluate(node=>{node.open=false});
+  assert.deepEqual(await noticeFacts(),notice);
   await expect(banner.getByRole('button',{name:'Create recovery copy',exact:true})).toHaveCount(0);
  }
  await expect(page.getByRole('button',{name:'Continue conversation',exact:true})).toHaveCount(0);
