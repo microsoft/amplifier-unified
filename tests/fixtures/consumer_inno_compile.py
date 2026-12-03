@@ -140,7 +140,12 @@ def run(compiler, receipt, output, *, native=None):
               'compilerSha256': digest(compiler), 'compiled': [],
               'setupExecuted': False, 'nativeInstallQualified': False, 'ok': False}
     try:
-        with tempfile.TemporaryDirectory(prefix='amplifier-inno-') as temporary:
+        runner_temp = os.environ.get('RUNNER_TEMP')
+        if not runner_temp or not Path(runner_temp).is_absolute():
+            raise ValueError('Hosted Inno compilation requires an absolute RUNNER_TEMP folder.')
+        # The account's default TEMP may contain RUNNER~1, which the native
+        # package reader correctly refuses. Use the runner's staging folder.
+        with tempfile.TemporaryDirectory(prefix='amplifier-inno-', dir=runner_temp) as temporary:
             work = Path(temporary)
             arguments = {}
             targets = ('windows-x86_64', 'windows-aarch64')

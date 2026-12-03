@@ -210,6 +210,14 @@ def native_originals(tmp_path, target):
 @pytest.mark.parametrize('target', ['windows-x86_64', 'windows-aarch64'])
 def test_native_inno_job_reuses_exact_bootstrap_and_native_artifacts(tmp_path, monkeypatch, target):
     fixture = inno_fixture()
+    # Hosted Windows can expose the account's default TEMP as RUNNER~1.
+    # Native package readers deliberately reject that short-name component.
+    aliased_temp = tmp_path / 'RUNNER~1'
+    aliased_temp.mkdir()
+    monkeypatch.setattr(fixture.tempfile, 'tempdir', str(aliased_temp))
+    runner_temp = tmp_path / 'runner-temp'
+    runner_temp.mkdir()
+    monkeypatch.setenv('RUNNER_TEMP', str(runner_temp))
     selection, bootstrap, _, github = native_originals(tmp_path, target)
     acquire = fixture.native_inputs
     monkeypatch.setattr(fixture, 'native_inputs', lambda text, work: acquire(text, work, github=github))
@@ -222,6 +230,9 @@ def test_native_inno_job_reuses_exact_bootstrap_and_native_artifacts(tmp_path, m
     calls = []
     def compile(**kwargs):
         calls.append(kwargs)
+        from amplifier_web.windows_files import _component
+        for component in Path(kwargs['output']).relative_to(tmp_path).parts:
+            _component(component)
         # Exercise the real native inventory and prerequisite checks; replace
         # only execution of the Windows compiler in this portable test.
         result = inno.compose(**{**kwargs, 'compiler': None})
@@ -241,6 +252,7 @@ def test_native_inno_job_reuses_exact_bootstrap_and_native_artifacts(tmp_path, m
     assert shared.digest(output / 'amplifier-unified-bootstrap.pyz') == bootstrap['sha256']
     assert result['setupExecuted'] is False and result['nativeInstallQualified'] is False
     assert not calls[0]['client'].exists()  # The downloaded compiler inputs are temporary.
+    assert not list(aliased_temp.iterdir()) and not list(runner_temp.iterdir())
     workflow = (shared.ROOT / '.github/workflows/windows-private-shell.yml').read_text()
     assert 'INNO_NATIVE_INPUTS: ${{ inputs.native_inputs }}' in workflow
     assert "@('--native-inputs', $env:INNO_NATIVE_INPUTS)" in workflow
@@ -372,11 +384,38 @@ def test_inno_retention_preserves_original_bytes_and_typed_receipts(tmp_path, ch
         assert (output / path.name).read_bytes() == path.read_bytes()
 
 
+@pytest.mark.parametrize('location', ['missing', 'relative', 'absent-folder', 'file'])
+def test_inno_job_refuses_unusable_runner_temp_without_default_fallback(tmp_path, monkeypatch, location):
+    fixture = inno_fixture()
+    monkeypatch.setattr(fixture, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
+    monkeypatch.setenv('RUNNER_ENVIRONMENT', 'github-hosted')
+    monkeypatch.setattr(fixture.subprocess, 'check_output', lambda *a, **k: 'a' * 40)
+    monkeypatch.setattr(fixture, 'build', lambda *a, **k: pytest.fail('No bootstrap build before staging'))
+    compiler = tmp_path / 'iscc.exe'; compiler.write_bytes(b'MZ compiler')
+    if location == 'missing':
+        monkeypatch.delenv('RUNNER_TEMP', raising=False)
+    elif location == 'relative':
+        monkeypatch.setenv('RUNNER_TEMP', 'relative-folder')
+    else:
+        folder = tmp_path / 'runner-temp'
+        if location == 'file':
+            folder.write_text('not a folder')
+        monkeypatch.setenv('RUNNER_TEMP', str(folder))
+    receipt, output = tmp_path / 'result.json', tmp_path / 'retained'
+    with pytest.raises((ValueError, FileNotFoundError, NotADirectoryError)):
+        fixture.run(compiler, receipt, output)
+    result = json.loads(receipt.read_bytes())
+    assert result['ok'] is False and result['compiled'] == []
+    assert result['setupExecuted'] is False and not output.exists()
+
+
 def test_inno_job_keeps_x64_original_when_later_arm_compilation_fails(tmp_path, monkeypatch):
     fixture = inno_fixture()
     monkeypatch.setattr(fixture, 'sys', SimpleNamespace(platform='win32'))
     monkeypatch.setenv('GITHUB_ACTIONS', 'true')
     monkeypatch.setenv('RUNNER_ENVIRONMENT', 'github-hosted')
+    monkeypatch.setenv('RUNNER_TEMP', str(tmp_path))
     monkeypatch.setattr(fixture.subprocess, 'check_output', lambda *args, **kwargs: 'a' * 40)
     compiler = tmp_path / 'iscc.exe'; compiler.write_bytes(b'MZ compiler fixture')
     original = {}
