@@ -30,6 +30,7 @@ class Management:
         self.pending_config_tasks={}
         self.placement_snapshots={}
         self.cleanup_review=None
+        self.preference_reset_review=None
         self.draft_default_tasks={}
         self.after_publication=[]
         pending_refresh=[session['id'] for session in service.state.get('sessions',[]) if session.get('configurationPending')]
@@ -519,6 +520,17 @@ class Management:
             results[identity] = {'phase': phase, 'error': error}
             while len(results) > 100:
                 results.pop(next(iter(results)))
+
+    def preference_reset_ready(self, command_id, operation):
+        """Stage the reset outcome inside its preference owner's transaction."""
+        self.service.state['maintenance'] = {'phase': 'ready', 'operationId': operation,
+            'scope': 'preferences', 'detail': 'Preferences reset. Chats, connections and installation settings were kept.'}
+        self.service.state['management'] = {'phase': 'ready', 'operation': 'maintenance.reset', 'error': None}
+        previous = self.service.state.setdefault('actionStatus', {}).get('maintenance.reset', {})
+        if previous.get('commandId') == command_id:
+            self.service.state['actionStatus']['maintenance.reset'] = {
+                **previous, 'phase': 'ready', 'error': None, 'updatedAt': time.time()}
+        self._record_completion(command_id, 'ready')
 
     async def complete(self,identity,phase,error=None):
         if not identity:return
@@ -1822,13 +1834,21 @@ class Management:
         elif action=='maintenance.canonicalizeBundleReferences':
             from .bundle_reference_repair import canonicalize
             await canonicalize(self.service, apply=args.get('apply', False))
+        elif action=='maintenance.repairInfo':
+            from .consumer_setup_operations import repair_info, _settled_thread
+            result=await _settled_thread(repair_info,self.service.data_dir)
+            async with self.service.lock:
+                result.update(hostInstanceId=self.service.instance_id,commandId=command_id,
+                    hostLabel=self.service.state.get('workspaceDefaults',{}).get('hostLabel') or 'Amplifier host')
+                self.service.state.setdefault('maintenance',{})['repairInfo']=result
+                self.service._publish_changes(globals={'maintenance'})
         elif action=='maintenance.backup':
             from .recovery import backup
             result=await backup(self.service)
             await self.publish(maintenance=result)
         elif action=='maintenance.reset':
             from .recovery import reset
-            return await reset(self,args,command_id=command_id)
+            return await reset(self,args,command_id=command_id,source=source)
         elif action=='maintenance.resetCleanup':
             from .recovery import cleanup
             await cleanup(self)

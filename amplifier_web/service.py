@@ -239,9 +239,10 @@ ACTION_DEFINITIONS = {
     "maintenance.backup": ("Back up shared session files, app settings, artifacts and receipts",schema()),
     "maintenance.canonicalizeBundleReferences": ("Preview or repair legacy Work chat IDs to work without replacing bundles or replaying messages", schema({"apply": {"type": "boolean"}})),
     "maintenance.restoreResource": ("Restore missing saved content from an exact hash-matching JSON value without replaying tools",schema({"id":string(64),"value":{"type":"object"}},["id","value"])),
-    "maintenance.reset": ("Preview or reset selected app data; success replaces the previous reset recovery point",schema({"parts":{"type":"array","items":{"enum":["runtime","cache","settings","conversations"]}},"apply":{"type":"boolean"},"confirmation":string(20)},["parts"])),
+    "maintenance.reset": ("Preview or reset selected app data. Preferences is a separate scope, requiring the same client's unchanged preview token; it keeps chats, connections and installation settings.",schema({"parts":{"type":"array","items":{"enum":["runtime","cache","settings","conversations","preferences"]}},"apply":{"type":"boolean"},"confirmation":string(20),"confirmationToken":string(32)},["parts"])),
     "maintenance.resetCleanup": ("Retry older successful reset recovery cleanup without repeating the reset",schema({},[])),
     "maintenance.repair": ("Repair runtime dependency installation while idle",schema()),
+    "maintenance.repairInfo": ("Read this installation's supported repair entry without starting repair",schema({},[])),
     "updates.app": ("Stage a published application release and restart when idle",schema()),
     "updates.featureInstall": ("Explicitly add optional decision-provider support to the same serving app revision, preserving installed dependencies and extras. Qualifies an isolated candidate, installs and restarts through existing idle/queue guards. Does not configure a model, grant OS permission or grant control. Inspect updates.featureResults for the durable outcome; do not replay an unknown result.", schema({"feature":{"enum":["decisions-openai","decisions-azure","decisions-jev","decisions-local"]},"hostInstanceId":string(200)})),
     "updates.smartToolRollback": ("Restore the previous installed Smart Tool revision when idle; preserves conversation history.", schema({"id":string(200)},["id"])),
@@ -451,6 +452,7 @@ for _access, _actions in {
         "workspace.archive", "workspace.restore", "canvas.visibility", "view.update", "attachment.add", "attachment.remove",
     },
     "peer_read": {
+        "maintenance.repairInfo",
         "instanceBranding.get",
         "settings.connection.services",
         "session.inspect", "session.titlePreview", "session.history", "session.deletePreview", "session.export",
@@ -1998,6 +2000,61 @@ class AppService:
             return await self._dispatch(action, args, origin, command_id, expected_revision, include_state=include_state, caller_session_id=caller_session_id, admission_check=admission_check)
         finally:
             self.worktrees.release_creation(reservation)
+
+    def _reset_preference_records(self, manager, expected, command_id, operation, notification_settings):
+        """Commit selected preference records and their outcome together.
+
+        Caller holds the service lock and the existing reset lease. Notifications
+        are a separately journaled file participant; SQLite never claims to roll
+        that effect back. A late publication error cannot undo this commit.
+        """
+        keys = {'settings', 'notificationSettings', 'maintenance', 'management',
+                'actionStatus', 'managementResults'}
+        before = {key: copy.deepcopy(self.state[key]) for key in keys if key in self.state}
+        previous_revision = self.state['revision']
+        depth = getattr(self.shell, '_transaction_depth', 0)
+        if self.db.in_transaction or depth:
+            raise RuntimeError('Finish the current preference transaction before Reset.')
+        self.db.execute('BEGIN')
+        self.shell._transaction_depth = depth + 1
+        try:
+            self.appearance.reset_global(expected['appearance'])
+            settings = self.state['settings']
+            if settings.get('suggestedMessages', False):
+                settings.update(suggestedMessages=False,
+                    suggestedMessagesRevision=expected['suggestions']['revision'] + 1)
+            self.state['notificationSettings'] = notification_settings
+            manager.preference_reset_ready(command_id, operation)
+            self._publish_changes(globals=keys)
+        except BaseException:
+            self.db.rollback()
+            row = self.db.execute("SELECT value FROM state_records WHERE kind='global' AND id='maintenance'").fetchone()
+            durable = json.loads(row[0])['value'] if row else {}
+            committed = (durable.get('phase') == 'ready' and durable.get('scope') == 'preferences'
+                         and durable.get('operationId') == operation)
+            if not committed:
+                for key in keys:
+                    if key in before:
+                        self.state[key] = before[key]
+                    else:
+                        self.state.pop(key, None)
+                self.state['revision'] = previous_revision
+                self._browser_snapshot = None
+                self._client_snapshots.clear()
+                raise
+            self.state['revision'] = max(previous_revision + 1, self.state['revision'])
+            self._browser_snapshot = None
+            self._client_snapshots.clear()
+        finally:
+            self.shell._transaction_depth = depth
+        # This invalidates only transient suggestion work, not saved results,
+        # paid claims or the person's conversations.
+        try:
+            self.prompt_suggestions.invalidate(clear_cache=False)
+        except Exception:
+            # The saved preference already disables future suggestion work.
+            # Transient cancellation cannot undo the committed reset outcome.
+            logging.getLogger(__name__).warning('Transient suggestion cleanup after preference reset failed')
 
     async def _update_suggestion_setting(self, args, origin, command_id, expected_revision,
                                          include_state, caller, admission_check, authority):
@@ -4231,6 +4288,9 @@ class AppService:
                     values += ({'recovery': self.management.recovery_admission_binding(target)},)
                 elif action == 'history.cleanup':
                     values += ({'origin': origin, 'callerSessionId': caller_session_id},)
+                elif action == 'maintenance.reset' and 'preferences' in args.get('parts', []):
+                    values += ({'origin': origin, 'callerSessionId': caller_session_id,
+                                'clientId': self.clients.current.get()},)
                 pending.append((self.management.command, values))
             elif action == "updates.failureDisposition":
                 if getattr(self.update_manager, '_manual_handoff_commit_unknown', False):

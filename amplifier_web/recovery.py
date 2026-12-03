@@ -3,6 +3,7 @@ import asyncio
 import copy
 from contextlib import contextmanager
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -378,9 +379,167 @@ async def cleanup(manager):
     return result
 
 
-async def reset(manager,args,command_id=None):
+PREFERENCE_RETAINED = ['Chats and history', 'This browser appearance and saved looks',
+    'Connections and computer access', 'Installation, service and security settings',
+    'Update preferences and release channel']
+
+
+def _preference_reset_owner(service, source):
+    source = source or {}
+    return (source.get('clientId', service.clients.current.get()), source.get('origin'),
+            source.get('callerSessionId'))
+
+
+def _preference_snapshot(manager):
+    """Only three bounded preference owners; never a conversation census."""
+    service = manager.service
+    from .staged_sources import owned_path
+    home = service.data_dir
+    owned_path(home / 'app.sqlite3', home)
+    info = home.lstat()
+    database = (home / 'app.sqlite3').lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022
+            or not stat.S_ISREG(database.st_mode) or database.st_uid != os.getuid()
+            or database.st_nlink != 1):
+        raise ValueError('Reset needs this installation’s unchanged private data folder.')
+    settings = service.state['settings']
+    value, revision = settings.get('suggestedMessages', False), settings.get('suggestedMessagesRevision', 0)
+    if type(value) is not bool or type(revision) is not int or revision < 0:
+        raise ValueError('Suggested-message preferences are invalid. Nothing was reset.')
+    return {'home': {'path': str(home), 'device': info.st_dev, 'inode': info.st_ino,
+                     'mode': info.st_mode, 'uid': info.st_uid,
+                     'databaseDevice': database.st_dev, 'databaseInode': database.st_ino},
+            'appearance': service.appearance.reset_snapshot(),
+            'suggestions': {'enabled': value, 'revision': revision,
+                'present': {key: key in settings for key in ('suggestedMessages', 'suggestedMessagesRevision')}},
+            'notifications': manager.notifications.reset_snapshot()}
+
+
+def _preference_archive(owner, operation, snapshot):
+    owner.validate(operation, owner.state['operations'][operation])
+    path = owner.home / 'backups' / operation / 'private-state.tar.gz'
+    from .notifications import PRESENTATION_DEFAULTS
+    notification = snapshot['notifications']
+    raw = notification['text']
+    values = json.loads(raw) if notification['present'] else {}
+    # Full private text is a live CAS witness only. A preference recovery point
+    # must not duplicate connection credentials or unrelated notification data.
+    before = {**snapshot, 'notifications': {
+        'present': notification['present'], 'parent': notification['parent'],
+        'identity': notification['identity'],
+        'sha256': hashlib.sha256(raw.encode('utf-8')).hexdigest() if raw is not None else None,
+        'presentation': {key: {'present': key in values,
+                              **({'value': values[key]} if key in values else {})}
+                         for key in PRESENTATION_DEFAULTS}}}
+    content = json.dumps({'version': 1, 'scope': 'preferences', 'operationId': operation,
+                          'before': before}, ensure_ascii=True).encode('utf-8')
+    if len(content) > 2 * 1024 * 1024:
+        raise ValueError('Preference recovery exceeds its bounded scope. Nothing was reset.')
+    with _private_backup_archive(path) as archive:
+        entry = tarfile.TarInfo('preferences.json')
+        entry.size, entry.mode = len(content), 0o600
+        archive.addfile(entry, io.BytesIO(content))
+    # The private preimage must be durable before the first preference effect.
+    with path.open('rb') as stream:
+        os.fsync(stream.fileno())
+    from .reset_retention import _sync_directory
+    _sync_directory(path.parent)
+
+
+def _check_preference_review(manager, args, source):
+    review = manager.preference_reset_review
+    if (not review or args.get('confirmation') != 'RESET'
+            or args.get('confirmationToken') != review['token']
+            or _preference_reset_owner(manager.service, source) != review['owner']):
+        raise ValueError('Preview Reset again in this client and confirm that choice.')
+    if _preference_snapshot(manager) != review['before']:
+        manager.preference_reset_review = None
+        raise ValueError('Preferences or installation identity changed. Preview Reset again.')
+    return review
+
+
+async def _reset_preferences(manager, args, command_id, source):
     from .reset_retention import Retention
     service = manager.service
+    if os.name == 'nt':
+        raise ValueError('Preference Reset is not available on Windows yet. Nothing was changed.')
+    if args.get('parts') != ['preferences']:
+        raise ValueError('Reset preferences separately from other app data.')
+    if not args.get('apply'):
+        async with service.lock:
+            manager.preference_reset_review = None
+            snapshot = _preference_snapshot(manager)
+            review = {'token': uuid.uuid4().hex, 'owner': _preference_reset_owner(service, source),
+                      'before': snapshot}
+            service.state['maintenance'] = {'resetPreview': {
+                'parts': ['preferences'], 'confirmationToken': review['token'],
+                'changes': ['Global appearance', 'Suggested messages', 'Notification presentation'],
+                'retained': list(PREFERENCE_RETAINED)},
+                'detail': 'Restore everyday preferences. Chats, connections and installation settings will be kept.'}
+            service._publish_changes(globals={'maintenance'})
+            manager.preference_reset_review = review
+        return
+    async with service.lock:
+        review = _check_preference_review(manager, args, source)
+    owner = Retention(service.data_dir)
+    operation = None
+    started = False
+    try:
+        await _settled_thread(owner.acquire)
+        if any(row.get('coverage') == 'preferences' and row['state'] != 'successful'
+               and row.get('preferenceEffect') != 'none' for row in owner.state['operations'].values()):
+            raise ValueError('An earlier preference reset has an unverified outcome. Review its retained recovery record first.')
+        from functools import partial
+        operation = await _settled_thread(partial(owner.begin, 'in-app', coverage='preferences'))
+        await _settled_thread(_preference_archive, owner, operation, review['before'])
+        async with service.lock:
+            if service.closed:
+                raise ValueError('The app is closing. Nothing was reset.')
+            _check_preference_review(manager, args, source)
+            manager.preference_reset_review = None
+            # Synchronous durable intent under the state lock, then the existing
+            # file owner followed by one SQLite preference/outcome transaction.
+            owner.preference_effect(operation, 'started')
+            started = True
+            notifications = manager.notifications.reset_presentation(review['before']['notifications'])
+            service._reset_preference_records(manager, review['before'], command_id, operation, notifications)
+    except BaseException:
+        if operation:
+            try:
+                await _settled_thread(owner.fail, operation)
+                if started:
+                    await manager.publish(maintenance={'phase': 'unknown', 'scope': 'preferences',
+                        'operationId': operation,
+                        'detail': 'Reset did not finish verifying its changes. The private recovery record was kept; nothing will be retried automatically.'})
+            except BaseException:
+                pass  # Preserve the original exception and durable started intent.
+        owner.close()
+        raise
+    try:
+        try:
+            def finish():
+                owner.preference_effect(operation, 'committed')
+                owner.succeed(operation)
+                return owner.cleanup()
+            result = await _settled_thread(finish)
+        except asyncio.CancelledError:
+            return True  # SQLite has the operation-bound terminal outcome.
+        except Exception:
+            result = {'cleanupComplete': False, 'retainedOperationId': operation}
+        try:
+            await manager.publish(maintenance={**service.state['maintenance'], 'resetRetention': result})
+        except (Exception, asyncio.CancelledError):
+            pass
+    finally:
+        owner.close()
+    return True
+
+
+async def reset(manager,args,command_id=None,*,source=None):
+    from .reset_retention import Retention
+    service = manager.service
+    if 'preferences' in args.get('parts', []):
+        return await _reset_preferences(manager, args, command_id, source)
     if not args.get('apply'):
         async with service.publishing.lock:
             return await _reset(manager, args)

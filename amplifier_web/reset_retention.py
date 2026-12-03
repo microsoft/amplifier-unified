@@ -160,6 +160,9 @@ class Retention:
         for operation, row in self.state["operations"].items():
             if _coverage(row) != "legacy" and self.state["version"] != SCOPED_LEDGER_VERSION:
                 raise ValueError("Reset recovery coverage requires its versioned ledger")
+            if ("preferenceEffect" in row and (row.get("coverage") != "preferences"
+                    or row["preferenceEffect"] not in ("none", "started", "committed"))):
+                raise ValueError("Unrecognized preference reset effect; recovery was kept")
             if (not re.fullmatch(r"[a-f0-9]{32}", operation)
                     or row.get("state") not in {"pending", "unresolved", "successful"}
                     or row.get("cleanup") not in {"pending", "retained", "removing", "removed", "incomplete"}
@@ -183,6 +186,7 @@ class Retention:
                "members": [], "cleanup": "pending", "errors": []}
         if coverage != "legacy":
             row["coverage"] = coverage
+            row["preferenceEffect"] = "none"
             # Old code ignores unknown row keys and would prune by global order.
             # Publish this version and the scoped intent in the SAME save before
             # creating members or permitting any preference effect. Member
@@ -228,6 +232,17 @@ class Retention:
                                   "failed-replacement": str(locations[1][1] / "failed")}
             self.save()
         return operation
+
+    def preference_effect(self, operation, phase):
+        """Persist the existing reset's effect boundary, never retry its action."""
+        row = self.state["operations"][operation]
+        if row.get("coverage") != "preferences" or row["state"] != "pending":
+            raise ValueError("The preference reset is not pending")
+        previous = row.get("preferenceEffect")
+        if (previous, phase) not in {("none", "started"), ("started", "committed")}:
+            raise ValueError("The preference reset effect cannot be replayed")
+        row["preferenceEffect"] = phase
+        self.save()
 
     def fail(self, operation):
         self.state["operations"][operation]["state"] = "unresolved"

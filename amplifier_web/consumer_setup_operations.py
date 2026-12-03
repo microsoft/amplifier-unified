@@ -400,6 +400,84 @@ def online_confirmation(found):
     return {"channel": channel, "operation": _fingerprint(saved) if saved is not None else None}
 
 
+def repair_info(home):
+    """Assess this serving host's external Repair entry, without running it.
+
+    An unfinished operation must not cause the web host to execute an old
+    launcher or retry a command. The external installer retains all final
+    admission and confirmation checks.
+    """
+    from . import consumer_setup_discovery as discovery
+    from .consumer_online import default_destination, _repair_target, _check_repair_target
+    platform = {"win32": "windows", "linux": "linux", "darwin": "macos"}.get(sys.platform, "other")
+    result = {"schemaVersion": 1, "platform": platform, "status": "unverified",
+              "guideUrl": "https://github.com/microsoft/amplifier-unified/blob/main/docs/RESET.md",
+              "message": "Open the installer on this computer to check its installation. Your files have not been changed."}
+    if platform == "windows":
+        # Native Setup owns task, payload and private-folder admission. Do not
+        # project a POSIX command or an executable web action.
+        try:
+            value = installation.record(home)
+            result.update(status="available", installation={key: value[key] for key in ("root", "home", "version")},
+                          message="Open Amplifier Setup on this computer and choose Repair. Keep your existing data.")
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            pass
+        return result
+    if platform not in {"linux", "macos"}:
+        return result
+    try:
+        with _repair_target(home) as target:
+            root = (Path(installation.record(home, repair=True)["root"])
+                    if os.path.lexists(Path(home) / installation.BINDING) else default_destination())
+            found = discovery.discover(root)
+            _check_repair_target(target, found)
+            root = installation._root(found["root"])
+            saved = read(root / RECORD) if os.path.lexists(root / RECORD) else None
+            if saved is not None:
+                _, same = _handle({"id": saved.get("id"), "root": str(root)})
+                if same != saved:
+                    raise ValueError("The setup operation changed during assessment.")
+            confirmation = online_confirmation(found)
+            command = _repair_command(Path(home)) if saved is None or _finished(saved) else None
+            repeated = discovery.discover(root)
+            _check_repair_target(target, repeated, found)
+            if online_confirmation(repeated) != confirmation:
+                raise ValueError("The setup operation or channel changed during assessment.")
+            result.update(status="available", channel=confirmation["channel"],
+                          installation={"root": str(root), "home": str(home), "kind": found["kind"]},
+                          message="Run the installer on this computer to repair Amplifier, keeping your chats and settings.")
+            if saved is not None and not _finished(saved):
+                result.update(status="unfinished", operation={"id": saved["id"], "status": "unfinished"},
+                              message="An earlier setup has not finished. Reopen the same installer to check it before starting another repair.")
+            elif command:
+                result["command"] = command
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        # No raw exception, private receipt or environment enters a client view.
+        pass
+    return result
+
+
+def _repair_command(home):
+    """An exact installed CLI route; source checkouts offer installer guidance."""
+    from importlib.metadata import distribution
+    from .consumer_setup_discovery import _bootstrap
+    import shlex
+    try:
+        prefix = Path(sys.prefix).resolve(strict=True)
+        module = Path(__file__).resolve(strict=True).parent
+        selected = Path(distribution("amplifier-unified").locate_file("amplifier_web")).resolve(strict=True)
+        if module != selected or not module.is_relative_to(prefix):
+            return None
+        executable = Path(sys.executable)
+        owner, _ = _bootstrap([str(executable)])
+        if owner != prefix:
+            return None
+        return shlex.join([str(executable), "-B", "-I", "-m", "amplifier_web.cli",
+                           "--data-dir", str(home), "repair"])
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, ImportError):
+        return None
+
+
 def _require_online(expected, found):
     if expected is not None and expected != online_confirmation(found):
         raise ValueError("The saved setup operation or update channel changed. Check it again before continuing.")

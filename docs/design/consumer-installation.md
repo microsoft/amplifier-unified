@@ -30,6 +30,27 @@ owners. These tasks share assessment and operation identity, not destructive
 fallbacks or a second recovery store. The mechanics and current limits below
 remain evidence for individual paths, not a claim of complete parity.
 
+### Current in-app Repair and preference Reset boundary
+
+The browser reads a host-bound Repair assessment from `maintenance.repairInfo`.
+It names the connected installation, offers the installer guide, and can reveal
+the verified installed terminal command for a headless host. Reading the page
+does not prepare software, invoke a prior launcher or start Repair. An unfinished
+operation is reported without a new command. Native entry and the external
+installer retain the actual identity, consent and replacement owners; browser
+OS detection never selects another machine's repair path.
+
+The first consumer Reset scope is **preferences**, on POSIX hosts only. It names
+Global appearance, suggested messages and notification presentation, and does
+not claim a complete clean start. Preview binds the originating client and exact
+owner preimages. Confirmation applies only those three owners under the existing
+reset journal, with a targeted recovery archive and an operation-bound durable
+outcome. Notification delivery credentials are neither reset nor copied into
+that archive. A partial or unknown effect cannot be replayed. Browser-local
+profiles, other appearance records, connections, access grants, installation and
+TLS identity, update choices, chats, drafts and queues remain outside this scope.
+The older broad recovery command remains a separate explicitly selected path.
+
 Setup installs a complete, selected application payload. The runtime, host,
 included conversation modules and required dependencies arrive together; a
 consumer must not need a package registry connection to assemble them. Provider
