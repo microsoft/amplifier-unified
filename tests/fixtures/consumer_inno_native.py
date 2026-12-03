@@ -60,6 +60,42 @@ RETAINED_NATIVE_ORIGINAL = {
     "source": "c34afabe8bec5f422c10ea16b8180cef66d27c8d", "artifactId": 15672107429,
     "transportSha256": "5f2deb40326ebb071a7690bcec340cbc0d7a415214ce73fd791ab055bb6eb6ff",
 }
+# Exact literal messages from WorkspaceChecks.cs at this native source only.
+# CallerArgumentExpression includes the lambda and its original whitespace.
+WORKSPACE_TIMEOUT_SOURCE = "c34afabe8bec5f422c10ea16b8180cef66d27c8d"
+WORKSPACE_TIMEOUT_MESSAGES = frozenset([
+    "Synthetic workspace did not render.",
+    *("Workspace check timed out: " + condition for condition in (
+        "() => (view = Descendant<WorkspaceBrowser>(window))?.CoreWebView2 != null",
+        "() => Windows().Length == 1",
+        "() => firstWindow.IntegratedHeader",
+        "() => Hit(firstWindow, ((FrameworkElement)firstWindow.Content).PointToScreen(new Point(220, 15))) == 2",
+        "() => firstWindow.IntegratedHeader\n"
+        "                && Hit(firstWindow, ((FrameworkElement)firstWindow.Content).PointToScreen(new Point(220, 15))) == 2",
+        "() => !firstWindow.IntegratedHeader",
+        "() => Windows().Length == 2",
+        "() => firstWindow.IsActive",
+        "() => Windows().Length == 3",
+        "() => Windows().Length == 4",
+        "() => setupReceived",
+        "() => owner.LocalServiceMessage != null",
+        "() => currentWindow.IsActive",
+        "() => local.Entries == entries + 1",
+        "() => window.Destination == requested && page.Redemptions == redemptions + 1",
+        "() => window.IsActive",
+        "() => local.Entries == entries + 2",
+        "() => local.Entries == entries + 3",
+        "() => Descendant<System.Windows.Controls.TextBlock>(failed)?.Text.StartsWith(\n"
+        '            "Amplifier could not open its workspace.", StringComparison.Ordinal) == true',
+        "() => failed.IsActive",
+    )),
+    *("Native header state did not settle: " + script for script in (
+        "window.amplifierWindow.getState().scale",
+        "window.amplifierWindow.getState().visible",
+        "Boolean(document.querySelector('iframe')?.contentWindow.document.getElementById('workspace-check'))",
+        "window.syntheticEntryReady === true",
+    )),
+])
 
 
 def load(name, path):
@@ -439,7 +475,30 @@ def native_before_repair(root):
     account.need(result.returncode == 0, "Native process absence was not verified before repair")
 
 
-def native_result(path, required):
+def workspace_timeout(path, source):
+    """Retain one source-owned literal, never private exception or stack text."""
+    if source != WORKSPACE_TIMEOUT_SOURCE:
+        return {"status": "source-mismatch"}
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(64 * 1024 + 1)
+    except FileNotFoundError:
+        return {"status": "missing"}
+    except OSError:
+        return {"status": "unreadable"}
+    if len(raw) > 64 * 1024:
+        return {"status": "too-large"}
+    try:
+        message = raw.decode("utf-8").replace("\r\n", "\n").partition("\n   at ")[0]
+    except UnicodeError:
+        return {"status": "invalid"}
+    for literal in WORKSPACE_TIMEOUT_MESSAGES:
+        if message == "System.TimeoutException: " + literal:
+            return {"status": "recognized", "source": WORKSPACE_TIMEOUT_SOURCE, "condition": literal}
+    return {"status": "unrecognized"}
+
+
+def native_result(path, required, *, source=None):
     """Project a bounded result even on failure; never publish native text logs."""
     try:
         with path.open("rb") as stream:
@@ -467,6 +526,8 @@ def native_result(path, required):
             "IOException", "UnauthorizedAccessException", "COMException", "ArgumentException",
             "ArgumentOutOfRangeException", "ObjectDisposedException", "WebView2RuntimeNotFoundException",
         } else "unrecognized"
+        if kind == "TimeoutException" and value.get("passed") is False and path.name == "workspace.json":
+            report["timeoutCondition"] = workspace_timeout(path.with_name("workspace-failure.txt"), source)
     return report
 
 
@@ -594,7 +655,7 @@ def run_retained_native(validator_root, receipt, *, github=None):
                 report["commands"].append({"argument": argument, "exitCode": result.returncode, "exited": True})
             finally:
                 if argument == "--workspace-self-test":
-                    report["workspace"] = native_result(results / "workspace.json", required)
+                    report["workspace"] = native_result(results / "workspace.json", required, source=expected["source"])
             account.need(result.returncode == 0, "The retained native workspace did not succeed")
         account.need(all(report["workspace"].get(key) is True for key in required),
                      "The native workspace or its cleanup is incomplete")
@@ -666,7 +727,7 @@ def native_checks(root, prepared, exchange):
             finally:
                 if argument in receipts:
                     name, key, required = receipts[argument]
-                    report[key] = native_result(results / name, required)
+                    report[key] = native_result(results / name, required, source=selected_desktop["source"])
             account.need(result.returncode == 0, "The installed native self-test did not succeed")
             if argument in receipts:
                 account.need(report[key]["resultStatus"] == "read", "Missing bounded native result")

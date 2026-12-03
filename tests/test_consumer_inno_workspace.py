@@ -191,6 +191,92 @@ def test_failed_command_keeps_safe_result_and_never_replays(retained, monkeypatc
     assert not any(text in n.receipt.read_text() for text in ("private native", "private output", "private-artifact-token"))
 
 
+@pytest.mark.parametrize("condition", [
+    "Workspace check timed out: () => firstWindow.IntegratedHeader",
+    "Native header state did not settle: window.amplifierWindow.getState().scale",
+    "Synthetic workspace did not render.",
+    "Workspace check timed out: () => firstWindow.IntegratedHeader\n"
+    "                && Hit(firstWindow, ((FrameworkElement)firstWindow.Content).PointToScreen(new Point(220, 15))) == 2",
+    "Workspace check timed out: () => Descendant<System.Windows.Controls.TextBlock>(failed)?.Text.StartsWith(\n"
+    '            "Amplifier could not open its workspace.", StringComparison.Ordinal) == true',
+])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_timeout_projection_retains_exact_source_condition_without_private_stack(tmp_path, condition, newline):
+    result = tmp_path / "workspace.json"
+    result.write_text(json.dumps({"passed": False, "failureType": "TimeoutException", "message": "private result"}))
+    private = "System.TimeoutException: " + condition + "\n   at PRIVATE_PATH(PRIVATE_CREDENTIAL): line 77"
+    result.with_name("workspace-failure.txt").write_bytes(private.replace("\n", newline).encode())
+    report = case.native_result(result, ("passed",), source=ORIGINAL["source"])
+    assert report == {"passed": False, "failureType": "TimeoutException", "resultStatus": "read",
+        "timeoutCondition": {"status": "recognized", "source": ORIGINAL["source"], "condition": condition}}
+    assert "PRIVATE" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("message", [
+    "System.TimeoutException: private content",
+    "System.TimeoutException: Workspace check timed out: () => privateCondition",
+    "System.TimeoutException: Synthetic workspace did not render. PRIVATE_EXTRA",
+    "System.TimeoutException: Synthetic workspace did not render.\nPRIVATE_EXTRA\n   at Private.Stack()",
+    "System.IO.IOException: Synthetic workspace did not render.",
+    "private prefix\nSystem.TimeoutException: Synthetic workspace did not render.",
+    "System.TimeoutException: private content\n   at System.TimeoutException: Synthetic workspace did not render.",
+])
+def test_unknown_timeout_text_is_refused_not_trimmed_searched_or_exported(tmp_path, message):
+    path = tmp_path / "workspace-failure.txt"
+    path.write_text(message)
+    assert case.workspace_timeout(path, ORIGINAL["source"]) == {"status": "unrecognized"}
+
+
+@pytest.mark.parametrize("source", [None, "0" * 40, "private unexpected source"])
+def test_timeout_allowlist_requires_exact_native_source_before_reading(tmp_path, monkeypatch, source):
+    monkeypatch.setattr(Path, "open", lambda *a, **kw: pytest.fail("Wrong source must not read diagnostic"))
+    assert case.workspace_timeout(tmp_path / "workspace-failure.txt", source) == {"status": "source-mismatch"}
+
+
+@pytest.mark.parametrize("content,status", [(None, "missing"), (b"\xff", "invalid"),
+    (b"System.TimeoutException: Synthetic workspace did not render.\n   at " + b"x" * 65536, "too-large")])
+def test_timeout_private_file_is_bounded_and_missing_or_invalid_is_not_a_condition(tmp_path, content, status):
+    path = tmp_path / "workspace-failure.txt"
+    if content is not None: path.write_bytes(content)
+    assert case.workspace_timeout(path, ORIGINAL["source"]) == {"status": status}
+
+
+def test_timeout_unreadable_private_file_is_not_exported(tmp_path, monkeypatch):
+    def refused(*a, **kw): raise PermissionError("private read refusal")
+    monkeypatch.setattr(Path, "open", refused)
+    assert case.workspace_timeout(tmp_path / "workspace-failure.txt", ORIGINAL["source"]) == {"status": "unreadable"}
+
+
+@pytest.mark.parametrize("name,passed,kind", [("result.json", False, "TimeoutException"),
+    ("workspace.json", True, "TimeoutException"), ("workspace.json", False, "InvalidDataException")])
+def test_only_failed_workspace_timeout_reads_its_private_condition(tmp_path, monkeypatch, name, passed, kind):
+    path = tmp_path / name
+    path.write_text(json.dumps({"passed": passed, "failureType": kind}))
+    monkeypatch.setattr(case, "workspace_timeout", lambda *a: pytest.fail("No workspace timeout to inspect"))
+    assert "timeoutCondition" not in case.native_result(path, ("passed",), source=ORIGINAL["source"])
+
+
+def test_retained_timeout_condition_is_projected_before_cleanup_and_stays_failed(retained, monkeypatch):
+    n = retained
+    condition = "Workspace check timed out: () => firstWindow.IntegratedHeader"
+    n.workspace.update(passed=False, failureType="TimeoutException")
+    def run(command, **options):
+        result = n.run(command, **options)
+        if command[1] == "--workspace-self-test":
+            (n.results / "workspace-failure.txt").write_text("System.TimeoutException: " + condition
+                + "\n   at PRIVATE_PATH(PRIVATE_CREDENTIAL)")
+            return SimpleNamespace(returncode=1)
+        return result
+    monkeypatch.setattr(case.subprocess, "run", run)
+    report = case.run_retained_native(n.validator, n.receipt)
+    assert report["ok"] is False and report["workspace"]["passed"] is False
+    assert report["workspace"]["timeoutCondition"] == {
+        "status": "recognized", "source": ORIGINAL["source"], "condition": condition}
+    assert len(n.calls) == 2 and report["commands"][-1]["exitCode"] == 1
+    assert all(report["cleanup"].values()) and not n.results.exists()
+    assert "PRIVATE" not in n.receipt.read_text()
+
+
 @pytest.mark.parametrize("content,status", [(None, "missing"), (b"private malformed output", "invalid"),
                                           (b"[]", "invalid"), (b"x" * 65537, "too-large")])
 def test_exit_zero_without_valid_workspace_proof_is_not_a_pass(retained, monkeypatch, content, status):
