@@ -23,17 +23,27 @@ redirects already accepted work. Unavailable targets remain identified and recov
 ## Setup and settings
 
 A ready installation is reused without another dashboard or permission ceremony.
-When setup is needed, Unified opens Amplifier Reach's existing setup for the selected
-computer. Native installers share the selected released component and installation
+When setup is needed, Unified integrates Amplifier Reach's existing setup into
+the guided journey for the selected computer. A fresh full native installation
+configures local computer/browser use by default and guides required OS consent;
+denied optional access leaves a usable installation with truthful capabilities.
+Native installers share the selected released component and installation
 owner. They preserve app identity and existing grants; they do not launch competing
 helpers or register a second owner of the same browser extension.
 
-**Settings → Computers** lists connections and their observed readiness, with a
-single Manage handoff. The composer selects among those computers. Setup reports the
+**Settings → Computers** lists connections and their observed readiness. One
+**Link computer** journey verifies the peer, presents monitoring/workspace and
+supported computer/browser access together, and invokes each legitimate grant
+owner. **Manage access** revisits capabilities for that same verified identity.
+The composer selects among those computers. Setup reports the
 specific unfinished OS step or unavailable session rather than exposing internal
 transports, credentials or test evidence. A setup handoff is authenticated and
 short-lived; bearer credentials never appear in browser URLs, transcript or tool
 arguments. A linked Unified instance is not implicitly a control connection.
+An approved subset remains usable when another capability is unavailable or
+declined. Matching names never merge identities, and linking never copies
+credentials or grants reverse control. Headless linking uses explicit operator
+approval and does not install a display or expose control by default.
 
 ## Work, interruption and recovery
 

@@ -64,6 +64,12 @@ Explicit Open chat / Compose / Settings -> deliberate focus transition
    stop only its validated installation-owned local service, with an informed
    choice if work may be interrupted. Remote and separately owned services continue.
    Viewing or chat pairing grants no service-control or computer-use authority.
+   An app-only maintenance relaunch is distinct from ordinary Quit: it leaves
+   unchanged host work running and preserves the existing windows, destinations,
+   drafts and reading position. Background-only maintenance opens no workspace.
+   The [shared update policy](../docs/UPDATES.md#one-consumer-maintenance-experience)
+   owns the one-action, wait and supported-suspension interaction. No visible
+   window alone is not evidence that a replacement is safe.
    Broken: closing a view kills work, or Quit stops a remote service.
    Affected: desktop users and other observers.
 
@@ -95,4 +101,5 @@ What minimum host release can be established by a focused compatibility matrix?
 
 | Date | Change | Basis |
 | --- | --- | --- |
+| 2026-12-03 | Distinguish app maintenance from ordinary Quit and preserve presentation and work. | Direct product-owner instruction for one least-interruptive update experience; implementation and platform evidence remain separate. |
 | 2026-10-20 | Name DC1–6 and separate shared desktop behavior from platform presentation. | Product-owner approval to align vision/contracts across the Mac client and Unified, including the planned Windows experience; existing desktop requirements preserved. |

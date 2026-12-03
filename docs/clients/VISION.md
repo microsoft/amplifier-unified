@@ -88,6 +88,14 @@ People understand which host, workspace or conversation a change affects and
 when it becomes effective. Another device can observe that change without losing
 its user's unfinished settings edits. Device capabilities remain device-specific.
 
+One Settings entry groups everyday tasks into General, AI & tools, Computers,
+Appearance & notifications, Updates & repair, and Privacy & data. Search and
+existing deep links reach the same editors. Show the named device, host, browser
+or new-chat scope without making the person learn configuration storage.
+Native-only preferences remain available when a host is unreachable. This is
+accepted consumer direction; changing navigation does not migrate stored values
+or imply that every client already implements it.
+
 ### 6. Authority survives changes of interface
 An interface presents the host's actual permissions, ownership and capabilities.
 A new display does not grant new execution authority. Public operations give
@@ -162,7 +170,8 @@ consumer record does not change the AHP/ACP destination or claim current parity.
 
 [Computers through Amplifier Reach](../../contracts/computers.v1.md) provides browser
 and desktop control through one independent capability owner. The composer selects a
-computer; Settings lists connections and hands setup to Amplifier Reach. Existing
-ready installations need no additional dashboard. Browser screen sharing remains
+computer; Settings lists connections and integrates Amplifier Reach's setup in
+the same local setup or Link computer journey. The independent approval owners
+remain authoritative. Existing ready installations need no additional dashboard. Browser screen sharing remains
 an optional view-only alternative. This replaces the old control extension and
 UI-use settings rather than adding another control stack beside them.
