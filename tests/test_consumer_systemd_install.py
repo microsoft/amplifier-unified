@@ -130,6 +130,8 @@ def test_installed_phase_network_guard_precedes_output_and_product_load(installe
     monkeypatch.setattr(sys, 'platform', 'linux')
     monkeypatch.setattr(Path, 'home', lambda: Path('/home/lifecycle42'))
     monkeypatch.setattr(os, 'readlink', lambda name: namespace if name == '/proc/self/ns/net' else manager)
+    monkeypatch.setattr(f, 'process_birth', lambda pid: '100')
+    monkeypatch.setattr(Path, 'stat', lambda path, **kw: SimpleNamespace(st_uid=20073))
     monkeypatch.setattr(socket, 'if_nameindex', lambda: interfaces)
     monkeypatch.setattr(Path, 'mkdir', lambda *a, **kw: pytest.fail('No output'))
     resource = {'schemaVersion': 1, 'guestUuid': f.GUEST, 'taskId': f.TASK, 'uid': 20073,
@@ -137,6 +139,121 @@ def test_installed_phase_network_guard_precedes_output_and_product_load(installe
                 'initNamespace': 'net:[1]', 'managerPid': 123, 'managerBirth': '100'}
     with pytest.raises(ValueError, match='network phase'):
         f.InstalledJourney(installed_request, resource, phase)
+
+
+@pytest.fixture
+def installed_admission(installed_request, monkeypatch):
+    """Keep the actual admission owner while substituting already-tested inputs."""
+    import hashlib
+    import os
+    import amplifier_web
+    from amplifier_web import consumer_composition, consumer_runtime
+    f = public_fixture()
+    resource = {'schemaVersion': 1, 'guestUuid': f.GUEST, 'taskId': f.TASK, 'uid': 20073,
+                'home': '/home/lifecycle42', 'managerNamespace': 'net:[2]',
+                'initNamespace': 'net:[1]', 'managerPid': 123, 'managerBirth': '100'}
+    observed = {'namespace': 'net:[2]', 'birth': '100', 'uid': 20073,
+                'namespaceReads': [], 'birthReads': [], 'artifacts': []}
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    monkeypatch.setattr(os, 'getuid', lambda: 20073)
+    monkeypatch.setattr(Path, 'home', lambda: Path('/home/lifecycle42'))
+    original_readlink = os.readlink
+    def readlink(path):
+        if not str(path).startswith('/proc/'):
+            return original_readlink(path)
+        observed['namespaceReads'].append(path)
+        if path != '/proc/self/ns/net':
+            raise PermissionError(path)
+        if isinstance(observed['namespace'], Exception):
+            raise observed['namespace']
+        return observed['namespace']
+    monkeypatch.setattr(os, 'readlink', readlink)
+    monkeypatch.setattr(socket, 'if_nameindex', lambda: [(1, 'lo')])
+    def birth(pid):
+        observed['birthReads'].append(pid)
+        return observed['birth']
+    monkeypatch.setattr(f, 'process_birth', birth)
+    original_stat = Path.stat
+    def stat(path, **kw):
+        if path == Path('/proc/123'):
+            return SimpleNamespace(st_uid=observed['uid'])
+        if path == Path('/home/lifecycle42'):
+            return SimpleNamespace(st_uid=20073)
+        return original_stat(path, **kw)
+    monkeypatch.setattr(Path, 'stat', stat)
+    fixture = b'qualified fixture input'
+    recipe = json.dumps(installed_request['baseline']['recipe']).encode()
+    installed_request['fixtureHashes'] = dict.fromkeys(f.FIXTURES, hashlib.sha256(fixture).hexdigest())
+    installed_request['baseline']['recipeSha256'] = hashlib.sha256(recipe).hexdigest()
+    monkeypatch.setattr(f, 'proof_api', lambda: SimpleNamespace(
+        read=lambda path: recipe if path.name == 'recipe.json' else fixture))
+    monkeypatch.setattr(amplifier_web, '__file__', str(Path(installed_request['controller']) / 'amplifier_web/__init__.py'))
+    monkeypatch.setattr(consumer_runtime, 'load_runtime', lambda *a, **kw: SimpleNamespace(
+        python=Path(sys.executable), manifest={'version': f.BASELINE[0], 'source': f.BASELINE[1]}))
+    monkeypatch.setattr(consumer_composition, 'verify_artifact', lambda path, expected: observed['artifacts'].append(path.name))
+    monkeypatch.setattr(Path, 'mkdir', lambda *a, **kw: pytest.fail('No output'))
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: pytest.fail('No process or service effect'))
+    return f, installed_request, resource, observed
+
+
+@pytest.mark.parametrize('phase', ['install', 'journey'])
+def test_original_root_namespace_proof_needs_no_peer_proc_access(installed_admission, phase):
+    f, value, resource, observed = installed_admission
+    if phase == 'journey':
+        resource['managerNamespace'] = observed['namespace'] = resource['initNamespace']
+    assert f.admitted(value, resource, phase) is value
+    assert observed['namespaceReads'] == ['/proc/self/ns/net']
+    assert observed['birthReads'] == [123, 123]
+    assert observed['artifacts'] == ['application.zip', 'runtime.zip', 'manifest.json']
+
+
+@pytest.mark.parametrize('field,value', [
+    ('managerNamespace', 'net:[3]'), ('managerNamespace', 'unobserved'),
+    ('managerNamespace', None), ('initNamespace', 'unobserved'),
+    ('initNamespace', None), ('managerPid', 124), ('managerPid', True),
+    ('managerBirth', '101'), ('managerBirth', None), ('managerBirth', 100),
+    ('uid', 20074), ('guestUuid', 'foreign'), ('taskId', 'foreign')])
+def test_changed_or_malformed_original_resource_refuses_before_effects(installed_admission, field, value):
+    f, request, resource, observed = installed_admission
+    resource[field] = value
+    with pytest.raises((ValueError, FileNotFoundError)):
+        f.InstalledJourney(request, resource, 'install')
+    assert observed['artifacts'] == []
+
+
+@pytest.mark.parametrize('phase', ['observe', '', None])
+def test_unknown_network_phase_refuses_before_effects(installed_admission, phase):
+    f, value, resource, observed = installed_admission
+    with pytest.raises(ValueError, match='network phase'):
+        f.InstalledJourney(value, resource, phase)
+    assert observed['artifacts'] == []
+
+
+@pytest.mark.parametrize('field,value', [('birth', None), ('birth', '101'), ('uid', 20074)])
+@pytest.mark.parametrize('when', ['before', 'after'])
+def test_manager_replacement_or_foreign_uid_refuses_before_effects(installed_admission, monkeypatch,
+                                                                 field, value, when):
+    from amplifier_web import consumer_composition
+    f, request, resource, observed = installed_admission
+    if when == 'before':
+        observed[field] = value
+    else:
+        def verify(path, expected):
+            observed['artifacts'].append(path.name)
+            if path.name == 'manifest.json':
+                observed[field] = value
+        monkeypatch.setattr(consumer_composition, 'verify_artifact', verify)
+    with pytest.raises(ValueError, match='manager identity changed'):
+        f.InstalledJourney(request, resource, 'install')
+    assert len(observed['artifacts']) == (0 if when == 'before' else 3)
+
+
+def test_unreadable_self_namespace_is_not_replaced_by_original_proof(installed_admission):
+    f, request, resource, observed = installed_admission
+    observed['namespace'] = PermissionError('self namespace unavailable')
+    with pytest.raises(PermissionError, match='self namespace'):
+        f.InstalledJourney(request, resource, 'install')
+    assert observed['artifacts'] == []
 
 
 def test_lost_action_response_is_recorded_once_and_never_replayed(tmp_path):

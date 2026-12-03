@@ -264,6 +264,7 @@ def update_request(value):
 
 def admitted(value, resource, phase):
     """No output, HTTP, subprocess or product effect precedes this guard."""
+    import re
     value = update_request(value)
     closed(resource, ('schemaVersion', 'guestUuid', 'taskId', 'uid', 'home',
                       'managerNamespace', 'initNamespace', 'managerPid', 'managerBirth'), 'resource proof')
@@ -271,18 +272,31 @@ def admitted(value, resource, phase):
             or type(resource['schemaVersion']) is not int or resource['schemaVersion'] != 1 or resource['guestUuid'] != GUEST
             or resource['taskId'] != TASK or resource['uid'] != value['uid']
             or resource['home'] != value['home'] or type(resource['managerPid']) is not int
-            or resource['managerPid'] <= 1):
+            or resource['managerPid'] <= 1
+            or not isinstance(resource['managerBirth'], str)
+            or not re.fullmatch(r'[1-9][0-9]*', resource['managerBirth'])):
         raise ValueError('The exact owned account/resource is unavailable')
+    if (phase not in ('install', 'journey')
+            or any(not isinstance(resource[name], str)
+                   or not re.fullmatch(r'net:\[[1-9][0-9]*\]', resource[name])
+                   for name in ('managerNamespace', 'initNamespace'))):
+        raise ValueError('The user-manager network phase differs from this request')
+    def same_manager():
+        if (process_birth(resource['managerPid']) != resource['managerBirth']
+                or Path(f"/proc/{resource['managerPid']}").stat().st_uid != value['uid']):
+            raise ValueError('The original user manager identity changed')
+    same_manager()
     actual = os.readlink('/proc/self/ns/net')
-    manager = os.readlink(f"/proc/{resource['managerPid']}/ns/net")
+    # Like consumer_linux_network.prove(host_namespace=...), retain the
+    # privileged owner's original observation across the account boundary.
+    # A same-UID systemd manager can deny reads of its namespace symlink.
+    # The controller entered that witnessed namespace before dropping UID;
+    # self namespace and the original manager's UID/birth still must match.
     isolated = resource['managerNamespace'] != resource['initNamespace']
-    if (actual != manager or actual != resource['managerNamespace']
+    if (actual != resource['managerNamespace']
             or isolated != (phase == 'install')
             or isolated and [name for _, name in socket.if_nameindex()] != ['lo']):
         raise ValueError('The user-manager network phase differs from this request')
-    if (process_birth(resource['managerPid']) != resource['managerBirth']
-            or Path(f"/proc/{resource['managerPid']}").stat().st_uid != value['uid']):
-        raise ValueError('The original user manager identity changed')
     for key in ('root', 'output', 'inputs', 'controller'):
         path = Path(value[key])
         if path.resolve() != path or path.parent.stat().st_uid != os.getuid():
@@ -305,6 +319,7 @@ def admitted(value, resource, phase):
         raise ValueError('The baseline recipe differs from the original public bytes')
     for key, filename in (('application', 'application.zip'), ('runtime', 'runtime.zip'), ('manifest', 'manifest.json')):
         consumer_composition.verify_artifact(folder / filename, value['baseline']['recipe'][key])
+    same_manager()
     return value
 
 
