@@ -44,17 +44,41 @@ def local_browser_boundary(payload, digest, task):
         if request_created: request_path.unlink(missing_ok=True)
         (task/'local-browser-trust-result.json').write_text(json.dumps(result,indent=2))
 
-def qualified_home(home, payload, digest, task):
-    """Use only the Windows fixture's real, unactivated owned generation."""
+def qualified_home(home, payload, digest, task, *, lifecycle=False):
+    """Use only a real, unactivated generation belonging to this fixture."""
     from amplifier_web.consumer_updates import runtime_qualification, runtime_delivery
     from amplifier_web.consumer_runtime import load_runtime
     home = home.absolute()
-    if (sys.platform != 'win32' or home != task.parent / 'app'
+    original_qualification = None
+    if sys.platform == 'linux' and lifecycle:
+        import stat
+        from amplifier_web.consumer_installation import _read
+        if (os.getuid() == 0 or os.geteuid() != os.getuid() or home != task.parent / 'app'
+                or home.resolve(strict=True) != home or payload.resolve(strict=True) != payload
+                or task.resolve() != task or not payload.is_relative_to(home)):
+            raise ValueError('Use this ordinary account’s exact unactivated lifecycle generation')
+        directory = payload
+        while True:
+            info = directory.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o022):
+                raise ValueError('The lifecycle generation must remain owned by this account')
+            if directory == task.parent:
+                break
+            directory = directory.parent
+        if os.path.lexists(home / 'updates/application-active.json'):
+            raise ValueError('The lifecycle fixture must not activate a generation')
+        # Read the staging owner's actual private proof, not a manufactured
+        # baseline. runtime_qualification also binds its canonical directory.
+        original_qualification = _read(payload.parent / 'validated.json')
+    elif (sys.platform != 'win32' or home != task.parent / 'app'
             or home.resolve(strict=True) != home or not home.is_dir()):
         raise ValueError('Use the existing owned Windows qualification home')
     runtime = load_runtime(payload, expected_sha256=digest)
     qualification, _ = runtime_qualification(home, payload)
     runtime_delivery(runtime, qualification)
+    if original_qualification is not None and qualification != original_qualification:
+        raise ValueError('The lifecycle generation qualification changed while being read')
     return home
 
 MARKER='Packaged Work completed this synthetic offline turn.'
@@ -169,6 +193,9 @@ async def exercise_wait_actions(app, port, workspace, inference, result):
                     if len(raw) > 8 * 1024 * 1024:
                         raise RuntimeError('The lifecycle response exceeded its bounded size')
                 if response.status != status:
+                    result['unexpectedHttp'] = {'method': method, 'path': path,
+                        'status': response.status, 'expectedStatus': status,
+                        'action': body.get('action') if isinstance(body, dict) else None}
                     raise RuntimeError('Unexpected lifecycle HTTP response: ' + str(response.status))
                 return json.loads(raw)
 
@@ -357,18 +384,20 @@ def arguments(argv=None):
     parser.add_argument('--payload',type=Path,required=True)
     parser.add_argument('--manifest-sha256',required=True)
     parser.add_argument('--output',type=Path,required=True)
-    parser.add_argument('--qualified-home',type=Path,help='Existing canonical staged generation owner, Windows only')
+    parser.add_argument('--qualified-home',type=Path,help='Existing canonical staged generation owner (Windows or Linux lifecycle)')
     parser.add_argument('--windows-firewall-group',help='Existing exact group owned by the native installation fixture')
     parser.add_argument('--linux-host-network-namespace',help='Original namespace observed before unshare by the owning fixture')
     parser.add_argument('--lifecycle-wait',action='store_true',help='Linux HTTP wait/cancel proof with a controlled target; never installation or replacement')
     args=parser.parse_args(argv)
-    if args.lifecycle_wait and (sys.platform!='linux' or args.qualified_home):
-        parser.error('Lifecycle action proof uses only a new owned Linux home')
+    if args.lifecycle_wait and (sys.platform!='linux' or not args.qualified_home):
+        parser.error('Lifecycle action proof requires an owned, qualified Linux generation')
     return args
 
 
 def packaged_main(args):
     payload=args.payload.resolve(); digest=args.manifest_sha256; task=args.output.resolve()
+    if args.lifecycle_wait and (args.payload.absolute()!=payload or args.output.absolute()!=task):
+        raise ValueError('Lifecycle payload and output paths must not contain links or aliases')
     # Prove the maintained platform boundary, not just one failed website request.
     # Linux uses a fresh namespace; Mac uses a process-tree Seatbelt policy.
     # Windows proves active rules for every shipped executable and states that
@@ -414,7 +443,8 @@ def packaged_main(args):
         local_browser_boundary(payload,digest,task)
     for key in list(os.environ):
         if key.lower() in {'http_proxy','https_proxy','all_proxy'}: os.environ.pop(key)
-    state=(qualified_home(args.qualified_home,payload,digest,task) if args.qualified_home else task/'first-chat-home')
+    state=(qualified_home(args.qualified_home,payload,digest,task,lifecycle=args.lifecycle_wait)
+           if args.qualified_home else task/'first-chat-home')
     shared=task/'first-chat-shared'; workspace=task/'first-chat-workspace'
     for path in ((shared,workspace) if args.qualified_home else (state,shared,workspace)):
         if sys.platform=='win32':
