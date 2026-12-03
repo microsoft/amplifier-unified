@@ -1019,6 +1019,21 @@ try{
      await expect(client.page.getByRole('textbox',{name:'Message Amplifier'})).toHaveDraft(text);
     }
     for(const p of [page,peer.page])await readyFigure(p,saved.id);
+    // A reader who follows the end of the chat moves with every new figure, by
+    // design. A new client opens the chat at its end, and the scroll to the saved
+    // figure does not always leave it there. Measure only readers who rest at
+    // that figure: in view, the same in two frames, and no longer following.
+    for(const p of [page,peer.page])await expect.poll(async()=>{
+     await figureFor(p,saved.id).scrollIntoViewIfNeeded();
+     const resting=await p.locator('.a-messages').evaluate((node,mediaId)=>new Promise(resolve=>{
+      const sample=()=>{
+       const pane=node.getBoundingClientRect(),media=[...node.querySelectorAll('[data-media-id]')].find(row=>row.dataset.mediaId===mediaId)?.getBoundingClientRect();
+       return media&&media.top>=pane.top-1&&media.bottom<=pane.bottom+1?node.scrollTop+':'+media.top:null;
+      };
+      const first=sample();requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(first!==null&&first===sample())));
+     }),saved.id);
+     return resting&&await p.getByRole('button',{name:'End & follow',exact:true}).count()===1;
+    },{message:'both readers rest at the saved figure'}).toBe(true);
     const readingPosition=p=>p.locator('.a-messages').evaluate((node,{messageId,mediaId})=>{
      const pane=node.getBoundingClientRect(),message=[...node.querySelectorAll('[data-message-id]')].find(row=>row.dataset.messageId===messageId),
       media=[...node.querySelectorAll('[data-media-id]')].find(row=>row.dataset.mediaId===mediaId);
