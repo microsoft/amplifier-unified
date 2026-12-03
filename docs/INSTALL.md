@@ -7,7 +7,7 @@ keeps your existing chats and settings. An internet connection is required.
 
 | Computer | Download |
 | --- | --- |
-| Windows 11, Intel or AMD | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/AmplifierSetup-0.141.15-windows-x86_64.exe) |
+| Windows 11, Intel or AMD | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.27/AmplifierSetup-0.141.27-windows-x86_64.exe) |
 | Windows 11, ARM64 | Not available yet. |
 | Mac, Apple silicon | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.21/Amplifier-Installer.pkg) |
 | Mac, Intel | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.21/Amplifier-Installer.pkg) — preview. |
@@ -18,6 +18,9 @@ keeps your existing chats and settings. An internet connection is required.
 The Mac and Windows installers are previews.
 
 ### Windows
+
+This preview includes the desktop app and has been verified for repair of an
+existing Amplifier installation.
 
 Open the downloaded setup file under your usual Windows account and follow its
 steps. Approve the local certificate prompt if shown. You do not need WSL,
