@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from amplifier_web import windows_installation as setup
-from amplifier_web import deployment, windows_ports, windows_service, updates
+from amplifier_web import deployment, installation_health, windows_ports, windows_service, updates
 
 
 @pytest.fixture
@@ -17,7 +17,7 @@ def installation(tmp_path, monkeypatch):
              "status": {"ok": False, "prepared": False}, "events": [],
              "runtime": {"ok": True, "prepared": True, "connectionRequired": True,
                          "workerReady": False},
-             "health": {"ok": True, "responding": True, "processVerified": True},
+             "health": {"ok": True, "responding": True, "processVerified": True}, "healthCalls": [],
              # No port saved yet, every address free, next selection 23456.
              "saved": None, "address": "free", "selected": 23456, "kinds": [],
              "config": {"port": 8942, "public_origins": ["https://127.0.0.1:8942"]}}
@@ -27,6 +27,14 @@ def installation(tmp_path, monkeypatch):
                         state["kinds"].append((port, spec is not None)) or state["address"])
     monkeypatch.setattr(windows_ports, "select", lambda: state["selected"])
     monkeypatch.setattr(deployment, "load_server_config", lambda home: state["config"])
+
+    async def health(home, wait):
+        assert home == tmp_path / "app" and wait == 60
+        state["healthCalls"].append((home, wait))
+        if state.get("duringHealth"):
+            state["duringHealth"]()
+        return dict(state["health"])
+    monkeypatch.setattr(installation_health, "status", health)
 
     async def command(*args, **kwargs):
         assert args[1:5] == ("--data-dir", str(tmp_path / "app"),
@@ -51,8 +59,9 @@ def installation(tmp_path, monkeypatch):
             return json.dumps(state["health"])
         return ""
     monkeypatch.setattr(updates, "process", command)
-    run = lambda: asyncio.run(setup.prepare_background(
-        tmp_path, tmp_path / "host/Scripts/amplifier-unified.exe", {"PUBLIC": "only"}))
+    run = lambda environment=None: asyncio.run(setup.prepare_background(
+        tmp_path, tmp_path / "host/Scripts/amplifier-unified.exe",
+        {"PUBLIC": "only"} if environment is None else environment))
     return tmp_path, state, calls, run
 
 
@@ -177,10 +186,87 @@ def owned(installation, *, state=4, instances=1):
 
 def test_owned_running_reopen_never_reconfigures_resolves_or_restarts(installation):
     owned(installation)
-    _, _, calls, run = installation
+    root, value, calls, run = installation
     result = run()
     assert result["created"] is False and result["runtime"] is None
-    assert calls == [("service", "status", "--wait", "60", "--json")]
+    assert calls == []
+    assert value["healthCalls"] == [(root / "app", 60)]
+
+
+def test_running_reopen_checks_health_afresh_without_preparing_an_unused_runtime(installation):
+    owned(installation)
+    root, value, calls, run = installation
+    def unused():
+        pytest.fail("A running host does not execute a new packaged runtime")
+    assert run(unused)["health"]["ok"]
+    value["health"]["responding"] = False
+    with pytest.raises(RuntimeError, match="not ready"):
+        run(unused)
+    assert value["healthCalls"] == [(root / "app", 60)] * 2
+    assert calls == []
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["first setup", "stopped host"])
+def test_commands_prepare_the_environment_once_before_the_first_command(installation, registered):
+    if registered:
+        owned(installation, state=3, instances=0)
+    _, value, calls, run = installation
+    def environment():
+        value["events"].append(("environment",))
+        return {"PUBLIC": "only"}
+    assert run(environment)["health"]["ok"]
+    assert value["events"] == [("environment",)] + [("command", action) for action in calls]
+    assert len(calls) >= 2 and value["healthCalls"] == []
+
+
+def test_stopped_start_refuses_failed_payload_preparation_before_any_command(installation):
+    owned(installation, state=3, instances=0)
+    _, value, calls, run = installation
+    def environment():
+        raise ValueError("The packaged host differs from its native setup selection")
+    with pytest.raises(ValueError, match="packaged host"):
+        run(environment)
+    assert calls == [] and value["healthCalls"] == []
+
+
+@pytest.mark.parametrize("change", ["registration", "xml", "instances", "state"])
+def test_running_task_must_still_match_after_authenticated_health(installation, change):
+    owned(installation)
+    _, value, calls, run = installation
+    value["task"]["xml"] = "owned task"
+    def changed():
+        if change == "registration":
+            value["spec"] = SimpleNamespace(python="foreign", workspace="foreign")
+        else:
+            value["task"] = {**value["task"], change: {"xml": "different", "instances": 0, "state": 3}[change]}
+    value["duringHealth"] = changed
+    with pytest.raises(RuntimeError, match="task changed"):
+        run(lambda: pytest.fail("A changed task must not execute a launcher child"))
+    assert calls == []
+
+
+@pytest.mark.parametrize("failure", [OSError("private read"), ValueError("identity"),
+                                    RuntimeError("task"), TimeoutError("health")])
+def test_running_health_failure_never_restarts_or_prepares(installation, failure):
+    owned(installation)
+    _, value, calls, run = installation
+    def fail():
+        raise failure
+    value["duringHealth"] = fail
+    with pytest.raises(RuntimeError, match="not ready") as refused:
+        run(lambda: pytest.fail("A failed health read must not execute a launcher child"))
+    assert refused.value.__cause__ is failure and calls == []
+
+
+def test_cancelled_running_health_propagates_without_starting_a_child(installation):
+    owned(installation)
+    _, value, calls, run = installation
+    def cancel():
+        raise asyncio.CancelledError()
+    value["duringHealth"] = cancel
+    with pytest.raises(asyncio.CancelledError):
+        run(lambda: pytest.fail("Cancelled reopen must not prepare a runtime"))
+    assert calls == []
 
 
 def test_owned_stopped_task_starts_once_without_reinstall(installation):
@@ -443,7 +529,7 @@ def test_failed_health_is_not_host_success_or_automatic_force_cleanup(installati
     value["health"][key] = False
     with pytest.raises(RuntimeError, match="not ready"):
         run()
-    assert calls == [("service", "status", "--wait", "60", "--json")]
+    assert calls == []
 
 
 @pytest.mark.parametrize("result,expected", [(6, True), (7, False)])

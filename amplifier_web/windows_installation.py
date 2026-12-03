@@ -345,6 +345,10 @@ async def prepare_background(root, launcher, environment, *, port=None, identity
     `identity`, when given, runs once in first setup before the CLI checks TLS.
     The consumer entry uses it to create a key-less identity in its own process.
 
+    `environment` may be supplied lazily. An already running owned host needs
+    only the canonical authenticated status read; no launcher child uses its
+    payload environment. Every command still prepares that environment first.
+
     Without an explicit port, first setup selects a free loopback port and saves
     it; every later start reuses the saved port, because the browser origin
     (installed app, drafts) includes it. A saved port that cannot be claimed
@@ -360,9 +364,13 @@ async def prepare_background(root, launcher, environment, *, port=None, identity
     home = locations.home(root)
     task, spec = await asyncio.to_thread(windows_service._read, home)
     scope = [str(launcher), "--data-dir", str(home), "--workspace", str(locations.paths(root)["workspace"])]
+    command_environment = None
 
     async def command(*args, timeout=90):
-        return await process(*scope, *args, env=environment, cwd=root, timeout=timeout)
+        nonlocal command_environment
+        if command_environment is None:
+            command_environment = environment() if callable(environment) else environment
+        return await process(*scope, *args, env=command_environment, cwd=root, timeout=timeout)
 
     async def not_ready(failed=None):
         # The test bind is not ownership. If another owner took the port before
@@ -374,6 +382,7 @@ async def prepare_background(root, launcher, environment, *, port=None, identity
 
     step = progress or (lambda name: None)
     preparation = None
+    already_running = False
     step("address")
     if spec is not None:
         from .windows_consumer_payload import prefix as payload_prefix, read as payload_receipt
@@ -404,6 +413,8 @@ async def prepare_background(root, launcher, environment, *, port=None, identity
                 pass
         elif task.get("instances") != 1 or task.get("state") != 4:
             raise RuntimeError("The existing task is not in a safe start/reopen state.")
+        else:
+            already_running = True
     else:
         # An installation that already saved its port keeps it and its settings.
         saved = None if port is not None else await asyncio.to_thread(saved_port, home)
@@ -445,11 +456,25 @@ async def prepare_background(root, launcher, environment, *, port=None, identity
         await command("service", "install")
 
     step("ready")
-    try:
-        health = json.loads(await command("service", "status", "--wait", "60", "--json"))
-    except CommandFailure as failed:
-        # The command ends with a failure status when the host is not healthy.
-        await not_ready(failed)
+    if already_running:
+        from .installation_health import status
+        # This is the same owner as `service status`: exact task, native run,
+        # listener, leaf pin, credential and current application identity.
+        # It does not execute or admit any new packaged runtime.
+        try:
+            health = await status(home, wait=60)
+        except (OSError, ValueError, RuntimeError, TimeoutError) as failed:
+            await not_ready(failed)
+        current, current_spec = await asyncio.to_thread(windows_service._read, home)
+        if (current_spec != spec or current.get("xml") != task.get("xml")
+                or current.get("instances") != 1 or current.get("state") != 4):
+            raise RuntimeError("The existing task changed while its running host was checked.")
+    else:
+        try:
+            health = json.loads(await command("service", "status", "--wait", "60", "--json"))
+        except CommandFailure as failed:
+            # The command ends with a failure status when the host is not healthy.
+            await not_ready(failed)
     if not (health.get("ok") is True and health.get("processVerified") is True
             and health.get("responding") is True):
         await not_ready()

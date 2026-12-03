@@ -374,6 +374,57 @@ async def test_native_setup_selection_is_private_and_bound_to_inventory(installe
         native.runtime(t.root)
 
 
+@pytest.mark.parametrize("native_window", [True, False], ids=["native window", "browser fallback"])
+async def test_running_shortcut_defers_full_payload_inventory_until_a_command_needs_it(
+        installed, monkeypatch, native_window):
+    from contextlib import nullcontext
+    from amplifier_web import (browser_entry, consumer_runtime, deployment, installation_health,
+                               windows_consumer as consumer, windows_consumer_desktop as desktop,
+                               windows_installation, windows_uninstall)
+    t = installed
+    spec = SimpleNamespace(python=str(t.root / "host/python/pythonw.exe"),
+                           workspace=str(t.root / "workspace"))
+    monkeypatch.setattr(service, "_read", lambda home: (
+        {"exists": True, "state": 4, "instances": 1, "xml": "exact owned task"}, spec))
+    monkeypatch.setattr(consumer, "_one_at_a_time", lambda root: nullcontext())
+    monkeypatch.setattr(windows_uninstall, "unfinished", lambda root: False)
+    monkeypatch.setattr(deployment, "load_server_config", lambda home: {})
+    monkeypatch.setattr(browser_entry, "_owner_probe_targets", lambda *a: (["owned"], "pin"))
+    events = []
+    async def health(home, wait):
+        assert home == t.home and wait == 60
+        events.append("health")
+        return {"ok": True, "processVerified": True, "responding": True}
+    monkeypatch.setattr(installation_health, "status", health)
+    monkeypatch.setattr(windows_installation, "review_browser_trust",
+                        lambda *a, fresh: events.append("trust") or True)
+    monkeypatch.setattr(desktop, "launch", lambda root: events.append("native") or native_window)
+    # Keep the real environment and complete runtime verifier. Only its native
+    # private transport and final browser command are fixture boundaries.
+    monkeypatch.setattr(consumer.os, "environ", dict(consumer.os.environ))
+    from amplifier_web import host_dependencies
+    monkeypatch.setattr(host_dependencies, "private_shell", lambda home: None)
+    validate = consumer_runtime.validate_bundle
+    def inventory(folder, **options):
+        events.append("inventory")
+        return validate(folder, **options)
+    monkeypatch.setattr(consumer_runtime, "validate_bundle", inventory)
+    async def opened(command, environment):
+        events.append("browser")
+        assert environment["AMPLIFIER_CONSUMER_BUNDLE"] == str(t.root / "host")
+        assert environment["AMPLIFIER_CONSUMER_BUNDLE_SHA256"] == t.receipt["delivery"]["manifestSha256"]
+        return True
+    monkeypatch.setattr(consumer, "browser_opened", opened)
+    for _ in range(2):
+        result = await consumer._start(t.root, t.receipt, True, None)
+        assert result["health"]["ok"]
+    expected = ["health", "trust", "native"]
+    if not native_window:
+        expected += ["inventory", "browser"]
+    assert events == expected * 2
+    assert t.calls == []  # No subprocess status, start, stop or update.
+
+
 @pytest.mark.parametrize('installed', ['same-version'], indirect=True)
 async def test_same_version_active_payload_settles_without_duplicate_or_metadata_change(installed):
     t = installed

@@ -260,16 +260,16 @@ def test_no_browser_launch_composes_existing_background_owner_without_reinstall(
     monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
     monkeypatch.setattr(consumer, "environment", lambda *a: {})
     async def prepare(root, launcher, env, *, identity, progress):
-        assert callable(identity)
+        assert callable(identity) and callable(env)
         assert progress == steps.append
         progress("ready")
-        calls.append((root, launcher, env))
+        calls.append((root, launcher))
         return {"background": True, "created": False, "health": {"ok": True}}
     monkeypatch.setattr(windows_installation, "prepare_background", prepare)
     steps = []
     assert asyncio.run(consumer.launch(tmp_path, open_browser=False, progress=steps.append))["health"]["ok"]
     assert steps == ["ready"]
-    assert calls == [(tmp_path, tmp_path / "tools/amplifier-unified/Scripts/amplifier-unified.exe", {})]
+    assert calls == [(tmp_path, tmp_path / "tools/amplifier-unified/Scripts/amplifier-unified.exe")]
 
 
 def address_launch(tmp_path, monkeypatch, *, answer, kinds=("in-use",)):
@@ -372,7 +372,7 @@ def folder_state(monkeypatch, root, state):
 
 
 def opening_launch(tmp_path, monkeypatch, outcome, *, listed=True, during=None, events=None, steps=(),
-                   open_browser=True, progress=None, native=False):
+                   open_browser=True, progress=None, native=False, environment=None):
     """Launch with trust established, up to the one `open` command; record every effect.
 
     `during` is the state that the folder gets while the `open` command runs
@@ -383,7 +383,7 @@ def opening_launch(tmp_path, monkeypatch, outcome, *, listed=True, during=None, 
     from amplifier_web import windows_consumer_desktop
     monkeypatch.setattr(windows_consumer_desktop, "launch", lambda root: native)
     monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
-    monkeypatch.setattr(consumer, "environment", lambda *a: {"private": "environment"})
+    monkeypatch.setattr(consumer, "environment", environment or (lambda *a: {"private": "environment"}))
     monkeypatch.setattr(windows_consumer_shell, "listed", lambda root: listed)
     folder_state(monkeypatch, tmp_path, "whole")
     events = [] if events is None else events
@@ -408,6 +408,28 @@ def opening_launch(tmp_path, monkeypatch, outcome, *, listed=True, during=None, 
     monkeypatch.setattr(windows_installation, "owner_notice",
                         lambda message, **kw: events.append(("notice", message, kw)) or True)
     return asyncio.run(consumer.launch(tmp_path, open_browser=open_browser, progress=progress)), events
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["browser fallback", "native window"])
+def test_reopen_prepares_payload_environment_only_when_a_launcher_child_uses_it(tmp_path, monkeypatch, native):
+    from amplifier_web import browser_entry
+    from amplifier_web.update_diagnostics import CommandOutput
+    events = []
+    monkeypatch.setenv("private", "before launch")  # Restore this process after the shortcut's own update.
+    def environment(root, value):
+        assert root == tmp_path
+        events.append(("environment",))
+        return {"private": "environment"}
+    result, _ = opening_launch(tmp_path, monkeypatch, CommandOutput(browser_entry.OPENED),
+                              native=native, events=events, environment=environment)
+    if native:
+        assert result["native"] == {"opened": True}
+        assert events == [("trust",)]
+        assert consumer.os.environ["private"] == "before launch"
+    else:
+        assert result["browser"] == {"opened": True}
+        assert [event[0] for event in events] == ["trust", "environment", "command"]
+        assert events[-1][2] == {"private": "environment"}
 
 
 def recorded_start(monkeypatch, events, *, running=False):

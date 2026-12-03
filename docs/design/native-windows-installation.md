@@ -3768,6 +3768,16 @@ shortcut activation inspects/reopens the same owned task; it does not resync
 dependencies or replace another task. Occupied addresses and foreign task
 definitions are refusals, not permission to adopt or terminate a host.
 
+For a task that is already running, that inspection calls the same authenticated
+status owner directly and rechecks the registration, task definition and running
+state before returning. It does not construct a packaged launch environment or
+execute a CLI child solely to read status. There is no retained health result:
+every reopen checks again. First setup, a stopped host and the browser-command
+fallback still prepare the full environment before executing their commands.
+The subsequent certificate decision and verified native-window launch keep their
+existing order. These owners ship in the full payload replaced by the canonical
+launcher refresh, so existing installations receive them through that settlement.
+
 `runtime prepare/status` distinguishes two results:
 
 - With no AI account, prepare the declared baseline dependencies and installation
