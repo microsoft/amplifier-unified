@@ -11,8 +11,8 @@ keeps your existing chats and settings. An internet connection is required.
 | Windows 11, ARM64 | Not available yet. |
 | Mac, Apple silicon | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.21/Amplifier-Installer.pkg) |
 | Mac, Intel | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.21/Amplifier-Installer.pkg) — preview. |
-| Ubuntu, Intel or AMD | [Ubuntu desktop package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.29/amplifier-setup_0.141.29_amd64.deb) — preview. |
-| Ubuntu, ARM64 | [Ubuntu desktop package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.29/amplifier-setup_0.141.29_arm64.deb) |
+| Ubuntu, Intel or AMD | [Ubuntu desktop package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.39/amplifier-setup_0.141.39_amd64.deb) — preview. |
+| Ubuntu, ARM64 | [Ubuntu desktop package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.39/amplifier-setup_0.141.39_arm64.deb) |
 | Ubuntu in WSL 2 | Use the shell-only [Ubuntu package matching your computer](#wsl). |
 
 The Mac and Windows installers are previews.
