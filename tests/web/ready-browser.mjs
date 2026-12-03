@@ -237,12 +237,15 @@ try{
   const el=closest?target.closest(closest):target,style=getComputedStyle(el),box=el.getBoundingClientRect();
   const width=parseFloat(style.outlineWidth),offset=parseFloat(style.outlineOffset),inward=Math.max(0,-offset);
   const name=node=>node?(node.dataset?.part||(typeof node.className==='string'&&node.className)||node.tagName):'nothing';
-  const cut=[];
-  if(box.left<0||box.top<0||box.right>innerWidth||box.bottom>innerHeight)cut.push('viewport');
+  // An outside ring paints beyond the border box; check its whole extent,
+  // and only the axes each ancestor clips, against that ancestor's padding box.
+  const reach=offset+width,outer={left:box.left-reach,top:box.top-reach,right:box.right+reach,bottom:box.bottom+reach},cut=[];
+  if(outer.left<0||outer.top<0||outer.right>innerWidth||outer.bottom>innerHeight)cut.push('viewport');
   for(let node=el.parentElement;node&&node!==document.documentElement;node=node.parentElement){
-   const clip=getComputedStyle(node);if(clip.overflowX==='visible'&&clip.overflowY==='visible')continue;
-   const edge=node.getBoundingClientRect();
-   if(box.left<edge.left-.5||box.top<edge.top-.5||box.right>edge.right+.5||box.bottom>edge.bottom+.5)cut.push(name(node));
+   const clip=getComputedStyle(node),across=clip.overflowX!=='visible',down=clip.overflowY!=='visible';if(!across&&!down)continue;
+   const edge=node.getBoundingClientRect(),left=edge.left+parseFloat(clip.borderLeftWidth),top=edge.top+parseFloat(clip.borderTopWidth),
+    right=edge.right-parseFloat(clip.borderRightWidth),bottom=edge.bottom-parseFloat(clip.borderBottomWidth);
+   if(across&&(outer.left<left-.5||outer.right>right+.5)||down&&(outer.top<top-.5||outer.bottom>bottom+.5))cut.push(name(node));
   }
   const depth=inward-width/2,x=(box.left+box.right)/2,y=(box.top+box.bottom)/2;
   const covered=inward?[[x,box.top+depth],[x,box.bottom-depth],[box.left+depth,y],[box.right-depth,y]]
