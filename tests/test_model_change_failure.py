@@ -663,12 +663,19 @@ async def test_picker_change_preserves_original_failure_or_prepares_transition(t
                 await append_recovery_evidence(case.context, [str(i) for i in range(12)])
                 assert (await send("source", "Establish source checkpoint."))["type"] == "generation.finished"
                 await case.checkpoint()
-                # Old checkpoints predate the optional connection-origin proof.
-                # Preserve the real Context format and recompute its checksum.
+                # The counted route prepares the transition from an old note that
+                # predates the connection-origin proof. Without a counter such a
+                # note travels with the change (contracts/model-request-recovery.v1.md),
+                # while a proof that does not match the selected connection must
+                # not: that is the refusal the subscription route preserves.
+                # Keep the real Context format and recompute its checksum.
                 from amplifier_web.context_continuity import digest
                 record = json.loads(case.adapter.path.read_bytes())
                 assert record["summary"]
-                record.pop("unifiedPortableOrigin", None)
+                if counter:
+                    record.pop("unifiedPortableOrigin", None)
+                else:
+                    record["unifiedPortableOrigin"] = "0" * 64
                 record["sha256"] = digest({key: value for key, value in record.items() if key != "sha256"})
                 case.adapter.path.write_text(json.dumps(record), encoding="utf-8")
                 case.adapter._accepted_record = copy.deepcopy(record)
