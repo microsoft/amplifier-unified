@@ -11,8 +11,8 @@ keeps your existing chats and settings. An internet connection is required.
 | Windows 11, ARM64 | Not available yet. |
 | Mac, Apple silicon | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.21/Amplifier-Installer.pkg) |
 | Mac, Intel | [Amplifier Installer (.pkg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.21/Amplifier-Installer.pkg) — preview. |
-| Ubuntu, Intel or AMD | [Ubuntu desktop package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.21/amplifier-setup_0.141.21_amd64.deb) — preview. |
-| Ubuntu, ARM64 | [Ubuntu package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.15/amplifier-setup_0.141.15_arm64.deb) |
+| Ubuntu, Intel or AMD | [Ubuntu desktop package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.29/amplifier-setup_0.141.29_amd64.deb) — preview. |
+| Ubuntu, ARM64 | [Ubuntu desktop package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.29/amplifier-setup_0.141.29_arm64.deb) |
 | Ubuntu in WSL 2 | Use the shell-only [Ubuntu package matching your computer](#wsl). |
 
 The Mac and Windows installers are previews.
@@ -38,12 +38,14 @@ After setup, open **Amplifier** from Applications.
 
 ### Linux
 
-Open the downloaded `.deb` with Ubuntu's package installer. On Intel or AMD,
-open **Amplifier** from the app menu and follow its setup prompts. This desktop
-preview has been verified for setup over an existing installation.
+Open the downloaded `.deb` with Ubuntu's package installer. On either
+architecture, open **Amplifier** from the app menu and follow its setup prompts.
+The Intel or AMD desktop preview has been verified for setup over an existing
+installation.
 
-On ARM64, open **Set up Amplifier** from the app menu and follow its prompts.
-After setup, open **Amplifier** from the app menu whenever you need it.
+If Amplifier shows a certificate guide, follow its steps to approve the local
+certificate before signing in. Ubuntu may ask for your administrator password.
+Save any work, then quit and reopen **Amplifier** from the app menu.
 
 You can also install the package from a terminal with
 `sudo apt install ./<downloaded-file>.deb`, then follow the app-menu steps above.
