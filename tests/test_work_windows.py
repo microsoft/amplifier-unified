@@ -569,6 +569,15 @@ async def test_http_native_continuation_is_explicit_and_never_replaces_saved_mes
     await service.dispatch('session.create', {})
     session = service._session()
     session.update({key: value for key, value in source.items() if key != 'id'})
+    # The history loop that starts with the app publishes this session during
+    # its catalog refresh, and a publication refuses a message read that is in
+    # progress ("The selected message source changed."). On a slow machine the
+    # refresh lands inside one of the reads below. Stop the loop and finish the
+    # refresh here, so that the reads meet a settled catalog.
+    service.history.task.cancel()
+    await asyncio.gather(service.history.task, return_exceptions=True)
+    service.history.task = None
+    await service.history.refresh()
     service.clients.attach('message-browser')
     client = await authenticated_client(app)
     client.session.headers['X-Amplifier-Client'] = 'message-browser'
