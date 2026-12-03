@@ -26,6 +26,11 @@ DESKTOP = {
     "entrypoint": "Amplifier.exe",
     "manifestSha256": "decf0a6e3eba462f6dc8b2fbf511797c253998314caf4631ed1524d13664ba92",
 }
+FOCUS_ORIGINAL = {
+    "runId": "47026584704", "attempt": 1,
+    "source": "562e485effc33115dfd788d78add9c1185468b85", "artifactId": 42,
+    "transportSha256": "e" * 64,
+}
 REQUIRED = ("passed", "realWebView2", "serverStopped", "windowsClosed",
             "privateProfileRemoved", "integratedHeader", "realZoom")
 
@@ -44,7 +49,7 @@ def retained(tmp_path, monkeypatch):
     results = local / "Microsoft/Amplifier for Windows Preview/native-checks"
     state = SimpleNamespace(canonical=canonical, results=results, validator=validator,
         receipt=tmp_path / "receipt.json", calls=[], acquisitions=[], inventories=[], references=[],
-        selection=dict(DESKTOP), workspace={key: True for key in REQUIRED}, native=None,
+        selection=dict(DESKTOP), acquired_selection=dict(DESKTOP), workspace={key: True for key in REQUIRED}, native=None,
         token={"logonType": 10, "desktopSession": 1})
     # Only the fixture sees a Windows interpreter; pytest's process stays Linux.
     monkeypatch.setattr(case, "sys", SimpleNamespace(platform="win32", version_info=(3, 13)))
@@ -58,7 +63,7 @@ def retained(tmp_path, monkeypatch):
     monkeypatch.setattr(case.account, "token_facts", lambda: dict(state.token))
     monkeypatch.setattr(case, "retained_native_temp", lambda: canonical)
     def source_info(native, digest, target):
-        assert native == state.native and digest == DESKTOP["manifestSha256"] and target == DESKTOP["target"]
+        assert native == state.native and digest == state.acquired_selection["manifestSha256"] and target == DESKTOP["target"]
         state.inventories.append(native)
         return dict(state.selection), None, None
     def references(paths):
@@ -69,14 +74,15 @@ def retained(tmp_path, monkeypatch):
         return SimpleNamespace(source_info=source_info), references, state.compose
     state.compose = object()
     monkeypatch.setattr(case, "retained_native_validator", reader)
-    def acquire(work, compose, *, github=None):
+    def acquire(work, compose, *, github=None, native_selection="production"):
         assert compose is state.compose
         state.acquisitions.append((work, github))
         native = work / "native"
         native.mkdir()
         arm_executable(native / "Amplifier.exe")
         state.native = native
-        return native, dict(ORIGINAL)
+        original = ORIGINAL if native_selection == "production" else FOCUS_ORIGINAL
+        return native, dict(original), dict(state.acquired_selection)
     monkeypatch.setattr(case, "retained_native_inputs", acquire)
     def run(command, **options):
         state.calls.append((command, options))
@@ -104,6 +110,8 @@ def test_retained_workspace_executes_only_two_original_commands_without_credenti
     result = case.run_retained_native(n.validator, n.receipt, github="selected-reader")
     assert result["ok"] is True and result["setupExecuted"] is False and result["modelCredentialUsed"] is False
     assert result["selection"] == DESKTOP and result["inventoryUnchanged"] is True
+    assert result["nativeSelection"] == "production" and result["inventoryBasis"] == "exact production installer selection"
+    assert "observedDiagnosticSelection" not in result
     assert [command[1:] for command, _ in n.calls] == [["--webview2-status"], ["--workspace-self-test"]]
     assert [options["timeout"] for _, options in n.calls] == [30, 180]
     assert len(n.acquisitions) == 1 and n.acquisitions[0][1] == "selected-reader"
@@ -111,6 +119,55 @@ def test_retained_workspace_executes_only_two_original_commands_without_credenti
     assert not n.results.exists() and not n.native.parent.exists()
     assert json.loads(n.receipt.read_text()) == result
     assert "private" not in json.dumps(result).replace("privateProfileRemoved", "")
+
+
+def test_focus_diagnostic_records_observed_inventory_and_verifies_it_before_and_after(retained, monkeypatch):
+    n = retained
+    monkeypatch.setattr(case, "RETAINED_FOCUS_ORIGINAL", dict(FOCUS_ORIGINAL))
+    n.acquired_selection = {**DESKTOP, "source": FOCUS_ORIGINAL["source"], "manifestSha256": "d" * 64}
+    n.selection = dict(n.acquired_selection)
+    n.workspace.update(passed=False, failureType="TimeoutException", focusPrecondition=focus_observation())
+    def run(command, **options):
+        result = n.run(command, **options)
+        return SimpleNamespace(returncode=1) if command[1] == "--workspace-self-test" else result
+    monkeypatch.setattr(case.subprocess, "run", run)
+    report = case.run_retained_native(n.validator, n.receipt, native_selection="focus-diagnostic")
+    assert report["ok"] is False and report["nativeSelection"] == "focus-diagnostic"
+    assert report["original"] == FOCUS_ORIGINAL
+    assert report["inventoryBasis"] == "observed diagnostic composition"
+    assert report["selection"] == report["observedDiagnosticSelection"] == n.acquired_selection
+    assert report["inventoryUnchanged"] is True and len(n.inventories) == 2
+    assert report["workspace"]["focusPrecondition"]["source"] == FOCUS_ORIGINAL["source"]
+    assert report["workspace"]["timeoutCondition"] == {"status": "source-mismatch"}
+    assert len(n.acquisitions) == 1 and len(n.calls) == 2 and all(report["cleanup"].values())
+    assert case.RETAINED_NATIVE_ORIGINAL == ORIGINAL and case.INSTALLERS["windows-aarch64"]["desktop"] == DESKTOP
+
+
+@pytest.mark.parametrize("selection,binding", [("other", FOCUS_ORIGINAL), (None, FOCUS_ORIGINAL),
+    ("focus-diagnostic", None), ("focus-diagnostic", {**FOCUS_ORIGINAL, "artifactId": None}),
+    ("focus-diagnostic", {**FOCUS_ORIGINAL, "artifactId": True}),
+    ("focus-diagnostic", {**FOCUS_ORIGINAL, "transportSha256": "unknown"})])
+def test_unknown_or_unbound_native_selection_refuses_before_any_acquisition(retained, monkeypatch, selection, binding):
+    n = retained
+    monkeypatch.setattr(case, "RETAINED_FOCUS_ORIGINAL", binding)
+    result = case.run_retained_native(n.validator, n.receipt, native_selection=selection)
+    assert result["ok"] is False and result["error"]["errorType"] == "AssertionError"
+    assert n.acquisitions == n.calls == n.inventories == []
+    assert not n.results.exists() and not list(n.canonical.iterdir())
+
+
+@pytest.mark.parametrize("operation", ["prepare", "run", "cleanup", "verify-cleanup", "standard", "current"])
+@pytest.mark.parametrize("selection", ["production", "focus-diagnostic"])
+def test_native_selection_cannot_be_mixed_with_an_install_or_account_mode(operation, selection):
+    result = case.subprocess.run([sys.executable, "-I", "-B", str(Path(case.__file__)), operation,
+                                 "--native-selection", selection], capture_output=True, timeout=10)
+    assert result.returncode == 2 and b"applies only to retained-native" in result.stderr
+
+
+def test_unknown_cli_native_selection_is_refused_without_host_or_artifact_access():
+    result = case.subprocess.run([sys.executable, "-I", "-B", str(Path(case.__file__)), "retained-native",
+                                 "--native-selection", "other"], capture_output=True, timeout=10)
+    assert result.returncode == 2 and b"invalid choice" in result.stderr
 
 
 @pytest.mark.parametrize("guard", ["platform", "architecture", "python", "actions", "hosted", "key", "empty-key",
@@ -502,8 +559,9 @@ def acquisition(tmp_path, monkeypatch):
 def test_acquisition_composes_producer_metadata_through_owner_with_original_sidecars(acquisition):
     a = acquisition
     assert hashlib.sha256(a.content).hexdigest() != a.selection["manifestSha256"]
-    native, origin = case.retained_native_inputs(a.work, a.compose, github=a.github)
+    native, origin, selection = case.retained_native_inputs(a.work, a.compose, github=a.github)
     assert origin == ORIGINAL and native == a.work / "composed/native"
+    assert selection == a.selection
     assert (native / "client-manifest.json").read_bytes() == a.inventory
     assert (a.work / "original/client-manifest.json").read_bytes() == a.content
     assert len(a.composition_calls) == 1
@@ -511,6 +569,43 @@ def test_acquisition_composes_producer_metadata_through_owner_with_original_side
     assert repository == "bkrabach/amplifier-client-windows" and selected == ORIGINAL
     assert options["workflows"] == ["build.yml"] and options["name"] == "unsigned-windows-preview-arm64"
     assert (native / "Amplifier.exe").read_bytes() == b"retained fixture executable"
+
+
+@pytest.fixture
+def focus_acquisition(acquisition, monkeypatch):
+    a = acquisition
+    monkeypatch.setattr(case, "RETAINED_FOCUS_ORIGINAL", dict(FOCUS_ORIGINAL))
+    a.origin = dict(FOCUS_ORIGINAL)
+    a.item.update(id=FOCUS_ORIGINAL["artifactId"], digest="sha256:" + FOCUS_ORIGINAL["transportSha256"],
+                  workflow_run={"id": int(FOCUS_ORIGINAL["runId"]), "head_sha": FOCUS_ORIGINAL["source"]})
+    a.content = json.dumps({**json.loads(a.content), "source": FOCUS_ORIGINAL["source"]}).encode()
+    a.inventory = json.dumps({**json.loads(a.inventory), "source": FOCUS_ORIGINAL["source"]}, sort_keys=True).encode() + b"\n"
+    a.selection = {**a.selection, "source": FOCUS_ORIGINAL["source"],
+                   "manifestSha256": hashlib.sha256(a.inventory).hexdigest()}
+    return a
+
+
+def test_diagnostic_inventory_is_derived_once_by_the_same_owner_without_changing_production(focus_acquisition):
+    a = focus_acquisition
+    production = dict(case.INSTALLERS["windows-aarch64"]["desktop"])
+    native, origin, selected = case.retained_native_inputs(a.work, a.compose, github=a.github,
+                                                         native_selection="focus-diagnostic")
+    assert origin == FOCUS_ORIGINAL and selected == a.selection
+    assert selected["manifestSha256"] != production["manifestSha256"]
+    assert (native / "client-manifest.json").read_bytes() == a.inventory
+    assert [call[0] for call in a.calls] == ["metadata", "artifact"] and len(a.composition_calls) == 1
+    assert a.calls[-1][2] == FOCUS_ORIGINAL
+    assert case.INSTALLERS["windows-aarch64"]["desktop"] == production and case.RETAINED_NATIVE_ORIGINAL == ORIGINAL
+
+
+@pytest.mark.parametrize("field", ["source", "version", "target", "entrypoint", "manifestSha256", "extra", "webview2Sha256"])
+def test_diagnostic_derivation_keeps_exact_identity_and_webview_binding(focus_acquisition, field):
+    a = focus_acquisition
+    if field == "webview2Sha256": a.runtime["sha256"] = "0" * 64
+    else: a.selection[field] = "changed"
+    with pytest.raises(AssertionError):
+        case.retained_native_inputs(a.work, a.compose, github=a.github, native_selection="focus-diagnostic")
+    assert len(a.composition_calls) == 1
 
 
 @pytest.mark.parametrize("change", [{"id": 1}, {"expired": True}, {"name": "different"},
@@ -614,3 +709,22 @@ def test_retained_workflow_has_no_model_key_installer_or_ambiguous_reader():
     assert not any(text in encoded for text in ("--workspace-self-test", "prepare --target", "workspace*.txt", "pip install"))
     upload = next(step for step in job["steps"] if "actions/upload-artifact@" in step.get("uses", ""))
     assert upload["if"] == "always()" and upload["with"]["path"] == "${{ runner.temp }}/retained-native-workspace.json"
+
+
+def test_workflow_routes_diagnostic_and_unknown_selections_to_retained_admission_only():
+    workflow = yaml.load((ROOT / ".github/workflows/windows-standard-account.yml").read_text(), Loader=yaml.BaseLoader)
+    choice = workflow["on"]["workflow_dispatch"]["inputs"]["retained_native_selection"]
+    assert choice["type"] == "choice" and choice["default"] == "production"
+    assert choice["options"] == ["production", "focus-diagnostic"]
+    jobs = workflow["jobs"]
+    ordinary = "(!inputs.retained_native_selection || inputs.retained_native_selection == 'production')"
+    assert all(ordinary in jobs[name]["if"] for name in ("windows-standard-account", "online-installer"))
+    retained_job = jobs["retained-native-workspace"]
+    assert retained_job["if"] == "${{ github.event_name == 'workflow_dispatch' && (inputs.retained_native_only || (inputs.retained_native_selection && inputs.retained_native_selection != 'production')) }}"
+    guard = retained_job["steps"][0]
+    assert guard["env"]["NATIVE_ONLY"] == "${{ inputs.retained_native_only }}"
+    assert "$env:NATIVE_ONLY -ne 'true'" in guard["run"] and "$env:OTHER_MODE -eq 'true'" in guard["run"]
+    assert "$env:NATIVE_SELECTION -notin @('production', 'focus-diagnostic')" in guard["run"]
+    command = next(step for step in retained_job["steps"] if "retained-native --validator-root" in step.get("run", ""))
+    assert '--native-selection "$env:NATIVE_SELECTION"' in command["run"]
+    assert command["env"]["NATIVE_SELECTION"] == "${{ inputs.retained_native_selection || 'production' }}"

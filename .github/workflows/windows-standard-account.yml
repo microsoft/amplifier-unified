@@ -42,6 +42,11 @@ on:
         description: Check the retained ARM native workspace only; no Setup or model credential
         type: boolean
         default: false
+      retained_native_selection:
+        description: Exact original for the retained-only native check
+        type: choice
+        options: [production, focus-diagnostic]
+        default: production
       target:
         description: Native platform for the online installer
         type: choice
@@ -96,7 +101,7 @@ permissions:
   actions: read
 jobs:
   windows-standard-account:
-    if: ${{ !inputs.online_installer && !inputs.account_only && !inputs.current_account && !inputs.retained_native_only }}
+    if: ${{ !inputs.online_installer && !inputs.account_only && !inputs.current_account && !inputs.retained_native_only && (!inputs.retained_native_selection || inputs.retained_native_selection == 'production') }}
     name: Consumer journey as a standard user
     runs-on: windows-latest
     timeout-minutes: 115
@@ -187,7 +192,7 @@ jobs:
           uv run --no-sync pytest -q -ra -p no:cacheprovider tests/test_windows_standard_account.py tests/test_consumer_inno_native.py tests/test_consumer_inno_workspace.py | tee "$RUNNER_TEMP/portable-checks.log"
           tail -n 1 "$RUNNER_TEMP/portable-checks.log" | grep -E '^[0-9]+ passed(, [0-9]+ warnings?)? in [0-9.]+s( \([0-9:]+\))?$'
   retained-native-workspace:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.retained_native_only }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.retained_native_only || (inputs.retained_native_selection && inputs.retained_native_selection != 'production')) }}
     name: Retained ARM native workspace only
     runs-on: windows-11-arm
     timeout-minutes: 21
@@ -201,8 +206,10 @@ jobs:
         env:
           OTHER_MODE: ${{ inputs.online_installer || inputs.account_only || inputs.current_account }}
           TARGET: ${{ inputs.target }}
+          NATIVE_ONLY: ${{ inputs.retained_native_only }}
+          NATIVE_SELECTION: ${{ inputs.retained_native_selection || 'production' }}
         run: |
-          if ($env:OTHER_MODE -eq 'true' -or $env:TARGET -ne 'windows-aarch64') { throw 'Choose only the retained native ARM check.' }
+          if ($env:NATIVE_ONLY -ne 'true' -or $env:OTHER_MODE -eq 'true' -or $env:TARGET -ne 'windows-aarch64' -or $env:NATIVE_SELECTION -notin @('production', 'focus-diagnostic')) { throw 'Choose only the retained native ARM check and one exact original.' }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         timeout-minutes: 2
         with:
@@ -224,8 +231,9 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
+          NATIVE_SELECTION: ${{ inputs.retained_native_selection || 'production' }}
         run: |
-          python -I -B fixture/tests/fixtures/consumer_inno_native.py retained-native --validator-root "$env:GITHUB_WORKSPACE/native-reader" --receipt "$env:RUNNER_TEMP/retained-native-workspace.json"
+          python -I -B fixture/tests/fixtures/consumer_inno_native.py retained-native --validator-root "$env:GITHUB_WORKSPACE/native-reader" --receipt "$env:RUNNER_TEMP/retained-native-workspace.json" --native-selection "$env:NATIVE_SELECTION"
           if ($LASTEXITCODE -ne 0) { throw 'Retained native workspace failed; inspect its finite receipt.' }
       - name: Retain only the safe native workspace result
         if: always()
@@ -237,7 +245,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
   online-installer:
-    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.retained_native_only && (inputs.online_installer || inputs.account_only || inputs.current_account) }}
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.retained_native_only && (!inputs.retained_native_selection || inputs.retained_native_selection == 'production') && (inputs.online_installer || inputs.account_only || inputs.current_account) }}
     name: ${{ inputs.account_only && 'Owned account sign-in only' || inputs.current_account && 'Current hosted account install and repair' || 'Actual Inno install and repair' }} (${{ inputs.target }})
     runs-on: ${{ inputs.target == 'windows-aarch64' && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 110

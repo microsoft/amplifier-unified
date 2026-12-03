@@ -896,7 +896,7 @@ def test_arm_model_preparation_does_not_launch_browser_or_persistent_tray(instal
 def test_online_lane_is_opt_in_and_only_one_step_receives_model_key():
     workflow = yaml.load((ROOT / ".github/workflows/windows-standard-account.yml").read_text(), Loader=yaml.BaseLoader)
     job = workflow["jobs"]["online-installer"]
-    assert job["if"] == "${{ github.event_name == 'workflow_dispatch' && !inputs.retained_native_only && (inputs.online_installer || inputs.account_only || inputs.current_account) }}"
+    assert job["if"] == "${{ github.event_name == 'workflow_dispatch' && !inputs.retained_native_only && (!inputs.retained_native_selection || inputs.retained_native_selection == 'production') && (inputs.online_installer || inputs.account_only || inputs.current_account) }}"
     assert job["runs-on"] == "${{ inputs.target == 'windows-aarch64' && 'windows-11-arm' || 'windows-2025' }}"
     assert job["env"][case.account.OPT_IN] == "1"
     keys = [(index, step) for index, step in enumerate(job["steps"])

@@ -60,6 +60,11 @@ RETAINED_NATIVE_ORIGINAL = {
     "source": "c34afabe8bec5f422c10ea16b8180cef66d27c8d", "artifactId": 15672107429,
     "transportSha256": "5f2deb40326ebb071a7690bcec340cbc0d7a415214ce73fd791ab055bb6eb6ff",
 }
+RETAINED_FOCUS_ORIGINAL = {
+    "runId": "47026584704", "attempt": 1,
+    "source": "562e485effc33115dfd788d78add9c1185468b85", "artifactId": 15681204461,
+    "transportSha256": "a7ed1a282903f95ab5780b1d486b62241d52e56ebc7a9984987bab0d3246b1e0",
+}
 # Exact literal messages from WorkspaceChecks.cs at this native source only.
 # CallerArgumentExpression includes the lambda and its original whitespace.
 WORKSPACE_TIMEOUT_SOURCE = "c34afabe8bec5f422c10ea16b8180cef66d27c8d"
@@ -584,11 +589,23 @@ def retained_native_temp():
     return helper.canonical_temp()
 
 
-def retained_native_inputs(work, compose, *, github=None):
+def retained_native_original(selection):
+    if selection == "production":
+        return RETAINED_NATIVE_ORIGINAL
+    account.need(selection == "focus-diagnostic", "Choose one closed native-only selection")
+    chosen = RETAINED_FOCUS_ORIGINAL
+    account.need(isinstance(chosen, dict) and type(chosen.get("artifactId")) is int and chosen["artifactId"] > 0
+                 and isinstance(chosen.get("transportSha256"), str)
+                 and re.fullmatch(r"[0-9a-f]{64}", chosen["transportSha256"]),
+                 "The diagnostic original has not been bound to a verified artifact")
+    return chosen
+
+
+def retained_native_inputs(work, compose, *, github=None, native_selection="production"):
     """Compose the original native inventory through its pinned packaging owner."""
+    chosen = retained_native_original(native_selection)
     sys.path.insert(0, str(ROOT / "scripts"))
     from consumer_release_handoff import Github, extract_artifact
-    chosen = RETAINED_NATIVE_ORIGINAL
     github = github or Github()
     repository, name = "bkrabach/amplifier-client-windows", "unsigned-windows-preview-arm64"
     item = github.json(f"repos/{repository}/actions/artifacts/{chosen['artifactId']}")
@@ -616,17 +633,25 @@ def retained_native_inputs(work, compose, *, github=None):
     expected = INSTALLERS["windows-aarch64"]
     selected, runtime = compose(client, manifest, original / "MicrosoftEdgeWebview2Setup.exe",
         original / "webview2-manifest.json", output, "windows-aarch64")
-    account.need(selected == expected["desktop"] and runtime.get("sha256") == expected["webview2Sha256"],
+    desktop = expected["desktop"]
+    if native_selection == "focus-diagnostic":
+        # This is an observed composition of the pinned diagnostic original,
+        # never a claim that its inventory was installed or previously qualified.
+        account.need(isinstance(selected.get("manifestSha256"), str)
+                     and re.fullmatch(r"[0-9a-f]{64}", selected["manifestSha256"]),
+                     "The diagnostic composition has no valid inventory digest")
+        desktop = {**desktop, "source": chosen["source"], "manifestSha256": selected["manifestSha256"]}
+    account.need(selected == desktop and runtime.get("sha256") == expected["webview2Sha256"],
                  "The composed original native selection changed")
-    return output / "native", origin
+    return output / "native", origin, selected
 
 
-def run_retained_native(validator_root, receipt, *, github=None):
+def run_retained_native(validator_root, receipt, *, github=None, native_selection="production"):
     """One synthetic ARM workspace check from retained bytes, without Setup."""
     receipt = Path(receipt)
     account.need(not os.path.lexists(receipt), "Never overwrite a native-only result")
     report = {"ok": False, "scope": "retained native ARM synthetic workspace only",
-              "validatorSource": RETAINED_NATIVE_SOURCE, "original": dict(RETAINED_NATIVE_ORIGINAL),
+              "validatorSource": RETAINED_NATIVE_SOURCE,
               "validatorVerified": False,
               "setupExecuted": False, "modelCredentialUsed": False, "commands": []}
     work = results = native = None
@@ -635,6 +660,10 @@ def run_retained_native(validator_root, receipt, *, github=None):
     expected = INSTALLERS["windows-aarch64"]["desktop"]
     profile_before = set()
     try:
+        chosen = retained_native_original(native_selection)
+        report.update(original=dict(chosen), nativeSelection=native_selection,
+                      inventoryBasis="observed diagnostic composition" if native_selection == "focus-diagnostic"
+                      else "exact production installer selection")
         account.need(sys.platform == "win32" and sysconfig.get_platform() == "win-arm64"
                      and sys.version_info[:2] == (3, 13)
                      and os.environ.get("GITHUB_ACTIONS") == "true"
@@ -654,7 +683,11 @@ def run_retained_native(validator_root, receipt, *, github=None):
         work = Path(tempfile.mkdtemp(prefix="amplifier-retained-native-", dir=canonical))
         work_identity = (work.stat().st_dev, work.stat().st_ino)
         report["phase"] = "original-native"
-        native, report["acquisition"] = retained_native_inputs(work, compose, github=github)
+        native, report["acquisition"], observed = retained_native_inputs(
+            work, compose, github=github, native_selection=native_selection)
+        if native_selection == "focus-diagnostic":
+            expected = observed
+            report["observedDiagnosticSelection"] = dict(observed)
         os.environ.pop("GH_TOKEN", None)
         os.environ.pop("GITHUB_TOKEN", None)
         report["phase"] = "canonical-inventory"
@@ -1378,6 +1411,7 @@ if __name__ == "__main__":
     parser.add_argument("operation", choices=("prepare", "run", "cleanup", "verify-cleanup", "standard", "current", "retained-native"))
     parser.add_argument("--validator-root", type=Path)
     parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--native-selection", choices=("production", "focus-diagnostic"))
     parser.add_argument("--target", choices=("windows-x86_64", "windows-aarch64"))
     parser.add_argument("--version")
     parser.add_argument("--revision")
@@ -1395,7 +1429,10 @@ if __name__ == "__main__":
                 or any(value is not None for value in (args.target, args.version, args.revision, args.channel,
                                                        args.original, args.stage, args.exchange, args.phase))):
             parser.error("The retained-native check requires its exact reader source and a new receipt")
-        raise SystemExit(0 if run_retained_native(args.validator_root, args.receipt)["ok"] else 1)
+        raise SystemExit(0 if run_retained_native(args.validator_root, args.receipt,
+            native_selection=args.native_selection or "production")["ok"] else 1)
+    if args.native_selection is not None:
+        parser.error("--native-selection applies only to retained-native")
     if args.account_only and args.operation != "run":
         parser.error("--account-only applies only to run")
     if args.current_account and args.operation not in {"prepare", "run", "cleanup", "verify-cleanup"}:
