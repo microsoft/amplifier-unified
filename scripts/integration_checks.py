@@ -144,7 +144,9 @@ def python_commands(scope):
         commands += [[sys.executable, 'scripts/release.py', 'plan'], pytest + [
             'tests/test_release_notes.py::test_packaged_history_has_current_release_and_retains_initial_changes']]
     else:
-        commands += [pytest + [
+        # One pytest session imports the shared owners once. Keep every selector
+        # and its order; report the slowest cases so hosted costs remain visible.
+        commands += [pytest + ['--durations=15',
             'tests/test_release_automation.py', 'tests/test_consumer_release_assets.py',
             'tests/test_consumer_release_handoff.py', 'tests/test_platform_release.py',
             'tests/test_release_availability.py', 'tests/test_windows_release_handoff.py',
@@ -156,17 +158,17 @@ def python_commands(scope):
             'tests/test_integration_checks.py',
             'tests/test_integration_clients.py', 'tests/test_browser_check_runner.py',
             'tests/test_chat_reference_qualification.py', 'tests/test_active_client_diagnostics.py',
-            'tests/test_installer_script.py'],
-            pytest + ['tests/test_access_mode.py', 'tests/test_configuration_authority.py'],
-            pytest + ['tests/test_host_agent_definitions.py', 'tests/test_default_capability_policy.py',
-                      'tests/test_reset_retention.py', 'tests/test_execution_repair.py'],
+            'tests/test_installer_script.py',
+            'tests/test_access_mode.py', 'tests/test_configuration_authority.py',
+            'tests/test_host_agent_definitions.py', 'tests/test_default_capability_policy.py',
+            'tests/test_reset_retention.py', 'tests/test_execution_repair.py',
             # The nightly lanes run on no pull request; the code that decides them does.
             # The last item compares the case counts that qualify_default_installed.py
             # states for the two helper files above with those files: a new case
             # there needs the new count in the same pull request.
-            pytest + ['tests/test_nightly_results.py',
-                      'tests/test_default_installed_adapter.py'
-                      '::test_residual_helper_expected_counts_match_the_two_current_modules']]
+            'tests/test_nightly_results.py',
+            'tests/test_default_installed_adapter.py'
+            '::test_residual_helper_expected_counts_match_the_two_current_modules']]
     return [(command, ROOT) for command in commands]
 
 
