@@ -294,21 +294,45 @@ def test_observed_pending_identity_counts_and_opted_in_plan_labels(tmp_path):
         publisher.close()
 
 
-def test_native_execution_observer_plan_crosses_process_normalization_without_payload(tmp_path, monkeypatch):
+async def test_native_execution_observer_plan_crosses_process_normalization_without_payload(tmp_path, monkeypatch):
     from amplifier_web.execution_events import ExecutionEvents
     from amplifier_web.runtime import normalize_event
+    from amplifier_web.service import AppService
     from amplifier_core import ToolResult
-    monkeypatch.setenv('AMPLIFIER_STATUS_DIR', str(tmp_path))
-    events = []
-    observer = ExecutionEvents('root', events.append)
-    observer.hook('root', 'tool:pre', {'session_id': 'root', 'tool_name': 'todo', 'tool_call_id': 'call',
-        'tool_input': {'action': 'update', 'todos': [{'content': 'SECRET', 'status': 'in_progress'}]}})
-    observer.hook('root', 'tool:post', {'session_id': 'root', 'tool_name': 'todo', 'tool_call_id': 'call',
-        'result': ToolResult(success=True, output={'status': 'updated'})})
-    _, payload = normalize_event(events[-1], 'root')
-    assert payload['statusPlan'] == [{'status': 'in_progress'}]
-    assert 'SECRET' not in json.dumps(events)
-    assert 'input' not in payload and 'output' not in payload
+    monkeypatch.setenv('AMPLIFIER_STATUS_DIR', str(tmp_path/'status'))
+    app = AppService(tmp_path/'app', workspace=tmp_path)
+    try:
+        session = app._new_session({'title': 'active'}); session['status'] = 'working'
+        app.state['sessions'].append(session)
+        app.projections.invalidate(state=app._state)
+        sid, events = session['id'], []
+        observer = ExecutionEvents(sid, events.append)
+        observer.hook(sid, 'tool:pre', {'session_id': sid, 'tool_name': 'todo', 'tool_call_id': 'call',
+            'tool_input': {'action': 'update', 'todos': [{'content': 'SECRET', 'status': 'in_progress'}]}})
+        observer.hook(sid, 'tool:post', {'session_id': sid, 'tool_name': 'todo', 'tool_call_id': 'call',
+            'result': ToolResult(success=True, output={'status': 'updated'})})
+        _, payload = normalize_event(events[-1], sid)
+        # Inside the host the completed root todo event carries two things: the
+        # sanitized statuses for the status emitter, and the reported checklist
+        # for the saved Plan panel (contracts/working-set.v1.md). The checklist
+        # text is nowhere else in the event, and tool input and output never are.
+        assert payload['statusPlan'] == [{'status': 'in_progress'}]
+        assert payload['reportedPlan'] == [{'content': 'SECRET', 'status': 'in_progress'}]
+        assert 'SECRET' not in json.dumps({key: value for key, value in payload.items() if key != 'reportedPlan'})
+        assert 'input' not in payload and 'output' not in payload
+        # What leaves the host is the status snapshot. It has the plan's counts
+        # and never its text: not in the discovered rows, not in any file written.
+        app.status_emitter.execution(session, payload)
+        app.status_emitter.publish({sid})
+        row = await eventually(lambda: next((row for row in discover(tmp_path/'status')['sessions']
+            if row['where']['sessionId'] == sid and row.get('plan') and row['plan'].get('counts')), None))
+        assert row['plan']['counts'] == {'pending': 0, 'in_progress': 1, 'completed': 0}
+        assert row['plan']['currentSteps'] == [0]
+        assert 'SECRET' not in json.dumps(discover(tmp_path/'status'))
+        written = [path for path in (tmp_path/'status').rglob('*') if path.is_file()]
+        assert written and all(b'SECRET' not in path.read_bytes() for path in written)
+    finally:
+        await app.close()
 
 
 async def test_old_idle_catalog_does_not_fill_capacity_and_resume_is_observable(tmp_path, monkeypatch):
