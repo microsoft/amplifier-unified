@@ -1132,6 +1132,15 @@ def maintenance_next_id(step):
     return str(uuid.uuid5(uuid.NAMESPACE_URL, MAINTENANCE_CONTINUATION + ':' + step))
 
 
+def maintenance_receipt_matches(saved, delivered, host_instance):
+    """The compact HTTP route adds these two fields after owner persistence."""
+    return (isinstance(saved, dict) and isinstance(delivered, dict)
+            and not {'hostInstanceId', 'stateRevision'}.intersection(saved)
+            and type(delivered.get('stateRevision')) is int and delivered['stateRevision'] >= 0
+            and delivered == {**saved, 'hostInstanceId': host_instance,
+                              'stateRevision': delivered['stateRevision']})
+
+
 def coordination_lock(home, relative):
     """These three FileLock entries coordinate access; they contain no data."""
     from contextlib import ExitStack
@@ -1421,7 +1430,8 @@ class InstalledMaintenance(InstalledJourney):
         for step, row in original['actions'].items():
             if step == 'appearance-seed':
                 present, cached = self.shell_command(row['id'])
-                if (not present or cached != appearance['record'] or cached['receipt'] != row['receipt']
+                if (not present or cached != appearance['record']
+                        or not maintenance_receipt_matches(cached['receipt'], row['receipt'], attached['hostInstanceId'])
                         or self.host.command(row['id'])[0]):
                     raise ValueError('The original shell-owned appearance receipt changed')
             elif step == 'read-before-seed':
@@ -1429,8 +1439,11 @@ class InstalledMaintenance(InstalledJourney):
                 # result and current seeded profile are independently retained.
                 if self.host.command(row['id'])[0] or self.shell_command(row['id'])[0]:
                     raise ValueError('A nondurable original read acquired another command')
-            elif self.host.command(row['id']) != (True, row['receipt']):
-                raise ValueError('An original seed command receipt changed')
+            else:
+                expected = seen['originalCommandReceipts'][step]
+                if (list(self.host.command(row['id'])) != expected or expected[0] is not True
+                        or not maintenance_receipt_matches(expected[1], row['receipt'], attached['hostInstanceId'])):
+                    raise ValueError('An original seed command receipt changed')
         for step in MAINTENANCE_NEXT:
             for identity in (maintenance_id(step), maintenance_next_id(step)):
                 if self.host.command(identity)[0] or self.shell_command(identity)[0]:

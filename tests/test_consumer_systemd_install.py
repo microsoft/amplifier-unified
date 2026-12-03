@@ -1081,6 +1081,9 @@ def maintenance_continuation_subject(tmp_path, monkeypatch, maintenance_request)
             'historyScope': 'history'}}}}
     cached = {'fingerprint': 'exact bound original fingerprint', 'includeState': False,
               'receipt': original['actions']['appearance-seed']['receipt']}
+    saved_receipts = {step: [step not in {'appearance-seed', 'read-before-seed'},
+        copy.deepcopy(row['receipt']) if step not in {'appearance-seed', 'read-before-seed'} else None]
+        for step, row in original['actions'].items()}
     with sqlite3.connect(home / 'app.sqlite3') as db:
         db.executescript('CREATE TABLE commands(id TEXT PRIMARY KEY, receipt TEXT);'
             'CREATE TABLE shell_records(kind TEXT, id TEXT, value TEXT);'
@@ -1088,7 +1091,7 @@ def maintenance_continuation_subject(tmp_path, monkeypatch, maintenance_request)
             'CREATE TABLE state_records(kind TEXT, id TEXT, value TEXT);')
         for step, row in original['actions'].items():
             if step not in {'appearance-seed', 'read-before-seed'}:
-                db.execute('INSERT INTO commands VALUES(?,?)', (row['id'], json.dumps(row['receipt'])))
+                db.execute('INSERT INTO commands VALUES(?,?)', (row['id'], json.dumps(saved_receipts[step][1])))
         db.execute('INSERT INTO shell_records VALUES(?,?,?)', ('command', f.maintenance_id('appearance-seed'), json.dumps(cached)))
         client = {'drafts': {f.maintenance_id('held-chat'): 'Keep this private maintenance draft unsent.'}}
         profile = {'revision': 1, 'values': {'scheme': 'dark', 'density': 'compact', 'accent': '#123456'}}
@@ -1104,12 +1107,15 @@ def maintenance_continuation_subject(tmp_path, monkeypatch, maintenance_request)
     installed, operation = {'phase': 'complete', 'source': f.MAINTENANCE_SOURCE}, {'id': 'original', 'phase': 'ready'}
     seen = {'health': copy.deepcopy(health), 'service': copy.deepcopy(service),
         'installed': copy.deepcopy(installed), 'operation': copy.deepcopy(operation), 'newCommands': {},
+        'originalCommandReceipts': saved_receipts,
         **copy.deepcopy(controls), 'currentSettings': copy.deepcopy(controls['settings']),
         'notificationPreferences': Notifications(home).read(), 'tls': f.proof_api().tls_material(home),
         'serverSha256': f.proof_api().digest((home / 'config/server.yaml').read_bytes()),
         'browserIdentity': f.proof_api().digest((home / 'config/auth/session-secret').read_bytes()),
         'sessions': copy.deepcopy(sessions), 'ownedClientView': client,
         'ownedAppearance': [{'value': profile}], 'oldLedgers': {}}
+    for row in original['actions'].values():
+        row['receipt'] = {**row['receipt'], 'hostInstanceId': 'appservice-instance', 'stateRevision': 182}
     proof.continuation = {'original': original, 'observation': seen, 'appearance': {'record': copy.deepcopy(cached)},
                           'request': {'output': str(tmp_path / 'original-output')}}
     original_output = Path(proof.continuation['request']['output'])
@@ -1375,3 +1381,63 @@ sys.exit(code)
         for process in children:
             if process.poll() is None:
                 process.kill(); process.communicate(timeout=5)  # This test child only, never installed Repair.
+
+
+# Exact nonsecret diagnostic receipt shapes from the original installed44 seed.
+# Persisted owners and compact HTTP delivery are deliberately separate inputs.
+ACTUAL_MAINTENANCE_RECEIPTS = json.loads(r'''[
+{"step":"appearance-seed","saved":{"accepted":true,"effects":[],"result":{"activated":false,"revision":1,"scope":"shared","status":"saved","stored":true,"undoId":"50b79cf988d742899ea4394f8406e85e"}},"delivered":{"accepted":true,"effects":[],"hostInstanceId":"50cc4000-ad51-47d2-a57d-d9cd77622f92","result":{"activated":false,"revision":1,"scope":"shared","status":"saved","stored":true,"undoId":"50b79cf988d742899ea4394f8406e85e"},"stateRevision":180}},
+{"step":"held-chat","saved":{"accepted":true,"effects":[],"result":{"sessionId":"a54465a3-a534-54ca-8fbd-d1550df013cb"},"revision":175,"sessionId":"a54465a3-a534-54ca-8fbd-d1550df013cb"},"delivered":{"accepted":true,"effects":[],"hostInstanceId":"50cc4000-ad51-47d2-a57d-d9cd77622f92","result":{"sessionId":"a54465a3-a534-54ca-8fbd-d1550df013cb"},"revision":175,"sessionId":"a54465a3-a534-54ca-8fbd-d1550df013cb","stateRevision":175}},
+{"step":"held-draft","saved":{"accepted":true,"effects":[],"revision":180},"delivered":{"accepted":true,"effects":[],"hostInstanceId":"50cc4000-ad51-47d2-a57d-d9cd77622f92","revision":180,"stateRevision":180}},
+{"step":"held-input","saved":{"accepted":true,"delivery":"queued","effects":[],"inputId":"082ec4a0-6785-52c4-b8d0-8280fb836f89","result":{"queuedMessages":{"items":[{"attachments":[],"canSendNow":true,"configuration":{"bundle":"work","selection":{"instance":"installed-014142-to-014143","model":"gpt-4.1-mini"}},"createdAt":1796320652.8331156,"id":"082ec4a0-6785-52c4-b8d0-8280fb836f89","text":"Keep this new maintenance input held."}],"revision":2,"status":"held"},"revision":2},"revision":179,"sessionId":"a54465a3-a534-54ca-8fbd-d1550df013cb"},"delivered":{"accepted":true,"delivery":"queued","effects":[],"hostInstanceId":"50cc4000-ad51-47d2-a57d-d9cd77622f92","inputId":"082ec4a0-6785-52c4-b8d0-8280fb836f89","result":{"queuedMessages":{"items":[{"attachments":[],"canSendNow":true,"configuration":{"bundle":"work","selection":{"instance":"installed-014142-to-014143","model":"gpt-4.1-mini"}},"createdAt":1796320652.8331156,"id":"082ec4a0-6785-52c4-b8d0-8280fb836f89","text":"Keep this new maintenance input held."}],"revision":2,"status":"held"},"revision":2},"revision":179,"sessionId":"a54465a3-a534-54ca-8fbd-d1550df013cb","stateRevision":179}},
+{"step":"held-naming","saved":{"accepted":true,"effects":[],"result":{"automatic":false,"status":"idle"},"revision":176},"delivered":{"accepted":true,"effects":[],"hostInstanceId":"50cc4000-ad51-47d2-a57d-d9cd77622f92","result":{"automatic":false,"status":"idle"},"revision":176,"stateRevision":176}},
+{"step":"held-stop","saved":{"accepted":true,"effects":[],"revision":177},"delivered":{"accepted":true,"effects":[],"hostInstanceId":"50cc4000-ad51-47d2-a57d-d9cd77622f92","revision":177,"stateRevision":177}},
+{"step":"notifications-seed","saved":{"accepted":true,"effects":[],"operationId":"c6549301-0d02-58b2-8d80-b3990b83de72","revision":182},"delivered":{"accepted":true,"effects":[],"hostInstanceId":"50cc4000-ad51-47d2-a57d-d9cd77622f92","operationId":"c6549301-0d02-58b2-8d80-b3990b83de72","revision":182,"stateRevision":182}},
+{"step":"suggestions-seed","saved":{"accepted":true,"effects":[],"result":{"scope":"installation-owner","settings":{"suggestedMessages":true,"suggestedMessagesRevision":1}},"revision":181},"delivered":{"accepted":true,"effects":[],"hostInstanceId":"50cc4000-ad51-47d2-a57d-d9cd77622f92","result":{"scope":"installation-owner","settings":{"suggestedMessages":true,"suggestedMessagesRevision":1}},"revision":181,"stateRevision":181}}
+]''')
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Both actual receipt owners are checked through the read-only installed guard')
+@pytest.mark.parametrize('row', ACTUAL_MAINTENANCE_RECEIPTS, ids=lambda row: row['step'])
+def test_continuation_accepts_actual_persisted_owner_and_compact_http_shapes(maintenance_continuation_subject, row):
+    import copy
+    import sqlite3
+    s = maintenance_continuation_subject
+    original = s.proof.continuation['original']
+    step = row['step']; identity = s.f.maintenance_id(step)
+    attached = original['effects']['attach-client']['result']
+    attached['hostInstanceId'] = row['delivered']['hostInstanceId']
+    # Keep all other receipts in the same original authenticated app scope.
+    for action in original['actions'].values():
+        action['receipt']['hostInstanceId'] = attached['hostInstanceId']
+    original['actions'][step]['receipt'] = copy.deepcopy(row['delivered'])
+    if step == 'appearance-seed':
+        cached = s.proof.continuation['appearance']['record']
+        cached['receipt'] = copy.deepcopy(row['saved'])
+        with sqlite3.connect(s.proof.host.home / 'app.sqlite3') as db:
+            db.execute("UPDATE shell_records SET value=? WHERE kind='command' AND id=?", (json.dumps(cached), identity))
+    else:
+        s.seen['originalCommandReceipts'][step] = [True, copy.deepcopy(row['saved'])]
+        s.update('commands', identity, row['saved'])
+    path = Path(s.proof.continuation['request']['output']) / 'maintenance.json'
+    s.f.proof_api().write(path, original)
+    s.f.MAINTENANCE_ORIGINAL_HASHES['original'] = s.f.proof_api().digest(path.read_bytes())
+    assert row['saved'] != row['delivered']
+    s.proof.require_continuation()
+    assert not s.proof.output.exists()
+
+
+@pytest.mark.parametrize('row', ACTUAL_MAINTENANCE_RECEIPTS, ids=lambda row: row['step'])
+@pytest.mark.parametrize('change', ['owner-field', 'extra-field', 'different-host', 'missing-revision', 'boolean-revision'])
+def test_actual_receipt_projection_rejects_changes_without_dropping_fields(row, change):
+    import copy
+    f = public_fixture()
+    delivered = copy.deepcopy(row['delivered'])
+    host = delivered['hostInstanceId']
+    assert f.maintenance_receipt_matches(row['saved'], delivered, host)
+    if change == 'owner-field': delivered['accepted'] = False
+    elif change == 'extra-field': delivered['ignored'] = 'not transport metadata'
+    elif change == 'different-host': delivered['hostInstanceId'] = 'successor'
+    elif change == 'missing-revision': del delivered['stateRevision']
+    else: delivered['stateRevision'] = True
+    assert not f.maintenance_receipt_matches(row['saved'], delivered, host)
