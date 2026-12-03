@@ -124,6 +124,9 @@ try{
  const context=await browser.newContext({viewport:{width:1280,height:900},extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});
  const page=await context.newPage(),errors=[];page.on('pageerror',error=>errors.push(error.message));
  const card=id=>page.locator(`[data-question-id="${id}"]`),composer=()=>page.getByRole('textbox',{name:'Message Amplifier',exact:true});
+ // The answer field of a question is a rich text editor, not an input. Read
+ // the draft it shows, paragraph breaks included.
+ const expectAnswer=(editor,text)=>expect.poll(()=>editor.innerText()).toBe(text);
  const usage=()=>page.getByRole('region',{name:'Conversation usage',exact:true});
  const holdUsageRead=async()=>{
   let release,arrived=false;const gate=new Promise(resolve=>release=resolve);
@@ -259,7 +262,9 @@ try{
    const item=card(id),clear=item.getByRole('button',{name:'Clear reminder',exact:true});
    await expect(item).toBeVisible();await expect(clear).toBeEnabled();
    await expect(clear).toHaveAccessibleDescription(/Delivery status stays unchanged; nothing is sent again/);
-   await expect(page.locator('.a-question-notice')).toContainText(delivery.status==='unknown'?'An answer needs delivery confirmation':'An answer was saved but not delivered');
+   // The pinned summary is gone. The card itself says whether the saved
+   // answer was delivered.
+   await expect(item.getByText(delivery.status==='unknown'?'Answer saved. Delivery is unconfirmed; it has not been sent again.':'Answer saved; not delivered.',{exact:true})).toBeVisible();
    await expect.poll(()=>page.evaluate(id=>window.amplifier.getState().attention.items.some(row=>row.id==='question:'+id),id)).toBe(true);
    const draft=`Independent ${delivery.status} composer draft`;
    const draftSaved=page.waitForResponse(response=>response.url().endsWith('/api/actions')&&response.request().method()==='POST'&&bodyOf(response.request()).action==='view.update'&&bodyOf(response.request()).args?.patch?.draft===draft&&response.ok());
@@ -276,7 +281,9 @@ try{
    const requests=actions.filter(row=>row.action==='question.dismiss'&&row.args.id===id);
    assert.equal(requests.length,1);assert.ok(requests[0].id);
    assert.deepEqual(requests[0].args,{sessionId,id,expectedRevision:original.revision,inputId:delivery.inputId});
-   await expect(item).toHaveCount(0);await expect(page.locator('.a-question-notice')).toHaveCount(0);await expect(composer()).toHaveDraft(draft);
+   // Clearing the reminder leaves no question row asking for attention. The
+   // saved answer itself stays; the checks below read it back.
+   await expect(item).toHaveCount(0);await expect(page.locator('[data-part="questions"]')).toHaveCount(0);await expect(composer()).toHaveDraft(draft);
    await expect.poll(()=>page.evaluate(id=>window.amplifier.getState().attention.items.some(row=>row.id==='question:'+id),id)).toBe(false);
    const after=await observe(sessionId),saved=after.questions[0];
    assert.deepEqual(receipt.result,saved);assert.deepEqual(after.persistedQuestions,[saved]);
@@ -316,7 +323,10 @@ try{
   }
   await select(ready.sessionId);await expect(card(ready.required)).toBeVisible();
   await expect(card(ready.required).getByRole('button',{name:'Clear reminder',exact:true})).toHaveCount(0);
-  await expect(page.locator('.a-question-notice')).toContainText('3 questions need your answer');
+  // The pinned count is gone: each waiting question is its own pending row.
+  const waitingRows=page.locator('[data-part="questions"][data-pending="true"]');
+  await expect(waitingRows).toHaveCount(3);
+  for(const id of [ready.required,ready.optional,ready.skipped])await expect(waitingRows.filter({has:card(id)})).toHaveCount(1);
   await expect(nav(ready.sessionId)).toHaveAttribute('aria-label','Answer requested');
   await captureRecovery();const final=await check();assert.deepEqual(final.questions.find(q=>q.id===ready.required),pendingBefore);
   for(const key of ['sent','starts','retries'])assert.deepEqual(final[key],[],`Reminder-only mode must make zero ${key} calls`);
@@ -357,18 +367,18 @@ try{
  await alternative.locator(':scope > summary').click();
  await expect(card(ready.required).getByRole('textbox')).toBeHidden();
  await alternative.locator(':scope > summary').click();
- await expect(card(ready.required).getByRole('textbox')).toHaveValue(questionDraft);
+ await expectAnswer(card(ready.required).getByRole('textbox'),questionDraft);
  const draftSaved=page.waitForResponse(response=>response.url().endsWith('/api/actions')&&response.request().postDataJSON()?.action==='view.update'&&response.request().postDataJSON()?.args?.patch?.draft==='Keep this unsent message');
  await composer().fill('Keep this unsent message');await draftSaved;
- await uniqueQuestions();await expect(card(ready.required).getByRole('textbox')).toHaveValue(questionDraft);
+ await uniqueQuestions();await expectAnswer(card(ready.required).getByRole('textbox'),questionDraft);
  const response=await page.request.post(ready.url+'/fixture/handoff',{data:{clientId:await page.evaluate(()=>window.amplifier.getState().client.id)}});
  assert.equal(response.status(),200,await response.text());const proposal=await response.json();assert.equal(proposal.accepted,true);
  const handoff=page.locator(`[data-handoff-id="${proposal.result.requestId}"]`);
  await expect(handoff).toHaveCount(1);await expect(handoff).toBeVisible();await uniqueQuestions();
- await expect(card(ready.required).getByRole('textbox')).toHaveValue(questionDraft);
+ await expectAnswer(card(ready.required).getByRole('textbox'),questionDraft);
  await page.reload();await expect(card(ready.required)).toBeVisible();await uniqueQuestions();
  await expect(card(ready.required).locator('.a-question-alternative')).toHaveAttribute('open','');
- await expect(card(ready.required).getByRole('textbox')).toHaveValue(questionDraft);
+ await expectAnswer(card(ready.required).getByRole('textbox'),questionDraft);
  await expect(handoff).toHaveCount(1);await expect(handoff).toBeVisible();
  await expect(composer()).toHaveDraft('Keep this unsent message');
  await handoff.getByRole('button',{name:'Not now',exact:true}).click();
@@ -378,8 +388,13 @@ try{
  assert.equal((await check()).sent.length,0,'Reconnect cannot submit an unanswered question');
  await expect(card(ready.required).getByRole('radio')).toHaveCount(0);
  await expect(card(ready.required).getByRole('button',{name:/Full report/})).toHaveCSS('justify-content','flex-start');
- await page.getByRole('button',{name:'Review questions',exact:true}).click();
- assert.ok(await page.locator('[data-part=questions]').evaluate(el=>el.scrollHeight<=el.clientHeight+1),'Questions use the chat scroll area, without a clipping scroller');
+ // Question cards are rows of the transcript; the pinned notice with its
+ // "Review questions" button no longer exists. Bring the card into view.
+ await card(ready.required).scrollIntoViewIfNeeded();
+ // Each question is its own section now; none may be a clipping scroller.
+ const sections=await page.locator('[data-part=questions]').evaluateAll(all=>all.map(el=>el.scrollHeight<=el.clientHeight+1));
+ assert.equal(sections.length,3,'The three waiting questions are three rows');
+ assert.ok(sections.every(Boolean),'Questions use the chat scroll area, without a clipping scroller');
  const questionBox=await card(ready.required).boundingBox(),composerBox=await page.locator('[data-part=composer]').boundingBox();
  assert.ok(questionBox.width<=composerBox.width+2,'Question cards respect the chat column');
  await page.screenshot({path:'/tmp/amplifier-durable-questions-desktop.png'});
@@ -401,12 +416,24 @@ try{
  });
  await card(ready.required).getByRole('textbox').fill('Keep my alternative answer');
  await card(ready.required).getByRole('button',{name:/Full report/}).click();
+ // An option does not replace a written answer without an explicit choice,
+ // and nothing is sent before that choice.
+ const optionChoice=card(ready.required).locator('.a-question-choice-confirm');
+ await expect(optionChoice).toContainText('Use this option instead of your written answer');
+ await expectAnswer(card(ready.required).getByRole('textbox'),'Keep my alternative answer');
+ assert.equal(answerRequests.length,0,'An option chosen over a written answer waits for confirmation');
+ await optionChoice.getByRole('button',{name:'Use selected option',exact:true}).click();
  await expect(card(ready.required).getByRole('alert')).toBeVisible();
- await expect(card(ready.required).getByRole('textbox')).toHaveValue('Keep my alternative answer');
- await card(ready.required).getByRole('button',{name:/Full report/}).click();
+ await expectAnswer(card(ready.required).getByRole('textbox'),'Keep my alternative answer');
+ // The unconfirmed answer is locked: no other option can be sent, and
+ // confirming it repeats the same request.
+ await expect(card(ready.required).getByRole('button',{name:/Full report/})).toBeDisabled();
+ await card(ready.required).getByRole('button',{name:'Confirm saved answer',exact:true}).click();
  await held;
  await expect(card(ready.required).getByRole('button',{name:/Full report/})).toBeDisabled();
  await card(ready.required).getByRole('button',{name:/Full report/}).evaluate(button=>{button.click();button.click()});
+ await expect(card(ready.required).getByRole('button',{name:'Saving answer…',exact:true})).toBeDisabled();
+ await card(ready.required).getByRole('button',{name:'Saving answer…',exact:true}).evaluate(button=>{button.click();button.click()});
  assert.equal(answerRequests.length,2,'Repeated clicks during save cannot send another answer');
  assert.equal(answerRequests[0].id,answerRequests[1].id,'Retry reuses the original command ID');
  const saved=page.waitForResponse(response=>response.url().endsWith('/api/actions')&&response.request().postDataJSON()?.action==='question.answer'&&response.ok());
@@ -451,8 +478,19 @@ try{
  assert.equal(await page.evaluate(()=>window.bad),undefined);
  assert.equal(await page.evaluate(()=>document.body.dataset.untrusted),undefined);
  const answerDraft='**Proceed**.\n\nKeep the `source` visible.';
- await q.getByRole('textbox').fill(answerDraft);
- await page.reload();await expect(q.getByRole('textbox')).toHaveValue(answerDraft);
+ // The answer editor formats Markdown as it is typed; the same text inserted
+ // in one piece would stay literal. Type it as a person does. The draft is
+ // kept as the Markdown above and shown with its formatting.
+ const answerShown='Proceed.\n\nKeep the source visible.';
+ const expectAnswerDraft=async editor=>{
+  await expectAnswer(editor,answerShown);
+  await expect(editor.locator('strong')).toHaveText('Proceed');await expect(editor.locator('code')).toHaveText('source');
+ };
+ await q.getByRole('textbox').pressSequentially('**Proceed**.');
+ await q.getByRole('textbox').press('Shift+Enter');
+ await q.getByRole('textbox').pressSequentially('Keep the `source` visible.');
+ await expectAnswerDraft(q.getByRole('textbox'));
+ await page.reload();await expectAnswerDraft(q.getByRole('textbox'));
  const rows=q.locator('.a-compact-artifact'),first=rows.nth(0),second=rows.nth(1);
  await expect(rows).toHaveCount(2);await expect(q.locator('[data-full-artifact-preview]')).toHaveCount(0);
  for(const width of [1280,390,320]){
@@ -485,12 +523,12 @@ try{
  await first.locator('[data-full-artifact-preview]').scrollIntoViewIfNeeded();
  await expect(first.getByRole('heading',{name:'Pinned document v1'})).toBeVisible();
  await expect(first.getByRole('heading',{name:'Latest document v2'})).toHaveCount(0);
- await expect(q.getByRole('textbox')).toHaveValue(answerDraft);
+ await expectAnswerDraft(q.getByRole('textbox'));
  await firstPreview.finish();
  await first.getByRole('button',{name:/^Open in Canvas:/}).click();
  await expect(first.locator('[data-full-artifact-preview]')).toHaveCount(0);
  await expect.poll(()=>page.evaluate(()=>({id:window.amplifier.getState().canvas.id,version:window.amplifier.getState().canvas.selectedVersion}))).toEqual({id:review.markdown.id,version:1});
- await expect(q.getByRole('textbox')).toHaveValue(answerDraft);
+ await expectAnswerDraft(q.getByRole('textbox'));
  await first.getByRole('button',{name:/^Preview here:/}).click();
  await first.locator('[data-full-artifact-preview]').scrollIntoViewIfNeeded();
  await expect(first.getByRole('heading',{name:'Pinned document v1'})).toBeVisible();
@@ -507,7 +545,7 @@ try{
  assert.equal((await check()).networkAttempts,0,'Sandbox must block a reachable fixture endpoint, not merely fail DNS');
  assert.equal(await page.evaluate(()=>document.body.dataset.untrusted),undefined);
  assert.equal((await check()).sent.length,3,'Review actions never send or answer');
- await expect(q.getByRole('textbox')).toHaveValue(answerDraft);
+ await expectAnswerDraft(q.getByRole('textbox'));
  if(output)await page.screenshot({path:join(output,'question-html-review.png')});
  const beforeTransfer=await second.locator('iframe').elementHandle();
  await second.getByRole('button',{name:/^Open in Canvas:/}).click();
@@ -547,7 +585,7 @@ try{
  assert.equal(await mountedFrame.evaluate(element=>element.isConnected),true,'Canvas transfer cannot bypass a dirty question preview');
  await q.getByRole('button',{name:'Submit answer'}).click();
  await expect(q.getByRole('alert')).toContainText('Finish or cancel');
- await expect(q.getByRole('textbox')).toHaveValue(answerDraft);
+ await expectAnswerDraft(q.getByRole('textbox'));
  assert.equal((await check()).questions.find(row=>row.id===review.question.id).status,'pending');
  assert.equal((await check()).sent.length,3,'Rejected dirty answer must not send');
  assert.equal(await mountedFrame.evaluate(element=>element.isConnected),true,'Dirty rejection preserves the mounted renderer');
@@ -704,7 +742,7 @@ try{
   assert.equal(lease.dirty,true);
   for(const [key,value] of Object.entries(reviewTarget))assert.equal(lease[key],value,`${label}: retain ${key}`);
   await expect(originalContent.locator('#value')).toHaveText('1');
-  await expect(q.getByRole('textbox')).toHaveValue(answerDraft);
+  await expectAnswerDraft(q.getByRole('textbox'));
   await expect(composer()).toHaveDraft(originalDraft);
   assert.equal(await composer().innerText(),originalComposer);
  };
@@ -880,7 +918,12 @@ try{
    await p.goto(ready.url);await showFixtureConversation(p,{navPinned:false});
    assert.equal((await p.evaluate(id=>window.amplifier.dispatch('session.select',{id}),data.sessionId)).accepted,true);
    await expect(first).toBeVisible();await second.getByRole('textbox').fill(nextAnswer);
-   await editComposer(draft);await first.getByRole('textbox').fill(answer);
+   await editComposer(draft);
+   // Typed, so the editor formats it; inserted in one piece it would be saved as literal text.
+   await first.getByRole('textbox').pressSequentially('**Use v1**.');await first.getByRole('textbox').press('Shift+Enter');
+   await first.getByRole('textbox').pressSequentially('Keep the saved source.');
+   await expectAnswer(first.getByRole('textbox'),'Use v1.\n\nKeep the saved source.');
+   await expect(first.getByRole('textbox').locator('strong')).toHaveText('Use v1');
    const before=await observe();
    await activate(first.getByRole('button',{name:'Submit answer',exact:true}));
    await expect(first.getByText(unconfirmed,{exact:true})).toBeVisible();
@@ -893,10 +936,10 @@ try{
    assert.equal(saved.sent.length,before.sent.length+1,'One explicit answer makes one runtime send');
    const exactMessage=rows=>rows.messages.filter(row=>row.inputId===data.inputId);
    assert.equal(exactMessage(saved).length,1);assert.equal(exactMessage(saved)[0].delivery.status,'unknown');
-   await expect(editor).toHaveDraft(draft);await expect(second.getByRole('textbox')).toHaveValue(nextAnswer);
+   await expect(editor).toHaveDraft(draft);await expectAnswer(second.getByRole('textbox'),nextAnswer);
    await first.scrollIntoViewIfNeeded();await screenshot('unknown');
    await p.reload();await expect(first.getByText(unconfirmed,{exact:true})).toBeVisible();
-   await expect(second.getByRole('textbox')).toHaveValue(nextAnswer);await expect(editor).toHaveDraft(draft);
+   await expectAnswer(second.getByRole('textbox'),nextAnswer);await expect(editor).toHaveDraft(draft);
    assert.deepEqual((await observe()).questions.find(row=>row.id===data.first.id),record,'Reload does not rewrite the saved answer or its unknown delivery');
    assert.equal((await observe()).sent.length,saved.sent.length,'Reload cannot resend the saved answer');
    const checkButton=first.getByRole('button',{name:'Check delivery',exact:true});
@@ -923,7 +966,7 @@ try{
    await expect.poll(()=>p.evaluate(()=>window.amplifier.getState().view.workSurface)).toBe('home');
    await activate(p.getByRole('button',{name:'Back in navigation history',exact:true}));
    await expect(first.getByText(unconfirmed,{exact:true})).toBeVisible();
-   await expect(editor).toHaveDraft(draft);await expect(second.getByRole('textbox')).toHaveValue(nextAnswer);
+   await expect(editor).toHaveDraft(draft);await expectAnswer(second.getByRole('textbox'),nextAnswer);
    const independent='Independent message while delivery remains unknown';
    await editComposer(independent);await activate(p.getByRole('button',{name:'Send message',exact:true}));
    await expect(editor).toHaveDraft('');
@@ -942,11 +985,14 @@ try{
     await checkDelivery();
    }
    await expect(first).toHaveCount(0);
-   await expect(second.getByRole('textbox')).toHaveValue(nextAnswer);await expect(editor).toHaveDraft(draft);
+   await expectAnswer(second.getByRole('textbox'),nextAnswer);await expect(editor).toHaveDraft(draft);
    assert.equal(await pendingElement.evaluate(element=>element.isConnected),true,'Confirmation preserves the second question editor');
    if(!variant.touch)await expect(second.getByRole('textbox')).toBeFocused();
    await pendingElement.dispose();
-   await expect(p.locator('.a-question-notice')).toContainText('A question needs your answer');
+   // The pinned notice that counted pending questions is gone. The question
+   // still waiting is its own pending row of the transcript, and the only one.
+   const waiting=p.locator('[data-part="questions"][data-pending="true"]');
+   await expect(waiting).toHaveCount(1);await expect(waiting.filter({has:second})).toHaveCount(1);
    const confirmed=await observe(),accepted=confirmed.questions.find(row=>row.id===data.first.id);
    assert.equal(accepted.delivery.status,'accepted');assert.equal(accepted.delivery.inputId,data.inputId);
    assert.deepEqual(accepted.answer,record.answer,'Confirmation changes delivery, not answer provenance or version');
@@ -970,6 +1016,10 @@ try{
    await expect(first.getByText('Answer saved and delivered to Amplifier.',{exact:true})).toBeVisible();
    await expect(first.getByRole('button',{name:'Check delivery',exact:true})).toHaveCount(0);
    await activate(first.getByRole('button',{name:/^Preview here:/}));
+   // Here the preview opens below the dialog's edge. A preview loads once it
+   // is near; bring it into view as a reader does.
+   await expect(first.locator('[data-full-artifact-preview]')).toHaveCount(1);
+   await first.locator('[data-full-artifact-preview]').scrollIntoViewIfNeeded();
    await expect(first.getByRole('heading',{name:'Delivery document v1',exact:true})).toBeVisible();
    await expect(first.getByRole('heading',{name:'Delivery document v2',exact:true})).toHaveCount(0);
    assert.ok(await first.evaluate(element=>element.scrollWidth<=element.clientWidth+1),'Confirmed answer fits the viewport');
@@ -986,7 +1036,7 @@ try{
    await p.reload();
    await expect.poll(async()=>(await observe()).questions.find(row=>row.id===data.first.id).delivery.status).toBe('accepted');
    await expect(first).toHaveCount(0);await expect(second).toBeVisible();
-   await expect(editor).toHaveDraft(draft);await expect(second.getByRole('textbox')).toHaveValue(nextAnswer);
+   await expect(editor).toHaveDraft(draft);await expectAnswer(second.getByRole('textbox'),nextAnswer);
    assert.deepEqual((await observe()).sent,confirmed.sent,'Confirmed reload cannot replay work');
   }finally{await deliveryContext.close()}
  }
