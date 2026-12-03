@@ -496,10 +496,10 @@ def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeyp
 def test_online_lane_binds_retained_arm_and_x64_originals_without_compilation():
     workflow = yaml.load((ROOT / ".github/workflows/windows-standard-account.yml").read_text(), Loader=yaml.BaseLoader)
     job = workflow["jobs"]["online-installer"]
-    assert job["env"]["ORIGINAL_RUN"] == "${{ inputs.target == 'windows-aarch64' && '47007776326' || '46871138583' }}"
-    assert job["env"]["ORIGINAL_ARTIFACT"] == "${{ inputs.target == 'windows-aarch64' && '15673811277' || '15596809816' }}"
-    assert "9cbfaa507923cce2f1de8f0766ee7e38c01db36c" in job["env"]["ORIGINAL_SOURCE"]
-    assert "49fe77f822640fe09630315da2c17a65d1dffde053fad01914bd9df67460e06e" in job["env"]["ORIGINAL_DIGEST"]
+    assert job["env"]["ORIGINAL_RUN"] == "${{ inputs.target == 'windows-aarch64' && '47015964346' || '46871138583' }}"
+    assert job["env"]["ORIGINAL_ARTIFACT"] == "${{ inputs.target == 'windows-aarch64' && '15676314427' || '15596809816' }}"
+    assert "27338c611f48e749c0c9575d3be4f4cdd1dcf1df" in job["env"]["ORIGINAL_SOURCE"]
+    assert "2a3a7510789c678926d795f8876db7b64230433c4f0ac45c6b31e80d70b472a2" in job["env"]["ORIGINAL_DIGEST"]
     download = next(step for step in job["steps"] if "download-artifact" in step.get("uses", ""))
     assert download["with"]["artifact-ids"] == "${{ env.ORIGINAL_ARTIFACT }}"
     assert download["with"]["run-id"] == "${{ env.ORIGINAL_RUN }}"
@@ -517,7 +517,7 @@ def test_online_lane_binds_retained_arm_and_x64_originals_without_compilation():
             "version": "0.141.27",
             "source": "1ce1441ea19839e8f8cbb1209252b8987d8dfc08",
             "bootstrapSha256": "4aebf0579b116abf675dbe7e5ba07c46b727506dfb771e4f276a2ba3d9d8126e",
-            "sha256": "93e9780095775e971483037fcf15ea3073d27d6ef08ce197b840105f04470892",
+            "sha256": "04f7048e083cb8ab8bef67b3d8a2fabd6b895e3ba575595b467ebdcc6af90e92",
             "desktop": ARM_DESKTOP,
             "webview2Sha256": ARM_WEBVIEW_SHA256,
         },

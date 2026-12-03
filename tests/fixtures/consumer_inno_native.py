@@ -44,7 +44,7 @@ INSTALLERS = {
         "version": "0.141.27",
         "source": "1ce1441ea19839e8f8cbb1209252b8987d8dfc08",
         "bootstrapSha256": "4aebf0579b116abf675dbe7e5ba07c46b727506dfb771e4f276a2ba3d9d8126e",
-        "sha256": "93e9780095775e971483037fcf15ea3073d27d6ef08ce197b840105f04470892",
+        "sha256": "04f7048e083cb8ab8bef67b3d8a2fabd6b895e3ba575595b467ebdcc6af90e92",
         "desktop": {"source": "c34afabe8bec5f422c10ea16b8180cef66d27c8d", "version": "0.1.0-preview.5",
                     "target": "windows-aarch64", "entrypoint": "Amplifier.exe",
                     "manifestSha256": "decf0a6e3eba462f6dc8b2fbf511797c253998314caf4631ed1524d13664ba92"},
