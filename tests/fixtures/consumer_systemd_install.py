@@ -933,6 +933,24 @@ def checked_application(state, target):
     return application
 
 
+def completed_application_check(state, target, before):
+    """Correlate this fixture's one admitted check, not its async receipt."""
+    import math
+    updates = state['updates']
+    if (updates.get('phase') not in {'installed', 'checking', 'available', 'checked'} or updates.get('error')
+            or not no_pending(updates) or updates.get('intentRevision') != before['intentRevision'] + 1):
+        raise ValueError('The original check failed, was superseded or has pending effects')
+    timing = updates.get('checkTiming')
+    if timing == before['checkTiming']:
+        return None  # Includes the valid queued interval before phase=checking.
+    values = [timing.get(key) for key in ('startedAt', 'finishedAt')] if isinstance(timing, dict) else []
+    values += [updates.get('lastAttempt'), updates.get('lastCheck')]
+    if (len(values) != 4 or any(type(value) not in (int, float) or not math.isfinite(value) for value in values)
+            or not values[0] <= values[2] <= values[3] <= values[1]):
+        raise ValueError('The original check has no complete successful owner timing')
+    return checked_application(state, target)
+
+
 def staged_application(state, target, work):
     updates = state['updates']
     if (updates.get('phase') in {'error', 'interrupted', 'activating'} or updates.get('error')
@@ -2024,6 +2042,12 @@ RETAINED_STOPPED = 'cbf0329fcc7e5a5338b7c904d98a257ca84ece64b0a05fce7220c2774f6a
 RETAINED_STEPS = ('work-chat', 'held-chat', 'work-naming', 'held-naming', 'held-stop', 'held-input',
     'draft', 'check', 'work', 'app', 'wait-a', 'cancel-a', 'wait-b', 'stale-cancel-a',
     'refused-send-1', 'refused-send-2', 'refused-tool', 'clear-owned-draft', 'archive-work', 'archive-held')
+RETAINED_CHECK_ORIGINALS = {
+    'request': ('request-idle-guard.json', '3cf68b640d0999f4370c70f4ad7db5485b2bfcdc5c86682120e6a017f91e48c9'),
+    'journey': ('journey.json', '18631073b5bd159c101f92f6a0464a0dd5b5a933955bfef489bd1b32ce06d904'),
+    'check': ('check-refusal-readonly.json', '7c3a2e2bb5f68a59333ebb5538f681a3e168641256c92a4ab9e5cea65d311722'),
+    'protected': ('post-check-protected-readonly.json', '59e259b493bc64360cd3245455de6ad65b3d1519c087ddaea359fb9506ad1ac8'),
+}
 
 
 def retained_id(step):
@@ -2106,9 +2130,54 @@ def retained_evidence(value):
     return seen
 
 
+def retained_check_original(value, descriptor):
+    """Read only the one failed pre-work observer and its later owner proof."""
+    closed(descriptor, RETAINED_CHECK_ORIGINALS, 'original retained check')
+    found = {}
+    for name, (filename, sha) in RETAINED_CHECK_ORIGINALS.items():
+        item = closed(descriptor[name], ('path', 'sha256'), 'original ' + name)
+        parent = Path(value['output']) if name == 'journey' else Path(value['home']) / (RETAINED_UPDATE + '-inputs')
+        path = parent / filename
+        if item != {'path': str(path), 'sha256': sha}:
+            raise ValueError('The exact failed check observation changed')
+        raw = proof_api().read(path, secret=True)
+        if proof_api().digest(raw) != sha:
+            raise ValueError('An original check input changed')
+        found[name] = json.loads(raw)
+    request, prior = found['request'], found['journey']
+    revised = {**request, 'fixtureHashes': {**request['fixtureHashes'],
+        'consumer_systemd_install.py': value['fixtureHashes']['consumer_systemd_install.py']}}
+    if revised != value or prior.get('requestDigest') != proof_api().digest(request):
+        raise ValueError('Continuation may change only its tested fixture selection')
+    expected = {'work-chat': 'session.create', 'work-naming': 'session.naming',
+        'held-chat': 'session.create', 'held-naming': 'session.naming', 'held-stop': 'conversation.stop',
+        'held-input': 'conversation.send', 'draft': 'view.update', 'check': 'updates.check'}
+    if (prior.get('case') != RETAINED_UPDATE or prior.get('phase') != 'journey'
+            or prior.get('status') != 'failed-or-unknown' or prior.get('errorType') != 'ValueError'
+            or prior.get('error') != 'The ordinary installed reader did not select the exact public update'
+            or set(prior.get('actions', {})) != set(expected)
+            or any(row.get('id') != retained_id(step) or row.get('action') != expected[step]
+                   or row.get('status') != 'accepted' for step, row in prior['actions'].items())
+            or set(prior.get('effects', {})) != {'attach-client'}
+            or prior['effects']['attach-client'].get('status') != 'completed'):
+        raise ValueError('This is not the single seeded check before work')
+    check, protected = found['check']['result'], found['protected']['result']
+    if (found['check'].get('exitCode') != 0 or found['protected'].get('exitCode') != 0
+            or check.get('readOnly') is not True or protected.get('readOnly') is not True
+            or check.get('originalSha256') != descriptor['journey']['sha256']
+            or check.get('originalControllerExited') is not True or check.get('workDirectoryAbsent') is not True
+            or protected.get('allSeededProtectedStateEqual') is not True
+            or protected.get('independentProfilesEqual') is not True
+            or protected.get('loopbackOriginalListenerClosed') is not True
+            or protected.get('snapshot') != prior['preservedBefore']
+            or protected.get('independentProfiles') != prior['originalProfiles']):
+        raise ValueError('The original check lacks terminal and preserved-state proof')
+    return prior, check, protected
+
+
 class RetainedUpdate(InstalledJourney):
     """One retained44 action original; later verify is read-only after controller exit."""
-    def __init__(self, value, resource, *, terminal=None):
+    def __init__(self, value, resource, *, terminal=None, after_check=None):
         from amplifier_web import consumer_installation, consumer_setup_operations, application_generations
         self.value = retained_request(value)
         self.original = retained_evidence(value)
@@ -2116,11 +2185,11 @@ class RetainedUpdate(InstalledJourney):
         installed44_admitted(value, resource, selected, self.original['protected']['connections'])
         self.root, self.output = Path(value['root']), Path(value['output'])
         self.client, self.active_work = retained_id('client'), None
-        self.attached = terminal is not None
+        self.attached = terminal is not None or after_check is not None
         self.host = proof_api().Host(self.root / 'app')
         self.read_only = terminal is not None
-        self.path = self.output / ('verify.json' if terminal else 'journey.json')
-        if self.path.exists() or not terminal and self.output.exists():
+        self.path = self.output / ('verify.json' if terminal else 'after-check.json' if after_check else 'journey.json')
+        if self.path.exists() or not terminal and not after_check and self.output.exists():
             raise ValueError('The original phase exists; never replay it')
         if terminal:
             self.prior = self.terminal_record(terminal)
@@ -2135,6 +2204,19 @@ class RetainedUpdate(InstalledJourney):
         self.require_idle()
         if self.retained_protected() != self.original_protected():
             raise ValueError('The stopped original protected state changed before admission')
+        if after_check:
+            import copy
+            self.after_check = retained_check_original(value, after_check)
+            prior, _, _ = self.after_check
+            self.require_checked_original()
+            self.record = {key: copy.deepcopy(prior[key]) for key in ('actions', 'beforeHealth', 'beforeService',
+                'chats', 'preservedBefore', 'originalProfiles')}
+            self.record.update(schemaVersion=1, case=RETAINED_UPDATE, phase='after-check',
+                requestDigest=proof_api().digest(value), originalCheck=after_check,
+                status='started', effects={}, cleanup='not attempted',
+                controller={'pid': os.getpid(), 'birth': process_birth(os.getpid())})
+            self.save()
+            return
         from contextlib import closing
         with closing(self.host.database()) as db:
             if db.execute('SELECT 1 FROM client_views WHERE id=?', (self.client,)).fetchone():
@@ -2277,6 +2359,49 @@ class RetainedUpdate(InstalledJourney):
             self.active_work = None
         return result
 
+    def require_checked_original(self):
+        prior, check, protected = self.after_check
+        if (process_birth(prior['controller']['pid']) == prior['controller']['birth']
+                or service_state() != prior['beforeService']
+                or self.health(self.value['baseline']) != prior['beforeHealth']):
+            raise ValueError('The failed controller or original service identity changed')
+        self.require_idle()
+        state = self.state()
+        updates = state['updates']
+        if (not preferences_off(state) or updates.get('blockers')
+                or any(updates.get(key) != check['updates'].get(key)
+                       for key in ('intentRevision', 'lastCheck', 'lastAttempt', 'checkTiming'))):
+            raise ValueError('The original completed check or current admission changed')
+        selected = checked_application(state, self.value['target'])
+        if selected is None:
+            raise ValueError('The original check is not terminal')
+        chats = {role: self.chat_id(role) for role in ('work', 'held')}
+        if (prior['chats'] != chats or self.protected(chats['held']) != prior['preservedBefore']
+                or self.independent_profiles() != prior['originalProfiles']
+                or any(self.host.session(sid) != protected['newChats'][role] for role, sid in chats.items())
+                or (self.output / 'owned-work').exists()):
+            raise ValueError('A seeded chat, original scope or unused work path changed')
+        for step in RETAINED_STEPS:
+            current = self.host.command(self.action_id(step))
+            expected = check['commands'][step]
+            if tuple(expected) != current or (step not in prior['actions'] and current[0]):
+                raise ValueError('An original command changed or a remaining action already exists')
+            if step in prior['actions']:
+                saved = {key: item for key, item in prior['actions'][step]['receipt'].items()
+                         if key not in ('hostInstanceId', 'stateRevision')}
+                if current != (True, saved):
+                    raise ValueError('The original accepted command receipt changed')
+        return selected
+
+    def continue_after_check(self):
+        self.record['publicSelection'] = self.require_checked_original()
+        self.save()
+        with NoInference(port=continuation_port(self.value['provider'])) as provider:
+            self.exercise_update(provider, self.record['chats'], self.record['preservedBefore'], already_checked=True)
+        self.record.update(status='awaiting-stable-settlement', listenerClosed=True,
+            next='Confirm this controller has exited, observe normal stable settlement externally, then verify once')
+        self.save()
+
     def run(self):
         with NoInference(port=continuation_port(self.value['provider'])) as provider:
             initial_service = service_state()
@@ -2301,8 +2426,15 @@ class RetainedUpdate(InstalledJourney):
                     or before['ownedDraft'] != self.draft_args(chats['held'])['patch']['draft']):
                 raise ValueError('The new input was not held')
             self.record.update(chats=chats, preservedBefore=before)
+            updates = self.state()['updates']
+            intent = updates.get('intentRevision', 0)
+            if type(intent) is not int or intent < 0:
+                raise ValueError('The original check intent cannot be observed')
+            before_check = {'intentRevision': intent, 'checkTiming': updates.get('checkTiming')}
+            self.record['checkBefore'] = before_check
             self.action('check', 'updates.check', {})
-            self.record['publicSelection'] = self.observe(lambda state: checked_application(state, self.value['target']), 'public45 check before work')
+            self.record['publicSelection'] = self.observe(
+                lambda state: completed_application_check(state, self.value['target'], before_check), 'public45 check before work')
             self.save()
             self.exercise_update(provider, chats, before, already_checked=True)
         self.record.update(status='awaiting-stable-settlement', listenerClosed=True,
@@ -2362,7 +2494,8 @@ class RetainedUpdate(InstalledJourney):
     def terminal_record(self, descriptor):
         import re
         closed(descriptor, ('path', 'sha256', 'pid', 'birth', 'exitCode'), 'original controller terminal')
-        if (descriptor['path'] != str(self.output / 'journey.json') or descriptor['exitCode'] != 0
+        if (descriptor['path'] not in {str(self.output / 'journey.json'), str(self.output / 'after-check.json')}
+                or descriptor['exitCode'] != 0
                 or type(descriptor['exitCode']) is not int or type(descriptor['pid']) is not int
                 or descriptor['pid'] <= 1 or not re.fullmatch('[1-9][0-9]*', str(descriptor['birth']))
                 or not re.fullmatch('[a-f0-9]{64}', str(descriptor['sha256']))
@@ -2372,6 +2505,10 @@ class RetainedUpdate(InstalledJourney):
         if proof_api().digest(raw) != descriptor['sha256']:
             raise ValueError('The original controller outcome changed')
         prior = json.loads(raw)
+        if Path(descriptor['path']).name == 'after-check.json':
+            if prior.get('phase') != 'after-check':
+                raise ValueError('The original continuation identity changed')
+            retained_check_original(self.value, prior.get('originalCheck'))
         if (prior.get('status') != 'awaiting-stable-settlement' or prior.get('listenerClosed') is not True
                 or prior.get('requestDigest') != proof_api().digest(self.value)
                 or prior.get('controller') != {'pid': descriptor['pid'], 'birth': descriptor['birth']}
@@ -2407,17 +2544,21 @@ def main():
         parser = argparse.ArgumentParser(description='One retained44-to45 Wait/Cancel journey, then passive final verification')
         parser.add_argument('--retained-public-update', type=Path, required=True)
         parser.add_argument('--resource', type=Path, required=True)
-        parser.add_argument('--phase', choices=('journey', 'verify'), required=True)
+        parser.add_argument('--phase', choices=('journey', 'after-check', 'verify'), required=True)
         parser.add_argument('--terminal', type=Path)
+        parser.add_argument('--original-check', type=Path)
         args = parser.parse_args()
         if (args.phase == 'verify') != (args.terminal is not None):
             raise ValueError('Only passive final verification consumes the original terminal descriptor')
+        if (args.phase == 'after-check') != (args.original_check is not None):
+            raise ValueError('Only the bounded after-check continuation consumes that original')
         value = json.loads(proof_api().read(args.retained_public_update, secret=True))
         resource = json.loads(proof_api().read(args.resource, secret=True))
         terminal = json.loads(proof_api().read(args.terminal, secret=True)) if args.terminal else None
-        proof = RetainedUpdate(value, resource, terminal=terminal)
+        original_check = json.loads(proof_api().read(args.original_check, secret=True)) if args.original_check else None
+        proof = RetainedUpdate(value, resource, terminal=terminal, after_check=original_check)
         try:
-            proof.verify() if terminal else proof.run()
+            proof.verify() if terminal else proof.continue_after_check() if original_check else proof.run()
         except BaseException as error:
             proof.record.update(status='failed-or-unknown', errorType=type(error).__name__, error=str(error))
             proof.save()

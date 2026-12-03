@@ -2240,3 +2240,279 @@ def test_retained_idle_still_requires_authenticated_runtime_blockers_before_any_
     monkeypatch.setattr(f, 'NoInference', Listener)
     with pytest.raises(ValueError, match='retained state or update preferences'):
         proof.run()
+
+
+async def test_retained_check_waits_through_actual_async_acceptance_until_owner_completion(
+        installed_request, isolated_shared_session_files, tmp_path, monkeypatch):
+    import asyncio
+    from amplifier_web import app_updates
+    from amplifier_web.service import AppService
+    from amplifier_web.updates import UpdateManager
+    class Runtime:
+        async def close(self): pass
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(tmp_path / 'app'))
+    service = AppService(tmp_path / 'app', Runtime(), workspace=tmp_path)
+    manager = service.update_manager = UpdateManager(service)
+    target = installed_request['target']
+    application = available_public_update(target)
+    queued, checking, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    command = manager.command
+    async def delayed(*args):
+        await queued.wait()
+        await command(*args)
+    async def check(**kw):
+        checking.set()
+        await finish.wait()
+        return application
+    monkeypatch.setattr(manager, 'command', delayed)
+    monkeypatch.setattr(app_updates, 'check', check)
+    await manager.publish(phase='installed', intentRevision=4)
+    before = {'intentRevision': 4, 'checkTiming': service.state['updates'].get('checkTiming')}
+    f = public_fixture()
+    try:
+        receipt = await service.dispatch('updates.check', {}, origin='ui',
+            command_id='original-retained-check', include_state=False)
+        assert receipt['accepted'] is True and service.state['updates']['phase'] == 'installed'
+        # The old observer refuses this legal post-acknowledgment state.
+        with pytest.raises(ValueError): f.checked_application(service.state, target)
+        assert f.completed_application_check(service.state, target, before) is None
+        queued.set()
+        await asyncio.wait_for(checking.wait(), 5)
+        assert service.state['updates']['phase'] == 'checking'
+        assert f.completed_application_check(service.state, target, before) is None
+        finish.set()
+        await asyncio.wait_for(asyncio.shield(manager.check_task), 5)
+        assert f.completed_application_check(service.state, target, before) == application
+    finally:
+        queued.set()
+        finish.set()
+        await service.close()
+
+
+@pytest.fixture
+def retained_completed_check(installed_request):
+    target = installed_request['target']
+    updates = {'phase': 'available', 'appAvailable': True, 'sequence': {'stage': 'application'},
+        'application': available_public_update(target), 'intentRevision': 5,
+        'lastAttempt': 10.1, 'lastCheck': 11.9, 'checkTiming': {'startedAt': 10, 'finishedAt': 12}}
+    return public_fixture(), target, updates, {'intentRevision': 4, 'checkTiming': None}
+
+
+@pytest.mark.parametrize('change', ['pending', 'error', 'interrupted', 'superseded', 'wrong-target',
+    'checked', 'unknown', 'missing-start', 'missing-finish', 'missing-attempt', 'missing-check', 'old-attempt',
+    'out-of-order', 'nan', 'boolean'])
+def test_retained_completed_check_refuses_uncertain_or_wrong_terminal(retained_completed_check, change):
+    f, target, updates, before = retained_completed_check
+    if change == 'pending': updates['pendingApp'] = {'unknown': True}
+    if change in ('error', 'interrupted', 'checked', 'unknown'): updates['phase'] = change
+    if change == 'superseded': updates['intentRevision'] += 1
+    if change == 'wrong-target': updates['application']['revision'] = '0'*40
+    if change == 'missing-start': updates['checkTiming'].pop('startedAt')
+    if change == 'missing-finish': updates['checkTiming'].pop('finishedAt')
+    if change == 'missing-attempt': updates.pop('lastAttempt')
+    if change == 'missing-check': updates.pop('lastCheck')
+    if change == 'old-attempt': updates['lastAttempt'] = 9
+    if change == 'out-of-order': updates['lastCheck'] = 13
+    if change == 'nan': updates['checkTiming']['finishedAt'] = float('nan')
+    if change == 'boolean': updates['lastCheck'] = True
+    with pytest.raises((ValueError, RuntimeError)):
+        f.completed_application_check({'updates': updates}, target, before)
+
+
+@pytest.fixture
+def retained_after_check(tmp_path, monkeypatch, retained_completed_check):
+    import copy
+    f, target, updates, before = retained_completed_check
+    request = {'home': str(tmp_path), 'output': str(tmp_path / f.RETAINED_UPDATE),
+        'target': target, 'baseline': {'version': '0.141.44'},
+        'provider': {'id': f.CASE, 'module': 'provider-openai', 'baseUrl': 'http://127.0.0.1:44051/v1'},
+        'fixtureHashes': {'consumer_systemd_install.py': 'old'}}
+    value = copy.deepcopy(request)
+    value['fixtureHashes']['consumer_systemd_install.py'] = 'new'
+    chats = {role: f.retained_id(role + '-chat') for role in ('work', 'held')}
+    expected = {'work-chat': 'session.create', 'work-naming': 'session.naming',
+        'held-chat': 'session.create', 'held-naming': 'session.naming', 'held-stop': 'conversation.stop',
+        'held-input': 'conversation.send', 'draft': 'view.update', 'check': 'updates.check'}
+    commands = {step: [False, None] for step in f.RETAINED_STEPS}
+    actions = {}
+    for step, action in expected.items():
+        commands[step] = [True, {'accepted': True, 'revision': 256}]
+        actions[step] = {'id': f.retained_id(step), 'action': action, 'status': 'accepted',
+                        'receipt': {**commands[step][1], 'hostInstanceId': 'original', 'stateRevision': 256}}
+    profiles, snapshot = {'otherProfiles': 'unchanged'}, {'heldInputAndDraft': 'unchanged'}
+    health = {'ok': True, 'revision': 'actual44', 'instanceId': 'same'}
+    service = {'MainPID': '243', 'InvocationID': 'same', 'ActiveState': 'active'}
+    prior = {'case': f.RETAINED_UPDATE, 'phase': 'journey', 'status': 'failed-or-unknown',
+        'errorType': 'ValueError', 'error': 'The ordinary installed reader did not select the exact public update',
+        'requestDigest': f.proof_api().digest(request), 'controller': {'pid': 301, 'birth': '100'},
+        'actions': actions, 'effects': {'attach-client': {'status': 'completed'}}, 'chats': chats,
+        'preservedBefore': snapshot, 'originalProfiles': profiles, 'beforeHealth': health, 'beforeService': service}
+    check = {'readOnly': True, 'originalControllerExited': True, 'workDirectoryAbsent': True,
+             'commands': commands, 'updates': updates}
+    protected = {'readOnly': True, 'allSeededProtectedStateEqual': True, 'independentProfilesEqual': True,
+        'loopbackOriginalListenerClosed': True, 'snapshot': snapshot, 'independentProfiles': profiles,
+        'newChats': {role: {'id': sid, 'status': 'stopped'} for role, sid in chats.items()}}
+    rows = {'request': request, 'journey': prior, 'check': {'exitCode': 0, 'result': check},
+            'protected': {'exitCode': 0, 'result': protected}}
+    descriptor = {}
+    def write_inputs():
+        binding = {}
+        for name, (filename, _) in f.RETAINED_CHECK_ORIGINALS.items():
+            parent = Path(value['output']) if name == 'journey' else tmp_path / (f.RETAINED_UPDATE + '-inputs')
+            parent.mkdir(mode=0o700, exist_ok=True)
+            path = parent / filename
+            if name == 'check': check['originalSha256'] = descriptor['journey']['sha256']
+            f.proof_api().write(path, rows[name])
+            sha = f.proof_api().digest(path.read_bytes())
+            binding[name] = filename, sha
+            descriptor[name] = {'path': str(path), 'sha256': sha}
+        monkeypatch.setattr(f, 'RETAINED_CHECK_ORIGINALS', binding)
+    write_inputs()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.value, proof.output, proof.root = value, Path(value['output']), tmp_path / 'root'
+    proof.client, proof.attached, proof.read_only, proof.active_work = f.retained_id('client'), True, False, None
+    proof.after_check = f.retained_check_original(value, descriptor)
+    current = {'commands': copy.deepcopy(commands), 'rows': copy.deepcopy(protected['newChats']),
+        'health': copy.deepcopy(health), 'service': copy.deepcopy(service), 'snapshot': copy.deepcopy(snapshot),
+        'profiles': copy.deepcopy(profiles), 'updates': copy.deepcopy(updates)}
+    proof.host = SimpleNamespace(command=lambda identity: tuple(current['commands'][next(
+        step for step in f.RETAINED_STEPS if f.retained_id(step) == identity)]),
+        session=lambda sid: next(row for row in current['rows'].values() if row['id'] == sid))
+    proof.require_idle = lambda: None  # Separately qualified against the complete actual retained rows.
+    proof.health = lambda selected: current['health']
+    proof.state = lambda: {'settings': {'updates': {'autoCheck': False, 'autoInstall': False}}, 'updates': current['updates']}
+    proof.protected = lambda sid: current['snapshot']
+    proof.independent_profiles = lambda: current['profiles']
+    monkeypatch.setattr(f, 'service_state', lambda: current['service'])
+    monkeypatch.setattr(f, 'process_birth', lambda pid: None)
+    return f, proof, rows, descriptor, write_inputs, current
+
+
+def test_retained_after_check_reads_exact_original_and_all_live_guards_without_effect(retained_after_check):
+    f, proof, rows, descriptor, _, _ = retained_after_check
+    assert f.retained_check_original(proof.value, descriptor)[0] == rows['journey']
+    assert proof.require_checked_original() == available_public_update(proof.value['target'])
+    assert not (proof.output / 'after-check.json').exists()
+
+
+@pytest.mark.parametrize('change', ['request-hash', 'journal-hash', 'changed-request', 'phase', 'error', 'extra-action',
+    'unaccepted', 'unknown-effect', 'unfinished', 'work-present', 'changed-protection', 'listener', 'alias'])
+def test_retained_after_check_refuses_other_or_incomplete_original(retained_after_check, change):
+    f, proof, rows, descriptor, write_inputs, _ = retained_after_check
+    if change == 'changed-request': proof.value['target'] = {}
+    if change == 'phase': rows['journey']['phase'] = 'after-check'
+    if change == 'error': rows['journey']['errorType'] = 'TimeoutError'
+    if change == 'extra-action': rows['journey']['actions']['work'] = {'status': 'issued'}
+    if change == 'unaccepted': rows['journey']['actions']['check']['status'] = 'issued'
+    if change == 'unknown-effect': rows['journey']['effects']['attach-client']['status'] = 'issued'
+    if change == 'unfinished': rows['check']['result']['originalControllerExited'] = False
+    if change == 'work-present': rows['check']['result']['workDirectoryAbsent'] = False
+    if change == 'changed-protection': rows['protected']['result']['snapshot'] = {}
+    if change == 'listener': rows['protected']['result']['loopbackOriginalListenerClosed'] = False
+    write_inputs()
+    if change == 'request-hash': descriptor['request']['sha256'] = 'f'*64
+    if change == 'journal-hash': Path(descriptor['journey']['path']).write_text('{}')
+    if change == 'alias':
+        path = Path(descriptor['journey']['path'])
+        path.rename(path.with_name('saved.json'))
+        path.symlink_to(path.with_name('saved.json'))
+    with pytest.raises(ValueError):
+        f.retained_check_original(proof.value, descriptor)
+
+
+@pytest.mark.parametrize('change', ['live', 'service', 'host', 'check-intent', 'check-timing', 'pending',
+    'blocker', 'target', 'draft', 'profiles', 'work-chat', 'held-chat', 'work-directory', 'work-command', 'receipt'])
+def test_retained_after_check_refuses_changed_live_scope_before_continuation(retained_after_check, monkeypatch, change):
+    f, proof, _, _, _, current = retained_after_check
+    if change == 'live': monkeypatch.setattr(f, 'process_birth', lambda pid: '100')
+    if change == 'service': current['service']['MainPID'] = '244'
+    if change == 'host': current['health']['instanceId'] = 'other'
+    if change == 'check-intent': current['updates']['intentRevision'] += 1
+    if change == 'check-timing': current['updates']['checkTiming']['finishedAt'] += 1
+    if change == 'pending': current['updates']['pendingApp'] = {'unknown': True}
+    if change == 'blocker': current['updates']['blockers'] = [{'kind': 'runtime'}]
+    if change == 'target': current['updates']['application']['revision'] = 'other'
+    if change == 'draft': current['snapshot']['heldInputAndDraft'] = 'changed'
+    if change == 'profiles': current['profiles']['otherProfiles'] = 'changed'
+    if change in ('work-chat', 'held-chat'): current['rows'][change.split('-')[0]]['status'] = 'running'
+    if change == 'work-directory': (proof.output / 'owned-work').mkdir()
+    if change == 'work-command': current['commands']['work'] = [True, None]
+    if change == 'receipt': current['commands']['check'][1]['revision'] += 1
+    with pytest.raises((ValueError, RuntimeError)):
+        proof.require_checked_original()
+    assert not (proof.output / 'after-check.json').exists()
+
+
+def test_retained_after_check_runs_only_remaining_tail_and_preserves_failed_journal(retained_after_check, monkeypatch):
+    import copy
+    f, proof, rows, descriptor, _, _ = retained_after_check
+    original = Path(descriptor['journey']['path']).read_bytes()
+    proof.record = {key: copy.deepcopy(rows['journey'][key]) for key in ('actions', 'chats', 'preservedBefore')}
+    proof.save = lambda: None
+    effects = []
+    proof.action = proof.seed_chats = proof.effect = lambda *a, **kw: pytest.fail('No seed/check/attach/start effect')
+    proof.exercise_update = lambda provider, chats, before, **kw: effects.append((chats, before, kw))
+    class Listener:
+        def __init__(self, **kw): assert kw == {'port': 44051}
+        def __enter__(self): return self
+        def __exit__(self, *a): effects.append('listener-closed')
+    monkeypatch.setattr(f, 'NoInference', Listener)
+    proof.continue_after_check()
+    assert effects == [(rows['journey']['chats'], rows['journey']['preservedBefore'], {'already_checked': True}), 'listener-closed']
+    assert proof.record['status'] == 'awaiting-stable-settlement'
+    assert proof.record['listenerClosed'] is True
+    assert Path(descriptor['journey']['path']).read_bytes() == original
+
+
+@pytest.mark.parametrize('phase', ['unknown', None, 'interrupted', 'staging'])
+def test_retained_check_refuses_unknown_or_effect_phase_even_before_timing_changes(retained_completed_check, phase):
+    f, target, updates, before = retained_completed_check
+    updates.update(phase=phase, checkTiming=before['checkTiming'])
+    with pytest.raises(ValueError):
+        f.completed_application_check({'updates': updates}, target, before)
+
+
+def test_retained_after_check_constructor_and_terminal_keep_original_journal_immutable(retained_after_check, monkeypatch):
+    from amplifier_web import consumer_installation, consumer_setup_operations, application_generations
+    f, proof, rows, descriptor, _, _ = retained_after_check
+    original = Path(descriptor['journey']['path']).read_bytes()
+    proof.host.home = proof.root / 'app'
+    original_binding = {'installed': {'id': 'same'}, 'operation': {'id': 'same'}, 'protected': {'connections': 'same'}}
+    monkeypatch.setattr(f, 'retained_request', lambda value: value)
+    monkeypatch.setattr(f, 'retained_evidence', lambda value: original_binding)
+    monkeypatch.setattr(f, 'installed44_admitted', lambda *a: None)
+    monkeypatch.setattr(f.proof_api(), 'Host', lambda home: proof.host)
+    monkeypatch.setattr(consumer_installation, 'record', lambda home: original_binding['installed'])
+    monkeypatch.setattr(consumer_setup_operations, 'read', lambda path: original_binding['operation'])
+    monkeypatch.setattr(application_generations, 'binding_bytes', lambda home: None)
+    monkeypatch.setattr(f.RetainedUpdate, 'require_idle', lambda self: None)
+    monkeypatch.setattr(f.RetainedUpdate, 'retained_protected', lambda self: {'all': 'same'})
+    monkeypatch.setattr(f.RetainedUpdate, 'original_protected', lambda self: {'all': 'same'})
+    checked = []
+    monkeypatch.setattr(f.RetainedUpdate, 'require_checked_original', lambda self: checked.append(self.attached))
+    proof.value['root'] = str(proof.root)
+    # The request remains byte-bound: use the same root in the original test input.
+    rows['request']['root'] = str(proof.root)
+    rows['journey']['requestDigest'] = f.proof_api().digest(rows['request'])
+    retained_after_check[4]()
+    original = Path(descriptor['journey']['path']).read_bytes()
+    active = f.RetainedUpdate(proof.value, {}, after_check=descriptor)
+    assert active.path == proof.output / 'after-check.json' and checked == [True]
+    assert active.record['phase'] == 'after-check' and active.record['effects'] == {}
+    assert active.record['actions'] == rows['journey']['actions']
+    assert active.record['actions'] is not active.after_check[0]['actions']
+    assert Path(descriptor['journey']['path']).read_bytes() == original
+    with pytest.raises(ValueError, match='never replay'):
+        f.RetainedUpdate(proof.value, {}, after_check=descriptor)
+    active.record.update(status='awaiting-stable-settlement', listenerClosed=True,
+        controller={'pid': 456, 'birth': '999'}, cleanup={'providerUnchanged': True},
+        toolResult={'callId': 'new-owned-work', 'result': {'success': True, 'output': {'returncode': 0}}})
+    active.save()
+    terminal = {'path': str(active.path), 'sha256': f.proof_api().digest(active.path.read_bytes()),
+                'pid': 456, 'birth': '999', 'exitCode': 0}
+    assert active.terminal_record(terminal) == active.record
+    assert Path(descriptor['journey']['path']).read_bytes() == original
+    rows['journey']['status'] = 'rewritten'
+    f.proof_api().write(Path(descriptor['journey']['path']), rows['journey'])
+    with pytest.raises(ValueError, match='original check input changed'):
+        active.terminal_record(terminal)
