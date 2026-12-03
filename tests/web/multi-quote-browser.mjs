@@ -99,37 +99,83 @@ async function observeCards(stage){
  }
 }
 async function visibleCardControls(stage,card){
- await card.evaluate(card=>{
-  const editor=card.closest('[role=textbox]'),header=card.querySelector('.a-composer-quote-head'),excerpt=card.querySelector('pre');
-  editor.scrollTop=0;
-  // Deliberately show the excerpt after the natural header position has
-  // scrolled away. A merely present or Playwright-"visible" button is not enough.
-  // A short rendered-code quote has no Markdown fence lines. Do not scroll
-  // its entire readable payload behind an enlarged, wrapped sticky header.
-  editor.scrollTop=card.getBoundingClientRect().top-editor.getBoundingClientRect().top+Math.min(header.offsetHeight/2,excerpt.offsetHeight/2);
- });
- await page.evaluate(()=>new Promise(requestAnimationFrame));
- const actual=await card.evaluate(card=>{
-  const editor=card.closest('[role=textbox]'),viewport=editor.getBoundingClientRect(),pre=card.querySelector('pre'),body=pre.getBoundingClientRect(),header=card.querySelector('.a-composer-quote-head').getBoundingClientRect();
+ // The head of a quote card scrolls with its card. The quoted text is read at
+ // its own place in the editor, and each control is reached on its own, by
+ // wheel and by Tab. Text and every control in view at once is not promised:
+ // with enlarged text a head can be taller than the editor shows.
+ const area=page.getByRole('textbox',{name:'Message Amplifier'}),box=await area.boundingBox();
+ // One part of the card against what the editor shows: its content box, cut
+ // by the composer form around it and by the window.
+ const look=selector=>card.evaluate((card,selector)=>{
+  const px=value=>Number.parseFloat(value)||0,editor=card.closest('[role=textbox]'),form=editor.closest('form'),style=getComputedStyle(editor);
+  const editorBox=editor.getBoundingClientRect(),formBox=form.getBoundingClientRect();
+  const top=Math.max(editorBox.top+px(style.borderTopWidth)+px(style.paddingTop),formBox.top,0);
+  const bottom=Math.min(editorBox.bottom-px(style.borderBottomWidth)-px(style.paddingBottom),formBox.bottom,innerHeight);
+  const node=selector===null?null:typeof selector==='number'?card.querySelectorAll('.a-composer-quote-head button')[selector]:card.querySelector(selector);
+  const pre=card.querySelector('pre'),body=pre.getBoundingClientRect();
   let readable=false;
-  for(let i=0;i<Math.min(pre.firstChild?.length||0,1000);i++){
+  for(let i=0;i<Math.min(pre.firstChild?.length||0,1000)&&!readable;i++){
    if(/\s/.test(pre.firstChild.textContent[i]))continue;
    const range=document.createRange();range.setStart(pre.firstChild,i);range.setEnd(pre.firstChild,i+1);
    const rect=range.getBoundingClientRect();
-   if(rect.top>=Math.max(header.bottom,viewport.top)&&rect.bottom<=viewport.bottom&&pre.contains(document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2))){readable=true;break;}
+   readable=rect.top>=top-1&&rect.bottom<=bottom+1&&pre.contains(document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2));
   }
-  return {visibleExcerpt:body.bottom>viewport.top&&body.top<viewport.bottom,readable,
-   controls:[...card.querySelectorAll('.a-composer-quote-head button')].map(button=>{
-    const rect=button.getBoundingClientRect(),hit=document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2);
-    return {label:button.getAttribute('aria-label'),inside:rect.top>=viewport.top-1&&rect.bottom<=viewport.bottom+1,hit:button.contains(hit),hitTag:hit?.outerHTML.slice(0,400),disabled:button.disabled};
-   })};
- });
+  const rect=node?.getBoundingClientRect();
+  // A control is in reach where its part inside that area answers a pointer.
+  const centre=rect&&Math.min(bottom-1,Math.max(top+1,(rect.top+rect.bottom)/2));
+  return {offset:rect?rect.top-top:0,scroll:{top:editor.scrollTop,rest:editor.scrollHeight-editor.clientHeight-editor.scrollTop},
+   visibleExcerpt:body.bottom>top&&body.top<bottom,readable,shown:bottom-top,head:card.querySelector('.a-composer-quote-head').getBoundingClientRect().height,
+   control:node&&{label:node.getAttribute('aria-label')||node.textContent,width:rect.width,height:rect.height,disabled:node.disabled,
+    inside:rect.bottom>top&&rect.top<bottom,hit:node.contains(document.elementFromPoint((rect.left+rect.right)/2,centre))},
+   coarse:matchMedia('(pointer:coarse)').matches,focused:document.activeElement===node};
+ },selector);
+ const wheelTo=async selector=>{
+  await page.mouse.move(box.x+box.width/2,box.y+box.height/2);
+  for(let attempt=0;attempt<6;attempt++){
+   const now=await look(selector);
+   if(Math.abs(now.offset)<=1||(now.offset<0?now.scroll.top<1:now.scroll.rest<1))break;
+   await page.mouse.wheel(0,Math.round(now.offset));await settleComposerLayout();
+  }
+  return look(selector);
+ };
+ // Where things were, to put them back afterwards: the editor's and the
+ // form's scroll positions and the focused element.
+ const before=await area.evaluate(node=>{window.quoteReachFocus=document.activeElement;return {editor:node.scrollTop,form:node.closest('form').scrollTop};}),draft=await documentValue();
+ const text=await wheelTo('pre');
+ assert.ok(text.visibleExcerpt,stage+': excerpt is visible');
+ assert.ok(text.readable,stage+': excerpt has readable text, not covered by its head');
+ const controls=[];
+ for(let index=0;index<4;index++){
+  const reached=await wheelTo(index);
+  assert.ok(reached.control,stage+': source and three quote controls exist');
+  const target=reached.coarse?44:36;
+  assert.ok(reached.control.inside&&reached.control.hit,stage+': '+reached.control.label+' is reached by wheel: '+JSON.stringify(reached.control));
+  // The three tools are square targets. The source control is as wide as the
+  // source name, which can be short; its height is the pointer target.
+  assert.ok(reached.control.height>=target&&(index===0||reached.control.width>=target),stage+': '+reached.control.label+' keeps its '+target+'px target: '+JSON.stringify(reached.control));
+  controls.push({...reached.control,byTab:null});
+ }
+ assert.equal(controls.length,4,stage+': source and three quote controls exist');
+ // By keyboard: each enabled control takes focus and is brought into reach by that alone.
+ for(const [index,control] of controls.entries()){
+  if(control.disabled)continue;
+  await card.locator('.a-composer-quote-head button').nth(index).focus();await settleComposerLayout();
+  const focused=await look(index);
+  assert.ok(focused.focused&&focused.control.inside&&focused.control.hit,stage+': '+control.label+' is in reach when it has keyboard focus');
+  control.byTab=true;
+ }
+ // Housekeeping, not a check: put focus and both scroll positions back, so
+ // the stages after this one start where they did before it existed.
+ await area.evaluate((node,before)=>{
+  const focus=window.quoteReachFocus;delete window.quoteReachFocus;
+  if(focus?.isConnected&&focus!==document.body)focus.focus({preventScroll:true});else document.activeElement?.blur?.();
+  node.closest('form').scrollTop=before.form;node.scrollTop=before.editor;
+ },before);
+ await settleComposerLayout();
+ assert.deepEqual(await documentValue(),draft,stage+': reaching the quote changes no draft content');
+ const actual={visibleExcerpt:text.visibleExcerpt,readable:text.readable,shown:text.shown,head:text.head,controls};
  checkpoints.push({stage,controls:actual});
  if(proof)writeFileSync(join(proof,'commentary-checkpoints.json'),JSON.stringify(checkpoints,null,2));
- assert.ok(actual.visibleExcerpt,stage+': excerpt is visible');
- assert.ok(actual.readable,stage+': excerpt has readable text outside the sticky header');
- assert.equal(actual.controls.length,4,stage+': source and three quote controls exist');
- assert.ok(actual.controls.every(row=>row.inside&&row.hit),stage+': visible quote has reachable source/move/remove controls');
 }
 const BEFORE='Before the references',BETWEEN='Between the passages',BEFORE_WHOLE='Before the whole message',AFTER='After all references';
 const UNICODE='  café e\u0301 東京  ';
@@ -234,7 +280,27 @@ async function measureCompact(){
   const rect=el=>{if(!el)return null;const {x,y,width,height,top,bottom}=el.getBoundingClientRect();return {x,y,width,height,top,bottom};};
   const editor=node.querySelector('[role=textbox]'),writing=node.querySelector('.a-compose-writing');
   const conversation=node.closest('.a-conversation'),composer=node.closest('.a-composer'),messages=conversation.querySelector('.a-messages');
+  // What the editor shows: its content box, cut by the composer form that
+  // scrolls around it and by the window. An editor limit alone is not that.
+  const px=value=>Number.parseFloat(value)||0,editorStyle=getComputedStyle(editor),formStyle=getComputedStyle(composer),panelStyle=getComputedStyle(conversation);
+  const editorBox=editor.getBoundingClientRect(),formBox=composer.getBoundingClientRect();
+  const shownTop=Math.max(editorBox.top+px(editorStyle.borderTopWidth)+px(editorStyle.paddingTop),formBox.top,0);
+  const shownBottom=Math.min(editorBox.bottom-px(editorStyle.borderBottomWidth)-px(editorStyle.paddingBottom),formBox.bottom,innerHeight);
+  // The rows beside the transcript and the composer, with the panel's gaps.
+  const inFlow=[...conversation.children].filter(row=>!['absolute','fixed'].includes(getComputedStyle(row).position)&&row.getClientRects().length);
+  const margins=row=>px(getComputedStyle(row).marginTop)+px(getComputedStyle(row).marginBottom);
+  const beside=inFlow.filter(row=>!row.contains(composer)&&!row.contains(messages));
   return {surface:rect(node),editor:rect(editor),writing:rect(writing),viewportHeight:innerHeight,
+   shown:Math.max(0,shownBottom-shownTop),
+   cards:[...editor.querySelectorAll('.a-composer-quote')].map(card=>{
+    const box=card.getBoundingClientRect();
+    return {height:box.height,expanded:!!card.querySelector('[aria-expanded="true"]'),above:box.top-shownTop,below:box.bottom-shownBottom};
+   }),
+   editorScroll:{top:editor.scrollTop,rest:editor.scrollHeight-editor.clientHeight-editor.scrollTop},
+   formLimit:px(composer.style.maxHeight),formScrolls:composer.scrollHeight>composer.clientHeight+1,
+   panelInner:conversation.getBoundingClientRect().height-px(panelStyle.borderTopWidth)-px(panelStyle.borderBottomWidth)-px(panelStyle.paddingTop)-px(panelStyle.paddingBottom),
+   reserved:beside.reduce((sum,row)=>sum+row.getBoundingClientRect().height+margins(row),0)+Math.max(0,inFlow.length-1)*px(panelStyle.rowGap),
+   outside:margins(composer),
    editorScrollHeight:editor.scrollHeight,editorMaxHeight:getComputedStyle(editor).maxHeight,messages:rect(messages),
    conversation:rect(conversation),composer:rect(composer),header:rect(document.querySelector('.a-work-header')),
    latest:rect(conversation.querySelector('.a-chat-jump')),latestButton:rect(conversation.querySelector('.a-chat-jump button')),
@@ -245,6 +311,38 @@ async function measureCompact(){
    primary:rect(node.querySelector('[data-part="composer-primary-action"]'))};
  });
 }
+// Ordinary reachability: by real wheel over the editor the top of each quote
+// card, and its end, come to the edge of what the editor shows. Where the
+// editor shows as much as the card is high, the whole card is then in view.
+async function quotesReachable(stage){
+ const area=page.getByRole('textbox',{name:'Message Amplifier'}),box=await area.boundingBox();
+ await page.mouse.move(box.x+box.width/2,box.y+box.height/2);
+ const start=(await measureCompact()).editorScroll.top,reached=[];
+ const bring=async(index,side)=>{
+  for(let attempt=0;attempt<6;attempt++){
+   const now=await measureCompact(),offset=now.cards[index][side];
+   if(Math.abs(offset)<=1||(offset<0?now.editorScroll.top<1:now.editorScroll.rest<1))break;
+   await page.mouse.wheel(0,Math.round(offset));await settleComposerLayout();
+  }
+  return measureCompact();
+ };
+ for(let index=0;index<(await measureCompact()).cards.length;index++){
+  const top=await bring(index,'above');
+  assert.ok(Math.abs(top.cards[index].above)<=1,`${stage}: the top of quote ${index+1} is reached by wheel`);
+  const whole=top.shown>=top.cards[index].height-1;
+  if(whole)assert.ok(top.cards[index].below<=1,`${stage}: quote ${index+1} is whole in view`);
+  else assert.ok(Math.abs((await bring(index,'below')).cards[index].below)<=1,`${stage}: the end of quote ${index+1} is reached by wheel`);
+  reached.push({index,whole,height:top.cards[index].height,shown:top.shown});
+ }
+ // Leave the editor where it was; nothing here changes the draft or the selection.
+ for(let attempt=0;attempt<6;attempt++){
+  const delta=start-(await measureCompact()).editorScroll.top;
+  if(Math.abs(delta)<=1)break;
+  await page.mouse.wheel(0,Math.round(delta));await settleComposerLayout();
+ }
+ compactGeometry.push({stage:stage+': reachability',reached});
+ return reached;
+}
 async function expectCompact(stage){
  await settleComposerLayout();
  const geometry=await measureCompact();
@@ -252,8 +350,16 @@ async function expectCompact(stage){
  if(proof)writeFileSync(join(proof,'compact-quote-geometry.json'),JSON.stringify(compactGeometry,null,2));
  assert.ok(geometry.quoteCount>=2,'Real immutable quotes belong inside the compact writing wrapper');
  assert.ok(geometry.editor.width>=geometry.surface.width-40,'Quotes use the full compact writing width');
- assert.ok(geometry.editor.height<=Math.min(400,geometry.viewportHeight*.35)+1,'Long quote drafts retain a viewport-bounded editor height');
- if(geometry.editorScrollHeight>181)assert.ok(geometry.editor.height>181,'Overflowing quote drafts gain real reading space beyond the plain editor cap');
+ // The composer's hard bound is half of the conversation panel, less the rows
+ // beside it and its own margin. Inside that bound a draft with a collapsed
+ // quote card gets the room to show the card whole; where the bound does not
+ // allow it the editor scrolls to the rest. No fixed pixel cap is promised.
+ const hardLimit=Math.floor(geometry.panelInner/2-geometry.reserved-geometry.outside);
+ assert.ok(geometry.composer.height<=Math.max(44,hardLimit)+2,'The composer stays within its half of the conversation panel: '+JSON.stringify({composer:geometry.composer.height,hardLimit}));
+ const card=Math.max(0,...geometry.cards.filter(row=>!row.expanded).map(row=>row.height));
+ assert.ok(card>0,'The draft has a collapsed quote card');
+ assert.ok(geometry.shown>=card-1||geometry.formLimit>=hardLimit-2,
+  'A collapsed quote card can be shown whole unless the composer already uses its half: '+JSON.stringify({stage,shown:geometry.shown,card,formLimit:geometry.formLimit,hardLimit}));
  assert.ok(geometry.messages.height>=80,'The conversation remains usable above the expanded quote editor');
  assert.equal(geometry.overflow,false,'Compact quote surface must not overflow');
  assert.equal(geometry.pageOverflow,false,'Compact quote page must not overflow');
@@ -263,7 +369,24 @@ async function expectCompact(stage){
   assert.ok(geometry.latest.bottom<=geometry.composer.top+1,'Latest does not overlay the composer');
   assert.ok(geometry.latestButton.width>=44&&geometry.latestButton.height>=44,'Latest retains its touch target');
  }
- await expect(page.locator('[data-part="composer-primary-action"]')).toBeInViewport();
+ const primary=page.locator('[data-part="composer-primary-action"]');
+ if(geometry.formScrolls){
+  // At its bound the composer scrolls, and the primary action is reached, not
+  // always in view. Keyboard focus alone must bring it into the form's view
+  // as a real pointer target. Focus and the form's position are put back.
+  const reach=await primary.evaluate(async node=>{
+   const form=node.closest('form'),was={focus:document.activeElement,top:form.scrollTop};
+   node.focus();await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+   const box=node.getBoundingClientRect(),frame=form.getBoundingClientRect();
+   const reached={focused:document.activeElement===node,inside:box.top>=frame.top-1&&box.bottom<=Math.min(frame.bottom,innerHeight)+1,
+    hit:node.contains(document.elementFromPoint((box.left+box.right)/2,(box.top+box.bottom)/2))};
+   if(was.focus?.isConnected&&was.focus!==document.body)was.focus.focus({preventScroll:true});else node.blur();
+   form.scrollTop=was.top;
+   return reached;
+  });
+  assert.deepEqual(reach,{focused:true,inside:true,hit:true},stage+': the primary action is reached by keyboard focus in the scrolling composer');
+  await settleComposerLayout();
+ }else await expect(primary).toBeInViewport();
  return geometry;
 }
 try{
@@ -320,7 +443,11 @@ try{
  assert.deepEqual(secondQuote.quote.spans,[{start:second.start,end:second.end}]);
  await expectLayout('second quote',[BEFORE,firstQuote,BETWEEN,secondQuote,'']);
  await observeCards('second quote after canonical autosave');
+ const twoQuotes=await documentValue();
  await expectCompact('two immutable references');
+ const reachedTwo=await quotesReachable('two immutable references');
+ assert.ok(reachedTwo.every(row=>row.whole),'With the room of an ordinary window each collapsed quote is shown whole: '+JSON.stringify(reachedTwo));
+ assert.deepEqual(await documentValue(),twoQuotes,'Reading the quotes by wheel does not change the draft');
  await editor.click();await editor.press('ControlOrMeta+End');await editor.pressSequentially('Before the whole message');
  await enteredCommentary('Before the whole message');
  await expectLayout('before whole typed',[BEFORE,firstQuote,BETWEEN,secondQuote,BEFORE_WHOLE]);
@@ -477,7 +604,7 @@ try{
    if(proof)await page.locator('.a-composer').screenshot({path:join(proof,`quotes-${width}-${colorScheme}.png`)});
   }
  }
- const messagesPane=page.locator('.a-messages'),latest=page.getByRole('button',{name:'Jump to latest messages',exact:true});
+ const messagesPane=page.locator('.a-messages'),latest=page.getByRole('button',{name:'End & follow',exact:true});
  const showLatest=async()=>{
   assert.ok(await messagesPane.evaluate(node=>node.scrollHeight>node.clientHeight+80),'Fixture has genuine scrollback');
   await messagesPane.evaluate(node=>{node.scrollTop=0;node.dispatchEvent(new Event('scroll'))});
@@ -489,6 +616,7 @@ try{
  // nothing. This declared short-viewport case exercises the 80px reservation.
  const ordinaryViewport=page.viewportSize();
  await page.setViewportSize({width:320,height:768});
+ const shortBaseline=await expectCompact('320x768 before enlargement');
  const enlargedStyle=await page.addStyleTag({content:'#amp-one{--a-text-lg:24px;--a-text-sm:20px} #amp-one .a-composer-quote small{font-size:1rem}'});
  // Layout stress only: this is the real longest peer caption, not a forged
  // canonical attribution. Restore the DOM label after measuring both cards.
@@ -501,20 +629,42 @@ try{
  assert.ok(Number.parseFloat(enlargedGeometry.editorMaxHeight)<Math.min(400,enlargedGeometry.viewportHeight*.35),
   'Declared short-viewport stress activates the conversation-space budget');
  if(proof)await page.locator('.a-composer').screenshot({path:join(proof,'quotes-320-enlarged.png')});
- // Negative control restores the exact superseded bound, not fake quote nodes.
+ // Negative control. The superseded bound was a cap on the editor alone,
+ // min(400px, 35dvh). Restored on its own it no longer reaches the transcript:
+ // the editor grows inside the composer, which keeps its own bound and scrolls.
  const oldCap=await page.addStyleTag({content:'#amp-one .a-markdown-composer{max-height:min(400px,35dvh)!important}'});
  try{
-  await settleComposerLayout();const negative=await measureCompact();
-  compactGeometry.push({stage:'320x768 negative: restored viewport-only quote cap',negativeControl:true,...negative});
-  if(proof)writeFileSync(join(proof,'compact-quote-geometry.json'),JSON.stringify(compactGeometry,null,2));
-  assert.ok(negative.editor.height>enlargedGeometry.editor.height,'The old cap must actually enlarge the editor');
-  assert.ok(negative.messages.height<80,'Restoring the old quote cap must fail the unchanged conversation-space oracle');
+  await settleComposerLayout();const capped=await measureCompact();
+  compactGeometry.push({stage:'320x768 negative: restored viewport-only quote cap',negativeControl:true,...capped});
+  assert.ok(capped.editor.height>enlargedGeometry.editor.height,'The old cap must actually enlarge the editor');
+  assert.ok(Math.abs(capped.composer.height-enlargedGeometry.composer.height)<=1&&Math.abs(capped.messages.height-enlargedGeometry.messages.height)<=1,
+   'The composer\u2019s own bound holds against the old editor cap, and the transcript keeps its space');
+  // What protects the transcript now is the composer's bound. Without it the
+  // old cap takes more than the composer's half, and the bound oracle of
+  // expectCompact must say so.
+  const unbound=await page.addStyleTag({content:'#amp-one .a-composer{max-height:none!important}'});
+  try{
+   await settleComposerLayout();const negative=await measureCompact();
+   compactGeometry.push({stage:'320x768 negative: old quote cap without the composer bound',negativeControl:true,...negative});
+   if(proof)writeFileSync(join(proof,'compact-quote-geometry.json'),JSON.stringify(compactGeometry,null,2));
+   const hardLimit=Math.floor(negative.panelInner/2-negative.reserved-negative.outside);
+   assert.ok(negative.composer.height>hardLimit+2,'Without its bound the composer with the old quote cap exceeds its half of the panel');
+   assert.ok(negative.messages.height<enlargedGeometry.messages.height-80,'and the transcript loses that space');
+   await assert.rejects(()=>expectCompact('320x768 negative control must be rejected'),/stays within its half of the conversation panel/);
+   compactGeometry.pop();
+  }finally{await unbound.evaluate(node=>node.remove())}
  }finally{await oldCap.evaluate(node=>node.remove())}
  await expectCompact('320x768 enlarged text after negative control removed');
  await enlargedStyle.evaluate(node=>node.remove());
  await quotes.evaluateAll((cards,labels)=>cards.forEach((card,index)=>card.querySelector('.a-composer-quote-head>button').textContent=labels[index]),sourceLabels);
+ // At the composer's bound the editor's limit is three lines of the current
+ // type, so it is lower in pixels after the enlarged text is gone, not
+ // higher. What must hold is that nothing ratchets: the layout is exactly
+ // the one from before the enlargement, with the draft untouched.
  const recovered=await expectCompact('320x768 font recovery without draft edit');
- assert.ok(Number.parseFloat(recovered.editorMaxHeight)>Number.parseFloat(enlargedGeometry.editorMaxHeight),'Removing enlarged chrome returns editor reading space');
+ for(const [name,value] of [['editor limit',row=>Number.parseFloat(row.editorMaxHeight)],['editor',row=>row.editor.height],['composer',row=>row.composer.height],['transcript',row=>row.messages.height],['shown editor content',row=>row.shown]])
+  assert.ok(Math.abs(value(recovered)-value(shortBaseline))<=1,`Removing the enlarged text returns the ${name} from before it: ${value(shortBaseline)} then ${value(recovered)}`);
+ assert.ok(Number.parseFloat(enlargedGeometry.editorMaxHeight)>Number.parseFloat(recovered.editorMaxHeight),'The enlarged stage really had taller lines');
  await page.setViewportSize(ordinaryViewport);
  await expectCompact('320x844 restored after declared short-viewport stress');
  await latest.click();await expect(latest).toHaveCount(0);
