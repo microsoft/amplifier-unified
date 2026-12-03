@@ -15,7 +15,6 @@
       "bundle": "A failed bundle switch rolls back and records \"The candidate failed to load\" in the action status, but the page does not show that text. Failing in the nightly since 0.65.0. Not decided whether the product or the scenario is right.",
       "canvas-chrome": "Stale since 0.121.0: /fixture/activity in tests/fixtures/empty_host_ui_server.py writes execution.plan, but the browser shows only the plan the agent reported, so the Plan section is missing.",
       "composer-return": "Owned by the selected web client. \"Model settings remains an actual hit target\" is false. Passed at 0.134.4; cause not examined yet.",
-      "dormant-controls": "After a failed model-settings read the picker shows only the saved choice, the error and \"Retry model settings\", so the bundle cannot be changed there by keyboard as the scenario expects. Not decided whether that is intended since 0.136.0.",
       "multi-quote": "The 320x768 enlarged-text case does not activate the editor height budget. Not decided whether the product or the scenario is right.",
       "provider-native": "Stale: tests/fixtures/provider_native_ui_server.py allows only the child command [python, -I, path] and #2580 added -B; its helper provider-native-readiness.mjs also reads setup.providerCatalogs, removed in 0.136.0.",
       "provider-selection": "Stale since 0.136.0: five steps click \"Refresh this connection\", which moved from the chat picker to Settings > AI connections, and two expected texts no longer exist. The journey has to go through Settings.",
