@@ -22,16 +22,94 @@ INTERRUPT = 'amplifier_reach_interrupt'
 TOOLS = frozenset({CALL, INTERRUPT, 'amplifier_reach_methods',
                    'amplifier_reach_perform', 'amplifier_reach_decide'})
 
+# The canonical commands ledger retains request identities. This partial index
+# contains only unresolved Connect targets, not the growing completed history.
+CONNECT_TARGET = """CASE WHEN json_valid(receipt) THEN
+ CASE WHEN json_type(receipt,'$.connectionBinding.target')='text'
+ AND length(json_extract(receipt,'$.connectionBinding.target'))=64
+ AND json_extract(receipt,'$.connectionBinding.target') NOT GLOB '*[^0-9a-f]*'
+ THEN json_extract(receipt,'$.connectionBinding.target') ELSE '' END ELSE '' END"""
+CONNECT_PENDING = f"""CASE WHEN json_valid(receipt) THEN
+ CASE WHEN json_type(receipt)!='object' THEN 1
+ WHEN json_extract(receipt,'$.commandAction')='computers.connect'
+ THEN coalesce(json_extract(receipt,'$.result.request.state'),'unknown')!='completed'
+ OR ({CONNECT_TARGET})='' ELSE 0 END ELSE 1 END"""
+LOCAL_CONNECT_TARGET = hashlib.sha256(b'local').hexdigest()
+CONNECTION_GUIDANCE = {
+    'not_installed': 'Install Amplifier Reach on this computer, then choose Connect again.',
+    'needs_update': 'Update Amplifier Reach through its installation owner, then choose Connect again.',
+    'not_running': 'Open Amplifier Reach on this computer, then check its status.',
+    'unavailable': 'Check this computer’s saved connection in Amplifier Reach. It has not been replaced.',
+    'startup_unconfirmed': 'Startup was not confirmed. Check Amplifier Reach on this computer; setup has not been repeated.',
+    'needs_setup': 'Finish computer access setup in Amplifier Reach.',
+}
+CALLER_REFUSALS = {
+    'computer_caller_missing': ('not_installed', 'The configured Amplifier Reach caller is missing. Repair that configured installation, then choose Connect again.'),
+    'computer_caller_outdated': ('needs_update', 'The configured Amplifier Reach caller needs an update from its installation owner before connecting.'),
+}
+CONNECT_REFUSALS = {
+    'computer_connection_unavailable': 'Computer connections are not available yet. Wait for Amplifier to finish starting, then choose Connect.',
+    'computer_not_configured': 'This saved computer connection is no longer configured. Choose an existing computer or connect this computer.',
+    'computer_connection_pending': 'An earlier connection request for this computer is still running or unconfirmed. Check its current status; setup was not repeated.',
+}
+
+
+def connection_result(value):
+    """Retain the public readiness result, never the CLI's installation/log paths."""
+    if not isinstance(value, dict) or type(value.get('ready')) is not bool:
+        raise ValueError('Invalid computer readiness result')
+    for key, limit in (('kind', 80), ('status', 80), ('deviceId', 200)):
+        if key in value and (not isinstance(value[key], str) or not 0 < len(value[key]) <= limit):
+            raise ValueError('Invalid computer readiness field')
+    for key in ('device', 'capabilities', 'setup', 'error'):
+        if key in value and not isinstance(value[key], dict):
+            raise ValueError('Invalid computer readiness object')
+    if 'issues' in value and (not isinstance(value['issues'], list) or len(value['issues']) > 32):
+        raise ValueError('Invalid computer readiness issues')
+    result = {key: copy.deepcopy(value[key]) for key in (
+        'kind', 'ready', 'status', 'deviceId', 'device', 'capabilities', 'issues',
+        'setup', 'target_verified', 'running', 'started', 'reused') if key in value}
+    if not result['ready'] and value.get('status') in CONNECTION_GUIDANCE:
+        result['reason'] = CONNECTION_GUIDANCE[value['status']]
+    if value.get('error'):
+        refusal = CALLER_REFUSALS.get(value['error'].get('code'))
+        result['error'] = {'code': value['error']['code'] if refusal else 'computer_setup_unconfirmed',
+            'message': refusal[1] if refusal else CONNECTION_GUIDANCE.get(value.get('status'), 'Check Amplifier Reach setup on this computer.')}
+        if refusal:
+            result['reason'] = refusal[1]
+        if value['error'].get('effect') == 'unknown':
+            result['error']['effect'] = 'unknown'
+    if len(json.dumps(result, allow_nan=False).encode()) > 65_536:
+        raise ValueError('Computer readiness result is too large')
+    return result
+
+
+def deleted_connection_fence(identity, value):
+    """Deleting a chat removes content, not an uncertain host setup effect."""
+    if value.get('commandAction') != 'computers.connect':
+        return {}
+    result = value.get('result')
+    request = result.get('request') if isinstance(result, dict) else None
+    if isinstance(request, dict) and request.get('id') == identity and request.get('state') == 'completed':
+        return {}
+    binding = value.get('connectionBinding')
+    binding = binding if isinstance(binding, dict) else {}
+    fence = {key: binding[key] for key in ('dataIdentity', 'target')
+             if isinstance(binding.get(key), str) and len(binding[key]) == 64
+             and all(letter in '0123456789abcdef' for letter in binding[key])}
+    return {'commandAction': 'computers.connect', 'connectionBinding': fence,
+            'result': {'request': {'id': identity, 'state': 'unknown'}}}
+
 
 def definitions(schema, string):
     selection = {'sessionId': string(200), 'deviceId': string(200)}
     target = {'type': 'object'}
     return {
         'computers.list': ('List connected computers and setup availability without capturing content.', schema({'sessionId': string(200)}, [])),
-        'computers.status': ('Read the selected computer and current task activity; no capture.', schema({'sessionId': string(200)}, [])),
+        'computers.status': ('Read current computer readiness and an optional retained Connect request; never starts setup or requests access.', schema({'sessionId': string(200), 'requestId': string(200)}, [])),
         'computers.select': ('Choose a computer and optional complete public target identity for this chat.', schema({**selection, 'target': target}, ['sessionId', 'deviceId'])),
         'computers.targets': ('Discover public browser and desktop target identities on the selected computer.', schema(selection, [])),
-        'computers.connect': ('Reuse the installed Amplifier Reach caller and connect an authorized computer. Return contextual setup if missing.', schema(selection, [])),
+        'computers.connect': ('Connect an authorized computer using a retained command ID. Explicit user Connect requests missing access; observe uncertain requests with computers.status instead of repeating setup.', schema(selection, [])),
         'computers.manage': ('Open Amplifier Reach setup for this computer with a short-lived handoff.', schema({**selection, 'section': {'enum': ['workspace', 'profiles', 'access', 'connections', 'settings']}}, [])),
         'computers.preview': ('Explicitly observe the selected target; returns typed image content and geometry.', schema({**selection, 'target': target}, [])),
         'computers.interrupt': ('Interrupt this chat’s current computer attempt. New work needs no Resume.', schema(selection, ['sessionId'])),
@@ -61,6 +139,10 @@ class Computers:
         self.perform_locks = {}
         self.selection_epochs = {}
         self.readiness_checked = {}
+        self.connect_tasks = {}
+        if getattr(service, 'db', None) is not None:
+            # Construct once at service initialization, never on a status poll.
+            service.db.execute(f'CREATE INDEX IF NOT EXISTS computer_connect_pending ON commands({CONNECT_TARGET}) WHERE {CONNECT_PENDING}')
 
     @property
     def selections(self):
@@ -163,7 +245,7 @@ class Computers:
     async def ensure_caller(self):
         executable = self.executable()
         if not executable and os.environ.get('AMPLIFIER_REACH_EXECUTABLE'):
-            raise AppError('The configured Amplifier Reach executable is missing. Repair that configured path before connecting.', 409)
+            raise AppError('The configured Amplifier Reach executable is missing. Repair that configured path before connecting.', 409, code='computer_caller_missing')
         if executable:
             probe = await asyncio.create_subprocess_exec(executable, 'installation', '--help',
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
@@ -177,21 +259,261 @@ class Computers:
                     probe.kill()
                     await probe.wait()
             if os.environ.get('AMPLIFIER_REACH_EXECUTABLE'):
-                raise AppError('The configured Amplifier Reach caller does not support installation readiness. Update that configured caller.', 409)
+                raise AppError('The configured Amplifier Reach caller does not support installation readiness. Update that configured caller.', 409, code='computer_caller_outdated')
         from .reach_delivery import ensure_caller
         return await ensure_caller()
 
-    async def connect(self, args, origin="ui"):
+    def connection_scope(self, args, origin, caller):
+        from .auth import data_identity
+        from .browser_entry import current_owner_sid
+        sid = args.get('sessionId') or caller
+        if origin not in {'ui', 'user'} and (not caller or sid != caller):
+            raise AppError('Computer operations belong to the calling conversation.', 403)
+        if sid:
+            self.service._session(sid)
+        return {'dataIdentity': data_identity(self.service.data_dir),
+                'account': current_owner_sid() if os.name == 'nt' else str(os.geteuid()),
+                'origin': origin, 'caller': caller, 'sessionId': sid}
+
+    def connection_target(self, args):
+        from .smart_tools import configuration_key
+        identity = args.get('deviceId') or None
+        if identity:
+            row = next((row for row in self.rows() if row['id'] == identity), None)
+            if row is None:
+                return {'target': hashlib.sha256(('connection:' + identity).encode()).hexdigest(),
+                        'deviceId': identity, 'configuration': None}
+            local = row.get('reachLocal') is True
+            values = [configuration_key(row), row.get('reachDevice'), local]
+            target = 'local' if local else 'connection:' + identity
+        else:
+            # A native host Connect never follows the browser's selected chat.
+            target = 'local'
+            values = [os.environ.get('AMPLIFIER_REACH_EXECUTABLE')]
+        return {'target': hashlib.sha256(target.encode()).hexdigest(), 'deviceId': identity,
+                'configuration': hashlib.sha256(json.dumps(values).encode()).hexdigest()}
+
+    @staticmethod
+    def connection_unknown(identity):
+        return {'kind': 'reach-setup', 'ready': False, 'status': 'connection_unconfirmed',
+                'request': {'id': identity, 'state': 'unknown'},
+                'error': {'code': 'computer_connection_unknown',
+                          'message': 'The earlier connection request was not confirmed. Check current computer status; setup was not repeated.'}}
+
+    def connection_record(self, identity):
+        row = self.service.db.execute('SELECT fingerprint,substr(receipt,1,100001) FROM commands WHERE id=?', (identity,)).fetchone()
+        if row is None:
+            return None
+        try:
+            if len(row[1]) > 100_000:
+                raise ValueError('Oversized connection receipt')
+            receipt = json.loads(row[1])
+            if not isinstance(receipt, dict):
+                raise ValueError('Invalid connection receipt')
+            request = receipt['result']['request']
+            if (receipt.get('deleted') or receipt['commandAction'] != 'computers.connect'
+                    or request['id'] != identity or request['state'] not in {'running', 'completed', 'unknown'}
+                    or not isinstance(receipt['connectionBinding'], dict)
+                    or not {'dataIdentity', 'account', 'origin', 'caller', 'sessionId',
+                            'target', 'deviceId', 'configuration'}.issubset(receipt['connectionBinding'])):
+                raise ValueError('Invalid connection receipt')
+            for key in ('dataIdentity', 'target'):
+                value = receipt['connectionBinding'][key]
+                if not isinstance(value, str) or len(value) != 64 or any(letter not in '0123456789abcdef' for letter in value):
+                    raise ValueError('Invalid connection binding')
+            connection_result(receipt['result'])  # Validate, without normalizing the saved outcome.
+            if set(receipt['result']) - {'kind', 'ready', 'status', 'deviceId', 'device', 'capabilities',
+                    'issues', 'setup', 'target_verified', 'running', 'started', 'reused', 'reason', 'error', 'effect', 'request'}:
+                raise ValueError('Unexpected connection receipt content')
+        except (ValueError, KeyError, TypeError):
+            raise AppError('This request has no usable connection receipt. Setup was not repeated.', 409, code='computer_connection_unknown') from None
+        return row[0], receipt
+
+    def connection_saved_result(self, receipt):
+        result = copy.deepcopy(receipt['result'])
+        identity = result['request']['id']
+        task = self.connect_tasks.get(identity)
+        if result['request']['state'] == 'running' and (
+                receipt.get('connectionHost') != self.service.instance_id or task is None or task.done()):
+            # A process/task loss is uncertainty, never permission to replay.
+            result = self.connection_unknown(identity)
+        return result
+
+    def save_connection(self, identity, receipt, fingerprint=None):
+        # All callers hold service.lock. Never commit or roll back another
+        # owner's unfinished transaction as part of this receipt.
+        if self.service.db.in_transaction:
+            raise AppError('Another state write has not finished. This connection receipt was not changed.', 409)
+        try:
+            encoded = json.dumps(receipt, allow_nan=False)
+            if fingerprint is None:
+                updated = self.service.db.execute("UPDATE commands SET receipt=? WHERE id=? AND json_extract(receipt,'$.deleted') IS NOT 1", (encoded, identity))
+                if updated.rowcount != 1:
+                    raise AppError('This connection request was removed with its conversation. Setup was not repeated.', 409)
+            else:
+                self.service.db.execute('INSERT INTO commands(id,fingerprint,receipt) VALUES(?,?,?)', (identity, fingerprint, encoded))
+            # Only this ledger row changed. Reach configuration/connection
+            # owners publish their own state; do not visit chat history here.
+            self.service.db.commit()
+        except BaseException:
+            self.service.db.rollback()
+            raise
+
+    async def connect_request(self, args, origin, caller, identity):
+        from .service import command_fingerprint
+        if not isinstance(identity, str) or not identity.strip() or len(identity) > 200:
+            raise AppError('Keep a command ID for this connection request before starting setup.', 400)
+        args = copy.deepcopy(args)
+        digest = command_fingerprint('computers.connect', args, origin, None)
+        async with self.service.lock:
+            scope = self.connection_scope(args, origin, caller)
+            binding = {**scope, **self.connection_target(args)}
+            previous = self.connection_record(identity)
+            if previous is not None:
+                prior_digest, receipt = previous
+                if (prior_digest != digest
+                        or any(receipt['connectionBinding'].get(key) != value for key, value in scope.items())
+                        or receipt.get('connectionAdmission') != 'refused' and receipt['connectionBinding'] != binding):
+                    raise AppError('This command ID belongs to a different computer request.', 409)
+                return {'accepted': True, 'effects': [], 'duplicate': True,
+                        'result': self.connection_saved_result(receipt)}
+            pending = self.service.db.execute(
+                f'SELECT id FROM commands WHERE {CONNECT_PENDING} AND {CONNECT_TARGET} IN (?,?) LIMIT 1',
+                (binding['target'], '')).fetchone()
+            refusal = ('computer_connection_unavailable' if self.service.smart_tools is None else
+                       'computer_not_configured' if binding['configuration'] is None else
+                       'computer_connection_pending' if pending is not None else None)
+            receipt = {'commandAction': 'computers.connect', 'connectionBinding': binding,
+                       'connectionHost': self.service.instance_id,
+                       'result': {'kind': 'reach-setup', 'ready': False, 'status': 'connecting',
+                                  'request': {'id': identity, 'state': 'running'}}}
+            if refusal:
+                # A lost response must still distinguish this known no-effect
+                # refusal from an admitted request. Only a durable receipt says so.
+                receipt['connectionAdmission'] = 'refused'
+                receipt['result'] = {'kind': 'reach-setup', 'ready': False, 'status': 'not_started',
+                    'effect': 'none', 'request': {'id': identity, 'state': 'completed'},
+                    'error': {'code': refusal, 'message': CONNECT_REFUSALS[refusal]}}
+                self.save_connection(identity, receipt, digest)
+                return {'accepted': True, 'effects': [], 'result': copy.deepcopy(receipt['result'])}
+            manager = self.manager
+            # Admission is durable before acquisition, startup or OS access.
+            self.save_connection(identity, receipt, digest)
+            self.connect_tasks[identity] = asyncio.current_task()
+        async def observed(device_id):
+            if not isinstance(device_id, str) or not device_id or len(device_id) > 200:
+                raise ValueError('Invalid authenticated computer identity')
+            async with self.service.lock:
+                if receipt.get('connectionDevice') not in {None, device_id}:
+                    raise ValueError('Authenticated computer identity changed')
+                receipt['connectionDevice'] = device_id
+                self.save_connection(identity, receipt)
+        try:
+            try:
+                value = await self.connect(args, origin, expected=binding, observed=observed)
+                result = connection_result(manager._redact(value))
+                uncertain = (result.get('status') == 'startup_unconfirmed'
+                             or result.get('error', {}).get('effect') == 'unknown')
+                result['request'] = {'id': identity, 'state': 'unknown' if uncertain else 'completed'}
+            except asyncio.CancelledError:
+                async with self.service.lock:
+                    receipt['result'] = self.connection_unknown(identity)
+                    self.save_connection(identity, receipt)
+                raise
+            except AppError as exc:
+                refusal = CALLER_REFUSALS.get(exc.code)
+                if refusal:
+                    # These two source-owned refusals occur in ensure_caller
+                    # before helper startup, enrollment or permission effects.
+                    result = connection_result({'kind': 'reach-setup', 'ready': False,
+                        'status': refusal[0], 'error': {'code': exc.code}})
+                    result['request'] = {'id': identity, 'state': 'completed'}
+                else:
+                    result = self.connection_unknown(identity)
+            except Exception:
+                # Errors after admission cannot prove that no helper/OS effect
+                # occurred. Retain a fixed public outcome, not private output.
+                result = self.connection_unknown(identity)
+            async with self.service.lock:
+                receipt['result'] = result
+                self.save_connection(identity, receipt)
+            return {'accepted': True, 'revision': self.service.state['revision'], 'effects': [], 'result': result}
+        finally:
+            self.connect_tasks.pop(identity, None)
+
+    async def connection_status(self, args, origin, caller):
+        async with self.service.lock:
+            scope = self.connection_scope(args, origin, caller)
+            previous = self.connection_record(args['requestId'])
+            if previous is None:
+                raise AppError('This connection request was not found.', 404)
+            receipt = previous[1]
+            binding = receipt['connectionBinding']
+            if any(binding.get(key) != value for key, value in scope.items()):
+                raise AppError('This connection request belongs to another caller or installation.', 403)
+            saved = self.connection_saved_result(receipt)
+        observation = {'ready': False, 'status': 'unavailable'}
+        try:
+            target_args = {'deviceId': binding['deviceId']} if binding.get('deviceId') else {}
+            if self.connection_target(target_args) != {key: binding[key] for key in ('target', 'deviceId', 'configuration')}:
+                raise ValueError('Connection configuration changed')
+            device = binding.get('deviceId') or saved.get('deviceId')
+            if device and self.manager._server(device).get('connectionState') == 'ready':
+                observation = await asyncio.wait_for(self.probe_readiness(device, passive=True), 5)
+            elif binding['target'] == LOCAL_CONNECT_TARGET:
+                observation = await asyncio.wait_for(self.cli('installation', 'inspect'), 5)
+                if observation.get('ready') is True:
+                    installed_device = observation.get('device', {})
+                    observation = await asyncio.wait_for(self.cli('--local', 'call', 'caller.readiness', '--params',
+                        json.dumps({'require_native': installed_device.get('access_mode') == 'full-computer'})), 5)
+                    if observation.get('device', {}).get('device_id') != installed_device.get('device_id'):
+                        raise ValueError('Local helper identity changed')
+            expected_device = receipt.get('connectionDevice') or saved.get('device', {}).get('device_id')
+            if expected_device and observation.get('device', {}).get('device_id') != expected_device:
+                raise ValueError('Connection device changed')
+            observation = connection_result(self.manager._redact(observation))
+        except Exception:
+            observation = {'ready': False, 'status': 'unavailable'}
+        async with self.service.lock:
+            current_scope = self.connection_scope(args, origin, caller)
+            current = self.connection_record(args['requestId'])
+            if (current is None or current_scope != scope
+                    or current[1]['connectionBinding'] != binding):
+                raise AppError('This connection request changed while its status was being checked.', 409)
+            # A pending request may have finished while the passive read ran.
+            # Keep that original outcome distinct from this current observation.
+            receipt = current[1]
+            saved = self.connection_saved_result(receipt)
+            try:
+                if self.connection_target(target_args) != {key: binding[key] for key in ('target', 'deviceId', 'configuration')}:
+                    raise ValueError('Connection configuration changed')
+                expected_device = receipt.get('connectionDevice') or saved.get('device', {}).get('device_id')
+                if expected_device and observation.get('device', {}).get('device_id') != expected_device:
+                    raise ValueError('Connection device changed')
+            except Exception:
+                observation = {'ready': False, 'status': 'unavailable'}
+            report = self.project(scope['sessionId'])
+            report.update(connectionRequest=saved, connectionObservation=observation)
+        return {'accepted': True, 'effects': [], 'result': report}
+
+    async def connect(self, args, origin="ui", *, expected=None, observed=None):
+        def unchanged():
+            if expected is not None and self.connection_target(args) != {
+                    key: expected[key] for key in ('target', 'deviceId', 'configuration')}:
+                raise AppError('This computer connection changed during setup. Inspect its current status.', 409)
         identity = args.get('deviceId')
         local_device = None
         if not identity:
             executable = await self.ensure_caller()
+            unchanged()
             setup = await self.cli('installation', 'ensure')
             if not setup.get('ready'):
                 return {'kind': 'native-install' if setup.get('status') == 'not_installed' else 'reach-setup', **setup}
             local_device = setup.get('device', {}).get('device_id')
             if not local_device:
                 raise AppError('Amplifier Reach did not confirm this computer’s identity. Check its installation before connecting.', 409)
+            if observed:
+                await observed(local_device)
             inventory = await self.cli('connections')
             entries = inventory if isinstance(inventory, list) else inventory.get('connections', [])
             for item in entries:
@@ -222,14 +544,21 @@ class Computers:
                     await self.manager.configure({'id': identity, 'name': 'This computer',
                         'command': executable, 'args': ['--local', 'mcp'],
                         'integration': 'amplifier-reach', 'reachDevice': '', 'reachLocal': True})
-        await self.manager.connect(identity)
+        unchanged()
+        from .smart_tools import configuration_key
+        connection_options = {'expected_configuration': configuration_key(self.manager._server(identity))} if expected is not None else {}
+        await self.manager.connect(identity, **connection_options)
+        unchanged()
         result = await self.probe_readiness(identity)
+        unchanged()
         if local_device and result.get('device', {}).get('device_id') != local_device:
             raise AppError('The connected helper does not match this computer’s setup identity. Inspect the saved connection before sending input.', 409)
+        if observed:
+            await observed(result.get('device', {}).get('device_id'))
         if (origin in {'ui', 'user'} and result.get('device', {}).get('access_mode') == 'full-computer'
                 and result.get('capabilities', {}).get('native', {}).get('platform') == 'macos'
                 and any(issue.get('missing') for issue in result.get('issues', []) if isinstance(issue, dict))):
-            result = {**result, 'setup': payload(await self.call(identity, 'native.request_permissions', {'kind': 'all'}))}
+            result = {**result, 'setup': payload(await self.call(identity, 'native.request_permissions', {'kind': 'all'}, guard=unchanged))}
             self.readiness[identity] = result
         return {'kind': 'reach-setup', 'deviceId': identity, **result}
 
@@ -254,11 +583,17 @@ class Computers:
         self.activity[sid] = {'state': 'interrupted', 'summary': 'Interrupted', 'canInterrupt': False}
         return {'state': 'interrupted', 'results': receipts, 'effects': 'not_rolled_back'}
 
-    async def probe_readiness(self, identity):
+    async def probe_readiness(self, identity, *, passive=False):
+        async def read(require_native):
+            arguments = {'method': 'caller.readiness', 'params': {'require_native': require_native}}
+            if passive:
+                # Unlike tool(), the existing transport reader never reconnects.
+                return payload(await self.manager.call_tool(identity, CALL, arguments, origin='agent', timeout_seconds=5))
+            return payload(await self.call(identity, 'caller.readiness', arguments['params']))
         native = self.readiness.get(identity, {}).get('device', {}).get('access_mode') == 'full-computer'
-        result = payload(await self.call(identity, 'caller.readiness', {'require_native': native}))
+        result = await read(native)
         if not native and result.get('device', {}).get('access_mode') == 'full-computer':
-            result = payload(await self.call(identity, 'caller.readiness', {'require_native': True}))
+            result = await read(True)
         self.readiness[identity] = result
         return result
 
@@ -271,12 +606,16 @@ class Computers:
                 continue
             self.readiness_checked[identity] = time.monotonic()
             try:
-                await asyncio.wait_for(self.probe_readiness(identity), 5)
+                await asyncio.wait_for(self.probe_readiness(identity, passive=True), 5)
             except Exception:
                 # Retain the last observed setup issue; a timeout is not readiness.
                 pass
 
     async def dispatch(self, action, args, origin, caller=None, command_id=None):
+        if action == 'computers.connect':
+            return await self.connect_request(args, origin, caller, command_id)
+        if action == 'computers.status' and args.get('requestId') is not None:
+            return await self.connection_status(args, origin, caller)
         if action != 'computers.call':
             return await self._dispatch(action, args, origin, caller, command_id)
         sid = args.get('sessionId') or caller
@@ -304,8 +643,6 @@ class Computers:
         if operation in {'list', 'status'}:
             await self.refresh_setup()
             result = self.project(sid)
-        elif operation == 'connect':
-            result = await self.connect(args, origin)
         elif operation == 'interrupt':
             result = await self.interrupt(sid)
         else:

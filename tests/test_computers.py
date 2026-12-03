@@ -30,6 +30,8 @@ class Service:
         self.state={'revision':0,'sessions':[{'id':'chat-a'},{'id':'chat-b'}]}
         self.lock=asyncio.Lock()
         self.db=sqlite3.connect(':memory:')
+        self.db.execute('CREATE TABLE commands(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, receipt TEXT NOT NULL)')
+        self.instance_id='fixture-host'
         self.smart_tools=SmartToolsManager(self)
         self.computers=Computers(self)
     def _session(self,sid):
@@ -242,13 +244,16 @@ async def test_computer_command_recovery_does_not_replay_or_alias_different_inpu
 async def test_explicit_mac_connect_requests_missing_access_and_passive_refresh_does_not(service,tmp_path):
     folder=tmp_path/'device'
     (folder/'mac-needs-access').touch()
-    result=await service.computers.dispatch('computers.connect', {'sessionId':'chat-a','deviceId':'fixture'}, 'agent','chat-a')
+    result=await service.computers.dispatch('computers.connect', {'sessionId':'chat-a','deviceId':'fixture'}, 'agent','chat-a','agent-connect')
     assert result['result']['ready'] is False
     assert not (folder/'permission-requested').exists()
-    result=await service.computers.dispatch('computers.connect', {'sessionId':'chat-a','deviceId':'fixture'}, 'ui')
+    result=await service.computers.dispatch('computers.connect', {'sessionId':'chat-a','deviceId':'fixture'}, 'ui',command_id='ui-connect')
     assert result['result']['ready'] is False
     assert (folder/'permission-requested').read_text()=='all'
     (folder/'permission-requested').unlink()
+    repeated=await service.computers.dispatch('computers.connect', {'sessionId':'chat-a','deviceId':'fixture'}, 'ui',command_id='ui-connect')
+    assert repeated['duplicate'] is True
+    await service.computers.dispatch('computers.status', {'sessionId':'chat-a','requestId':'ui-connect'}, 'ui')
     await service.computers.dispatch('computers.status', {'sessionId':'chat-a'}, 'ui')
     assert not (folder/'permission-requested').exists()
 
@@ -319,3 +324,705 @@ async def test_connect_rejects_local_route_identity_mismatch_before_input(servic
     with pytest.raises(AppError, match='does not match'):
         await service.computers.connect({})
     assert service.computers.selections['chat-a']['deviceId'] == 'fixture'
+
+
+@pytest.fixture
+def connection_service(tmp_path):
+    """Canonical ledger/lock; each test supplies its own synthetic setup effect."""
+    value = Service(tmp_path)
+    yield value
+    value.db.close()
+
+
+def stored_connection(service, identity):
+    return json.loads(service.db.execute('SELECT receipt FROM commands WHERE id=?', (identity,)).fetchone()[0])
+
+
+async def _connection_ready(*args, **kwargs):
+    return {'kind': 'reach-setup', 'ready': True, 'status': 'connected',
+            'device': {'device_id': 'local-fixture', 'access_mode': 'full-computer'}}
+
+
+async def test_connect_admission_precedes_effect_and_two_ids_cannot_overlap(connection_service, monkeypatch):
+    from amplifier_web.errors import AppError
+    manager = connection_service.computers
+    entered, finish = asyncio.Event(), asyncio.Event()
+    calls = []
+    async def connect(args, origin, **kwargs):
+        calls.append((args, origin))
+        saved = stored_connection(connection_service, 'one')
+        assert saved['result']['request'] == {'id': 'one', 'state': 'running'}
+        assert not connection_service.db.in_transaction
+        entered.set()
+        await finish.wait()
+        return {'ready': False, 'status': 'not_installed', 'kind': 'native-install'}
+    monkeypatch.setattr(manager, 'connect', connect)
+    pending = asyncio.create_task(manager.dispatch('computers.connect', {}, 'ui', command_id='one'))
+    await entered.wait()
+    try:
+        duplicate = await manager.dispatch('computers.connect', {}, 'ui', command_id='one')
+        assert duplicate['duplicate'] is True
+        assert duplicate['result']['request']['state'] == 'running'
+        _assert_connection_refused(await manager.dispatch('computers.connect', {}, 'ui', command_id='two'))
+        assert len(calls) == 1
+    finally:
+        finish.set()
+        first = await pending
+    assert first['result']['request']['state'] == 'completed'
+    assert (await manager.dispatch('computers.connect', {}, 'ui', command_id='one'))['result'] == first['result']
+    assert len(calls) == 1
+    monkeypatch.setattr(manager, 'connect', _connection_ready)
+    _assert_connection_refused(await manager.dispatch('computers.connect', {}, 'ui', command_id='two'))
+    assert (await manager.dispatch('computers.connect', {}, 'ui', command_id='three'))['result']['ready'] is True
+
+
+@pytest.mark.parametrize('identity', [None, '', ' ', 'x' * 201])
+async def test_connect_requires_retained_id_before_effect(connection_service, monkeypatch, identity):
+    from unittest.mock import AsyncMock
+    from amplifier_web.errors import AppError
+    effect = AsyncMock()
+    monkeypatch.setattr(connection_service.computers, 'connect', effect)
+    with pytest.raises(AppError, match='command ID'):
+        await connection_service.computers.dispatch('computers.connect', {}, 'ui', command_id=identity)
+    effect.assert_not_awaited()
+    assert connection_service.db.execute('SELECT count(*) FROM commands').fetchone()[0] == 0
+
+
+async def test_connect_id_cannot_change_action_target_origin_or_configuration(connection_service, monkeypatch):
+    from amplifier_web.errors import AppError
+    service = connection_service
+    manager = service.computers
+    await service.smart_tools.configure({'id': 'saved', 'name': 'Saved', 'command': 'fixture-only',
+        'args': [], 'integration': 'amplifier-reach'})
+    monkeypatch.setattr(manager, 'connect', _connection_ready)
+    await manager.dispatch('computers.connect', {}, 'ui', command_id='stable')
+    for args, origin in [({}, 'user'), ({'deviceId': 'saved'}, 'ui'), ({'sessionId': 'chat-a'}, 'ui')]:
+        with pytest.raises(AppError, match='different computer request'):
+            await manager.dispatch('computers.connect', args, origin, command_id='stable')
+    service.db.execute('INSERT INTO commands VALUES(?,?,?)', ('other-action', 'other', json.dumps({'commandAction': 'settings.update'})))
+    service.db.commit()
+    with pytest.raises(AppError, match='no usable connection receipt'):
+        await manager.dispatch('computers.connect', {}, 'ui', command_id='other-action')
+    await manager.dispatch('computers.connect', {'deviceId': 'saved'}, 'ui', command_id='saved-id')
+    service.smart_tools._server('saved')['args'] = ['changed']
+    with pytest.raises(AppError, match='different computer request'):
+        await manager.dispatch('computers.connect', {'deviceId': 'saved'}, 'ui', command_id='saved-id')
+
+
+async def test_host_connect_does_not_bind_selected_chat_or_publish_private_binding(connection_service, monkeypatch):
+    service = connection_service
+    service.state['selectedSessionId'] = 'chat-a'
+    monkeypatch.setattr(service.computers, 'connect', _connection_ready)
+    first = await service.computers.dispatch('computers.connect', {}, 'ui', command_id='host')
+    service.state['selectedSessionId'] = 'chat-b'
+    second = await service.computers.dispatch('computers.connect', {}, 'ui', command_id='host')
+    assert first['result'] == second['result']
+    assert stored_connection(service, 'host')['connectionBinding']['sessionId'] is None
+    assert stored_connection(service, 'host')['connectionBinding']['caller'] is None
+    for private in ('connectionBinding', 'account', 'dataIdentity', 'configuration', str(service.data_dir)):
+        assert private not in json.dumps(second)
+
+
+async def test_request_observation_requires_original_chat_origin_and_installation(connection_service, monkeypatch):
+    from amplifier_web.errors import AppError
+    service = connection_service
+    manager = service.computers
+    monkeypatch.setattr(manager, 'connect', _connection_ready)
+    await manager.dispatch('computers.connect', {}, 'agent', 'chat-a', 'chat-request')
+    for args, origin, caller in [({'requestId': 'chat-request'}, 'agent', 'chat-b'),
+                                 ({'requestId': 'chat-request', 'sessionId': 'chat-b'}, 'agent', 'chat-a'),
+                                 ({'requestId': 'chat-request', 'sessionId': 'chat-a'}, 'ui', None)]:
+        with pytest.raises(AppError) as error:
+            await manager.dispatch('computers.status', args, origin, caller)
+        assert error.value.status == 403
+    monkeypatch.setattr(manager, 'connection_scope', lambda *args: {'dataIdentity': 'another-installation'})
+    with pytest.raises(AppError) as error:
+        await manager.dispatch('computers.status', {'requestId': 'chat-request'}, 'agent', 'chat-a')
+    assert error.value.status == 403
+
+
+async def test_lost_reply_finishes_original_shielded_request_once(connection_service, monkeypatch):
+    manager = connection_service.computers
+    entered, finish = asyncio.Event(), asyncio.Event()
+    calls = []
+    async def connect(*args, **kwargs):
+        calls.append('effect')
+        entered.set()
+        await finish.wait()
+        return await _connection_ready()
+    monkeypatch.setattr(manager, 'connect', connect)
+    operation = asyncio.create_task(manager.dispatch('computers.connect', {}, 'ui', command_id='lost-reply'))
+    async def http_waiter():
+        return await asyncio.shield(operation)
+    waiter = asyncio.create_task(http_waiter())
+    await entered.wait()
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    finish.set()
+    await operation
+    result = await manager.dispatch('computers.connect', {}, 'ui', command_id='lost-reply')
+    assert result['duplicate'] is True
+    assert result['result']['request']['state'] == 'completed'
+    assert calls == ['effect']
+
+
+async def test_cancelled_connect_unknown_and_ready_observation_never_replays(connection_service, monkeypatch):
+    from amplifier_web.errors import AppError
+    service = connection_service
+    manager = service.computers
+    entered = asyncio.Event()
+    async def connect(*args, **kwargs):
+        await kwargs['observed']('local-fixture')
+        entered.set()
+        await asyncio.Event().wait()
+    monkeypatch.setattr(manager, 'connect', connect)
+    task = asyncio.create_task(manager.dispatch('computers.connect', {}, 'ui', command_id='uncertain'))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stored_connection(service, 'uncertain')['result']['request']['state'] == 'unknown'
+    assert stored_connection(service, 'uncertain')['connectionDevice'] == 'local-fixture'
+    calls = []
+    async def cli(*args):
+        calls.append(args)
+        return await _connection_ready()
+    monkeypatch.setattr(manager, 'cli', cli)
+    observed = await manager.dispatch('computers.status', {'requestId': 'uncertain'}, 'ui')
+    assert observed['result']['connectionRequest']['request']['state'] == 'unknown'
+    assert observed['result']['connectionObservation']['ready'] is True
+    assert calls == [('installation', 'inspect'), ('--local', 'call', 'caller.readiness', '--params', '{"require_native": true}')]
+    assert stored_connection(service, 'uncertain')['result'] == observed['result']['connectionRequest']
+    assert (await manager.dispatch('computers.connect', {}, 'ui', command_id='uncertain'))['duplicate'] is True
+    _assert_connection_refused(await manager.dispatch('computers.connect', {}, 'ui', command_id='new-id'))
+    assert len(calls) == 2
+
+
+async def test_restarted_running_request_is_unknown_without_new_effect(connection_service, monkeypatch):
+    service = connection_service
+    manager = service.computers
+    monkeypatch.setattr(manager, 'connect', _connection_ready)
+    await manager.dispatch('computers.connect', {}, 'ui', command_id='interrupted-host')
+    receipt = stored_connection(service, 'interrupted-host')
+    receipt['result']['request']['state'] = 'running'
+    manager.save_connection('interrupted-host', receipt)
+    service.instance_id = 'new-host'
+    restarted = Computers(service)
+    result = await restarted.dispatch('computers.connect', {}, 'ui', command_id='interrupted-host')
+    assert result['duplicate'] is True
+    assert result['result']['request']['state'] == 'unknown'
+    assert stored_connection(service, 'interrupted-host')['result']['request']['state'] == 'running'
+
+
+async def test_uncertain_helper_response_and_error_preserve_no_replay(connection_service, monkeypatch):
+    from amplifier_web.errors import AppError
+    service = connection_service
+    async def uncertain(*args, **kwargs):
+        return {'kind': 'reach-setup', 'status': 'startup_unconfirmed', 'ready': False,
+                'installation': {'state_dir': 'PRIVATE-STATE'},
+                'error': {'effect': 'unknown', 'message': 'SECRET-RAW-OUTPUT', 'diagnostic_path': '/PRIVATE/LOG'}}
+    monkeypatch.setattr(service.computers, 'connect', uncertain)
+    first = await service.computers.dispatch('computers.connect', {}, 'ui', command_id='helper-unknown')
+    assert first['result']['request']['state'] == 'unknown'
+    assert all(secret not in json.dumps(first) for secret in ('PRIVATE', 'SECRET'))
+    _assert_connection_refused(await service.computers.dispatch('computers.connect', {}, 'ui', command_id='do-not-repeat'))
+    await service.smart_tools.configure({'id': 'other', 'name': 'Other', 'command': 'fixture-only', 'args': [], 'integration': 'amplifier-reach'})
+    async def failed(*args, **kwargs):
+        raise ValueError('SECRET ERROR after possible effect')
+    monkeypatch.setattr(service.computers, 'connect', failed)
+    other = await service.computers.dispatch('computers.connect', {'deviceId': 'other'}, 'ui', command_id='other')
+    assert other['result']['request']['state'] == 'unknown'
+    assert 'SECRET' not in json.dumps(other)
+
+
+async def test_terminal_storage_failure_leaves_admission_unknown(connection_service, monkeypatch):
+    service = connection_service
+    manager = service.computers
+    monkeypatch.setattr(manager, 'connect', _connection_ready)
+    class FailingCommit:
+        def __init__(self, db):
+            self.inner = db
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+        def commit(self):
+            if stored_connection(service, 'storage-failure')['result']['request']['state'] == 'completed':
+                raise OSError('synthetic commit failure')
+            self.inner.commit()
+    monkeypatch.setattr(service, 'db', FailingCommit(service.db))
+    with pytest.raises(OSError, match='synthetic commit failure'):
+        await manager.dispatch('computers.connect', {}, 'ui', command_id='storage-failure')
+    assert stored_connection(service, 'storage-failure')['result']['request']['state'] == 'running'
+    assert (await manager.dispatch('computers.connect', {}, 'ui', command_id='storage-failure'))['result']['request']['state'] == 'unknown'
+
+
+async def test_passive_status_never_reconnects_when_transport_gone(service, monkeypatch):
+    from unittest.mock import AsyncMock
+    await service.computers.dispatch('computers.connect', {'deviceId': 'fixture'}, 'ui', command_id='ready-then-gone')
+    await service.smart_tools.disconnect('fixture')
+    # A stale projection must not turn an observation into Connect.
+    service.smart_tools._server('fixture')['connectionState'] = 'ready'
+    service.computers.readiness['fixture'] = {'ready': False}
+    connect = AsyncMock(side_effect=AssertionError('status must not reconnect'))
+    monkeypatch.setattr(service.smart_tools, 'connect', connect)
+    result = await service.computers.dispatch('computers.status', {'requestId': 'ready-then-gone'}, 'ui')
+    assert result['result']['connectionObservation'] == {'ready': False, 'status': 'unavailable'}
+    await service.computers.dispatch('computers.status', {}, 'ui')
+    connect.assert_not_awaited()
+
+
+async def test_changed_helper_is_not_readiness_for_retained_request(connection_service, monkeypatch):
+    service = connection_service
+    monkeypatch.setattr(service.computers, 'connect', _connection_ready)
+    await service.computers.dispatch('computers.connect', {}, 'ui', command_id='device-one')
+    async def cli(*args):
+        return {'ready': True, 'device': {'device_id': 'another-device', 'access_mode': 'browser-only'}}
+    monkeypatch.setattr(service.computers, 'cli', cli)
+    result = await service.computers.dispatch('computers.status', {'requestId': 'device-one'}, 'ui')
+    assert result['result']['connectionObservation']['ready'] is False
+    assert result['result']['connectionRequest']['device']['device_id'] == 'local-fixture'
+
+
+async def test_malformed_receipt_refuses_same_id_and_new_target_attempt(connection_service, monkeypatch):
+    from amplifier_web.errors import AppError
+    service = connection_service
+    monkeypatch.setattr(service.computers, 'connect', _connection_ready)
+    malformed = {'commandAction': 'computers.connect', 'result': {'request': {'id': 'corrupt'}}}
+    service.db.execute('INSERT INTO commands VALUES(?,?,?)', ('corrupt', 'digest', json.dumps(malformed)))
+    service.db.commit()
+    with pytest.raises(AppError):
+        await service.computers.dispatch('computers.connect', {}, 'ui', command_id='corrupt')
+    _assert_connection_refused(await service.computers.dispatch('computers.connect', {}, 'ui', command_id='new'))
+
+
+async def test_request_reads_use_indexes_independent_of_completed_history(connection_service, monkeypatch):
+    from amplifier_web.computers import CONNECT_PENDING, CONNECT_TARGET
+    service = connection_service
+    manager = service.computers
+    monkeypatch.setattr(manager, 'connect', _connection_ready)
+    await manager.dispatch('computers.connect', {}, 'ui', command_id='retained')
+    row = service.db.execute('SELECT fingerprint,receipt FROM commands WHERE id=?', ('retained',)).fetchone()
+    service.db.executemany('INSERT INTO commands VALUES(?,?,?)', [(f'old-{i}', *row) for i in range(5000)])
+    service.db.commit()
+    query = f'SELECT id FROM commands WHERE {CONNECT_PENDING} AND {CONNECT_TARGET} IN (?,?) LIMIT 1'
+    plan = service.db.execute('EXPLAIN QUERY PLAN ' + query, ('local', '')).fetchall()
+    assert any('SEARCH commands USING INDEX computer_connect_pending' in item[3] for item in plan)
+    statements, steps = [], []
+    service.db.set_trace_callback(statements.append)
+    service.db.set_progress_handler(lambda: steps.append(1) and 0, 100)
+    try:
+        for _ in range(10):
+            result = await manager.dispatch('computers.connect', {}, 'ui', command_id='retained')
+            assert result['duplicate'] is True
+    finally:
+        service.db.set_trace_callback(None)
+        service.db.set_progress_handler(None, 0)
+    assert len(steps) < 10
+    assert len(statements) == 10
+    assert all('WHERE id=' in statement and 'CREATE' not in statement for statement in statements)
+
+
+def _delete_chat_receipts(service):
+    from amplifier_web.managed_deletion import _cleanup_db
+    _cleanup_db(service.db, {'ids': ['chat-a'], 'rows': [], 'resourceIds': [], 'artifactIds': []})
+    service.db.commit()
+
+
+@pytest.mark.parametrize('state', ['running', 'unknown', 'completed'])
+async def test_deleted_chat_retains_only_incomplete_target_fence(connection_service, monkeypatch, state):
+    from amplifier_web.errors import AppError
+    service = connection_service
+    manager = service.computers
+    monkeypatch.setattr(manager, 'connect', _connection_ready)
+    await manager.dispatch('computers.connect', {'sessionId': 'chat-a'}, 'ui', command_id='deleted-request')
+    receipt = stored_connection(service, 'deleted-request')
+    receipt['result']['request']['state'] = state
+    receipt['result']['private-chat-content'] = 'CONTENT-MUST-GO'
+    manager.save_connection('deleted-request', receipt)
+    _delete_chat_receipts(service)
+    deleted = stored_connection(service, 'deleted-request')
+    assert deleted['deleted'] is True
+    assert all(value not in json.dumps(deleted) for value in ('chat-a', 'CONTENT-MUST-GO', 'local-fixture', 'caller', 'account', 'configuration'))
+    restarted = Computers(service)
+    monkeypatch.setattr(restarted, 'connect', _connection_ready)
+    with pytest.raises(AppError, match='no usable connection receipt'):
+        await restarted.dispatch('computers.connect', {}, 'ui', command_id='deleted-request')
+    if state == 'completed':
+        assert 'connectionBinding' not in deleted
+        assert (await restarted.dispatch('computers.connect', {}, 'ui', command_id='after-delete'))['result']['ready'] is True
+    else:
+        assert set(deleted['connectionBinding']) == {'target', 'dataIdentity'}
+        assert all(len(value) == 64 for value in deleted['connectionBinding'].values())
+        assert deleted['result'] == {'request': {'id': 'deleted-request', 'state': 'unknown'}}
+        _assert_connection_refused(await restarted.dispatch('computers.connect', {}, 'ui', command_id='after-delete'))
+
+
+async def test_late_connect_completion_cannot_restore_deleted_chat_receipt(connection_service, monkeypatch):
+    from amplifier_web.errors import AppError
+    service = connection_service
+    manager = service.computers
+    entered, finish = asyncio.Event(), asyncio.Event()
+    async def connect(*args, **kwargs):
+        entered.set()
+        await finish.wait()
+        return await _connection_ready()
+    monkeypatch.setattr(manager, 'connect', connect)
+    task = asyncio.create_task(manager.dispatch('computers.connect', {'sessionId': 'chat-a'}, 'ui', command_id='delete-during-effect'))
+    await entered.wait()
+    _delete_chat_receipts(service)
+    tombstone = stored_connection(service, 'delete-during-effect')
+    finish.set()
+    with pytest.raises(AppError, match='removed with its conversation'):
+        await task
+    assert stored_connection(service, 'delete-during-effect') == tombstone
+
+
+@pytest.mark.parametrize('receipt', ['{not-json', '[]', *[json.dumps({'commandAction': 'computers.connect',
+    'connectionBinding': {'target': target}, 'result': {'request': {'id': 'bad', 'state': state}}})
+    for target in (37, None, 'invalid-target') for state in ('running', 'completed')]])
+async def test_startup_and_admission_conservatively_fence_malformed_ledger_rows(connection_service, monkeypatch, receipt):
+    from amplifier_web.errors import AppError
+    from unittest.mock import AsyncMock
+    service = connection_service
+    service.db.execute('DROP INDEX computer_connect_pending')
+    service.db.execute('INSERT INTO commands VALUES(?,?,?)', ('bad', 'bad', receipt))
+    service.db.commit()
+    # Once-only guarded index construction tolerates an unparseable unrelated row.
+    statements = []
+    service.db.set_trace_callback(statements.append)
+    manager = Computers(service)
+    assert sum('CREATE INDEX' in item for item in statements) == 1
+    service.db.set_trace_callback(None)
+    effect = AsyncMock()
+    monkeypatch.setattr(manager, 'connect', effect)
+    with pytest.raises(AppError):
+        await manager.dispatch('computers.connect', {}, 'ui', command_id='bad')
+    _assert_connection_refused(await manager.dispatch('computers.connect', {}, 'ui', command_id='new'))
+    effect.assert_not_awaited()
+
+
+async def test_pending_local_connection_alias_and_changed_configuration_cannot_bypass_fence(connection_service, monkeypatch):
+    from amplifier_web.errors import AppError
+    service = connection_service
+    manager = service.computers
+    async def uncertain(*args, **kwargs):
+        raise OSError('synthetic uncertain setup')
+    monkeypatch.setattr(manager, 'connect', uncertain)
+    await manager.dispatch('computers.connect', {}, 'ui', command_id='local-unknown')
+    await service.smart_tools.configure({'id': 'local-alias', 'name': 'This computer', 'command': 'fixture-only',
+        'args': ['--local', 'mcp'], 'integration': 'amplifier-reach', 'reachDevice': '', 'reachLocal': True})
+    _assert_connection_refused(await manager.dispatch('computers.connect', {'deviceId': 'local-alias'}, 'ui', command_id='local-again'))
+    await service.smart_tools.configure({'id': 'remote', 'name': 'Remote', 'command': 'fixture-only',
+        'args': ['--device', 'other', 'mcp'], 'integration': 'amplifier-reach', 'reachLocal': False})
+    remote = await manager.dispatch('computers.connect', {'deviceId': 'remote'}, 'ui', command_id='remote-first')
+    assert remote['result']['request']['state'] == 'unknown'
+    service.smart_tools._server('remote')['args'].append('new-config')
+    _assert_connection_refused(await manager.dispatch('computers.connect', {'deviceId': 'remote'}, 'ui', command_id='remote-again'))
+
+
+async def test_status_does_not_treat_running_local_helper_as_native_access(connection_service, monkeypatch):
+    service = connection_service
+    manager = service.computers
+    monkeypatch.setattr(manager, 'connect', _connection_ready)
+    await manager.dispatch('computers.connect', {}, 'ui', command_id='local-access')
+    calls = []
+    async def cli(*args):
+        calls.append(args)
+        if args == ('installation', 'inspect'):
+            return await _connection_ready()
+        return {'ready': False, 'status': 'needs_setup',
+                'device': {'device_id': 'local-fixture', 'access_mode': 'full-computer'},
+                'issues': [{'code': 'native_setup_required', 'missing': ['accessibility']}]}
+    monkeypatch.setattr(manager, 'cli', cli)
+    value = await manager.dispatch('computers.status', {'requestId': 'local-access'}, 'ui')
+    assert value['result']['connectionRequest']['ready'] is True
+    assert value['result']['connectionObservation']['ready'] is False
+    assert value['result']['connectionObservation']['status'] == 'needs_setup'
+    assert len(calls) == 2
+
+
+async def test_named_connection_change_before_permission_request_refuses(service, monkeypatch):
+    (service.data_dir / 'device/mac-needs-access').touch()
+    original = service.computers.probe_readiness
+    async def change_after_probe(identity, **kwargs):
+        result = await original(identity, **kwargs)
+        service.smart_tools._server(identity)['args'].append('changed-after-probe')
+        return result
+    monkeypatch.setattr(service.computers, 'probe_readiness', change_after_probe)
+    result = await service.computers.dispatch('computers.connect', {'deviceId': 'fixture'}, 'ui', command_id='change-before-grant')
+    assert result['result']['request']['state'] == 'unknown'
+    assert not (service.data_dir / 'device/permission-requested').exists()
+
+
+async def test_ledger_commit_never_publishes_or_serializes_unrelated_chat_state(connection_service, monkeypatch):
+    service = connection_service
+    monkeypatch.setattr(service.computers, 'connect', _connection_ready)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Connect receipts do not publish app state or scan history')
+    monkeypatch.setattr(service, '_publish_changes', forbidden)
+    value = await service.computers.dispatch('computers.connect', {}, 'ui', command_id='ledger-only')
+    assert value['result']['request']['state'] == 'completed'
+    assert not service.db.in_transaction
+    assert service.state['revision'] == 0
+
+
+async def test_admission_commit_failure_prevents_first_effect(connection_service, monkeypatch):
+    from unittest.mock import AsyncMock
+    service = connection_service
+    class FailingCommit:
+        def __init__(self, db):
+            self.inner = db
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+        def commit(self):
+            raise OSError('synthetic admission commit failure')
+    monkeypatch.setattr(service, 'db', FailingCommit(service.db))
+    effect = AsyncMock()
+    monkeypatch.setattr(service.computers, 'connect', effect)
+    with pytest.raises(OSError, match='admission commit failure'):
+        await service.computers.dispatch('computers.connect', {}, 'ui', command_id='not-admitted')
+    effect.assert_not_awaited()
+    assert service.db.execute('SELECT count(*) FROM commands').fetchone()[0] == 0
+
+
+def test_connection_status_schema_preserves_connect_arguments():
+    from amplifier_web.service import ACTION_DEFINITIONS
+    connect = ACTION_DEFINITIONS['computers.connect'][1]['properties']
+    status = ACTION_DEFINITIONS['computers.status'][1]['properties']
+    assert set(connect) == {'sessionId', 'deviceId', 'nativeProject'}
+    assert set(status) == {'sessionId', 'requestId', 'nativeProject'}
+    assert status['requestId']['maxLength'] == 200
+
+
+async def test_connect_does_not_commit_or_roll_back_another_owner_transaction(connection_service, monkeypatch):
+    from amplifier_web.errors import AppError
+    from unittest.mock import AsyncMock
+    service = connection_service
+    service.db.execute('INSERT INTO commands VALUES(?,?,?)', ('unrelated', 'fingerprint', '{}'))
+    effect = AsyncMock()
+    monkeypatch.setattr(service.computers, 'connect', effect)
+    with pytest.raises(AppError, match='Another state write'):
+        await service.computers.dispatch('computers.connect', {}, 'ui', command_id='new')
+    assert service.db.in_transaction
+    assert service.db.execute('SELECT id FROM commands').fetchall() == [('unrelated',)]
+    effect.assert_not_awaited()
+    service.db.rollback()
+
+
+async def test_missing_connection_owner_refuses_before_admission(connection_service):
+    from amplifier_web.errors import AppError
+    service = connection_service
+    service.smart_tools = None
+    _assert_connection_refused(await service.computers.dispatch('computers.connect', {}, 'ui', command_id='no-owner'), 'computer_connection_unavailable')
+    assert service.db.execute('SELECT count(*) FROM commands').fetchone()[0] == 1
+
+
+async def test_real_service_receipt_survives_restart_without_history_save(tmp_path, monkeypatch):
+    from amplifier_web.service import AppService
+    from amplifier_web.errors import AppError
+    from test_service import Runtime
+    root = tmp_path / 'real-app'
+    app = AppService(root, Runtime(), workspace=tmp_path)
+    app.smart_tools = SmartToolsManager(app)
+    try:
+        monkeypatch.setattr(app.computers, 'connect', _connection_ready)
+        save = app._save
+        def no_history_save(*args, **kwargs):
+            raise AssertionError('Connect receipt must not save unrelated app state')
+        monkeypatch.setattr(app, '_save', no_history_save)
+        first = await app.dispatch('computers.connect', {}, origin='ui', command_id='real-receipt', include_state=False)
+        assert first['result']['request']['state'] == 'completed'
+        monkeypatch.setattr(app, '_save', save)
+        value = stored_connection(app, 'real-receipt')
+        value['result']['request']['state'] = 'running'
+        async with app.lock:
+            app.computers.save_connection('real-receipt', value)
+    finally:
+        await app.close()
+    restored = AppService(root, Runtime(), workspace=tmp_path)
+    restored.smart_tools = SmartToolsManager(restored)
+    try:
+        old = await restored.dispatch('computers.connect', {}, origin='ui', command_id='real-receipt', include_state=False)
+        assert old['duplicate'] is True
+        assert old['result']['request']['state'] == 'unknown'
+        _assert_connection_refused(await restored.dispatch('computers.connect', {}, origin='ui', command_id='never-replay', include_state=False))
+    finally:
+        await restored.close()
+
+
+@pytest.mark.parametrize('change', ['configuration', 'delete', 'device'])
+async def test_status_revalidates_original_after_awaited_observation(service, monkeypatch, change):
+    from amplifier_web.errors import AppError
+    manager = service.computers
+    await manager.dispatch('computers.connect', {'sessionId': 'chat-a', 'deviceId': 'fixture'}, 'ui', command_id='observe-race')
+    entered, finish = asyncio.Event(), asyncio.Event()
+    async def readiness(*args, **kwargs):
+        assert kwargs == {'passive': True}
+        entered.set()
+        await finish.wait()
+        return {'ready': True, 'device': {'device_id': 'fixture'}}
+    monkeypatch.setattr(manager, 'probe_readiness', readiness)
+    task = asyncio.create_task(manager.dispatch('computers.status', {'sessionId': 'chat-a', 'requestId': 'observe-race'}, 'ui'))
+    await entered.wait()
+    if change == 'delete':
+        _delete_chat_receipts(service)
+    elif change == 'device':
+        receipt = stored_connection(service, 'observe-race')
+        receipt['connectionDevice'] = 'changed-during-observation'
+        async with service.lock:
+            manager.save_connection('observe-race', receipt)
+    else:
+        service.smart_tools._server('fixture')['args'].append('changed-during-observation')
+    finish.set()
+    if change == 'delete':
+        with pytest.raises(AppError, match='no usable connection receipt'):
+            await task
+    else:
+        result = await task
+        assert result['result']['connectionObservation']['ready'] is False
+        assert result['result']['connectionRequest']['ready'] is True
+
+
+async def test_configured_missing_caller_keeps_known_actionable_refusal(connection_service, monkeypatch):
+    from unittest.mock import AsyncMock
+    service = connection_service
+    monkeypatch.setenv('AMPLIFIER_REACH_EXECUTABLE', '/missing/owned-caller')
+    monkeypatch.setattr(Computers, 'executable', staticmethod(lambda: None))
+    cli = AsyncMock(side_effect=AssertionError('Missing caller must not start setup'))
+    monkeypatch.setattr(service.computers, 'cli', cli)
+    value = await service.computers.dispatch('computers.connect', {}, 'ui', command_id='missing-configured')
+    assert value['result']['status'] == 'not_installed'
+    assert value['result']['request']['state'] == 'completed'
+    assert value['result']['error']['code'] == 'computer_caller_missing'
+    assert 'Repair that configured installation' in value['result']['reason']
+    assert '/missing/owned-caller' not in json.dumps(value)
+    cli.assert_not_awaited()
+    monkeypatch.setattr(service.computers, 'connect', _connection_ready)
+    assert (await service.computers.dispatch('computers.connect', {}, 'ui', command_id='explicit-after-repair'))['result']['ready'] is True
+
+
+@pytest.mark.parametrize('status, instruction', [('not_installed', 'Install Amplifier Reach'), ('needs_update', 'Update Amplifier Reach'), ('not_running', 'Open Amplifier Reach')])
+def test_source_owned_guidance_never_returns_cli_private_fields(status, instruction):
+    from amplifier_web.computers import connection_result
+    result = connection_result({'ready': False, 'status': status,
+        'reason': '/PRIVATE/PATH', 'url': 'http://localhost/#handoff=PRIVATE',
+        'error': {'message': 'PRIVATE output', 'diagnostic_path': '/PRIVATE/LOG'}})
+    assert instruction in result['reason']
+    assert instruction in result['error']['message']
+    assert 'PRIVATE' not in json.dumps(result)
+
+
+def _assert_connection_refused(value, code='computer_connection_pending'):
+    assert value['accepted'] is True
+    result = value['result']
+    assert result['request']['state'] == 'completed'
+    assert result['ready'] is False
+    assert result['status'] == 'not_started'
+    assert result['effect'] == 'none'
+    assert result['error']['code'] == code
+
+
+async def test_missing_saved_configuration_retains_refusal_after_configuration_changes(connection_service, monkeypatch):
+    from unittest.mock import AsyncMock
+    service = connection_service
+    manager = service.computers
+    effect = AsyncMock(side_effect=_connection_ready)
+    monkeypatch.setattr(manager, 'connect', effect)
+    args = {'deviceId': 'missing', 'sessionId': 'chat-a'}
+    first = await manager.dispatch('computers.connect', args, 'ui', command_id='not-configured')
+    _assert_connection_refused(first, 'computer_not_configured')
+    saved = stored_connection(service, 'not-configured')
+    assert saved['connectionAdmission'] == 'refused'
+    assert saved['connectionBinding']['configuration'] is None
+    status = await manager.dispatch('computers.status', {'requestId': 'not-configured', 'sessionId': 'chat-a'}, 'ui')
+    assert status['result']['connectionRequest'] == first['result']
+    effect.assert_not_awaited()
+    await service.smart_tools.configure({'id': 'missing', 'name': 'Now configured',
+        'command': 'fixture-only', 'args': [], 'integration': 'amplifier-reach'})
+    for _ in range(2):
+        duplicate = await manager.dispatch('computers.connect', args, 'ui', command_id='not-configured')
+        assert duplicate['duplicate'] is True
+        assert duplicate['result'] == first['result']
+        assert stored_connection(service, 'not-configured') == saved
+        service.smart_tools._server('missing')['args'].append('configuration-changed')
+    status = await manager.dispatch('computers.status', {'requestId': 'not-configured', 'sessionId': 'chat-a'}, 'ui')
+    assert status['result']['connectionRequest'] == first['result']
+    assert status['result']['connectionObservation'] == {'ready': False, 'status': 'unavailable'}
+    effect.assert_not_awaited()
+    current = await manager.dispatch('computers.connect', args, 'ui', command_id='new-explicit-request')
+    assert current['result']['ready'] is True
+    assert current['result']['request']['state'] == 'completed'
+    effect.assert_awaited_once()
+
+
+async def test_retained_admission_refusal_still_binds_original_caller_args_and_origin(connection_service, monkeypatch):
+    from amplifier_web.errors import AppError
+    from unittest.mock import AsyncMock
+    service = connection_service
+    manager = service.computers
+    service.smart_tools = None
+    first = await manager.dispatch('computers.connect', {}, 'agent', 'chat-a', 'scope-refusal')
+    _assert_connection_refused(first, 'computer_connection_unavailable')
+    saved = stored_connection(service, 'scope-refusal')
+    effect = AsyncMock()
+    monkeypatch.setattr(manager, 'connect', effect)
+    for args, origin, caller in [({}, 'agent', 'chat-b'),
+                                 ({'sessionId': 'chat-a'}, 'agent', 'chat-a'),
+                                 ({}, 'ui', 'chat-a')]:
+        with pytest.raises(AppError, match='different computer request'):
+            await manager.dispatch('computers.connect', args, origin, caller, 'scope-refusal')
+    for args, origin, caller in [({'requestId': 'scope-refusal'}, 'agent', 'chat-b'),
+                                 ({'requestId': 'scope-refusal', 'sessionId': 'chat-b'}, 'agent', 'chat-a'),
+                                 ({'requestId': 'scope-refusal'}, 'ui', 'chat-a')]:
+        with pytest.raises(AppError) as error:
+            await manager.dispatch('computers.status', args, origin, caller)
+        assert error.value.status == 403
+    status = await manager.dispatch('computers.status', {'requestId': 'scope-refusal'}, 'agent', 'chat-a')
+    assert status['result']['connectionRequest'] == first['result']
+    assert stored_connection(service, 'scope-refusal') == saved
+    effect.assert_not_awaited()
+
+
+async def test_admission_refusal_commit_failure_retains_no_invented_outcome(connection_service, monkeypatch):
+    from amplifier_web.errors import AppError
+    from unittest.mock import AsyncMock
+    service = connection_service
+    class FailingCommit:
+        def __init__(self, db):
+            self.inner = db
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+        def commit(self):
+            raise OSError('synthetic refusal commit failure')
+    original = service.db
+    monkeypatch.setattr(service, 'db', FailingCommit(original))
+    effect = AsyncMock(side_effect=_connection_ready)
+    monkeypatch.setattr(service.computers, 'connect', effect)
+    with pytest.raises(OSError, match='refusal commit failure'):
+        await service.computers.dispatch('computers.connect', {'deviceId': 'missing'}, 'ui', command_id='failed-refusal')
+    assert not original.in_transaction
+    assert original.execute('SELECT count(*) FROM commands').fetchone()[0] == 0
+    with pytest.raises(AppError) as error:
+        await service.computers.dispatch('computers.status', {'requestId': 'failed-refusal'}, 'ui')
+    assert error.value.status == 404
+    effect.assert_not_awaited()
+
+
+@pytest.mark.parametrize('corruption', ['ready', 'unexpected-result', 'target'])
+async def test_invalid_saved_public_outcome_is_not_returned(connection_service, monkeypatch, corruption):
+    from amplifier_web.errors import AppError
+    manager = connection_service.computers
+    monkeypatch.setattr(manager, 'connect', _connection_ready)
+    await manager.dispatch('computers.connect', {}, 'ui', command_id='corrupt-public')
+    value = stored_connection(connection_service, 'corrupt-public')
+    if corruption == 'ready':
+        value['result']['ready'] = 'not-a-boolean'
+    elif corruption == 'target':
+        value['connectionBinding']['target'] = 123
+    else:
+        value['result']['private-error'] = 'PRIVATE-OUTPUT'
+    async with connection_service.lock:
+        manager.save_connection('corrupt-public', value)
+    for action, args in [('computers.connect', {}), ('computers.status', {'requestId': 'corrupt-public'})]:
+        with pytest.raises(AppError, match='no usable connection receipt'):
+            await manager.dispatch(action, args, 'ui', command_id='corrupt-public')
