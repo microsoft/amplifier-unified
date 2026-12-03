@@ -1,5 +1,6 @@
 // Real bundled UI -> creation -> synthetic provider dispatch through the native selector.
 import {showComposerOption} from './composer-options-helpers.mjs';
+import {openSettingsPage} from '../../.build/web-client/tests/browser-settings.mjs';
 import {ownFixture} from './fixture-lifecycle.mjs';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -140,12 +141,22 @@ try{
   assert.equal(observed.connectionLabel,connectionLabel(expected.instance));
   await save('display-observations.json',displayObservations);
   await showComposerOption(page,'model');
-  const selectedModel=dialog.locator(manual?'input#chat-model':'select#chat-model');
+  const selectedModel=dialog.locator('select#chat-model');
   await expect(selectedModel).toBeVisible();
-  await expect(selectedModel).toHaveValue(expected.model,options);
-  if(!manual)await expect(selectedModel.locator('option:checked')).toHaveText(expected.model,options);
-  observed.model=await selectedModel.inputValue();
-  observed.modelLabel=await selectedModel.evaluate(node=>node.selectedOptions?node.selectedOptions[0]?.label:node.value);
+  if(manual){
+   // A saved exact ID that the connection's list does not contain is shown as
+   // the saved selection above that list, and the list's own choice is empty.
+   const saved=dialog.getByRole('status').filter({hasText:/^Saved selection: /});
+   await expect(saved).toHaveText(`Saved selection: ${expected.model} (not in the discovered list)`,options);
+   await expect(selectedModel).toHaveValue('',options);
+   observed.model=(await saved.innerText()).replace(/^Saved selection: (.*) \(not in the discovered list\)$/,'$1');
+   observed.modelLabel=observed.model;
+  }else{
+   await expect(selectedModel).toHaveValue(expected.model,options);
+   await expect(selectedModel.locator('option:checked')).toHaveText(expected.model,options);
+   observed.model=await selectedModel.inputValue();
+   observed.modelLabel=await selectedModel.evaluate(node=>node.selectedOptions[0]?.label);
+  }
   assert.equal(observed.model,expected.model);
   assert.equal(observed.modelLabel,expected.model);
   await save('display-observations.json',displayObservations);
@@ -407,15 +418,47 @@ try{
   await dialog.locator('#chat-effort').focus();await dialog.locator('#chat-effort').press('Home');await dialog.locator('#chat-effort').press('Tab');
   await expect.poll(async()=>(await state()).view.newSessionDraft.selection).toEqual(wrong);
  const fault=async mode=>{const response=await page.request.post(url+'/fixture/provider-resolution/fault',{data:{id:'unified',mode}});assert.equal(response.status(),200)};
+ // Refreshing a connection's models is a Settings task: AI connections > the
+ // connection > Choose model > Refresh models. The chat's picker offers no
+ // refresh of its own and shows the result. This goes there, refreshes once,
+ // returns to the chat and reopens the picker.
+ const staleNotice='The model list could not be updated. Saved models remain available.';
+ const refreshModels=async()=>{
+  if(await dialog.isVisible())await closeOptions();
+  await openSettingsPage(page,'ai-connections');
+  const settings=page.locator('.a-settings-experience'),refresh=settings.getByRole('button',{name:'Refresh models',exact:true});
+  const connection=settings.getByRole('button',{name:/^Synthetic provider \(unified\)/});
+  await expect(refresh.or(connection).first()).toBeVisible();
+  if(!await refresh.isVisible()){
+   await connection.click();
+   await settings.getByRole('button',{name:'Choose model',exact:true}).click();
+  }
+  await expect(refresh).toBeEnabled();
+  const probes=(await probeCounts()).unified;
+  await refresh.click();
+  await expect.poll(async()=>(await probeCounts()).unified).toBe(probes+1);
+  await expect(refresh).toBeEnabled();
+  await page.getByRole('button',{name:await settings.getAttribute('data-compact')==='true'?'Close settings':'Close panel',exact:true}).click();
+  await expect(settings).toHaveCount(0);
+  if(page.viewportSize().width<600)await page.evaluate(()=>window.amplifier.dispatch('view.update',{patch:{navExpanded:false}}));
+  await activate(model);
+  await expect(dialog).toBeVisible();
+ };
+ await expect(dialog.getByRole('button',{name:/Refresh/})).toHaveCount(0);
  await fault('error');
- await dialog.getByRole('button',{name:'Refresh this connection',exact:true}).click();
- await expect(dialog.getByText(/discovery failed at/)).toBeVisible();
- await expect(dialog.locator('select#chat-model-catalog option[value="cli-model"]')).toHaveCount(1);
- await expect(dialog.getByText(/Last successful refresh/)).toBeVisible();
+ await refreshModels();
+ // A failed refresh keeps the last list and says so. The connections of this
+ // new chat are shown again after Settings read them for its own purpose.
+ await expect(dialog.locator('select#chat-provider option[value="unified"]')).toHaveCount(1);
+ await expect(dialog.locator('select#chat-model option[value="cli-model"]')).toHaveCount(1);
+ await expect(dialog.getByText(staleNotice,{exact:true})).toBeVisible();
  assert.deepEqual(await probeCounts(),{cli:1,unified:2},'Refresh is scoped, failure preserves the authentic list');
  await closeOptions();await page.reload();await activate(model);
- await expect(dialog.locator('input#chat-model')).toBeVisible();
+ await expect(dialog.locator('select#chat-model option[value="cli-model"]')).toHaveCount(1);
+ await expect(dialog.getByText(staleNotice,{exact:true})).toBeVisible();
  assert.deepEqual(await probeCounts(),{cli:1,unified:2},'Reopen/reload does not retry failure');
+ await showComposerOption(page,'advanced');
+ await dialog.getByRole('button',{name:'Enter an exact model ID',exact:true}).click();
  await dialog.locator('input#chat-model').fill('manual-deployment');
  await dialog.locator('input#chat-model').press('Tab');
  await expect.poll(async()=>(await state()).view.newSessionDraft.selection?.model).toBe('manual-deployment');
@@ -426,11 +469,10 @@ try{
  // supplies high by default and the compact chip omits that inherited value.
  assert.deepEqual((await state()).view.newSessionDraft.selection,{instance:'unified',model:'manual-deployment'});
  await send({instance:'unified',model:'manual-deployment',effort:'high'}, {manual:true});
- await activate(model);await showComposerOption(page,'advanced');
  await fault('empty');
- await dialog.getByRole('button',{name:'Refresh this connection',exact:true}).click();
+ await refreshModels();
  await expect(dialog.getByText('This connection returned no models.',{exact:true})).toBeVisible();
- assert.equal(await dialog.locator('select#chat-model-catalog option[value="cli-model"]').count(),0);
+ await expect(dialog.locator('option[value="cli-model"]')).toHaveCount(0);
  await expect(dialog.getByText(/Saved selection: manual-deployment/)).toBeVisible();
  assert.deepEqual(await probeCounts(),{cli:1,unified:3});
  assert.equal((await requests()).length,sentBefore+1);
@@ -447,11 +489,11 @@ try{
  ]){
   const response=await page.request.post(url+'/fixture/provider-resolution/fault',{data:{id:'unified',mode:'ready',origin}});
   assert.equal(response.status(),200);
-  await activate(model);await showComposerOption(page,'advanced');
-  await dialog.getByRole('button',{name:'Refresh this connection',exact:true}).click();
+  await refreshModels();
   await expect(dialog.getByText(label,{exact:true})).toBeVisible();
   await expect(dialog.locator('option[value="unified-model"]')).toHaveCount(1);
   await expect(dialog.getByText(/Saved selection: manual-deployment.*catalog/)).toBeVisible();
+  await expect(dialog.getByText(staleNotice,{exact:true})).toHaveCount(0);
   for(const width of [1280,390]){
    await page.setViewportSize({width,height:900});
    await expect(dialog.getByText(label,{exact:true})).toBeVisible();
@@ -459,12 +501,12 @@ try{
    await page.screenshot({path:`${evidence}/origin-${origin}-${width}.png`});
   }
   await fault('error');
-  await dialog.getByRole('button',{name:'Refresh this connection',exact:true}).click();
-  await expect(dialog.getByText(/discovery failed at/)).toBeVisible();
+  await refreshModels();
+  await expect(dialog.getByText(staleNotice,{exact:true})).toBeVisible();
   await expect(dialog.getByText(label,{exact:true})).toBeVisible();
   await expect(dialog.locator('option[value="unified-model"]')).toHaveCount(1);
   await fault('empty');
-  await dialog.getByRole('button',{name:'Refresh this connection',exact:true}).click();
+  await refreshModels();
   await expect(dialog.getByText('This connection returned no models.',{exact:true})).toBeVisible();
   await expect(dialog.getByText(label,{exact:true})).toBeVisible();
   const current=await state();

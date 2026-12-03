@@ -162,6 +162,10 @@ class Scenario:
                 assert value['origin'] in {'provider-api','configured','static','simulated'}
                 next(row for row in self.rows if row['id']==value['id'])['config']['catalog_origin']=value['origin']
                 self.save()
+                # This is a saved configuration change, and the product learns
+                # of one this way. Without it a chat that has started keeps the
+                # connection it resolved before, with the earlier model list.
+                await request.app['service'].management.invalidate_configuration(warm=False)
             return web.json_response({'saved':True})
         async def release(request):
             self.gate.set()

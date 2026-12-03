@@ -17,7 +17,7 @@
       "composer-return": "Owned by the selected web client. \"Model settings remains an actual hit target\" is false. Passed at 0.134.4; cause not examined yet.",
       "multi-quote": "The 320x768 enlarged-text case does not activate the editor height budget. Not decided whether the product or the scenario is right.",
       "provider-native": "Stale: tests/fixtures/provider_native_ui_server.py allows only the child command [python, -I, path] and #2580 added -B; its helper provider-native-readiness.mjs also reads setup.providerCatalogs, removed in 0.136.0.",
-      "provider-selection": "Stale since 0.136.0: five steps click \"Refresh this connection\", which moved from the chat picker to Settings > AI connections, and two expected texts no longer exist. The journey has to go through Settings.",
+      "provider-selection": "After Settings > AI connections has read the connections, a new chat's model picker shows \"No connections configured\" until the page is reloaded, so the journey stops at its first return from Settings (provider-selection-browser.mjs, the check that the picker offers the connection again). Corrected in the web client by microsoft/amplifier-client-web#161; the scenario passes with that client and fails with the one selected here.",
       "sidebar-controls": "Owned by the selected web client. Compares an exact list of actions and now finds the passive computers.list that the computer chooser of 0.137.0 sends."
     },
     "unstable": {
