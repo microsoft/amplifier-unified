@@ -2175,6 +2175,160 @@ def retained_check_original(value, descriptor):
     return prior, check, protected
 
 
+class RetainedUpdatesDetail:
+    """Only the authenticated update fields used by this retained journey.
+
+    The attached chat deliberately does not open Settings. Its normal snapshot
+    omits update decisions, and detail pages contain references, not full nested
+    values. Read those decisions at one revision, without hydrating release
+    notes, diagnostic history, worker maps or unrelated state. This is fixture
+    observation, never a replacement state owner.
+    """
+    FIELDS = {
+        'phase', 'error', 'appAvailable', 'application', 'pendingApp', 'pendingRelease',
+        'pendingRestart', 'pendingReplacement', 'sequence', 'intentRevision',
+        'lastCheck', 'lastAttempt', 'checkTiming', 'blockers', 'drain',
+        'updateAction', 'applicationResult',
+    }
+    SELECT = {
+        '/updates': FIELDS,
+        '/updates/drain': {'phase', 'result', 'waitForIdle', 'target', 'attemptId', 'hostInstanceId'},
+        '/updates/applicationResult': {'phase', 'revision', 'attemptId', 'version', 'verifiedAt'},
+        '/updates/pendingRestart': {'version', 'revision', 'attemptId', 'sourceInstanceId', 'requestedAt'},
+        '/updates/pendingReplacement': {'version', 'revision', 'attemptId', 'sourceInstanceId', 'requestedAt'},
+    }
+
+    def __init__(self, api, revision):
+        if type(revision) is not int or revision < 0:
+            raise ValueError('The authenticated snapshot has no state revision')
+        self.api, self.revision = api, revision
+        self.requests, self.bytes, self.nodes = 0, 0, 0
+        self.paths = []
+
+    @staticmethod
+    def pointer(path, key):
+        return path + '/' + str(key).replace('~', '~0').replace('/', '~1')
+
+    def selected(self, path, key):
+        if path in self.SELECT:
+            return key in self.SELECT[path]
+        return not (path in {'/updates/application', '/updates/pendingApp'} and key == 'releaseNotes')
+
+    def page(self, path, offset, limit=50):
+        from urllib.parse import urlencode
+        self.requests += 1
+        if self.requests > 32:
+            raise ValueError('The required update detail exceeded its request bound')
+        self.paths.append(path)
+        value = self.api('GET', '/api/state/detail?' + urlencode(
+            {'path': path, 'limit': limit, 'offset': offset, 'revision': self.revision}))
+        self.bytes += len(json.dumps(value).encode())
+        if (self.bytes > 262144 or not isinstance(value, dict) or value.get('path') != path
+                or type(value.get('revision')) is not int or value['revision'] != self.revision
+                or type(value.get('offset')) is not int or value['offset'] != offset
+                or not {'path', 'revision', 'offset', 'nextOffset', 'type'} <= value.keys()
+                or value['nextOffset'] is not None and type(value['nextOffset']) is not int):
+            raise ValueError('The required update detail identity, revision or byte bound changed')
+        return value
+
+    def read(self, path, *, reference=None, depth=0):
+        result, kind, total, offset = None, None, None, 0
+        seen = set()
+        for _ in range(4):
+            limit = 4096 if kind == 'string' or reference and reference['type'] == 'str' else 50
+            page = self.page(path, offset, limit)
+            page_kind = page.get('type')
+            if kind is None:
+                kind, total = page_kind, page.get('total')
+                if (kind not in {'object', 'array', 'string', 'scalar'}
+                        or kind != 'scalar' and (type(total) is not int or not 0 <= total <= (8192 if kind == 'string' else 64))
+                        or reference is not None and (kind != {'dict': 'object', 'list': 'array', 'str': 'string'}.get(reference['type'])
+                            or total != reference['size'])):
+                    raise ValueError('The required update detail type or size changed')
+                result = {} if kind == 'object' else [] if kind == 'array' else '' if kind == 'string' else page.get('value')
+            expected = {'path', 'revision', 'offset', 'nextOffset', 'type'} | (
+                {'value'} if kind == 'scalar' else {'value', 'total'} if kind == 'string' else {'items', 'total'})
+            if (set(page) != expected or page_kind != kind or page.get('total') != total
+                    or kind != 'scalar' and type(page['total']) is not int):
+                raise ValueError('The required update detail changed between pages')
+            if kind == 'scalar':
+                if offset or page.get('nextOffset') is not None or 'value' not in page or isinstance(result, (dict, list, str)):
+                    raise ValueError('The required update scalar is malformed')
+                return result
+            if kind == 'string':
+                part = page.get('value')
+                if not isinstance(part, str) or len(part) > limit:
+                    raise ValueError('The required update text is malformed')
+                result += part
+                end = offset + len(part)
+            else:
+                rows = page.get('items')
+                if not isinstance(rows, list) or len(rows) > 50:
+                    raise ValueError('The required update page is malformed')
+                end = offset + len(rows)
+                for index, row in enumerate(rows, offset):
+                    if not isinstance(row, dict) or set(row) != {'key', 'path', 'value'}:
+                        raise ValueError('The required update member is malformed')
+                    key = row['key']
+                    if (kind == 'object' and (not isinstance(key, str) or key in seen)
+                            or kind == 'array' and (type(key) is not int or key != index)
+                            or row['path'] != self.pointer(path, key)):
+                        raise ValueError('The required update member identity changed')
+                    if kind == 'object':
+                        seen.add(key)
+                    if kind == 'array' or self.selected(path, key):
+                        value = self.expand(row['value'], row['path'], depth + 1)
+                        if kind == 'object':
+                            result[key] = value
+                        else:
+                            result.append(value)
+            if (end > total or page.get('nextOffset') != (end if end < total else None)
+                    or end == offset and end < total):
+                raise ValueError('The required update page is truncated or repeats')
+            if end == total:
+                if path in {'/updates/pendingRestart', '/updates/pendingReplacement'} and total and not result:
+                    raise ValueError('The pending owner has no recognized identity; it is not absent')
+                return result
+            offset = end
+        raise ValueError('The required update detail exceeded its page bound')
+
+    def expand(self, value, path, depth=0):
+        self.nodes += 1
+        if depth > 8 or self.nodes > 1024:
+            raise ValueError('The required update detail exceeded its nesting bound')
+        if isinstance(value, dict) and '$statePath' in value:
+            if (set(value) - {'$statePath', 'type', 'size', 'preview'} or value['$statePath'] != path
+                    or value.get('type') not in {'dict', 'list', 'str'}
+                    or type(value.get('size')) is not int or value['size'] < 0):
+                raise ValueError('The required update reference is malformed or foreign')
+            return self.read(path, reference=value, depth=depth)
+        if isinstance(value, dict):
+            if len(value) > 64 or '$resource' in value:
+                raise ValueError('The required update object is not a complete bounded value')
+            selected = {key: self.expand(item, self.pointer(path, key), depth + 1)
+                        for key, item in value.items() if self.selected(path, key)}
+            if path in {'/updates/pendingRestart', '/updates/pendingReplacement'} and value and not selected:
+                raise ValueError('The pending owner has no recognized identity; it is not absent')
+            return selected
+        if isinstance(value, list):
+            if len(value) > 64:
+                raise ValueError('The required update array exceeded its bound')
+            return [self.expand(item, self.pointer(path, index), depth + 1) for index, item in enumerate(value)]
+        return value
+
+    def updates(self):
+        value = self.read('/updates')
+        if not isinstance(value, dict) or not isinstance(value.get('phase'), str):
+            raise ValueError('The required update owner is missing or malformed')
+        for key, item in value.items():
+            expected = (str, type(None)) if key in {'phase', 'error', 'pendingRelease'} else (bool,) if key == 'appAvailable' else (
+                int,) if key == 'intentRevision' else (int, float, type(None)) if key in {'lastCheck', 'lastAttempt'} else (
+                list,) if key == 'blockers' else (dict, type(None))
+            if type(item) not in expected:
+                raise ValueError('A required update field has the wrong type')
+        return value
+
+
 class RetainedUpdate(InstalledJourney):
     """One retained44 action original; later verify is read-only after controller exit."""
     def __init__(self, value, resource, *, terminal=None, after_check=None):
@@ -2235,6 +2389,12 @@ class RetainedUpdate(InstalledJourney):
             raise ValueError('This retained case owns no such mutation')
         return retained_id(step)
 
+    def save(self):
+        import copy
+        if hasattr(self, 'update_observation'):
+            self.record['updateObservation'] = copy.deepcopy(self.update_observation)
+        super().save()
+
     def chat_id(self, role):
         return retained_id(role + '-chat')
 
@@ -2251,6 +2411,39 @@ class RetainedUpdate(InstalledJourney):
 
     def journey_http(self, method, path, payload=None, **kwargs):
         return self.api(method, path, payload, **kwargs)
+
+    def state(self):
+        # Keep the authenticated client view/settings, but read update decisions
+        # through their public detail boundary, not the chat's thin projection.
+        # Only an observed revision advance permits another passive read. No
+        # action, settings/view mutation or private Updates fallback is issued.
+        snapshot = self.api('GET', '/api/state')
+        advances = []
+        self.update_observation = {'source': '/api/state/detail', 'unsuccessfulReads': advances}
+        for attempt in range(3):
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get('updates'), dict):
+                raise ValueError('The authenticated snapshot has no Updates projection')
+            detail = RetainedUpdatesDetail(self.api, snapshot.get('revision'))
+            try:
+                updates = detail.updates()
+            except RuntimeError as error:
+                self.update_observation['failure'] = {'errorType': type(error).__name__, 'revision': detail.revision}
+                if str(error) != 'The app did not return a bounded successful response.' or attempt == 2:
+                    raise
+                current = self.api('GET', '/api/state')
+                if not isinstance(current, dict) or type(current.get('revision')) is not int or current['revision'] <= detail.revision:
+                    raise
+                # The status/body is intentionally unavailable to Host.http.
+                # An observed advance authorizes a new read, not a diagnosis
+                # that the unsuccessful response itself was a revision refusal.
+                advances.append({'errorType': type(error).__name__, 'oldRevision': detail.revision,
+                                 'newRevision': current['revision']})
+                snapshot = current
+                continue
+            self.update_observation = {'source': '/api/state/detail', 'revision': detail.revision,
+                'requests': detail.requests, 'paths': detail.paths, 'bytes': detail.bytes,
+                'unsuccessfulReads': advances}
+            return {**snapshot, 'updates': updates}
 
     def require_idle(self):
         from amplifier_web.update_blockers import configuration_work
