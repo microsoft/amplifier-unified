@@ -55,7 +55,7 @@ try{
  const renderedIds=()=>page.locator('[data-message-id]').evaluateAll(rows=>rows.map(row=>row.dataset.messageId));
  const messages=page.locator('[data-message-id]'),pane=page.locator('.a-messages');
  const earlierButton=()=>page.getByRole('button',{name:'Load earlier conversation',exact:true});
- const latest=()=>page.getByRole('button',{name:'Jump to latest messages',exact:true});
+ const latest=()=>page.getByRole('button',{name:'End & follow',exact:true});
  await expect(messages).toHaveCount(20);
  await expect(pane).toHaveAttribute('aria-busy','false');
  const initial=await view();
