@@ -326,6 +326,10 @@ try{
  await settings.getByRole('button',{name:'Manage starters →',exact:true}).click();
  await starters.getByRole('button',{name:/My team starter/}).click();
  await editor.getByRole('button',{name:'Delete this starter',exact:true}).click();await starters.getByRole('button',{name:'Delete starter',exact:true}).click();await expect(starters.getByText('My team starter',{exact:true})).toHaveCount(0);
+ // The row leaves with the host's state, before the editor has read the list
+ // again. Until then the editor is busy, and Settings asks about unsaved
+ // changes when it is closed.
+ await expect(starters.getByText('Updating starters…',{exact:true})).toHaveCount(0);
  assert.equal(await readFile(folder+'/AGENTS.md','utf8'),'Use the team conventions. Preserve source files.\n');
  await page.locator('button[aria-label="Close panel"]:visible, button[aria-label="Close Settings"]:visible').click();
  await action('view.update',{patch:{workSurface:'chat'}});
