@@ -740,6 +740,7 @@ def test_repair_terminal_is_exact_mode_exit_and_private_result(mode, code, resul
 
 
 @pytest.mark.parametrize('failed_write', [False, True])
+@pytest.mark.skipif(sys.platform != 'linux', reason='Installed maintenance uses the native Linux private-file and service owners')
 async def test_installed_maintenance_seed_reset_stale_and_durable_restart_use_actual_owners(tmp_path, monkeypatch, failed_write):
     import asyncio
     import time
@@ -883,6 +884,7 @@ def maintenance_admission(maintenance_request, monkeypatch):
     return f, value, resource, observed
 
 
+@pytest.mark.skipif(sys.platform != 'linux', reason='Native Linux account, absolute paths and /proc process identity')
 def test_maintenance_admission_uses_installed_payload_and_self_namespace(maintenance_admission):
     f, value, resource, _ = maintenance_admission
     assert f.maintenance_admitted(value, resource) is value
@@ -890,6 +892,7 @@ def test_maintenance_admission_uses_installed_payload_and_self_namespace(mainten
 
 @pytest.mark.parametrize('field,value', [('birth', '999'), ('namespace', 'net:[9]'),
     ('source', 'd'*40), ('version', '0.141.43'), ('manifest', 'd'*64), ('registration', False)])
+@pytest.mark.skipif(sys.platform != 'linux', reason='Native Linux account, absolute paths and /proc process identity')
 def test_maintenance_changed_guest_or_installed_binding_refuses(maintenance_admission, field, value):
     f, request, resource, observed = maintenance_admission
     observed[field] = value
@@ -897,6 +900,7 @@ def test_maintenance_changed_guest_or_installed_binding_refuses(maintenance_admi
         f.maintenance_admitted(request, resource)
 
 
+@pytest.mark.skipif(sys.platform != 'linux', reason='Native Linux account, absolute paths and /proc process identity')
 def test_maintenance_manager_cannot_change_during_payload_check(maintenance_admission, monkeypatch):
     f, value, resource, _ = maintenance_admission
     births = iter(['1234', '999'])
