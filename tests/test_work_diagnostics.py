@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -494,6 +495,10 @@ class Runtime:
 
 @pytest.mark.asyncio
 async def test_normal_json_export_cold_failure_while_nodes_http_200(tmp_path, monkeypatch):
+    # The lane names an evidence folder; a registered test environment provides
+    # /artifacts. Anywhere else the evidence stays in the test's own folder.
+    evidence = Path(os.environ.get('AMPLIFIER_TEST_ARTIFACTS') or ('/artifacts' if Path('/artifacts').is_dir() else tmp_path))
+    evidence.mkdir(parents=True, exist_ok=True)
     for key, name in [('AMPLIFIER_HOME', 'shared'), ('AMPLIFIER_WEB_HOME', 'app'),
                       ('AMPLIFIER_SESSION_STATE_HOME', 'state'), ('AMPLIFIER_TERMINAL_HOME', 'term')]:
         monkeypatch.setenv(key, str(tmp_path / name))
@@ -561,7 +566,7 @@ async def test_normal_json_export_cold_failure_while_nodes_http_200(tmp_path, mo
             await asyncio.sleep(0)
         windows.retry_at[sid] = 0
         await windows.request(sid)
-        Path('/artifacts/cold-binding.json').write_text(json.dumps({
+        (evidence / 'cold-binding.json').write_text(json.dumps({
             'diagnostic': windows.diagnostic(session),
             'ownerSame': service._session(sid, hydrate=False) is session,
             'record': windows.diagnostics.records.get(sid),
@@ -622,7 +627,7 @@ async def test_normal_json_export_cold_failure_while_nodes_http_200(tmp_path, mo
         assert export['exportAvailability'] == {'status': 'partial', 'unavailableFields': ['execution']}
         assert 'execution' not in export and 'execution' not in raw(session)
         check_shape(export['workDiagnostics'])
-        Path('/artifacts/diagnostic-seam.json').write_text(json.dumps({
+        (evidence / 'diagnostic-seam.json').write_text(json.dumps({
             'coldResourceFailure': value, 'readyRecovery': ready,
             'projectorFailureWithNodesHTTP200': retrying,
             'wrongClientToolStatus': 400, 'canonicalExecutionHydrated': False,
