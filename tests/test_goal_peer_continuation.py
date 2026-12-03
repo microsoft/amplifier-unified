@@ -8,7 +8,9 @@ fake generation events, queue admission, terminal sealing, or execute().
 """
 import asyncio
 import copy
+import hashlib
 import importlib.util
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -76,12 +78,55 @@ class OrderingHost(DirectNativeHost):
 
     async def settle(self):
         """Observe transport and service-owned work; never force admission."""
-        async with asyncio.timeout(5):
-            while True:
-                await self.flush()
-                if not self.app.tasks:
-                    return
-                await asyncio.gather(*list(self.app.tasks))
+        evidence = os.environ.get("GOAL_PEER_EVIDENCE")
+        snapshot = None
+
+        def observe_deadline():
+            nonlocal snapshot
+            try:
+                rows = []
+                for task in islice(self.app.tasks, 32):
+                    frames, current = [], task.get_coro()
+                    for _ in range(16):
+                        if current is None:
+                            break
+                        frame = getattr(current, "cr_frame", None) or getattr(current, "gi_frame", None)
+                        if frame is not None:
+                            frames.append({"file": frame.f_code.co_filename,
+                                           "function": frame.f_code.co_name, "line": frame.f_lineno})
+                        current = getattr(current, "cr_await", None) or getattr(current, "gi_yieldfrom", None)
+                    rows.append({"taskId": id(task), "done": task.done(),
+                                 "cancelled": task.cancelled(), "stack": frames})
+                snapshot = {"tasks": rows, "totalTasks": len(self.app.tasks),
+                            "truncated": len(self.app.tasks) > len(rows)}
+            except Exception as exc:
+                snapshot = {"snapshotErrorType": type(exc).__name__}
+
+        # Observe before timeout cancellation removes the suspended task frames.
+        observer = asyncio.get_running_loop().call_later(5, observe_deadline) if evidence else None
+        try:
+            async with asyncio.timeout(5):
+                while True:
+                    await self.flush()
+                    if not self.app.tasks:
+                        return
+                    await asyncio.gather(*list(self.app.tasks))
+        except BaseException as exc:
+            if snapshot is not None:
+                try:
+                    folder = Path(evidence)
+                    folder.mkdir(parents=True, exist_ok=True)
+                    identity = hashlib.sha256(os.fsencode(self.app.data_dir)).hexdigest()[:16]
+                    with (folder / f"settlement-{identity}.json").open("x") as stream:
+                        json.dump({"boundary": "service-task-settlement", "limitSeconds": 5,
+                                   "errorType": type(exc).__name__, **snapshot}, stream, indent=2)
+                        stream.write("\n")
+                except Exception:
+                    pass  # Diagnostics must never replace the original failure.
+            raise
+        finally:
+            if observer:
+                observer.cancel()
 
 
 def unavailable_request_boundary(worker):
