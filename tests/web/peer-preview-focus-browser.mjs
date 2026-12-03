@@ -41,7 +41,19 @@ async function exercise(width,dismiss){
   const paneNode=await pane.elementHandle(),composerNode=await composer.elementHandle();
   const state=()=>page.evaluate(()=>{const s=window.amplifier.getState();return {id:s.selectedSessionId,draft:s.view.draft,attachments:s.sessions.find(x=>x.id===s.selectedSessionId)?.draftAttachments||s.draftAttachments||[],document:window.peerFocusDocument}});
   const before=await state();assert.equal(before.attachments.length,1);
-  await source.scrollIntoViewIfNeeded();const top=await pane.evaluate(n=>n.scrollTop);
+  await source.scrollIntoViewIfNeeded();
+  // The reading owner keeps a reader who is at the end of the chat at the end,
+  // whatever the transcript does meanwhile; it does not keep a scroll offset.
+  // Establish which reader this width is before the preview opens.
+  const endControl=page.getByRole('button',{name:'End & follow',exact:true});
+  const reading=()=>pane.evaluate((n,id)=>{
+   const view=n.getBoundingClientRect(),message=n.querySelector(`[data-message-id="${id}"]`).getBoundingClientRect();
+   return {top:n.scrollTop,toEnd:n.scrollHeight-n.clientHeight-n.scrollTop,content:n.scrollHeight,
+    messageInView:message.bottom>view.top&&message.top<view.bottom};
+  },facts.originals[0]);
+  const start=await reading();
+  assert.ok(start.toEnd<2,`Width ${width} starts at the end of the chat `+JSON.stringify(start));
+  await expect(endControl).toHaveCount(0);assert.equal(start.messageInView,true);
   await source.click();const panel=page.getByRole('dialog',{name:'Read-only source chat preview',exact:true});
   await expect(panel).toBeVisible();await expect(panel.getByRole('button',{name:'Open chat',exact:true})).toBeEnabled();
   assert.equal(await composerNode.evaluate(n=>n.isConnected&&!!n.closest('[inert]')),true);
@@ -61,10 +73,23 @@ async function exercise(width,dismiss){
   assert.equal(focus.tag,'BUTTON','PEER_FOCUS_RETURN_FAILED: dismissal must not leave BODY');
   await expect(disclosure).toBeFocused();assert.equal(focus.messageId,facts.originals[0]);assert.equal(focus.inert,false);
   assert.deepEqual(await state(),before);assert.equal(await pane.evaluate((n,old)=>n===old,paneNode),true);assert.equal(await composer.evaluate((n,old)=>n===old,composerNode),true);
-  assert.ok(Math.abs(await pane.evaluate(n=>n.scrollTop)-top)<2);
+  // While the preview covered the chat, this scenario's revocation changed the
+  // transcript's height. The reader was at the end and is at the end again; the
+  // message the preview came from is still in view.
+  await expect.poll(async()=>(await reading()).toEnd<2,{message:'A reader at the end of the chat is at its end again after dismissal'}).toBe(true);
+  const settled=await reading();row.reading={start,settled};
+  await expect(endControl).toHaveCount(0);
+  assert.equal(settled.messageInView,true,'The message the preview came from is still in view');
   // Refocus without placing the caret: the rich editor's prior selection must
   // remain, rather than being reconstructed or moved by dismissal.
   await composer.evaluate(n=>n.focus({preventScroll:true}));row.caretAfter=await selection();assert.deepEqual(row.caretAfter,caret);
+  // Control for the end invariant: the scroll offset from before the
+  // revocation, wrongly kept, is not the end of the changed transcript.
+  assert.ok(settled.content-start.content>=2,'The revocation changed the transcript height; the control needs that '+JSON.stringify({start,settled}));
+  await pane.evaluate((n,top)=>{n.scrollTop=top},start.top);
+  const stale=await reading();
+  assert.ok(!(stale.toEnd<2),'Control: the earlier scroll offset is not the end after the transcript changed '+JSON.stringify(stale));
+  row.staleOffsetIsNotTheEnd=true;
   if(width===390){
    // Successful engagement is not explicit dismissal: it must keep its chosen
    // destination, not focus a fallback in the prior receiving thread.
