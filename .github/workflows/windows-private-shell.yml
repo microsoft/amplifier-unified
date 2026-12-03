@@ -8,8 +8,12 @@ on:
         description: Compile only the shared online Inno shell (no installation)
         type: boolean
         default: false
+      native_path_probe:
+        description: Observe retained native source paths only (no compilation or installation)
+        type: boolean
+        default: false
       native_inputs:
-        description: Optional exact target/bootstrap/client artifact selection JSON for combined native packaging
+        description: Exact artifact selection JSON (target/bootstrap/client for packaging; target/client/desktop for path probe)
         type: string
         default: ''
   pull_request:
@@ -44,7 +48,7 @@ permissions:
   contents: read
 jobs:
   online-bootstrap:
-    if: github.event_name == 'pull_request' || inputs.online_bootstrap || inputs.native_inputs != ''
+    if: github.event_name == 'pull_request' || inputs.online_bootstrap || inputs.native_path_probe || inputs.native_inputs != ''
     runs-on: windows-latest
     timeout-minutes: 5
     permissions:
@@ -61,13 +65,20 @@ jobs:
         with:
           python-version: '3.13'
           architecture: x64
-      - name: Compile Inno sources or the selected combined native installer without running Setup
+      - name: Compile Inno sources or observe the selected native source paths without running Setup
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.event_name == 'workflow_dispatch' && inputs.native_inputs != '' && secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
           INNO_NATIVE_INPUTS: ${{ inputs.native_inputs }}
+          INNO_NATIVE_PATH_PROBE: ${{ inputs.native_path_probe }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:INNO_NATIVE_PATH_PROBE -eq 'true') {
+            if (-not $env:INNO_NATIVE_INPUTS) { throw 'Choose the exact retained native client for the source-path probe.' }
+            python -I -S -B tests/fixtures/consumer_inno_compile.py --native-path-probe --native-inputs "$env:INNO_NATIVE_INPUTS" --receipt "$env:RUNNER_TEMP/native-source-path-probe.json"
+            if ($LASTEXITCODE -ne 0) { throw 'The source-path probe did not qualify its deliberate reproduction; inspect the finite receipt.' }
+            exit 0
+          }
           $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
           if (-not (Test-Path -LiteralPath $compiler)) { throw 'The hosted runner has no Inno Setup compiler.' }
           $native = @()
@@ -75,7 +86,7 @@ jobs:
           python -I -S -B tests/fixtures/consumer_inno_compile.py --compiler "$compiler" --receipt "$env:RUNNER_TEMP/online-bootstrap.json" --output "$env:RUNNER_TEMP/online-bootstrap" @native
           if ($LASTEXITCODE -ne 0) { throw 'Online Setup source did not compile; inspect the original compiler output.' }
       - name: Retain the original installer, shared bootstrap and compilation result
-        if: always()
+        if: always() && !inputs.native_path_probe
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: online-bootstrap
@@ -84,10 +95,18 @@ jobs:
             ${{ runner.temp }}/online-bootstrap/
           if-no-files-found: warn
           retention-days: 7
+      - name: Retain only the finite source-path diagnostic
+        if: always() && inputs.native_path_probe
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-source-path-probe
+          path: ${{ runner.temp }}/native-source-path-probe.json
+          if-no-files-found: warn
+          retention-days: 7
   # Consumer setup's one folder, removal and plain stop messages, compiled from
   # the actual sources. No setup window, download or installation.
   windows-setup-folder:
-    if: ${{ !inputs.online_bootstrap && inputs.native_inputs == '' }}
+    if: ${{ !inputs.online_bootstrap && !inputs.native_path_probe && inputs.native_inputs == '' }}
     runs-on: windows-latest
     timeout-minutes: 10
     env:
@@ -117,7 +136,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
   windows-private-shell:
-    if: ${{ !inputs.online_bootstrap && inputs.native_inputs == '' }}
+    if: ${{ !inputs.online_bootstrap && !inputs.native_path_probe && inputs.native_inputs == '' }}
     runs-on: windows-latest
     timeout-minutes: 15
     env:
