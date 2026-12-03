@@ -124,8 +124,10 @@ async function visibleCardControls(stage,card){
   // A control is in reach where the part of it that is shown answers a
   // pointer. The editor shows its content up to its padding edge, so that
   // box, cut by the form and the window, is where a control can be seen.
-  const seenTop=Math.max(editorBox.top+px(style.borderTopWidth),formBox.top,0),seenBottom=Math.min(editorBox.bottom-px(style.borderBottomWidth),formBox.bottom,innerHeight);
-  const part=rect&&{top:Math.max(rect.top,seenTop),bottom:Math.min(rect.bottom,seenBottom),left:Math.max(rect.left,editorBox.left),right:Math.min(rect.right,editorBox.right)};
+  const paddingTop=editorBox.top+editor.clientTop,paddingLeft=editorBox.left+editor.clientLeft;
+  const seenTop=Math.max(paddingTop,formBox.top,0),seenBottom=Math.min(paddingTop+editor.clientHeight,formBox.bottom,innerHeight);
+  const seenLeft=Math.max(paddingLeft,formBox.left,0),seenRight=Math.min(paddingLeft+editor.clientWidth,formBox.right,innerWidth);
+  const part=rect&&{top:Math.max(rect.top,seenTop),bottom:Math.min(rect.bottom,seenBottom),left:Math.max(rect.left,seenLeft),right:Math.min(rect.right,seenRight)};
   return {offset:rect?rect.top-top:0,scroll:{top:editor.scrollTop,rest:editor.scrollHeight-editor.clientHeight-editor.scrollTop},
    visibleExcerpt:body.bottom>top&&body.top<bottom,readable,shown:bottom-top,head:card.querySelector('.a-composer-quote-head').getBoundingClientRect().height,
    control:node&&{label:node.getAttribute('aria-label')||node.textContent,width:rect.width,height:rect.height,disabled:node.disabled,
