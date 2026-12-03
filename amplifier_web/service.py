@@ -5757,7 +5757,9 @@ class AppService:
                         # Controls and accepted schedules can precede the first
                         # conversation generation. Confirm their current process,
                         # not an unbound next input or an old process's late exit.
-                        self.operations.interrupted(session["id"])
+                        self.operations.interrupted(session["id"],
+                            runtime_owner_id=payload.get('runtimeOwnerId'),
+                            owned_operations_released=payload.get('ownedOperationsReleased') is True)
                         self.schedules.runtime_ended(session)
                     interrupt_owned_workers(session, payload.get('runtimeOwnerId'))
             elif kind == 'runtime.ownership':
@@ -6510,7 +6512,9 @@ class AppService:
             from .integration_validation import admit
             return await admit(self, session_id, args.get('id'), args.get('command'))
         if operation == "operations.observe":
-            return await self.operations.observe(session_id, args["runtimeSessionId"], args["event"])
+            from .collaboration import BINDING
+            return await self.operations.observe(session_id, args["runtimeSessionId"], args["event"],
+                runtime_owner_id=(BINDING.get() or {}).get('_runtimeOwnerId'))
         if operation == "computer.visual.read":
             visual_origin()
             if input_origin is not None:

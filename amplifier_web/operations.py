@@ -86,17 +86,61 @@ class Operations:
         self.changed = asyncio.Event()
         self.closed = False
         self.pending = {}
-        # Only observations owned by this running host. Startup recovery above
-        # retains old unknown evidence without pretending it is live execution.
+        # Unknown outcomes can still own detached work after a host crash. Read
+        # unresolved metadata once, never output/events or history on publication.
         self._activity = {}
         self._activity_unknown = set()
+        self._restore_activity()
         self.adapters = {}
 
     def active_session_ids(self):
         """Current event projection; no journal/history reads on publication."""
-        return ({row['sessionId'] for row in self._activity.values() if row['state'] not in SETTLED}
+        return ({row['sessionId'] for row in self._activity.values() if not self._released(row)}
                 | {row['sessionId'] for row in self.pending.values() if row['current']}
-                | self._activity_unknown)
+                | {key[0] for key in self._activity_unknown})
+
+    @staticmethod
+    def _released(value):
+        return value['state'] in SETTLED or (
+            isinstance(value.get('hostRuntimeOwnerId'), str)
+            and bool(value['hostRuntimeOwnerId'])
+            and value.get('hostLifecycleRelease') == {
+                'runtimeOwnerId': value['hostRuntimeOwnerId'], 'kind': 'windows-job-settled'})
+
+    @staticmethod
+    def _activity_row(value):
+        return {name: value.get(name) for name in (
+            'sessionId', 'revision', 'state', 'hostRuntimeOwnerId', 'hostLifecycleRelease')}
+
+    def _restore_activity(self, session_id=None):
+        """Bounded metadata pages at startup or authenticated owner settlement."""
+        with self.journal.lock:
+            if session_id is not None:
+                self._activity = {key: row for key, row in self._activity.items() if key[0] != session_id}
+            rows = self.journal.db.execute(
+                "SELECT id, session_id, json_extract(value,'$.revision'), json_extract(value,'$.state'), "
+                "json_extract(value,'$.hostRuntimeOwnerId'), json_extract(value,'$.hostLifecycleRelease') "
+                "FROM operations WHERE json_extract(value,'$.state') NOT IN ('completed','failed','cancelled')"
+                + (' AND session_id=?' if session_id is not None else ''),
+                (session_id,) if session_id is not None else ())
+            while page := rows.fetchmany(128):
+                for identity, sid, revision, state, owner, release in page:
+                    value = {'sessionId': sid, 'revision': revision, 'state': state,
+                             'hostRuntimeOwnerId': owner,
+                             'hostLifecycleRelease': json.loads(release) if release else None}
+                    if not self._released(value):
+                        self._activity[(sid, identity)] = value
+            if session_id is not None:
+                # Earlier callbacks may still hold an old running revision.
+                # Keep the actual terminal revision until those callbacks end.
+                for observation in self.pending.values():
+                    if observation['current'] and observation['sessionId'] == session_id:
+                        found = self.journal.db.execute(
+                            "SELECT value FROM operations WHERE session_id=? AND id=?",
+                            (session_id, observation['id'])).fetchone()
+                        if found:
+                            value = json.loads(found[0])
+                            self._activity[(session_id, value['id'])] = self._activity_row(value)
 
     def _wake_update(self):
         manager = getattr(self.service, 'update_manager', None)
@@ -108,7 +152,7 @@ class Operations:
         self.changed = asyncio.Event()
         previous.set()
 
-    async def observe(self, session_id, runtime_session_id, event):
+    async def observe(self, session_id, runtime_session_id, event, *, runtime_owner_id=None):
         # session_id comes from the authenticated worker bridge, never the tool.
         self.service._session(session_id, hydrate=False)
         if (event.get("source"), event.get("kind")) not in {
@@ -138,14 +182,36 @@ class Operations:
             settings = policy(self.service)
             if settings["enabled"] and settings.get("operationOutputKeepDays") is not None:
                 retention["output_keep_days"] = settings["operationOutputKeepDays"]
-        observation = {'sessionId': session_id, 'id': event.get('operationId'), 'current': True}
+        identity = event.get('operationId')
+        observation = {'sessionId': session_id, 'id': identity if isinstance(identity, str) else None,
+                       'runtimeOwnerId': runtime_owner_id, 'current': True, 'ended': False}
         def ingest():
-            # An ended runtime may invalidate a queued observer before its
-            # thread starts. Never write that late start after owner recovery.
+            # Only proved containment release invalidates a queued observer.
+            # Root exit alone must retain an unknown receipt even if its first
+            # observer was still waiting for the journal lock.
             with self.journal.lock:
                 if not observation['current']:
                     raise ValueError('The operation runtime ended before observation')
-                return self.journal.ingest(session_id, runtime_session_id, event, **retention)
+                prior = self.journal.db.execute(
+                    "SELECT json_extract(value,'$.hostRuntimeOwnerId') FROM operations WHERE id=?",
+                    (event.get('operationId'),)).fetchone()
+                if prior and prior[0] and prior[0] != runtime_owner_id:
+                    raise ValueError('Operation observation runtime owner changed')
+                value, changed = self.journal.ingest(session_id, runtime_session_id, event, **retention)
+                bind = not prior and runtime_owner_id
+                ended = observation['ended'] and value['state'] in ACTIVE
+                if bind or ended:
+                    with self.journal.db:
+                        # Host bridge identity, never event/metadata supplied by
+                        # the tool. Older unbound evidence stays unbound.
+                        if bind:
+                            value['hostRuntimeOwnerId'] = runtime_owner_id
+                        if ended:
+                            value.update(state='outcome_unknown', revision=value['revision'] + 1,
+                                         interruptionReason='The owning runtime ended; work was not replayed.',
+                                         updatedAt=time.time(), outputComplete=False, controlAvailable=False)
+                        self.journal._save(value)
+                return value, changed
         task = asyncio.create_task(asyncio.to_thread(ingest))
         self.pending[task] = observation
         if event.get('phase') != 'output':
@@ -156,20 +222,23 @@ class Operations:
             # A timed-out producer may have stopped awaiting this shielded write.
             # Retrieve its exception without logging command output or secrets.
             failed = done.cancelled() or done.exception() is not None
+            key = (session_id, observation['id'])
             if observation['current']:
                 if failed:
                     # Missing observation is not completion. The original
                     # runtime-end owner, not this projection, releases it.
-                    self._activity_unknown.add(session_id)
+                    self._activity_unknown.add((*key, runtime_owner_id))
                 else:
                     value, _ = done.result()
                     key = (session_id, value['id'])
                     previous = self._activity.get(key)
                     if previous is None or previous['revision'] < value['revision']:
-                        self._activity[key] = {name: value[name] for name in ('sessionId', 'revision', 'state')}
+                        self._activity[key] = self._activity_row(value)
+                    if self._released(self._activity[key]):
+                        self._activity_unknown.discard((*key, runtime_owner_id))
                     # Keep a terminal revision only while an earlier observer
                     # can still return. A late callback cannot revive old work.
-                    if (self._activity[key]['state'] in SETTLED and not any(
+                    if (self._released(self._activity[key]) and not any(
                             row['current'] and (row['sessionId'], row['id']) == key
                             for row in self.pending.values())):
                         self._activity.pop(key)
@@ -557,16 +626,40 @@ class Operations:
             )
         return {**self.status(session_id, identity), "request": response}
 
-    def interrupted(self, session_id):
-        for observation in self.pending.values():
-            if observation['sessionId'] == session_id:
-                observation['current'] = False
-        self.journal.recover(
-            session_id,
-            "The owning runtime ended; outcome was not observed and work was not replayed.",
-        )
-        self._activity = {key: row for key, row in self._activity.items() if key[0] != session_id}
-        self._activity_unknown.discard(session_id)
+    def interrupted(self, session_id, *, runtime_owner_id=None, owned_operations_released=False):
+        released = bool(runtime_owner_id) and owned_operations_released is True
+        with self.journal.lock:
+            for observation in self.pending.values():
+                if (observation['sessionId'] == session_id and
+                        (runtime_owner_id is None or observation['runtimeOwnerId'] == runtime_owner_id)):
+                    observation['ended'] = True
+                    if released:
+                        observation['current'] = False
+            self.journal.recover(
+                session_id,
+                "The owning runtime ended; outcome was not observed and work was not replayed.",
+            )
+            if released:
+                # This fact releases maintenance, not the operation's unknown
+                # outcome. Never invent a final event or release another run.
+                with self.journal.db:
+                    after = ''
+                    while page := self.journal.db.execute(
+                            "SELECT id,value FROM operations WHERE session_id=? AND id>? "
+                            "AND json_extract(value,'$.hostRuntimeOwnerId')=? "
+                            "AND json_extract(value,'$.state') NOT IN ('completed','failed','cancelled') "
+                            "ORDER BY id LIMIT 128", (session_id, after, runtime_owner_id)).fetchall():
+                        for identity, encoded in page:
+                            value = json.loads(encoded)
+                            if not self._released(value):
+                                value['hostLifecycleRelease'] = {
+                                    'runtimeOwnerId': runtime_owner_id, 'kind': 'windows-job-settled'}
+                                value['revision'] += 1
+                                self.journal._save(value)
+                            after = identity
+                self._activity_unknown = {key for key in self._activity_unknown
+                                          if key[0] != session_id or key[2] != runtime_owner_id}
+            self._restore_activity(session_id)
         self._wake_update()
         self.notify()
 
