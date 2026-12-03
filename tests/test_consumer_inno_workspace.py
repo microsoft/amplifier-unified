@@ -277,6 +277,109 @@ def test_retained_timeout_condition_is_projected_before_cleanup_and_stays_failed
     assert "PRIVATE" not in n.receipt.read_text()
 
 
+def focus_observation(completion="timeout"):
+    return {"phase": "before-warm-native-activation", "activateReturned": False, "completion": completion,
+            **{name: {"targetActive": False, "targetVisible": True, "targetMinimized": False,
+                      "foregroundRelation": "other-process"} for name in ("before", "immediate", "final")}}
+
+
+@pytest.mark.parametrize("completion", ["active", "timeout", "exception"])
+@pytest.mark.parametrize("relation", ["none", "target", "other-owned-workspace", "other-owned-window", "other-process", "unknown"])
+def test_focus_projection_keeps_only_typed_observations_bound_to_verified_source(tmp_path, completion, relation):
+    value = focus_observation(completion)
+    value["activateReturned"] = True
+    value["final"].update(targetActive=True, foregroundRelation=relation)
+    path = tmp_path / "workspace.json"
+    path.write_text(json.dumps({"passed": False, "focusPrecondition": value, "message": "PRIVATE"}))
+    assert case.native_result(path, ("passed",), source="a" * 40) == {
+        "passed": False, "resultStatus": "read", "focusPrecondition": {"status": "read", "source": "a" * 40, **value}}
+
+
+@pytest.mark.parametrize("returned", [None, False, True])
+@pytest.mark.parametrize("missing", [(), ("before",), ("immediate",), ("final",), ("before", "immediate", "final")])
+def test_focus_projection_keeps_exception_nulls_without_inventing_an_observation(tmp_path, returned, missing):
+    value = focus_observation("exception")
+    value["activateReturned"] = returned
+    for name in missing: value[name] = None
+    path = tmp_path / "workspace.json"
+    path.write_text(json.dumps({"passed": False, "focusPrecondition": value}))
+    report = case.native_result(path, ("passed",), source="b" * 40)
+    assert report["focusPrecondition"] == {"status": "read", "source": "b" * 40, **value}
+    assert report["passed"] is False
+
+
+@pytest.mark.parametrize("name", ["activateReturned", "before", "immediate", "final"])
+def test_focus_projection_requires_all_observations_after_active_completion(tmp_path, name):
+    value = focus_observation("active")
+    value[name] = None
+    path = tmp_path / "workspace.json"
+    path.write_text(json.dumps({"passed": False, "focusPrecondition": value}))
+    assert case.native_result(path, ("passed",), source="a" * 40)["focusPrecondition"] == {"status": "invalid"}
+
+
+@pytest.mark.parametrize("field,replacement", [
+    ((), None), ((), []), (("phase",), "PRIVATE"), (("phase",), ...), (("completion",), "PRIVATE"),
+    (("completion",), {}), (("extra",), "PRIVATE"), (("activateReturned",), None), (("activateReturned",), 1),
+    (("activateReturned",), "true"), (("before",), None), (("immediate",), None), (("final",), None),
+    (("before",), []), (("before",), ...), (("final", "extra"), "PRIVATE"),
+    (("final", "foregroundRelation"), "PRIVATE"), (("final", "foregroundRelation"), []),
+    (("final", "foregroundRelation"), ...),
+])
+def test_focus_projection_refuses_malformed_shape_and_unknown_fields_without_raw_text(tmp_path, field, replacement):
+    value = focus_observation()
+    if not field: value = replacement
+    else:
+        parent = value[field[0]] if len(field) == 2 else value
+        if replacement is ...: del parent[field[-1]]
+        else: parent[field[-1]] = replacement
+    path = tmp_path / "workspace.json"
+    path.write_text(json.dumps({"passed": False, "focusPrecondition": value}))
+    assert case.native_result(path, ("passed",), source="a" * 40) == {
+        "passed": False, "resultStatus": "read", "focusPrecondition": {"status": "invalid"}}
+
+
+@pytest.mark.parametrize("field", ["targetActive", "targetVisible", "targetMinimized"])
+@pytest.mark.parametrize("replacement", [None, 0, 1, "true", []])
+def test_focus_projection_never_turns_unknown_snapshot_values_into_booleans(tmp_path, field, replacement):
+    value = focus_observation()
+    value["before"][field] = replacement
+    path = tmp_path / "workspace.json"
+    path.write_text(json.dumps({"passed": False, "focusPrecondition": value}))
+    assert case.native_result(path, ("passed",), source="a" * 40)["focusPrecondition"] == {"status": "invalid"}
+
+
+@pytest.mark.parametrize("source", [None, True, 123, "main", "PRIVATE", "A" * 40, "a" * 39])
+def test_focus_projection_requires_supplied_exact_source_identity(tmp_path, source):
+    path = tmp_path / "workspace.json"
+    path.write_text(json.dumps({"passed": False, "focusPrecondition": focus_observation()}))
+    assert case.native_result(path, ("passed",), source=source)["focusPrecondition"] == {"status": "invalid"}
+
+
+def test_focus_projection_is_optional_and_only_from_the_workspace_result(tmp_path, monkeypatch):
+    monkeypatch.setattr(case, "workspace_focus", lambda *a: pytest.fail("No workspace observation exists"))
+    workspace = tmp_path / "workspace.json"
+    workspace.write_text(json.dumps({"passed": True}))
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps({"passed": True, "focusPrecondition": focus_observation()}))
+    for path in (workspace, other):
+        assert case.native_result(path, ("passed",), source="a" * 40) == {"passed": True, "resultStatus": "read"}
+
+
+def test_retained_focus_observation_stays_failed_and_uses_the_verified_original_source(retained, monkeypatch):
+    n = retained
+    value = focus_observation()
+    n.workspace.update(passed=False, failureType="InvalidOperationException", focusPrecondition=value)
+    def run(command, **options):
+        result = n.run(command, **options)
+        return SimpleNamespace(returncode=1) if command[1] == "--workspace-self-test" else result
+    monkeypatch.setattr(case.subprocess, "run", run)
+    report = case.run_retained_native(n.validator, n.receipt)
+    assert report["ok"] is False and report["workspace"]["passed"] is False
+    assert report["workspace"]["failureType"] == "InvalidOperationException"
+    assert report["workspace"]["focusPrecondition"] == {"status": "read", "source": ORIGINAL["source"], **value}
+    assert len(n.calls) == 2 and all(report["cleanup"].values())
+
+
 @pytest.mark.parametrize("content,status", [(None, "missing"), (b"private malformed output", "invalid"),
                                           (b"[]", "invalid"), (b"x" * 65537, "too-large")])
 def test_exit_zero_without_valid_workspace_proof_is_not_a_pass(retained, monkeypatch, content, status):

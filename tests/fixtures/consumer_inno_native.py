@@ -498,6 +498,31 @@ def workspace_timeout(path, source):
     return {"status": "unrecognized"}
 
 
+def workspace_focus(value, source):
+    """Project only the native check's typed first-activation observation."""
+    invalid = {"status": "invalid"}
+    if (not isinstance(source, str) or not re.fullmatch(r"[0-9a-f]{40}", source)
+            or not isinstance(value, dict)
+            or set(value) != {"phase", "activateReturned", "completion", "before", "immediate", "final"}
+            or value["phase"] != "before-warm-native-activation"
+            or value["completion"] not in ("active", "timeout", "exception")):
+        return invalid
+    if type(value["activateReturned"]) is not bool and not (
+            value["activateReturned"] is None and value["completion"] == "exception"):
+        return invalid
+    for name in ("before", "immediate", "final"):
+        snapshot = value[name]
+        if snapshot is None and value["completion"] == "exception":
+            continue
+        if (not isinstance(snapshot, dict)
+                or set(snapshot) != {"targetActive", "targetVisible", "targetMinimized", "foregroundRelation"}
+                or any(type(snapshot[key]) is not bool for key in ("targetActive", "targetVisible", "targetMinimized"))
+                or snapshot["foregroundRelation"] not in (
+                    "none", "target", "other-owned-workspace", "other-owned-window", "other-process", "unknown")):
+            return invalid
+    return {"status": "read", "source": source, **value}
+
+
 def native_result(path, required, *, source=None):
     """Project a bounded result even on failure; never publish native text logs."""
     try:
@@ -517,6 +542,8 @@ def native_result(path, required, *, source=None):
         return {"resultStatus": "invalid"}
     report = {key: value.get(key) if type(value.get(key)) is bool else None for key in required}
     report["resultStatus"] = "read"
+    if path.name == "workspace.json" and "focusPrecondition" in value:
+        report["focusPrecondition"] = workspace_focus(value["focusPrecondition"], source)
     if value.get("failureType") is not None:
         # WorkspaceChecks writes only the exception class. Unknown classes and
         # malformed values must not become an arbitrary diagnostic channel.
