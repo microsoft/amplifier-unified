@@ -291,6 +291,9 @@ def test_fast_uses_one_required_runner_and_only_cancels_superseded_prs():
 
 def test_fast_scope_preserves_the_full_python_checks_and_release_smoke():
     full = checks.python_commands('full')
+    assert len(full) == 1  # Shared imports and pytest startup happen once.
+    assert full[0][0][:6] == ['uv', 'run', '--no-sync', 'pytest', '-q', '--durations=15']
+    assert full[0][1] == checks.ROOT
     files = [arg for command, _ in full for arg in command if arg.startswith('tests/')]
     assert files == [
         'tests/test_release_automation.py', 'tests/test_consumer_release_assets.py',
