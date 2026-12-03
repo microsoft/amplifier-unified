@@ -54,13 +54,24 @@ def publish_catalogs(management, entries):
     return changed
 
 
+def _catalog_observation(service, session):
+    # Keep the authoritative row alive across awaits. A bundle switch replaces
+    # it without changing saved-settings or next-message revisions.
+    control = service.state.setdefault('runtimeControl', {}).setdefault(session['id'], {})
+    return control, (service.state.get('configurationRevision', 0),
+                     session.get('nextMessageRevision', 0), session.get('interruptionRevision', 0))
+
+
+def _same_catalog_observation(left, right):
+    return left[0] is right[0] and left[1] == right[1]
+
+
 async def browse(management, session, *, refresh=False, instance=None, include_history=True):
     from .draft_defaults import resolve_defaults
     service = management.service
     sid = session['id']
-    revision = service.state.get('configurationRevision', 0)
-    desired_revision = session.get('nextMessageRevision', 0)
-    interruption_revision = session.get('interruptionRevision', 0)
+    observed = _catalog_observation(service, session)
+    control, (revision, desired_revision, _) = observed
     pending_bundle = copy.deepcopy(session.get('pendingBundleSelection'))
     # One configured roster and one host-owned single flight, regardless of
     # which conversation or Settings surface requested it. No runtime startup.
@@ -74,7 +85,7 @@ async def browse(management, session, *, refresh=False, instance=None, include_h
         # evidence; genuine input resolves the actual bundle selection.
         result.update(defaultError='The bundle default will be resolved when you send. You can choose an explicit connection and model now.')
     entries = result.pop('catalogs', {})
-    management.catalog_rosters[(session['workspace'], session.get('location', {}).get('kind') == 'managed')] = {
+    roster = {
         row['sharedCatalogKey'] for row in result.get('providers', []) if row.get('sharedCatalogKey')}
     from .provider_catalog import conversation_bindings
     result['connectionScope'] = 'global' if session.get('location',{}).get('kind')=='managed' else 'workspace'
@@ -86,16 +97,14 @@ async def browse(management, session, *, refresh=False, instance=None, include_h
     if include_history and '_lastPromptUsage' not in session:
         archived = await asyncio.to_thread(prior_request, service.data_dir, session)
     async with service.lock:
-        if (revision != service.state.get('configurationRevision', 0)
-                or desired_revision != service._session(sid, hydrate=False).get('nextMessageRevision', 0)
-                or interruption_revision != service._session(sid, hydrate=False).get('interruptionRevision', 0)):
-            return
         current = service._session(sid, hydrate=False)
+        if not _same_catalog_observation(observed, _catalog_observation(service, current)):
+            return
         selection = current.get('selection') if 'selection' in current else result.get('selection')
         result.update(effective=current.get('pendingModelSelection') or selection or reported_selection(service, current) or result.get('effective', {}),
                       pinned=bool(selection), phase='ready', configurationRevision=revision,
                       nextMessageRevision=desired_revision)
-        control = service.state.setdefault('runtimeControl', {}).setdefault(sid, {})
+        management.catalog_rosters[(current['workspace'], current.get('location', {}).get('kind') == 'managed')] = roster
         if archived and '_lastPromptUsage' not in current:
             from .next_message_impact import context_summary
             current['_lastPromptUsage'] = observation(archived)
@@ -148,7 +157,7 @@ async def select(management, session, requested):
 
 
 async def request_browse(management, session, *, refresh=False, instance=None):
-    """Coalesce passive observations of the latest saved settings/Stop revision."""
+    """Coalesce passive observations of the latest control owner and revisions."""
     pending=getattr(management,'conversation_catalog_requests',None)
     if pending is None:
         pending=management.conversation_catalog_requests={}
@@ -156,34 +165,43 @@ async def request_browse(management, session, *, refresh=False, instance=None):
     if requested is None:
         requested=management.conversation_catalog_demand={}
     sid=session['id'];service=management.service
-    def revision():
-        current=service._session(sid, hydrate=False)
-        return (service.state.get('configurationRevision',0),current.get('nextMessageRevision',0),
-                current.get('interruptionRevision',0))
-    requested[sid]=revision()
+    def observation():
+        return _catalog_observation(service, service._session(sid, hydrate=False))
+    requested[sid]=observation()
     if sid in pending:
         return
     async def run():
         try:
             while True:
-                observed=requested[sid]
+                current=observation()
+                if requested[sid][1]!=current[1]:
+                    break  # Changed settings/Stop need a new passive demand.
+                observed=requested[sid]=current
                 try:
                     await browse(management,service._session(sid, hydrate=False))
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    # A failed obsolete read cannot poison newer saved intent.
+                    # A failed obsolete read cannot poison a replacement row,
+                    # even when its contents and all three revisions are equal.
                     async with service.lock:
-                        if observed==requested[sid]==revision():
-                            control=service.state.setdefault('runtimeControl',{}).setdefault(sid,{})
+                        if (_same_catalog_observation(observed, requested[sid])
+                                and _same_catalog_observation(observed, observation())):
+                            control,(revision,desired_revision,_)=observed
                             previous=control.get('configuration.catalog',{})
-                            retained=previous if (previous.get('configurationRevision')==observed[0]
-                                and previous.get('nextMessageRevision',0)==observed[1]) else {}
+                            retained=previous if (previous.get('configurationRevision')==revision
+                                and previous.get('nextMessageRevision',0)==desired_revision) else {}
                             control['configuration.catalog']=dict(retained,phase='error',
-                                configurationRevision=observed[0],nextMessageRevision=observed[1],
+                                configurationRevision=revision,nextMessageRevision=desired_revision,
                                 error='Could not read model settings. Your selection is preserved. Try again.')
                             service._publish_changes(sessions={sid})
-                if observed==requested[sid]:
+                # A still-valid demand follows a replacement even without a
+                # second request. Revision invalidation and current errors end.
+                current=observation()
+                if requested[sid][1]!=current[1]:
+                    break
+                requested[sid]=current
+                if _same_catalog_observation(observed, current):
                     break
         finally:
             pending.pop(sid,None)

@@ -159,6 +159,14 @@ Ordinary model display/refresh does not prepare a whole bundle to resolve an
 unknown default label. Saved intent or a current native report supplies that
 label; otherwise the panel states that Send will resolve the bundle default.
 
+A conversation's passive catalog projection belongs to its current runtime-control
+record as well as its settings, next-message and Stop revisions. A bundle switch
+can replace that record without changing those revisions. Late reads cannot
+publish into the replacement; a still-valid demand reads the current cached
+projection once the obsolete pass ends. Changed revisions require new passive
+demand. An unchanged current read failure remains explicit and does not retry
+automatically.
+
 Conversation-specific account/endpoint overrides remain intact. The panel marks
 known mismatches separately instead of treating an equal instance name as equal
 credentials. A newly saved configured selection is bound to that connection's

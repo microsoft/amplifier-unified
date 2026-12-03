@@ -157,6 +157,313 @@ async def test_inflight_catalog_keeps_new_revision_and_refresh_demand(app,monkey
     assert result['configurationRevision']==1 and result['providers']==[{'id':'1'}]
 
 
+@pytest.mark.parametrize('old_failure', [False, True], ids=['late-success', 'late-failure'])
+@pytest.mark.parametrize('equal_owner', [False, True], ids=['changed-row', 'equal-row'])
+@pytest.mark.parametrize('new_requests', [0, 4], ids=['no-second-request', 'coalesced-demand'])
+async def test_replaced_catalog_owner_follows_current_bundle_once(
+        app, monkeypatch, old_failure, equal_owner, new_requests):
+    from amplifier_web import draft_defaults
+    entered, release = asyncio.Event(), asyncio.Event()
+    latest_entered, latest_release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def resolve(*args, **options):
+        assert options['cache_only'] and not options['refresh']
+        bundle = args[2]
+        calls.append(bundle)
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+            if old_failure:
+                raise OSError('obsolete bundle read failed')
+        else:
+            latest_entered.set()
+            await latest_release.wait()
+        return {'providers': [{'id': bundle}], 'catalogs': {}}
+
+    monkeypatch.setattr(draft_defaults, 'resolve_defaults', resolve)
+    session = app._session()
+    session.update(bundle='before-switch', status='stopped', interruptionRevision=2,
+                   nextMessageRevision=3, selection={'instance': 'one', 'model': 'kept'},
+                   messages=[{'role': 'user', 'text': 'Keep this history'}])
+    protected = {key: deepcopy(session[key]) for key in (
+        'status', 'interruptionRevision', 'nextMessageRevision', 'selection', 'messages')}
+    app.state['configurationRevision'] = 4
+    sid = session['id']
+    old_owner = {'configuration.catalog': {
+        'phase': 'ready', 'configurationRevision': 4, 'nextMessageRevision': 3,
+        'providers': [{'id': 'previously-readable'}]}}
+    app.state.setdefault('runtimeControl', {})[sid] = old_owner
+    await request_browse(app.management, session)
+    tasks = tuple(app.management.conversation_catalog_requests.values())
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        # Immediate replacement owns a new projection even when its contents
+        # and the existing settings, next-message and Stop revisions are equal.
+        replacement = deepcopy(old_owner)
+        if not equal_owner:
+            replacement['configuration.inspect'] = {'owner': 'replacement'}
+        assert (replacement == old_owner) is equal_owner
+        assert replacement is not old_owner
+        app.state['runtimeControl'][sid] = replacement
+        session['bundle'] = 'after-switch'
+        before_latest = deepcopy(replacement)
+        for _ in range(new_requests):
+            await request_browse(app.management, session)
+        assert calls == ['before-switch']
+        release.set()
+        await asyncio.wait_for(latest_entered.wait(), 1)
+        # Hold the new read so a later success cannot conceal an obsolete
+        # success or error that was briefly published into the replacement.
+        assert app.state['runtimeControl'][sid] is replacement
+        assert replacement == before_latest
+        for _ in range(4):
+            await request_browse(app.management, session)
+        latest_release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 2)
+        assert calls == ['before-switch', 'after-switch']
+        result = replacement['configuration.catalog']
+        assert result['phase'] == 'ready' and result['providers'] == [{'id': 'after-switch'}]
+        assert result['configurationRevision'] == 4 and result['nextMessageRevision'] == 3
+        assert 'error' not in result
+        assert {key: session[key] for key in protected} == protected
+        assert app.state['configurationRevision'] == 4 and app.runtime is None
+        assert not app.management.conversation_catalog_requests
+    finally:
+        release.set()
+        latest_release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 2)
+
+
+@pytest.mark.parametrize('old_failure', [False, True], ids=['late-history', 'history-failure'])
+async def test_replaced_catalog_owner_rechecks_after_history_read(app, monkeypatch, old_failure):
+    import threading
+    from amplifier_web import draft_defaults, next_message_impact, provider_catalog
+    entered, latest_entered, latest_release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    reads, bindings, history_reads = [], [], []
+    original_bindings = provider_catalog.conversation_bindings
+
+    async def resolve(*args, **options):
+        assert options['cache_only'] and not options['refresh']
+        bundle = args[2]
+        reads.append(bundle)
+        if len(reads) > 1:
+            latest_entered.set()
+            await latest_release.wait()
+        return {'providers': [{'id': bundle, 'sharedCatalogKey': bundle}],
+                'catalogs': {bundle: {'phase': 'ready', 'models': [{'id': bundle + '-model'}]}}}
+
+    def connection_bindings(home, workspace, sid, providers, **options):
+        bindings.append([row['id'] for row in providers])
+        return original_bindings(home, workspace, sid, providers, **options)
+
+    def prior_request(home, session):
+        history_reads.append(session['bundle'])
+        if len(history_reads) == 1:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(2), 'Release the old cached history read'
+            if old_failure:
+                raise OSError('obsolete history unavailable')
+            return {'kind': 'llm', 'phase': 'completed', 'provider': 'openai', 'model': 'old',
+                    'usage': {'inputTokens': 80_000},
+                    'promptCostBasis': {'instance': 'before-switch', 'traits': []}}
+        return None
+
+    monkeypatch.setattr(draft_defaults, 'resolve_defaults', resolve)
+    monkeypatch.setattr(provider_catalog, 'conversation_bindings', connection_bindings)
+    monkeypatch.setattr(next_message_impact, 'prior_request', prior_request)
+    session = app._session()
+    session.update(bundle='before-switch', status='stopped', interruptionRevision=2,
+                   nextMessageRevision=3, nextMessageImpact={'kept': 'current hint'},
+                   lastRequestContext={'kept': 'current context'})
+    session.pop('_lastPromptUsage', None)
+    app.state['configurationRevision'] = 4
+    sid = session['id']
+    owner = {}
+    app.state.setdefault('runtimeControl', {})[sid] = owner
+    roster_key = (session['workspace'], False)
+    app.management.catalog_rosters[roster_key] = {'current-visible'}
+    catalog_before = deepcopy(app.state.get('modelCatalogs', {}))
+    await request_browse(app.management, session)
+    tasks = tuple(app.management.conversation_catalog_requests.values())
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert bindings == [['before-switch']]
+        replacement = deepcopy(owner)
+        assert replacement == owner and replacement is not owner
+        app.state['runtimeControl'][sid] = replacement
+        session['bundle'] = 'after-switch'
+        release.set()
+        # No second request: completion itself must notice replaced ownership.
+        await asyncio.wait_for(latest_entered.wait(), 1)
+        assert replacement == {}
+        assert app.management.catalog_rosters[roster_key] == {'current-visible'}
+        assert app.state.get('modelCatalogs', {}) == catalog_before
+        assert '_lastPromptUsage' not in session
+        assert session['lastRequestContext'] == {'kept': 'current context'}
+        assert session['nextMessageImpact'] == {'kept': 'current hint'}
+        latest_release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 2)
+        assert reads == history_reads == ['before-switch', 'after-switch']
+        assert bindings == [['before-switch'], ['after-switch']]
+        assert app.management.catalog_rosters[roster_key] == {'after-switch'}
+        assert 'before-switch' not in app.state['modelCatalogs']
+        assert app.state['modelCatalogs']['after-switch']['models'] == [{'id': 'after-switch-model'}]
+        assert replacement['configuration.catalog']['phase'] == 'ready'
+        assert replacement['configuration.catalog']['providers'] == [
+            {'id': 'after-switch', 'sharedCatalogKey': 'after-switch'}]
+        assert '_lastPromptUsage' not in session
+        assert session['status'] == 'stopped' and session['interruptionRevision'] == 2
+        assert session['nextMessageRevision'] == 3 and app.state['configurationRevision'] == 4
+        assert app.runtime is None and not app.management.conversation_catalog_requests
+    finally:
+        release.set()
+        latest_release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 2)
+
+
+async def test_same_catalog_owner_failure_stays_singleflight_until_explicit_retry(app, monkeypatch):
+    from amplifier_web import draft_defaults
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def resolve(*args, **options):
+        assert options['cache_only'] and not options['refresh']
+        calls.append(1)
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+            raise OSError('current configuration unavailable')
+        return {'providers': [{'id': 'recovered'}], 'catalogs': {}}
+
+    monkeypatch.setattr(draft_defaults, 'resolve_defaults', resolve)
+    session = app._session()
+    sid = session['id']
+    owner = {}
+    app.state.setdefault('runtimeControl', {})[sid] = owner
+    await request_browse(app.management, session)
+    tasks = tuple(app.management.conversation_catalog_requests.values())
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        for _ in range(8):
+            await request_browse(app.management, session)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 2)
+        assert calls == [1] and not app.management.conversation_catalog_requests
+        assert app.state['runtimeControl'][sid] is owner
+        failed = deepcopy(owner['configuration.catalog'])
+        assert failed['phase'] == 'error'
+        assert failed['error'] == 'Could not read model settings. Your selection is preserved. Try again.'
+        assert 'providers' not in failed
+        # An unrelated accepted action is not another catalog demand.
+        await app.dispatch('session.pin', {'id': sid, 'pinned': True})
+        assert calls == [1] and owner['configuration.catalog'] == failed
+        await request_browse(app.management, session)
+        await asyncio.wait_for(asyncio.gather(*app.management.conversation_catalog_requests.values()), 2)
+        assert calls == [1, 1]
+        result = owner['configuration.catalog']
+        assert result['phase'] == 'ready' and result['providers'] == [{'id': 'recovered'}]
+        assert 'error' not in result and app.runtime is None
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 2)
+
+
+async def test_cancelled_catalog_request_does_not_follow_replaced_owner(app, monkeypatch):
+    from amplifier_web import draft_defaults
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def resolve(*args, **options):
+        calls.append(args[2])
+        entered.set()
+        await release.wait()
+        return {'providers': [], 'catalogs': {}}
+
+    monkeypatch.setattr(draft_defaults, 'resolve_defaults', resolve)
+    session = app._session()
+    session['bundle'] = 'before-switch'
+    sid = session['id']
+    app.state.setdefault('runtimeControl', {})[sid] = {}
+    await request_browse(app.management, session)
+    task = app.management.conversation_catalog_requests[sid]
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        replacement = {}
+        app.state['runtimeControl'][sid] = replacement
+        session['bundle'] = 'after-switch'
+        await request_browse(app.management, session)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert calls == ['before-switch']
+        assert app.state['runtimeControl'][sid] is replacement and replacement == {}
+        assert not app.management.conversation_catalog_requests
+        assert not app.management.conversation_catalog_demand
+        assert app.runtime is None
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize('changed', ['global', 'next-message', 'stop'])
+@pytest.mark.parametrize('old_failure', [False, True], ids=['late-success', 'late-failure'])
+async def test_invalidated_catalog_demand_without_new_request_ends_once(
+        app, monkeypatch, changed, old_failure):
+    from amplifier_web import draft_defaults
+    entered, release = asyncio.Event(), asyncio.Event()
+    reads = []
+
+    async def resolve(*args, **options):
+        assert options['cache_only'] and not options['refresh']
+        reads.append(args[2])
+        entered.set()
+        await release.wait()
+        if old_failure:
+            raise OSError('obsolete settings read failed')
+        return {'providers': [{'id': 'obsolete'}], 'catalogs': {
+            'obsolete': {'phase': 'ready', 'models': [{'id': 'obsolete-model'}]}}}
+
+    monkeypatch.setattr(draft_defaults, 'resolve_defaults', resolve)
+    session = app._session()
+    session.update(bundle='captured-bundle', status='stopped',
+                   nextMessageRevision=2, interruptionRevision=3)
+    app.state['configurationRevision'] = 1
+    sid = session['id']
+    retained = {'phase': 'ready', 'configurationRevision': 1, 'nextMessageRevision': 2,
+                'providers': [{'id': 'previously-readable'}]}
+    owner = {'configuration.catalog': retained}
+    app.state.setdefault('runtimeControl', {})[sid] = owner
+    before = deepcopy(owner)
+    catalogs_before = deepcopy(app.state.get('modelCatalogs', {}))
+    await request_browse(app.management, session)
+    task = app.management.conversation_catalog_requests[sid]
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        if changed == 'global':
+            app.state['configurationRevision'] += 1
+        else:
+            session['nextMessageRevision' if changed == 'next-message' else 'interruptionRevision'] += 1
+        # A revision change revokes this demand; only a new explicit request
+        # may ask for that newer configuration or interruption boundary.
+        release.set()
+        await asyncio.wait_for(task, 2)
+        assert reads == ['captured-bundle']
+        assert app.state['runtimeControl'][sid] is owner
+        assert owner == before and owner['configuration.catalog'] is retained
+        assert app.state.get('modelCatalogs', {}) == catalogs_before
+        assert not app.management.conversation_catalog_requests
+        assert not app.management.conversation_catalog_demand
+        assert session['status'] == 'stopped' and app.runtime is None
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 2)
+
+
 async def test_repeated_browsing_coalesces_even_with_obsolete_refresh_arguments(app, monkeypatch):
     from amplifier_web import conversation_models
     entered,release=asyncio.Event(),asyncio.Event();calls=[]
