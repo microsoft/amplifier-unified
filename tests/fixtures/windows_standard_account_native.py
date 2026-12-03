@@ -147,6 +147,11 @@ NOT_SHOWN = (
      "watch that took 2 seconds or more after the app had answered."),
 )
 
+# As in windows_launcher_follow_native: keep public updates out of this
+# disposable setup/Stop journey without changing the person's update settings.
+# The source candidate and this version-only local build remain separate facts.
+BUILT_AS = "0.999.0"
+
 
 def require_disposable_runner(environ=None, platform=None, interpreter=None):
     """Refuse before any effect unless this is the hosted workflow, with its opt-in.
@@ -1000,6 +1005,39 @@ def folders():
     return base / "standard-account-stage", base / "standard-account-exchange"
 
 
+def prepare_version(root, candidate, release):
+    """The existing launcher-follow version-only commit, in the guarded CI checkout."""
+    git = lambda *args: subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+    need(not git("status", "--porcelain"), "The candidate checkout must be clean")
+    need(git("rev-parse", "HEAD") == candidate["revision"], "The candidate source changed")
+    need(release.version_at(root) == candidate["version"], "The candidate version changed")
+    need(tuple(map(int, BUILT_AS.split("."))) > tuple(map(int, candidate["version"].split("."))),
+         "The disposable build must be newer than the candidate")
+    changes = []
+    for name, field in (("pyproject.toml", "version"), ("amplifier_web/__init__.py", "__version__")):
+        path = root / name
+        ending = "\r\n" if b"\r\n" in path.read_bytes() else "\n"
+        text = path.read_text(encoding="utf-8")
+        block = re.search(r"(?ms)^\[project\][ \t]*\n.*?(?=^\[|\Z)", text) if field == "version" else None
+        start, end = (block.start(), block.end()) if block else (0, len(text))
+        changed = release.replace_version(text[start:end], field, candidate["version"], BUILT_AS)
+        changes.append((path, text[:start] + changed + text[end:], ending))
+    # Validate both transformations before writing either file.
+    for path, text, ending in changes:
+        path.write_text(text, encoding="utf-8", newline=ending)
+    need(release.version_at(root) == BUILT_AS, "The disposable build version did not match")
+    subprocess.check_call(["git", "-c", "user.name=standard-account fixture",
+                           "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "--no-verify",
+                           "-m", "fixture: the app's version is " + BUILT_AS,
+                           "--", "pyproject.toml", "amplifier_web/__init__.py"], cwd=root)
+    revision = git("rev-parse", "HEAD")
+    changed = git("diff", "--name-only", candidate["revision"], revision).splitlines()
+    need(sorted(changed) == ["amplifier_web/__init__.py", "pyproject.toml"],
+         "The disposable build changed more than its version", changed)
+    need(not git("status", "--porcelain"), "The disposable build checkout must be clean")
+    return {"version": BUILT_AS, "revision": revision}
+
+
 def prepare():
     """Build what the standard user installs and runs. Preparation is not the subject."""
     report = {"status": "FAIL", "stage": "candidate"}
@@ -1008,19 +1046,26 @@ def prepare():
         need(not git("status", "--porcelain"), "The candidate checkout must be clean")
         revision = git("rev-parse", "HEAD")
         version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+        candidate = {"revision": revision, "version": version}
+        report["candidate"] = candidate
         stage, exchange = folders()
         need(not stage.exists() and not exchange.exists(), "This runner already has this case's folders")
         stage.mkdir(parents=True)
         exchange.mkdir(parents=True)
         uv = shutil.which("uv")
         need(uv, "uv is not on PATH")
-        report["stage"] = "candidate wheel"
+        report["stage"] = "the app's version commit"
         release = load("standard_account_release", ROOT / "scripts/release.py")
+        built_as = prepare_version(ROOT, candidate, release)
+        report["builtAs"] = built_as
+        revision, version = built_as["revision"], built_as["version"]
+        report["stage"] = "candidate wheel"
         release.stage_source(ROOT, "microsoft/amplifier-unified", revision, version)
         built = execute([uv, "build", "--wheel", "--out-dir", stage / "build"], cwd=ROOT, timeout=300)
         need(built["exitCode"] == 0, "The candidate wheel build failed", built)
         wheels = list((stage / "build").glob("*.whl"))
-        need(len(wheels) == 1, "Expected exactly one candidate wheel")
+        need(len(wheels) == 1 and wheels[0].name == f"amplifier_unified-{version}-py3-none-any.whl",
+             "Expected exactly one wheel of the disposable build")
         wheel = stage / wheels[0].name
         shutil.copyfile(wheels[0], wheel)
         report["stage"] = "setup's compiled checks"
@@ -1035,6 +1080,7 @@ def prepare():
         git_tree = Path(git("--exec-path")).parents[2]
         need((git_tree / "cmd/git.exe").is_file(), "The runner's Git tree was not found")
         prepared = {"stage": str(stage), "exchange": str(exchange), "version": version, "revision": revision,
+                    "candidate": candidate, "builtAs": built_as,
                     "wheel": wheel.name, "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
                     "python": sys.executable, "gitTree": str(git_tree)}
         (stage / "prepared.json").write_text(json.dumps(prepared), encoding="utf-8")
@@ -1676,6 +1722,45 @@ def replace_report(partial, path, *, replace=os.replace, wait=time.sleep, timer=
             wait(0.05)
 
 
+def stop_failure(error):
+    """Closed facts from the product's wrapped Stop error; never its text or locals."""
+    owner = sys.modules.get("amplifier_web.windows_consumer")
+    kind = getattr(owner, "Unfinished", None)
+    if kind is None or not isinstance(error, kind) or error.step != "stop-app":
+        return None
+    cause = error.error
+    name = type(cause).__name__
+    facts = {"step": "stop-app", "errorType": name if name in {
+        "RuntimeError", "OSError", "PermissionError", "FileNotFoundError", "ValueError", "TimeoutError",
+        "WindowsServiceError", "TaskNotConfirmed", "_LookupFailed"} else "other"}
+    for field in ("winerror", "errno"):
+        value = getattr(cause, field, None)
+        if type(value) is int and -(2 ** 31) <= value < 2 ** 32:
+            facts[field] = value
+    reasons = {
+        "Task did not finish normal shutdown; custody retained, no force-stop attempted.": "shutdown-not-finished",
+        "Task runtime changed while stopping; reconcile before retrying.": "runtime-changed",
+        "Task definition changed while stopping; reconcile status.": "task-changed",
+        "Task still has a running instance; no force-stop attempted.": "task-still-running",
+        "No verified task runtime receipt; reconcile task status before stopping.": "runtime-unverified",
+        "Task PID identity changed; no stop request was sent.": "process-changed",
+    }
+    arguments = cause.args if isinstance(cause, BaseException) else ()
+    facts["reason"] = (reasons.get(arguments[0], "unclassified")
+                       if len(arguments) == 1 and type(arguments[0]) is str else "unclassified")
+    trace = cause.__traceback__ if isinstance(cause, BaseException) else None
+    where = []
+    while trace is not None:
+        code = trace.tb_frame.f_code
+        file = Path(code.co_filename).name
+        if file in {"windows_consumer.py", "windows_service.py", "windows_task_runtime.py"} \
+                and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,79}", code.co_name):
+            where.append({"file": file, "function": code.co_name, "line": trace.tb_lineno})
+        trace = trace.tb_next
+    facts["where"] = where[-4:]
+    return facts
+
+
 class Steps:
     """The user's report: one entry for each step, saved after each change."""
 
@@ -1709,6 +1794,9 @@ class Steps:
             if step.get("reason") == "In progress":
                 step["reason"] = text
         self.report.update(errorType=type(error).__name__, error=text)
+        nested = stop_failure(error)
+        if nested is not None:
+            self.report["stopFailure"] = nested
         self.save()
 
     def finish(self):
