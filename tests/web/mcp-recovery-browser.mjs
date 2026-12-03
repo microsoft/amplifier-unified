@@ -3,7 +3,7 @@ import {showFixtureConversation} from './browser-chat-pages.mjs';
 import './composer-test-helpers.mjs';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {mkdtemp,readFile,writeFile,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,writeFile,rm as removePath,chmod,readdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -13,6 +13,13 @@ import assert from 'node:assert/strict';
 
 const root=fileURLToPath(new URL('../../',import.meta.url));
 const python=process.env.AMPLIFIER_TEST_PYTHON||root+'.venv/bin/python';
+// The source store keeps its objects read-only, and a folder that may not be
+// written cannot be emptied. Make the tree writable before it is removed.
+async function writable(path){
+ let entries;try{await chmod(path,0o700);entries=await readdir(path,{withFileTypes:true})}catch{return}
+ for(const entry of entries)if(entry.isDirectory())await writable(join(path,entry.name));
+}
+const rm=async(path,options)=>{await writable(path);await removePath(path,options)};
 const directory=await mkdtemp(join(tmpdir(),'mcp-recovery-'));
 const htmlPath=join(directory,'app.html'),callsPath=join(directory,'calls.jsonl'),modePath=join(directory,'mode');
 const source=`import {App} from '@modelcontextprotocol/ext-apps';

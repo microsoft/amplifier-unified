@@ -14,7 +14,9 @@ try{
  browser=await chromium.launch({headless:true});
  page=await browser.newPage({viewport:{width:1440,height:1100},reducedMotion:'reduce',extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});
  const errors=[],requests=[];page.on('pageerror',e=>errors.push(e.message));page.on('request',req=>{try{const data=req.postDataJSON();if(data?.action==='context.inspect')requests.push(data.args)}catch{}});
- await page.goto(url);await page.waitForFunction(()=>window.amplifier?.getState()?.selectedSessionId);
+ // The page state and the shell state arrive separately. presentation() below
+ // reads the shell state, so wait for both.
+ await page.goto(url);await page.waitForFunction(()=>window.amplifier?.getState()?.selectedSessionId&&window.amplifier.getShellState()?.effectiveComposition);
  const fixtureState=await (await page.request.get(url+'/fixture/context')).json();
  const action=(action,args)=>page.evaluate(([action,args])=>window.amplifier.dispatch(action,args),[action,args]);
  const presentation=patch=>page.evaluate(async patch=>{const state=window.amplifier.getShellState(),clientId=window.amplifier.shellClientId;const prepared=await window.amplifier.dispatch('shell.changes.prepare',{clientId,expectedRevision:state.revision,composition:{...state.effectiveComposition,presentation:{...state.effectiveComposition.presentation,...patch}}});await window.amplifier.dispatch('shell.changes.apply',{clientId,expectedRevision:state.revision,changeId:prepared.result.id})},patch);
