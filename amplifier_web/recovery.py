@@ -446,15 +446,19 @@ def _preference_archive(owner, operation, snapshot):
     _sync_directory(path.parent)
 
 
+class PreferenceResetUnchanged(ValueError):
+    """This exact Apply was refused before any preference effect began."""
+
+
 def _check_preference_review(manager, args, source):
     review = manager.preference_reset_review
     if (not review or args.get('confirmation') != 'RESET'
             or args.get('confirmationToken') != review['token']
             or _preference_reset_owner(manager.service, source) != review['owner']):
-        raise ValueError('Preview Reset again in this client and confirm that choice.')
+        raise PreferenceResetUnchanged('Preview Reset again in this client and confirm that choice.')
     if _preference_snapshot(manager) != review['before']:
         manager.preference_reset_review = None
-        raise ValueError('Preferences or installation identity changed. Preview Reset again.')
+        raise PreferenceResetUnchanged('Preferences or installation identity changed. Preview Reset again.')
     return review
 
 

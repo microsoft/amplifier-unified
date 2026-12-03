@@ -304,6 +304,104 @@ async def test_public_queue_captures_client_and_duplicate_does_not_repeat(app):
     assert len(ledger(app)['operations']) == 1
 
 
+async def original_result(app, command):
+    for _ in range(300):
+        result = app.state.get('managementResults', {}).get(command)
+        if result and not app.management.lock.locked():
+            return result
+        await asyncio.sleep(.01)
+    pytest.fail('The original management command did not settle')
+
+
+async def queued_preview(app, command):
+    with app.clients.bind('one'):
+        receipt = await app.dispatch('maintenance.reset', {'parts': ['preferences']}, command_id=command)
+    assert receipt['accepted'] is True
+    assert (await original_result(app, command))['phase'] == 'ready'
+    return {'parts': ['preferences'], 'apply': True, 'confirmation': 'RESET',
+            'confirmationToken': app.state['maintenance']['resetPreview']['confirmationToken']}
+
+
+async def test_queued_stale_apply_records_no_effect_and_reloads_original_result(tmp_path):
+    home = tmp_path / 'app'
+    app = AppService(home, Runtime(), workspace=tmp_path)
+    app.management = Management(app)
+    app.clients.attach('one')
+    try:
+        args = await queued_preview(app, 'review-original')
+        await app.management.lock.acquire()
+        try:
+            with app.clients.bind('one'):
+                receipt = await app.dispatch('maintenance.reset', args, command_id='stale-original')
+                await app.dispatch('appearance.preferences.update', {'scope': 'shared',
+                    'expectedRevision': app.appearance.shared()['revision'], 'patch': {'scheme': 'dark'}})
+            assert receipt['accepted'] is True  # Admission preceded asynchronous refusal.
+            changed = recovery._preference_snapshot(app.management)
+        finally:
+            app.management.lock.release()
+        result = await original_result(app, 'stale-original')
+        assert result == {'phase': 'error', 'error': 'Preferences or installation identity changed. Preview Reset again.',
+                          'preferenceEffect': 'none'}
+        assert app.state['actionStatus']['maintenance.reset']['preferenceEffect'] == 'none'
+        assert durable(app, 'managementResults')['stale-original'] == result
+        assert recovery._preference_snapshot(app.management) == changed
+        assert not (home / 'backups').exists() and not (home / 'reset-recovery').exists()
+        await app.close()
+        app = AppService(home, Runtime(), workspace=tmp_path)
+        app.management = Management(app)
+        app.clients.attach('one')
+        assert app.state['managementResults']['stale-original'] == result
+        assert recovery._preference_snapshot(app.management) == changed
+        with app.clients.bind('one'):
+            duplicate = await app.dispatch('maintenance.reset', args, command_id='stale-original')
+        assert duplicate['duplicate'] is True
+        fresh = await queued_preview(app, 'review-new')
+        assert fresh['confirmationToken'] != args['confirmationToken']
+        assert app.state['managementResults']['stale-original'] == result
+        assert not (home / 'backups').exists()
+    finally:
+        await app.close()
+
+
+async def test_second_snapshot_refusal_records_no_preference_effect(app, monkeypatch):
+    args = await queued_preview(app, 'review-before-archive')
+    original = recovery._preference_archive
+    def archive(*values):
+        original(*values)
+        app.state['settings']['suggestedMessagesRevision'] += 1
+    monkeypatch.setattr(recovery, '_preference_archive', archive)
+    with app.clients.bind('one'):
+        assert (await app.dispatch('maintenance.reset', args, command_id='stale-after-archive'))['accepted']
+    result = await original_result(app, 'stale-after-archive')
+    assert result['phase'] == 'error' and result['preferenceEffect'] == 'none'
+    assert durable(app, 'managementResults')['stale-after-archive'] == result
+    assert next(iter(ledger(app)['operations'].values()))['preferenceEffect'] == 'none'
+
+
+@pytest.mark.parametrize('when', ['before', 'after'])
+async def test_queued_notification_write_error_never_claims_no_effect(app, monkeypatch, when):
+    nondefaults(app)
+    args = await queued_preview(app, 'review-write')
+    original = app.management.notifications.save
+    def fail(patch, **kwargs):
+        if when == 'after':
+            original(patch, **kwargs)
+        raise OSError('synthetic notification write failure')
+    monkeypatch.setattr(app.management.notifications, 'save', fail)
+    with app.clients.bind('one'):
+        assert (await app.dispatch('maintenance.reset', args, command_id='unknown-write'))['accepted']
+    result = await original_result(app, 'unknown-write')
+    assert result == {'phase': 'error', 'error': 'synthetic notification write failure'}
+    assert 'preferenceEffect' not in app.state['actionStatus']['maintenance.reset']
+    assert durable(app, 'managementResults')['unknown-write'] == result
+    assert app.state['maintenance']['phase'] == 'unknown'
+    row = next(iter(ledger(app)['operations'].values()))
+    assert row['preferenceEffect'] == 'started' and row['state'] == 'unresolved'
+    with app.clients.bind('one'):
+        duplicate = await app.dispatch('maintenance.reset', args, command_id='unknown-write')
+    assert duplicate['duplicate'] is True and len(ledger(app)['operations']) == 1
+
+
 def test_repair_info_is_an_empty_read_schema():
     assert ACTION_DEFINITIONS['maintenance.repairInfo'][1]['properties'] == {}
     assert ACTION_POLICIES['maintenance.repairInfo']['access'] == 'peer_read'
