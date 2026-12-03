@@ -12,7 +12,7 @@
   },
   "browser": {
     "fails": {
-      "bundle": "A failed bundle switch rolls back and records \"The candidate failed to load\" in the action status, but the page does not show that text. Failing in the nightly since 0.65.0. Not decided whether the product or the scenario is right.",
+      "bundle": "After any bundle switch the chat's model dialog stays on \"Loading model settings…\": the host drops the chat's model settings at unchanged revisions and the selected web client does not read them again, so the dialog has no bundle section and a failed switch's reason is not on the page (bundle-browser.mjs, the step after the switch to the broken bundle). Corrected in the web client by microsoft/amplifier-client-web#166; the scenario passes with that client and fails with the one selected here.",
       "composer-return": "Owned by the selected web client. \"Model settings remains an actual hit target\" is false. Passed at 0.134.4; cause not examined yet.",
       "multi-quote": "The 320x768 enlarged-text case does not activate the editor height budget. Not decided whether the product or the scenario is right.",
       "provider-native": "Stale: tests/fixtures/provider_native_ui_server.py allows only the child command [python, -I, path] and #2580 added -B; its helper provider-native-readiness.mjs also reads setup.providerCatalogs, removed in 0.136.0.",
