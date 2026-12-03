@@ -1551,3 +1551,474 @@ def test_setup_consumption_stays_strict_before_completed_repair(repair_consumpti
     s.settings['updates']['channelSetupOperation'] = s.previous
     s.proof.require_preserved(s.before, phase)
     assert 'setupChannelConsumption' not in s.proof.record['preservation'][-1]
+
+
+@pytest.fixture
+def retained_request(installed_request):
+    import copy
+    f = public_fixture()
+    target = copy.deepcopy(installed_request['target'])
+    target.update(version='0.141.45', source='02f52f24395a27398085f73973ee18126867f76f')
+    target['recipe'].update(version=target['version'], revision=target['source'], sequence=44)
+    for name in ('application', 'runtime', 'manifest'):
+        target['recipe'][name]['url'] = target['recipe'][name]['url'].replace('0.141.43', '0.141.45')
+    return {'schemaVersion': 1, 'case': f.RETAINED_UPDATE, 'home': '/home/lifecycle42', 'uid': 20073,
+        'root': '/home/lifecycle42/Installed Amplifier 014142', 'output': '/home/lifecycle42/' + f.RETAINED_UPDATE,
+        'port': 18461, 'baseline': {'version': '0.141.44', 'source': f.MAINTENANCE_SOURCE,
+            'manifestSha256': 'f40e9d333ba127e9679c80347dfca5f75d735cd2c5cc117e47c8d4b7e4208cea',
+            'recipeSha256': '274feafd98987dbe9a82e389dffe252898e08736d960179e2874e12e48c76888',
+            'publicGateSha256': 'a'*64, 'completedRepairOperation': 'dbaef7c553754e638daae5ea551af329'},
+        'target': target, 'provider': {'id': f.CASE, 'module': 'provider-openai', 'baseUrl': 'http://127.0.0.1:44051/v1'},
+        'fixtureHashes': installed_request['fixtureHashes'],
+        'evidence': {name: {'path': '/home/lifecycle42/' + f.RETAINED_UPDATE + '-inputs/' + name + '.json', 'sha256': sha}
+            for name, sha in [('qualification', f.RETAINED_QUALIFICATION), ('stopped', f.RETAINED_STOPPED),
+                              ('targetGate', target['publicGateSha256'])]}}
+
+
+@pytest.mark.parametrize('change', [lambda v: v.update(schemaVersion=True), lambda v: v.update(uid=True),
+    lambda v: v.update(case='installed-014142-to-014143'), lambda v: v.update(controller='old42'),
+    lambda v: v.update(output='/home/lifecycle42/old'), lambda v: v['baseline'].update(version='0.141.43'),
+    lambda v: v['baseline'].update(source='0'*40), lambda v: v['baseline'].update(manifestSha256='0'*64),
+    lambda v: v['baseline'].update(completedRepairOperation='a'*32), lambda v: v['target'].update(version='0.141.46'),
+    lambda v: v['target'].update(source='0'*40), lambda v: v['target'].update(publicGateSha256=None),
+    lambda v: v['target']['recipe'].update(revision='0'*40), lambda v: v['target']['recipe'].update(sequence=45),
+    lambda v: v['target']['recipe'].update(target='windows-x86_64'),
+    lambda v: v['provider'].update(baseUrl='http://127.0.0.1:9999/v1'), lambda v: v['provider'].update(remove=True),
+    lambda v: v['evidence']['stopped'].update(sha256='0'*64),
+    lambda v: v['evidence']['targetGate'].update(path='/tmp/gate.json'),
+    lambda v: v['fixtureHashes'].pop('consumer_api_model.py')])
+def test_retained_request_refuses_changed_source_old_case_and_unbound_target(retained_request, change, monkeypatch):
+    f = public_fixture()
+    assert f.retained_request(retained_request) is retained_request
+    change(retained_request)
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: pytest.fail('No effects'))
+    monkeypatch.setattr(Path, 'mkdir', lambda *a, **kw: pytest.fail('No output'))
+    with pytest.raises(ValueError):
+        f.RetainedUpdate(retained_request, {})
+
+
+def test_retained_ids_do_not_reuse_original_or_continuation_actions(installed_request, retained_request):
+    f = public_fixture()
+    assert f.update_request(installed_request) is installed_request
+    assert f.retained_request(retained_request) is retained_request
+    old = {f.command_id(step) for step in (*f.COMMANDS, *f.RETAINED_STEPS)}
+    old.update(f.continuation_id(step) for step in f.RETAINED_STEPS)
+    old.update(f.maintenance_id(step) for step in f.MAINTENANCE_SEEDS)
+    new = {f.retained_id(step) for step in (*f.RETAINED_STEPS, 'client')}
+    assert len(new) == len(f.RETAINED_STEPS) + 1
+    assert old.isdisjoint(new)
+    assert f.retained_id('work-chat') == '1753eefe-0763-592d-8045-d12179ab0b58'
+    assert f.retained_id('held-chat') == 'd8531ceb-65b3-5ebc-a040-95d37f34f490'
+    assert f.retained_id('client') == '607dae5b-4eff-58ef-9bd1-88fa161021a1'
+    with pytest.raises(ValueError):
+        f.RetainedUpdate.__new__(f.RetainedUpdate).action_id('provider-remove')
+
+
+@pytest.mark.parametrize('phase', ['waiting', 'replacing', 'draining', 'releasing'])
+def test_retained_admission_refuses_existing_drain_before_new_actions(phase):
+    f = public_fixture()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.original = {'preservation': {}}
+    proof.saved_record = lambda kind, key: {'drain': {'phase': phase}} if key == 'updates' else {}
+    with pytest.raises(ValueError, match='active or unknown'):
+        proof.require_idle()
+
+
+@pytest.mark.parametrize('pending', ['pendingApp', 'pendingRelease', 'pendingRestart', 'pendingReplacement'])
+def test_retained_admission_refuses_every_existing_pending_owner(pending):
+    f = public_fixture()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.original = {'preservation': {}}
+    proof.saved_record = lambda kind, key: {pending: {'unknown': True}} if key == 'updates' else {}
+    with pytest.raises(ValueError, match='active or unknown'):
+        proof.require_idle()
+
+
+@pytest.mark.parametrize('ended', ['release.json', 'completed.json', 'terminal', 'process'])
+def test_retained_wait_decisions_require_actual_unreleased_work(tmp_path, monkeypatch, ended):
+    f = public_fixture()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.active_work = ({'pid': 45, 'birth': '123'}, {'directory': str(tmp_path)})
+    proof.client, proof.attached, proof.read_only = f.retained_id('client'), True, False
+    proof.host = SimpleNamespace(http=lambda *a, **kw: pytest.fail('No decision after work ends'))
+    proof.saved_record = lambda *a: {proof.action_id('work'): {'phase': 'ready'}} if ended == 'terminal' else {}
+    if ended in {'release.json', 'completed.json'}:
+        (tmp_path / ended).write_text('{}')
+    def require(*args):
+        if ended == 'process':
+            raise ValueError('Original process absent')
+    monkeypatch.setattr(f, 'require_work', require)
+    with pytest.raises(ValueError):
+        proof.api('POST', '/api/actions', {'id': proof.action_id('wait-a')})
+
+
+def test_retained_http_scopes_all_decisions_but_never_replays_in_verify():
+    f = public_fixture()
+    calls = []
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.client, proof.attached, proof.read_only, proof.active_work = f.retained_id('client'), True, False, None
+    proof.host = SimpleNamespace(http=lambda *a, **kw: calls.append((a, kw)))
+    proof.api('POST', '/api/actions', {}, expected_status=409)
+    assert calls[-1][0][1] == '/api/actions?clientId=' + proof.client
+    assert calls[-1][1] == {'expected_status': 409}
+    proof.read_only = True
+    with pytest.raises(ValueError, match='cannot issue'):
+        proof.api('POST', '/api/actions', {})
+    proof.api('GET', '/api/state')
+    assert len(calls) == 2
+    with pytest.raises(ValueError, match='no effect authority'):
+        proof.effect('stop', lambda: pytest.fail('No stop'))
+
+
+async def test_retained_seed_uses_real_bound_client_without_provider_or_preference_mutation(tmp_path):
+    import asyncio
+    from jsonschema import validate
+    from amplifier_web.service import AppService, ACTION_DEFINITIONS
+    from test_service import Runtime
+    f = public_fixture()
+    app = AppService(tmp_path / 'app', Runtime(), workspace=tmp_path)
+    # The real retained installation already has chats and completed setup.
+    await app.dispatch('session.create', {'title': 'Existing retained chat', 'bundle': 'work'})
+    loop = asyncio.get_running_loop()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.client = f.retained_id('client')
+    app.clients.attach(proof.client)
+    old_settings = json.loads(json.dumps(app.state['settings']))
+    old_view = json.loads(json.dumps(app.state['view']))
+    calls = []
+    async def dispatch(step, action, args):
+        validate(args, ACTION_DEFINITIONS[action][1])
+        calls.append(action)
+        with app.clients.bind(proof.client):
+            return await app.dispatch(action, args, origin='ui', command_id=proof.action_id(step), include_state=False)
+    proof.action = lambda step, action, args: asyncio.run_coroutine_threadsafe(dispatch(step, action, args), loop).result(timeout=10)
+    proof.host = SimpleNamespace(session=lambda sid: dict(app._session(sid)))
+    try:
+        chats = await asyncio.to_thread(proof.seed_chats)
+        assert chats == {role: proof.chat_id(role) for role in ('work', 'held')}
+        held = app._session(chats['held'])
+        assert held['queuedMessages']['status'] == 'held' and len(held['queuedMessages']['items']) == 1
+        assert held['interruptionRevision'] == 1
+        assert app.clients.records[proof.client]['drafts'][chats['held']] == proof.draft_args(chats['held'])['patch']['draft']
+        assert app.state['settings'] == old_settings and app.state['view'] == old_view
+        assert all(action not in calls for action in ('providers.save', 'providers.remove', 'settings.update'))
+        assert not app.tasks
+    finally:
+        await app.close()
+
+
+@pytest.fixture
+def retained_terminal(tmp_path, monkeypatch):
+    f = public_fixture()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.output = tmp_path
+    proof.value = {'exactRequest': 'retained44'}
+    original = {'status': 'awaiting-stable-settlement', 'listenerClosed': True,
+        'requestDigest': f.proof_api().digest(proof.value), 'controller': {'pid': 1234, 'birth': '5678'},
+        'cleanup': {'providerUnchanged': True},
+        'toolResult': {'callId': 'owned', 'result': {'success': True, 'output': {'returncode': 0}}}}
+    path = tmp_path / 'journey.json'
+    f.proof_api().write(path, original)
+    descriptor = {'path': str(path), 'sha256': f.proof_api().digest(path.read_bytes()), 'pid': 1234, 'birth': '5678', 'exitCode': 0}
+    monkeypatch.setattr(f, 'process_birth', lambda pid: None)
+    return f, proof, original, descriptor
+
+
+def test_retained_verify_requires_exact_normal_terminal(retained_terminal):
+    f, proof, original, descriptor = retained_terminal
+    assert proof.terminal_record(descriptor) == original
+
+
+@pytest.mark.parametrize('change', ['live', 'exit', 'boolExit', 'hash', 'birth', 'failed', 'listener', 'request', 'tool'])
+def test_retained_verify_refuses_live_unknown_or_changed_original(retained_terminal, monkeypatch, change):
+    f, proof, original, descriptor = retained_terminal
+    if change == 'live':
+        monkeypatch.setattr(f, 'process_birth', lambda pid: '5678')
+    elif change == 'exit': descriptor['exitCode'] = 1
+    elif change == 'boolExit': descriptor['exitCode'] = False
+    elif change == 'hash': descriptor['sha256'] = '0'*64
+    elif change == 'birth': descriptor['birth'] = None
+    else:
+        if change == 'failed': original['status'] = 'failed-or-unknown'
+        if change == 'listener': original['listenerClosed'] = False
+        if change == 'request': original['requestDigest'] = 'other'
+        if change == 'tool': original['toolResult']['result']['output']['returncode'] = 1
+        f.proof_api().write(Path(descriptor['path']), original)
+        descriptor['sha256'] = f.proof_api().digest(Path(descriptor['path']).read_bytes())
+    with pytest.raises((ValueError, RuntimeError)):
+        proof.terminal_record(descriptor)
+
+
+def test_retained_cleanup_changes_only_new_chat_draft_and_archive(tmp_path):
+    f = public_fixture()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.original = {'preservation': {'old-one': 'kept', 'old-two': 'kept', 'old-three': 'kept'}}
+    proof.record = {'originalProfiles': {'profiles': 'unchanged'}}
+    proof.original_protected = proof.retained_protected = lambda: {'allOriginals': 'equal'}
+    proof.independent_profiles = lambda: proof.record['originalProfiles']
+    proof.owned_draft = lambda sid: ''
+    proof.host = SimpleNamespace(session=lambda sid: {'id': sid}, archived=lambda sid: True)
+    proof.observe = lambda callback, label: callback({})
+    calls = []
+    proof.action = lambda step, action, args: calls.append((step, action, args))
+    chats = {role: proof.chat_id(role) for role in ('work', 'held')}
+    proof.cleanup_chats(SimpleNamespace(require_no_inference=lambda: None, requests=[]), chats, retain=True)
+    assert [row[1] for row in calls] == ['view.update', 'session.archive', 'session.archive']
+    assert calls[0][2] == {'sessionId': chats['held'], 'patch': {'draft': ''}}
+    assert proof.record['cleanup']['providerUnchanged'] is True
+    assert proof.record['cleanup']['serviceStop'] == 'after final passive verification'
+
+
+def test_retained_work_bounds_and_old_entry_remain_distinct(tmp_path, retained_request):
+    f = public_fixture()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.root, proof.output, proof.value = Path(retained_request['root']), tmp_path, retained_request
+    with pytest.raises(ValueError, match='before bounded work'):
+        proof.work_spec(False)
+    work = proof.work_spec(True)
+    assert work['directory'] == str(tmp_path / 'owned-work') and work['seconds'] == 480
+    assert work['nonce'] == '0420135844dd42b7b22a47225101a9d6'
+    old = f.InstalledJourney.__new__(f.InstalledJourney)
+    old.root, old.output, old.value = proof.root, tmp_path, retained_request
+    assert old.work_spec(True)['directory'] == str(tmp_path / 'owned-work-after-check')
+    assert old.chat_id('work') == '5df78934-bd1c-5984-b104-a02c7f798b30'
+
+
+@pytest.mark.parametrize('changed', ['installed', 'operation', 'pointer', 'protected', 'command', 'client', 'chat'])
+def test_retained_constructor_refuses_prior_effect_or_replaced_binding_before_output(tmp_path, monkeypatch, changed):
+    import sqlite3
+    from amplifier_web import consumer_installation, consumer_setup_operations, application_generations
+    f = public_fixture()
+    root, output = tmp_path / 'root', tmp_path / 'new-output'
+    original = {'installed': {'identity': 'original'}, 'operation': {'id': 'repair'},
+                'protected': {'connections': 'a'*64}, 'preservation': {}}
+    value = {'root': str(root), 'output': str(output), 'baseline': {}, 'target': {}}
+    monkeypatch.setattr(f, 'retained_request', lambda row: row)
+    monkeypatch.setattr(f, 'retained_evidence', lambda row: original)
+    monkeypatch.setattr(f, 'installed44_admitted', lambda *a: value)
+    monkeypatch.setattr(consumer_installation, 'record', lambda home: {} if changed == 'installed' else original['installed'])
+    monkeypatch.setattr(consumer_setup_operations, 'read', lambda path: {} if changed == 'operation' else original['operation'])
+    monkeypatch.setattr(application_generations, 'binding_bytes', lambda home: b'changed' if changed == 'pointer' else None)
+    monkeypatch.setattr(f.RetainedUpdate, 'require_idle', lambda self: None)
+    monkeypatch.setattr(f.RetainedUpdate, 'retained_protected', lambda self: {} if changed == 'protected' else {'same': True})
+    monkeypatch.setattr(f.RetainedUpdate, 'original_protected', lambda self: {'same': True})
+    database = tmp_path / 'records.db'
+    with sqlite3.connect(database) as db:
+        db.execute('CREATE TABLE client_views (id TEXT, value TEXT)')
+        if changed == 'client':
+            db.execute('INSERT INTO client_views VALUES (?,?)', (f.retained_id('client'), '{}'))
+    host = SimpleNamespace(home=root / 'app', database=lambda: sqlite3.connect(database),
+        command=lambda identity: (changed == 'command', None), session=lambda sid: {} if changed == 'chat' else None)
+    if changed == 'chat':
+        host.session = lambda sid: {'id': sid}
+    monkeypatch.setattr(f.proof_api(), 'Host', lambda home: host)
+    with pytest.raises(ValueError):
+        f.RetainedUpdate(value, {})
+    assert not output.exists()
+
+
+@pytest.mark.parametrize('changed', ['settings', 'chat', 'other-client', 'notification', 'backup', 'failure-ledger', 'registration'])
+def test_retained_cleanup_preservation_never_excludes_original_owners(changed):
+    f = public_fixture()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.original = {'preservation': {'old': 'kept'}}
+    proof.record = {'originalProfiles': {'other-client': 1, 'notification': 1, 'backup': 1}}
+    protected = {'settings': 1, 'chat': 1, 'failure-ledger': 1, 'registration': 1}
+    profiles = proof.record['originalProfiles'].copy()
+    current = protected.copy()
+    (current if changed in current else profiles)[changed] = 2
+    proof.original_protected = lambda: protected
+    proof.retained_protected = lambda: current
+    proof.independent_profiles = lambda: profiles
+    proof.owned_draft = lambda sid: ''
+    proof.host = SimpleNamespace(archived=lambda sid: True)
+    proof.observe = lambda pred, label: pred({})
+    proof.action = lambda *a, **kw: None
+    with pytest.raises(ValueError, match='original protected scope'):
+        proof.cleanup_chats(SimpleNamespace(require_no_inference=lambda: None, requests=[]),
+                            {role: proof.chat_id(role) for role in ('work', 'held')}, retain=True)
+
+
+def test_retained_check_precedes_work_and_no_old_install_or_provider_owner_is_used(tmp_path, monkeypatch):
+    f = public_fixture()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.value = {'baseline': {}, 'target': {'source': 'actual45'}, 'provider': {
+        'id': f.CASE, 'module': 'provider-openai', 'baseUrl': 'http://127.0.0.1:44051/v1'}}
+    proof.record = {'actions': {}, 'effects': {}}
+    proof.output, proof.root = tmp_path, tmp_path / 'root'
+    proof.read_only, proof.active_work = False, None
+    events = []
+    proof.health = lambda target: {'dataIdentity': 'same'}
+    proof.require_idle = lambda: None
+    proof.retained_protected = proof.original_protected = lambda: {'same': True}
+    proof.independent_profiles = lambda: {'same': True}
+    proof.state = lambda: {'settings': {'updates': {'autoCheck': False, 'autoInstall': False}}, 'updates': {}}
+    proof.protected = lambda sid: {'session': {'queuedMessages': {'status': 'held', 'items': [{}]}},
+                                  'ownedDraft': 'Keep this unsent installed-update draft.'}
+    chats = {role: proof.chat_id(role) for role in ('held', 'work')}
+    proof.seed_chats = lambda: events.append('seed') or chats
+    proof.action = lambda step, action, args: events.append(action)
+    proof.observe = lambda pred, label: events.append('checked-exact45') or {'revision': 'actual45'}
+    proof.exercise_update = lambda *a, **kw: events.append(('work-tail', kw))
+    proof.save = lambda: None
+    monkeypatch.setattr(f.InstalledMaintenance, 'attach', lambda *a: events.append('attach'))
+    monkeypatch.setattr(f, 'service_state', lambda: {'MainPID': '123', 'ActiveState': 'active'})
+    class Listener:
+        def __init__(self, **kw): assert kw == {'port': 44051}
+        def __enter__(self): return self
+        def __exit__(self, *a): events.append('listener-closed')
+    monkeypatch.setattr(f, 'NoInference', Listener)
+    proof.run()
+    assert events == ['attach', 'seed', 'updates.check', 'checked-exact45', ('work-tail', {'already_checked': True}), 'listener-closed']
+    assert proof.record['status'] == 'awaiting-stable-settlement'
+    assert proof.record['listenerClosed'] is True
+
+
+def test_retained_inventory_uses_selected45_and_original44_without_external42(tmp_path, monkeypatch):
+    from amplifier_web import application_generations, consumer_updates, consumer_installation
+    f = public_fixture()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.host = SimpleNamespace(home=tmp_path / 'app')
+    proof.value = {'baseline': {'manifestSha256': 'original44'}, 'target': {'recipe': {'manifest': {'sha256': 'actual45'}}}}
+    proof.record = {'stage': {'version': '0.141.45', 'source': 'current45', 'generation': 'g'}}
+    selected = {'version': '0.141.45', 'revision': 'current45', 'generation': 'g', 'folder': tmp_path / 'generation'}
+    monkeypatch.setattr(application_generations, 'active', lambda home: selected)
+    seen = []
+    monkeypatch.setattr(consumer_updates, 'selected_runtime', lambda folder, value: seen.append((folder, value)) or SimpleNamespace(sha256='actual45'))
+    monkeypatch.setattr(consumer_installation, 'baseline_runtime', lambda home: SimpleNamespace(sha256='original44'))
+    proof.verify_payloads()
+    assert seen == [(selected['folder'], selected)]
+    assert 'stable settlement still pending' in proof.record['payloadInventories']
+
+
+@pytest.fixture
+def retained_evidence_inputs(tmp_path, retained_request):
+    f = public_fixture()
+    chats = {sid: 'protected' for sid in (*f.ORIGINAL_CHATS, f.maintenance_id('held-chat'))}
+    seen = {'preservation': chats, 'activeAppRepairFixtureProcesses': [], 'pointer': None,
+        'syntheticListenerClosed': True, 'updates': {}, 'service': {'MainPID': '0', 'ActiveState': 'inactive'},
+        'manifest': {'version': '0.141.44', 'source': f.MAINTENANCE_SOURCE,
+                     'sha256': retained_request['baseline']['manifestSha256']},
+        'operation': {'id': retained_request['baseline']['completedRepairOperation'], 'phase': 'installed'}}
+    qualification = {'status': 'completed-with-preserved-fixture-failures', 'final': {
+        'guest': {'status': 'Stopped', 'guestUuid': f.GUEST, 'taskId': f.TASK},
+        'service': seen['service'].copy(), 'ownedCleanupComplete': True, 'threeChatWitnesses': chats.copy()}}
+    gate = {'version': retained_request['target']['version'], 'source': retained_request['target']['source'],
+        'status': 'public-application-and-all-six-native-package-checks-and-all-channels-passed',
+        'normalSelections': 18, 'sourceChecks': {'failed': 0}}
+    rows = {'qualification': qualification, 'stopped': seen, 'targetGate': gate}
+    def save():
+        for name, row in rows.items():
+            path = tmp_path / (name + '.json')
+            f.proof_api().write(path, row)
+            retained_request['evidence'][name] = {'path': str(path), 'sha256': f.proof_api().digest(path.read_bytes())}
+    save()
+    return f, retained_request, rows, save
+
+
+def test_retained_original_evidence_preserves_failed_results_without_relabel(retained_evidence_inputs):
+    f, request, rows, _ = retained_evidence_inputs
+    assert f.retained_evidence(request) == rows['stopped']
+    assert rows['qualification']['status'] == 'completed-with-preserved-fixture-failures'
+
+
+@pytest.mark.parametrize('changed', ['gate', 'source', 'unfinished', 'running', 'pending', 'pointer', 'chat', 'repair', 'hash', 'alias'])
+def test_retained_original_evidence_refuses_incomplete_changed_or_unowned_inputs(retained_evidence_inputs, changed):
+    f, request, rows, save = retained_evidence_inputs
+    if changed == 'gate': rows['targetGate']['sourceChecks']['failed'] = 1
+    if changed == 'source': rows['targetGate']['source'] = 'wrong'
+    if changed == 'unfinished': rows['qualification']['final']['ownedCleanupComplete'] = False
+    if changed == 'running': rows['stopped']['service']['MainPID'] = '123'
+    if changed == 'pending': rows['stopped']['updates']['pendingApp'] = {'unknown': True}
+    if changed == 'pointer': rows['stopped']['pointer'] = {'generation': 'old'}
+    if changed == 'chat': rows['stopped']['preservation'].pop(f.maintenance_id('held-chat'))
+    if changed == 'repair': rows['stopped']['operation']['phase'] = 'unknown'
+    save()
+    if changed == 'hash':
+        Path(request['evidence']['stopped']['path']).write_text('{}')
+    if changed == 'alias':
+        path = Path(request['evidence']['stopped']['path'])
+        path.rename(path.with_name('original.json'))
+        path.symlink_to(path.with_name('original.json'))
+    with pytest.raises(ValueError):
+        f.retained_evidence(request)
+
+
+@pytest.fixture
+def retained_final(tmp_path, monkeypatch):
+    from amplifier_web import consumer_installation, consumer_setup_operations, application_generations
+    f = public_fixture()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.root, proof.host = tmp_path, SimpleNamespace(home=tmp_path / 'app')
+    proof.value = {'target': {'recipe': {'manifest': {'sha256': 'actual45'}}}}
+    stage = {'version': '0.141.45', 'source': 'actual45', 'generation': 'generation', 'attemptId': 'original-stage'}
+    operation = {'id': 'a'*32, 'phase': 'ready', 'kind': 'consumer',
+        'settlement': {'generation': 'generation', 'sourceInstanceId': 'intermediate45'},
+        'repair': {'expectedRestart': {'sourceInstanceId': 'intermediate45'}}}
+    updates = {'phase': 'installed', 'applicationResult': {'phase': 'restart-ack', 'attemptId': operation['id'], 'revision': 'actual45'}}
+    health = {'ok': True, 'app': 'amplifier-unified', 'version': '0.141.45', 'revision': 'actual45', 'instanceId': 'stable45'}
+    installed = {'version': '0.141.45', 'revision': 'actual45'}
+    proof.prior = {'stage': stage, 'cleanupProfiles': {'profiles': 'same'}, 'cleanupSessions': {}}
+    proof.record = {}
+    proof.health = lambda target: health
+    proof.state = lambda: {'updates': updates}
+    proof.original_protected = proof.retained_protected = lambda: {'allThreeChats': 'same'}
+    proof.independent_profiles = lambda: proof.prior['cleanupProfiles']
+    proof.owned_draft = lambda sid: ''
+    proof.action = proof.effect = lambda *a, **kw: pytest.fail('Passive final phase issues no mutations')
+    saves = []
+    proof.save = lambda: saves.append(dict(proof.record))
+    state = {'pointer': None}
+    monkeypatch.setattr(consumer_installation, 'record', lambda home: installed)
+    monkeypatch.setattr(consumer_setup_operations, 'read', lambda path: operation)
+    monkeypatch.setattr(application_generations, 'binding_bytes', lambda home: state['pointer'])
+    return f, proof, health, updates, installed, operation, state, saves
+
+
+def test_retained_verify_uses_real_settled_predicate_without_replaying_actions(retained_final):
+    f, proof, _, _, _, _, _, saves = retained_final
+    proof.verify()
+    assert saves[0]['status'] == 'complete' and saves[0]['effects'] is False
+    assert saves[0]['scope']['stableSlotSettlement'] is True
+    assert saves[0]['serviceStop'] == 'external owner next'
+
+
+@pytest.mark.parametrize('changed', ['pointer', 'preparing', 'generation', 'source', 'first-ack-only', 'pending', 'same-instance', 'protected'])
+def test_retained_final_refuses_unsettled_or_changed_owner_without_effect(retained_final, changed):
+    f, proof, health, updates, installed, operation, state, saves = retained_final
+    if changed == 'pointer': state['pointer'] = b'still-active'
+    if changed == 'preparing': operation['phase'] = 'preparing'
+    if changed == 'generation': operation['settlement']['generation'] = 'newer'
+    if changed == 'source': installed['revision'] = 'other'
+    if changed == 'first-ack-only': updates['applicationResult']['attemptId'] = 'original-stage'
+    if changed == 'pending': updates['pendingRestart'] = {'unknown': True}
+    if changed == 'same-instance': health['instanceId'] = 'intermediate45'
+    if changed == 'protected': proof.retained_protected = lambda: {'allThreeChats': 'changed'}
+    with pytest.raises(ValueError):
+        proof.verify()
+    assert not saves
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Native Linux account and actual installed interpreter identity')
+def test_shared_installed_admission_accepts_exact_new_stable_version_only(maintenance_admission):
+    f, value, resource, observed = maintenance_admission
+    selected = {'version': '0.141.45', 'source': '02f52f24395a27398085f73973ee18126867f76f',
+                'recipe': {'manifest': {'sha256': 'f'*64}}}
+    observed.update(version=selected['version'], source=selected['source'], manifest='f'*64)
+    assert f.installed44_admitted(value, resource, selected, value['settingsSha256']) is value
+    observed['source'] = f.MAINTENANCE_SOURCE
+    with pytest.raises(ValueError):
+        f.installed44_admitted(value, resource, selected, value['settingsSha256'])
+
+
+@pytest.mark.parametrize('role', ['held', 'work', 'extra'])
+def test_retained_cleanup_refuses_foreign_chat_before_clearing_any_draft(role):
+    f = public_fixture()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.original = {'preservation': {'old-original': 'kept'}}
+    proof.record = {}
+    proof.action = lambda *a, **kw: pytest.fail('No mutation before exact cleanup ownership')
+    chats = {name: proof.chat_id(name) for name in ('work', 'held')}
+    chats[role] = 'old-original'
+    with pytest.raises(ValueError, match='only the two new'):
+        proof.cleanup_chats(SimpleNamespace(require_no_inference=lambda: None, requests=[]), chats, retain=True)

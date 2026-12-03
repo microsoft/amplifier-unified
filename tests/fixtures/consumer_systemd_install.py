@@ -407,13 +407,16 @@ class InstalledJourney:
             return result
         return self.effect(label, perform)
 
+    def journey_http(self, method, path, payload=None, **kwargs):
+        return self.host.http(method, path, payload, **kwargs)
+
     def action(self, step, action, args, *, refused=False):
         identity = self.action_id(step)
         if self.host.command(identity)[0] or step in self.record['actions']:
             raise RuntimeError('The original action already exists; do not replay it')
         self.record['actions'][step] = {'id': identity, 'action': action, 'status': 'issued'}
         self.save()
-        receipt = self.host.http('POST', '/api/actions', {'id': identity, 'action': action, 'args': args},
+        receipt = self.journey_http('POST', '/api/actions', {'id': identity, 'action': action, 'args': args},
                                  expected_status=409 if refused else 200)
         if refused:
             if self.host.command(identity)[0]:
@@ -425,7 +428,7 @@ class InstalledJourney:
         return receipt
 
     def state(self):
-        return self.host.http('GET', '/api/state')
+        return self.journey_http('GET', '/api/state')
 
     def saved_record(self, kind, identity):
         from contextlib import closing
@@ -511,12 +514,18 @@ class InstalledJourney:
                 'dataIdentity': auth.data_identity(self.host.home),
                 'browserIdentity': proof_api().digest(proof_api().read(self.host.home / 'config/auth/session-secret', secret=True))}
 
-    def seed_chats(self):
+    def chat_id(self, role):
         import uuid
+        return ('5df78934-bd1c-5984-b104-a02c7f798b30' if role == 'work'
+                else str(uuid.uuid5(uuid.NAMESPACE_URL, CASE + '/' + role)))
+
+    def draft_args(self, held):
+        return {'patch': {'draft': 'Keep this unsent installed-update draft.'}}
+
+    def seed_chats(self):
         chats = {}
         for role in ('work', 'held'):
-            wanted = ('5df78934-bd1c-5984-b104-a02c7f798b30' if role == 'work'
-                      else str(uuid.uuid5(uuid.NAMESPACE_URL, CASE + '/' + role)))
+            wanted = self.chat_id(role)
             result = self.action(role + '-chat', 'session.create', {'id': wanted, 'title': 'Owned installed update ' + role,
                 'bundle': 'work', 'location': {'kind': 'managed'}, 'select': False,
                 'selection': {'instance': CASE, 'model': 'gpt-4.1-mini'}})
@@ -530,7 +539,7 @@ class InstalledJourney:
         self.action('held-input', 'conversation.send', {'sessionId': held, 'deliveryMode': 'after_turn',
             'text': 'Keep this original held input unsent.',
             'expectedInterruptionRevision': self.host.session(held)['interruptionRevision']})
-        self.action('draft', 'view.update', {'patch': {'draft': 'Keep this unsent installed-update draft.'}})
+        self.action('draft', 'view.update', self.draft_args(held))
         return chats
 
     def journey(self):
@@ -612,19 +621,28 @@ class InstalledJourney:
             self.exercise_update(provider, chats, before, already_checked=True)
         self.complete()
 
-    def exercise_update(self, provider, chats, before, *, already_checked=False):
-        import shlex
+    def work_spec(self, already_checked):
         import uuid
-        from concurrent.futures import ThreadPoolExecutor
-        from amplifier_web import consumer_runtime
-        from consumer_wsl_service_update import wait_for_settlement
-        held, work = chats['held'], chats['work']
         directory = self.output / ('owned-work-after-check' if already_checked else 'owned-work')
-        directory.mkdir(mode=0o700)
-        work_value = {'schemaVersion': 1, 'uid': os.getuid(), 'directory': str(directory),
+        return {'schemaVersion': 1, 'uid': os.getuid(), 'directory': str(directory),
             'nonce': uuid.uuid4().hex, 'seconds': 480,
             'python': str(self.root / 'bootstrap/python/bin/python3.13'),
             'fixtureSha256': self.value['fixtureHashes']['consumer_systemd_install.py']}
+
+    def work_ready(self, witness, value):
+        pass
+
+    def settle(self, stage):
+        from consumer_wsl_service_update import wait_for_settlement
+        return wait_for_settlement(self.host, stage, self.host.home, self.record)
+
+    def exercise_update(self, provider, chats, before, *, already_checked=False):
+        import shlex
+        from concurrent.futures import ThreadPoolExecutor
+        held, work = chats['held'], chats['work']
+        work_value = self.work_spec(already_checked)
+        directory = Path(work_value['directory'])
+        directory.mkdir(mode=0o700)
         request = directory / 'request.json'
         proof_api().write(request, work_value)
         command = shlex.join([work_value['python'], '-B', '-I', str(Path(__file__).resolve()), '--owned-work', str(request)])
@@ -633,6 +651,7 @@ class InstalledJourney:
         self.observe(lambda state: (directory / 'ready.json').exists(), 'ordinary approved foreground work')
         witness = json.loads(proof_api().read(directory / 'ready.json', secret=True))
         require_work(witness, work_value)
+        self.work_ready(witness, work_value)
         self.record['workWitness'] = witness
         work_before = work_preservation(self.host.session(work))
         self.record['workPreservedBefore'] = work_before
@@ -640,7 +659,7 @@ class InstalledJourney:
         if not already_checked:
             self.action('check', 'updates.check', {})
         target = self.value['target']
-        application = self.observe(lambda state: checked_application(state, target), 'public43 check')
+        application = self.observe(lambda state: checked_application(state, target), 'public ' + target['version'] + ' check')
         self.record['publicSelection'] = application
         self.action('app', 'updates.app', {})
         updates = self.observe(lambda state: staged_application(state, target, work),
@@ -670,7 +689,7 @@ class InstalledJourney:
         if (waiting['drain'].get('waitForIdle') != {'requestId': wait_a}
                 or self.host.command(wait_a)[1].get('requestId') != wait_a):
             raise RuntimeError('The original wait lacks its persisted intent and receipt')
-        duplicate = self.host.http('POST', '/api/actions', {'id': wait_a, 'action': 'updates.waitForIdle', 'args': selected})
+        duplicate = self.journey_http('POST', '/api/actions', {'id': wait_a, 'action': 'updates.waitForIdle', 'args': selected})
         if duplicate.get('duplicate') is not True:
             raise RuntimeError('The original wait was not observed idempotently')
         # Effects are independent HTTP submissions; the server admission lock
@@ -732,7 +751,7 @@ class InstalledJourney:
             time.sleep(.1)
         stage = {'source': target['source'], 'version': target['version'],
                  'attemptId': selected['attemptId'], 'generation': selected['generation']}
-        health, final, operation, ack = wait_for_settlement(self.host, stage, self.host.home, self.record)
+        health, final, operation, ack = self.settle(stage)
         if ack is None:
             raise ValueError('The first update restart acknowledgement was not observed')
         self.record.update(firstRestartAck=ack, finalHealth=health, finalUpdates=final, settlement=operation)
@@ -748,10 +767,18 @@ class InstalledJourney:
         if (self.record['afterService'].get('InvocationID') == self.record['beforeService'].get('InvocationID')
                 or self.record['afterService'].get('MainPID') == self.record['beforeService'].get('MainPID')):
             raise ValueError('No actual service restart was witnessed')
+        self.verify_payloads()
+        self.cleanup_chats(provider, chats, retain=already_checked)
+
+    def verify_payloads(self):
+        from amplifier_web import consumer_runtime
+        target = self.value['target']
         consumer_runtime.load_runtime(self.root / 'bootstrap', expected_sha256=target['recipe']['manifest']['sha256'])
         consumer_runtime.load_runtime(Path(self.value['controller']),
             expected_sha256=self.value['baseline']['recipe']['manifest']['sha256'])
         self.record['payloadInventories'] = 'full target and original external42 unchanged'
+
+    def cleanup_chats(self, provider, chats, *, retain):
         provider.require_no_inference()
         self.record['providerRequests'] = provider.requests
         self.action('provider-remove', 'providers.remove', {'id': CASE, 'scope': 'global'})
@@ -760,7 +787,7 @@ class InstalledJourney:
             self.action('archive-' + role, 'session.archive', {'id': sid})
         self.observe(lambda state: all(self.host.archived(sid) for sid in chats.values()), 'owned chat archive')
         self.effect('stop', lambda: stopped(self.root))
-        self.cleanup_registration(retain=already_checked)
+        self.cleanup_registration(retain=retain)
 
     def cleanup_registration(self, *, retain):
         stopped_effect = self.record['effects'].get('stop') or {}
@@ -794,7 +821,7 @@ class InstalledJourney:
         identity = self.action_id('refused-send-' + str(index + 1))
         if self.host.command(identity)[0]:
             raise RuntimeError('The refusal already belongs to an original command')
-        result = self.host.http('POST', '/api/actions', {'id': identity, 'action': 'conversation.send',
+        result = self.journey_http('POST', '/api/actions', {'id': identity, 'action': 'conversation.send',
             'args': {'sessionId': sid, 'text': 'This new input must not be admitted.'}}, expected_status=409)
         if result.get('code') != 'update_waiting_for_idle' or self.host.command(identity)[0]:
             raise RuntimeError('The new send was not refused before command admission')
@@ -1278,8 +1305,12 @@ def maintenance_request(value):
 
 def maintenance_admitted(value, resource):
     """Fresh identity proof; no boot, service command, HTTP or output before it."""
-    import re
     value = maintenance_request(value)
+    return installed44_admitted(value, resource, value['release'], value['settingsSha256'])
+
+
+def installed44_admitted(value, resource, release, settings_sha256):
+    import re
     closed(resource, ('schemaVersion', 'guestUuid', 'taskId', 'uid', 'home',
                       'managerNamespace', 'initNamespace', 'managerPid', 'managerBirth'), 'resource proof')
     if (sys.platform != 'linux' or os.getuid() != 20073 or str(Path.home()) != value['home']
@@ -1310,10 +1341,10 @@ def maintenance_admitted(value, resource):
     if (str(locations['home']) != str(root / 'app') or locations['shared'] != root / 'shared'
             or Path(sys.executable).resolve() != runtime.python.resolve()
             or not Path(amplifier_web.__file__).resolve().is_relative_to(root / 'bootstrap')
-            or (runtime.manifest['version'], runtime.manifest['source']) != ('0.141.44', MAINTENANCE_SOURCE)
-            or runtime.sha256 != value['release']['manifestSha256']
-            or hashlib.sha256(proof_api().read(root / 'shared/settings.yaml')).hexdigest() != value['settingsSha256']):
-        raise ValueError('Use the actual stable installed44 interpreter, payload and retained settings')
+            or (runtime.manifest['version'], runtime.manifest['source']) != (release['version'], release['source'])
+            or runtime.sha256 != release.get('manifestSha256', (release.get('recipe') or {}).get('manifest', {}).get('sha256'))
+            or hashlib.sha256(proof_api().read(root / 'shared/settings.yaml')).hexdigest() != settings_sha256):
+        raise ValueError('Use the actual stable selected interpreter, payload and retained settings')
     registration = service.registration(root / 'app')
     if not service.registration_targets(registration[1], home=root / 'app', launcher=root / 'bin/amplifier-unified',
             workspace=locations['workspace'], ownership=locations['ownership']):
@@ -1987,7 +2018,403 @@ class InstalledMaintenance(InstalledJourney):
         self.save()
 
 
+RETAINED_UPDATE = 'installed-014144-to-014145-wait-cancel'
+RETAINED_QUALIFICATION = '53f9c3a75ebf08d58b3c6e94c23be8b6b4f512eea0155df72785347457f61be0'
+RETAINED_STOPPED = 'cbf0329fcc7e5a5338b7c904d98a257ca84ece64b0a05fce7220c2774f6a3992'
+RETAINED_STEPS = ('work-chat', 'held-chat', 'work-naming', 'held-naming', 'held-stop', 'held-input',
+    'draft', 'check', 'work', 'app', 'wait-a', 'cancel-a', 'wait-b', 'stale-cancel-a',
+    'refused-send-1', 'refused-send-2', 'refused-tool', 'clear-owned-draft', 'archive-work', 'archive-held')
+
+
+def retained_id(step):
+    import uuid
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, RETAINED_UPDATE + ':' + step))
+
+
+def retained_request(value):
+    import re
+    from amplifier_web.consumer_composition import validate_recipe
+    closed(value, ('schemaVersion', 'case', 'home', 'uid', 'root', 'output', 'port', 'baseline',
+                   'target', 'provider', 'fixtureHashes', 'evidence'), 'retained update request')
+    if (type(value['schemaVersion']) is not int or value['schemaVersion'] != 1
+            or value['case'] != RETAINED_UPDATE or type(value['uid']) is not int or value['uid'] != 20073
+            or value['home'] != '/home/lifecycle42' or type(value['port']) is not int or value['port'] != 18461
+            or value['root'] != value['home'] + '/Installed Amplifier 014142'
+            or value['output'] != value['home'] + '/' + RETAINED_UPDATE):
+        raise ValueError('Only the distinct retained44 update case is admitted')
+    baseline = closed(value['baseline'], ('version', 'source', 'manifestSha256', 'recipeSha256',
+        'publicGateSha256', 'completedRepairOperation'), 'genuine installed44 baseline')
+    target = closed(value['target'], ('version', 'source', 'recipe', 'recipeSha256', 'publicGateSha256'), 'public45 target')
+    if (baseline['version'] != '0.141.44' or baseline['source'] != MAINTENANCE_SOURCE
+            or baseline['manifestSha256'] != 'f40e9d333ba127e9679c80347dfca5f75d735cd2c5cc117e47c8d4b7e4208cea'
+            or baseline['recipeSha256'] != '274feafd98987dbe9a82e389dffe252898e08736d960179e2874e12e48c76888'
+            or baseline['completedRepairOperation'] != 'dbaef7c553754e638daae5ea551af329'
+            or target['version'] != '0.141.45' or target['source'] != '02f52f24395a27398085f73973ee18126867f76f'
+            or any(not re.fullmatch('[a-f0-9]{64}', str(selected[key])) for selected in (baseline, target)
+                   for key in ('recipeSha256', 'publicGateSha256'))):
+        raise ValueError('Both actual release identities must be bound before effects')
+    recipe = validate_recipe(target['recipe'], target='linux-aarch64')
+    if (recipe['version'], recipe['revision'], recipe['sequence']) != (target['version'], target['source'], 44):
+        raise ValueError('The final public45 recipe differs from its selected source')
+    if value['provider'] != {'id': CASE, 'module': 'provider-openai', 'baseUrl': 'http://127.0.0.1:44051/v1'}:
+        raise ValueError('The saved synthetic provider must remain unchanged')
+    hashes = closed(value['fixtureHashes'], FIXTURES, 'maintained sources')
+    if any(not re.fullmatch('[a-f0-9]{64}', str(item)) for item in hashes.values()):
+        raise ValueError('Every maintained source needs its tested digest')
+    evidence = closed(value['evidence'], ('qualification', 'stopped', 'targetGate'), 'original evidence')
+    for name, sha in (('qualification', RETAINED_QUALIFICATION), ('stopped', RETAINED_STOPPED),
+                      ('targetGate', target['publicGateSha256'])):
+        row = closed(evidence[name], ('path', 'sha256'), name)
+        path = Path(row['path'])
+        if row['sha256'] != sha or path.parent != Path(value['home']) / (RETAINED_UPDATE + '-inputs') or path.name != name + '.json':
+            raise ValueError('The exact original evidence or its owned input path changed')
+    return value
+
+
+def retained_evidence(value):
+    found = {}
+    for name, row in value['evidence'].items():
+        path = Path(row['path'])
+        if path.resolve() != path or path.parent.stat().st_uid != os.getuid():
+            raise ValueError('An original evidence path is aliased or foreign')
+        raw = proof_api().read(path, secret=True)
+        if hashlib.sha256(raw).hexdigest() != row['sha256']:
+            raise ValueError('An original evidence file changed')
+        found[name] = json.loads(raw)
+    baseline, target = value['baseline'], value['target']
+    qualification, seen, gate = (found[name] for name in ('qualification', 'stopped', 'targetGate'))
+    if (qualification.get('status') != 'completed-with-preserved-fixture-failures'
+            or qualification['final']['guest']['status'] != 'Stopped'
+            or qualification['final']['guest']['guestUuid'] != GUEST
+            or qualification['final']['guest']['taskId'] != TASK
+            or qualification['final']['service']['MainPID'] != '0'
+            or qualification['final']['service']['ActiveState'] != 'inactive'
+            or qualification['final']['ownedCleanupComplete'] is not True
+            or qualification['final']['threeChatWitnesses'] != seen['preservation']
+            or set(seen['preservation']) != {*ORIGINAL_CHATS, maintenance_id('held-chat')}
+            or seen['activeAppRepairFixtureProcesses'] or seen['pointer'] is not None
+            or seen['syntheticListenerClosed'] is not True or not no_pending(seen['updates'])
+            or seen['service']['MainPID'] != '0' or seen['service']['ActiveState'] != 'inactive'
+            or (seen['manifest']['version'], seen['manifest']['source'], seen['manifest']['sha256']) !=
+                (baseline['version'], baseline['source'], baseline['manifestSha256'])
+            or seen['operation']['id'] != baseline['completedRepairOperation']
+            or seen['operation']['phase'] != 'installed'
+            or gate.get('version') != target['version'] or gate.get('source') != target['source']
+            or gate.get('status') != 'public-application-and-all-six-native-package-checks-and-all-channels-passed'
+            or gate.get('normalSelections') != 18 or gate.get('sourceChecks', {}).get('failed') != 0):
+        raise ValueError('Original stopped baseline or full public45 gate is incomplete')
+    return seen
+
+
+class RetainedUpdate(InstalledJourney):
+    """One retained44 action original; later verify is read-only after controller exit."""
+    def __init__(self, value, resource, *, terminal=None):
+        from amplifier_web import consumer_installation, consumer_setup_operations, application_generations
+        self.value = retained_request(value)
+        self.original = retained_evidence(value)
+        selected = value['target'] if terminal else value['baseline']
+        installed44_admitted(value, resource, selected, self.original['protected']['connections'])
+        self.root, self.output = Path(value['root']), Path(value['output'])
+        self.client, self.active_work = retained_id('client'), None
+        self.attached = terminal is not None
+        self.host = proof_api().Host(self.root / 'app')
+        self.read_only = terminal is not None
+        self.path = self.output / ('verify.json' if terminal else 'journey.json')
+        if self.path.exists() or not terminal and self.output.exists():
+            raise ValueError('The original phase exists; never replay it')
+        if terminal:
+            self.prior = self.terminal_record(terminal)
+            self.record = {'schemaVersion': 1, 'case': RETAINED_UPDATE, 'phase': 'verify',
+                'requestDigest': proof_api().digest(value), 'original': terminal, 'status': 'started'}
+            return
+        installed = consumer_installation.record(self.host.home)
+        operation = consumer_setup_operations.read(self.root / consumer_setup_operations.RECORD)
+        if (installed != self.original['installed'] or operation != self.original['operation']
+                or application_generations.binding_bytes(self.host.home) is not None):
+            raise ValueError('The genuine installed44 private binding changed')
+        self.require_idle()
+        if self.retained_protected() != self.original_protected():
+            raise ValueError('The stopped original protected state changed before admission')
+        from contextlib import closing
+        with closing(self.host.database()) as db:
+            if db.execute('SELECT 1 FROM client_views WHERE id=?', (self.client,)).fetchone():
+                raise ValueError('The new client already exists')
+        if (any(self.host.command(retained_id(step))[0] for step in RETAINED_STEPS)
+                or any(self.host.session(self.chat_id(role)) for role in ('work', 'held'))):
+            raise ValueError('A new action or chat already exists; never replay it')
+        self.output.mkdir(mode=0o700)
+        self.record = {'schemaVersion': 1, 'case': RETAINED_UPDATE, 'phase': 'journey',
+            'requestDigest': proof_api().digest(value), 'status': 'started', 'actions': {}, 'effects': {},
+            'controller': {'pid': os.getpid(), 'birth': process_birth(os.getpid())}, 'cleanup': 'not attempted'}
+        self.save()
+
+    def action_id(self, step):
+        if step not in RETAINED_STEPS:
+            raise ValueError('This retained case owns no such mutation')
+        return retained_id(step)
+
+    def chat_id(self, role):
+        return retained_id(role + '-chat')
+
+    def draft_args(self, held):
+        return {'sessionId': held, 'patch': {'draft': 'Keep this unsent installed-update draft.'}}
+
+    def api(self, method, path, payload=None, **kwargs):
+        if self.read_only and method != 'GET':
+            raise ValueError('Final verification cannot issue an action or attach a client')
+        if self.active_work:
+            self.require_active_work()
+        scoped = path + ('&' if '?' in path else '?') + 'clientId=' + self.client if self.attached else path
+        return self.host.http(method, scoped, payload, **kwargs)
+
+    def journey_http(self, method, path, payload=None, **kwargs):
+        return self.api(method, path, payload, **kwargs)
+
+    def require_idle(self):
+        updates = self.saved_record('global', 'updates') or {}
+        drain = updates.get('drain') or {}
+        management = self.saved_record('global', 'management') or {}
+        if (not no_pending(updates) or updates.get('phase') in
+                {'checking', 'staging', 'installing', 'activating', 'awaiting_restart', 'interrupted', 'error'}
+                or drain.get('waitForIdle') or drain.get('phase') not in {None, 'released'}
+                or management.get('phase') in {'working', 'queued', 'unknown'}):
+            raise ValueError('An existing operation is active or unknown')
+        for sid in self.original['preservation']:
+            row = self.host.session(sid)
+            work_preservation(row)
+            if not row or row.get('status') == 'running' or row.get('execution'):
+                raise ValueError('An original chat has active or unknown work')
+
+    def original_protected(self):
+        seen = self.original
+        return {'chats': seen['preservation'], 'settings': seen['settings'], 'tls': seen['tls'],
+            'chatLabels': {sid: {key: row.get(key) for key in ('title', 'archivedAt')}
+                           for sid, row in seen['sessions'].items()},
+            'dataIdentity': seen['dataIdentity'], 'browserIdentity': seen['browserIdentity'],
+            'registration': seen['protected']['serviceRegistration'], 'connections': seen['protected']['connections'],
+            'config': {key: item for key, item in seen['protected']['config'].items()
+                       if key != 'config/consumer-installation.json'},
+            'locks': seen['protected']['coordinationLocks'], 'view': seen['view'],
+            'retention': seen['resetRetention'], 'oldFailures': seen['oldFailures']}
+
+    def retained_protected(self):
+        from amplifier_web import deployment_service, auth
+        # The installation receipt is expected to change with the actual app
+        # selection; it is checked by the canonical installed owner at both ends.
+        # Every independent config file, preference and original chat remains exact.
+        shared = InstalledMaintenance.protected_maintenance(self)
+        return {'chats': shared['chats'], 'settings': self.saved_record('global', 'settings'),
+            'chatLabels': {sid: {key: self.host.session(sid).get(key) for key in ('title', 'archivedAt')}
+                           for sid in self.original['preservation']},
+            'tls': proof_api().tls_material(self.host.home), 'dataIdentity': auth.data_identity(self.host.home),
+            'browserIdentity': proof_api().digest(proof_api().read(self.host.home / 'config/auth/session-secret', secret=True)),
+            'registration': shared['serviceRegistration'], 'connections': shared['connections'],
+            'config': {key: item for key, item in shared['config'].items() if key != 'config/consumer-installation.json'},
+            'locks': shared['coordinationLocks'], 'view': self.saved_record('global', 'view'),
+            'retention': InstalledMaintenance.retention(self),
+            'oldFailures': {name: proof_api().digest(proof_api().read(Path(name), secret=True))
+                            for name in self.original['oldFailures']}}
+
+    def independent_profiles(self):
+        from contextlib import closing
+        with closing(self.host.database()) as db:
+            clients = db.execute('SELECT id,value FROM client_views LIMIT 101').fetchall()
+            shell = db.execute("SELECT kind,id,value FROM shell_records WHERE kind NOT IN ('change','command') LIMIT 1001").fetchall()
+            if len(clients) > 100 or len(shell) > 1000:
+                raise ValueError('The bounded independent profile evidence is too large')
+            return {'clients': {key: json.loads(raw) for key, raw in clients if key != self.client},
+                    'shell': {kind + ':' + key: json.loads(raw) for kind, key, raw in shell if key != self.client},
+                    'notifications': proof_api().digest(proof_api().read(self.host.home / 'config/notifications.json')),
+                    'archives': {sid: self.host.archived(sid) for sid in self.original['preservation']},
+                    'backupFiles': {identity: proof_api().digest(proof_api().read(
+                        self.host.home / 'backups' / identity / 'private-state.tar.gz', secret=True))
+                        for identity in self.original['resetRetention']['operations']}}
+
+    def owned_draft(self, sid):
+        from contextlib import closing
+        with closing(self.host.database()) as db:
+            row = db.execute('SELECT value FROM client_views WHERE id=?', (self.client,)).fetchone()
+            if row is None:
+                raise ValueError('The new owned client view is missing')
+            return (json.loads(row[0]).get('drafts') or {}).get(sid)
+
+    def protected(self, sid):
+        return {**super().protected(sid), 'ownedDraft': self.owned_draft(sid),
+                'originals': self.retained_protected(), 'profiles': self.independent_profiles()}
+
+    def work_spec(self, already_checked):
+        if not already_checked:
+            raise ValueError('Public45 must be checked before bounded work begins')
+        return {**super().work_spec(False), 'nonce': '0420135844dd42b7b22a47225101a9d6'}
+
+    def work_ready(self, witness, value):
+        self.active_work = witness, value
+
+    def require_active_work(self):
+        witness, value = self.active_work
+        require_work(witness, value)
+        directory = Path(value['directory'])
+        result = (self.saved_record('global', 'managementResults') or {}).get(self.action_id('work')) or {}
+        if (any((directory / name).exists() for name in ('release.json', 'completed.json'))
+                or result.get('phase') in {'ready', 'error'}):
+            raise ValueError('The bounded original work ended before this decision')
+
+    def effect(self, name, function):
+        if self.read_only:
+            raise ValueError('Final verification has no effect authority')
+        if name == 'release-owned-command':
+            self.require_active_work()
+        result = super().effect(name, function)
+        if name == 'release-owned-command':
+            self.active_work = None
+        return result
+
+    def run(self):
+        with NoInference(port=continuation_port(self.value['provider'])) as provider:
+            initial_service = service_state()
+            if initial_service.get('MainPID') == '0' and initial_service.get('ActiveState') == 'inactive':
+                self.effect('normal-start', lambda: native([self.root / 'bin/amplifier-unified', 'service', 'start', '--json'], timeout=180))
+            elif initial_service.get('ActiveState') != 'active' or int(initial_service.get('MainPID', '0')) <= 1:
+                raise ValueError('The original service state is unknown')
+            self.record['beforeHealth'] = self.health(self.value['baseline'])
+            self.record['beforeService'] = service_state()
+            self.require_idle()
+            state = self.state()
+            if (self.retained_protected() != self.original_protected() or not preferences_off(state)
+                    or state['updates'].get('blockers')):
+                raise ValueError('Normal startup changed the retained state or update preferences')
+            self.record['originalProfiles'] = self.independent_profiles()
+            InstalledMaintenance.attach(self, 'attach-client')
+            self.attached = True
+            chats = self.seed_chats()
+            before = self.protected(chats['held'])
+            queue = before['session'].get('queuedMessages') or {}
+            if (queue.get('status') != 'held' or len(queue.get('items') or []) != 1
+                    or before['ownedDraft'] != self.draft_args(chats['held'])['patch']['draft']):
+                raise ValueError('The new input was not held')
+            self.record.update(chats=chats, preservedBefore=before)
+            self.action('check', 'updates.check', {})
+            self.record['publicSelection'] = self.observe(lambda state: checked_application(state, self.value['target']), 'public45 check before work')
+            self.save()
+            self.exercise_update(provider, chats, before, already_checked=True)
+        self.record.update(status='awaiting-stable-settlement', listenerClosed=True,
+            next='Confirm this controller has exited, observe normal stable settlement externally, then verify once')
+        self.save()
+
+    def settle(self, stage):
+        from consumer_wsl_service_update import completed
+        self.record['stage'] = stage
+        deadline = time.monotonic() + 360
+        while True:
+            try:
+                health, updates = self.host.http('GET', '/api/health'), self.state()['updates']
+            except (OSError, ValueError, RuntimeError) as error:
+                self.record.setdefault('transientReadErrors', []).append(type(error).__name__)
+            else:
+                if updates.get('phase') in {'error', 'interrupted'}:
+                    raise RuntimeError('The original installed update failed')
+                if completed(health, updates, stage):
+                    return health, updates, None, updates['applicationResult']
+            if time.monotonic() >= deadline:
+                raise TimeoutError('The original first restart acknowledgement is unconfirmed')
+            time.sleep(1)
+
+    def verify_payloads(self):
+        from amplifier_web import application_generations, consumer_updates, consumer_installation
+        selected = application_generations.active(self.host.home)
+        stage = self.record['stage']
+        if not selected or any(selected.get(key) != stage[key] for key in ('generation', 'version')) or selected['revision'] != stage['source']:
+            raise ValueError('The actual active45 generation changed')
+        runtime = consumer_updates.selected_runtime(selected['folder'], selected)
+        if runtime.sha256 != self.value['target']['recipe']['manifest']['sha256']:
+            raise ValueError('The active45 payload differs from its exact target manifest')
+        if consumer_installation.baseline_runtime(self.host.home).sha256 != self.value['baseline']['manifestSha256']:
+            raise ValueError('The protected original44 bootstrap changed before controller exit')
+        self.record['payloadInventories'] = 'full selected45 and original installed44; stable settlement still pending'
+
+    def cleanup_chats(self, provider, chats, *, retain):
+        provider.require_no_inference()
+        if (chats != {role: self.chat_id(role) for role in ('work', 'held')}
+                or any(sid in self.original['preservation'] for sid in chats.values())):
+            raise ValueError('Cleanup may archive only the two new owned chats')
+        self.record['providerRequests'] = provider.requests
+        self.action('clear-owned-draft', 'view.update', {'sessionId': chats['held'], 'patch': {'draft': ''}})
+        for role, sid in chats.items():
+            self.action('archive-' + role, 'session.archive', {'id': sid})
+        self.observe(lambda state: all(self.host.archived(sid) for sid in chats.values()), 'new owned chat archive')
+        if (self.retained_protected() != self.original_protected()
+                or self.independent_profiles() != self.record['originalProfiles']
+                or self.owned_draft(chats['held']) != ''):
+            raise ValueError('Scoped cleanup changed an original protected scope')
+        self.record['cleanup'] = {'ownedChatsArchived': True, 'ownedDraftCleared': True,
+            'providerUnchanged': True, 'serviceRegistrationRetained': True, 'serviceStop': 'after final passive verification'}
+        self.record['cleanupSessions'] = {sid: work_preservation(self.host.session(sid)) for sid in chats.values()}
+        self.record['cleanupProfiles'] = self.independent_profiles()
+
+    def terminal_record(self, descriptor):
+        import re
+        closed(descriptor, ('path', 'sha256', 'pid', 'birth', 'exitCode'), 'original controller terminal')
+        if (descriptor['path'] != str(self.output / 'journey.json') or descriptor['exitCode'] != 0
+                or type(descriptor['exitCode']) is not int or type(descriptor['pid']) is not int
+                or descriptor['pid'] <= 1 or not re.fullmatch('[1-9][0-9]*', str(descriptor['birth']))
+                or not re.fullmatch('[a-f0-9]{64}', str(descriptor['sha256']))
+                or process_birth(descriptor['pid']) == descriptor['birth']):
+            raise ValueError('The original controller has not confirmed normal exit')
+        raw = proof_api().read(Path(descriptor['path']), secret=True)
+        if proof_api().digest(raw) != descriptor['sha256']:
+            raise ValueError('The original controller outcome changed')
+        prior = json.loads(raw)
+        if (prior.get('status') != 'awaiting-stable-settlement' or prior.get('listenerClosed') is not True
+                or prior.get('requestDigest') != proof_api().digest(self.value)
+                or prior.get('controller') != {'pid': descriptor['pid'], 'birth': descriptor['birth']}
+                or prior.get('cleanup', {}).get('providerUnchanged') is not True):
+            raise ValueError('The original action journey is incomplete or unknown')
+        require_tool_result(prior['toolResult'])
+        return prior
+
+    def verify(self):
+        from amplifier_web import consumer_installation, consumer_setup_operations, application_generations
+        from consumer_wsl_service_update import settled
+        prior = self.prior
+        health, updates = self.health(self.value['target']), self.state()['updates']
+        installed = consumer_installation.record(self.host.home)
+        operation = consumer_setup_operations.read(self.root / consumer_setup_operations.RECORD)
+        if not settled(health, updates, prior['stage'], installed, operation, application_generations.binding_bytes(self.host.home)):
+            raise ValueError('The normal stable-slot settlement has not completed; no action was issued')
+        if (self.retained_protected() != self.original_protected()
+                or self.independent_profiles() != prior['cleanupProfiles']
+                or any(work_preservation(self.host.session(sid)) != saved or not self.host.archived(sid)
+                       for sid, saved in prior['cleanupSessions'].items()) or self.owned_draft(self.chat_id('held')) != ''):
+            raise ValueError('Stable settlement changed protected data or owned cleanup')
+        self.record.update(status='complete', health=health, settlement=operation,
+            fullManifestSha256=self.value['target']['recipe']['manifest']['sha256'],
+            protection='all original scopes equal', effects=False, serviceStop='external owner next',
+            scope={'installedPublicUpdate': True, 'waitCancel': True, 'stableSlotSettlement': True,
+                   'modelInference': False, 'graphicalUI': False})
+        self.save()
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == '--retained-public-update':
+        parser = argparse.ArgumentParser(description='One retained44-to45 Wait/Cancel journey, then passive final verification')
+        parser.add_argument('--retained-public-update', type=Path, required=True)
+        parser.add_argument('--resource', type=Path, required=True)
+        parser.add_argument('--phase', choices=('journey', 'verify'), required=True)
+        parser.add_argument('--terminal', type=Path)
+        args = parser.parse_args()
+        if (args.phase == 'verify') != (args.terminal is not None):
+            raise ValueError('Only passive final verification consumes the original terminal descriptor')
+        value = json.loads(proof_api().read(args.retained_public_update, secret=True))
+        resource = json.loads(proof_api().read(args.resource, secret=True))
+        terminal = json.loads(proof_api().read(args.terminal, secret=True)) if args.terminal else None
+        proof = RetainedUpdate(value, resource, terminal=terminal)
+        try:
+            proof.verify() if terminal else proof.run()
+        except BaseException as error:
+            proof.record.update(status='failed-or-unknown', errorType=type(error).__name__, error=str(error))
+            proof.save()
+            raise
+        return
     if len(sys.argv) > 1 and sys.argv[1] == '--installed-maintenance':
         parser = argparse.ArgumentParser(description='One genuine installed44 preference Reset and external Repair')
         parser.add_argument('--installed-maintenance', type=Path, required=True)
