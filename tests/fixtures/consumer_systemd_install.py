@@ -350,13 +350,18 @@ def stopped(root):
 
 
 class InstalledJourney:
-    def __init__(self, value, resource, phase):
-        self.value = admitted(value, resource, phase)
+    def __init__(self, value, resource, phase, continuation=None):
+        self.value = admitted(value, resource, 'journey' if phase == 'after-check' else phase)
         self.root, self.output = Path(value['root']), Path(value['output'])
+        self.host = None
         if phase == 'install':
             if self.root.exists() or (Path.home() / '.config/systemd/user/amplifier-unified.service').exists():
                 raise ValueError('A prior installation or registration must not be overwritten')
             self.output.mkdir(mode=0o700)
+        elif phase == 'after-check':
+            self.original, self.terminal = continuation_records(value, continuation)
+            self.host = proof_api().Host(self.root / 'app')
+            self.require_original()
         else:
             before = json.loads(proof_api().read(self.output / 'install.json', secret=True))
             if before.get('status') != 'complete' or before.get('requestDigest') != proof_api().digest(value):
@@ -368,8 +373,12 @@ class InstalledJourney:
         self.record = {'schemaVersion': 1, 'case': CASE, 'phase': phase,
                        'requestDigest': proof_api().digest(value), 'status': 'started',
                        'actions': {}, 'effects': {}, 'cleanup': 'not attempted'}
+        if phase == 'after-check':
+            self.record['original'] = continuation
         self.save()
-        self.host = None
+
+    def action_id(self, step):
+        return continuation_id(step) if self.record.get('phase') == 'after-check' else command_id(step)
 
     def save(self):
         proof_api().write(self.path, self.record)
@@ -399,7 +408,7 @@ class InstalledJourney:
         return self.effect(label, perform)
 
     def action(self, step, action, args, *, refused=False):
-        identity = command_id(step)
+        identity = self.action_id(step)
         if self.host.command(identity)[0] or step in self.record['actions']:
             raise RuntimeError('The original action already exists; do not replay it')
         self.record['actions'][step] = {'id': identity, 'action': action, 'status': 'issued'}
@@ -525,11 +534,6 @@ class InstalledJourney:
         return chats
 
     def journey(self):
-        import shlex
-        import uuid
-        from concurrent.futures import ThreadPoolExecutor
-        from amplifier_web import consumer_runtime
-        from consumer_wsl_service_update import wait_for_settlement
         ready = self.setup({'schemaVersion': 1, 'action': 'start',
                             'operation': self.before_install['operation']}, 'online-start')
         if ready.get('status') != 'ready':
@@ -555,162 +559,231 @@ class InstalledJourney:
                 raise ValueError('The protected original input was not held')
             self.record.update(chats=chats, preservedBefore=before)
             self.save()
-            directory = self.output / 'owned-work'
-            directory.mkdir(mode=0o700)
-            work_value = {'schemaVersion': 1, 'uid': os.getuid(), 'directory': str(directory),
-                'nonce': uuid.uuid4().hex, 'seconds': 480,
-                'python': str(self.root / 'bootstrap/python/bin/python3.13'),
-                'fixtureSha256': self.value['fixtureHashes']['consumer_systemd_install.py']}
-            request = directory / 'request.json'
-            proof_api().write(request, work_value)
-            command = shlex.join([work_value['python'], '-B', '-I', str(Path(__file__).resolve()), '--owned-work', str(request)])
-            self.action('work', 'runtime.control', {'sessionId': work, 'operation': 'tool.invoke',
-                'args': {'name': 'bash', 'arguments': {'command': command, 'timeout': 600}}})
-            self.observe(lambda state: (directory / 'ready.json').exists(), 'ordinary approved foreground work')
-            witness = json.loads(proof_api().read(directory / 'ready.json', secret=True))
-            require_work(witness, work_value)
-            self.record['workWitness'] = witness
-            work_before = work_preservation(self.host.session(work))
-            self.record['workPreservedBefore'] = work_before
-            self.save()
+            self.exercise_update(provider, chats, before)
+        self.complete()
+
+    def require_original(self):
+        """Read only this known failed observer; never replay its earlier actions."""
+        original, terminal = self.original, self.terminal
+        health = self.health(self.value['baseline'])
+        if (any(health.get(key) != original['beforeHealth'].get(key)
+                for key in ('instanceId', 'dataIdentity', 'version', 'revision'))
+                or service_state() != original['beforeService']):
+            raise ValueError('The original installed baseline or service instance changed')
+        if (self.protected(original['chats']['held']) != original['preservedBefore']
+                or work_preservation(self.host.session(original['chats']['work'])) != original['workPreservedBefore']):
+            raise ValueError('The original chat, held input, draft or configuration changed')
+        if checked_application(self.state(), self.value['target']) is None:
+            raise ValueError('The original public check is no longer terminal')
+        witness = original['workWitness']
+        if process_birth(witness['pid']) == witness['birth']:
+            raise ValueError('The original bounded work is still running')
+        old_work = self.output / 'owned-work'
+        if (old_work / 'release.json').exists() or (old_work / 'completed.json').exists():
+            raise ValueError('The original work did not end at its recorded bound')
+        runtime = self.saved_record('runtime', original['chats']['work']) or {}
+        management = (self.saved_record('global', 'managementResults') or {}).get(original['actions']['work']['id'])
+        if (runtime.get('tool.invoke') != terminal['toolResult']
+                or management != terminal['management'] or management.get('phase') != 'ready'):
+            raise ValueError('The original work operation is not the recorded terminal result')
+        for step, action in original['actions'].items():
+            present, receipt = self.host.command(action['id'])
+            if not present or not isinstance(receipt, dict) or receipt != terminal['commandReceipts'][step]:
+                raise ValueError('An original admitted command receipt changed')
+        steps = ('work', 'app', 'wait-a', 'cancel-a', 'wait-b', 'stale-cancel-a',
+                 'refused-send-1', 'refused-send-2', 'refused-tool', 'provider-remove',
+                 'archive-work', 'archive-held')
+        if (any(self.host.command(command_id(step))[0] for step in steps if step != 'work')
+                or any(self.host.command(continuation_id(step))[0] for step in steps)):
+            raise ValueError('An update or continuation action already exists; do not replay it')
+        return continuation_port(terminal['provider'])
+
+    def after_check(self):
+        port = self.require_original()
+        chats, before = self.original['chats'], self.original['preservedBefore']
+        self.record.update(chats=chats, preservedBefore=before,
+                           beforeHealth=self.original['beforeHealth'], beforeService=self.original['beforeService'],
+                           originalCheck=self.original['actions']['check'],
+                           previousToolCallId=self.terminal['toolResult']['callId'])
+        self.save()
+        # The first controller closed only its synthetic listener on failure.
+        # Bind that exact loopback port or stop; do not change saved provider settings.
+        with NoInference(port=port) as provider:
+            self.exercise_update(provider, chats, before, already_checked=True)
+        self.complete()
+
+    def exercise_update(self, provider, chats, before, *, already_checked=False):
+        import shlex
+        import uuid
+        from concurrent.futures import ThreadPoolExecutor
+        from amplifier_web import consumer_runtime
+        from consumer_wsl_service_update import wait_for_settlement
+        held, work = chats['held'], chats['work']
+        directory = self.output / ('owned-work-after-check' if already_checked else 'owned-work')
+        directory.mkdir(mode=0o700)
+        work_value = {'schemaVersion': 1, 'uid': os.getuid(), 'directory': str(directory),
+            'nonce': uuid.uuid4().hex, 'seconds': 480,
+            'python': str(self.root / 'bootstrap/python/bin/python3.13'),
+            'fixtureSha256': self.value['fixtureHashes']['consumer_systemd_install.py']}
+        request = directory / 'request.json'
+        proof_api().write(request, work_value)
+        command = shlex.join([work_value['python'], '-B', '-I', str(Path(__file__).resolve()), '--owned-work', str(request)])
+        self.action('work', 'runtime.control', {'sessionId': work, 'operation': 'tool.invoke',
+            'args': {'name': 'bash', 'arguments': {'command': command, 'timeout': 600}}})
+        self.observe(lambda state: (directory / 'ready.json').exists(), 'ordinary approved foreground work')
+        witness = json.loads(proof_api().read(directory / 'ready.json', secret=True))
+        require_work(witness, work_value)
+        self.record['workWitness'] = witness
+        work_before = work_preservation(self.host.session(work))
+        self.record['workPreservedBefore'] = work_before
+        self.save()
+        if not already_checked:
             self.action('check', 'updates.check', {})
-            def checked(state):
-                updates = state['updates']
-                if updates.get('phase') == 'error':
-                    raise RuntimeError('The original public update check failed')
-                return updates.get('application') if updates.get('phase') == 'checked' else None
-            application = self.observe(checked, 'public43 check')
-            target = self.value['target']
-            if (application.get('revision') != target['source'] or application.get('latest') != 'v' + target['version']
-                    or (application.get('consumerBundle') or {}).get('recipe') != target['recipe']
-                    or (application.get('releaseRecipe') or {}).get('sha256') != target['recipeSha256']):
-                raise ValueError('The ordinary installed reader selected another public release')
-            self.record['publicSelection'] = application
-            self.action('app', 'updates.app', {})
-            def staged(state):
-                updates = state['updates']
-                if updates.get('phase') == 'error':
-                    raise RuntimeError('The original update preparation failed')
-                return updates if updates.get('phase') == 'app-staged' else None
-            updates = self.observe(staged, 'real public composition/qualification', timeout=360)
-            offered = updates.get('updateAction') or {}
-            if (offered.get('canWait') is not True or offered.get('canApply') is not False
-                    or offered.get('canSuspend') is not False
-                    or not any(row.get('kind') == 'runtime' and row.get('sessionId') == work
-                               for row in updates.get('blockers', []))):
-                raise ValueError('The actual ordinary command is not the offered runtime blocker')
-            selected = offered['target']
-            if selected['revision'] != target['source']:
-                raise ValueError('The staged target changed')
-            pending = updates['pendingApp']
-            self.record['pendingApp'] = pending
-            self.record['workDeadline'] = {'seconds': 480, 'policy': 'no extension or replay'}
-            self.save()
-            def preserved():
-                require_work(witness, work_value)
-                if self.protected(held) != before:
-                    raise RuntimeError('The original protected state changed during the wait')
-                provider.require_no_inference()
-            self.action('wait-a', 'updates.waitForIdle', selected)
-            preserved()
-            wait_a = self.record['actions']['wait-a']['id']
-            waiting = self.state()['updates']
-            if (waiting['drain'].get('waitForIdle') != {'requestId': wait_a}
-                    or self.host.command(wait_a)[1].get('requestId') != wait_a):
-                raise RuntimeError('The original wait lacks its persisted intent and receipt')
-            duplicate = self.host.http('POST', '/api/actions', {'id': wait_a, 'action': 'updates.waitForIdle', 'args': selected})
-            if duplicate.get('duplicate') is not True:
-                raise RuntimeError('The original wait was not observed idempotently')
-            # Effects are independent HTTP submissions; the server admission lock
-            # decides. The parent writes the finite refusal record after joining.
-            self.record['refusalIntents'] = [command_id('refused-send-' + str(index + 1)) for index in range(2)]
-            self.save()
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                futures = [pool.submit(self.refuse_send, index, held) for index in range(2)]
-                refusals = [future.result() for future in futures]
-            self.record['concurrentRefusals'] = refusals
-            refused = self.action('refused-tool', 'runtime.control', {'sessionId': work,
-                'operation': 'tool.invoke', 'args': {'name': 'bash', 'arguments': {'command': 'true'}}}, refused=True)
-            if refused.get('code') != 'update_waiting_for_idle':
-                raise ValueError('The new tool was not refused by update admission')
-            cancel = waiting['updateAction']['cancelTarget']
-            self.action('cancel-a', 'updates.cancelWait', cancel)
-            cancelled = self.state()['updates']
-            expected = {key: selected[key] for key in ('revision', 'generation', 'attemptId')} | {'requestId': wait_a}
-            if (cancelled['pendingApp'].get('cancelledWait') != expected
-                    or cancelled['drain'].get('result') != 'cancelled'
-                    or {k: v for k, v in cancelled['pendingApp'].items() if k != 'cancelledWait'} != pending):
-                raise RuntimeError('Cancel did not preserve the exact candidate and decision')
-            if (self.saved_record('global', 'updates') or {}).get('pendingApp', {}).get('cancelledWait') != expected:
-                raise RuntimeError('The exact cancellation decision is not durable')
-            preserved()
-            self.action('wait-b', 'updates.waitForIdle', cancelled['updateAction']['target'])
-            self.action('stale-cancel-a', 'updates.cancelWait', cancel, refused=True)
-            latest = self.state()['updates']
-            if (latest['drain'].get('waitForIdle') != {'requestId': self.record['actions']['wait-b']['id']}
-                    or 'cancelledWait' in latest['pendingApp']):
-                raise RuntimeError('The stale cancellation changed the successor wait')
-            preserved()
-            self.effect('release-owned-command', lambda: release_work(work_value, witness))
-            # The normal updater may already be restarting. Read the original
-            # persisted runtime result and management command by their IDs,
-            # without depending on a socket surviving the restart.
-            deadline = time.monotonic() + 30
-            while True:
-                result = (self.saved_record('runtime', work) or {}).get('tool.invoke')
-                completed = (self.saved_record('global', 'managementResults') or {}).get(
-                    self.record['actions']['work']['id'])
-                if completed and completed.get('phase') == 'error':
-                    raise RuntimeError('The original foreground command failed')
-                if result and completed and completed.get('phase') == 'ready':
-                    require_tool_result(result)
-                    self.record['toolResult'] = result
-                    break
-                if time.monotonic() >= deadline:
-                    raise TimeoutError('The original tool result is unconfirmed; do not replay')
-                time.sleep(.1)
-            finished = json.loads(proof_api().read(directory / 'completed.json', secret=True))
-            if finished != witness | {'released': True}:
-                raise ValueError('The original child did not confirm normal completion')
-            while process_birth(witness['pid']) == witness['birth']:
-                if time.monotonic() >= deadline:
-                    raise ValueError('The original child still exists')
-                time.sleep(.1)
-            stage = {'source': target['source'], 'version': target['version'],
-                     'attemptId': selected['attemptId'], 'generation': selected['generation']}
-            health, final, operation, ack = wait_for_settlement(self.host, stage, self.host.home, self.record)
-            if ack is None:
-                raise ValueError('The first update restart acknowledgement was not observed')
-            self.record.update(firstRestartAck=ack, finalHealth=health, finalUpdates=final, settlement=operation)
-            after = self.protected(held)
-            if after != before or health['dataIdentity'] != self.record['beforeHealth']['dataIdentity']:
-                raise ValueError('The installed update changed protected data or identity')
-            self.record['preservedAfter'] = after
-            work_after = work_preservation(self.host.session(work))
-            if work_after != work_before:
-                raise ValueError('The installed update changed the work chat identity or input history')
-            self.record['workPreservedAfter'] = work_after
-            self.record['afterService'] = service_state()
-            if (self.record['afterService'].get('InvocationID') == self.record['beforeService'].get('InvocationID')
-                    or self.record['afterService'].get('MainPID') == self.record['beforeService'].get('MainPID')):
-                raise ValueError('No actual service restart was witnessed')
-            consumer_runtime.load_runtime(self.root / 'bootstrap', expected_sha256=target['recipe']['manifest']['sha256'])
-            consumer_runtime.load_runtime(Path(self.value['controller']),
-                expected_sha256=self.value['baseline']['recipe']['manifest']['sha256'])
-            self.record['payloadInventories'] = 'full target and original external42 unchanged'
+        target = self.value['target']
+        application = self.observe(lambda state: checked_application(state, target), 'public43 check')
+        self.record['publicSelection'] = application
+        self.action('app', 'updates.app', {})
+        updates = self.observe(lambda state: staged_application(state, target, work),
+                               'real public composition/qualification', timeout=360)
+        offered = updates.get('updateAction') or {}
+        if (offered.get('canWait') is not True or offered.get('canApply') is not False
+                or offered.get('canSuspend') is not False
+                or not any(row.get('kind') == 'runtime' and row.get('sessionId') == work
+                           for row in updates.get('blockers', []))):
+            raise ValueError('The actual ordinary command is not the offered runtime blocker')
+        selected = offered['target']
+        if selected['revision'] != target['source']:
+            raise ValueError('The staged target changed')
+        pending = updates['pendingApp']
+        self.record['pendingApp'] = pending
+        self.record['workDeadline'] = {'seconds': 480, 'policy': 'no extension or replay'}
+        self.save()
+        def preserved():
+            require_work(witness, work_value)
+            if self.protected(held) != before:
+                raise RuntimeError('The original protected state changed during the wait')
             provider.require_no_inference()
-            self.record['providerRequests'] = provider.requests
-            self.action('provider-remove', 'providers.remove', {'id': CASE, 'scope': 'global'})
-            self.management_done('provider-remove')
-            for role, sid in chats.items():
-                self.action('archive-' + role, 'session.archive', {'id': sid})
-            self.observe(lambda state: all(self.host.archived(sid) for sid in chats.values()), 'owned chat archive')
-            self.effect('stop', lambda: stopped(self.root))
+        self.action('wait-a', 'updates.waitForIdle', selected)
+        preserved()
+        wait_a = self.record['actions']['wait-a']['id']
+        waiting = self.state()['updates']
+        if (waiting['drain'].get('waitForIdle') != {'requestId': wait_a}
+                or self.host.command(wait_a)[1].get('requestId') != wait_a):
+            raise RuntimeError('The original wait lacks its persisted intent and receipt')
+        duplicate = self.host.http('POST', '/api/actions', {'id': wait_a, 'action': 'updates.waitForIdle', 'args': selected})
+        if duplicate.get('duplicate') is not True:
+            raise RuntimeError('The original wait was not observed idempotently')
+        # Effects are independent HTTP submissions; the server admission lock
+        # decides. The parent writes the finite refusal record after joining.
+        self.record['refusalIntents'] = [self.action_id('refused-send-' + str(index + 1)) for index in range(2)]
+        self.save()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(self.refuse_send, index, held) for index in range(2)]
+            refusals = [future.result() for future in futures]
+        self.record['concurrentRefusals'] = refusals
+        refused = self.action('refused-tool', 'runtime.control', {'sessionId': work,
+            'operation': 'tool.invoke', 'args': {'name': 'bash', 'arguments': {'command': 'true'}}}, refused=True)
+        if refused.get('code') != 'update_waiting_for_idle':
+            raise ValueError('The new tool was not refused by update admission')
+        cancel = waiting['updateAction']['cancelTarget']
+        self.action('cancel-a', 'updates.cancelWait', cancel)
+        cancelled = self.state()['updates']
+        expected = {key: selected[key] for key in ('revision', 'generation', 'attemptId')} | {'requestId': wait_a}
+        if (cancelled['pendingApp'].get('cancelledWait') != expected
+                or cancelled['drain'].get('result') != 'cancelled'
+                or {k: v for k, v in cancelled['pendingApp'].items() if k != 'cancelledWait'} != pending):
+            raise RuntimeError('Cancel did not preserve the exact candidate and decision')
+        if (self.saved_record('global', 'updates') or {}).get('pendingApp', {}).get('cancelledWait') != expected:
+            raise RuntimeError('The exact cancellation decision is not durable')
+        preserved()
+        self.action('wait-b', 'updates.waitForIdle', cancelled['updateAction']['target'])
+        self.action('stale-cancel-a', 'updates.cancelWait', cancel, refused=True)
+        latest = self.state()['updates']
+        if (latest['drain'].get('waitForIdle') != {'requestId': self.record['actions']['wait-b']['id']}
+                or 'cancelledWait' in latest['pendingApp']):
+            raise RuntimeError('The stale cancellation changed the successor wait')
+        preserved()
+        self.effect('release-owned-command', lambda: release_work(work_value, witness))
+        # The normal updater may already be restarting. Read the original
+        # persisted runtime result and management command by their IDs,
+        # without depending on a socket surviving the restart.
+        deadline = time.monotonic() + 30
+        while True:
+            result = (self.saved_record('runtime', work) or {}).get('tool.invoke')
+            completed = (self.saved_record('global', 'managementResults') or {}).get(
+                self.record['actions']['work']['id'])
+            if completed and completed.get('phase') == 'error':
+                raise RuntimeError('The original foreground command failed')
+            if result and completed and completed.get('phase') == 'ready':
+                require_tool_result(result)
+                if result.get('callId') == self.record.get('previousToolCallId'):
+                    raise ValueError('The new command did not produce its own terminal result')
+                self.record['toolResult'] = result
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError('The original tool result is unconfirmed; do not replay')
+            time.sleep(.1)
+        finished = json.loads(proof_api().read(directory / 'completed.json', secret=True))
+        if finished != witness | {'released': True}:
+            raise ValueError('The original child did not confirm normal completion')
+        while process_birth(witness['pid']) == witness['birth']:
+            if time.monotonic() >= deadline:
+                raise ValueError('The original child still exists')
+            time.sleep(.1)
+        stage = {'source': target['source'], 'version': target['version'],
+                 'attemptId': selected['attemptId'], 'generation': selected['generation']}
+        health, final, operation, ack = wait_for_settlement(self.host, stage, self.host.home, self.record)
+        if ack is None:
+            raise ValueError('The first update restart acknowledgement was not observed')
+        self.record.update(firstRestartAck=ack, finalHealth=health, finalUpdates=final, settlement=operation)
+        after = self.protected(held)
+        if after != before or health['dataIdentity'] != self.record['beforeHealth']['dataIdentity']:
+            raise ValueError('The installed update changed protected data or identity')
+        self.record['preservedAfter'] = after
+        work_after = work_preservation(self.host.session(work))
+        if work_after != work_before:
+            raise ValueError('The installed update changed the work chat identity or input history')
+        self.record['workPreservedAfter'] = work_after
+        self.record['afterService'] = service_state()
+        if (self.record['afterService'].get('InvocationID') == self.record['beforeService'].get('InvocationID')
+                or self.record['afterService'].get('MainPID') == self.record['beforeService'].get('MainPID')):
+            raise ValueError('No actual service restart was witnessed')
+        consumer_runtime.load_runtime(self.root / 'bootstrap', expected_sha256=target['recipe']['manifest']['sha256'])
+        consumer_runtime.load_runtime(Path(self.value['controller']),
+            expected_sha256=self.value['baseline']['recipe']['manifest']['sha256'])
+        self.record['payloadInventories'] = 'full target and original external42 unchanged'
+        provider.require_no_inference()
+        self.record['providerRequests'] = provider.requests
+        self.action('provider-remove', 'providers.remove', {'id': CASE, 'scope': 'global'})
+        self.management_done('provider-remove')
+        for role, sid in chats.items():
+            self.action('archive-' + role, 'session.archive', {'id': sid})
+        self.observe(lambda state: all(self.host.archived(sid) for sid in chats.values()), 'owned chat archive')
+        self.effect('stop', lambda: stopped(self.root))
+        self.cleanup_registration(retain=already_checked)
+
+    def cleanup_registration(self, *, retain):
+        stopped_effect = self.record['effects'].get('stop') or {}
+        if (stopped_effect.get('status') != 'completed'
+                or (stopped_effect.get('result') or {}).get('MainPID') != '0'
+                or (stopped_effect.get('result') or {}).get('ActiveState') != 'inactive'):
+            raise ValueError('Normal service stop is not confirmed')
+        unit = Path.home() / '.config/systemd/user/amplifier-unified.service'
+        if retain:
+            if not unit.is_file():
+                raise ValueError('The stopped installation lost its retained service registration')
+            self.record['cleanup'] = {'serviceStopped': True, 'serviceRegistrationRetained': True,
+                'providerRemoved': True, 'ownedChatsArchived': True,
+                'retentionReason': 'Same genuine public43 installation reserved for assigned public44 Reset/Repair',
+                'guestAndManager': 'external owner must stop and verify'}
+        else:
             self.effect('uninstall-service', lambda: native([self.root / 'bin/amplifier-unified', 'service', 'uninstall', '--json']))
-            if (Path.home() / '.config/systemd/user/amplifier-unified.service').exists():
+            if unit.exists():
                 raise ValueError('The original service registration remains')
             self.record['cleanup'] = {'serviceRegistrationRemoved': True, 'providerRemoved': True,
                                       'ownedChatsArchived': True, 'guestAndManager': 'external owner must stop and verify'}
+
+    def complete(self):
         self.record['status'] = 'complete'
         self.record['scope'] = {'installedPublicUpdate': True, 'ordinaryServiceRestart': True,
             'stableSlotSettlement': True, 'modelInference': False, 'suspendResume': False,
@@ -718,7 +791,7 @@ class InstalledJourney:
         self.save()
 
     def refuse_send(self, index, sid):
-        identity = command_id('refused-send-' + str(index + 1))
+        identity = self.action_id('refused-send-' + str(index + 1))
         if self.host.command(identity)[0]:
             raise RuntimeError('The refusal already belongs to an original command')
         result = self.host.http('POST', '/api/actions', {'id': identity, 'action': 'conversation.send',
@@ -735,6 +808,131 @@ def preferences_off(state):
 
 def no_pending(updates):
     return not any(updates.get(key) for key in ('pendingApp', 'pendingRestart', 'pendingReplacement', 'pendingRelease'))
+
+
+def continuation_id(step):
+    import uuid
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, CASE + ':after-check:' + step))
+
+
+def continuation_port(provider):
+    from urllib.parse import urlsplit
+    closed(provider, ('id', 'module', 'baseUrl'), 'original synthetic provider')
+    address = urlsplit(provider['baseUrl'])
+    if (provider['id'] != CASE or provider['module'] != 'provider-openai'
+            or address.scheme != 'http' or address.hostname != '127.0.0.1'
+            or not address.port or not 1024 < address.port < 65536
+            or address.path != '/v1' or address.username or address.password
+            or address.query or address.fragment):
+        raise ValueError('The original synthetic listener is not the fixed loopback endpoint')
+    return address.port
+
+
+def continuation_records(value, descriptor):
+    """One explicit after-check case, not restart/replay of an unknown journey."""
+    import re
+    closed(descriptor, ('schemaVersion', 'request', 'journey', 'terminal'), 'after-check observation')
+    if type(descriptor['schemaVersion']) is not int or descriptor['schemaVersion'] != 1:
+        raise ValueError('Invalid after-check schema')
+    paths = {'request': Path(value['home']) / 'installed-update-fixtures-163bd/request.json',
+             'journey': Path(value['output']) / 'journey.json',
+             'terminal': Path(__file__).with_name('original-work-terminal.json').resolve()}
+    records = {}
+    for name, path in paths.items():
+        item = closed(descriptor[name], ('path', 'sha256'), 'original ' + name)
+        if item['path'] != str(path) or not re.fullmatch('[a-f0-9]{64}', str(item['sha256'])):
+            raise ValueError('The original observation path or digest changed')
+        raw = proof_api().read(path, secret=True)
+        if hashlib.sha256(raw).hexdigest() != item['sha256']:
+            raise ValueError('An original observation changed')
+        records[name] = json.loads(raw)
+    original_request, original, terminal = (records[key] for key in ('request', 'journey', 'terminal'))
+    update_request(original_request)
+    revised = {**original_request, 'fixtureHashes': {**original_request['fixtureHashes'],
+        'consumer_systemd_install.py': value['fixtureHashes']['consumer_systemd_install.py']}}
+    expected_actions = {'provider': 'providers.save', 'work-chat': 'session.create',
+        'work-naming': 'session.naming', 'held-chat': 'session.create', 'held-naming': 'session.naming',
+        'held-stop': 'conversation.stop', 'held-input': 'conversation.send', 'draft': 'view.update',
+        'work': 'runtime.control', 'check': 'updates.check'}
+    if (revised != value or original.get('case') != CASE or original.get('phase') != 'journey'
+            or original.get('status') != 'failed-or-unknown' or original.get('errorType') != 'TimeoutError'
+            or original.get('error') != 'Unconfirmed original public43 check; no effect was retried'
+            or original.get('requestDigest') != proof_api().digest(original_request)
+            or set(original.get('actions', {})) != set(expected_actions)
+            or any(row.get('id') != command_id(step) or row.get('action') != expected_actions[step]
+                   or row.get('status') != 'accepted' for step, row in original['actions'].items())
+            or set(original.get('effects', {})) != {'online-start'}
+            or original['effects']['online-start'].get('status') != 'completed'):
+        raise ValueError('This is not the single completed check and failed observer')
+    result = terminal.get('toolResult') or {}
+    output = (result.get('result') or {}).get('output') or {}
+    if (terminal.get('status') != 'original-owned-work-terminal-without-replay'
+            or terminal.get('originalJourneySha256') != descriptor['journey']['sha256']
+            or terminal.get('originalRequestSha256') != descriptor['request']['sha256']
+            or (terminal.get('management') or {}).get('phase') != 'ready'
+            or (result.get('result') or {}).get('success') is not False or output.get('returncode') != 1
+            or 'The owned command reached its fixed bound without release' not in output.get('stderr', '')
+            or not result.get('callId') or terminal.get('heldPreserved') is not True
+            or terminal.get('workPreserved') is not True
+            or any((terminal.get('child') or {}).get(key) != original['workWitness'][key]
+                   for key in ('pid', 'birth'))
+            or (terminal.get('child') or {}).get('currentBirth') is not None
+            or (terminal.get('child') or {}).get('releasedFile') is not False
+            or (terminal.get('child') or {}).get('completedFile') is not False
+            or set(terminal.get('commandReceipts', {})) != set(expected_actions)
+            or any(not isinstance(receipt, dict) for receipt in terminal['commandReceipts'].values())):
+        raise ValueError('The original operation lacks its fixed-bound terminal proof')
+    continuation_port(terminal['provider'])
+    return original, terminal
+
+
+def checked_application(state, target):
+    updates = state['updates']
+    if (updates.get('phase') in {'error', 'interrupted'} or updates.get('error')
+            or not no_pending(updates)):
+        raise RuntimeError('The original public update check failed or has pending effects')
+    if updates.get('phase') == 'checking':
+        return None
+    application = updates.get('application') or {}
+    if (updates.get('phase') != 'available' or updates.get('appAvailable') is not True
+            or (updates.get('sequence') or {}).get('stage') != 'application'
+            or application.get('status') != 'update' or application.get('canInstall') is False
+            or application.get('waitingForSettlement')
+            or application.get('revision') != target['source']
+            or application.get('latest') != 'v' + target['version']
+            or (application.get('consumerBundle') or {}).get('recipe') != target['recipe']
+            or (application.get('releaseRecipe') or {}).get('sha256') != target['recipeSha256']):
+        raise ValueError('The ordinary installed reader did not select the exact public update')
+    return application
+
+
+def staged_application(state, target, work):
+    updates = state['updates']
+    if (updates.get('phase') in {'error', 'interrupted', 'activating'} or updates.get('error')
+            or any(updates.get(key) for key in ('pendingRestart', 'pendingReplacement', 'pendingRelease'))):
+        raise RuntimeError('The original update preparation failed or began replacement')
+    if updates.get('phase') in {'available', 'staging'}:
+        return None
+    pending, offered = updates.get('pendingApp') or {}, updates.get('updateAction') or {}
+    selected = offered.get('target') or {}
+    if (updates.get('phase') != 'app-staged' or pending.get('revision') != target['source']
+            or (pending.get('consumerBundle') or {}).get('recipe') != target['recipe']
+            or (pending.get('releaseRecipe') or {}).get('sha256') != target['recipeSha256']
+            or any(not pending.get(key) or selected.get(key) != pending[key]
+                   for key in ('revision', 'generation', 'attemptId'))):
+        raise ValueError('The prepared public update target changed')
+    # Staging publishes while its manager lock is still held. Wait for the
+    # canonical offer after that operation settles, never infer it from phase.
+    if offered.get('canWait') is not True:
+        if offered.get('phase') == 'unavailable':
+            return None
+        raise ValueError('The ordinary command no longer owns the update wait')
+    if (offered.get('phase') != 'ready' or offered.get('canApply') is not False
+            or offered.get('canSuspend') is not False
+            or not any(row.get('kind') == 'runtime' and row.get('sessionId') == work
+                       for row in updates.get('blockers', []))):
+        raise ValueError('The actual command is not the offered runtime blocker')
+    return updates
 
 
 def work_preservation(row):
@@ -754,6 +952,9 @@ def require_tool_result(value):
 
 class NoInference:
     """List the synthetic model, but reject and count every inference attempt."""
+    def __init__(self, *, port=0):
+        self.port = port
+
     def __enter__(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         import threading
@@ -772,7 +973,7 @@ class NoInference:
                 self.send_response(503); self.send_header('Content-Length', '0'); self.end_headers()
             def log_message(self, *args):
                 pass
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server = ThreadingHTTPServer(('127.0.0.1', self.port), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.url = f'http://127.0.0.1:{self.server.server_port}/v1'
@@ -908,13 +1109,17 @@ def main():
         parser = argparse.ArgumentParser(description='One genuine public42-to-public43 installed journey')
         parser.add_argument('--installed-public-update', type=Path, required=True)
         parser.add_argument('--resource', type=Path, required=True)
-        parser.add_argument('--phase', choices=('install', 'journey'), required=True)
+        parser.add_argument('--phase', choices=('install', 'journey', 'after-check'), required=True)
+        parser.add_argument('--continuation', type=Path)
         args = parser.parse_args()
         value = json.loads(proof_api().read(args.installed_public_update, secret=True))
         resource = json.loads(proof_api().read(args.resource, secret=True))
-        proof = InstalledJourney(value, resource, args.phase)
+        if (args.continuation is not None) != (args.phase == 'after-check'):
+            raise ValueError('Only the one after-check phase accepts its original observation')
+        continuation = json.loads(proof_api().read(args.continuation, secret=True)) if args.continuation else None
+        proof = InstalledJourney(value, resource, args.phase, continuation)
         try:
-            getattr(proof, args.phase)()
+            getattr(proof, args.phase.replace('-', '_'))()
         except BaseException as error:
             # No automatic stop, cancellation, retry or uninstall follows an
             # uncertain update. Preserve its exact issued actions for inspection.

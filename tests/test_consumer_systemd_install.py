@@ -256,6 +256,95 @@ def test_unreadable_self_namespace_is_not_replaced_by_original_proof(installed_a
     assert observed['artifacts'] == []
 
 
+def available_public_update(target):
+    return {'status': 'update', 'revision': target['source'], 'latest': 'v' + target['version'],
+            'consumerBundle': {'recipe': target['recipe']},
+            'releaseRecipe': {'sha256': target['recipeSha256']}}
+
+
+async def test_public_check_observer_accepts_actual_manager_app_available_outcome(
+        installed_request, isolated_shared_session_files, tmp_path, monkeypatch):
+    from amplifier_web import app_updates
+    from amplifier_web.service import AppService
+    from amplifier_web.updates import UpdateManager
+    class Runtime:
+        async def close(self): pass
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(tmp_path / 'app'))
+    service = AppService(tmp_path / 'app', Runtime(), workspace=tmp_path)
+    manager = service.update_manager = UpdateManager(service)
+    application = available_public_update(installed_request['target'])
+    async def check(**kw): return application
+    async def inventory(**kw): pytest.fail('An available app precedes component inventory')
+    monkeypatch.setattr(app_updates, 'check', check)
+    monkeypatch.setattr(manager, 'inventory_sources', inventory)
+    try:
+        await manager.check()
+        assert service.state['updates']['phase'] == 'available'
+        assert public_fixture().checked_application(service.state, installed_request['target']) == application
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize('change', [
+    lambda u: u.update(phase='checked'), lambda u: u.update(phase='unknown'),
+    lambda u: u.update(phase='error'), lambda u: u.update(phase='interrupted'),
+    lambda u: u.update(error='unconfirmed'), lambda u: u.update(pendingApp={'generation': 'a'}),
+    lambda u: u.update(pendingReplacement={'id': 'unknown'}), lambda u: u.update(appAvailable=False),
+    lambda u: u.update(sequence={'stage': 'included'}),
+    lambda u: u['application'].update(status='check_failed'),
+    lambda u: u['application'].update(revision='f' * 40),
+    lambda u: u['application'].update(latest='v0.141.42'),
+    lambda u: u['application'].update(canInstall=False),
+    lambda u: u['application'].update(waitingForSettlement=True),
+    lambda u: u['application'].update(consumerBundle={'recipe': {}}),
+    lambda u: u['application'].update(releaseRecipe={'sha256': 'f' * 64}),
+])
+def test_public_check_observer_refuses_wrong_or_uncertain_outcome(installed_request, change):
+    import copy
+    target = installed_request['target']
+    updates = {'phase': 'available', 'appAvailable': True, 'sequence': {'stage': 'application'},
+               'application': copy.deepcopy(available_public_update(target))}
+    change(updates)
+    with pytest.raises((ValueError, RuntimeError)):
+        public_fixture().checked_application({'updates': updates}, target)
+
+
+def test_public_check_observer_waits_only_while_checking(installed_request):
+    assert public_fixture().checked_application({'updates': {'phase': 'checking'}},
+                                                installed_request['target']) is None
+
+
+async def test_staged_observer_waits_for_actual_lock_bound_offer(installed_request):
+    import asyncio
+    from amplifier_web.update_restart import publish_targets
+    target = installed_request['target']
+    blocker = {'kind': 'runtime', 'sessionId': 'owned-work'}
+    updates = {'phase': 'app-staged', 'application': available_public_update(target),
+               'pendingApp': {**available_public_update(target), 'generation': 'a' * 32, 'attemptId': 'attempt'},
+               'blockers': [blocker]}
+    manager = SimpleNamespace(closed=False, awaiting_restart=lambda: False,
+        lock=asyncio.Lock(), app_blockers=lambda: [blocker],
+        service=SimpleNamespace(state={'updates': updates}, instance_id='host', runtime=SimpleNamespace(workers={})))
+    f = public_fixture()
+    await manager.lock.acquire()
+    publish_targets(manager)
+    assert updates['updateAction']['phase'] == 'unavailable'
+    assert f.staged_application(manager.service.state, target, 'owned-work') is None
+    manager.lock.release()
+    publish_targets(manager)
+    assert f.staged_application(manager.service.state, target, 'owned-work') is updates
+    updates['pendingApp']['revision'] = 'f' * 40
+    with pytest.raises(ValueError, match='target changed'):
+        f.staged_application(manager.service.state, target, 'owned-work')
+
+
+@pytest.mark.parametrize('phase', ['error', 'interrupted', 'activating', 'unknown'])
+def test_staged_observer_does_not_hide_failed_or_unknown_operation(installed_request, phase):
+    with pytest.raises((RuntimeError, ValueError)):
+        public_fixture().staged_application({'updates': {'phase': phase}},
+                                            installed_request['target'], 'owned-work')
+
+
 def test_lost_action_response_is_recorded_once_and_never_replayed(tmp_path):
     f = public_fixture()
     calls = []
@@ -271,6 +360,147 @@ def test_lost_action_response_is_recorded_once_and_never_replayed(tmp_path):
     with pytest.raises(RuntimeError, match='do not replay'):
         proof.action('wait-a', 'updates.waitForIdle', {'original': 'target'})
     assert len(calls) == 1
+
+
+@pytest.fixture
+def after_check_inputs(installed_request, monkeypatch):
+    import copy
+    import hashlib
+    f = public_fixture(); api = f.proof_api()
+    actions = {'provider': 'providers.save', 'work-chat': 'session.create', 'work-naming': 'session.naming',
+               'held-chat': 'session.create', 'held-naming': 'session.naming', 'held-stop': 'conversation.stop',
+               'held-input': 'conversation.send', 'draft': 'view.update', 'work': 'runtime.control', 'check': 'updates.check'}
+    session = {'id': 'work', 'selection': {'model': 'fixture'}, 'queuedMessages': None}
+    original = {'case': f.CASE, 'phase': 'journey', 'status': 'failed-or-unknown', 'errorType': 'TimeoutError',
+        'error': 'Unconfirmed original public43 check; no effect was retried', 'requestDigest': api.digest(installed_request),
+        'actions': {step: {'id': f.command_id(step), 'action': action, 'status': 'accepted'} for step, action in actions.items()},
+        'effects': {'online-start': {'status': 'completed'}}, 'workWitness': {'pid': 123, 'birth': '100'},
+        'chats': {'work': 'work', 'held': 'held'}, 'beforeHealth': {'instanceId': 'original', 'dataIdentity': 'data'},
+        'beforeService': {'MainPID': '9', 'ActiveState': 'active', 'InvocationID': 'original'},
+        'preservedBefore': {'held': 'unchanged'}, 'workPreservedBefore': f.work_preservation(session)}
+    terminal = {'status': 'original-owned-work-terminal-without-replay',
+        'management': {'phase': 'ready', 'error': None}, 'heldPreserved': True, 'workPreserved': True,
+        'toolResult': {'callId': 'old-tool', 'result': {'success': False, 'output': {
+            'returncode': 1, 'stderr': 'TimeoutError: The owned command reached its fixed bound without release'}}},
+        'child': {'pid': 123, 'birth': '100', 'currentBirth': None, 'releasedFile': False, 'completedFile': False},
+        'commandReceipts': {step: {'accepted': True, 'id': f.command_id(step)} for step in actions},
+        'provider': {'id': f.CASE, 'module': 'provider-openai', 'baseUrl': 'http://127.0.0.1:44051/v1'}}
+    records = {'request': copy.deepcopy(installed_request), 'journey': original, 'terminal': terminal}
+    descriptor = {'schemaVersion': 1,
+        'request': {'path': '/home/lifecycle42/installed-update-fixtures-163bd/request.json'},
+        'journey': {'path': installed_request['output'] + '/journey.json'},
+        'terminal': {'path': str(Path(f.__file__).with_name('original-work-terminal.json').resolve())}}
+    raws = {}
+    def freeze():
+        for name in ('request', 'journey', 'terminal'):
+            raw = json.dumps(records[name]).encode(); descriptor[name]['sha256'] = hashlib.sha256(raw).hexdigest()
+            raws[descriptor[name]['path']] = raw
+            if name != 'terminal': terminal['original' + name.title() + 'Sha256'] = descriptor[name]['sha256']
+    freeze()
+    monkeypatch.setattr(f, 'proof_api', lambda: SimpleNamespace(read=lambda path, **kw: raws[str(path)], digest=api.digest))
+    return f, installed_request, descriptor, records, freeze, session
+
+
+def test_after_check_accepts_only_hash_bound_original_records(after_check_inputs):
+    f, value, descriptor, records, _, _ = after_check_inputs
+    assert f.continuation_records(value, descriptor) == (records['journey'], records['terminal'])
+    descriptor['journey']['sha256'] = '0' * 64
+    with pytest.raises(ValueError, match='observation changed'): f.continuation_records(value, descriptor)
+
+
+@pytest.mark.parametrize('change', [
+    lambda r: r['journey'].update(status='started'), lambda r: r['journey'].update(phase='install'),
+    lambda r: r['journey'].update(errorType='RuntimeError'), lambda r: r['journey']['actions'].pop('check'),
+    lambda r: r['journey']['actions']['work'].update(status='issued'),
+    lambda r: r['terminal']['management'].update(phase='running'),
+    lambda r: r['terminal']['toolResult']['result'].update(success=True),
+    lambda r: r['terminal']['toolResult']['result']['output'].update(returncode=0),
+    lambda r: r['terminal']['child'].update(currentBirth='100'), lambda r: r['terminal']['child'].update(pid=124),
+    lambda r: r['terminal']['child'].update(releasedFile=True), lambda r: r['terminal'].update(heldPreserved=False),
+    lambda r: r['terminal']['provider'].update(baseUrl='http://example.invalid:44051/v1'),
+    lambda r: r['request']['fixtureHashes'].update(consumer_api_model_py='f' * 64),
+])
+def test_after_check_refuses_wrong_incomplete_or_changed_original(after_check_inputs, change):
+    f, value, descriptor, records, freeze, _ = after_check_inputs
+    change(records); freeze()
+    with pytest.raises(ValueError): f.continuation_records(value, descriptor)
+
+
+@pytest.fixture
+def guarded_after_check(after_check_inputs, monkeypatch):
+    import copy
+    f, value, descriptor, _, _, session = after_check_inputs
+    proof = f.InstalledJourney.__new__(f.InstalledJourney)
+    proof.original, proof.terminal = f.continuation_records(value, descriptor)
+    proof.value = value; proof.root = Path(value['root']); proof.output = Path(value['output'])
+    proof.record = {'phase': 'after-check', 'actions': {}, 'effects': {}}
+    observed = {'health': copy.deepcopy(proof.original['beforeHealth']), 'birth': None,
+                'extraCommand': None, 'changedReceipt': False, 'phase': 'available', 'work': session}
+    monkeypatch.setattr(proof, 'health', lambda selected: observed['health'])
+    monkeypatch.setattr(f, 'service_state', lambda: proof.original['beforeService'])
+    monkeypatch.setattr(proof, 'protected', lambda sid: proof.original['preservedBefore'])
+    monkeypatch.setattr(f, 'process_birth', lambda pid: observed['birth'])
+    monkeypatch.setattr(proof, 'state', lambda: {'updates': {'phase': observed['phase'], 'appAvailable': True,
+        'sequence': {'stage': 'application'}, 'application': available_public_update(value['target'])}})
+    monkeypatch.setattr(proof, 'saved_record', lambda kind, key: {'tool.invoke': proof.terminal['toolResult']}
+        if kind == 'runtime' else {proof.original['actions']['work']['id']: proof.terminal['management']})
+    receipts = {f.command_id(step): receipt for step, receipt in proof.terminal['commandReceipts'].items()}
+    def command(identity):
+        if identity == observed['extraCommand']: return True, None
+        if identity in receipts: return True, {} if observed['changedReceipt'] else receipts[identity]
+        return False, None
+    proof.host = SimpleNamespace(command=command, session=lambda sid: observed['work'])
+    return f, proof, observed
+
+
+def test_after_check_guard_revalidates_instance_terminal_receipts_and_new_ids(guarded_after_check):
+    f, proof, _ = guarded_after_check
+    assert proof.require_original() == 44051
+    assert all(proof.action_id(step) != f.command_id(step) for step in f.COMMANDS)
+
+
+@pytest.mark.parametrize('change', [
+    lambda f, p, o: o.update(birth='100'), lambda f, p, o: o['health'].update(instanceId='replacement'),
+    lambda f, p, o: o.update(phase='checking'), lambda f, p, o: o.update(changedReceipt=True),
+    lambda f, p, o: o.update(extraCommand=f.command_id('app')),
+    lambda f, p, o: o.update(extraCommand=f.continuation_id('work')),
+    lambda f, p, o: o.update(work={'id': 'another-chat'}),
+])
+def test_after_check_live_guard_refuses_replacement_pending_or_prior_effect(guarded_after_check, change):
+    f, proof, observed = guarded_after_check
+    change(f, proof, observed)
+    with pytest.raises(ValueError): proof.require_original()
+
+
+def test_after_check_enters_shared_tail_without_start_seed_provider_save_or_check(guarded_after_check, monkeypatch):
+    f, proof, _ = guarded_after_check; calls = []
+    class Listener:
+        def __init__(self, *, port): calls.append(('port', port))
+        def __enter__(self): return self
+        def __exit__(self, *args): calls.append('listener-closed')
+    monkeypatch.setattr(f, 'NoInference', Listener)
+    monkeypatch.setattr(proof, 'save', lambda: None)
+    monkeypatch.setattr(proof, 'setup', lambda *a: pytest.fail('No service start replay'))
+    monkeypatch.setattr(proof, 'seed_chats', lambda: pytest.fail('No seed or held-input replay'))
+    monkeypatch.setattr(proof, 'action', lambda *a: pytest.fail('No provider/check/work replay'))
+    monkeypatch.setattr(proof, 'exercise_update', lambda provider, chats, before, **kw: calls.append(('tail', kw)))
+    proof.after_check()
+    assert calls == [('port', 44051), ('tail', {'already_checked': True}), 'listener-closed']
+    assert proof.record['status'] == 'complete' and proof.original['status'] == 'failed-or-unknown'
+
+
+def test_after_check_retains_only_confirmed_stopped_registration(tmp_path, monkeypatch):
+    f = public_fixture(); proof = f.InstalledJourney.__new__(f.InstalledJourney)
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    unit = tmp_path / '.config/systemd/user/amplifier-unified.service'
+    unit.parent.mkdir(parents=True); unit.write_text('original registration')
+    proof.record = {'effects': {'stop': {'status': 'issued'}}}
+    proof.effect = lambda *a: pytest.fail('Retained registration must not be uninstalled')
+    with pytest.raises(ValueError, match='stop is not confirmed'): proof.cleanup_registration(retain=True)
+    proof.record['effects']['stop'] = {'status': 'completed', 'result': {'MainPID': '0', 'ActiveState': 'inactive'}}
+    proof.cleanup_registration(retain=True)
+    assert proof.record['cleanup']['serviceRegistrationRetained'] is True
+    assert unit.read_text() == 'original registration'
 
 
 def test_preexisting_command_even_without_receipt_is_never_replayed(tmp_path):
