@@ -101,7 +101,7 @@ async function observeCards(stage){
 async function visibleCardControls(stage,card){
  // The head of a quote card scrolls with its card. The quoted text is read at
  // its own place in the editor, and each control is reached on its own, by
- // wheel and by Tab. Text and every control in view at once is not promised:
+ // wheel and by focus. Text and every control in view at once is not promised:
  // with enlarged text a head can be taller than the editor shows.
  const area=page.getByRole('textbox',{name:'Message Amplifier'}),box=await area.boundingBox();
  // One part of the card against what the editor shows: its content box, cut
@@ -121,12 +121,16 @@ async function visibleCardControls(stage,card){
    readable=rect.top>=top-1&&rect.bottom<=bottom+1&&pre.contains(document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2));
   }
   const rect=node?.getBoundingClientRect();
-  // A control is in reach where its part inside that area answers a pointer.
-  const centre=rect&&Math.min(bottom-1,Math.max(top+1,(rect.top+rect.bottom)/2));
+  // A control is in reach where the part of it that is shown answers a
+  // pointer. The editor shows its content up to its padding edge, so that
+  // box, cut by the form and the window, is where a control can be seen.
+  const seenTop=Math.max(editorBox.top+px(style.borderTopWidth),formBox.top,0),seenBottom=Math.min(editorBox.bottom-px(style.borderBottomWidth),formBox.bottom,innerHeight);
+  const part=rect&&{top:Math.max(rect.top,seenTop),bottom:Math.min(rect.bottom,seenBottom),left:Math.max(rect.left,editorBox.left),right:Math.min(rect.right,editorBox.right)};
   return {offset:rect?rect.top-top:0,scroll:{top:editor.scrollTop,rest:editor.scrollHeight-editor.clientHeight-editor.scrollTop},
    visibleExcerpt:body.bottom>top&&body.top<bottom,readable,shown:bottom-top,head:card.querySelector('.a-composer-quote-head').getBoundingClientRect().height,
    control:node&&{label:node.getAttribute('aria-label')||node.textContent,width:rect.width,height:rect.height,disabled:node.disabled,
-    inside:rect.bottom>top&&rect.top<bottom,hit:node.contains(document.elementFromPoint((rect.left+rect.right)/2,centre))},
+    shownWidth:Math.max(0,part.right-part.left),shownHeight:Math.max(0,part.bottom-part.top),
+    hit:part.bottom>part.top&&part.right>part.left&&node.contains(document.elementFromPoint((part.left+part.right)/2,(part.top+part.bottom)/2))},
    coarse:matchMedia('(pointer:coarse)').matches,focused:document.activeElement===node};
  },selector);
  const wheelTo=async selector=>{
@@ -149,20 +153,24 @@ async function visibleCardControls(stage,card){
   const reached=await wheelTo(index);
   assert.ok(reached.control,stage+': source and three quote controls exist');
   const target=reached.coarse?44:36;
-  assert.ok(reached.control.inside&&reached.control.hit,stage+': '+reached.control.label+' is reached by wheel: '+JSON.stringify(reached.control));
-  // The three tools are square targets. The source control is as wide as the
-  // source name, which can be short; its height is the pointer target.
-  assert.ok(reached.control.height>=target&&(index===0||reached.control.width>=target),stage+': '+reached.control.label+' keeps its '+target+'px target: '+JSON.stringify(reached.control));
-  controls.push({...reached.control,byTab:null});
+  // Every control is a pointer target in both directions, and when the editor
+  // cuts a larger one, a whole target of it is still shown and answers a
+  // pointer. One pixel is the browser's fractional scroll position.
+  assert.ok(reached.control.width>=target&&reached.control.height>=target,stage+': '+reached.control.label+' is a '+target+'px target in both directions: '+JSON.stringify(reached.control));
+  assert.ok(reached.control.hit&&reached.control.shownWidth>=target-1&&reached.control.shownHeight>=target-1,stage+': '+reached.control.label+' is reached by wheel with a whole target shown: '+JSON.stringify(reached.control));
+  controls.push({...reached.control,focusReachable:null});
  }
  assert.equal(controls.length,4,stage+': source and three quote controls exist');
- // By keyboard: each enabled control takes focus and is brought into reach by that alone.
+ // Direct focus, not a Tab traversal: each enabled control is given focus by
+ // script, and that alone must bring a whole target of it into reach. The
+ // web client's own journey presses Tab through these controls.
  for(const [index,control] of controls.entries()){
   if(control.disabled)continue;
   await card.locator('.a-composer-quote-head button').nth(index).focus();await settleComposerLayout();
-  const focused=await look(index);
-  assert.ok(focused.focused&&focused.control.inside&&focused.control.hit,stage+': '+control.label+' is in reach when it has keyboard focus');
-  control.byTab=true;
+  const focused=await look(index),target=focused.coarse?44:36;
+  assert.ok(focused.focused&&focused.control.hit&&focused.control.shownWidth>=target-1&&focused.control.shownHeight>=target-1,
+   stage+': '+control.label+' has a whole target in reach when it is given focus: '+JSON.stringify(focused.control));
+  control.focusReachable=true;
  }
  // Housekeeping, not a check: put focus and both scroll positions back, so
  // the stages after this one start where they did before it existed.
