@@ -38,6 +38,23 @@ Source: "MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: ignoreversion
 [Code]
 var SetupFailed: Boolean;
 
+#ifdef DesktopManifestSHA256
+function GetLongPathNameW(ShortPath, LongPath: String; BufferSize: Cardinal): Cardinal;
+  external 'GetLongPathNameW@kernel32.dll stdcall';
+
+function NativeSourceDirectory: String;
+var Size: Cardinal;
+begin
+  // Expand only Inno's extracted source spelling, never a person's data path.
+  // The backend still verifies the directory, its ancestors and inventory.
+  SetLength(Result, 32768);
+  Size := GetLongPathNameW(ExpandConstant('{tmp}\native'), Result, Length(Result));
+  if (Size = 0) or (Size >= Cardinal(Length(Result))) then
+    RaiseException('Setup could not read its extracted Amplifier app folder.');
+  SetLength(Result, Size);
+end;
+#endif
+
 function TakeField(var Text, Value: String; Separator: String): Boolean;
 var At: Integer;
 begin
@@ -120,7 +137,7 @@ begin
   Channel := ExpandConstant('{param:CHANNEL|}');
   if Channel <> '' then Result := Result + ' --channel ' + Channel;
 #ifdef DesktopManifestSHA256
-  Result := Result + ' --windows-desktop "' + ExpandConstant('{tmp}\native') + '" --windows-desktop-sha256 {#DesktopManifestSHA256}';
+  Result := Result + ' --windows-desktop "' + NativeSourceDirectory + '" --windows-desktop-sha256 {#DesktopManifestSHA256}';
 #endif
   if HasParameter('NOOPEN') then Result := Result + ' --no-open';
   if HasParameter('NOSTART') then Result := Result + ' --no-start';

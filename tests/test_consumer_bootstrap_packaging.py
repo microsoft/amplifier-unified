@@ -155,6 +155,16 @@ def test_inno_source_wraps_same_bootstrap_and_native_download(tmp_path, target, 
     assert 'SetupIconFile=amplifier-windows.ico' in template
     assert (output / 'amplifier-windows.ico').read_bytes() == shared.branding('amplifier-windows.ico').read_bytes()
     assert (output / 'notices/Amplifier-branding-LICENSE.txt').read_bytes() == shared.branding('LICENSE').read_bytes()
+    # Only Inno's own extracted native source is expanded. The backend reader
+    # still receives the exact manifest selection and owns path validation.
+    native = template.split('function NativeSourceDirectory: String;', 1)[1].split('\nend;', 1)[0]
+    assert "GetLongPathNameW(ExpandConstant('{tmp}\\native'), Result, Length(Result))" in native
+    assert 'SetLength(Result, 32768);' in native
+    assert '(Size = 0) or (Size >= Cardinal(Length(Result)))' in native
+    assert native.index('RaiseException(') < native.index('SetLength(Result, Size);')
+    assert "external 'GetLongPathNameW@kernel32.dll stdcall';" in template
+    assert ' --windows-desktop "\' + NativeSourceDirectory + \'' in template
+    assert ' --windows-desktop-sha256 {#DesktopManifestSHA256}' in template
 
 
 def inno_fixture():
@@ -205,6 +215,372 @@ def native_originals(tmp_path, target):
             shutil.copytree(folders[chosen['artifactId']], destination)
             return {'repository': repository, **chosen, 'artifact': name, 'transportSha256': 'f' * 64}
     return selection, bootstrap, client, Github()
+
+
+def native_probe_originals(tmp_path, target='windows-aarch64'):
+    selection, _, client, github = native_originals(tmp_path, target)
+    manifest = client / 'client-manifest.json'
+    value = json.loads(manifest.read_bytes())
+    value['version'] = '0.1.0-preview.5'
+    manifest.write_text(json.dumps(value))
+    tree = tmp_path / 'expected-client'
+    with zipfile.ZipFile(client / 'client.zip') as archive:
+        archive.extractall(tree)
+    expected = tmp_path / 'expected-desktop'; expected.mkdir()
+    desktop, _ = inno._desktop(tree, manifest, client / 'MicrosoftEdgeWebview2Setup.exe',
+        client / 'webview2-manifest.json', expected, target)
+    chosen = {**selection['client'], 'transportSha256': 'f' * 64}
+    probe = {'target': target, 'client': chosen, 'desktop': desktop}
+    github.metadata[12]['digest'] = 'sha256:' + chosen['transportSha256']
+    # A diagnostic has no reason to read, download or validate the bootstrap.
+    del github.metadata[11]
+    return probe, client, github
+
+
+@pytest.mark.parametrize('target', ['windows-x86_64', 'windows-aarch64'])
+def test_native_path_probe_acquires_only_exact_client_original(tmp_path, target):
+    fixture = inno_fixture()
+    selection, original, github = native_probe_originals(tmp_path, target)
+    manifest_before = (original / 'client-manifest.json').read_bytes()
+    actual_target, bootstrap, desktop, arguments, origins = fixture.native_inputs(
+        json.dumps(selection), tmp_path / 'acquired', github=github, source_path_only=True)
+    assert actual_target == target and bootstrap is None
+    assert desktop == selection['desktop']
+    assert set(origins) == {'client'}
+    assert origins['client']['transportSha256'] == selection['client']['transportSha256']
+    assert origins['client']['checkoutSource'] == selection['desktop']['source']
+    assert len(github.downloads) == 1
+    repository, chosen, workflows, name = github.downloads[0]
+    assert repository == 'bkrabach/amplifier-client-windows'
+    assert chosen['artifactId'] == 12 and workflows == ['build.yml']
+    assert name == 'original-native-client'
+    assert arguments['client_manifest'].read_bytes() == manifest_before
+    assert (arguments['client'] / 'Amplifier.exe').read_bytes() == b'MZ original native client'
+    assert (original / 'client-manifest.json').read_bytes() == manifest_before
+    assert not (tmp_path / 'acquired' / 'bootstrap').exists()
+
+
+@pytest.mark.parametrize('changed', ['missing', 'wrong', 'non-sha256', 'nontext'])
+def test_native_path_probe_refuses_unbound_remote_transport_before_download(tmp_path, changed):
+    fixture = inno_fixture()
+    selection, _, github = native_probe_originals(tmp_path)
+    if changed == 'missing':
+        github.metadata[12].pop('digest')
+    else:
+        github.metadata[12]['digest'] = {
+            'wrong': 'sha256:' + 'e' * 64,
+            'non-sha256': 'sha512:' + 'f' * 64,
+            'nontext': {'sha256': 'f' * 64},
+        }[changed]
+    with pytest.raises(ValueError):
+        fixture.native_inputs(json.dumps(selection), tmp_path / 'acquired',
+                              github=github, source_path_only=True)
+    assert not github.downloads and not (tmp_path / 'acquired').exists()
+
+
+@pytest.mark.parametrize('changed', ['missing', 'wrong'])
+def test_native_path_probe_binds_downloaded_transport_independently(tmp_path, monkeypatch, changed):
+    fixture = inno_fixture()
+    selection, _, github = native_probe_originals(tmp_path)
+    acquire = github.artifact
+    def changed_download(*args, **kwargs):
+        receipt = acquire(*args, **kwargs)
+        if changed == 'missing':
+            receipt.pop('transportSha256')
+        else:
+            receipt['transportSha256'] = 'e' * 64
+        return receipt
+    monkeypatch.setattr(github, 'artifact', changed_download)
+    with pytest.raises(ValueError):
+        fixture.native_inputs(json.dumps(selection), tmp_path / 'acquired',
+                              github=github, source_path_only=True)
+    assert len(github.downloads) == 1
+    assert not (tmp_path / 'acquired' / 'native-client').exists()
+
+
+@pytest.mark.parametrize('changed', [
+    'bootstrap', 'extra', 'missing-desktop', 'missing-transport', 'invalid-transport',
+    'desktop-extra', 'desktop-missing', 'desktop-target', 'desktop-entrypoint',
+    'desktop-source', 'desktop-version', 'desktop-checksum',
+])
+def test_native_path_probe_requires_closed_selected_input_shape(tmp_path, changed):
+    fixture = inno_fixture()
+    selection, _, github = native_probe_originals(tmp_path)
+    if changed == 'bootstrap':
+        selection['bootstrap'] = {'runId': '101', 'attempt': 1, 'source': 'a' * 40, 'artifactId': 11}
+    elif changed == 'extra':
+        selection['credential'] = 'private-not-an-input'
+    elif changed == 'missing-desktop':
+        selection.pop('desktop')
+    elif changed == 'missing-transport':
+        selection['client'].pop('transportSha256')
+    elif changed == 'invalid-transport':
+        selection['client']['transportSha256'] = 'not-a-digest'
+    else:
+        desktop = selection['desktop']
+        if changed == 'desktop-extra': desktop['file'] = 'private-not-an-input'
+        elif changed == 'desktop-missing': desktop.pop('entrypoint')
+        elif changed == 'desktop-target': desktop['target'] = 'windows-x86_64'
+        elif changed == 'desktop-entrypoint': desktop['entrypoint'] = 'Other.exe'
+        elif changed == 'desktop-source': desktop['source'] = 'not-a-source'
+        elif changed == 'desktop-version': desktop['version'] = 'not-a-version'
+        elif changed == 'desktop-checksum': desktop['manifestSha256'] = 'not-a-digest'
+    with pytest.raises(ValueError):
+        fixture.native_inputs(json.dumps(selection), tmp_path / 'acquired',
+                              github=github, source_path_only=True)
+    assert not github.downloads
+
+
+@pytest.mark.parametrize('value,reasons', [
+    (None, ['nontext']),
+    ('', ['empty']),
+    ('C:\\Users\\Native Person\\client-manifest.json', []),
+    ('C:/Users/Native Person/client-manifest.json', []),
+    ('C:\\Users\\RUNNER~1\\native', ['alias-marker']),
+    ('C:\\stage\\..\\native', ['dot', 'trailing']),
+    ('C:\\stage\\file. ', ['trailing']),
+    ('C:\\stage\\CON.txt', ['reserved']),
+    ('C:\\stage\\file:stream', ['forbidden']),
+    ('C:\\stage\\line\nname', ['control']),
+    ('C:\\stage\\' + '😀' * 128, ['too-long']),
+    ('C:\\stage\\CON~1. \\bad*name\n', ['alias-marker', 'control', 'forbidden', 'trailing']),
+])
+def test_native_path_probe_reports_closed_spelling_facts_without_path_text(value, reasons):
+    assert inno_fixture().path_reasons(value) == reasons
+
+
+def test_native_path_probe_identity_observes_actual_objects_not_just_spelling(tmp_path):
+    fixture = inno_fixture()
+    first = tmp_path / 'first'; first.mkdir()
+    other = tmp_path / 'other'; other.mkdir()
+    assert fixture.directory_identity(first, first) is True
+    assert fixture.directory_identity(first, other) is False
+    linked = tmp_path / 'linked'; linked.symlink_to(first, target_is_directory=True)
+    for path in (linked, linked / 'child'):
+        if path.name == 'child': (first / 'child').mkdir()
+        with pytest.raises(ValueError):
+            fixture.directory_identity(path, first)
+    ordinary_file = first / 'file'; ordinary_file.write_bytes(b'not a directory')
+    with pytest.raises(ValueError):
+        fixture.directory_identity(ordinary_file, first)
+    assert linked.is_symlink() and ordinary_file.read_bytes() == b'not a directory'
+
+
+@pytest.mark.parametrize('returned', ['valid', 0, 32768, 32769])
+def test_long_path_winapi_refuses_failed_or_truncated_results(tmp_path, monkeypatch, returned):
+    fixture = inno_fixture()
+    calls = []
+    selected = tmp_path / 'long-native-name'
+    def get_long(value, buffer, capacity):
+        calls.append((value, capacity))
+        buffer.value = str(selected)
+        return len(buffer.value) if returned == 'valid' else returned
+    monkeypatch.setattr(fixture.ctypes, 'WinDLL', lambda *a, **k: SimpleNamespace(
+        GetLongPathNameW=get_long), raising=False)
+    monkeypatch.setattr(fixture.ctypes, 'get_last_error', lambda: 3, raising=False)
+    monkeypatch.setattr(fixture.ctypes, 'WinError', lambda code: OSError(code, 'path unavailable'), raising=False)
+    short = tmp_path / 'NATIVE~1'
+    if returned == 'valid':
+        assert fixture.win32_path('GetLongPathNameW', short) == selected
+    else:
+        with pytest.raises(OSError if returned == 0 else ValueError):
+            fixture.win32_path('GetLongPathNameW', short)
+    assert calls == [(str(short), 32768)]
+
+
+def test_native_path_case_keeps_refusal_location_but_never_private_exception_text(tmp_path):
+    fixture = inno_fixture()
+    from amplifier_web.windows_files import _component
+    private = Path(r'C:\Users\private-person\RUNNER~1')
+    calls = []
+    def source_info(path, checksum, target):
+        calls.append((path, checksum, target))
+        try:
+            raise OSError(errno.EACCES, 'secret-value and private account', str(private))
+        except OSError:
+            _component('RUNNER~1')
+    result = fixture.source_case('system-short-path', private, 'f' * 64,
+                                 'windows-aarch64', source_info)
+    assert calls == [(private, 'f' * 64, 'windows-aarch64')]
+    assert result['role'] == 'system-short-path' and result['status'] == 'refused'
+    assert result['pathRole'] == 'native-source' and result['lexicalReasons'] == ['alias-marker']
+    assert result['error']['errorType'] == 'ValueError'
+    assert result['error']['failureLocation'].startswith('amplifier_web.windows_files:_component:')
+    assert result['error']['osError'] == 'EACCES'
+    encoded = json.dumps(result)
+    for forbidden in (str(tmp_path), 'private-person', 'RUNNER~1', 'secret-value', 'private account'):
+        assert forbidden not in encoded
+    with pytest.raises(ValueError):
+        fixture.source_case(str(private), private, 'f' * 64, 'windows-aarch64', source_info)
+    assert len(calls) == 1
+
+
+def source_path_probe_environment(tmp_path, monkeypatch, fixture):
+    # Only the hosting/Win32 boundaries are substituted. Artifact validation,
+    # canonical _desktop/source_info, file identities and cleanup remain real.
+    account_temp = tmp_path / 'account-temp'; account_temp.mkdir()
+    runner_temp = tmp_path / 'runner-temp'; runner_temp.mkdir()
+    monkeypatch.setattr(fixture, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
+    monkeypatch.setenv('RUNNER_ENVIRONMENT', 'github-hosted')
+    monkeypatch.setenv('TEMP', str(account_temp))
+    monkeypatch.setenv('RUNNER_TEMP', str(runner_temp))
+    monkeypatch.delenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', raising=False)
+    monkeypatch.setattr(fixture.subprocess, 'check_output', lambda *a, **k: 'c' * 40)
+    def no_execution(*args, **kwargs):
+        pytest.fail('A source-path observation must not compile, install or run a native app')
+    monkeypatch.setattr(fixture, 'build', no_execution)
+    monkeypatch.setattr(fixture, 'compose', no_execution)
+    monkeypatch.setattr(fixture.subprocess, 'run', no_execution)
+    def observed_path(name, value=None):
+        if name == 'GetTempPathW': return account_temp
+        assert name == 'GetShortPathNameW' and value is not None
+        # No alias is available in this portable case; never manufacture one.
+        return value
+    monkeypatch.setattr(fixture, 'win32_path', observed_path)
+    return account_temp, runner_temp
+
+
+@pytest.mark.parametrize('changed', [None, 'descriptor', 'transport'])
+def test_native_path_probe_cleans_and_keeps_unavailable_alias_unqualified(tmp_path, monkeypatch, changed):
+    fixture = inno_fixture()
+    selection, original, github = native_probe_originals(tmp_path)
+    account_temp, runner_temp = source_path_probe_environment(tmp_path, monkeypatch, fixture)
+    if changed == 'descriptor':
+        selection['desktop']['manifestSha256'] = 'e' * 64
+    elif changed == 'transport':
+        github.metadata[12]['digest'] = 'sha256:' + 'e' * 64
+    original_bytes = {path.name: path.read_bytes() for path in original.iterdir()}
+    monkeypatch.setenv('GH_TOKEN', 'private-artifact-token')
+    monkeypatch.setenv('GITHUB_TOKEN', 'private-github-token')
+    from amplifier_web import windows_consumer_desktop
+    reader = windows_consumer_desktop.source_info
+    observed = []
+    def source_info(*args, **kwargs):
+        assert 'GH_TOKEN' not in fixture.os.environ and 'GITHUB_TOKEN' not in fixture.os.environ
+        observed.append(args[0])
+        return reader(*args, **kwargs)
+    monkeypatch.setattr(windows_consumer_desktop, 'source_info', source_info)
+    receipt = tmp_path / 'result.json'
+    result = fixture.run_source_path_probe(receipt, json.dumps(selection), github=github)
+    assert json.loads(receipt.read_bytes()) == result
+    assert result['ok'] is False
+    assert result['setupExecuted'] is False and result['nativeExecuted'] is False
+    assert result['nativeInstallQualified'] is False and result['modelCredentialUsed'] is False
+    assert result['innoTemporaryPathObserved'] is False
+    assert result['cleanup'] == {'artifactWorkspaceRemoved': True, 'nativeWorkspaceRemoved': True}
+    assert not list(account_temp.iterdir()) and not list(runner_temp.iterdir())
+    assert 'GH_TOKEN' not in fixture.os.environ and 'GITHUB_TOKEN' not in fixture.os.environ
+    assert {path.name: path.read_bytes() for path in original.iterdir()} == original_bytes
+    if changed is None:
+        assert result['outcome'] == 'alias-unavailable'
+        assert result['inventoryUnchanged'] is True and result['selection'] == selection['desktop']
+        assert [row['role'] for row in result['cases']] == [
+            'canonical-long', 'inherited-temp', 'win32-temp', 'canonical-recheck']
+        assert all(row['status'] == 'accepted' for row in result['cases'])
+        assert len(observed) == 5
+    else:
+        assert result['error']['errorType'] == 'ValueError'
+        assert not result['cases'] and len(observed) == (1 if changed == 'descriptor' else 0)
+    encoded = receipt.read_text()
+    for forbidden in (str(tmp_path), 'private-artifact-token', 'private-github-token'):
+        assert forbidden not in encoded
+
+
+@pytest.mark.parametrize('changed', [None, 'identity', 'inventory', 'api-error'])
+def test_native_path_probe_requires_long_expansion_identity_and_inventory(tmp_path, monkeypatch, changed):
+    fixture = inno_fixture()
+    selection, _, github = native_probe_originals(tmp_path)
+    account_temp, runner_temp = source_path_probe_environment(tmp_path, monkeypatch, fixture)
+    from amplifier_web import windows_consumer_desktop, windows_files
+    reader, identity = windows_consumer_desktop.source_info, fixture.directory_identity
+    state = {}
+    # Portable orchestration only: Windows must supply the genuine alias and
+    # actual file IDs in the hosted probe. Real inventory reads remain active.
+    def observed_path(name, value=None):
+        if name == 'GetTempPathW': return account_temp
+        if name == 'GetShortPathNameW':
+            state.update(folder=value, alias=value.parent / 'NATIVE~1')
+            return state['alias']
+        assert name == 'GetLongPathNameW'
+        state['expanded'] = value
+        if value == state['alias'] and changed == 'api-error':
+            raise OSError(errno.EACCES, 'private fixture message')
+        assert value in (state['alias'], state['folder'])
+        return state['folder']
+    def same_directory(first, second):
+        if first == state.get('alias'): return True  # Only the Win32 alias boundary is substituted.
+        if state.get('expanded') is not None and state['expanded'] == state['alias'] and changed == 'identity': return False
+        return identity(first, second)
+    def source_info(path, *args):
+        if path == state.get('alias'): windows_files._component('NATIVE~1')
+        if state.get('expanded') is not None and state['expanded'] == state['alias'] and changed == 'inventory':
+            (path / 'Amplifier.exe').write_bytes(b'changed after expansion')
+        return reader(path, *args)
+    monkeypatch.setattr(fixture, 'win32_path', observed_path)
+    monkeypatch.setattr(fixture, 'directory_identity', same_directory)
+    monkeypatch.setattr(windows_consumer_desktop, 'source_info', source_info)
+    receipt = tmp_path / 'result.json'
+    result = fixture.run_source_path_probe(receipt, json.dumps(selection), github=github)
+    assert result['deliberateRefusalReproduced'] is True
+    assert result['ok'] is (changed is None)
+    assert result['cleanup'] == {'artifactWorkspaceRemoved': True, 'nativeWorkspaceRemoved': True}
+    assert not list(account_temp.iterdir()) and not list(runner_temp.iterdir())
+    assert result['setupExecuted'] is False and result['nativeExecuted'] is False
+    expanded = [row for row in result['cases'] if row['role'].startswith('expanded-')]
+    if changed is None:
+        assert result['longPathExpansionQualified'] is True and result['inventoryUnchanged'] is True
+        assert [row['role'] for row in expanded] == ['expanded-canonical', 'expanded-short']
+        assert all(row['identityEqual'] and row['reparseAbsent'] and row['status'] == 'accepted'
+                   and row['selection'] == selection['desktop'] for row in expanded)
+    else:
+        assert result.get('longPathExpansionQualified') is not True and 'error' in result
+    assert str(tmp_path) not in receipt.read_text() and 'private fixture message' not in receipt.read_text()
+
+
+@pytest.mark.parametrize('model_key', ['', 'synthetic-private-key'])
+def test_native_path_probe_refuses_model_credential_before_acquisition(tmp_path, monkeypatch, model_key):
+    fixture = inno_fixture()
+    selection, _, github = native_probe_originals(tmp_path)
+    source_path_probe_environment(tmp_path, monkeypatch, fixture)
+    monkeypatch.setenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', model_key)
+    monkeypatch.setattr(fixture.subprocess, 'check_output',
+                        lambda *a, **k: pytest.fail('No subprocess before credential refusal'))
+    receipt = tmp_path / 'result.json'
+    with pytest.raises(ValueError, match='model credential'):
+        fixture.run_source_path_probe(receipt, json.dumps(selection), github=github)
+    assert not github.downloads and not receipt.exists()
+
+
+@pytest.mark.parametrize('boundary', ['platform', 'actions', 'hosted'])
+def test_native_path_probe_refuses_nonhosted_execution_before_subprocess(tmp_path, monkeypatch, boundary):
+    fixture = inno_fixture()
+    source_path_probe_environment(tmp_path, monkeypatch, fixture)
+    if boundary == 'platform': monkeypatch.setattr(fixture, 'sys', SimpleNamespace(platform='linux'))
+    elif boundary == 'actions': monkeypatch.delenv('GITHUB_ACTIONS')
+    else: monkeypatch.setenv('RUNNER_ENVIRONMENT', 'self-hosted')
+    monkeypatch.setattr(fixture.subprocess, 'check_output',
+                        lambda *a, **k: pytest.fail('No subprocess outside disposable hosted Windows'))
+    receipt = tmp_path / 'result.json'
+    with pytest.raises(ValueError, match='disposable hosted Windows'):
+        fixture.run_source_path_probe(receipt, '{}')
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize('arguments', [
+    ['--native-inputs', '{}', '--compiler', 'must-not-run.exe'],
+    ['--native-inputs', '{}', '--output', 'must-not-be-created'],
+    [],
+])
+def test_native_path_probe_cli_cannot_mix_observation_with_composition(tmp_path, arguments):
+    fixture = Path(__file__).with_name('fixtures') / 'consumer_inno_compile.py'
+    receipt = tmp_path / 'result.json'
+    result = subprocess.run([sys.executable, '-I', '-S', '-B', str(fixture),
+        '--native-path-probe', '--receipt', str(receipt), *arguments],
+        cwd=tmp_path, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 2
+    assert 'Source-path mode requires only --native-inputs and --receipt.' in result.stderr
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize('target', ['windows-x86_64', 'windows-aarch64'])
@@ -272,6 +648,38 @@ def test_native_inno_workflow_limits_cross_repository_token_to_explicit_manual_c
     assert 'GH_TOKEN' not in job.get('env', {}) and 'GH_TOKEN' not in workflow.get('env', {})
     assert steps[0]['env']['INNO_NATIVE_INPUTS'] == '${{ inputs.native_inputs }}'
     assert '${{ inputs.native_inputs }}' not in steps[0]['run']
+
+
+def test_native_path_workflow_keeps_manual_probe_out_of_build_install_and_secret_lanes():
+    path = shared.ROOT / '.github/workflows/windows-private-shell.yml'
+    text = path.read_text()
+    workflow = yaml.load(text, Loader=yaml.BaseLoader)
+    selected = workflow['on']['workflow_dispatch']['inputs']['native_path_probe']
+    assert selected['type'] == 'boolean' and selected['default'] == 'false'
+    job = workflow['jobs']['online-bootstrap']
+    execution = [step for step in job['steps'] if 'GH_TOKEN' in step.get('env', {})]
+    assert len(execution) == 1
+    step = execution[0]
+    assert step['env']['INNO_NATIVE_PATH_PROBE'] == '${{ inputs.native_path_probe }}'
+    probe, compiler = step['run'].split('$compiler =', 1)
+    assert "if ($env:INNO_NATIVE_PATH_PROBE -eq 'true')" in probe
+    assert 'python -I -S -B tests/fixtures/consumer_inno_compile.py --native-path-probe' in probe
+    assert '--native-inputs "$env:INNO_NATIVE_INPUTS"' in probe
+    assert '--receipt "$env:RUNNER_TEMP/native-source-path-probe.json"' in probe
+    assert 'exit 0' in probe and '$LASTEXITCODE -ne 0' in probe
+    assert all(option not in probe for option in ('--compiler', '--output', 'ISCC.exe', 'Setup.exe'))
+    assert 'ISCC.exe' in compiler  # Ordinary composition remains a separate branch.
+    assert '${{ inputs.native_inputs }}' not in step['run']
+    assert 'CONSUMER_QUALIFICATION_OPENAI_API_KEY' not in text
+    uploads = [step for step in job['steps'] if 'actions/upload-artifact@' in step.get('uses', '')]
+    finite = [step for step in uploads if step['with']['name'] == 'native-source-path-probe']
+    assert len(finite) == 1
+    assert finite[0]['if'] == 'always() && inputs.native_path_probe'
+    assert finite[0]['with']['path'] == '${{ runner.temp }}/native-source-path-probe.json'
+    assert all('!inputs.native_path_probe' in step['if'] for step in uploads if step not in finite)
+    for name, other in workflow['jobs'].items():
+        if name != 'online-bootstrap':
+            assert '!inputs.native_path_probe' in other['if']
 
 
 @pytest.mark.parametrize('changed', [None, 'tree', 'parent', 'reversed-parents', 'single-parent',
