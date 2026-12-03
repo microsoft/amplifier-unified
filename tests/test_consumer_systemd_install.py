@@ -2741,6 +2741,130 @@ def test_retained_after_work_constructor_tail_and_final_lineage_preserve_origina
     assert all(Path(descriptor[key]['path']).read_bytes() == raw for key, raw in original_bytes.items())
 
 
+@pytest.fixture
+def retained_marker_comparison(tmp_path):
+    import copy
+    f = public_fixture()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.root = Path('/home/lifecycle42/Installed Amplifier 014142')
+    proof.host = SimpleNamespace(home=tmp_path / 'app')
+    marker_path = proof.host.home / f.RETAINED_MARKER
+    marker_path.parent.mkdir(parents=True, mode=0o700)
+    baseline = {'global': True, 'workspaces': [str(proof.root / 'workspace'),
+        str(proof.root / 'app/chats/5df78934-bd1c-5984-b104-a02c7f798b30/files')]}
+    raw_before = json.dumps(baseline, indent=2).encode()
+    assert f.proof_api().digest(raw_before) == f.RETAINED_MARKER_BEFORE
+    marker = {**baseline, 'workspaces': [*baseline['workspaces'],
+        str(proof.root / 'app/chats' / proof.chat_id('work') / 'files')]}
+    before = {'session': {'id': proof.chat_id('held'), 'status': 'stopped', 'interruptionRevision': 1},
+        'draft': 'Keep unsent', 'preferences': {'autoCheck': False}, 'profiles': {'other-client': 'same'},
+        'originals': {'view': {'mode': 'work'}, 'settings': {'unchanged': True},
+            'config': {f.RETAINED_MARKER: f.RETAINED_MARKER_BEFORE, 'config/server.yaml': 'same'}}}
+    after = copy.deepcopy(before)
+    def write_marker(raw=None):
+        raw = json.dumps(marker, indent=2).encode() if raw is None else raw
+        marker_path.write_bytes(raw); marker_path.chmod(0o600)
+        after['originals']['config'][f.RETAINED_MARKER] = f.proof_api().digest(raw)
+    write_marker()
+    proof.path = tmp_path / 'new-comparison.json'
+    proof.record = {'beforeHealth': {'dataIdentity': 'same'}, 'status': 'started'}
+    return f, proof, before, after, marker, marker_path, write_marker
+
+
+def test_retained_marker_accepts_only_exact_known_append_without_changing_snapshots(retained_marker_comparison):
+    import copy
+    f, proof, before, after, _, path, _ = retained_marker_comparison
+    original_before, original_after, raw = copy.deepcopy(before), copy.deepcopy(after), path.read_bytes()
+    assert before != after
+    assert proof.protected_equal(before, after)
+    assert proof.protected_equal(before['originals'], after['originals'])
+    assert proof.protected_equal(before, before)
+    proof.verify_protected(before, after, {'dataIdentity': 'same'})
+    saved = json.loads(proof.path.read_text())['protectionComparison']
+    assert saved['comparison'] == 'owned-work-marker-append'
+    assert saved['protectedEqual'] and saved['dataIdentityEqual']
+    assert saved['after'] == original_after and saved['afterSha256'] == f.proof_api().digest(original_after)
+    assert before == original_before and after == original_after and path.read_bytes() == raw
+
+
+@pytest.mark.parametrize('change', ['global', 'other-workspace', 'two-workspaces', 'workspace-order', 'baseline-value',
+    'duplicate', 'type', 'missing-key', 'extra-key', 'noncanonical', 'other-file', 'extra-file', 'removed-file',
+    'settings', 'draft', 'profile', 'held-stop', 'unknown-before', 'after-digest', 'symlink', 'mode', 'missing', 'oversized',
+    'malformed', 'too-deep'])
+def test_retained_marker_never_exempts_unrelated_data_or_unknown_metadata(retained_marker_comparison, change):
+    f, proof, before, after, marker, path, write = retained_marker_comparison
+    if change == 'global': marker['global'] = False
+    if change == 'other-workspace': marker['workspaces'][-1] = str(proof.root / 'other/files')
+    if change == 'two-workspaces': marker['workspaces'].insert(-1, str(proof.root / 'another/files'))
+    if change == 'workspace-order': marker['workspaces'].reverse()
+    if change == 'baseline-value': marker['workspaces'][0] += '-changed'
+    if change == 'duplicate': marker['workspaces'].append(marker['workspaces'][-1])
+    if change == 'type': marker['workspaces'][0] = None
+    if change == 'missing-key': del marker['global']
+    if change == 'extra-key': marker['future'] = True
+    write(json.dumps(marker).encode() if change == 'noncanonical' else None)
+    if change == 'other-file': after['originals']['config']['config/server.yaml'] = 'different'
+    if change == 'extra-file': after['originals']['config']['new'] = 'new'
+    if change == 'removed-file': del after['originals']['config']['config/server.yaml']
+    if change == 'settings': after['originals']['settings']['unchanged'] = False
+    if change == 'draft': after['draft'] = ''
+    if change == 'profile': after['profiles']['other-client'] = 'different'
+    if change == 'held-stop': after['session']['interruptionRevision'] += 1
+    if change == 'unknown-before': before['originals']['config'][f.RETAINED_MARKER] = '0' * 64
+    if change == 'after-digest': after['originals']['config'][f.RETAINED_MARKER] = '0' * 64
+    if change == 'symlink':
+        target = path.with_suffix('.kept'); path.rename(target); path.symlink_to(target)
+    if change == 'mode': path.chmod(0o644)
+    if change == 'missing': path.unlink()
+    if change == 'oversized': write(b' ' * 4097)
+    if change == 'malformed': write(b'{')
+    if change == 'too-deep': write(b'[' * 1200 + b'0' + b']' * 1200)
+    assert not proof.protected_equal(before, after)
+
+
+@pytest.mark.parametrize('change', ['protected-value', 'identity', 'over-bound'])
+def test_failed_post_restart_comparison_persists_actual_bounded_evidence_first(retained_marker_comparison, change):
+    f, proof, before, after, _, _, _ = retained_marker_comparison
+    health = {'dataIdentity': 'same'}
+    if change == 'protected-value': after['draft'] = 'unexpected actual value'
+    if change == 'identity': health['dataIdentity'] = 'other'
+    if change == 'over-bound': after['oversized'] = 'x' * (1024 * 1024)
+    with pytest.raises(ValueError, match='changed protected data'):
+        proof.verify_protected(before, after, health)
+    saved = json.loads(proof.path.read_text())['protectionComparison']
+    assert saved['beforeSha256'] == f.proof_api().digest(before)
+    assert saved['afterSha256'] == f.proof_api().digest(after)
+    assert saved['dataIdentityEqual'] is (change != 'identity')
+    assert saved['snapshotBoundExceeded'] is (change == 'over-bound')
+    if change == 'over-bound':
+        assert saved['after'] is None and saved['afterBytes'] > 1024 * 1024
+    else:
+        assert saved['after'] == after
+    assert proof.record['status'] == 'started'  # Existing caller owns failure classification.
+
+
+def test_legacy_comparison_keeps_raw_equality_and_records_failure(tmp_path):
+    f = public_fixture()
+    proof = f.InstalledJourney.__new__(f.InstalledJourney)
+    proof.path, proof.record = tmp_path / 'original.json', {'beforeHealth': {'dataIdentity': 'same'}}
+    with pytest.raises(ValueError, match='changed protected data'):
+        proof.verify_protected({'config': 'old'}, {'config': 'new'}, {'dataIdentity': 'same'})
+    saved = json.loads(proof.path.read_text())['protectionComparison']
+    assert saved['after'] == {'config': 'new'} and saved['protectedEqual'] is False
+
+
+def test_comparison_owner_error_keeps_observed_value_and_unknown_outcome(retained_marker_comparison):
+    f, proof, before, after, _, _, _ = retained_marker_comparison
+    def unavailable(*args):
+        raise RuntimeError('Unexpected comparison-owner failure')
+    proof.protected_equal = unavailable
+    with pytest.raises(RuntimeError, match='comparison-owner failure'):
+        proof.verify_protected(before, after, {'dataIdentity': 'same'})
+    saved = json.loads(proof.path.read_text())['protectionComparison']
+    assert saved['after'] == after and saved['afterSha256'] == f.proof_api().digest(after)
+    assert saved['comparison'] == 'unknown' and saved['protectedEqual'] is None
+
+
 def retained_detail_transport(updates, *, revision=17):
     """Exercise the real typed page/preview producer without an installation."""
     from urllib.parse import parse_qs, urlsplit

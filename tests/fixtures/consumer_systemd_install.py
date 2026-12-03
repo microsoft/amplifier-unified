@@ -520,6 +520,28 @@ class InstalledJourney:
                 'dataIdentity': auth.data_identity(self.host.home),
                 'browserIdentity': proof_api().digest(proof_api().read(self.host.home / 'config/auth/session-secret', secret=True))}
 
+    def protected_equal(self, before, after):
+        return before == after
+
+    def verify_protected(self, before, after, health):
+        # Retain the actual observed value before refusing. A failed original
+        # cannot later recover an unsaved instant from a newer host readback.
+        raw = json.dumps(after, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
+        bounded = len(raw) <= 1024 * 1024
+        identity_equal = health['dataIdentity'] == self.record['beforeHealth']['dataIdentity']
+        equal = None
+        try:
+            equal = bounded and self.protected_equal(before, after)
+        finally:
+            self.record['protectionComparison'] = {'beforeSha256': proof_api().digest(before),
+                'afterSha256': proof_api().digest(raw), 'afterBytes': len(raw), 'after': after if bounded else None,
+                'snapshotBoundExceeded': not bounded, 'protectedEqual': equal, 'dataIdentityEqual': identity_equal,
+                'comparison': 'unknown' if equal is None else 'exact' if before == after else
+                    'owned-work-marker-append' if equal else 'changed'}
+            self.save()
+        if not equal or not identity_equal:
+            raise ValueError('The installed update changed protected data or identity')
+
     def chat_id(self, role):
         import uuid
         return ('5df78934-bd1c-5984-b104-a02c7f798b30' if role == 'work'
@@ -762,8 +784,7 @@ class InstalledJourney:
             raise ValueError('The first update restart acknowledgement was not observed')
         self.record.update(firstRestartAck=ack, finalHealth=health, finalUpdates=final, settlement=operation)
         after = self.protected(held)
-        if after != before or health['dataIdentity'] != self.record['beforeHealth']['dataIdentity']:
-            raise ValueError('The installed update changed protected data or identity')
+        self.verify_protected(before, after, health)
         self.record['preservedAfter'] = after
         work_after = work_preservation(self.host.session(work))
         if work_after != work_before:
@@ -2064,6 +2085,8 @@ RETAINED_WORK_ORIGINALS = {
 }
 RETAINED_NEXT_WORK = '7c70cb16-389e-5e99-85b1-1a22363c7197'
 RETAINED_OLD_CALL = '7c2e3fdd-1526-4719-a9be-79f905209ce1'
+RETAINED_MARKER = 'config/shared-settings-861666da4bc17215.json'
+RETAINED_MARKER_BEFORE = 'ddd6e92f65673695cb23725a4ef416e6b91e5ffadcb62db0d3154b63280e78d6'
 
 
 def retained_id(step):
@@ -2647,6 +2670,47 @@ class RetainedUpdate(InstalledJourney):
         return {**super().protected(sid), 'ownedDraft': self.owned_draft(sid),
                 'originals': self.retained_protected(), 'profiles': self.independent_profiles()}
 
+    def protected_equal(self, before, after):
+        if before == after:
+            return True
+        if not isinstance(before, dict) or not isinstance(after, dict) or before.keys() != after.keys():
+            return False
+        # Compare raw snapshots; never rewrite or omit the migration marker.
+        # Only this case's known newly created work directory can be appended
+        # by the unchanged startup migration owner. Every other field is exact.
+        if 'originals' in before:
+            return ({key: value for key, value in before.items() if key != 'originals'}
+                    == {key: value for key, value in after.items() if key != 'originals'}
+                    and self.protected_equal(before['originals'], after['originals']))
+        if ('config' not in before or not isinstance(before['config'], dict) or not isinstance(after['config'], dict)
+                or {key: value for key, value in before.items() if key != 'config'}
+                != {key: value for key, value in after.items() if key != 'config'}):
+            return False
+        old, current = before['config'], after['config']
+        if (old.keys() != current.keys() or old.get(RETAINED_MARKER) != RETAINED_MARKER_BEFORE
+                or {key: value for key, value in old.items() if key != RETAINED_MARKER}
+                != {key: value for key, value in current.items() if key != RETAINED_MARKER}):
+            return False
+        path = self.host.home / RETAINED_MARKER
+        try:
+            if path.resolve() != path:
+                return False
+            raw = proof_api().read(path, secret=True)
+            if len(raw) > 4096 or proof_api().digest(raw) != current.get(RETAINED_MARKER):
+                return False
+            marker = json.loads(raw)
+            workspace = str(self.root / 'app/chats' / self.chat_id('work') / 'files')
+            if (not isinstance(marker, dict) or set(marker) != {'global', 'workspaces'} or marker['global'] is not True
+                    or not isinstance(marker['workspaces'], list) or not marker['workspaces']
+                    or any(not isinstance(item, str) for item in marker['workspaces'])
+                    or marker['workspaces'][-1] != workspace or marker['workspaces'].count(workspace) != 1
+                    or raw != json.dumps(marker, indent=2).encode()):
+                return False
+            previous = {**marker, 'workspaces': marker['workspaces'][:-1]}
+            return proof_api().digest(json.dumps(previous, indent=2).encode()) == RETAINED_MARKER_BEFORE
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            return False
+
     def work_spec(self, already_checked):
         if not already_checked:
             raise ValueError('Public45 must be checked before bounded work begins')
@@ -2846,7 +2910,7 @@ class RetainedUpdate(InstalledJourney):
         for role, sid in chats.items():
             self.action('archive-' + role, 'session.archive', {'id': sid})
         self.observe_local(lambda: all(self.host.archived(sid) for sid in chats.values()), 'new owned chat archive')
-        if (self.retained_protected() != self.original_protected()
+        if (not self.protected_equal(self.original_protected(), self.retained_protected())
                 or self.independent_profiles() != self.record['originalProfiles']
                 or self.owned_draft(chats['held']) != ''):
             raise ValueError('Scoped cleanup changed an original protected scope')
@@ -2898,7 +2962,7 @@ class RetainedUpdate(InstalledJourney):
         operation = consumer_setup_operations.read(self.root / consumer_setup_operations.RECORD)
         if not settled(health, updates, prior['stage'], installed, operation, application_generations.binding_bytes(self.host.home)):
             raise ValueError('The normal stable-slot settlement has not completed; no action was issued')
-        if (self.retained_protected() != self.original_protected()
+        if (not self.protected_equal(self.original_protected(), self.retained_protected())
                 or self.independent_profiles() != prior['cleanupProfiles']
                 or any(work_preservation(self.host.session(sid)) != saved or not self.host.archived(sid)
                        for sid, saved in prior['cleanupSessions'].items()) or self.owned_draft(self.chat_id('held')) != ''):
