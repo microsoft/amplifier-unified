@@ -442,6 +442,29 @@ async def test_online_plan_uses_same_readonly_repair_order_without_staging(curre
     assert all(path.read_bytes() == raw for path, raw in before.items())
 
 
+async def test_online_repair_reads_saved_channel_with_damaged_program_metadata(current, delivery):
+    from amplifier_web import consumer_online_setup
+    root, home, state, before, calls = current
+    with sqlite3.connect(home / 'app.sqlite3') as db:
+        db.execute("update state_records set value=? where kind='global' and id='settings'",
+                   (json.dumps({'present': True, 'value': {'updates': {'channel': 'preview'}}}),))
+    metadata = next((root / 'bootstrap').rglob('METADATA'))
+    metadata.write_text('broken metadata')
+    preserved = {path: path.read_bytes() for path in [*before, metadata,
+                 root / installation.RECORD, home / installation.BINDING]}
+    request = {'schemaVersion': 1, 'action': 'discover', 'destination': str(root)}
+    found = await consumer_online_setup.run(request)
+    assert found['kind'] == 'consumer' and found['channel'] == 'preview'
+    plan = await consumer_online_setup.run({**request, 'action': 'plan', 'confirmPlan': True,
+        'archive': str(delivery[0]), 'delivery': delivery[1], 'revision': SOURCE,
+        'version': VERSION, 'target': TARGET, 'channel': found['channel'], 'noOpen': True})
+    assert plan['plan']['action'] == 'repair' and plan['plan']['canConfirm']
+    assert plan['plan']['channel'] == 'preview'
+    assert calls == [] and state['starts'] == state['stops'] == 0
+    assert not (root / operations.RECORD).exists()
+    assert all(path.read_bytes() == raw for path, raw in preserved.items())
+
+
 async def test_online_repair_channel_race_inside_lock_has_no_new_operation(current, delivery, monkeypatch):
     from contextlib import contextmanager
     from amplifier_web import consumer_online_setup, release_channel_settings
