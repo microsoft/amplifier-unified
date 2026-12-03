@@ -397,7 +397,7 @@ def test_payload_boundary_requires_actual_action_refusal_and_unchanged_payload(t
             raise ValueError("Payload changed")
 
     monkeypatch.setattr(subprocess, "run", run)
-    payload_boundary["validate_bundle"] = validate
+    monkeypatch.setattr("amplifier_web.consumer_bundles.validate_bundle", validate)
     if fault:
         with pytest.raises((RuntimeError, ValueError, subprocess.TimeoutExpired)):
             payload_boundary["local_browser_boundary"](tmp_path / "payload", "a" * 64, tmp_path)

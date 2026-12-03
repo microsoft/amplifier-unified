@@ -10,11 +10,15 @@ from .release_channels import DEFAULT, channel
 
 
 def read_saved(home):
-    """Read only the settings owner, never hydrate conversations for setup."""
+    """Read setup's saved choice without requiring its old program to be healthy.
+
+    Private installation and operation identities remain authoritative. This
+    lookup never executes or qualifies the program being repaired.
+    """
     path = Path(home) / "app.sqlite3"
     settings = _saved_settings(path) if path.exists() else {}
     options = settings.get("updates", {})
-    setup = _setup_choice(home)
+    setup = _setup_choice(home, repair=True)
     if setup is not None and options.get("channelSetupOperation") != setup["operation"]:
         return channel(setup["channel"])
     saved = options.get("channel")
@@ -49,7 +53,7 @@ def apply_setup(service):
             options.update(channel=channel(setup["channel"]), channelSetupOperation=setup["operation"])
 
 
-def _setup_choice(home):
+def _setup_choice(home, *, repair=False):
     from . import consumer_installation as installation
     from . import consumer_setup_operations as operations
     home = Path(home)
@@ -58,7 +62,7 @@ def _setup_choice(home):
         return setup_channel(home)
     if not (home / installation.BINDING).exists():
         return
-    record = installation.record(home)
+    record = installation.record(home, repair=repair)
     operation_path = Path(record["root"]) / operations.RECORD
     if not operation_path.exists():
         return

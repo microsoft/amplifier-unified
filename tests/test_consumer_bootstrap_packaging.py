@@ -85,6 +85,7 @@ def test_inno_keeps_failure_exit_and_logs_only_validated_closed_facts(tmp_path):
     assert "if Length(Value) > 240 then Exit;" in source
     assert "(Length(Value) > 7)" in source
     assert "'{#FailureErrorTypes}'" in source and "'{#FailureOSCodes}'" in source
+    assert "'|validate|resolve|prepare|discover|plan|confirm|install|result-write|'" in source
 
 
 def test_bootstrap_is_reproducible_runnable_and_hash_bound(tmp_path):

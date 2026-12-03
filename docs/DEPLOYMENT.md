@@ -289,17 +289,23 @@ Older versions used hidden `.amplifier-unified-reset-<id>` and
 the data backup records the paths. Backups can contain credentials or private
 conversation data; keep them private. They are not active runtime paths.
 
-#### One shared reset recovery point
+#### Reset recovery coverage
 
 After a **successful** CLI or in-app reset, Unified automatically retains its
 recovery set and deletes older validated successful reset sets for that same
-data directory. The two entry points share one keep-one policy, not one backup
-each. A set includes every paired recovery folder, including the previous tool
+data directory within that reset's coverage. Existing CLI and in-app broad
+resets share one keep-one policy, not one backup each. A set includes every paired recovery folder, including the previous tool
 environment outside the data directory. For in-app resets,
 `backups/<id>/private-state.tar.gz` and `backups/reset-<id>/` are one set with
 the same operation ID. Recovery covers the latest reset, not a separate point
 for each previously selected component. Archive contents and restore format
 are unchanged.
+
+A narrowly scoped preference reset has a separate recovery point. Its small
+archive cannot replace a broader reset's recovery set; a broader point likewise
+does not discard the preference point without equivalent coverage. Cleanup
+validates the newest complete point in every coverage group before removing any
+older set. This retention rule does not itself add a preference-reset action.
 
 CLI reset commits success only after installation verification, saved update
 state, restart and passing `doctor` and service-status checks. With `--no-start`,
@@ -310,7 +316,10 @@ reset stores and its terminal action outcome to be durably saved.
 
 Reset ownership and monotonic successful-completion order live in
 `<data-dir>/reset-recovery/state.json`; modification times do not choose the
-retained point. Do not edit this ledger or member ownership markers. Pending,
+retained point. The first narrow preference intent upgrades this ledger to
+version 2 before creating its recovery members. Earlier cleanup code refuses
+that version instead of applying its broader deletion rule. Existing member
+markers and original records stay unchanged. Do not edit this ledger or member ownership markers. Pending,
 failed, cancelled, interrupted or unverified attempts are preserved as unresolved
 recovery evidence; a later success does not silently discard them. Legacy CLI
 manifests lack a reliable successful-completion witness, and legacy in-app

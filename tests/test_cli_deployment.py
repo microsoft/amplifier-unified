@@ -12,6 +12,34 @@ from amplifier_web.cli import _config, _parse, _server_overrides
 from amplifier_web.deployment import config_path, load_server_config, save_server_config
 
 
+@pytest.mark.parametrize('flags', [[], ['--yes', '--no-start', '--json', '--make-shared-private']])
+def test_repair_uses_verified_setup_before_dependency_preparation_or_delegation(monkeypatch, tmp_path, flags):
+    from amplifier_web import application_generations, consumer_online, host_dependencies
+    calls = []
+    def forbidden():
+        raise AssertionError('Repair must not load or prepare the old active program')
+    monkeypatch.setattr(application_generations, 'delegate', forbidden)
+    monkeypatch.setattr(host_dependencies, 'prepare_environment', forbidden)
+    monkeypatch.setattr(cli.browser_entry, 'is_windows', lambda: False)
+    def repair(arguments, *, expected_home):
+        calls.append((arguments, expected_home))
+        return 2  # Confirmation remains a visible incomplete result.
+    monkeypatch.setattr(consumer_online, 'main', repair)
+    monkeypatch.setattr(sys, 'argv', ['amplifier-unified', '--data-dir', str(tmp_path),
+                                    '--no-open', 'repair', *flags])
+    assert cli.main() == 2
+    assert calls == [(['--repair', '--adopt-existing', *flags, '--no-open'], tmp_path.resolve())]
+
+
+def test_windows_repair_keeps_the_native_setup_owner(monkeypatch):
+    from amplifier_web import consumer_online
+    monkeypatch.setattr(cli.browser_entry, 'is_windows', lambda: True)
+    monkeypatch.setattr(consumer_online, 'main', lambda *args, **kwargs: pytest.fail('No shell installer'))
+    monkeypatch.setattr(sys, 'argv', ['amplifier-unified', 'repair', '--yes'])
+    with pytest.raises(SystemExit, match='Open Amplifier Setup'):
+        cli.main()
+
+
 @pytest.mark.parametrize('command', ['run', 'continue', 'tool'])
 def test_unattended_access_flags_are_explicit_and_exclusive(monkeypatch, command):
     arguments = [command, 'fixture-tool'] if command == 'tool' else [command]

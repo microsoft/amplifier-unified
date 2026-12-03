@@ -277,6 +277,29 @@ corrections. Record native packaging, signing, installer acceptance and live
 adoption separately, with their actual overlap. Do not restart the clock after a
 failure or present publishing already-built assets as native build time.
 
+On December 3, 2026, the retained clocks for 0.141.42 and 0.141.43 began at
+**15:02:47 UTC** and **15:49:00 UTC**, respectively, without a reset:
+
+| Application | Preparation → package smoke | Five-minute target missed by | Full six-target, three-channel delivery |
+| --- | --- | --- | --- |
+| 0.141.42 ([package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47142191116), [native smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47144239869)) | **42m16s** | **37m16s** | **59m09.8s** |
+| 0.141.43 ([package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47147128750), [native smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47149122896)) | **20m42s** | **15m42s** | **37m46.4s** |
+
+Full delivery ends at the ordinary public reader's confirmation of all 18
+selections, after six native package checks; it does not include live adoption or
+installer acceptance. Preparation and diagnosis before the PR took **14m42s**
+and **11m25s**; required Fast execution took **13m21s across three heads** and
+**4m28s**, respectively. Ordinary Experimental cache propagation added
+**5m26.6s** and **5m17.6s** to full delivery. Local builds took only **9.365s** and
+**9.200s**, with compatible runtimes reused. Keep these waits and corrections on
+the total clock rather than presenting build time as release time.
+
+The 0.141.43 local nightly-checker run retained **82 passes and three failures**
+on unchanged inputs: its fake commands were bypassed and real dependency checks
+ran. The original cause remains unresolved; neither a preexisting failure nor a
+product defect is established. Later source CI (**46 passed, three skipped**)
+and package delivery do not erase that separate local outcome.
+
 Application 0.141.16 took **37m36.5s** from routine preparation through package
 smoke, including the original GitHub 504 failure and its retry. The five-minute
 target was missed. The successful runtime-install step took **6 seconds**; that

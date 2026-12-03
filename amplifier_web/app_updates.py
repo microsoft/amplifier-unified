@@ -504,56 +504,58 @@ async def _activate_serialized(manager, *, force=None):
         if manager.lock.locked():
             raise RestartRejected('An update operation is already running. Review it before confirming again.')
     if manager.lock.locked() or manager.closed:return
-    async with manager.lock:
-        state = manager.service.state['updates']
-        pending = state.get('pendingApp') or {}
-        from .safe_update import waiting
-        pinned = waiting(state)
-        if force is None and not pinned and supersedes_staged(state.get('application', {}), pending):
-            # A check may finish while activation waits for the runtime owner.
-            # Let the existing install intent qualify that newer target first.
-            # Explicit force confirmation remains bound to its exact candidate.
-            manager.wakeup.set()
-            return
-        selected = pending.get('featureSelection')
-        revoked = None
-        try:
-            with ExitStack() as holds:
-                try:
-                    await _activate(manager, force=force, holds=holds)
-                finally:
-                    # Before the handlers below wait for anything.
-                    revoked = _end_replacement(manager)
-        except Exception as error:
-            from .update_restart import RestartRejected
-            if isinstance(error, RestartRejected):
+    revoked = None
+    try:
+        async with manager.lock:
+            state = manager.service.state['updates']
+            pending = state.get('pendingApp') or {}
+            from .safe_update import waiting
+            pinned = waiting(state)
+            if force is None and not pinned and supersedes_staged(state.get('application', {}), pending):
+                # A check may finish while activation waits for the runtime owner.
+                # Let the existing install intent qualify that newer target first.
+                # Explicit force confirmation remains bound to its exact candidate.
+                manager.wakeup.set()
+                return
+            selected = pending.get('featureSelection')
+            try:
+                with ExitStack() as holds:
+                    try:
+                        await _activate(manager, force=force, holds=holds)
+                    finally:
+                        # Before the handlers below wait for anything.
+                        revoked = _end_replacement(manager)
+            except Exception as error:
+                from .update_restart import RestartRejected
+                if isinstance(error, RestartRejected):
+                    raise
+                if isinstance(selected,dict) and isinstance(selected.get('requestId'),str):
+                    from .app_features import record
+                    await record(manager, selected['requestId'], 'error', detail='Feature activation failed validation. No installation was replayed; inspect the update diagnostics.')
+                from .update_diagnostics import exception_facts
+                last=manager.diagnostics.state.get('latest',{})
+                if last.get('status')!='failed':
+                    manager.diagnostics.begin('application',pending.get('revision'),application_extras=pending.get('extras'))
+                    manager.diagnostics.record('activation-validation','failed',**exception_facts(error))
+                state=manager.service.state['updates']
+                if isinstance(state.get('pendingApp'),dict) and state['pendingApp'].get('generation') and state.get('phase')!='activating':
+                    # Preserve the failed generation as evidence, but allow a later
+                    # explicit Install to create a new candidate. Never retry effects.
+                    await manager.publish(phase='error',pendingApp=None,appAvailable=state.get('application',{}).get('status')=='update' if selected else True,
+                        error='The staged application changed or could not be validated. Install again to prepare a new candidate.',
+                        detail='The running host and previous candidate evidence were preserved.')
                 raise
-            if isinstance(selected,dict) and isinstance(selected.get('requestId'),str):
-                from .app_features import record
-                await record(manager, selected['requestId'], 'error', detail='Feature activation failed validation. No installation was replayed; inspect the update diagnostics.')
-            from .update_diagnostics import exception_facts
-            last=manager.diagnostics.state.get('latest',{})
-            if last.get('status')!='failed':
-                manager.diagnostics.begin('application',pending.get('revision'),application_extras=pending.get('extras'))
-                manager.diagnostics.record('activation-validation','failed',**exception_facts(error))
-            state=manager.service.state['updates']
-            if isinstance(state.get('pendingApp'),dict) and state['pendingApp'].get('generation') and state.get('phase')!='activating':
-                # Preserve the failed generation as evidence, but allow a later
-                # explicit Install to create a new candidate. Never retry effects.
-                await manager.publish(phase='error',pendingApp=None,appAvailable=state.get('application',{}).get('status')=='update' if selected else True,
-                    error='The staged application changed or could not be validated. Install again to prepare a new candidate.',
-                    detail='The running host and previous candidate evidence were preserved.')
-            raise
-        finally:
-            if revoked is not None:
-                try:
-                    async with manager.service.lock:
-                        if manager._derive_state() or revoked:
-                            manager.service._publish_changes(globals={'updates'})
-                except Exception:
-                    # The claim is withdrawn already, in memory. Only the saved
-                    # copy can lag, and a new host derives the claim again.
-                    pass
+    finally:
+        try:
+            async with manager.service.lock:
+                # The update lock itself suppresses these actions. Derive from
+                # current owners after releasing it, including a busy return.
+                if manager._derive_state() or revoked:
+                    manager.service._publish_changes(globals={'updates'})
+        except Exception:
+            # Preserve the activation outcome if publication fails. Any live
+            # replacement claim was already withdrawn before an earlier await.
+            pass
 
 
 def _end_replacement(manager):
@@ -757,9 +759,6 @@ async def _activate(manager, *, force=None, holds=None):
     if force is None:
         from .update_drain import prepare
         if not await prepare(manager, release):
-            async with manager.service.lock:
-                if manager._derive_state():
-                    manager.service._publish_changes(globals={'updates'})
             return
         from .update_blockers import operation_holds
         held_configuration = operation_holds(manager.service)
@@ -850,8 +849,6 @@ async def _activate(manager, *, force=None, holds=None):
             from .update_restart import require
             require(manager, force)
         if force is None and manager.app_busy():
-            if manager._derive_state():
-                manager.service._publish_changes(globals={'updates'})
             return
         state = manager.service.state['updates']
         if state.get('pendingApp') != release or state.get('applicationIntent') != intent:

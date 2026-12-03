@@ -365,6 +365,8 @@ def test_shared_bootstrap_routes_exact_selected_request_to_canonical_backend(tmp
     async def native(request):
         if request['action'] == 'discover':
             return found
+        if request['action'] == 'plan':
+            return backend.plan_result(request, found, {'original': 'native'}, None)
         requests.append(request)
         return outcome
     monkeypatch.setattr(operations, 'discover', discover)
@@ -377,6 +379,7 @@ def test_shared_bootstrap_routes_exact_selected_request_to_canonical_backend(tmp
         assert command[1:5] == ['-B', '-I', '-m', 'amplifier_web.consumer_online_setup']
         request = json.loads(Path(command[-1]).read_bytes())
         assert ('--native-client' in command) is (request.get('nativeClient') is True)
+        assert ('--confirm-plan' in command) is (request.get('confirmPlan') is True)
         calls.append(request)
         response = asyncio.run(backend.run(request))
         return SimpleNamespace(returncode=0, stdout=json.dumps(response))
@@ -386,7 +389,7 @@ def test_shared_bootstrap_routes_exact_selected_request_to_canonical_backend(tmp
         native_client=native_mode)
     result = bootstrap.install(args)
     assert result['status'] == 'installed'
-    assert [row['action'] for row in calls] == ['discover', 'install']
+    assert [row['action'] for row in calls] == ['discover', 'plan', 'install']
     assert calls[-1]['delivery']['recipe'] == recipe
     assert calls[-1]['startup'] is False and calls[-1]['noOpen'] is True and calls[-1]['repair'] is True
     assert calls[-1].get('nativeClient', False) is native_mode
@@ -395,5 +398,6 @@ def test_shared_bootstrap_routes_exact_selected_request_to_canonical_backend(tmp
         assert 'shortcut' not in result and 'browserLaunchRequested' not in result
     assert requests[-1]['releaseChannel' if platform == 'posix' else 'channel'] == 'preview'
     if platform == 'posix':
-        assert requests[-1]['selection'] is witness
+        assert requests[-1]['selection'] == witness
+        assert requests[-1]['selection'] is not witness  # Original serialized offer, not substituted rediscovery.
     assert not destination.exists()

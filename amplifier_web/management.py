@@ -30,6 +30,7 @@ class Management:
         self.pending_config_tasks={}
         self.placement_snapshots={}
         self.cleanup_review=None
+        self.preference_reset_review=None
         self.draft_default_tasks={}
         self.after_publication=[]
         pending_refresh=[session['id'] for session in service.state.get('sessions',[]) if session.get('configurationPending')]
@@ -302,13 +303,18 @@ class Management:
     async def provider_status(self,action,args,command_id,phase,error=None):
         await self.command_transition(action,args,command_id,phase,error,active=False)
 
-    async def command_transition(self,action,args,command_id,phase,error=None,*,active=True):
+    async def command_transition(self,action,args,command_id,phase,error=None,*,active=True,preference_effect=None):
         """Publish status, provider status and durable receipt atomically."""
+        preference_effect = ('none' if preference_effect == 'none' and phase == 'error'
+            and action == 'maintenance.reset' and args.get('parts') == ['preferences']
+            and args.get('apply') is True else None)
         async with self.service.lock:
             statuses=self.service.state.setdefault('actionStatus',{})
             previous=statuses.get(action,{})
             if phase in {'queued','working'} or previous.get('commandId')==command_id:
                 statuses[action]={'phase':phase,'error':error,'commandId':command_id,'updatedAt':time.time(),'configurationTarget':args.get('configurationTarget'),'target':{key:args[key] for key in ('id','section','name','controlId','sessionId','operation') if key in args}}
+                if preference_effect == 'none':
+                    statuses[action]['preferenceEffect'] = 'none'
             if action.startswith('providers.'):
                 key=action+':'+(args.get('module') if action in {'providers.credentials','providers.schema'} else args.get('id','') or '')
                 from .configuration_target import operation_key
@@ -318,7 +324,7 @@ class Management:
                 if phase in {'queued','working'} or previous.get('commandId')==command_id:
                     operations[key]={'phase':phase,'error':error,'commandId':command_id,'envVar':args.get('envVar',''),'updatedAt':time.time(),'configurationTarget':args.get('configurationTarget')}
             if active:self.service.state['management']={'phase':phase,'operation':action,'error':error}
-            if phase in {'ready','error'}:self._record_completion(command_id,phase,error)
+            if phase in {'ready','error'}:self._record_completion(command_id,phase,error,preference_effect=preference_effect)
             self.service._publish_changes(globals={'actionStatus','setup','management','managementResults'})
             if phase in {'ready','error'}:
                 callbacks,self.after_publication=self.after_publication,[]
@@ -357,6 +363,7 @@ class Management:
         try:
             guarded=None
             reset_completed=False
+            preference_effect=None
             phase,error='ready',None
             try:
                 await self.command_transition(action,args,command_id,'working')
@@ -382,6 +389,11 @@ class Management:
                 # Host-controlled validation text only; provider/transport errors
                 # are converted before reaching this boundary.
                 phase,error='error',str(exc)[:1000]
+                if (action == 'maintenance.reset' and args.get('parts') == ['preferences']
+                        and args.get('apply') is True):
+                    from .recovery import PreferenceResetUnchanged
+                    if isinstance(exc, PreferenceResetUnchanged):
+                        preference_effect = 'none'
                 if action in {'configuration.apply', 'configuration.patchPlacement.bind'} and args.get('whenIdle') and self.queued_path(args['id']).exists():
                     async with self.service.lock:
                         current = self.service._session(args['id'])
@@ -397,7 +409,7 @@ class Management:
                             if session['id']==guarded:session['configurationBusy']=False
                         self.service._publish_progress(session_ids={guarded}, record_only=True)
                 if not reset_completed:
-                    await self.command_transition(action,args,command_id,phase,error)
+                    await self.command_transition(action,args,command_id,phase,error,preference_effect=preference_effect)
         finally:
             if not independent:self.lock.release()
 
@@ -513,12 +525,25 @@ class Management:
                 self._record_completion(command_id, phase, error)
             self.service._publish_changes(globals=changed)
 
-    def _record_completion(self, identity, phase, error=None):
+    def _record_completion(self, identity, phase, error=None, *, preference_effect=None):
         if identity:
             results = self.service.state.setdefault('managementResults', {})
             results[identity] = {'phase': phase, 'error': error}
+            if phase == 'error' and preference_effect == 'none':
+                results[identity]['preferenceEffect'] = 'none'
             while len(results) > 100:
                 results.pop(next(iter(results)))
+
+    def preference_reset_ready(self, command_id, operation):
+        """Stage the reset outcome inside its preference owner's transaction."""
+        self.service.state['maintenance'] = {'phase': 'ready', 'operationId': operation,
+            'scope': 'preferences', 'detail': 'Preferences reset. Chats, connections and installation settings were kept.'}
+        self.service.state['management'] = {'phase': 'ready', 'operation': 'maintenance.reset', 'error': None}
+        previous = self.service.state.setdefault('actionStatus', {}).get('maintenance.reset', {})
+        if previous.get('commandId') == command_id:
+            self.service.state['actionStatus']['maintenance.reset'] = {
+                **previous, 'phase': 'ready', 'error': None, 'updatedAt': time.time()}
+        self._record_completion(command_id, 'ready')
 
     async def complete(self,identity,phase,error=None):
         if not identity:return
@@ -1822,13 +1847,21 @@ class Management:
         elif action=='maintenance.canonicalizeBundleReferences':
             from .bundle_reference_repair import canonicalize
             await canonicalize(self.service, apply=args.get('apply', False))
+        elif action=='maintenance.repairInfo':
+            from .consumer_setup_operations import repair_info, _settled_thread
+            result=await _settled_thread(repair_info,self.service.data_dir)
+            async with self.service.lock:
+                result.update(hostInstanceId=self.service.instance_id,commandId=command_id,
+                    hostLabel=self.service.state.get('workspaceDefaults',{}).get('hostLabel') or 'Amplifier host')
+                self.service.state.setdefault('maintenance',{})['repairInfo']=result
+                self.service._publish_changes(globals={'maintenance'})
         elif action=='maintenance.backup':
             from .recovery import backup
             result=await backup(self.service)
             await self.publish(maintenance=result)
         elif action=='maintenance.reset':
             from .recovery import reset
-            return await reset(self,args,command_id=command_id)
+            return await reset(self,args,command_id=command_id,source=source)
         elif action=='maintenance.resetCleanup':
             from .recovery import cleanup
             await cleanup(self)

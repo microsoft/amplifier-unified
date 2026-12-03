@@ -1340,6 +1340,7 @@
     "settings",
     "settings-search",
     "installation-repair",
+    "preference-reset",
     "configuration-recovery-components",
     "configuration-recovery",
     "settings-completeness",

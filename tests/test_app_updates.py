@@ -298,7 +298,87 @@ async def test_candidate_isolated_validated_and_busy_host_not_replaced(tmp_path,
     await app_updates.activate(manager)
     assert len(calls)==2
     assert service.state['updates']['phase']=='app-staged'
+    assert not manager.lock.locked()
+    assert service.state['updates']['updateAction']['phase']=='ready'
+    assert service.state['updates']['updateAction']['canWait'] is True
     await service.close()
+
+
+@pytest.mark.parametrize('change', ['update-lock', 'closed', 'replacement', 'unknown-handoff', 'target'])
+async def test_activation_offer_rechecks_current_owners_after_waiting_to_publish(tmp_path, monkeypatch, change):
+    from amplifier_web.update_restart import target
+    service=AppService(tmp_path,Runtime(),workspace=tmp_path)
+    await service.dispatch('session.create',{})
+    service._session()['status']='working'
+    manager=UpdateManager(service);service.update_manager=manager
+    state=service.state['updates']
+    state.update(phase='app-staged',application={'canInstall':True},pendingApp={
+        'revision':'a'*40,'generation':'b'*32,'attemptId':'c'*32})
+    original=target(manager)
+    entered,complete=asyncio.Event(),asyncio.Event()
+    async def finish(*args,**kwargs):
+        await manager.publish()
+        assert state['updateAction']['phase']=='unavailable'
+        entered.set()
+        await complete.wait()
+    monkeypatch.setattr(app_updates,'_activate',finish)
+    activation=asyncio.create_task(app_updates.activate(manager))
+    try:
+        await asyncio.wait_for(entered.wait(),2)
+        async with service.lock:
+            complete.set()
+            await asyncio.sleep(0)
+            assert not manager.lock.locked() and not activation.done()
+            if change=='update-lock':await manager.lock.acquire()
+            elif change=='closed':manager.closed=True
+            elif change=='replacement':state['pendingReplacement']={'attemptId':'unknown'}
+            elif change=='unknown-handoff':manager._manual_handoff_commit_unknown=True
+            else:state['pendingApp']={**state['pendingApp'],'generation':'d'*32}
+        await activation
+        offer=state['updateAction']
+        assert offer['canWait'] is (change=='target')
+        assert offer['phase']==('ready' if change=='target' else
+                                'applying' if change=='replacement' else 'unavailable')
+        assert load_saved_state(service.db)['updates']['updateAction']==offer
+        # A delayed old button cannot borrow the refreshed candidate or bypass
+        # any current owner merely because a previously prepared target existed.
+        with pytest.raises(AppError):
+            await service.dispatch('updates.waitForIdle',original,command_id='late-wait')
+        assert not (state.get('drain') or {}).get('waitForIdle')
+    finally:
+        complete.set()
+        if manager.lock.locked():manager.lock.release()
+        await asyncio.gather(activation,return_exceptions=True)
+        await service.close()
+
+
+@pytest.mark.parametrize('publication_fails',[False,True])
+async def test_activation_completion_keeps_original_rejection(tmp_path,monkeypatch,publication_fails):
+    from amplifier_web.update_restart import RestartRejected
+    service=AppService(tmp_path,Runtime(),workspace=tmp_path)
+    await service.dispatch('session.create',{})
+    service._session()['status']='working'
+    manager=UpdateManager(service);service.update_manager=manager
+    state=service.state['updates']
+    state.update(phase='app-staged',application={'canInstall':True},pendingApp={
+        'revision':'a'*40,'generation':'b'*32,'attemptId':'c'*32})
+    rejected=RestartRejected('Original activation rejection')
+    async def refuse(*args,**kwargs):
+        await manager.publish()
+        if publication_fails:
+            def fail():raise OSError('Publication failed')
+            monkeypatch.setattr(manager,'_derive_state',fail)
+        raise rejected
+    monkeypatch.setattr(app_updates,'_activate',refuse)
+    try:
+        with pytest.raises(RestartRejected) as observed:
+            await app_updates.activate(manager)
+        assert observed.value is rejected and not manager.lock.locked()
+        if not publication_fails:
+            assert state['updateAction']['canWait'] is True
+    finally:
+        await service.close()
+
 
 @pytest.mark.parametrize('scope', [None, 'app', 'whole'])
 async def test_safe_update_activates_its_prepared_candidate_without_chasing_a_new_release(tmp_path, monkeypatch, scope):

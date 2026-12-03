@@ -3,7 +3,7 @@
 
 [Setup]
 AppId={{87D5A950-DF01-46D3-8C0B-7E7099DBB488}
-AppName=Amplifier Setup
+AppName=Amplifier
 AppVersion={#BootstrapVersion}
 AppPublisher=Amplifier contributors
 AppPublisherURL=https://github.com/microsoft/amplifier-unified
@@ -14,7 +14,8 @@ ArchitecturesAllowed={#AllowedArchitecture}
 MinVersion=10.0.22000
 DisableDirPage=yes
 DisableProgramGroupPage=yes
-DisableWelcomePage=no
+DisableWelcomePage=yes
+DisableReadyPage=no
 WizardStyle=modern
 SetupIconFile=amplifier-windows.ico
 ArchiveExtraction=full
@@ -24,6 +25,9 @@ SetupLogging=yes
 #ifdef BootstrapSignTool
 SignTool={#BootstrapSignTool}
 #endif
+
+[Messages]
+ReadyLabel1=Install or repair Amplifier on this computer.
 
 [Files]
 Source: "bootstrap.pyz"; DestDir: "{tmp}"; Flags: ignoreversion
@@ -107,7 +111,7 @@ begin
   if not TakeField(Line, Value, '|') then Exit;
   if Value <> 'AmplifierSetupFailure' then Exit;
   if not TakeField(Line, Value, '|') then Exit;
-  if (Value = '') or (Pos('|' + Value + '|', '|validate|resolve|prepare|discover|install|result-write|') = 0) then Exit;
+  if (Value = '') or (Pos('|' + Value + '|', '|validate|resolve|prepare|discover|plan|confirm|install|result-write|') = 0) then Exit;
   if not TakeField(Line, Value, '|') then Exit;
   if (Value = '') or (Pos('|' + Value + '|', '{#FailureErrorTypes}') = 0) then Exit;
   if not TakeField(Line, Value, '|') then Exit;
@@ -153,11 +157,12 @@ begin
     MsgBox('Choose recommended, preview or experimental for the update channel.', mbError, MB_OK);
 end;
 
-procedure InitializeWizard;
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo,
+  MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
 begin
-  WizardForm.WelcomeLabel2.Caption :=
-    'Install or repair Amplifier, keeping your chats and settings.' + #13#10#13#10 +
-    'Setup downloads the current compatible release. It keeps an existing installation''s update channel; new installations use Recommended.';
+  Result := 'Your chats and settings stay in place.' + NewLine + NewLine +
+    'Setup keeps your current update channel. New installations use Recommended.' + NewLine + NewLine +
+    'Amplifier may close while setup replaces the required software.';
 end;
 
 procedure PreparePython;

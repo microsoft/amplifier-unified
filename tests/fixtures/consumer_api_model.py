@@ -108,7 +108,11 @@ class Host:
         self.tls_fingerprint = digest(read(self.home / "config/tls/ca.crt"))
         self.context = ssl.create_default_context(cafile=str(self.home / "config/tls/ca.crt"))
 
-    def http(self, method, path, payload=None):
+    def http(self, method, path, payload=None, *, expected_status=200):
+        # A refusal is evidence only when the caller explicitly expects the
+        # exact admission status. Never broaden ordinary success or redirects.
+        if type(expected_status) is not int or expected_status not in {200, 409}:
+            raise ValueError("Use an exact successful or admission-conflict status.")
         if not path.startswith("/api/"):
             raise ValueError("Use a local API path, never a remote URL.")
         plain = getattr(self, "plain_loopback", False)
@@ -130,7 +134,7 @@ class Host:
                  "X-Amplifier-State-Transport": "delta-v1"})
             response = connection.getresponse()
             raw = response.read(LIMIT + 1)
-            if response.status != 200 or len(raw) > LIMIT:
+            if response.status != expected_status or len(raw) > LIMIT:
                 raise RuntimeError("The app did not return a bounded successful response.")
             return json.loads(raw)
         finally:

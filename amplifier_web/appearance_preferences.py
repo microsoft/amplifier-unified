@@ -361,6 +361,30 @@ class AppearancePreferences:
         return {'status': 'saved', 'scope': 'shared', 'revision': shared['revision'],
                 'undoId': undo_id, 'stored': True, 'activated': False}
 
+    def reset_snapshot(self):
+        """Bounded Global preimage; browser profiles and identity are not reset."""
+        shared = self.shared()
+        return {'present': self.saved_record('preferences', PREFERENCES_KEY) is not MISSING,
+                'profile': copy.deepcopy(shared)}
+
+    def reset_needed(self, snapshot):
+        values = copy.deepcopy(snapshot['profile']['values'])
+        values['executionVisibility'] = {key: values.get('executionVisibility', {}).get(key, True)
+                                         for key in ('step', 'turn', 'conversation')}
+        defaults = {**copy.deepcopy(DEFAULTS),
+                    'executionVisibility': {'step': True, 'turn': True, 'conversation': True}}
+        return values != defaults
+
+    def reset_global(self, expected):
+        if self.reset_snapshot() != expected:
+            raise AppError('Global appearance changed. Preview Reset again.', 409)
+        if not self.reset_needed(expected):
+            return {'scope': 'shared', 'changed': False, 'revision': expected['profile']['revision']}
+        return {**self.update({'scope': 'shared', 'expectedRevision': expected['profile']['revision'],
+            'patch': {**copy.deepcopy(DEFAULTS), 'accent': None,
+                      'executionVisibility': {'step': True, 'turn': True, 'conversation': True}}}, None),
+                'changed': True}
+
     def report(self, args, identity, origin):
         if origin != 'ui' or identity != self.service.clients.current.get():
             raise AppError('Only the admitted browser can acknowledge its local storage.', 403)

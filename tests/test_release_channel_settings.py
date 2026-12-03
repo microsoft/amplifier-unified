@@ -44,3 +44,40 @@ async def test_invalid_setup_channel_has_no_effect(selected):
     with pytest.raises(ValueError, match="Choose Recommended"):
         await operations.prepare({**request, "releaseChannel": "latest"})
     assert not root.exists()
+
+
+async def test_repair_channel_keeps_pending_setup_choice_but_startup_stays_strict(selected, monkeypatch):
+    root, request, _ = selected
+    prepared = await operations.prepare({**request, "releaseChannel": "preview"})
+    await operations.activate(prepared["operation"])
+    home = root / "app"
+    metadata = next((root / "bootstrap").rglob("METADATA"))
+    metadata.write_text("damaged program metadata")
+    before = {path: path.read_bytes() for path in (
+        metadata, home / installation.BINDING, root / installation.RECORD, root / operations.RECORD)}
+    assert settings.read_saved(home) == "preview"
+    import amplifier_web
+    monkeypatch.setattr(amplifier_web, "__version__", request["version"])
+    service = SimpleNamespace(data_dir=home, state={"settings": {"updates": {"channel": "experimental"}}})
+    with pytest.raises(ValueError, match="bootstrap changed"):
+        settings.apply_setup(service)
+    assert service.state["settings"]["updates"] == {"channel": "experimental"}
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
+@pytest.mark.parametrize("field,value", [("phase", "preparing"), ("home", "/another/home")])
+async def test_repair_channel_does_not_fall_back_when_private_identity_is_invalid(selected, field, value):
+    root, request, _ = selected
+    prepared = await operations.prepare({**request, "releaseChannel": "preview"})
+    await operations.activate(prepared["operation"])
+    home = root / "app"
+    with sqlite3.connect(home / "app.sqlite3") as db:
+        db.execute("CREATE TABLE state(id INTEGER PRIMARY KEY,value TEXT)")
+        db.execute("INSERT INTO state VALUES(1,?)", (json.dumps({"settings": {"updates": {"channel": "experimental"}}}),))
+    record = installation._read(root / installation.RECORD)
+    record[field] = value
+    installation._write(root / installation.RECORD, record)
+    before = (root / installation.RECORD).read_bytes()
+    with pytest.raises(ValueError, match="completed installation"):
+        settings.read_saved(home)
+    assert (root / installation.RECORD).read_bytes() == before

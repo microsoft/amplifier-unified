@@ -53,7 +53,7 @@ def _save(root, saved):
     installation._write(root / RECORD, saved, max_bytes=MAX_RECORD_BYTES)
 
 
-def _create_root(root):
+def _create_root(root, *, fresh_parent=None):
     """Create missing private parents after selection, refusing redirected paths."""
     missing, current = [], root
     while not current.exists():
@@ -61,18 +61,24 @@ def _create_root(root):
         current = current.parent
     installation._root(current)
     info = current.stat()
+    if fresh_parent is not None and [str(current), info.st_dev, info.st_ino] != fresh_parent:
+        raise ValueError("The installation folder changed before setup. Check it again.")
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
         raise ValueError("Choose an installation folder owned by this account.")
     for path in reversed(missing):
         try:
             path.mkdir(mode=0o700)
         except FileExistsError:
+            if fresh_parent is not None:
+                raise ValueError("The installation folder changed before setup. Its files were kept.")
             installation._root(path)
             info = path.stat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
                 raise ValueError("The installation folder changed before setup.")
     if any(root.iterdir()):
         raise ValueError("The installation folder changed before setup. Its files were kept.")
+    info = root.stat()
+    return [info.st_dev, info.st_ino]
 
 
 def _result(saved, *, status=None, message=None, **extra):
@@ -381,11 +387,107 @@ async def discover(destination):
     return found
 
 
+def online_confirmation(found):
+    """Stable settings/journal witness beside discovery's installation identity."""
+    from .release_channel_settings import read_saved
+    from .release_channels import DEFAULT
+    root = installation._root(found["root"])
+    saved = read(root / RECORD) if os.path.lexists(root / RECORD) else None
+    home = found.get("home")
+    channel = read_saved(Path(home)) or DEFAULT if home else DEFAULT
+    if saved and not _finished(saved) and saved.get("releaseChannel"):
+        channel = saved["releaseChannel"]
+    return {"channel": channel, "operation": _fingerprint(saved) if saved is not None else None}
+
+
+def repair_info(home):
+    """Assess this serving host's external Repair entry, without running it.
+
+    An unfinished operation must not cause the web host to execute an old
+    launcher or retry a command. The external installer retains all final
+    admission and confirmation checks.
+    """
+    from . import consumer_setup_discovery as discovery
+    from .consumer_online import default_destination, _repair_target, _check_repair_target
+    platform = {"win32": "windows", "linux": "linux", "darwin": "macos"}.get(sys.platform, "other")
+    result = {"schemaVersion": 1, "platform": platform, "status": "unverified",
+              "guideUrl": "https://github.com/microsoft/amplifier-unified/blob/main/docs/RESET.md",
+              "message": "Open the installer on this computer to check its installation. Your files have not been changed."}
+    if platform == "windows":
+        # Native Setup owns task, payload and private-folder admission. Do not
+        # project a POSIX command or an executable web action.
+        try:
+            value = installation.record(home)
+            result.update(status="available", installation={key: value[key] for key in ("root", "home", "version")},
+                          message="Open Amplifier Setup on this computer and choose Repair. Keep your existing data.")
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            pass
+        return result
+    if platform not in {"linux", "macos"}:
+        return result
+    try:
+        with _repair_target(home) as target:
+            root = (Path(installation.record(home, repair=True)["root"])
+                    if os.path.lexists(Path(home) / installation.BINDING) else default_destination())
+            found = discovery.discover(root)
+            _check_repair_target(target, found)
+            root = installation._root(found["root"])
+            saved = read(root / RECORD) if os.path.lexists(root / RECORD) else None
+            if saved is not None:
+                _, same = _handle({"id": saved.get("id"), "root": str(root)})
+                if same != saved:
+                    raise ValueError("The setup operation changed during assessment.")
+            confirmation = online_confirmation(found)
+            command = _repair_command(Path(home)) if saved is None or _finished(saved) else None
+            repeated = discovery.discover(root)
+            _check_repair_target(target, repeated, found)
+            if online_confirmation(repeated) != confirmation:
+                raise ValueError("The setup operation or channel changed during assessment.")
+            result.update(status="available", channel=confirmation["channel"],
+                          installation={"root": str(root), "home": str(home), "kind": found["kind"]},
+                          message="Run the installer on this computer to repair Amplifier, keeping your chats and settings.")
+            if saved is not None and not _finished(saved):
+                result.update(status="unfinished", operation={"id": saved["id"], "status": "unfinished"},
+                              message="An earlier setup has not finished. Reopen the same installer to check it before starting another repair.")
+            elif command:
+                result["command"] = command
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        # No raw exception, private receipt or environment enters a client view.
+        pass
+    return result
+
+
+def _repair_command(home):
+    """An exact installed CLI route; source checkouts offer installer guidance."""
+    from importlib.metadata import distribution
+    from .consumer_setup_discovery import _bootstrap
+    import shlex
+    try:
+        prefix = Path(sys.prefix).resolve(strict=True)
+        module = Path(__file__).resolve(strict=True).parent
+        selected = Path(distribution("amplifier-unified").locate_file("amplifier_web")).resolve(strict=True)
+        if module != selected or not module.is_relative_to(prefix):
+            return None
+        executable = Path(sys.executable)
+        owner, _ = _bootstrap([str(executable)])
+        if owner != prefix:
+            return None
+        return shlex.join([str(executable), "-B", "-I", "-m", "amplifier_web.cli",
+                           "--data-dir", str(home), "repair"])
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, ImportError):
+        return None
+
+
+def _require_online(expected, found):
+    if expected is not None and expected != online_confirmation(found):
+        raise ValueError("The saved setup operation or update channel changed. Check it again before continuing.")
+
+
 async def prepare(value):
     from . import consumer_adoption as adoption, consumer_setup_discovery as discovery
     from .consumer_setup import request as payload_request
     allowed = {"schemaVersion", "action", "archive", "destination", "delivery", "revision",
-               "version", "target", "selection", "startup", "port", "makeSharedPrivate", "releaseChannel"}
+               "version", "target", "selection", "startup", "port", "makeSharedPrivate", "releaseChannel", "onlineConfirmation"}
     if set(value) - allowed or "selection" not in value:
         raise ValueError("Choose the installation that Setup found before continuing.")
     if "releaseChannel" in value:
@@ -394,7 +496,7 @@ async def prepare(value):
     if "makeSharedPrivate" in value and type(value["makeSharedPrivate"]) is not bool:
         raise ValueError("The folder privacy choice must be true or false.")
     payload = payload_request({k: v for k, v in value.items()
-                               if k not in {"action", "selection", "makeSharedPrivate", "releaseChannel"}})
+                               if k not in {"action", "selection", "makeSharedPrivate", "releaseChannel", "onlineConfirmation"}})
     root = installation._root(payload["destination"])
     fingerprint = _fingerprint(value)
     retry = None
@@ -411,12 +513,14 @@ async def prepare(value):
         raise ValueError(found.get("message") or "Use this installation's normal updater.")
     if found.get("selection") != value["selection"]:
         raise ValueError("The installation changed. Check it again before continuing.")
+    _require_online(value.get("onlineConfirmation"), found)
     if found["kind"] == "consumer":
         if "port" in value or value.get("makeSharedPrivate"):
             raise ValueError("Repair keeps the existing address and folder permissions.")
         root = installation._root(found["root"])
         with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
             discovery.resolve(value["selection"], payload["destination"])
+            _require_online(value.get("onlineConfirmation"), found)
             prior = read(root / RECORD) if os.path.lexists(root / RECORD) else None
             if prior and not _finished(prior):
                 raise ValueError("An earlier setup operation needs observation or recovery first.")
@@ -466,8 +570,17 @@ async def prepare(value):
     if locations and any(root == locations[key] or root.is_relative_to(locations[key])
                          for key in ("home", "shared", "ownership")):
         raise ValueError("Keep the application outside the existing data folders.")
+    fresh = None
+    if value.get("onlineConfirmation") is not None and found["kind"] == "fresh":
+        _, current_identity, _ = discovery._discover(root)
+        if discovery._selection(current_identity) != value["selection"]:
+            raise ValueError("The installation changed while setup was preparing. Check it again.")
+        fresh = {"parent": current_identity["parent"]}
     if not retry:
-        _create_root(root)
+        if fresh is not None:
+            fresh["root"] = _create_root(root, fresh_parent=fresh["parent"])
+        else:
+            _create_root(root)
     startup = (value.get("startup", found.get("service", {}).get("state") == "running")
                if locations else payload["startup"])
     saved = {"schemaVersion": 1, "id": uuid.uuid4().hex, "root": str(root),
@@ -479,7 +592,19 @@ async def prepare(value):
         payload["revision"], payload["target"],
         existing={k: str(locations[k]) for k in ("home", "shared", "ownership", "workspace")}
             if locations else None)
-    with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
+    with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600) as lock:
+        _require_online(value.get("onlineConfirmation"), found)
+        if value.get("onlineConfirmation") is not None and not retry:
+            if fresh is not None:
+                # Bind the allowlisted empty file to the descriptor FileLock
+                # actually locked, not a replacement at its pathname.
+                fd = getattr(getattr(lock, "_context", None), "lock_file_fd", None)
+                if fd is None:
+                    raise ValueError("The fresh setup reservation could not be confirmed.")
+                fresh["lock"] = discovery._identity(os.fstat(fd))
+            _, current_identity, _ = discovery._discover(root, reserved=fresh if fresh is not None else True)
+            if discovery._selection(current_identity) != value["selection"]:
+                raise ValueError("The installation changed while setup was preparing. Check it again.")
         if retry:
             if _preparation_retry(root, previous) != retry:
                 raise ValueError("The installation changed before retry. Check setup again.")
@@ -522,12 +647,13 @@ async def prepare(value):
     return _result(saved)
 
 
-async def activate(operation):
+async def activate(operation, *, expected=None):
     from . import consumer_adoption as adoption, installation_health
     from .consumer_setup import _start
     root, saved = _handle(operation)
     with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
         root, saved = _handle(operation)
+        _require_online(expected, saved)
         if saved["phase"] not in {"prepared", "waiting"}:
             return await observe(operation)
         if saved["kind"] in {"script", "consumer"}:

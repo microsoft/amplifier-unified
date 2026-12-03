@@ -3,6 +3,7 @@ import gzip
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -816,15 +817,20 @@ def test_the_browser_install_gets_three_attempts(tmp_path, failures, status, att
     programs = tmp_path / 'programs'
     programs.mkdir()
     # Stand-ins: npx fails the first times and records each call; sleep does not wait.
+    # Only shell builtins are needed, so real installer programs are never on PATH.
     (programs / 'npx').write_text(
-        '#!/bin/sh\necho "$PWD $*" >> "$CALLS"\ntest "$(wc -l < "$CALLS")" -gt "$FAILURES"\n')
+        '#!/bin/sh\necho "$PWD $*" >> "$CALLS"\n'
+        'attempts=0\nwhile IFS= read -r line; do attempts=$((attempts + 1)); done < "$CALLS"\n'
+        'test "$attempts" -gt "$FAILURES"\n')
     (programs / 'sleep').write_text('#!/bin/sh\nexit 0\n')
     for program in programs.iterdir():
         program.chmod(0o755)
     calls = tmp_path / 'calls.txt'
-    run = subprocess.run(['bash', '-e', '-c', install['run']], cwd=tmp_path, capture_output=True, text=True,
-                         env={**os.environ, 'PATH': f"{programs}{os.pathsep}{os.environ['PATH']}",
-                              'CALLS': str(calls), 'FAILURES': str(failures)})
+    bash = shutil.which('bash')
+    assert bash is not None
+    run = subprocess.run([bash, '--noprofile', '--norc', '-e', '-c', install['run']],
+                         cwd=tmp_path, capture_output=True, text=True,
+                         env={'PATH': str(programs), 'CALLS': str(calls), 'FAILURES': str(failures)})
     assert run.returncode == status, run.stdout + run.stderr
     lines = calls.read_text().splitlines()
     assert lines == [f"{tmp_path / 'tests/web'} playwright install --with-deps chromium"] * attempts

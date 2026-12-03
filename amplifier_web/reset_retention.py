@@ -1,4 +1,4 @@
-"""Standard-library-only reset recovery ownership and keep-one retention.
+"""Standard-library-only reset recovery ownership and keep-one-per-coverage retention.
 
 The per-data-directory lease is distinct from the host's shared repair lease.
 Lock order: retention -> tool-recovery repair -> publishing -> runtime -> service.
@@ -18,7 +18,19 @@ import sys
 import uuid
 
 VERSION = 1
+SCOPED_LEDGER_VERSION = 2
 MARKER = ".reset-owner.json"
+
+
+def _coverage(row):
+    # Older resets share their established retention policy. A small preference
+    # archive proves neither the same coverage nor a replacement for that set.
+    value = row.get("coverage", "legacy")
+    if value not in ("legacy", "preferences"):
+        raise ValueError("Unrecognized reset recovery coverage; no recovery files removed")
+    if value == "preferences" and row.get("origin") != "in-app":
+        raise ValueError("Preference recovery requires its in-app owner")
+    return value
 
 
 def canonical(home):
@@ -136,7 +148,9 @@ class Retention:
             "version": VERSION, "dataDir": str(self.home), "dataIdentity": identity(self.home),
             "sequence": 0, "operations": {}, "ancestors": _ancestors(self.root),
         }
-        if (not isinstance(self.state, dict) or self.state.get("version") != VERSION or self.state.get("dataDir") != str(self.home)
+        if (not isinstance(self.state, dict) or type(self.state.get("version")) is not int
+                or self.state["version"] not in {VERSION, SCOPED_LEDGER_VERSION}
+                or self.state.get("dataDir") != str(self.home)
                 or self.state.get("dataIdentity") != identity(self.home)
                 or type(self.state.get("sequence")) is not int or self.state["sequence"] < 0
                 or not isinstance(self.state.get("operations"), dict)
@@ -144,6 +158,11 @@ class Retention:
             raise ValueError("Unrecognized reset recovery state; retained for explicit review")
         _check_ancestors(self.state["ancestors"])
         for operation, row in self.state["operations"].items():
+            if _coverage(row) != "legacy" and self.state["version"] != SCOPED_LEDGER_VERSION:
+                raise ValueError("Reset recovery coverage requires its versioned ledger")
+            if ("preferenceEffect" in row and (row.get("coverage") != "preferences"
+                    or row["preferenceEffect"] not in ("none", "started", "committed"))):
+                raise ValueError("Unrecognized preference reset effect; recovery was kept")
             if (not re.fullmatch(r"[a-f0-9]{32}", operation)
                     or row.get("state") not in {"pending", "unresolved", "successful"}
                     or row.get("cleanup") not in {"pending", "retained", "removing", "removed", "incomplete"}
@@ -158,12 +177,21 @@ class Retention:
             raise RuntimeError("Reset retention requires its process lease")
         _write(self.root / "state.json", self.state)
 
-    def begin(self, origin, *, tool_root=None):
+    def begin(self, origin, *, tool_root=None, coverage="legacy"):
         if origin not in {"cli", "in-app"}:
             raise ValueError("Unrecognized reset entry point")
+        _coverage({"origin": origin, "coverage": coverage})
         operation = uuid.uuid4().hex
         row = {"id": operation, "origin": origin, "state": "pending", "successOrder": None,
                "members": [], "cleanup": "pending", "errors": []}
+        if coverage != "legacy":
+            row["coverage"] = coverage
+            row["preferenceEffect"] = "none"
+            # Old code ignores unknown row keys and would prune by global order.
+            # Publish this version and the scoped intent in the SAME save before
+            # creating members or permitting any preference effect. Member
+            # ownership markers retain format 1; no original evidence is rewritten.
+            self.state["version"] = SCOPED_LEDGER_VERSION
         if origin == "cli":
             tool_root = canonical(tool_root)
             # Enrolled by CLI's uv-discovered installation path, separately from
@@ -204,6 +232,17 @@ class Retention:
                                   "failed-replacement": str(locations[1][1] / "failed")}
             self.save()
         return operation
+
+    def preference_effect(self, operation, phase):
+        """Persist the existing reset's effect boundary, never retry its action."""
+        row = self.state["operations"][operation]
+        if row.get("coverage") != "preferences" or row["state"] != "pending":
+            raise ValueError("The preference reset is not pending")
+        previous = row.get("preferenceEffect")
+        if (previous, phase) not in {("none", "started"), ("started", "committed")}:
+            raise ValueError("The preference reset effect cannot be replayed")
+        row["preferenceEffect"] = phase
+        self.save()
 
     def fail(self, operation):
         self.state["operations"][operation]["state"] = "unresolved"
@@ -328,11 +367,16 @@ class Retention:
         if any(type(order) is not int or order <= 0 or order > self.state["sequence"] for order in orders) or len(set(orders)) != len(orders):
             raise ValueError("Ambiguous successful reset order; no recovery files removed")
         latest = max(successful)[1] if successful else None
-        if latest:
-            self.intact(latest, rows[latest])
+        retained = {}
+        for _, operation in sorted(successful):
+            retained[_coverage(rows[operation])] = operation
+        # Validate every retained successor before deleting anything, even if
+        # the newest successful operation belongs to another coverage family.
+        for operation in retained.values():
+            self.intact(operation, rows[operation])
         errors = []
         for operation, row in rows.items():
-            if operation == latest or row.get("state") != "successful":
+            if operation in retained.values() or row.get("state") != "successful":
                 continue
             try:
                 with ExitStack() as locks:
@@ -378,7 +422,7 @@ class Retention:
                 errors.append(message)
         preserved = [operation for operation, row in rows.items() if row.get("state") != "successful"]
         legacy = self.legacy()
-        return {"retainedOperationId": latest, "cleanupComplete": not errors,
+        return {"retainedOperationId": latest, "retainedByCoverage": retained, "cleanupComplete": not errors,
                 "errors": errors, "preservedUnresolved": preserved, "legacyReview": legacy,
                 "reviewRequired": bool(preserved or legacy)}
 
