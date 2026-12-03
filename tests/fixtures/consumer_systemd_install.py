@@ -430,6 +430,12 @@ class InstalledJourney:
     def state(self):
         return self.journey_http('GET', '/api/state')
 
+    def protected_state(self):
+        return self.state()
+
+    def observe_work_ready(self, directory):
+        return self.observe(lambda state: (directory / 'ready.json').exists(), 'ordinary approved foreground work')
+
     def saved_record(self, kind, identity):
         from contextlib import closing
         from amplifier_web.cold_display import load
@@ -506,7 +512,7 @@ class InstalledJourney:
 
     def protected(self, sid):
         from amplifier_web import auth
-        state = self.state()
+        state = self.protected_state()
         return {'session': self.host.session(sid), 'draft': state['view'].get('draft'),
                 'preferences': state['settings']['updates'], 'tls': proof_api().tls_material(self.host.home),
                 'server': proof_api().digest(proof_api().read(self.host.home / 'config/server.yaml')),
@@ -648,7 +654,7 @@ class InstalledJourney:
         command = shlex.join([work_value['python'], '-B', '-I', str(Path(__file__).resolve()), '--owned-work', str(request)])
         self.action('work', 'runtime.control', {'sessionId': work, 'operation': 'tool.invoke',
             'args': {'name': 'bash', 'arguments': {'command': command, 'timeout': 600}}})
-        self.observe(lambda state: (directory / 'ready.json').exists(), 'ordinary approved foreground work')
+        self.observe_work_ready(directory)
         witness = json.loads(proof_api().read(directory / 'ready.json', secret=True))
         require_work(witness, work_value)
         self.work_ready(witness, work_value)
@@ -2146,9 +2152,10 @@ def retained_check_original(value, descriptor):
         found[name] = json.loads(raw)
     request, prior = found['request'], found['journey']
     revised = {**request, 'fixtureHashes': {**request['fixtureHashes'],
-        'consumer_systemd_install.py': value['fixtureHashes']['consumer_systemd_install.py']}}
+        'consumer_systemd_install.py': value['fixtureHashes']['consumer_systemd_install.py'],
+        'consumer_api_model.py': value['fixtureHashes']['consumer_api_model.py']}}
     if revised != value or prior.get('requestDigest') != proof_api().digest(request):
-        raise ValueError('Continuation may change only its tested fixture selection')
+        raise ValueError('Continuation may change only its two tested observation fixtures')
     expected = {'work-chat': 'session.create', 'work-naming': 'session.naming',
         'held-chat': 'session.create', 'held-naming': 'session.naming', 'held-stop': 'conversation.stop',
         'held-input': 'conversation.send', 'draft': 'view.update', 'check': 'updates.check'}
@@ -2412,10 +2419,31 @@ class RetainedUpdate(InstalledJourney):
     def journey_http(self, method, path, payload=None, **kwargs):
         return self.api(method, path, payload, **kwargs)
 
+    def protected_state(self):
+        return self.api('GET', '/api/state')
+
+    def observe_local(self, predicate, label, timeout=180):
+        # A file/archive witness has its own owner. Worker startup can publish
+        # state continuously; no unrelated HTTP revision is a prerequisite for
+        # observing that witness. The subsequent required update decisions
+        # still use the authenticated detail reader, unchanged.
+        deadline = time.monotonic() + timeout
+        while True:
+            result = predicate()
+            if result:
+                return result
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Unconfirmed original ' + label + '; no effect was retried')
+            time.sleep(.5)
+
+    def observe_work_ready(self, directory):
+        return self.observe_local(lambda: (directory / 'ready.json').exists(), 'ordinary approved foreground work')
+
     def state(self):
         # Keep the authenticated client view/settings, but read update decisions
         # through their public detail boundary, not the chat's thin projection.
-        # Only an observed revision advance permits another passive read. No
+        # Only an exact revision conflict plus observed advance permits a fresh
+        # passive read. Other failed responses stay fatal, even during work. No
         # action, settings/view mutation or private Updates fallback is issued.
         snapshot = self.api('GET', '/api/state')
         advances = []
@@ -2428,16 +2456,17 @@ class RetainedUpdate(InstalledJourney):
                 updates = detail.updates()
             except RuntimeError as error:
                 self.update_observation['failure'] = {'errorType': type(error).__name__, 'revision': detail.revision}
-                if str(error) != 'The app did not return a bounded successful response.' or attempt == 2:
+                if not isinstance(error, proof_api().StateRevisionConflict):
+                    raise
+                self.update_observation['failure'].update(httpStatus=400, category='state-revision-conflict')
+                if attempt == 2:
                     raise
                 current = self.api('GET', '/api/state')
                 if not isinstance(current, dict) or type(current.get('revision')) is not int or current['revision'] <= detail.revision:
                     raise
-                # The status/body is intentionally unavailable to Host.http.
-                # An observed advance authorizes a new read, not a diagnosis
-                # that the unsuccessful response itself was a revision refusal.
                 advances.append({'errorType': type(error).__name__, 'oldRevision': detail.revision,
-                                 'newRevision': current['revision']})
+                                 'newRevision': current['revision'], 'httpStatus': 400,
+                                 'category': 'state-revision-conflict'})
                 snapshot = current
                 continue
             self.update_observation = {'source': '/api/state/detail', 'revision': detail.revision,
@@ -2674,7 +2703,7 @@ class RetainedUpdate(InstalledJourney):
         self.action('clear-owned-draft', 'view.update', {'sessionId': chats['held'], 'patch': {'draft': ''}})
         for role, sid in chats.items():
             self.action('archive-' + role, 'session.archive', {'id': sid})
-        self.observe(lambda state: all(self.host.archived(sid) for sid in chats.values()), 'new owned chat archive')
+        self.observe_local(lambda: all(self.host.archived(sid) for sid in chats.values()), 'new owned chat archive')
         if (self.retained_protected() != self.original_protected()
                 or self.independent_profiles() != self.record['originalProfiles']
                 or self.owned_draft(chats['held']) != ''):

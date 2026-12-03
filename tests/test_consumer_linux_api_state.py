@@ -264,3 +264,153 @@ def test_expected_status_must_be_exact_before_network_or_credential(monkeypatch,
     monkeypatch.setattr(api, 'read', lambda *a, **kw: pytest.fail('No credential read'))
     with pytest.raises(ValueError, match='exact'):
         api.Host.__new__(api.Host).http('POST', '/api/actions', {}, expected_status=status)
+
+
+REVISION_REFUSAL = {
+    'error': 'Invalid request: App state changed. Read the current revision before continuing pages.',
+    'accepted': False,
+}
+
+
+@pytest.fixture
+def state_detail_server(tmp_path):
+    import consumer_api_model as api
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    reply = {'status': 400, 'raw': json.dumps(REVISION_REFUSAL).encode()}
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def respond(self):
+            seen.append((self.command, self.path, self.headers.get('Authorization')))
+            self.send_response(reply['status'])
+            self.send_header('Content-Length', str(len(reply['raw'])))
+            self.end_headers()
+            self.wfile.write(reply['raw'])
+
+        do_GET = do_POST = respond
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+    thread.start()
+    token = tmp_path / 'config/auth/control-token'
+    token.parent.mkdir(parents=True)
+    token.write_text('owned-detail-test-token')
+    token.chmod(0o600)
+    host = api.Host.__new__(api.Host)
+    host.home = tmp_path
+    host.port = server.server_port
+    host.plain_loopback = True
+    host.connection_host = '127.0.0.1'
+    try:
+        yield host, reply, seen
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+        assert not thread.is_alive()
+
+
+@pytest.mark.parametrize('query', ['revision=0', 'path=%2Fupdates&revision=274&offset=0&limit=50'])
+@pytest.mark.parametrize('reverse_fields', [False, True])
+def test_real_detail_revision_conflict_has_only_fixed_typed_evidence(state_detail_server, query, reverse_fields):
+    import consumer_api_model as api
+    host, reply, seen = state_detail_server
+    if reverse_fields:
+        reply['raw'] = json.dumps(dict(reversed(list(REVISION_REFUSAL.items())))).encode()
+    path = '/api/state/detail?' + query
+    with pytest.raises(api.StateRevisionConflict) as caught:
+        host.http('GET', path)
+    error = caught.value
+    assert isinstance(error, RuntimeError)
+    assert error.category == 'state-revision-conflict'
+    assert error.status == 400
+    assert error.args == ('The app state revision changed during the detail read.',)
+    assert error.__dict__ == {}
+    assert error.__cause__ is None and error.__context__ is None
+    assert seen == [('GET', path, 'Bearer owned-detail-test-token')]
+
+
+@pytest.mark.parametrize('method,path,expected,status', [
+    ('POST', '/api/state/detail?revision=274', 200, 400),
+    ('GET', '/api/state/detail?revision=274', 409, 400),
+    ('GET', '/api/state?revision=274', 200, 400),
+    ('GET', '/api/health?revision=274', 200, 400),
+    ('GET', '/api/actions/status?revision=274', 200, 400),
+    ('GET', '/api/state/detail/extra?revision=274', 200, 400),
+    ('GET', '/api/state/detail?revision=274#other', 200, 400),
+    ('GET', '/api/state/detail?path=%2Fupdates', 200, 400),
+    ('GET', '/api/state/detail?revision=', 200, 400),
+    ('GET', '/api/state/detail?revision=-1', 200, 400),
+    ('GET', '/api/state/detail?revision=%2B1', 200, 400),
+    ('GET', '/api/state/detail?revision=1.0', 200, 400),
+    ('GET', '/api/state/detail?revision=true', 200, 400),
+    ('GET', '/api/state/detail?revision=%D9%A1', 200, 400),
+    ('GET', '/api/state/detail?revision=274&revision=274', 200, 400),
+    ('GET', '/api/state/detail?revision=274&revision=275', 200, 400),
+    ('GET', '/api/state/detail?revision=274&invalid-query', 200, 400),
+    ('GET', '/api/state/detail?revision=274', 200, 302),
+    ('GET', '/api/state/detail?revision=274', 200, 404),
+    ('GET', '/api/state/detail?revision=274', 200, 409),
+    ('GET', '/api/state/detail?revision=274', 200, 500),
+])
+def test_other_http_refusals_never_become_revision_conflicts(state_detail_server, method, path, expected, status):
+    host, reply, seen = state_detail_server
+    reply['status'] = status
+    with pytest.raises(RuntimeError) as caught:
+        host.http(method, path, expected_status=expected)
+    assert type(caught.value) is RuntimeError
+    assert str(caught.value) == 'The app did not return a bounded successful response.'
+    assert seen == [(method, path, 'Bearer owned-detail-test-token')]
+
+
+@pytest.mark.parametrize('raw', [
+    json.dumps({**REVISION_REFUSAL, 'error': 'Invalid request: State path does not exist. private-sentinel'}).encode(),
+    json.dumps({**REVISION_REFUSAL, 'error': REVISION_REFUSAL['error'] + ' private-sentinel'}).encode(),
+    json.dumps({**REVISION_REFUSAL, 'accepted': 0}).encode(),
+    json.dumps({**REVISION_REFUSAL, 'accepted': True}).encode(),
+    json.dumps({**REVISION_REFUSAL, 'accepted': 'false'}).encode(),
+    json.dumps({**REVISION_REFUSAL, 'extra': 'private-sentinel'}).encode(),
+    json.dumps({'error': REVISION_REFUSAL['error']}).encode(),
+    json.dumps([REVISION_REFUSAL]).encode(),
+    json.dumps(list(REVISION_REFUSAL.items())).encode(),
+    json.dumps(REVISION_REFUSAL).encode()[:-1] + b', "accepted": false}',
+    json.dumps(REVISION_REFUSAL).encode()[:-1] + b', "error": "private-sentinel"}',
+    b'{"error":"private-sentinel"',
+    b'\xffprivate-sentinel',
+])
+def test_revision_conflict_body_must_match_exactly_without_disclosing_remote_text(state_detail_server, raw):
+    host, reply, seen = state_detail_server
+    reply['raw'] = raw
+    with pytest.raises(RuntimeError) as caught:
+        host.http('GET', '/api/state/detail?revision=274')
+    assert type(caught.value) is RuntimeError
+    assert caught.value.args == ('The app did not return a bounded successful response.',)
+    assert caught.value.__dict__ == {}
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+    assert len(seen) == 1
+
+
+def test_oversize_revision_refusal_remains_fatal(state_detail_server, monkeypatch):
+    import consumer_api_model as api
+    host, reply, seen = state_detail_server
+    monkeypatch.setattr(api, 'LIMIT', 256)
+    reply['raw'] += b' ' * 257
+    with pytest.raises(RuntimeError) as caught:
+        host.http('GET', '/api/state/detail?revision=274')
+    assert type(caught.value) is RuntimeError
+    assert str(caught.value) == 'The app did not return a bounded successful response.'
+    assert len(seen) == 1
+
+
+def test_detail_success_still_returns_the_original_body(state_detail_server):
+    host, reply, seen = state_detail_server
+    reply.update(status=200, raw=b'{"revision":274,"path":"/updates","value":{}}')
+    assert host.http('GET', '/api/state/detail?revision=274') == {
+        'revision': 274, 'path': '/updates', 'value': {},
+    }
+    assert len(seen) == 1

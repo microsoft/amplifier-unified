@@ -2326,7 +2326,7 @@ def retained_after_check(tmp_path, monkeypatch, retained_completed_check):
     request = {'home': str(tmp_path), 'output': str(tmp_path / f.RETAINED_UPDATE),
         'target': target, 'baseline': {'version': '0.141.44'},
         'provider': {'id': f.CASE, 'module': 'provider-openai', 'baseUrl': 'http://127.0.0.1:44051/v1'},
-        'fixtureHashes': {'consumer_systemd_install.py': 'old'}}
+        'fixtureHashes': dict.fromkeys(f.FIXTURES, 'old')}
     value = copy.deepcopy(request)
     value['fixtureHashes']['consumer_systemd_install.py'] = 'new'
     chats = {role: f.retained_id(role + '-chat') for role in ('work', 'held')}
@@ -2393,6 +2393,19 @@ def test_retained_after_check_reads_exact_original_and_all_live_guards_without_e
     assert f.retained_check_original(proof.value, descriptor)[0] == rows['journey']
     assert proof.require_checked_original() == available_public_update(proof.value['target'])
     assert not (proof.output / 'after-check.json').exists()
+
+
+@pytest.mark.parametrize('companion', ['consumer_api_model.py', 'consumer_wsl_service_update.py', 'consumer_script_migration.py'])
+def test_retained_original_binding_allows_only_the_two_selected_observation_sources(retained_after_check, companion):
+    f, proof, rows, descriptor, _, _ = retained_after_check
+    original = Path(descriptor['request']['path']).read_bytes()
+    proof.value['fixtureHashes'][companion] = 'd' * 64
+    if companion == 'consumer_api_model.py':
+        assert f.retained_check_original(proof.value, descriptor)[0] == rows['journey']
+    else:
+        with pytest.raises(ValueError, match='two tested observation fixtures'):
+            f.retained_check_original(proof.value, descriptor)
+    assert Path(descriptor['request']['path']).read_bytes() == original
 
 
 @pytest.mark.parametrize('change', ['request-hash', 'journal-hash', 'changed-request', 'phase', 'error', 'extra-action',
@@ -2619,7 +2632,7 @@ def test_retained_detail_observation_has_finite_bounds(boundary):
         reader.updates()
 
 
-@pytest.mark.parametrize('mode', ['advance-once', 'advance-always', 'unchanged', 'regressed', 'wrong-error'])
+@pytest.mark.parametrize('mode', ['advance-once', 'advance-always', 'unchanged', 'regressed', 'wrong-error', 'generic-with-advance'])
 def test_retained_state_restarts_only_passive_reads_after_proved_revision_advance(mode):
     import copy
     f = public_fixture()
@@ -2633,20 +2646,22 @@ def test_retained_state_restarts_only_passive_reads_after_proved_revision_advanc
             return copy.deepcopy(state)
         if not failures or mode == 'advance-always':
             failures.append(path)
-            if mode.startswith('advance'): state['revision'] += 1
+            if mode.startswith('advance') or mode == 'generic-with-advance': state['revision'] += 1
             if mode == 'regressed': state['revision'] -= 1
-            raise RuntimeError('unexpected transport error' if mode == 'wrong-error' else
-                               'The app did not return a bounded successful response.')
+            if mode in {'wrong-error', 'generic-with-advance'}:
+                raise RuntimeError('The app did not return a bounded successful response.')
+            raise f.proof_api().StateRevisionConflict()
         return detail_api(method, path)
     proof.api = api
     if mode == 'advance-once':
         assert proof.state()['revision'] == 18
         assert snapshots == [17, 18] and len(failures) == 1
         assert proof.update_observation['unsuccessfulReads'] == [
-            {'errorType': 'RuntimeError', 'oldRevision': 17, 'newRevision': 18}]
+            {'errorType': 'StateRevisionConflict', 'oldRevision': 17, 'newRevision': 18,
+             'httpStatus': 400, 'category': 'state-revision-conflict'}]
     else:
         with pytest.raises(RuntimeError): proof.state()
-        assert len(snapshots) == (3 if mode == 'advance-always' else 1 if mode == 'wrong-error' else 2)
+        assert len(snapshots) == (3 if mode == 'advance-always' else 1 if mode in {'wrong-error', 'generic-with-advance'} else 2)
     assert f.InstalledJourney.state is not f.RetainedUpdate.state
 
 
@@ -2662,10 +2677,33 @@ def test_retained_detail_failure_observation_is_copied_to_existing_journal(tmp_p
     assert len(proof.record['updateObservation']['unsuccessfulReads']) == 1
 
 
+def test_retained_local_ready_deadline_never_reads_http_or_replays_work(tmp_path, monkeypatch):
+    f = public_fixture()
+    proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
+    proof.api = proof.action = proof.state = lambda *a: pytest.fail('No HTTP or effect for a local ready witness')
+    ticks = iter([0, 180])
+    monkeypatch.setattr(f, 'time', SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: pytest.fail('Original bound reached')))
+    with pytest.raises(TimeoutError, match='no effect was retried'):
+        proof.observe_work_ready(tmp_path)
+    assert not (tmp_path / 'ready.json').exists()
+
+
+def test_legacy_ready_and_protected_state_keep_their_existing_observer(tmp_path):
+    f = public_fixture()
+    old = f.InstalledJourney.__new__(f.InstalledJourney)
+    calls = []
+    old.observe = lambda predicate, label: calls.append(label) or predicate({})
+    old.state = lambda: {'legacy': 'unchanged'}
+    assert old.protected_state() == {'legacy': 'unchanged'}
+    assert old.observe_work_ready(tmp_path) is False
+    assert calls == ['ordinary approved foreground work']
+
+
 async def test_retained_scoped_http_detail_covers_check_wait_cancel_and_both_acknowledgements(
         authenticated_client, tmp_path, retained_request):
     import asyncio
     import copy
+    from aiohttp import web
     from urllib.parse import parse_qs, urlsplit
     from amplifier_web.server import create_app
     from test_service import Runtime
@@ -2674,9 +2712,21 @@ async def test_retained_scoped_http_detail_covers_check_wait_cancel_and_both_ack
     from consumer_wsl_service_update import completed, settled
     app = await create_app(tmp_path / 'app', workspace=tmp_path, runtime=Runtime(), voice=False,
         background_updates=False, background_work=False, preload_providers=False)
+    service = app['service']
+    calls, pages, conflicts = [], [], []
+    @web.middleware
+    async def changing_host(request, handler):
+        calls.append(str(request.rel_url))
+        if request.path == '/api/state/detail' and conflicts and request.query.get('path') == conflicts[0]:
+            conflicts.pop(0)
+            service.state['revision'] += 1  # Real typed conflict at either page boundary.
+        response = await handler(request)
+        if request.path == '/api/state/detail' and response.status == 200:
+            pages.append(json.loads(response.text))
+        return response
+    app.middlewares.append(changing_host)
     client = await authenticated_client(app)
     client.session.headers['X-Amplifier-State-Transport'] = 'delta-v1'
-    service = app['service']
     proof = f.RetainedUpdate.__new__(f.RetainedUpdate)
     proof.client, proof.attached = f.retained_id('client'), True
     proof.active_work, proof.read_only = None, False
@@ -2684,23 +2734,24 @@ async def test_retained_scoped_http_detail_covers_check_wait_cancel_and_both_ack
     service.clients.records[proof.client]['drafts']['held'] = 'Unsent original draft'
     service.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
     before = copy.deepcopy((service.state['settings'], service.state['view'], service.clients.records[proof.client]))
-    loop, calls, pages = asyncio.get_running_loop(), [], []
-    advance_once = [True]
-    async def http(method, path, payload, expected_status):
-        assert method == 'GET' and payload is None
-        calls.append(path)
-        response = await client.request(method, path)
-        body = await response.json()
-        if response.status != expected_status:
-            raise RuntimeError('The app did not return a bounded successful response.')
-        if urlsplit(path).path == '/api/state/detail': pages.append(body)
-        elif advance_once[0]:
-            advance_once[0] = False
-            service.state['revision'] += 1  # Publication between two real HTTP reads.
-        return body
-    proof.host = SimpleNamespace(http=lambda method, path, payload=None, expected_status=200:
-        asyncio.run_coroutine_threadsafe(http(method, path, payload, expected_status), loop).result(timeout=10))
+    # Use the actual shared HTTP boundary, including its configured local peer,
+    # private control-token read and typed error classification. No adapter can
+    # turn an arbitrary response into the revision-conflict category here.
+    proof.host = f.proof_api().Host.__new__(f.proof_api().Host)
+    proof.host.home, proof.host.plain_loopback = service.data_dir, True
+    proof.host.connection_host, proof.host.port = '127.0.0.1', client.server.port
     proof.saved_record = lambda *a: pytest.fail('No private Updates injection into HTTP observations')
+    async def required_state():
+        # Both the root read and then a referenced child race a publication.
+        # Each required decision must discard its partial observation and bind
+        # all pages to the same new revision, within the original three tries.
+        conflicts[:] = ['/updates', '/updates/application']
+        value = await asyncio.to_thread(proof.state)
+        assert not conflicts
+        assert len(proof.update_observation['unsuccessfulReads']) == 2
+        assert all(row['httpStatus'] == 400 and row['category'] == 'state-revision-conflict'
+                   for row in proof.update_observation['unsuccessfulReads'])
+        return value
     target = retained_request['target']
     application = {**available_public_update(target), 'canInstall': True,
         'releaseNotes': [{'version': target['version'], 'notices': [],
@@ -2725,9 +2776,28 @@ async def test_retained_scoped_http_detail_covers_check_wait_cancel_and_both_ack
         assert (service.state['settings'], service.state['view']) == before[:2]
         assert all(service.clients.records[proof.client][key] == value for key, value in before[2].items())
         before = copy.deepcopy((service.state['settings'], service.state['view'], service.clients.records[proof.client]))
-        selected = await asyncio.to_thread(proof.state)
-        assert len(proof.update_observation['unsuccessfulReads']) == 1
-        assert proof.update_observation['unsuccessfulReads'][0]['errorType'] == 'RuntimeError'
+        # Reproduce a busy startup without making its local ready-file witness
+        # depend on any HTTP frame. Protected settings/view likewise need no
+        # Updates detail, even when every detail request would conflict.
+        ready = tmp_path / 'owned-work'; ready.mkdir()
+        running = [True]
+        async def startup():
+            while running[0]:
+                service.state['revision'] += 1
+                await asyncio.sleep(.005)
+                (ready / 'ready.json').touch(exist_ok=True)
+        publisher = asyncio.create_task(startup())
+        before_ready = len(calls)
+        try:
+            assert await asyncio.to_thread(proof.observe_work_ready, ready)
+            assert len(calls) == before_ready
+            view = await asyncio.to_thread(proof.protected_state)
+            assert view['settings']['updates']['autoCheck'] is False
+            assert [urlsplit(path).path for path in calls[before_ready:]] == ['/api/state']
+        finally:
+            running[0] = False
+            await publisher
+        selected = await required_state()
         assert f.preferences_off(selected)
         assert f.completed_application_check(selected, target, {'intentRevision': 4, 'checkTiming': None})['revision'] == target['source']
         identity = {'hostInstanceId': 'original-host', 'revision': target['source'], 'generation': 'b'*32, 'attemptId': 'stage'}
@@ -2735,29 +2805,29 @@ async def test_retained_scoped_http_detail_covers_check_wait_cancel_and_both_ack
         updates.update(phase='app-staged', pendingApp=pending,
             blockers=[{'kind': 'runtime', 'sessionId': 'owned-work'}],
             updateAction={'phase': 'ready', 'canWait': True, 'canApply': False, 'canSuspend': False, 'target': identity})
-        staged = f.staged_application(await asyncio.to_thread(proof.state), target, 'owned-work')
+        staged = f.staged_application(await required_state(), target, 'owned-work')
         assert staged['pendingApp'] == {k: v for k, v in pending.items() if k != 'releaseNotes'}
         updates.update(drain={'phase': 'waiting', 'waitForIdle': {'requestId': 'wait-a'}},
             updateAction={**updates['updateAction'], 'cancelTarget': {**identity, 'requestId': 'wait-a'}})
-        waiting = (await asyncio.to_thread(proof.state))['updates']
+        waiting = (await required_state())['updates']
         assert waiting['drain']['waitForIdle'] == {'requestId': 'wait-a'}
         assert waiting['updateAction']['cancelTarget'] == {**identity, 'requestId': 'wait-a'}
         cancelled = {k: v for k, v in identity.items() if k != 'hostInstanceId'} | {'requestId': 'wait-a'}
         pending['cancelledWait'] = cancelled
         updates['drain'] = {'phase': 'released', 'result': 'cancelled'}
-        cancel = (await asyncio.to_thread(proof.state))['updates']
+        cancel = (await required_state())['updates']
         assert cancel['pendingApp']['cancelledWait'] == cancelled
         assert {k: v for k, v in cancel['pendingApp'].items() if k != 'cancelledWait'} == staged['pendingApp']
         pending.pop('cancelledWait')
         updates['drain'] = {'phase': 'waiting', 'waitForIdle': {'requestId': 'wait-b'}}
-        repeated = (await asyncio.to_thread(proof.state))['updates']
+        repeated = (await required_state())['updates']
         assert repeated['drain']['waitForIdle'] == {'requestId': 'wait-b'} and 'cancelledWait' not in repeated['pendingApp']
         stage = {'version': target['version'], 'source': target['source'], 'attemptId': 'stage', 'generation': identity['generation']}
         health = {'ok': True, 'app': 'amplifier-unified', 'version': target['version'], 'revision': target['source'], 'instanceId': 'first45'}
         updates.update(phase='installed', pendingApp=None, blockers=[],
             applicationResult={'phase': 'restart-ack', 'revision': target['source'], 'attemptId': 'stage',
                                'qualification': {'unneeded': 'x'*100000}})
-        first = (await asyncio.to_thread(proof.state))['updates']
+        first = (await required_state())['updates']
         assert completed(health, first, stage)
         assert 'qualification' not in first['applicationResult']
         operation = {'id': 'c'*32, 'phase': 'ready', 'kind': 'consumer',
@@ -2767,7 +2837,7 @@ async def test_retained_scoped_http_detail_covers_check_wait_cancel_and_both_ack
         assert not settled(health, first, stage, installed, operation, None)
         updates['applicationResult']['attemptId'] = operation['id']
         proof.read_only = True
-        stable = (await asyncio.to_thread(proof.state))['updates']
+        stable = (await required_state())['updates']
         assert settled({**health, 'instanceId': 'stable45'}, stable, stage, installed, operation, None)
         assert copy.deepcopy((service.state['settings'], service.state['view'], service.clients.records[proof.client])) == before
         assert all(parse_qs(urlsplit(path).query)['clientId'] == [proof.client] for path in calls)

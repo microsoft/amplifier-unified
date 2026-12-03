@@ -18,11 +18,42 @@ import time
 import uuid
 from contextlib import closing
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 MODEL = "gpt-6.2-sol"
 ENDPOINT = "https://api.openai.com/v1"
 LIMIT = 8 * 1024 * 1024
+
+
+class StateRevisionConflict(RuntimeError):
+    category = "state-revision-conflict"
+    status = 400
+
+    def __init__(self):
+        super().__init__("The app state revision changed during the detail read.")
+
+
+def _state_revision_conflict(path, raw):
+    try:
+        address = urlsplit(path)
+        if (address.scheme or address.netloc or address.path != "/api/state/detail"
+                or address.fragment):
+            return False
+        revisions = [value for key, value in parse_qsl(address.query, keep_blank_values=True,
+                     strict_parsing=True, max_num_fields=16) if key == "revision"]
+        if (len(revisions) != 1 or not revisions[0].isascii() or not revisions[0].isdecimal()
+                or int(revisions[0]) < 0):
+            return False
+        # Preserve object pairs so duplicate fields cannot masquerade as the
+        # exact refusal. No remote error body becomes exception text or data.
+        pairs = json.loads(raw, object_pairs_hook=tuple)
+        if type(pairs) is not tuple or len(pairs) != 2:
+            return False
+        body = dict(pairs)
+        return (set(body) == {"error", "accepted"} and body["accepted"] is False
+                and body["error"] == "Invalid request: App state changed. Read the current revision before continuing pages.")
+    except (ValueError, UnicodeError, RecursionError):
+        return False
 
 
 def digest(value):
@@ -135,6 +166,9 @@ class Host:
             response = connection.getresponse()
             raw = response.read(LIMIT + 1)
             if response.status != expected_status or len(raw) > LIMIT:
+                if (method == "GET" and expected_status == 200 and response.status == 400
+                        and len(raw) <= LIMIT and _state_revision_conflict(path, raw)):
+                    raise StateRevisionConflict()
                 raise RuntimeError("The app did not return a bounded successful response.")
             return json.loads(raw)
         finally:
