@@ -138,9 +138,10 @@ def sidebar_preferences_browser_addition(rows, readiness_scripts=()):
 
 
 def consumer_update_settings_browser_additions(rows, readiness_scripts=()):
-    """Validate the two new client owners before excluding historical coverage."""
+    """Validate the three new client owners before excluding historical coverage."""
     scripts = {'settings-search': 'settings-search',
-               'consumer-update-action': 'update-action'}
+               'consumer-update-action': 'update-action',
+               'preference-reset': 'preference-reset'}
     for name, stem in scripts.items():
         script = f'tests/{stem}-browser.mjs'
         expected = {'id': name, 'command': ['node', script],
@@ -159,11 +160,13 @@ def test_consumer_update_and_settings_preserve_every_prior_owner_and_order():
     host = json.loads(host_path.read_text())
     plan, proof = runner.load_plan(ROOT, host_path)
     additions = consumer_update_settings_browser_additions(plan['scenarios'])
-    assert additions == {'settings-search', 'consumer-update-action'}
+    assert additions == {'settings-search', 'consumer-update-action', 'preference-reset'}
     client_path = source_test('tests/settings-search-browser.mjs').with_name('browser-checks.json')
     client = json.loads(client_path.read_text())
     for name, script, previous, following in (
         ('settings-search', 'tests/settings-search-browser.mjs', 'settings', 'installation-repair'),
+        ('preference-reset', 'tests/preference-reset-browser.mjs', 'installation-repair',
+         'configuration-recovery-components'),
         ('consumer-update-action', 'tests/update-action-browser.mjs', 'queued-messages',
          'update-message-delivery'),
     ):
@@ -189,7 +192,7 @@ def test_consumer_update_and_settings_preserve_every_prior_owner_and_order():
     assert proof['registrySha256'] == {'unified': runner.digest(host_path), 'client': runner.digest(client_path)}
 
 
-@pytest.mark.parametrize('name', ['settings-search', 'consumer-update-action'])
+@pytest.mark.parametrize('name', ['settings-search', 'consumer-update-action', 'preference-reset'])
 @pytest.mark.parametrize('fault', [
     'missing', 'duplicate', 'renamed-duplicate', 'renamed', 'command', 'extra-argument',
     'missing-env', 'environment', 'extra-env', 'cwd', 'missing-cwd', 'host-copy',
@@ -198,7 +201,8 @@ def test_consumer_update_and_settings_preserve_every_prior_owner_and_order():
 def test_consumer_update_and_settings_refuse_changed_owners_before_exclusion(monkeypatch, name, fault):
     plan = current_plan()
     rows = plan['scenarios']
-    assert consumer_update_settings_browser_additions(rows) == {'settings-search', 'consumer-update-action'}
+    assert consumer_update_settings_browser_additions(rows) == {
+        'settings-search', 'consumer-update-action', 'preference-reset'}
     owner = next(row for row in rows if row['id'] == name)
     script = owner['command'][1]
     readiness = set()
@@ -226,7 +230,7 @@ def test_consumer_update_and_settings_refuse_changed_owners_before_exclusion(mon
             coverage_plan()
 
 
-@pytest.mark.parametrize('name', ['settings-search', 'consumer-update-action'])
+@pytest.mark.parametrize('name', ['settings-search', 'consumer-update-action', 'preference-reset'])
 @pytest.mark.parametrize('fault', ['omitted', 'duplicated'])
 def test_consumer_update_and_settings_order_cannot_drop_or_repeat_owner(tmp_path, name, fault):
     host, client, _ = owned_registry_fixture(tmp_path)
