@@ -25,14 +25,26 @@ Validation covers delayed admission and identical newer drafts, duplicate delive
 
 ## Ordinary messages follow the conversation
 
-The composer sends one ordinary message with its stable input identity and payload,
-not a browser-observed generation or a route. The host forwards it unclassified
+Ordinary `conversation.send` callers that omit `deliveryMode` and
+`expectedGenerationId` send a conversation-addressed message with its stable input
+identity and payload. The host forwards it unclassified
 through the existing native inbox. After quote preparation, the native owner uses
 live provider steering when supported and actually ready (mid-step); otherwise it
 inserts the input at the next model-request boundary within the current turn
 (mid-turn). Idle input begins a new turn. Earlier boundary-pending input cannot be
 overtaken by later live input. No additional mailbox, delivery queue or poller is
 introduced.
+
+The bundled composer explicitly selects `deliveryMode`. For active work, **Send
+now** (`now`) captures the current generation and strictly targets it with its
+mounted settings; newer saved settings do not block steering. If that captured
+generation ends or changes before native admission, the input is refused instead
+of starting a later turn. When idle, Send now starts a new turn after validating
+its chosen settings. **Send after this turn**
+(`after_turn`) saves the message and its next-turn settings in
+`session.queuedMessages`. Its `delivery: queued` receipt does not mean runtime
+admission. See the [live-session wire contract](clients/live-sessions.md) for these
+delivery modes and queue controls.
 
 The browser captures `expectedInterruptionRevision` from this conversation when
 the person presses Send, before upload/checkpoint/network waits. This existing Stop
@@ -48,10 +60,11 @@ former `allowNextTurn` option and host/worker completion handoff are removed
 deliberately. Independent callers must choose ordinary conversation input or strict
 anchored input, not infer a route from displayed status.
 
-Saved Next message settings do not interrupt guidance to active work. Where those
-choices require idle application, the existing worker's send admission decides
-under its lock: active input captures the mounted settings and leaves future
-choices saved; idle input returns explicit no-effect configuration readiness, then
+For ordinary input without `deliveryMode`, saved Next message settings do not
+interrupt guidance to active work. Where those choices require idle application,
+the existing worker's send admission decides under its lock: active input captures
+the mounted settings and leaves future choices saved; idle input returns explicit
+no-effect configuration readiness, then
 the host applies its existing preparation once before first admission. If normal
 completion races an active admission, that input may begin the next turn with its
 captured mounted settings. This does not claim the saved future choices were
