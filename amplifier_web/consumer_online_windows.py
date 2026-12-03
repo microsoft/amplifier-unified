@@ -688,12 +688,14 @@ async def run(value):
     from .windows_files import directory
     from .windows_consumer import _one_at_a_time
     from .consumer_bundles import stage_bundle
-    from .consumer_online_setup import confirmation, require_confirmation, plan_result
+    from .consumer_online_setup import confirmation, require_confirmation, plan_result, private_folder_consent
     bound = value.get('confirmPlan') is True
     if bound:
         found, authority = await asyncio.to_thread(_bound_discovery, value['destination'])
     else:
         found, authority = await asyncio.to_thread(discover, value['destination']), None
+    if 'privateFolderConsent' in value:
+        private_folder_consent(value, found)
     if value['action'] == 'plan':
         current = (_current(found) if found.get('kind') in {'consumer', 'legacy', 'script'}
                    and found.get('status') not in {'unknown', 'waiting'} else None)

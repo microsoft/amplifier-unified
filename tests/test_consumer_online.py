@@ -5,20 +5,23 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from amplifier_web import consumer_online, consumer_online_setup
 from amplifier_web import consumer_setup_operations as operations
-from test_consumer_setup_operations import selected  # noqa: F401
-from test_consumer_setup_discovery import account  # noqa: F401
+from test_consumer_setup_operations import selected, privacy_request  # noqa: F401
+from test_consumer_setup_discovery import account, script  # noqa: F401
 from test_consumer_installation import delivery  # noqa: F401
 
 
-def offered(request, *, kind="fresh", status="available", channel="recommended"):
+def offered(request, *, kind="fresh", status="available", channel="recommended", privacy=False):
     found = {"schemaVersion": 1, "ok": True, "kind": kind, "status": status,
              "selection": {"schemaVersion": 1, "identity": "a" * 64}, "channel": channel}
+    if privacy:
+        found['sharedFolderPrivacy'] = {'path': '/owned/shared', 'mode': '0o775'}
     if request["action"] != "plan":
         return found
     return consumer_online_setup.plan_result(request, found, {"test": "original"}, None)
@@ -495,7 +498,8 @@ async def test_bound_backend_keeps_original_fresh_selection_and_stopped_intent(c
     value = {**request, 'action': 'plan', 'confirmPlan': True, 'channel': 'preview', 'noOpen': True}
     plan = await consumer_online_setup.run(value)
     assert plan['plan'] == {'action': 'install', 'channel': 'preview', 'version': request['version'],
-        'installedVersion': None, 'canConfirm': True, 'message': 'Install Amplifier and keep your chats and settings.'}
+        'installedVersion': None, 'canConfirm': True, 'requiresPrivateFolder': False,
+        'message': 'Install Amplifier and keep your chats and settings.'}
     assert not root.exists() and calls == []
     result = await consumer_online_setup.run(planned_install(value, plan))
     assert result['status'] == 'installed' and result['service']['requested'] is False
@@ -634,7 +638,8 @@ def test_pipe_acquires_each_changed_recipe_only_once(pipe_exchange, monkeypatch)
 
 
 @pytest.mark.parametrize('change', ['extra-field', 'wrong-version', 'wrong-channel', 'nonboolean',
-                                  'unavailable-action', 'object-action'])
+                                  'unavailable-action', 'object-action', 'missing-privacy', 'invalid-privacy',
+                                  'incompatible-privacy'])
 def test_bootstrap_refuses_misbound_or_open_plan_shape(bootstrap_inputs, monkeypatch, change):
     requests = []
     def backend(python, request, path):
@@ -651,9 +656,218 @@ def test_bootstrap_refuses_misbound_or_open_plan_shape(bootstrap_inputs, monkeyp
                 result['plan']['canConfirm'] = 1
             elif change == 'object-action':
                 result['plan']['action'] = {'install': True}
+            elif change == 'missing-privacy':
+                del result['plan']['requiresPrivateFolder']
+            elif change == 'invalid-privacy':
+                result['plan']['requiresPrivateFolder'] = 1
+            elif change == 'incompatible-privacy':
+                result['plan']['requiresPrivateFolder'] = True
             else:
                 result['plan']['action'] = None
         return result
     monkeypatch.setattr(consumer_online, '_backend', backend)
     assert consumer_online.main(bootstrap_inputs) == 1
     assert requests == ['discover', 'plan']
+
+
+@pytest.fixture
+def privacy_pipe(pipe_exchange, monkeypatch):
+    original = consumer_online._backend
+    def backend(python, request, path):
+        result = original(python, request, path)
+        return (offered(request, kind='script', privacy=True)
+                if request['action'] in {'discover', 'plan'} else result)
+    monkeypatch.setattr(consumer_online, '_backend', backend)
+    return pipe_exchange
+
+
+def test_pipe_privacy_choice_keeps_the_original_offer_and_prepares_once(privacy_pipe):
+    code, frames, _, requests, acquired = privacy_pipe(
+        lambda frame, _: answer(frame, privateFolderConsent=True))
+    assert code == 0 and len(acquired) == 1
+    plan = frames[0]
+    assert plan['action'] == 'update' and plan['canConfirm'] and plan['requiresPrivateFolder'] is True
+    assert 'private to your account and continue' in plan['message']
+    assert [request['action'] for request in requests] == ['discover', 'plan', 'install']
+    planned, installed = requests[1:]
+    assert planned['makeSharedPrivate'] is installed['makeSharedPrivate'] is False
+    assert 'privateFolderConsent' not in planned and installed['privateFolderConsent'] is True
+    assert installed['confirmation'] == offered(planned, kind='script', privacy=True)['confirmation']
+
+
+@pytest.mark.parametrize('consent', ['absent', False, 1, 'true'])
+def test_pipe_privacy_needs_explicit_true_on_its_offered_confirm(privacy_pipe, consent):
+    def choose(frame, _):
+        return answer(frame) if consent == 'absent' else answer(frame, privateFolderConsent=consent)
+    code, _, result, requests, _ = privacy_pipe(choose)
+    assert code == 1 and result['failurePhase'] == 'confirm'
+    assert [request['action'] for request in requests] == ['discover', 'plan']
+
+
+@pytest.mark.parametrize('eof', [False, True])
+def test_cancelled_privacy_offer_leaves_no_consent_or_install(privacy_pipe, eof):
+    code, _, result, requests, _ = privacy_pipe(lambda frame, _: None if eof else answer(frame, 'cancel'))
+    assert code == 2 and result['status'] == 'cancelled' and result['ok'] is True
+    assert not any('privateFolderConsent' in request or request['action'] == 'install' for request in requests)
+
+
+@pytest.mark.parametrize('decision', ['confirm', 'cancel', 'choose-channel'])
+def test_unoffered_privacy_consent_is_not_an_extra_general_permission(pipe_exchange, decision):
+    code, _, result, requests, _ = pipe_exchange(lambda frame, _: answer(frame, decision,
+        privateFolderConsent=True, **({'channel': 'preview'} if decision == 'choose-channel' else {})))
+    assert code == 1 and result['failurePhase'] == 'confirm'
+    assert [request['action'] for request in requests] == ['discover', 'plan']
+
+
+def test_privacy_choice_cannot_reuse_the_old_channel_token(privacy_pipe):
+    def choose(frame, frames):
+        return (answer(frame, 'choose-channel', channel='preview') if len(frames) == 1 else
+                answer(frames[0], privateFolderConsent=True))
+    code, _, result, requests, acquired = privacy_pipe(choose)
+    assert code == 1 and result['failurePhase'] == 'confirm' and len(acquired) == 1
+    assert [request['action'] for request in requests] == ['discover', 'plan', 'plan']
+
+
+def test_privacy_consent_does_not_survive_result_parent_replacement(privacy_pipe, tmp_path):
+    def choose(frame, _):
+        parent = tmp_path / 'pipe-results'
+        parent.rename(tmp_path / 'original-results')
+        parent.mkdir(mode=0o700)
+        return answer(frame, privateFolderConsent=True)
+    code, _, result, requests, _ = privacy_pipe(choose, saved_result=False)
+    assert code == 1 and result['failurePhase'] == 'confirm'
+    assert [request['action'] for request in requests] == ['discover', 'plan']
+
+
+@pytest.mark.parametrize('mode', ['yes-only', 'explicit-flag', 'interactive'])
+def test_shell_privacy_is_explicit_without_another_installer_invocation(bootstrap_inputs, monkeypatch, tmp_path, mode):
+    requests, prompts = [], []
+    def backend(python, request, path):
+        requests.append(dict(request))
+        if request['action'] == 'install':
+            return {'schemaVersion': 1, 'ok': True, 'status': 'installed'}
+        return offered(request, kind='script', privacy=True)
+    monkeypatch.setattr(consumer_online, '_backend', backend)
+    arguments = list(bootstrap_inputs)
+    if mode == 'explicit-flag':
+        arguments.append('--make-shared-private')
+    elif mode == 'interactive':
+        arguments.remove('--yes'); arguments.remove('--json')
+        monkeypatch.setattr(consumer_online.sys.stdin, 'isatty', lambda: True)
+        monkeypatch.setattr('builtins.input', lambda question: prompts.append(question) or '')
+    code = consumer_online.main(arguments)
+    result = json.loads((tmp_path / 'result.json').read_bytes())
+    if mode == 'yes-only':
+        assert code == 2 and result['status'] == 'confirmation-required'
+        assert '--make-shared-private' in result['message']
+        assert [request['action'] for request in requests] == ['discover', 'plan']
+    else:
+        assert code == 0 and [request['action'] for request in requests] == ['discover', 'plan', 'install']
+        installed = requests[-1]
+        assert installed['confirmation'] == offered(requests[1], kind='script', privacy=True)['confirmation']
+        if mode == 'interactive':
+            assert len(prompts) == 1 and prompts[0].startswith('Make this Amplifier folder private to your account')
+            assert installed['privateFolderConsent'] is True and installed['makeSharedPrivate'] is False
+        else:
+            assert installed['makeSharedPrivate'] is True and 'privateFolderConsent' not in installed
+
+
+@pytest.fixture
+def privacy_plan(privacy_request):
+    script, request = privacy_request
+    return script, {**request, 'action': 'plan', 'confirmPlan': True, 'makeSharedPrivate': False,
+                    'channel': 'recommended', 'startup': False, 'noOpen': True}
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Existing native Linux private-folder recovery')
+async def test_bound_privacy_consent_uses_the_existing_journal_and_nonrecursive_owner(privacy_plan, monkeypatch):
+    from amplifier_web import consumer_adoption as adoption, consumer_installation as installation
+    from amplifier_web import consumer_setup_discovery as discovery
+    script, value = privacy_plan
+    shared, root = script.paths['shared'], script.destination
+    kept = shared / 'history.txt'
+    kept.write_text('synthetic retained chats'); kept.chmod(0o600)
+    before = (shared.stat().st_ino, kept.read_bytes(), kept.stat().st_ino, kept.stat().st_mode)
+    plan = await consumer_online_setup.run(value)
+    assert plan['plan']['requiresPrivateFolder'] is True and plan['plan']['canConfirm']
+    assert plan['plan']['action'] == 'update' and shared.stat().st_mode & 0o777 == 0o775
+    original = discovery.make_shared_private
+    effects, preparations = [], []
+    def make_private(selection, destination):
+        saved = installation._read(root / operations.RECORD)
+        assert saved['phase'] == 'securing-shared-folder' and saved['sharedFolderPrivacy']['status'] == 'started'
+        effects.append(selection)
+        return original(selection, destination)
+    async def prepare(archive, destination, **kwargs):
+        saved = installation._read(root / operations.RECORD)
+        assert saved['sharedFolderPrivacy']['status'] == 'completed'
+        preparations.append(destination)
+        return {'home': str(script.paths['home']), 'launcher': str(root / 'bin/amplifier-unified'),
+                'network': {'mode': 'retained-loopback-http', 'origin': 'http://127.0.0.1:18462'}}
+    monkeypatch.setattr(discovery, 'make_shared_private', make_private)
+    monkeypatch.setattr(adoption, 'prepare_existing', prepare)
+    activate = AsyncMock(return_value={'schemaVersion': 1, 'ok': True, 'status': 'waiting'})
+    monkeypatch.setattr(operations, 'activate', activate)
+    request = {**planned_install(value, plan), 'privateFolderConsent': True}
+    assert request['makeSharedPrivate'] is False and request['confirmation'] == plan['confirmation']
+    result = await consumer_online_setup.run(request)
+    assert result['status'] == 'waiting' and activate.await_count == 1
+    assert len(effects) == len(preparations) == 1 and effects[0] == plan['selection']
+    assert shared.stat().st_mode & 0o777 == 0o700
+    assert (shared.stat().st_ino, kept.read_bytes(), kept.stat().st_ino, kept.stat().st_mode) == before
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Existing native Linux private-folder recovery')
+@pytest.mark.parametrize('consent', ['absent', False, 1, 'true'])
+async def test_backend_yes_is_not_private_folder_consent(privacy_plan, monkeypatch, consent):
+    script, value = privacy_plan
+    plan = await consumer_online_setup.run(value)
+    monkeypatch.setattr(operations, 'prepare', AsyncMock(side_effect=AssertionError('no preparation')))
+    request = planned_install(value, plan)
+    if consent == 'absent':
+        result = await consumer_online_setup.run(request)
+        assert result['status'] == 'confirmation-required'
+    else:
+        with pytest.raises(ValueError, match='private-folder choice'):
+            await consumer_online_setup.run({**request, 'privateFolderConsent': consent})
+    assert not script.destination.exists() and script.paths['shared'].stat().st_mode & 0o777 == 0o775
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX original-discovery backend')
+async def test_fresh_backend_refuses_a_privacy_decision_that_was_not_offered(canonical_selected):
+    root, request, calls = canonical_selected
+    value = {**request, 'action': 'plan', 'confirmPlan': True, 'channel': 'recommended', 'noOpen': True}
+    plan = await consumer_online_setup.run(value)
+    assert plan['plan']['requiresPrivateFolder'] is False
+    with pytest.raises(ValueError, match='private-folder choice'):
+        await consumer_online_setup.run({**planned_install(value, plan), 'privateFolderConsent': True})
+    assert not root.exists() and calls == []
+
+
+@pytest.mark.parametrize('consent', [1, 'true', None])
+async def test_predeclared_privacy_flag_is_strictly_boolean(monkeypatch, consent):
+    monkeypatch.setattr(operations, 'discover', AsyncMock(side_effect=AssertionError('No discovery')))
+    with pytest.raises(ValueError, match='privacy choice must be true or false'):
+        await consumer_online_setup.run({'schemaVersion': 1, 'action': 'install', 'makeSharedPrivate': consent})
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Existing native Linux private-folder recovery')
+@pytest.mark.parametrize('changed', ['folder', 'parent', 'service', 'already-private'])
+async def test_private_folder_decision_revalidates_original_offer_before_any_effect(privacy_plan, monkeypatch, changed):
+    script, value = privacy_plan
+    plan = await consumer_online_setup.run(value)
+    shared = script.paths['shared']
+    if changed == 'folder':
+        shared.rename(shared.with_name('original-shared'))
+        shared.mkdir(mode=0o775); shared.chmod(0o775)
+    elif changed == 'parent':
+        shared.parent.chmod(0o775)
+    elif changed == 'service':
+        script.service.write_text('different registration')
+    else:
+        shared.chmod(0o700)
+    before = (shared.stat().st_ino, shared.stat().st_mode)
+    monkeypatch.setattr(operations, 'prepare', AsyncMock(side_effect=AssertionError('no preparation')))
+    with pytest.raises(ValueError, match='installation or setup choice changed'):
+        await consumer_online_setup.run({**planned_install(value, plan), 'privateFolderConsent': True})
+    assert not script.destination.exists() and (shared.stat().st_ino, shared.stat().st_mode) == before

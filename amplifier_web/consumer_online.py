@@ -102,9 +102,12 @@ def _frame(value):
 
 
 def _read_plan(value, selection):
-    fields = {"action", "channel", "version", "installedVersion", "canConfirm", "message"}
+    fields = {"action", "channel", "version", "installedVersion", "canConfirm", "requiresPrivateFolder", "message"}
     if (not isinstance(value, dict) or set(value) != fields
             or type(value.get("canConfirm")) is not bool
+            or type(value.get("requiresPrivateFolder")) is not bool
+            or value.get("requiresPrivateFolder") is True and (
+                value.get("action") != "update" or value.get("canConfirm") is not True)
             or value.get("action") not in (None, "install", "update", "repair")
             or value["canConfirm"] != (value["action"] is not None)
             or value.get("channel") != selection["channel"]
@@ -117,7 +120,7 @@ def _read_plan(value, selection):
     return value
 
 
-def _decision(token):
+def _decision(token, *, requires_private=False):
     raw = sys.stdin.buffer.readline(4097)
     if not raw:
         return {"decision": "cancel"}
@@ -129,10 +132,14 @@ def _decision(token):
     expected = {"schemaVersion", "token", "decision"}
     if value.get("decision") == "choose-channel":
         expected.add("channel")
+    if value.get("decision") == "confirm" and requires_private:
+        expected.add("privateFolderConsent")
     if (set(value) != expected or type(value.get("schemaVersion")) is not int
             or value["schemaVersion"] != 1 or value.get("token") != token
             or value.get("decision") not in ("confirm", "cancel", "choose-channel")):
         raise ValueError("The setup choice no longer matches its current offer.")
+    if "privateFolderConsent" in value and value["privateFolderConsent"] is not True:
+        raise ValueError("Choose Make private and continue to approve this folder change.")
     if value["decision"] == "choose-channel":
         channels.channel(value["channel"])
     return value
@@ -275,8 +282,9 @@ def install(args):
                 return {key: item for key, item in planned.items() if key not in {"plan", "confirmation"}}
             args._phase = "confirm"
             yes = args.yes
+            private_consent = False
             if pipe:
-                decision = _decision(token)
+                decision = _decision(token, requires_private=plan["requiresPrivateFolder"])
                 if decision["decision"] == "cancel":
                     return {"schemaVersion": 1, "ok": True, "status": "cancelled", "operation": None,
                             "message": "Setup was cancelled. Nothing was changed."}
@@ -284,16 +292,27 @@ def install(args):
                     chosen = decision["channel"]
                     explicit_channel = True
                     continue
+                private_consent = decision.get("privateFolderConsent") is True
                 yes = True
             elif not yes and not args.json and sys.stdin.isatty():
-                answer = input(f"{plan['action'].capitalize()} Amplifier {plan['version']} and keep your chats and settings? [Y/n] ")
+                question = (f"Make this Amplifier folder private to your account and update Amplifier {plan['version']}, keeping your chats and settings? [Y/n] "
+                            if plan["requiresPrivateFolder"] else
+                            f"{plan['action'].capitalize()} Amplifier {plan['version']} and keep your chats and settings? [Y/n] ")
+                answer = input(question)
                 yes = answer.strip().lower() in {"", "y", "yes"}
+                private_consent = yes and plan["requiresPrivateFolder"]
             if not yes:
                 return {"schemaVersion": 1, "ok": True, "status": "confirmation-required",
                         "message": plan["message"], "plan": plan, "operation": planned.get("operation")}
+            if plan["requiresPrivateFolder"] and not (private_consent or args.make_shared_private):
+                return {"schemaVersion": 1, "ok": True, "status": "confirmation-required",
+                        "message": "Confirm making this Amplifier folder private. Run Setup interactively or include --make-shared-private.",
+                        "plan": plan, "operation": planned.get("operation")}
             _check_result_parent(args)
             request.update(action="install", yes=True, selection=planned.get("selection"),
                            confirmation=planned["confirmation"])
+            if private_consent:
+                request["privateFolderConsent"] = True
             args._phase = "install"
             result = _backend(prepared["python"], request, folder / "install.json")
             if result.get("ok") is False or result.get("status") not in {"ready", "installed"}:

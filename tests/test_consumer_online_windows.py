@@ -1256,11 +1256,23 @@ async def test_windows_bound_fresh_plan_does_not_prepare_until_confirmed(tmp_pat
     monkeypatch.setattr(online, '_child', child)
     plan = await online.run(value)
     assert plan['plan']['action'] == 'install' and plan['plan']['canConfirm']
+    assert plan['plan']['requiresPrivateFolder'] is False
     assert plan['selection']['identity'] and not root.exists()
     result = await online.run({**value, 'action': 'install', 'selection': plan['selection'],
                                'confirmation': plan['confirmation']})
     assert result['status'] == 'installed' and calls == ['fresh']
     assert not (root / online.uninstall.STARTED).exists()
+
+
+async def test_windows_rejects_private_folder_consent_without_an_offer(tmp_path, monkeypatch, selected, plan_identity):
+    root = tmp_path / 'install'
+    value = {**request(root, selected), 'action': 'plan', 'confirmPlan': True}
+    plan = await online.run(value)
+    monkeypatch.setattr(online, '_verified', lambda value: pytest.fail('Unoffered consent reached preparation'))
+    with pytest.raises(ValueError, match='private-folder choice'):
+        await online.run({**value, 'action': 'install', 'selection': plan['selection'],
+                          'confirmation': plan['confirmation'], 'privateFolderConsent': True})
+    assert not root.exists()
 
 
 @pytest.mark.parametrize('change', ['new-root', 'new-task'])

@@ -33,6 +33,17 @@ def require_confirmation(value, found, authority):
         raise ValueError("The installation or setup choice changed. Check it again before continuing.")
 
 
+def private_folder_consent(value, found):
+    """A separate explicit decision, never a rewrite of the original offer."""
+    if "privateFolderConsent" in value:
+        if (value["privateFolderConsent"] is not True or value.get("confirmPlan") is not True
+                or value.get("action") != "install" or found.get("kind") != "script"
+                or not found.get("sharedFolderPrivacy")):
+            raise ValueError("The private-folder choice no longer matches Setup's offer.")
+        return True
+    return value.get("makeSharedPrivate") is True
+
+
 def plan_result(value, found, authority, current, *, pending_matches=True):
     """Project an owner-verified decision; no native UI interprets versions."""
     from .app_updates import version_tuple
@@ -62,15 +73,14 @@ def plan_result(value, found, authority, current, *, pending_matches=True):
         action = ("install" if found["kind"] == "fresh" else
                   "update" if found["kind"] in {"script", "legacy"} else
                   "repair" if order in {None, "current"} or found.get("status") == "repair-available" else "update")
-    privacy = found.get("sharedFolderPrivacy") and not value.get("makeSharedPrivate")
-    if privacy:
-        allowed, action = False, None
+    privacy = bool(allowed and found.get("kind") == "script" and found.get("sharedFolderPrivacy"))
     message = ("Check the earlier setup selection before choosing another release." if not pending_matches else
-               "Make this Amplifier folder private to your account and continue?" if privacy else
+               "Make this Amplifier folder private to your account and continue. Your chats and settings will be kept." if privacy else
                f"{action.capitalize()} Amplifier and keep your chats and settings." if allowed else
                found.get("message") or "Check the saved setup operation before continuing.")
     return {**found, "plan": {"action": action, "channel": release_channels.channel(value["channel"]),
-            "version": value["version"], "installedVersion": installed, "canConfirm": bool(allowed), "message": message},
+            "version": value["version"], "installedVersion": installed, "canConfirm": bool(allowed),
+            "requiresPrivateFolder": privacy, "message": message},
             "confirmation": confirmation(value, found, authority)}
 
 
@@ -102,6 +112,12 @@ async def run(value):
         raise ValueError("The setup request is invalid.")
     if "confirmPlan" in value and type(value["confirmPlan"]) is not bool:
         raise ValueError("The setup confirmation mode must be true or false.")
+    if "makeSharedPrivate" in value and type(value["makeSharedPrivate"]) is not bool:
+        raise ValueError("The folder privacy choice must be true or false.")
+    if "privateFolderConsent" in value and (
+            value["privateFolderConsent"] is not True or value.get("action") != "install"
+            or value.get("confirmPlan") is not True):
+        raise ValueError("The private-folder choice must explicitly confirm Setup's offer.")
     if value["action"] == "plan" and value.get("confirmPlan") is not True:
         raise ValueError("Setup needs its original confirmed plan.")
     if "nativeClient" in value and (type(value["nativeClient"]) is not bool or sys.platform != "linux"):
@@ -135,6 +151,7 @@ async def run(value):
                            pending_matches=not pending or _same_prepared(saved, value))
     if bound:
         require_confirmation(value, found, authority)
+    private_consent = private_folder_consent(value, found)
     if found.get("operation") and found.get("status") not in {"ready", "installed", "rolled-back"}:
         if (found.get('canActivate') is True and value.get('yes') is True
                 and found.get('version') == value.get('version') and found.get('revision') == value.get('revision')):
@@ -159,7 +176,7 @@ async def run(value):
     if not value.get("yes"):
         return {**found, "status": "confirmation-required", "message":
                 "Install Amplifier and keep any existing chats and settings?"}
-    if found.get("sharedFolderPrivacy") and not value.get("makeSharedPrivate"):
+    if found.get("sharedFolderPrivacy") and not private_consent:
         return {**found, "status": "confirmation-required", "message":
                 "Make this Amplifier folder private to your account and continue?"}
     request = {"schemaVersion": 1, "action": "prepare", "destination": value["destination"],
@@ -168,7 +185,7 @@ async def run(value):
                "selection": value["selection"] if bound else found["selection"], "releaseChannel": chosen}
     if bound:
         request["onlineConfirmation"] = authority
-    if value.get("makeSharedPrivate") and found.get("sharedFolderPrivacy"):
+    if private_consent and found.get("sharedFolderPrivacy"):
         request["makeSharedPrivate"] = True
     if "startup" in value:
         request["startup"] = value["startup"]
