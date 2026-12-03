@@ -326,7 +326,7 @@ class NewChatHandoffs:
                     'bundle': row['bundle'], 'selection': row['selection'], 'select': False}
         return {'sessionId': row['targetSessionId'], 'text': row['text'], 'preserveDraft': True}
 
-    def execution(self, action, args, origin, command_id, caller):
+    def execution(self, action, args, origin, command_id, caller, *, including_review=False):
         """Only the saved owner phase can compose canonical create/input effects."""
         context = EXECUTION.get()
         if (not context or context[0] is not self or context[3] is not asyncio.current_task()
@@ -334,14 +334,15 @@ class NewChatHandoffs:
             return None
         row = self.load(context[1])
         creating = action == 'session.create'
-        if (not row or not row.get('authority')
-                or origin != row['authority']['origin'] or caller != row['sourceSessionId']
+        authority = (row or {}).get('authority') or {}
+        if (not row or origin != authority.get('origin', 'ui')
+                or caller != (row['sourceSessionId'] if authority else None)
                 or context[2] != action or row['status'] != ('creating' if creating else 'delivering')
                 or command_id != row['createCommandId' if creating else 'inputId']
                 or args != self.values(row, action)):
             self.error('The saved independent handoff no longer matches this effect.')
         self.guard(row, delivery=not creating)
-        return row
+        return row if authority or including_review else None
 
     @staticmethod
     def lineage(row):
@@ -371,17 +372,17 @@ class NewChatHandoffs:
         # Admission already captured the native actor. Canonical delayed work is
         # guarded by that capture, not a root generation that may have finished.
         from .workspace_work_effects import APP_EFFECT
-        context = EXECUTION.set((self, row['requestId'], action, asyncio.current_task())) if row.get('authority') else None
-        effect = APP_EFFECT.set(None) if context is not None else None
+        context = EXECUTION.set((self, row['requestId'], action, asyncio.current_task()))
+        effect = APP_EFFECT.set(None) if row.get('authority') else None
         try:
             return await self.service.dispatch(action, self.values(row, action),
-                origin=row['authority']['origin'] if context is not None else 'ui',
-                caller_session_id=row['sourceSessionId'] if context is not None else None,
+                origin=row['authority']['origin'] if row.get('authority') else 'ui',
+                caller_session_id=row['sourceSessionId'] if row.get('authority') else None,
                 command_id=row['createCommandId' if action == 'session.create' else 'inputId'], include_state=False,
                 admission_check=lambda: self.guard(row, delivery=action == 'conversation.send'))
         finally:
-            if context is not None:
-                EXECUTION.reset(context)
+            EXECUTION.reset(context)
+            if effect is not None:
                 APP_EFFECT.reset(effect)
 
     async def dispatch(self, action, args, origin, caller, *, include_state=True, admission_check=None):
@@ -482,6 +483,10 @@ class NewChatHandoffs:
 
     def start(self, row, client):
         """Admit once under the service lock, sharing all canonical guards."""
+        from .update_drain import wait_admission
+        authority = row.get('authority') or {}
+        wait_admission(self.service, 'session.handoff.start', {'sessionId': row['sourceSessionId']},
+                       authority.get('origin', 'ui'), row['sourceSessionId'] if authority else None)
         self.guard(row)
         row.update(status="creating", creation="pending", executionClientId=client,
                    message="Creating the requested chat. Your current chat stays open.")

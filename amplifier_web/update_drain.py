@@ -42,6 +42,60 @@ def new_work(action, args):
         or action.startswith('smartTools.') and action not in {'smartTools.context', 'smartTools.result'})
 
 
+def wait_admission(service, action, args, origin, caller=None, command_id=None):
+    """Refuse a new request before effects, leaving existing work free to finish.
+
+    Descendants of an executing native caller and already accepted callbacks
+    remain under their existing admission owners. This is not replacement's
+    broader transport fence, and it never puts a human message in a new queue.
+    """
+    from .safe_update import idle_wait
+    if not idle_wait(service.state.get('updates', {})):
+        return
+    starts = new_work(action, args) or action in {
+        'conversation.resume', 'message.edit', 'session.warm', 'session.handoff.start',
+        'coordination.send', 'coordination.create', 'coordination.followup',
+        'conversation.queue.sendNow', 'conversation.queue.resume', 'operations.submit',
+        'kernels.create', 'kernels.execute', 'kernels.reset'} or (
+            action == 'runtime.control' and args.get('operation') == 'tool.invoke')
+    if not starts or action in {'question.answer', 'worker.steer'}:
+        return
+    if (action == 'conversation.send' and command_id and service.handoffs.execution(
+            action, args, origin, command_id, caller, including_review=True) is not None):
+        return  # This exact opening brief already belongs to a committed handoff.
+    if action == 'operations.submit':
+        from .errors import AppError
+        try:
+            if service.operations.requests.existing(args['sessionId'], action, args, origin) is not None:
+                return  # The operation owner only observes an existing request.
+        except ValueError as exc:
+            raise AppError(str(exc), 409) from None
+    if action == 'coordination.send' and args.get('mode') in {'notify', 'steer'}:
+        return  # Existing peer authority still validates the anchored recipient.
+    if origin not in {'ui', 'user', 'scheduler'} and caller:
+        from .update_blockers import _conversation_working
+        session = service._session(caller, hydrate=False)
+        if _conversation_working(session, service.runtime):
+            return  # Existing turn may still delegate, call a tool or finish.
+    sid = args.get('sessionId') or service.state.get('selectedSessionId')
+    if action == 'worker.message' and sid:
+        workers = service._session(sid, hydrate=False).get('workers', [])
+        if any(row.get('id') == args.get('id') and row.get('status') in {'running', 'starting'}
+               for row in workers):
+            return
+    if action == 'conversation.send' and sid:
+        from .queued_delivery import steering_now
+        if steering_now(service._session(sid, hydrate=False), args):
+            return
+    if action == 'conversation.queue.sendNow' and sid:
+        from .queued_delivery import active_generation
+        if active_generation(service._session(sid, hydrate=False)):
+            return  # The queue owner sends this as steering, never a new turn.
+    from .errors import AppError
+    raise AppError('Amplifier is waiting to update. Existing work can finish; cancel the update wait to start new work.',
+                   409, code='update_waiting_for_idle')
+
+
 def input_gate(service, sid=None, identity=None):
     current = service.state.get('updates', {}).get('drain') or {}
     if (sid and identity and current.get('phase') == 'releasing'

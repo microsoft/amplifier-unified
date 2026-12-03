@@ -2132,6 +2132,7 @@ class Collaboration:
             if args.get("grantId"):
                 self.error("Legacy grant-bearing writes are unsupported. Read the original receipt; do not replay it as new work.", 410)
             creation = CREATION.get()
+            admitted_creation = False
             if (creation and action == "coordination.send" and creation[0] == source["id"]
                     and identity == creation[4]["requestId"] + ":brief"
                     and args["sessionId"] == str(uuid.uuid5(uuid.NAMESPACE_URL,
@@ -2145,8 +2146,12 @@ class Collaboration:
                     reason = self.creation_guard(operation)
                     if reason:
                         self.error(reason, 409)
+                    admitted_creation = True
             else:
                 lineage = self.lineage(source, origin)
+            if not admitted_creation:
+                from .update_drain import wait_admission
+                wait_admission(self.service, action, args, origin, caller)
             if action == "coordination.subscribe":
                 self.require_continuation()
                 request = self.receipt(args["requestId"])
@@ -2448,6 +2453,8 @@ class Collaboration:
             duplicate = self.duplicate(identity, digest)
             if duplicate:
                 return duplicate
+            from .update_drain import wait_admission
+            wait_admission(self.service, 'coordination.create', args, origin, source['id'])
             if args.get('workReferences'):
                 self.service.work_invocation.validate_references(source, args['workReferences'])
             from .test_execution_settings import concurrency

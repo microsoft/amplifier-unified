@@ -248,6 +248,8 @@ ACTION_DEFINITIONS = {
     "updates.smartToolRetry": ("Retry one failed Smart Tool update using its current update resultId (or previous installation ID when no resultId is present). Healthy tools are not repeated.", schema({"id":string(200)},["id"])),
     "updates.smartToolSkip": ("Skip one failed Smart Tool revision using its current update resultId (or previous installation ID when no resultId is present). Retain the current installation; newer revisions remain eligible.", schema({"id":string(200)},["id"])),
     "updates.check": ("Check published application releases and ecosystem sources for updates", schema()),
+    "updates.waitForIdle": ("Apply one prepared application update after existing work finishes. Immediately holds new work, without interrupting existing work or changing automatic update preferences.", schema({"hostInstanceId":string(200),"revision":string(40),"generation":string(32),"attemptId":string(200)}, ["hostInstanceId","revision","generation","attemptId"])),
+    "updates.cancelWait": ("Cancel only the exact unstarted update wait. Preserve the prepared candidate, existing work and held input; automatic installation of this candidate stays deferred until a new explicit decision or changed candidate.", schema({"hostInstanceId":string(200),"revision":string(40),"generation":string(32),"attemptId":string(200),"requestId":string(200)}, ["hostInstanceId","revision","generation","attemptId","requestId"])),
     "updates.failureDisposition": ("User-only: mark one exact eligible failure as reviewed with recovery unverified. Use the currentStatus.failureDisposition target for a settled historical component preparation, or dispositionOccurrence from attention for overflow/unknown-feature-scope failures. Preserves original evidence and update safety gates; reading alone never closes a notice.", schema({"id":string(300),"expectedOccurrence":{"type":"string","pattern":"^[a-f0-9]{64}$"},"disposition":{"enum":["acknowledged-uncertainty"]}},["id","expectedOccurrence","disposition"])),
     "updates.diagnostics": ("Collect a sanitized update support report, including source provenance, without credentials, chat content or private paths.", schema()),
     "updates.safeResume": ("Queue new work, let active tasks save and yield, then resume after the prepared app and its included components are ready.", schema({"hostInstanceId":string(200),"revision":string(40),"generation":string(32),"attemptId":string(200)}, ["hostInstanceId","revision","generation","attemptId"])),
@@ -2185,7 +2187,7 @@ class AppService:
         if action == 'runtime.control' and args.get('operation', '').startswith(('task.', 'capacity.')):
             action, args = args['operation'], {**args.get('args', {}), 'sessionId': args.get('sessionId')}
         defer_publish = action == 'smartTools.appCall' and not include_state
-        if action.startswith(("smartTools.","providers.")) or action in {'updates.featureInstall', 'updates.safeResume', 'updates.forceRestart', 'updates.reconcileManualHandoff'} or action.startswith('permissions.') and args.get('scope') == 'session':
+        if action.startswith(("smartTools.","providers.")) or action in {'updates.featureInstall', 'updates.safeResume', 'updates.forceRestart', 'updates.reconcileManualHandoff', 'updates.waitForIdle', 'updates.cancelWait'} or action.startswith('permissions.') and args.get('scope') == 'session':
             command_id = command_id or str(uuid.uuid4())
         if action not in ACTION_DEFINITIONS:
             raise AppError("Unknown action: " + action, 404)
@@ -2206,6 +2208,11 @@ class AppService:
             raise AppError(str(exc)) from None
         from .workspace_work_effects import guard as work_effect_guard
         work_effect_guard(self, action, args, origin, caller_session_id)
+        from .update_drain import wait_admission
+        from .safe_update import idle_wait
+        if idle_wait(self.state.get('updates', {})) and not action.startswith('session.handoff.') and not (
+                command_id and self.db.execute('SELECT 1 FROM commands WHERE id=?', (command_id,)).fetchone()):
+            wait_admission(self, action, args, origin, caller_session_id, command_id)
         if action.startswith('question.attachment.'):
             # Guard before receipt replay too. An old upload command cannot
             # reveal private metadata after closure or to another caller.
@@ -2627,8 +2634,10 @@ class AppService:
                 return {'accepted': True, 'result': result, 'effects': []}
         if action.startswith("kernels."):
             from .computation import dispatch
+            wait_admission(self, action, args, origin, caller_session_id, command_id)
             return await dispatch(self, action, args, origin)
         if action.startswith("operations."):
+            wait_admission(self, action, args, origin, caller_session_id, command_id)
             return await self.operations.dispatch(action, args, origin, command_id)
         if action.startswith("computer.visual."):
             return await self.computer_visual.dispatch(action, args, command_id, origin)
@@ -2976,6 +2985,7 @@ class AppService:
                 if external_target and self._session(external_target, hydrate=False).get('externalAgent'):
                     self.external_conversations.guard(self._session(external_target), action, args)
             from .update_drain import held as update_held, new_work as update_new_work
+            wait_admission(self, action, args, origin, caller_session_id, command_id)
             update_message = action == 'conversation.send' and update_held(self) and not args.get('expectedGenerationId')
             if work_paused(self.state) and not update_message and update_new_work(action, args):
                 raise AppError("An ecosystem update is activating. Please retry in a moment.", 409)
@@ -4234,6 +4244,14 @@ class AppService:
                     raise AppError(str(error), 409) from None
                 from .update_health import publish as publish_update_health
                 publish_update_health(self.update_manager)
+            elif action in {'updates.waitForIdle', 'updates.cancelWait'}:
+                if not self.update_manager:
+                    raise AppError("Update service is unavailable.")
+                from .safe_update import wait_for_idle, cancel_wait
+                if action == 'updates.waitForIdle':
+                    wait_for_idle(self.update_manager, args, origin, command_id)
+                else:
+                    cancel_wait(self.update_manager, args, origin)
             elif action == 'updates.safeResume':
                 if not self.update_manager:
                     raise AppError("Update service is unavailable.")
@@ -4486,7 +4504,7 @@ class AppService:
             if action in {"feedback.submit", "feedback.get", "feedback.comment", "feedback.reconcile", "feedback.update", "feedback.close", "feedback.reopen",
                           "feedback.attachments.review", "feedback.attachments.add", "feedback.attachments.reconcile"}:
                 receipt["requestId"] = args['requestId']
-            if action in {'updates.featureInstall', 'updates.safeResume', 'updates.forceRestart', 'updates.reconcileManualHandoff'}:
+            if action in {'updates.featureInstall', 'updates.safeResume', 'updates.forceRestart', 'updates.reconcileManualHandoff', 'updates.waitForIdle', 'updates.cancelWait'}:
                 receipt['requestId'] = command_id
             self.shell.stage_action_receipt()
             if command_id:
@@ -5761,6 +5779,7 @@ class AppService:
                     if (payload.get('runtimeOwnerId') and
                             current.get('runtimeOwnerId') == payload['runtimeOwnerId']):
                         session['executionSuspensionSupported'] = payload['executionSuspensionSupported']
+                        current['executionSuspensionSupported'] = payload['executionSuspensionSupported']
                 if 'stopBoundary' in payload:
                     from .message_delivery import execution_boundary
                     if stop_guard is None and payload['stopBoundary'] != execution_boundary(session):

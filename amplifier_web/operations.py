@@ -9,7 +9,7 @@ import json
 import time
 
 from amplifier_operations import OperationJournal
-from amplifier_operations.journal import ACTIVE
+from amplifier_operations.journal import ACTIVE, SETTLED
 
 
 def definitions():
@@ -85,8 +85,23 @@ class Operations:
         self.requests = OperationRequests(self.journal)
         self.changed = asyncio.Event()
         self.closed = False
-        self.pending = set()
+        self.pending = {}
+        # Only observations owned by this running host. Startup recovery above
+        # retains old unknown evidence without pretending it is live execution.
+        self._activity = {}
+        self._activity_unknown = set()
         self.adapters = {}
+
+    def active_session_ids(self):
+        """Current event projection; no journal/history reads on publication."""
+        return ({row['sessionId'] for row in self._activity.values() if row['state'] not in SETTLED}
+                | {row['sessionId'] for row in self.pending.values() if row['current']}
+                | self._activity_unknown)
+
+    def _wake_update(self):
+        manager = getattr(self.service, 'update_manager', None)
+        if manager is not None and self.service.state.get('updates', {}).get('pendingApp'):
+            manager.wakeup.set()
 
     def notify(self):
         previous = self.changed
@@ -123,19 +138,43 @@ class Operations:
             settings = policy(self.service)
             if settings["enabled"] and settings.get("operationOutputKeepDays") is not None:
                 retention["output_keep_days"] = settings["operationOutputKeepDays"]
-        task = asyncio.create_task(
-            asyncio.to_thread(
-                self.journal.ingest, session_id, runtime_session_id, event, **retention
-            )
-        )
-        self.pending.add(task)
+        observation = {'sessionId': session_id, 'id': event.get('operationId'), 'current': True}
+        def ingest():
+            # An ended runtime may invalidate a queued observer before its
+            # thread starts. Never write that late start after owner recovery.
+            with self.journal.lock:
+                if not observation['current']:
+                    raise ValueError('The operation runtime ended before observation')
+                return self.journal.ingest(session_id, runtime_session_id, event, **retention)
+        task = asyncio.create_task(asyncio.to_thread(ingest))
+        self.pending[task] = observation
+        if event.get('phase') != 'output':
+            self._wake_update()
 
         def settled(done):
-            self.pending.discard(done)
+            self.pending.pop(done, None)
             # A timed-out producer may have stopped awaiting this shielded write.
             # Retrieve its exception without logging command output or secrets.
-            if not done.cancelled():
-                done.exception()
+            failed = done.cancelled() or done.exception() is not None
+            if observation['current']:
+                if failed:
+                    # Missing observation is not completion. The original
+                    # runtime-end owner, not this projection, releases it.
+                    self._activity_unknown.add(session_id)
+                else:
+                    value, _ = done.result()
+                    key = (session_id, value['id'])
+                    previous = self._activity.get(key)
+                    if previous is None or previous['revision'] < value['revision']:
+                        self._activity[key] = {name: value[name] for name in ('sessionId', 'revision', 'state')}
+                    # Keep a terminal revision only while an earlier observer
+                    # can still return. A late callback cannot revive old work.
+                    if (self._activity[key]['state'] in SETTLED and not any(
+                            row['current'] and (row['sessionId'], row['id']) == key
+                            for row in self.pending.values())):
+                        self._activity.pop(key)
+            if failed or event.get('phase') != 'output':
+                self._wake_update()
             self.notify()
 
         task.add_done_callback(settled)
@@ -519,10 +558,16 @@ class Operations:
         return {**self.status(session_id, identity), "request": response}
 
     def interrupted(self, session_id):
+        for observation in self.pending.values():
+            if observation['sessionId'] == session_id:
+                observation['current'] = False
         self.journal.recover(
             session_id,
             "The owning runtime ended; outcome was not observed and work was not replayed.",
         )
+        self._activity = {key: row for key, row in self._activity.items() if key[0] != session_id}
+        self._activity_unknown.discard(session_id)
+        self._wake_update()
         self.notify()
 
     async def close(self):

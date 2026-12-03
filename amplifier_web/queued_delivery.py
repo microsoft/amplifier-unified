@@ -46,9 +46,9 @@ def steering_now(session, args):
 
 def ready(service, session, explicit_resume=False):
     from .next_message_configuration import pending_input
-    from .update_drain import held
+    from .updates import new_work_paused
     queue = session.get('queuedMessages') or {}
-    if (service.closed or not service.runtime or held(service)
+    if (service.closed or not service.runtime or new_work_paused(service.state)
             or queue.get('status') != 'ready' or not queue.get('items')
             or session.get('status') == 'stopping'
             or not explicit_resume and session.get('status') in {'stopped', 'error', 'interrupted'}
