@@ -12,11 +12,9 @@
   },
   "browser": {
     "fails": {
-      "bundle": "After any bundle switch the chat's model dialog stays on \"Loading model settings…\": the host drops the chat's model settings at unchanged revisions and the selected web client does not read them again, so the dialog has no bundle section and a failed switch's reason is not on the page (bundle-browser.mjs, the step after the switch to the broken bundle). Corrected in the web client by microsoft/amplifier-client-web#166; the scenario passes with that client and fails with the one selected here.",
-      "composer-return": "Owned by the selected web client. \"Model settings remains an actual hit target\" is false. Passed at 0.134.4; cause not examined yet.",
+      "composer-return": "Owned by the selected web client. In the 0.141.35 paired run at client 56ce9409, the phone scenario fails \"Document-end navigation leaves no draft text after the caret\" after closing Settings and pressing Control+End (composer-return-browser.mjs:319). Desktop and narrow-desktop scenarios pass, and the saved draft is intact. The scenario deliberately resized to 1280x844; saved evidence does not include caret/focus state, so the cause is unresolved.",
       "multi-quote": "The 320x768 enlarged-text case does not activate the editor height budget. Not decided whether the product or the scenario is right.",
-      "provider-native": "Stale: tests/fixtures/provider_native_ui_server.py allows only the child command [python, -I, path] and #2580 added -B; its helper provider-native-readiness.mjs also reads setup.providerCatalogs, removed in 0.136.0.",
-      "sidebar-controls": "Owned by the selected web client. Compares an exact list of actions and now finds the passive computers.list that the computer chooser of 0.137.0 sends."
+      "provider-native": "Stale: tests/fixtures/provider_native_ui_server.py allows only the child command [python, -I, path] and #2580 added -B; its helper provider-native-readiness.mjs also reads setup.providerCatalogs, removed in 0.136.0."
     },
     "unstable": {
       "cross-workspace-handoff": "In about 1 of 8 runs since 0.138.11, also on the hosted runner, the canvas.show action of phase failed-open-guard never answers (cross-workspace-handoff-browser.mjs:363). The scenario then fails by itself after 60 seconds and writes failure.json. Not seen in 30 runs at 0.138.10. Cause not found.",
