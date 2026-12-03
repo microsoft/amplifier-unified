@@ -1103,11 +1103,142 @@ MAINTENANCE_CASE = 'installed-preference-maintenance-014144'
 MAINTENANCE_SOURCE = '948574db553786ee5f9e544a221682c639d05a84'
 STOPPED43_SHA = 'e4e33c77d6283c8187344e3b81d0b13412a100a405e6cd3b0bdd1a514431d99a'
 ORIGINAL_CHATS = ('dbbe0191-456a-5fa3-90f5-513a5189d566', '5df78934-bd1c-5984-b104-a02c7f798b30')
+MAINTENANCE_CONTINUATION = MAINTENANCE_CASE + '-after-lock-refusal'
+COORDINATION_LOCKS = frozenset(('config/.shared-settings-migration.lock',
+    'config/auth/session-secret.lock', 'config/auth/control-token.lock'))
+MAINTENANCE_SEEDS = {'appearance-seed': 'appearance.preferences.update', 'held-chat': 'session.create',
+    'held-draft': 'view.update', 'held-input': 'conversation.send', 'held-naming': 'session.naming',
+    'held-stop': 'conversation.stop', 'notifications-seed': 'notifications.save',
+    'read-before-seed': 'appearance.preferences.read', 'suggestions-seed': 'settings.update'}
+MAINTENANCE_NEXT = ('read-seeded', 'preview-abandoned', 'read-abandoned', 'preview-stale',
+    'change-after-preview', 'read-intentional-change', 'stale-apply', 'read-refused', 'preview-fresh',
+    'apply-once', 'read-defaults', 'read-restarted-defaults', 'repair-info', 'read-repaired-defaults',
+    'clear-owned-draft', 'archive-owned-chat')
+MAINTENANCE_ORIGINAL_HASHES = {
+    'request': '7b98f732d8b97f0cc9fe502b2865f6be74f05e78e1346660cad2bd4a5ab43889',
+    'original': '1ae808d450f4c7d793715aef4aa128a013278b7077d12286e29fe71236ee00aa',
+    'terminal': 'f36129176c7515c62484b41a142feeedf3bb4a7bdfdc6324299fbafa71403594',
+    'observation': '61408396a0565c6838f75df463b739737c041d6009f5ee5e5c648602488915d2',
+    'appearance': 'a9cd4692549a53ffbe99c39320bee35869fbddbae4299131cb80c25ca794cc76'}
 
 
 def maintenance_id(step):
     import uuid
     return str(uuid.uuid5(uuid.NAMESPACE_URL, MAINTENANCE_CASE + ':' + step))
+
+
+def maintenance_next_id(step):
+    import uuid
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, MAINTENANCE_CONTINUATION + ':' + step))
+
+
+def coordination_lock(home, relative):
+    """These three FileLock entries coordinate access; they contain no data."""
+    from contextlib import ExitStack
+    import stat
+    if relative not in COORDINATION_LOCKS:
+        raise ValueError('Not a named canonical coordination lock')
+    path = home / relative
+    if path.resolve() != path:
+        raise ValueError('A coordination lock path became an alias')
+    before = path.lstat()
+    fields = ('st_dev', 'st_ino', 'st_mode', 'st_uid', 'st_nlink', 'st_size')
+    with ExitStack() as stack:
+        parents, directory, parent_fd = [], home, None
+        for segment in (None, *Path(relative).parts[:-1]):
+            directory = directory / segment if segment else directory
+            fd = os.open(segment or directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         **({'dir_fd': parent_fd} if parent_fd is not None else {}))
+            stack.callback(os.close, fd)
+            held = os.fstat(fd)
+            if not stat.S_ISDIR(held.st_mode) or held.st_uid != os.getuid() or held.st_mode & 0o022:
+                raise ValueError('A coordination lock parent is not private and owned')
+            parents.append((directory, held))
+            parent_fd = fd
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent_fd)
+        stack.callback(os.close, fd)
+        held, after = os.fstat(fd), path.lstat()
+        if (not stat.S_ISREG(held.st_mode) or held.st_uid != os.getuid()
+                or held.st_nlink != 1 or held.st_size != 0
+                or any(getattr(before, key) != getattr(held, key) or
+                       getattr(after, key) != getattr(held, key) for key in fields)):
+            raise ValueError('A coordination lock is not the same empty owned ordinary file')
+        for directory, pinned in parents:
+            current = directory.lstat()
+            if any(getattr(current, key) != getattr(pinned, key) for key in fields[:4]):
+                raise ValueError('A private coordination lock parent changed')
+        return {**dict(zip(('device', 'inode', 'mode', 'uid', 'links', 'size'),
+                           (getattr(held, key) for key in fields))),
+                'parents': {str(directory.relative_to(home)): [getattr(pinned, key) for key in fields[:4]]
+                            for directory, pinned in parents}}
+
+
+def maintenance_continuation_records(value, descriptor):
+    """Admit only the retained failed-before-snapshot original, never replay it."""
+    import re
+    closed(descriptor, ('schemaVersion', 'case', 'output', 'fixtureHashes', 'request',
+                       'original', 'terminal', 'observation', 'appearance'), 'maintenance continuation')
+    if (type(descriptor['schemaVersion']) is not int or descriptor['schemaVersion'] != 1
+            or descriptor['case'] != MAINTENANCE_CONTINUATION
+            or descriptor['output'] != value['home'] + '/' + MAINTENANCE_CONTINUATION):
+        raise ValueError('Not the distinct after-lock-refusal case')
+    paths = {
+        'request': Path(value['home']) / 'maintenance-014144-fixtures/maintenance-request.json',
+        'original': Path(value['output']) / 'maintenance.json',
+        'terminal': Path(__file__).with_name('maintenance-run-terminal.json').resolve(),
+        'observation': Path(__file__).with_name('maintenance-resume-readonly.json').resolve(),
+        'appearance': Path(__file__).with_name('maintenance-appearance-seed-shell-command.json').resolve()}
+    records = {}
+    for name, path in paths.items():
+        expected = MAINTENANCE_ORIGINAL_HASHES[name]
+        item = closed(descriptor[name], ('path', 'sha256'), 'original ' + name)
+        if item != {'path': str(path), 'sha256': expected}:
+            raise ValueError('The exact original observation binding changed')
+        raw = proof_api().read(path, secret=True)
+        if hashlib.sha256(raw).hexdigest() != expected:
+            raise ValueError('An original observation changed')
+        records[name] = json.loads(raw)
+    original, observed = records['original'], records['observation']
+    hashes = closed(descriptor['fixtureHashes'], FIXTURES, 'corrected fixture sources')
+    if (records['request'] != value or any(not re.fullmatch('[a-f0-9]{64}', str(v)) for v in hashes.values())
+            or any(hashes[name] != value['fixtureHashes'][name] for name in FIXTURES
+                   if name != 'consumer_systemd_install.py')
+            or original.get('requestDigest') != proof_api().digest(value)
+            or original.get('case') != MAINTENANCE_CASE or original.get('status') != 'failed-or-unknown'
+            or original.get('errorType') != 'ValueError'
+            or original.get('error') != 'An owned proof or identity file is not private and ordinary.'
+            or 'protected' in original or 'beforeHealth' in original
+            or set(original.get('actions', {})) != set(MAINTENANCE_SEEDS)
+            or any(row.get('id') != maintenance_id(step) or row.get('action') != MAINTENANCE_SEEDS[step]
+                   or row.get('status') != 'accepted' or row.get('receipt', {}).get('accepted') is not True
+                   for step, row in original['actions'].items())
+            or original['actions']['notifications-seed'].get('terminal') != {'phase': 'ready', 'error': None}
+            or set(original.get('effects', {})) != {'attach-client'}
+            or original['effects']['attach-client'].get('status') != 'completed'
+            or records['terminal'].get('exitCode') != 1 or records['terminal'].get('stdoutBytes') != 0
+            or observed.get('originalRecord') != original or observed.get('activeMaintenanceProcesses') != []
+            or observed.get('recoveryStateExists') is not False or observed.get('maintenance') is not None):
+        raise ValueError('The original is not the completed seed and terminal lock-reader failure')
+    return records
+
+
+def require_no_maintenance_observer(port):
+    """Only inspect same-account fixture processes and reserve the old listener port."""
+    for number, entry in enumerate(Path('/proc').iterdir()):
+        if number >= 4096:
+            raise ValueError('The process observation exceeded the bounded owned trial')
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            if entry.stat().st_uid != os.getuid():
+                continue
+            args = (entry / 'cmdline').read_bytes().split(b'\0')
+            if any(Path(os.fsdecode(arg)).name == 'consumer_systemd_install.py' for arg in args if arg):
+                raise ValueError('An original maintenance observer still runs')
+        except FileNotFoundError:
+            continue
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', port))
 
 
 def maintenance_request(value):
@@ -1238,30 +1369,121 @@ def repair_outcome(mode, code, frame, saved):
 
 class InstalledMaintenance(InstalledJourney):
     """One scoped Reset and intact same-version external Repair, never replay."""
-    def __init__(self, value, resource):
-        self.value = maintenance_admitted(value, resource)
-        self.root, self.output = Path(value['root']), Path(value['output'])
+    def __init__(self, value, resource, continuation=None):
+        self.continuation = maintenance_continuation_records(value, continuation) if continuation else None
+        self.value = maintenance_admitted({**value, 'fixtureHashes': continuation['fixtureHashes']}
+                                         if continuation else value, resource)
+        self.root = Path(value['root'])
+        self.output = Path(continuation['output'] if continuation else value['output'])
         self.client = maintenance_id('client')
         self.host = proof_api().Host(self.root / 'app')
         self.health(value['release'])
         self.require_idle()
+        if self.continuation:
+            self.require_continuation()
         if self.output.exists():
             raise ValueError('The original maintenance already exists; observe without replay')
+        if self.output.resolve() != self.output or self.output.parent.stat().st_uid != os.getuid():
+            raise ValueError('The distinct maintenance output is not owned')
         self.output.mkdir(mode=0o700)
         self.path = self.output / 'maintenance.json'
-        self.record = {'schemaVersion': 1, 'case': MAINTENANCE_CASE, 'requestDigest': proof_api().digest(value),
+        self.record = {'schemaVersion': 1, 'case': MAINTENANCE_CONTINUATION if continuation else MAINTENANCE_CASE,
+                       'requestDigest': proof_api().digest(value),
                        'status': 'started', 'actions': {}, 'effects': {}, 'cleanup': 'not attempted'}
+        if continuation:
+            self.record['original'] = continuation
         self.save()
 
     def action_id(self, step):
-        return maintenance_id(step)
+        return maintenance_next_id(step) if self.record.get('case') == MAINTENANCE_CONTINUATION else maintenance_id(step)
+
+    def shell_command(self, identity):
+        from contextlib import closing
+        with closing(self.host.database()) as db:
+            row = db.execute("SELECT value FROM shell_records WHERE kind='command' AND id=?", (identity,)).fetchone()
+            return (True, json.loads(row[0])) if row else (False, None)
+
+    def require_continuation(self):
+        from contextlib import closing
+        from amplifier_web import application_generations, consumer_installation, consumer_setup_operations
+        from amplifier_web.notifications import Notifications
+        original, seen, appearance = (self.continuation[key] for key in ('original', 'observation', 'appearance'))
+        attached = original['effects']['attach-client']['result']
+        health = self.health(self.value['release'])
+        if (any(health.get(key) != seen['health'].get(key) for key in ('instanceId', 'dataIdentity', 'version', 'revision'))
+                or attached.get('clientId') != self.client or attached.get('hostIdentity') != health['dataIdentity']
+                or service_state() != seen['service']
+                or consumer_installation.record(self.host.home) != seen['installed']
+                or consumer_setup_operations.read(self.root / consumer_setup_operations.RECORD) != seen['operation']
+                or self.retention() is not None
+                or application_generations.binding_bytes(self.host.home) is not None):
+            raise ValueError('The original running installation or maintenance boundary changed')
+        for step, row in original['actions'].items():
+            if step == 'appearance-seed':
+                present, cached = self.shell_command(row['id'])
+                if (not present or cached != appearance['record'] or cached['receipt'] != row['receipt']
+                        or self.host.command(row['id'])[0]):
+                    raise ValueError('The original shell-owned appearance receipt changed')
+            elif step == 'read-before-seed':
+                # This read has no durable receipt by design. Its original HTTP
+                # result and current seeded profile are independently retained.
+                if self.host.command(row['id'])[0] or self.shell_command(row['id'])[0]:
+                    raise ValueError('A nondurable original read acquired another command')
+            elif self.host.command(row['id']) != (True, row['receipt']):
+                raise ValueError('An original seed command receipt changed')
+        for step in MAINTENANCE_NEXT:
+            for identity in (maintenance_id(step), maintenance_next_id(step)):
+                if self.host.command(identity)[0] or self.shell_command(identity)[0]:
+                    raise ValueError('A later maintenance command already exists; never replay')
+        for identity, receipt in seen['newCommands'].items():
+            if list(self.host.command(identity)) != receipt:
+                raise ValueError('An existing original command changed')
+        for key in ('management', 'maintenance'):
+            if self.saved_record('global', key) != seen[key]:
+                raise ValueError('The saved maintenance controls changed')
+        current_state = self.host.http('GET', '/api/state')
+        if (current_state.get('managementResults') != seen['managementResults']
+                or {key: current_state.get('updates', {}).get(key) for key in seen['updates']} != seen['updates']):
+            raise ValueError('The authenticated maintenance controls changed')
+        if (self.saved_record('global', 'settings') != seen['currentSettings']
+                or Notifications(self.host.home).read() != seen['notificationPreferences']
+                or proof_api().tls_material(self.host.home) != seen['tls']
+                or proof_api().digest(proof_api().read(self.host.home / 'config/server.yaml')) != seen['serverSha256']
+                or proof_api().digest(proof_api().read(self.host.home / 'config/auth/session-secret')) != seen['browserIdentity']):
+            raise ValueError('A retained preference, configuration or browser identity changed')
+        for sid, expected in seen['sessions'].items():
+            current = self.host.session(sid)
+            work_preservation(current)
+            if current != expected:
+                raise ValueError('A retained chat, held input or execution changed')
+        with closing(self.host.database()) as db:
+            client = db.execute('SELECT value FROM client_views WHERE id=?', (self.client,)).fetchone()
+            profile = db.execute("SELECT value FROM shell_records WHERE kind='preferences' AND id='shared-reference-v2'").fetchone()
+        if (client is None or json.loads(client[0]) != seen['ownedClientView']
+                or profile is None or json.loads(profile[0]) != seen['ownedAppearance'][0]['value']):
+            raise ValueError('The original attached client, draft or seeded profile changed')
+        for path, expected in seen['oldLedgers'].items():
+            if proof_api().digest(proof_api().read(Path(path), secret=True)) != expected:
+                raise ValueError('An earlier original ledger changed')
+        original_output = Path(self.continuation['request']['output'])
+        if proof_api().digest(proof_api().read(original_output / 'maintenance.json', secret=True)) != MAINTENANCE_ORIGINAL_HASHES['original']:
+            raise ValueError('The original failed ledger changed before continuation')
+        if any((original_output / (step + '-result.json')).exists()
+               for step in ('repair-cancel', 'repair-stale-decision', 'repair-once')):
+            raise ValueError('An original external Repair result already exists')
+        require_no_maintenance_observer(continuation_port(self.value['provider']))
+        self.require_idle()
+        if (self.health(self.value['release']).get('instanceId') != health['instanceId']
+                or service_state() != seen['service']):
+            raise ValueError('The original running host changed during admission')
 
     def api(self, method, path, payload=None):
         return self.host.http(method, path + ('&' if '?' in path else '?') + 'clientId=' + self.client, payload)
 
     def action(self, step, action, args):
         identity = self.action_id(step)
-        if self.host.command(identity)[0] or step in self.record['actions']:
+        if (self.host.command(identity)[0] or step in self.record['actions']
+                or self.record.get('case') == MAINTENANCE_CONTINUATION and self.shell_command(identity)[0]):
             raise RuntimeError('An original maintenance action already exists; never replay')
         self.record['actions'][step] = {'id': identity, 'action': action, 'status': 'issued'}
         self.save()
@@ -1324,14 +1546,17 @@ class InstalledMaintenance(InstalledJourney):
         state = self.saved_record('global', 'settings').copy()
         for key in ('suggestedMessages', 'suggestedMessagesRevision'):
             state.pop(key, None)
-        files = {}
+        files, locks = {}, {}
         for number, path in enumerate((self.host.home / 'config').rglob('*')):
             if number >= 256:
                 raise ValueError('The disposable configuration exceeds its bounded proof')
             if path.is_symlink():
                 raise ValueError('An independent private configuration became a link')
-            if path.is_file() and path != self.host.home / 'config/notifications.json':
-                files[str(path.relative_to(self.host.home))] = proof_api().digest(proof_api().read(path))
+            relative = str(path.relative_to(self.host.home))
+            if relative in COORDINATION_LOCKS:
+                locks[relative] = coordination_lock(self.host.home, relative)
+            elif path.is_file() and path != self.host.home / 'config/notifications.json':
+                files[relative] = proof_api().digest(proof_api().read(path))
         from amplifier_web.notifications import Notifications, PRESENTATION_DEFAULTS
         notification = Notifications(self.host.home).read()
         notification = {key: item for key, item in notification.items() if key not in PRESENTATION_DEFAULTS}
@@ -1350,7 +1575,7 @@ class InstalledMaintenance(InstalledJourney):
         chats = {sid: proof_api().digest(work_preservation(self.host.session(sid)))
                  for sid in (*ORIGINAL_CHATS, maintenance_id('held-chat')) if self.host.session(sid)}
         registration, contents = deployment_service.registration(self.host.home)
-        return {'chats': chats, 'settings': proof_api().digest(state), 'config': files,
+        return {'chats': chats, 'settings': proof_api().digest(state), 'config': files, 'coordinationLocks': locks,
                 'serviceRegistration': {'path': str(registration), 'sha256': proof_api().digest(contents)},
                 'connections': proof_api().digest(proof_api().read(self.root / 'shared/settings.yaml')),
                 'notificationDelivery': proof_api().digest(notification), 'otherClients': clients, 'otherAppearance': shell,
@@ -1433,6 +1658,15 @@ class InstalledMaintenance(InstalledJourney):
     def committed_reset(self, before):
         deadline = time.monotonic() + 90
         while True:
+            # The SQLite outcome commits before the existing retention owner
+            # finishes its atomic file replacements. Its later publication is
+            # the boundary for reading that still-strict private snapshot.
+            maintenance = self.saved_record('global', 'maintenance') or {}
+            if not isinstance(maintenance.get('resetRetention'), dict):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('The original Reset retention owner has not settled')
+                time.sleep(.25)
+                continue
             state = self.retention()
             added = set((state or {}).get('operations', {})) - set((before or {}).get('operations', {}))
             if len(added) > 1:
@@ -1569,11 +1803,16 @@ class InstalledMaintenance(InstalledJourney):
 
     def run(self):
         from amplifier_web import consumer_installation, consumer_setup_operations
+        if self.continuation:
+            # A second fresh observation immediately precedes the first snapshot;
+            # no attach, seed, old action ID or service Start is repeated.
+            self.require_continuation()
         with NoInference(port=continuation_port(self.value['provider'])) as provider:
-            first_client = self.attach('attach-client')
+            first_client = (self.continuation['original']['effects']['attach-client']['result']
+                            if self.continuation else self.attach('attach-client'))
             before_health = self.health(self.value['release'])
             originals = {sid: proof_api().digest(work_preservation(self.host.session(sid))) for sid in ORIGINAL_CHATS}
-            sid = self.seed()
+            sid = maintenance_id('held-chat') if self.continuation else self.seed()
             provider.require_no_inference()
             protected = self.protected_maintenance()
             if (any(protected['chats'][key] != value for key, value in originals.items())
@@ -1686,10 +1925,12 @@ def main():
         parser = argparse.ArgumentParser(description='One genuine installed44 preference Reset and external Repair')
         parser.add_argument('--installed-maintenance', type=Path, required=True)
         parser.add_argument('--resource', type=Path, required=True)
+        parser.add_argument('--continuation', type=Path)
         args = parser.parse_args()
         value = json.loads(proof_api().read(args.installed_maintenance, secret=True))
         resource = json.loads(proof_api().read(args.resource, secret=True))
-        proof = InstalledMaintenance(value, resource)
+        continuation = json.loads(proof_api().read(args.continuation, secret=True)) if args.continuation else None
+        proof = InstalledMaintenance(value, resource, continuation)
         try:
             proof.run()
         except BaseException as error:

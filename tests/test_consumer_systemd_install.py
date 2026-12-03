@@ -754,6 +754,13 @@ async def test_installed_maintenance_seed_reset_stale_and_durable_restart_use_ac
     f.time = SimpleNamespace(monotonic=time.monotonic, sleep=lambda delay: time.sleep(min(delay, .005)))
     root = tmp_path / 'installation'
     monkeypatch.setattr(deployment_service, 'registration', lambda home: (root / 'owned.service', b'original registration'))
+    from filelock import FileLock
+    for relative in f.COORDINATION_LOCKS:
+        path = root / 'app' / relative
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with FileLock(str(path), mode=0o664):
+            pass
+        assert path.stat().st_mode & 0o777 == 0o664
     app = AppService(root / 'app', Runtime(), workspace=tmp_path)
     app.management = Management(app)
     shared = root / 'shared'; shared.mkdir(mode=0o700)
@@ -781,7 +788,15 @@ async def test_installed_maintenance_seed_reset_stale_and_durable_restart_use_ac
     try:
         sid = await asyncio.to_thread(proof.seed)
         before = await asyncio.to_thread(proof.preferences, 'before')
+        # Match the installed canonical FileLock writers, including their mode.
+        # These are coordination entries, never private configuration content.
+        for relative in f.COORDINATION_LOCKS:
+            path = app.data_dir / relative
+            with FileLock(str(path), mode=0o664):
+                pass
+            assert path.stat().st_mode & 0o777 == 0o664
         protected = await asyncio.to_thread(proof.protected_maintenance)
+        assert set(protected['coordinationLocks']) == f.COORDINATION_LOCKS
         assert protected['ownedDraft'] == 'Keep this private maintenance draft unsent.'
         assert app._session(sid)['queuedMessages']['status'] == 'held'
         assert app._session(sid)['interruptionRevision'] == 1
@@ -919,6 +934,384 @@ def test_maintenance_preexisting_command_refuses_without_send(tmp_path):
     with pytest.raises(RuntimeError, match='never replay'):
         proof.action('apply-once', 'maintenance.reset', {})
     assert not proof.path.exists()
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Real canonical Linux FileLock metadata')
+def test_named_coordination_locks_keep_identity_without_reading_content(tmp_path, monkeypatch):
+    import os
+    from filelock import FileLock
+    f = public_fixture()
+    for relative in f.COORDINATION_LOCKS:
+        path = tmp_path / relative
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with FileLock(str(path), mode=0o664):
+            pass
+        before = f.coordination_lock(tmp_path, relative)
+        assert before['mode'] & 0o777 == 0o664
+        assert (before['uid'], before['links'], before['size']) == (os.getuid(), 1, 0)
+        with FileLock(str(path), mode=0o664):
+            assert f.coordination_lock(tmp_path, relative) == before
+        with monkeypatch.context() as patch:
+            patch.setattr(os, 'read', lambda *args: pytest.fail('No coordination content read'))
+            patch.setattr(Path, 'read_bytes', lambda *args: pytest.fail('No coordination content read'))
+            assert f.coordination_lock(tmp_path, relative) == before
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Native Linux lock identity and aliases')
+@pytest.mark.parametrize('problem', ['unknown', 'content', 'symlink', 'parent-link', 'parent-writable',
+    'parent-foreign', 'parent-replaced', 'hardlink', 'foreign', 'replaced'])
+def test_coordination_metadata_refuses_impostors(tmp_path, monkeypatch, problem):
+    import os
+    from filelock import FileLock
+    f = public_fixture()
+    relative = 'config/auth/session-secret.lock'
+    path = tmp_path / relative
+    path.parent.mkdir(mode=0o700, parents=True)
+    with FileLock(str(path), mode=0o664):
+        pass
+    if problem == 'unknown':
+        path.rename(path.with_name('unrecognized.lock'))
+        relative = 'config/auth/unrecognized.lock'
+    elif problem == 'content':
+        path.write_bytes(b'not coordination data')
+    elif problem == 'symlink':
+        path.rename(path.with_name('held'))
+        path.symlink_to(path.with_name('held'))
+    elif problem == 'parent-link':
+        path.parent.rename(path.parent.with_name('held'))
+        path.parent.symlink_to(path.parent.with_name('held'), target_is_directory=True)
+    elif problem == 'parent-writable':
+        path.parent.chmod(0o775)
+    elif problem == 'parent-foreign':
+        original_fstat = os.fstat
+        def foreign_parent(fd):
+            import stat
+            info = original_fstat(fd)
+            if stat.S_ISDIR(info.st_mode):
+                return SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid+1)
+            return info
+        monkeypatch.setattr(os, 'fstat', foreign_parent)
+    elif problem == 'parent-replaced':
+        original_fstat = os.fstat
+        changed = []
+        def replace_parent(fd):
+            import stat
+            info = original_fstat(fd)
+            if stat.S_ISREG(info.st_mode) and not changed:
+                changed.append(True)
+                path.parent.rename(path.parent.with_name('old-parent'))
+                path.parent.mkdir(mode=0o700)
+                path.touch(mode=0o664)
+            return info
+        monkeypatch.setattr(os, 'fstat', replace_parent)
+    elif problem == 'hardlink':
+        os.link(path, path.with_name('second'))
+    elif problem == 'foreign':
+        monkeypatch.setattr(os, 'getuid', lambda: path.stat().st_uid + 1)
+    elif problem == 'replaced':
+        original_open = os.open
+        changed = []
+        def replace_then_open(selected, flags, *args, **kwargs):
+            if not changed:
+                changed.append(True)
+                path.rename(path.with_name('old'))
+                path.touch(mode=0o664)
+            return original_open(selected, flags, *args, **kwargs)
+        monkeypatch.setattr(os, 'open', replace_then_open)
+    with pytest.raises((ValueError, OSError)):
+        f.coordination_lock(tmp_path, relative)
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Native Linux configuration mode protection')
+@pytest.mark.parametrize('relative', ['config/unknown.lock', 'config/server.yaml'])
+def test_lock_classification_leaves_data_and_unknown_locks_private(tmp_path, relative):
+    f = public_fixture()
+    proof = f.InstalledMaintenance.__new__(f.InstalledMaintenance)
+    proof.host = SimpleNamespace(home=tmp_path)
+    proof.saved_record = lambda *args: {}
+    path = tmp_path / relative
+    path.parent.mkdir(mode=0o700)
+    path.write_bytes(b'configuration')
+    path.chmod(0o664)
+    with pytest.raises(ValueError, match='private and ordinary'):
+        proof.protected_maintenance()
+
+
+def test_continuation_shell_command_is_not_replayed(tmp_path):
+    f = public_fixture()
+    proof = f.InstalledMaintenance.__new__(f.InstalledMaintenance)
+    proof.path = tmp_path / 'maintenance.json'
+    proof.record = {'case': f.MAINTENANCE_CONTINUATION, 'actions': {}}
+    proof.host = SimpleNamespace(command=lambda identity: (False, None))
+    proof.shell_command = lambda identity: (True, {'receipt': None})
+    proof.api = lambda *a, **kw: pytest.fail('No shell-owned replay')
+    with pytest.raises(RuntimeError, match='never replay'):
+        proof.action('change-after-preview', 'appearance.preferences.update', {})
+    assert not proof.path.exists()
+    assert all(f.maintenance_next_id(step) != f.maintenance_id(step) for step in f.MAINTENANCE_NEXT)
+
+
+@pytest.fixture
+def maintenance_continuation_subject(tmp_path, monkeypatch, maintenance_request):
+    import copy
+    import sqlite3
+    from contextlib import closing
+    from amplifier_web import application_generations, consumer_installation, consumer_setup_operations
+    from amplifier_web.notifications import Notifications
+    f = public_fixture()
+    proof = f.InstalledMaintenance.__new__(f.InstalledMaintenance)
+    proof.root = tmp_path / 'installation'
+    home = proof.root / 'app'
+    (home / 'config/auth').mkdir(mode=0o700, parents=True)
+    for name in ('server.yaml', 'auth/session-secret'):
+        path = home / 'config' / name
+        path.write_bytes(b'unchanged private fixture identity'); path.chmod(0o600)
+    proof.value = maintenance_request
+    proof.client = f.maintenance_id('client')
+    proof.host = f.proof_api().Host.__new__(f.proof_api().Host)
+    proof.host.home = home
+    controls = {'settings': {'suggestedMessages': True, 'suggestedMessagesRevision': 1},
+        'updates': {'phase': 'installed'}, 'management': {'phase': 'ready', 'operation': 'notifications.save'},
+        'managementResults': {f.maintenance_id('notifications-seed'): {'phase': 'ready', 'error': None}},
+        'maintenance': None}
+    original = {'actions': {step: {'id': f.maintenance_id(step), 'action': action, 'status': 'accepted',
+                 'receipt': {'accepted': True, 'result': step}} for step, action in f.MAINTENANCE_SEEDS.items()},
+        'effects': {'attach-client': {'status': 'completed', 'result': {
+            'clientId': proof.client, 'hostIdentity': 'data-id', 'hostInstanceId': 'appservice-instance',
+            'historyScope': 'history'}}}}
+    cached = {'fingerprint': 'exact bound original fingerprint', 'includeState': False,
+              'receipt': original['actions']['appearance-seed']['receipt']}
+    with sqlite3.connect(home / 'app.sqlite3') as db:
+        db.executescript('CREATE TABLE commands(id TEXT PRIMARY KEY, receipt TEXT);'
+            'CREATE TABLE shell_records(kind TEXT, id TEXT, value TEXT);'
+            'CREATE TABLE client_views(id TEXT, value TEXT);'
+            'CREATE TABLE state_records(kind TEXT, id TEXT, value TEXT);')
+        for step, row in original['actions'].items():
+            if step not in {'appearance-seed', 'read-before-seed'}:
+                db.execute('INSERT INTO commands VALUES(?,?)', (row['id'], json.dumps(row['receipt'])))
+        db.execute('INSERT INTO shell_records VALUES(?,?,?)', ('command', f.maintenance_id('appearance-seed'), json.dumps(cached)))
+        client = {'drafts': {f.maintenance_id('held-chat'): 'Keep this private maintenance draft unsent.'}}
+        profile = {'revision': 1, 'values': {'scheme': 'dark', 'density': 'compact', 'accent': '#123456'}}
+        db.execute('INSERT INTO client_views VALUES(?,?)', (proof.client, json.dumps(client)))
+        db.execute('INSERT INTO shell_records VALUES(?,?,?)', ('preferences', 'shared-reference-v2', json.dumps(profile)))
+        for name, value in controls.items():
+            db.execute('INSERT INTO state_records VALUES(?,?,?)', ('global', name, json.dumps({'present': True, 'value': value})))
+    sessions = {sid: {'id': sid, 'status': 'stopped', 'interruptionRevision': 1}
+                for sid in (*f.ORIGINAL_CHATS, f.maintenance_id('held-chat'))}
+    proof.host.session = lambda identity: sessions[identity]
+    health = {'instanceId': 'listener-instance', 'dataIdentity': 'data-id', 'version': '0.141.44', 'revision': f.MAINTENANCE_SOURCE}
+    service = {'MainPID': '469', 'ActiveState': 'active', 'InvocationID': 'original-service-invocation'}
+    installed, operation = {'phase': 'complete', 'source': f.MAINTENANCE_SOURCE}, {'id': 'original', 'phase': 'ready'}
+    seen = {'health': copy.deepcopy(health), 'service': copy.deepcopy(service),
+        'installed': copy.deepcopy(installed), 'operation': copy.deepcopy(operation), 'newCommands': {},
+        **copy.deepcopy(controls), 'currentSettings': copy.deepcopy(controls['settings']),
+        'notificationPreferences': Notifications(home).read(), 'tls': f.proof_api().tls_material(home),
+        'serverSha256': f.proof_api().digest((home / 'config/server.yaml').read_bytes()),
+        'browserIdentity': f.proof_api().digest((home / 'config/auth/session-secret').read_bytes()),
+        'sessions': copy.deepcopy(sessions), 'ownedClientView': client,
+        'ownedAppearance': [{'value': profile}], 'oldLedgers': {}}
+    proof.continuation = {'original': original, 'observation': seen, 'appearance': {'record': copy.deepcopy(cached)},
+                          'request': {'output': str(tmp_path / 'original-output')}}
+    original_output = Path(proof.continuation['request']['output'])
+    original_output.mkdir(mode=0o700)
+    f.proof_api().write(original_output / 'maintenance.json', original)
+    f.MAINTENANCE_ORIGINAL_HASHES['original'] = f.proof_api().digest((original_output / 'maintenance.json').read_bytes())
+    proof.host.http = lambda method, path: copy.deepcopy(controls)
+    proof.record = {'case': f.MAINTENANCE_CONTINUATION, 'actions': {}, 'effects': {}}
+    proof.output = tmp_path / 'new-output'; proof.path = proof.output / 'maintenance.json'
+    proof.health = lambda selected: health
+    proof.require_idle = lambda: None
+    observer_checks = []
+    monkeypatch.setattr(f, 'require_no_maintenance_observer', lambda port: observer_checks.append(port))
+    monkeypatch.setattr(f, 'service_state', lambda: service)
+    monkeypatch.setattr(consumer_installation, 'record', lambda home: installed)
+    monkeypatch.setattr(consumer_setup_operations, 'read', lambda path: operation)
+    monkeypatch.setattr(application_generations, 'binding_bytes', lambda home: None)
+    def update(table, key, value):
+        with sqlite3.connect(home / 'app.sqlite3') as db:
+            if table == 'global':
+                db.execute('UPDATE state_records SET value=? WHERE kind=? AND id=?',
+                    (json.dumps({'present': True, 'value': value}), 'global', key))
+            elif table == 'shell':
+                db.execute('INSERT INTO shell_records VALUES(?,?,?)', ('command', key, json.dumps(value)))
+            elif table == 'commands':
+                db.execute('INSERT OR REPLACE INTO commands VALUES(?,?)', (key, json.dumps(value)))
+            else:
+                db.execute('UPDATE client_views SET value=? WHERE id=?', (json.dumps(value), proof.client))
+    return SimpleNamespace(f=f, proof=proof, seen=seen, health=health, service=service, installed=installed,
+        operation=operation, sessions=sessions, update=update, observer_checks=observer_checks)
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='The continuation guards native Linux installed owners')
+def test_maintenance_continuation_uses_both_actual_command_stores_and_nondurable_read(maintenance_continuation_subject):
+    s = maintenance_continuation_subject
+    s.proof.require_continuation()
+    assert s.proof.host.command(s.f.maintenance_id('appearance-seed')) == (False, None)
+    assert s.proof.shell_command(s.f.maintenance_id('appearance-seed'))[0]
+    assert s.proof.host.command(s.f.maintenance_id('read-before-seed')) == (False, None)
+    assert s.observer_checks == [18873]
+    assert not s.proof.output.exists()
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='The continuation guards native Linux installed owners')
+@pytest.mark.parametrize('changed', ['health', 'service', 'installation', 'operation', 'client', 'preferences',
+    'controls', 'original-receipt', 'shell-receipt', 'read-became-durable', 'future-command', 'future-shell',
+    'old-future-command', 'chat', 'recovery', 'repair-result', 'server', 'browser', 'ledger'])
+def test_maintenance_continuation_refuses_changed_original_before_effects(maintenance_continuation_subject, changed):
+    s = maintenance_continuation_subject
+    if changed == 'health': s.health['instanceId'] = 'successor'
+    elif changed == 'service': s.service['InvocationID'] = 'successor'
+    elif changed == 'installation': s.installed['source'] = 'other'
+    elif changed == 'operation': s.operation['id'] = 'other'
+    elif changed == 'client': s.update('client', None, {'drafts': {}})
+    elif changed == 'preferences': s.update('global', 'settings', {'suggestedMessages': False})
+    elif changed == 'controls': s.update('global', 'management', {'phase': 'working'})
+    elif changed == 'original-receipt': s.update('commands', s.f.maintenance_id('held-input'), None)
+    elif changed == 'shell-receipt': s.proof.continuation['appearance']['record']['fingerprint'] = 'different'
+    elif changed == 'read-became-durable': s.update('commands', s.f.maintenance_id('read-before-seed'), {})
+    elif changed == 'future-command': s.update('commands', s.f.maintenance_next_id('apply-once'), {})
+    elif changed == 'old-future-command': s.update('commands', s.f.maintenance_id('preview-stale'), {})
+    elif changed == 'future-shell': s.update('shell', s.f.maintenance_next_id('change-after-preview'), {})
+    elif changed == 'chat': s.sessions[s.f.ORIGINAL_CHATS[0]]['interruptionRevision'] = 2
+    elif changed == 'recovery': s.proof.retention = lambda: {'operations': {}}
+    elif changed == 'repair-result':
+        root = Path(s.proof.continuation['request']['output'])
+        (root / 'repair-once-result.json').write_text('{}')
+    elif changed == 'ledger':
+        (Path(s.proof.continuation['request']['output']) / 'maintenance.json').write_text('{}')
+    elif changed in ('server', 'browser'):
+        target = 'server.yaml' if changed == 'server' else 'auth/session-secret'
+        (s.proof.host.home / 'config' / target).write_bytes(b'changed')
+    with pytest.raises(ValueError):
+        s.proof.require_continuation()
+    assert not s.proof.output.exists()
+    assert not s.observer_checks
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='The continuation guards native Linux installed owners')
+def test_maintenance_continuation_reaches_snapshot_without_seed_attach_or_start(maintenance_continuation_subject, monkeypatch):
+    import copy
+    s = maintenance_continuation_subject
+    original = copy.deepcopy(s.proof.continuation['original'])
+    for name in ('attach', 'seed', 'start', 'action'):
+        monkeypatch.setattr(s.proof, name, lambda *a, **kw: pytest.fail('No earlier effect replay'))
+    class Listener:
+        def __init__(self, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def require_no_inference(self): pass
+    monkeypatch.setattr(s.f, 'NoInference', Listener)
+    class SnapshotReached(Exception): pass
+    monkeypatch.setattr(s.proof, 'protected_maintenance', lambda: (_ for _ in ()).throw(SnapshotReached()))
+    with pytest.raises(SnapshotReached):
+        s.proof.run()
+    assert s.proof.continuation['original'] == original
+    assert s.proof.record['actions'] == s.proof.record['effects'] == {}
+
+
+@pytest.fixture
+def continuation_evidence(maintenance_request, monkeypatch):
+    import copy
+    import hashlib
+    f = public_fixture()
+    value = maintenance_request
+    original = {'case': f.MAINTENANCE_CASE, 'requestDigest': f.proof_api().digest(value),
+        'status': 'failed-or-unknown', 'errorType': 'ValueError',
+        'error': 'An owned proof or identity file is not private and ordinary.',
+        'actions': {step: {'id': f.maintenance_id(step), 'action': action,
+            'status': 'accepted', 'receipt': {'accepted': True}} for step, action in f.MAINTENANCE_SEEDS.items()},
+        'effects': {'attach-client': {'status': 'completed', 'result': {'clientId': f.maintenance_id('client')}}}}
+    original['actions']['notifications-seed']['terminal'] = {'phase': 'ready', 'error': None}
+    records = {'request': copy.deepcopy(value), 'original': original,
+        'terminal': {'exitCode': 1, 'stdoutBytes': 0},
+        'observation': {'originalRecord': copy.deepcopy(original), 'activeMaintenanceProcesses': [],
+                        'recoveryStateExists': False, 'maintenance': None}, 'appearance': {'record': {}}}
+    descriptor = {'schemaVersion': 1, 'case': f.MAINTENANCE_CONTINUATION,
+        'output': value['home'] + '/' + f.MAINTENANCE_CONTINUATION, 'fixtureHashes': value['fixtureHashes'].copy()}
+    directory = Path(f.__file__).resolve().parent
+    paths = {'request': Path(value['home']) / 'maintenance-014144-fixtures/maintenance-request.json',
+        'original': Path(value['output']) / 'maintenance.json', 'terminal': directory / 'maintenance-run-terminal.json',
+        'observation': directory / 'maintenance-resume-readonly.json',
+        'appearance': directory / 'maintenance-appearance-seed-shell-command.json'}
+    raw = {}
+    def seal():
+        for name, path in paths.items():
+            raw[path] = json.dumps(records[name], sort_keys=True).encode()
+            digest = hashlib.sha256(raw[path]).hexdigest()
+            f.MAINTENANCE_ORIGINAL_HASHES[name] = digest
+            descriptor[name] = {'path': str(path), 'sha256': digest}
+    seal()
+    monkeypatch.setattr(f.proof_api(), 'read', lambda path, **kwargs: raw[path])
+    monkeypatch.setattr(Path, 'mkdir', lambda *a, **kw: pytest.fail('No evidence or output writes'))
+    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: pytest.fail('No process'))
+    return f, value, descriptor, records, raw, seal
+
+
+def test_continuation_evidence_binds_exact_original_and_only_corrected_fixture(continuation_evidence):
+    f, value, descriptor, records, _, _ = continuation_evidence
+    descriptor['fixtureHashes']['consumer_systemd_install.py'] = 'f'*64
+    assert f.maintenance_continuation_records(value, descriptor) == records
+    assert value['fixtureHashes']['consumer_systemd_install.py'] == 'e'*64
+
+
+@pytest.mark.parametrize('changed', ['path', 'digest', 'bytes', 'output', 'companion', 'request',
+    'original-unknown', 'partial-effect', 'seed-issued', 'notifications-unknown', 'later-reset', 'observer',
+    'exit-unknown', 'original-snapshot', 'original-digest'])
+def test_continuation_evidence_never_infers_failed_boundary(continuation_evidence, changed):
+    f, value, descriptor, records, raw, seal = continuation_evidence
+    if changed == 'path': descriptor['original']['path'] += '.other'
+    elif changed == 'digest': descriptor['original']['sha256'] = '0'*64
+    elif changed == 'bytes': raw[Path(descriptor['original']['path'])] += b'\n'
+    elif changed == 'output': descriptor['output'] = value['output']
+    elif changed == 'companion': descriptor['fixtureHashes']['consumer_api_model.py'] = 'f'*64
+    else:
+        if changed == 'request': records['request']['port'] += 1
+        elif changed == 'original-unknown': records['original']['errorType'] = 'TimeoutError'
+        elif changed == 'partial-effect': records['original']['effects']['attach-client']['status'] = 'issued'
+        elif changed == 'seed-issued': records['original']['actions']['appearance-seed']['status'] = 'issued'
+        elif changed == 'notifications-unknown': records['original']['actions']['notifications-seed']['terminal'] = {'phase': 'error'}
+        elif changed == 'later-reset': records['observation']['maintenance'] = {'operationId': 'some-reset'}
+        elif changed == 'observer': records['observation']['activeMaintenanceProcesses'] = [123]
+        elif changed == 'exit-unknown': records['terminal']['exitCode'] = None
+        elif changed == 'original-snapshot': records['original']['protected'] = {}
+        elif changed == 'original-digest': records['original']['requestDigest'] = '0'*64
+        seal()
+    with pytest.raises(ValueError):
+        f.maintenance_continuation_records(value, descriptor)
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Native Linux process/listener admission')
+@pytest.mark.parametrize('survivor', ['observer', 'listener'])
+def test_continuation_refuses_surviving_observer_or_listener(tmp_path, monkeypatch, survivor):
+    f = public_fixture()
+    process = tmp_path / '99999999'
+    process.mkdir()
+    (process / 'cmdline').write_bytes(b'python\0/owned/consumer_systemd_install.py\0--installed-maintenance\0original\0')
+    original_iterdir = Path.iterdir
+    monkeypatch.setattr(Path, 'iterdir', lambda path: iter([process] if survivor == 'observer' else [])
+                        if path == Path('/proc') else original_iterdir(path))
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        with pytest.raises(ValueError if survivor == 'observer' else OSError):
+            f.require_no_maintenance_observer(listener.getsockname()[1])
+
+
+def test_reset_snapshot_waits_for_original_retention_writer_completion(monkeypatch):
+    f = public_fixture()
+    proof = f.InstalledMaintenance.__new__(f.InstalledMaintenance)
+    observed = []
+    def original_owner(kind, identity):
+        observed.append((kind, identity))
+        return {'phase': 'ready', 'operationId': 'original', **(
+            {'resetRetention': {'cleanupComplete': True}} if len(observed) > 1 else {})}
+    proof.saved_record = original_owner
+    def snapshot():
+        assert len(observed) > 1, 'A durable SQLite result alone is not private-writer completion'
+        return {'operations': {'original': {'state': 'successful', 'coverage': 'preferences', 'preferenceEffect': 'committed'}}}
+    proof.retention = snapshot
+    monkeypatch.setattr(f.time, 'sleep', lambda delay: None)
+    assert proof.committed_reset(None)[0] == 'original'
+    assert observed == [('global', 'maintenance')]*2
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='The assigned installed fixture uses Linux process birth and pipe selectors')
