@@ -92,6 +92,14 @@ try{
  await page.getByRole('textbox',{name:'Message Amplifier'}).waitFor();
  await action('session.create');
  const sessionId=(await state()).selectedSessionId;
+ const planItems=[{content:'Review retained sources',status:'completed'},{content:'Inspect the Canvas result',status:'pending'}];
+ // One root todo call and its result, sent by the fixture through the
+ // product's own observation path. op: success, failure, malformed or clear.
+ const reportPlan=async(op,items=[])=>{
+  const response=await page.request.post(url+'/fixture/plan-report',{data:{sessionId,op,items}});
+  assert.equal(response.ok(),true);const body=await response.json();assert.equal(body.ok,true);
+  return body;
+ };
  await action('view.update',{patch:{canvasWidth:720,canvasOverviewWidth:720,canvasControlsPinned:false,canvasControlsExpanded:false,navExpanded:false,draft:'Retain the Canvas test draft'}});
  const panel=page.locator('#workspace-canvas'),overview=page.getByRole('region',{name:'Chat overview',exact:true});
  const overviewTab=panel.getByRole('tab',{name:'Chat overview',exact:true}),strip=panel.locator('.a-canvas-document-tabs');
@@ -272,9 +280,11 @@ try{
   await expect.poll(async()=>(await state()).sessions.find(row=>row.id===sessionId).status).toBe('idle');
   await action('view.update',{patch:{draft:'Retain the Canvas test draft'}});
   const response=await page.request.post(url+'/fixture/activity',{data:{sessionId,status:'idle',
-   plan:{items:[{content:'Review retained sources',status:'completed'},{content:'Inspect the Canvas result',status:'pending'}]},
    workers:Array.from({length:35},(_,i)=>({id:'worker-'+i,name:'Completed worker '+i,status:'completed'}))}});
   assert.equal(response.ok(),true);assert.equal((await response.json()).ok,true);
+  // The Plan section shows what the agent last reported, so the fixture sends
+  // a real root todo report instead of writing a plan into the session.
+  assert.deepEqual((await reportPlan('success',planItems)).plan,{items:planItems});
   for(const [index,title] of titles.entries()){
    await action('canvas.show',{kind:'markdown',title,content:`# Document ${index+1}\n\nRetained source ${index+1}.`});
    if(index===0)await navigation('tabs');
@@ -371,6 +381,28 @@ try{
   // The expensive lower panels were exercised; leave their compact defaults.
   for(const id of ['review','publishing']){await revealByWheel(summary(id));await summary(id).click();await expect(section(id)).not.toHaveAttribute('open','')}
   await assertBoundedOverflow();return {sectionIds,retainedAfterReload:true};
+ });
+ await check('the plan section shows the last reported checklist and only a valid report changes it',async()=>{
+  const plan=section('plan'),shown=items=>Promise.all(items.map(item=>expect(plan.getByText(item.content,{exact:true})).toBeVisible()));
+  await revealByWheel(summary('plan'));await expect(plan).toHaveAttribute('open','');
+  await shown(planItems);
+  // A failed call and a malformed result are not reports: the checklist stays.
+  const refused=[{content:'A checklist that was never reported',status:'pending'}];
+  assert.deepEqual((await reportPlan('failure',refused)).plan,{items:planItems});
+  assert.deepEqual((await reportPlan('malformed',refused)).plan,{items:planItems});
+  await expect(plan.getByText(refused[0].content,{exact:true})).toHaveCount(0);await shown(planItems);
+  // A valid empty checklist is a report: the section goes.
+  assert.deepEqual((await reportPlan('clear')).plan,{items:[]});
+  await expect(plan).toHaveCount(0);
+  // The next report brings the section back with that checklist only.
+  const next=[{content:'Inspect the Canvas result',status:'completed'}];
+  assert.deepEqual((await reportPlan('success',next)).plan,{items:next});
+  await expect(plan).toHaveCount(1);await revealByWheel(summary('plan'));
+  if(!await plan.evaluate(el=>el.open)){await summary('plan').click();await expect(plan).toHaveAttribute('open','')}
+  await shown(next);await expect(plan.getByText(planItems[0].content,{exact:true})).toHaveCount(0);
+  assert.deepEqual((await reportPlan('success',planItems)).plan,{items:planItems});
+  await shown(planItems);
+  return {reported:planItems.length,refused:['failure','malformed'],cleared:true,restored:true};
  });
  await check('fixed icon Overview, native horizontal wheel, reading retention and runtime reduced motion',async()=>{
   await page.emulateMedia({reducedMotion:'no-preference'});

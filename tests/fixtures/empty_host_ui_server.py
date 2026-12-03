@@ -526,10 +526,36 @@ async def serve(home, *, pre_import=None):
             session = service._session(data['sessionId'])
             session['status'] = data.get('status', 'working')
             session['workers'] = data.get('workers', [])
-            if 'plan' in data:
-                session.setdefault('execution', {})['plan'] = data['plan']
             service._publish()
             return web.json_response({'ok': True})
+
+        plan_reports = {}
+
+        async def plan_report(request):
+            # The Plan section shows the checklist the agent last reported. It
+            # cannot be seeded by writing session state: send one root todo
+            # call and its result through the product's own observation path.
+            from amplifier_web.execution_events import ExecutionEvents
+            from amplifier_web.runtime import normalize_event
+            data = await request.json()
+            service, sid, op = app['service'], data['sessionId'], data.get('op', 'success')
+            if op not in {'success', 'failure', 'malformed', 'clear'}:
+                raise web.HTTPBadRequest()
+            emitted, observer, count = plan_reports.setdefault(sid, None) or ([], None, 0)
+            if observer is None:
+                observer = ExecutionEvents(sid, emitted.append)
+            count += 1
+            plan_reports[sid] = (emitted, observer, count)
+            call = f'fixture-plan-{count}'
+            observer.hook(sid, 'tool:pre', {'session_id': sid, 'tool_name': 'todo', 'tool_call_id': call,
+                'tool_input': {'action': 'update', 'todos': data.get('items', [])}})
+            output = {'todos': 'invalid'} if op == 'malformed' else {'todos': []} if op == 'clear' else {'status': 'updated'}
+            observer.hook(sid, 'tool:post', {'session_id': sid, 'tool_name': 'todo', 'tool_call_id': call,
+                'result': {'success': op != 'failure', 'output': output}})
+            for event in emitted:
+                await service.on_runtime_event(*normalize_event(event, sid, 'fixture-plan-input'))
+            emitted.clear()
+            return web.json_response({'ok': True, 'plan': service._session(sid).get('_reportedPlan')})
 
         async def damage(request):
             from amplifier_web.resource_files import root
@@ -547,6 +573,7 @@ async def serve(home, *, pre_import=None):
             return web.json_response({'ok': True})
 
         app.router.add_post('/fixture/activity', activity)
+        app.router.add_post('/fixture/plan-report', plan_report)
         app.router.add_post('/fixture/damage', damage)
     if '--shared-work' in sys.argv:
         from shared_work_scenario import install

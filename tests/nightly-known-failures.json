@@ -13,7 +13,6 @@
   "browser": {
     "fails": {
       "bundle": "A failed bundle switch rolls back and records \"The candidate failed to load\" in the action status, but the page does not show that text. Failing in the nightly since 0.65.0. Not decided whether the product or the scenario is right.",
-      "canvas-chrome": "Stale since 0.121.0: /fixture/activity in tests/fixtures/empty_host_ui_server.py writes execution.plan, but the browser shows only the plan the agent reported, so the Plan section is missing.",
       "composer-return": "Owned by the selected web client. \"Model settings remains an actual hit target\" is false. Passed at 0.134.4; cause not examined yet.",
       "multi-quote": "The 320x768 enlarged-text case does not activate the editor height budget. Not decided whether the product or the scenario is right.",
       "provider-native": "Stale: tests/fixtures/provider_native_ui_server.py allows only the child command [python, -I, path] and #2580 added -B; its helper provider-native-readiness.mjs also reads setup.providerCatalogs, removed in 0.136.0.",
