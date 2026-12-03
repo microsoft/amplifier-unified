@@ -33,7 +33,7 @@ Confirm the verified repair plan when asked. This uses your saved update channel
 and keeps an already stopped installation stopped. For a custom data folder,
 put `--data-dir /path/to/your/data` before `repair`.
 
-The older `reset` command remains available for
+The older `amplifier-unified reset` command remains available for
 [Advanced recovery](DEPLOYMENT.md#advanced-repair).
 
 ## Reset everyday preferences
