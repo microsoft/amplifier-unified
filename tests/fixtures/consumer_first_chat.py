@@ -60,6 +60,19 @@ def qualified_home(home, payload, digest, task):
 MARKER='Packaged Work completed this synthetic offline turn.'
 
 
+def write_synthetic_settings(shared, port):
+    """Keep the original Work/OpenAI configuration independent of code indent."""
+    import yaml
+    settings = {'bundle': {'active': 'work'}, 'config': {'providers': [{
+        'module': 'provider-openai',
+        'source': 'git+https://github.com/microsoft/amplifier-module-provider-openai@main',
+        'config': {'api_key': 'consumer-unused-synthetic-key',
+                   'default_model': 'gpt-4.1-mini',
+                   'base_url': 'http://127.0.0.1:' + str(port) + '/v1',
+                   'use_streaming': False, 'max_retries': 0}}]}}
+    (shared / 'settings.yaml').write_text(yaml.safe_dump(settings, sort_keys=False))
+
+
 class InferenceFixture:
     """The existing loopback inference, optionally held before its one response."""
     def __init__(self, *, held=False, hold_timeout=90):
@@ -416,19 +429,7 @@ def packaged_main(args):
     inference=InferenceFixture(held=args.lifecycle_wait).start()
     requests=inference.requests
     server=inference.server
-    (shared/'settings.yaml').write_text('''bundle:
-      active: work
-    config:
-      providers:
-        - module: provider-openai
-          source: git+https://github.com/microsoft/amplifier-module-provider-openai@main
-          config:
-            api_key: consumer-unused-synthetic-key
-            default_model: gpt-4.1-mini
-            base_url: http://127.0.0.1:PORT/v1
-            use_streaming: false
-            max_retries: 0
-    '''.replace('PORT',str(server.server_port)))
+    write_synthetic_settings(shared, server.server_port)
     async def main():
         from amplifier_web.runtime import RuntimeManager
         from amplifier_web.service import AppService

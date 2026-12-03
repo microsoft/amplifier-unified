@@ -46,6 +46,19 @@ def test_default_synthetic_inference_preserves_protocol(probe):
     assert not fixture.thread.is_alive()
 
 
+def test_written_default_settings_are_the_original_work_provider_shape(probe, tmp_path):
+    import yaml
+    probe['write_synthetic_settings'](tmp_path, 18463)
+    value = yaml.safe_load((tmp_path / 'settings.yaml').read_text())
+    assert value == {'bundle': {'active': 'work'}, 'config': {'providers': [{
+        'module': 'provider-openai',
+        'source': 'git+https://github.com/microsoft/amplifier-module-provider-openai@main',
+        'config': {'api_key': 'consumer-unused-synthetic-key',
+                   'default_model': 'gpt-4.1-mini',
+                   'base_url': 'http://127.0.0.1:18463/v1',
+                   'use_streaming': False, 'max_retries': 0}}]}}
+
+
 def test_actual_provider_request_stays_held_until_release(probe):
     fixture = probe['InferenceFixture'](held=True).start()
     try:
