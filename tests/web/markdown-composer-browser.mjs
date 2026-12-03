@@ -159,6 +159,9 @@ try{
  await input.press('Control+z');await expect(input.locator('s')).toHaveCount(0);await expect(input.locator('strong')).toHaveText('Selected words');
  for(const [value,tag] of [['h1','h1'],['h2','h2'],['h3','h3'],['ordered_list','ol li'],['bullet_list','ul li'],['text','p']]){
   await bar.getByLabel('Text style').selectOption(value);await expect(input.locator(tag)).toHaveText('Selected words');
+  // The picker follows the editor a moment later. Measure the label it shows
+  // for this style, not the one it still shows for the previous style.
+  await expect(bar.getByLabel('Text style')).toHaveValue(value);
   await selectorEvidence(bar,`block ${value}`);await expect(input.locator('strong')).toHaveText('Selected words');await expect(input.locator('em')).toHaveText('Selected words');assert.equal(sends.length,0);
  }
  await bar.getByRole('button',{name:'Link',exact:true}).click();await page.getByRole('textbox',{name:'Link address'}).fill('javascript:alert(1)');await page.getByRole('button',{name:'Apply',exact:true}).click();await expect(page.getByRole('alert').filter({hasText:'Use an http'})).toBeVisible();
