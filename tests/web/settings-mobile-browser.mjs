@@ -32,6 +32,12 @@ try{
  const providers=page.locator('[data-part=provider-settings]');await providers.locator('[data-collection-id=two]>button').click();await route('providers/detail');
  const access=providers.locator('.a-provider-access'),accessSummary=access.locator('summary');
  await accessSummary.focus();await page.keyboard.press('Enter');await expect(access).toHaveAttribute('open','');await page.keyboard.press('Space');await expect(access).not.toHaveAttribute('open','');
+ // The client paints each toggle at once and the host confirms them in order.
+ // The host's state for the first toggle can reopen the section for a moment
+ // while the second still waits to be sent, and a click in that moment closes
+ // the section instead of opening it. Click after the host has confirmed both
+ // and the section is closed.
+ await settled();await expect(access).not.toHaveAttribute('open','');
  await accessSummary.click();await page.locator('#provider-key-source').selectOption('private');await page.locator('#provider-key').fill('mobile-private-never-share');await page.locator('#provider-model').fill('mobile-unsaved-model');
  await expect(footer.getByRole('button',{name:/Save/})).toBeVisible();
  await page.evaluate(()=>history.back());await route('providers');await page.evaluate(()=>history.forward());await route('providers/detail');
