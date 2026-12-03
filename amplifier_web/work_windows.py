@@ -75,6 +75,9 @@ class WorkWindows:
         # Only in-flight latest reads, not retained reporting history. A newer
         # read marks the prior token permanently, even after it settles/evicts.
         self._active_reads = {}
+        # Reads in flight per conversation, latest or older page. Interest
+        # housekeeping must not retire a fence one of them still holds.
+        self._reading = {}
         from .work_diagnostics import WorkDiagnostics
         self.diagnostics = WorkDiagnostics()
         from .resident_work_pages import ResidentWorkPages
@@ -218,8 +221,14 @@ class WorkWindows:
                 task.cancel()
         for mapping in (self.epochs, self.retry_at):
             for identity in tuple(mapping):
-                if identity not in identities and identity not in self.current and identity not in self.pending:
-                    mapping.pop(identity, None)
+                if identity in identities or identity in self.current or identity in self.pending:
+                    continue
+                # Losing interest is not a change of the conversation. A read
+                # in flight keeps its fence; invalidation, an owner or source
+                # replacement and close still refuse it.
+                if mapping is self.epochs and identity in self._reading:
+                    continue
+                mapping.pop(identity, None)
 
     def diagnostic(self, session):
         """Passive, constant-sized export: no read, hydration or worker start."""
@@ -236,15 +245,26 @@ class WorkWindows:
             return self.live_pages.read_groups(owner, before)
         canonical = owner['id']
         source, fence = source_identity(owner), self._fence(canonical)
+        prior = self._active_reads.get(canonical) if before is None else None
+        if (_initial and prior is not None and prior.get('_explicit') and not prior.get('_superseded')
+                and prior['ownerToken'] == id(owner) and prior['source'] == source
+                and prior['fence'] == fence):
+            # The interest loop's refresh yields to an explicit latest read of
+            # the same owner, source and fence: that read publishes this same
+            # window, and superseding it would report a change that did not
+            # happen. It leaves that read's diagnostic and status untouched.
+            # The loop asks again on its next tick.
+            raise _SupersededRead('An explicit read of this conversation is in progress.')
         # Older pages must not replace the current projection's diagnostic.
         attempt = self.diagnostics.begin(canonical, owner, source, fence) if before is None else {}
         if before is None:
-            prior = self._active_reads.get(canonical)
             if prior is not None:
                 prior['_superseded'] = True
+            attempt['_explicit'] = not _initial
             self._active_reads[canonical] = attempt
         if _capture is not None:
             _capture['attempt'] = attempt
+        self._reading[canonical] = self._reading.get(canonical, 0) + 1
         try:
             result = await self._read(identity, before, _initial=_initial, _attempt=attempt)
             attempt.update(status='ready', stage='complete', reason='none',
@@ -264,6 +284,10 @@ class WorkWindows:
         finally:
             if self._active_reads.get(canonical) is attempt:
                 self._active_reads.pop(canonical, None)
+            if self._reading.get(canonical, 0) > 1:
+                self._reading[canonical] -= 1
+            else:
+                self._reading.pop(canonical, None)
 
     async def _read(self, identity, before=None, *, _initial=False, _attempt):
         if self.closed or getattr(self.service, 'closed', False):
