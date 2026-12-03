@@ -430,6 +430,37 @@ def native_before_repair(root):
     account.need(result.returncode == 0, "Native process absence was not verified before repair")
 
 
+def native_result(path, required):
+    """Project a bounded result even on failure; never publish native text logs."""
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(64 * 1024 + 1)
+    except FileNotFoundError:
+        return {"resultStatus": "missing"}
+    except OSError:
+        return {"resultStatus": "unreadable"}
+    if len(raw) > 64 * 1024:
+        return {"resultStatus": "too-large"}
+    try:
+        value = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return {"resultStatus": "invalid"}
+    if not isinstance(value, dict):
+        return {"resultStatus": "invalid"}
+    report = {key: value.get(key) if type(value.get(key)) is bool else None for key in required}
+    report["resultStatus"] = "read"
+    if value.get("failureType") is not None:
+        # WorkspaceChecks writes only the exception class. Unknown classes and
+        # malformed values must not become an arbitrary diagnostic channel.
+        kind = value["failureType"]
+        report["failureType"] = kind if isinstance(kind, str) and kind in {
+            "InvalidDataException", "TimeoutException", "InvalidOperationException",
+            "IOException", "UnauthorizedAccessException", "COMException", "ArgumentException",
+            "ArgumentOutOfRangeException", "ObjectDisposedException", "WebView2RuntimeNotFoundException",
+        } else "unrecognized"
+    return report
+
+
 def native_checks(root, prepared, exchange):
     """Run the installed ARM app's own finite tests, never its normal tray entry."""
     account.need(sysconfig.get_platform() == "win-arm64", "Native checks require the installed ARM interpreter")
@@ -447,23 +478,28 @@ def native_checks(root, prepared, exchange):
     account.need(not os.path.lexists(results), "Never reuse earlier native-check output")
     report = {"ok": False, "desktop": selected_desktop, "machine": "ARM64", "commands": []}
     path = exchange / "native-checks.json"
+    receipts = {
+        "--self-test": ("result.json", "rendering", ("passed", "credentialRoundTrip")),
+        "--workspace-self-test": ("workspace.json", "workspace", ("passed", "realWebView2", "serverStopped",
+            "windowsClosed", "privateProfileRemoved", "integratedHeader", "realZoom")),
+    }
     try:
         for argument, limit in (("--webview2-status", 30), ("--self-test", 60), ("--workspace-self-test", 180)):
             report["phase"] = argument
             path.write_text(json.dumps(report), encoding="utf-8")
-            result = subprocess.run([str(executable), argument], cwd=executable.parent,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=limit)
-            report["commands"].append({"argument": argument, "exitCode": result.returncode, "exited": True})
+            try:
+                result = subprocess.run([str(executable), argument], cwd=executable.parent,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=limit)
+                report["commands"].append({"argument": argument, "exitCode": result.returncode, "exited": True})
+            finally:
+                if argument in receipts:
+                    name, key, required = receipts[argument]
+                    report[key] = native_result(results / name, required)
             account.need(result.returncode == 0, "The installed native self-test did not succeed")
-        for name, key, required in (
-                ("result.json", "rendering", ("passed", "credentialRoundTrip")),
-                ("workspace.json", "workspace", ("passed", "realWebView2", "serverStopped", "windowsClosed",
-                  "privateProfileRemoved", "integratedHeader", "realZoom"))):
-            source = results / name
-            account.need(source.is_file() and source.stat().st_size <= 64 * 1024, "Missing bounded native result")
-            value = json.loads(source.read_text(encoding="utf-8"))
-            report[key] = {key: value.get(key) for key in required}
-            account.need(all(value.get(key) is True for key in required), "Native checks or their cleanup are incomplete")
+            if argument in receipts:
+                account.need(report[key]["resultStatus"] == "read", "Missing bounded native result")
+                account.need(all(report[key].get(field) is True for field in required),
+                             "Native checks or their cleanup are incomplete")
         report["ok"] = True
     except BaseException as error:
         report.update(failure(error))

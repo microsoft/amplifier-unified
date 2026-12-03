@@ -695,6 +695,100 @@ def test_native_command_failure_preserves_one_attempt_without_raw_output(install
     assert "private process output" not in json.dumps(report)
 
 
+@pytest.mark.parametrize("phase", ["--self-test", "--workspace-self-test"])
+@pytest.mark.parametrize("outcome", ["nonzero", "timeout"])
+def test_native_failed_command_retains_its_safe_result_before_refusal(installed_native, monkeypatch, phase, outcome):
+    n = installed_native
+    facts = n.rendering if phase == "--self-test" else n.workspace
+    facts.update(passed=False, failureType="InvalidDataException", message="private native message")
+    def run(command, **kwargs):
+        result = n.run(command, **kwargs)
+        if command[1] == phase:
+            if outcome == "timeout":
+                raise case.subprocess.TimeoutExpired(command, kwargs["timeout"], output=b"private process output")
+            return SimpleNamespace(returncode=1)
+        return result
+    monkeypatch.setattr(case.subprocess, "run", run)
+    with pytest.raises((AssertionError, case.subprocess.TimeoutExpired)):
+        case.native_checks(n.root, n.prepared, n.exchange)
+    report = json.loads((n.exchange / "native-checks.json").read_text())
+    key = "rendering" if phase == "--self-test" else "workspace"
+    assert report[key]["passed"] is False and report[key]["resultStatus"] == "read"
+    assert report[key]["failureType"] == "InvalidDataException"
+    assert report["phase"] == phase and report["ok"] is False
+    assert n.calls[-1][0][1] == phase and len(n.calls) == (2 if key == "rendering" else 3)
+    assert report["nativeProcessesAbsent"] is True
+    if key == "workspace":
+        assert report["rendering"]["passed"] is True
+        assert report["workspace"]["serverStopped"] is True
+    if outcome == "nonzero":
+        assert report["commands"][-1] == {"argument": phase, "exitCode": 1, "exited": True}
+    else:
+        assert not any(row["argument"] == phase for row in report["commands"])
+    assert all(secret not in json.dumps(report) for secret in (
+        "private native message", "private process output", "must not be published", "private-extra"))
+
+
+@pytest.mark.parametrize("content,status", [
+    (None, "missing"), (b"private invalid JSON", "invalid"), (b"[]", "invalid"),
+    (b"\xff", "invalid"), (b"x" * (64 * 1024 + 1), "too-large"),
+])
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_native_missing_or_invalid_failed_result_is_finite_and_never_passes(
+        installed_native, monkeypatch, content, status, exit_code):
+    n = installed_native
+    def run(command, **kwargs):
+        result = n.run(command, **kwargs)
+        if command[1] == "--workspace-self-test":
+            source = n.results / "workspace.json"
+            source.unlink()
+            if content is not None:
+                source.write_bytes(content)
+            return SimpleNamespace(returncode=exit_code)
+        return result
+    monkeypatch.setattr(case.subprocess, "run", run)
+    message = "did not succeed" if exit_code else "Missing bounded native result"
+    with pytest.raises(AssertionError, match=message):
+        case.native_checks(n.root, n.prepared, n.exchange)
+    report = json.loads((n.exchange / "native-checks.json").read_text())
+    assert report["workspace"] == {"resultStatus": status}
+    assert report["commands"][-1]["exitCode"] == exit_code
+    assert report["rendering"]["passed"] is True
+    assert report["nativeProcessesAbsent"] is True and report["ok"] is False
+    assert "private invalid JSON" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("kind", ["private class text", {"private": "class"}, ["private class"]])
+def test_native_projection_cannot_publish_nonboolean_fields_or_unknown_failure_text(installed_native, kind):
+    n = installed_native
+    n.workspace.update(passed="private result text", failureType=kind, message="private native message")
+    with pytest.raises(AssertionError, match="incomplete"):
+        case.native_checks(n.root, n.prepared, n.exchange)
+    report = json.loads((n.exchange / "native-checks.json").read_text())
+    assert report["workspace"]["passed"] is None
+    assert report["workspace"]["failureType"] == "unrecognized"
+    assert all(secret not in json.dumps(report) for secret in (
+        "private result text", "private native message", "private class"))
+
+
+def test_unreadable_native_result_preserves_nonzero_command_failure(installed_native, monkeypatch):
+    n = installed_native
+    def run(command, **kwargs):
+        result = n.run(command, **kwargs)
+        if command[1] == "--workspace-self-test":
+            source = n.results / "workspace.json"
+            source.unlink()
+            source.mkdir()
+            return SimpleNamespace(returncode=1)
+        return result
+    monkeypatch.setattr(case.subprocess, "run", run)
+    with pytest.raises(AssertionError, match="did not succeed"):
+        case.native_checks(n.root, n.prepared, n.exchange)
+    report = json.loads((n.exchange / "native-checks.json").read_text())
+    assert report["workspace"] == {"resultStatus": "unreadable"}
+    assert report["commands"][-1]["exitCode"] == 1 and report["ok"] is False
+
+
 def test_process_left_after_native_checks_cannot_count_as_a_pass(installed_native, monkeypatch):
     n = installed_native
     def run(command, **kwargs):
