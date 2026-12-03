@@ -222,3 +222,45 @@ def test_real_loopback_http_ignores_proxy_and_never_follows_redirect(tmp_path, m
         assert seen == [("/api/health", "Bearer synthetic-owned-token")]
     finally:
         server.shutdown(); server.server_close(); task.join(5)
+
+
+@pytest.mark.parametrize('status,expected,ok', [(409, 409, True), (200, 409, False),
+                                               (409, 200, False), (302, 409, False), (500, 409, False)])
+def test_explicit_admission_status_is_exact_and_never_redirects(tmp_path, status, expected, ok):
+    import consumer_api_model as api
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    seen = []
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append(self.path)
+            self.send_response(status)
+            self.send_header('Location', 'http://192.0.2.1/never-follow')
+            self.end_headers()
+            self.wfile.write(b'{"code":"update_waiting_for_idle"}')
+        def log_message(self, *args): pass
+    server = HTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+    token = tmp_path / 'config/auth/control-token'; token.parent.mkdir(parents=True)
+    token.write_text('owned-status-test-token'); token.chmod(0o600)
+    host = api.Host.__new__(api.Host)
+    host.home = tmp_path; host.port = server.server_port
+    host.plain_loopback = True; host.connection_host = '127.0.0.1'
+    try:
+        if ok:
+            assert host.http('POST', '/api/actions', {}, expected_status=expected) == {'code': 'update_waiting_for_idle'}
+        else:
+            with pytest.raises(RuntimeError, match='successful response'):
+                host.http('POST', '/api/actions', {}, expected_status=expected)
+        assert seen == ['/api/actions']
+    finally:
+        server.shutdown(); server.server_close(); thread.join(5)
+
+
+@pytest.mark.parametrize('status', [True, None, '409', 201, 302, 401, 500, [200, 409]])
+def test_expected_status_must_be_exact_before_network_or_credential(monkeypatch, status):
+    import consumer_api_model as api
+    monkeypatch.setattr(api.http.client, 'HTTPSConnection', lambda *a, **kw: pytest.fail('No network'))
+    monkeypatch.setattr(api, 'read', lambda *a, **kw: pytest.fail('No credential read'))
+    with pytest.raises(ValueError, match='exact'):
+        api.Host.__new__(api.Host).http('POST', '/api/actions', {}, expected_status=status)
