@@ -127,6 +127,147 @@ def started_identity(home, expected):
     return expected
 
 
+def _computer_token(home):
+    """Read the existing local credential without creating or repairing it."""
+    import os
+    import re
+    import stat
+    from .consumer_installation import _root
+    path = _root(Path(home) / "config/auth/control-token")
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        directory = os.fstat(parent)
+        if directory.st_uid != os.getuid() or stat.S_IMODE(directory.st_mode) != 0o700:
+            raise ValueError("The local credential is unavailable.")
+        descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+        with os.fdopen(descriptor, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                    or before.st_nlink != 1 or stat.S_IMODE(before.st_mode) != 0o600
+                    or before.st_size > 65):
+                raise ValueError("The local credential is unavailable.")
+            raw = stream.read(66)
+            named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            after = os.fstat(stream.fileno())
+            named_parent = path.parent.lstat()
+            _root(path)
+            fields = ("st_dev", "st_ino", "st_uid", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+            if (any(getattr(info, key) != getattr(before, key) for info in (after, named) for key in fields)
+                    or not stat.S_ISDIR(named_parent.st_mode)
+                    or (named_parent.st_dev, named_parent.st_ino, named_parent.st_uid, named_parent.st_mode)
+                    != (directory.st_dev, directory.st_ino, directory.st_uid, directory.st_mode)
+                    or not re.fullmatch(rb"[A-Za-z0-9_-]{64}\n?", raw)):
+                raise ValueError("The local credential changed or is unavailable.")
+            return raw.removesuffix(b"\n").decode("ascii")
+    finally:
+        os.close(parent)
+
+
+async def local_computer(home, *, expected, origin, request_id, mode, revalidate):
+    """One closed native Connect/observe handoff to this installed Mac host.
+
+    Only the host command ledger authorizes the result. A lost POST is unknown,
+    never a reason to resend it, start a service, or enroll a computer here.
+    """
+    import ipaddress
+    from urllib.parse import urlsplit
+    import aiohttp
+    import yaml
+    from .consumer_bundles import _object
+    from .deployment import load_server_config, validate_origin
+    from .update_readiness import probe_targets
+    unavailable = {"status": "unavailable", "ready": False,
+                   "message": "Open Amplifier on this Mac and check its local computer setup."}
+    unknown = {"status": "unknown", "ready": False,
+               "message": "The original local computer request has no confirmed result. Open Amplifier on this Mac to check computer readiness."}
+    sent = False
+
+    async def response_value(response):
+        if response.status != 200:
+            raise ValueError("The local host did not confirm the request.")
+        try:
+            await response.content.readexactly(131073)
+        except asyncio.IncompleteReadError as error:
+            return json.loads(error.partial, object_pairs_hook=_object)
+        raise ValueError("The local host response is too large.")
+
+    try:
+        if sys.platform != "darwin" or mode not in {"connect", "observe"}:
+            return unavailable
+        # The native caller's timeout exceeds this bound. It already saved the
+        # submitted request and observes it if this process is interrupted.
+        async with asyncio.timeout(38 if mode == "connect" else 25):
+            if await asyncio.to_thread(service_state, home) != "running":
+                return unavailable
+            config = load_server_config(home, create=False)
+            if (validate_origin(origin) != origin or not origin.startswith("https://")
+                    or origin not in config["public_origins"]):
+                return unavailable
+            manager = SimpleNamespace(home=home, service=SimpleNamespace(server_config=config, port=config["port"]))
+            urls, pin = await asyncio.to_thread(probe_targets, manager)
+            if not isinstance(pin, aiohttp.Fingerprint):
+                return unavailable
+            local_urls = []
+            for url in urls:
+                parsed = urlsplit(url)
+                if (parsed.scheme == "https" and not parsed.username and not parsed.password
+                        and parsed.port == config["port"] and parsed.path == "/api/health"
+                        and not parsed.query and not parsed.fragment
+                        and ipaddress.ip_address(parsed.hostname).is_loopback):
+                    local_urls.append(url)
+            if not local_urls:
+                return unavailable
+            url = local_urls[0]
+            headers = {"Host": urlsplit(origin).netloc, "Origin": origin,
+                       "X-Amplifier-State-Transport": "delta-v1"}
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2), trust_env=False,
+                                             connector=aiohttp.TCPConnector(limit=1)) as client:
+                # Prove the exact TLS peer before even reading the credential.
+                # Public health alone never supplies installation authority.
+                async with client.get(url, ssl=pin, headers=headers, allow_redirects=False) as response:
+                    await response_value(response)
+                revalidate()
+                token = _computer_token(home)
+                headers = {**headers, "Authorization": "Bearer " + token}
+                async with client.get(url, ssl=pin, headers=headers, allow_redirects=False) as response:
+                    value = await response_value(response)
+                if not matches_health(value, home, expected):
+                    return unavailable
+                revalidate()
+                if (load_server_config(home, create=False) != config
+                        or await asyncio.to_thread(service_state, home) != "running"):
+                    return unavailable
+                revalidate()
+                payload = ({"action": "computers.connect", "args": {}, "id": request_id} if mode == "connect"
+                           else {"action": "computers.status", "args": {"requestId": request_id}})
+                sent = True
+                async with client.post(url.removesuffix("/health") + "/actions", json=payload, ssl=pin,
+                        headers=headers, allow_redirects=False,
+                        timeout=aiohttp.ClientTimeout(total=30 if mode == "connect" else 10, connect=2)) as response:
+                    value = await response_value(response)
+                revalidate()
+                if not isinstance(value, dict) or value.get("accepted") is not True:
+                    return unknown
+                result = value.get("result")
+                if not isinstance(result, dict):
+                    return unknown
+                original = result if mode == "connect" else result.get("connectionRequest")
+                observation = result if mode == "connect" else result.get("connectionObservation")
+                request = original.get("request") if isinstance(original, dict) else None
+                if (not isinstance(request, dict) or request.get("id") != request_id
+                        or request.get("state") not in {"running", "completed", "unknown"}
+                        or not isinstance(observation, dict) or type(observation.get("ready")) is not bool):
+                    return unknown
+                state, ready = request["state"], observation["ready"]
+                message = ("This Mac is connected." if state == "completed" and ready else
+                           "Check this Mac's computer setup in Amplifier." if state == "completed" else
+                           "Local computer setup is still running." if state == "running" else unknown["message"])
+                return {"status": state, "ready": ready, "message": message}
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, TimeoutError,
+            aiohttp.ClientError, subprocess.SubprocessError, yaml.YAMLError):
+        return unknown if sent else unavailable
+
+
 async def status(home, wait=0, *, expected=None):
     # A fresh service has not necessarily created its control token or TLS
     # material yet. Apply the readiness budget to initialization as well.
