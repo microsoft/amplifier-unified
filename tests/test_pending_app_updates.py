@@ -57,11 +57,16 @@ async def waiting(tmp_path, monkeypatch):
                        'url': app_updates.SOURCE, 'revision': revision_of(python)}], artifact)
     async def target():
         return '/synthetic/uv', '/synthetic/launcher', tmp_path/'bootstrap/bin/python', {'installation': str(tmp_path/'bootstrap')}
+    bootstrap_metadata = tmp_path/'bootstrap/lib/python3.13/site-packages/amplifier_unified-0.1.0.dist-info/METADATA'
+    bootstrap_metadata.parent.mkdir(parents=True)
+    bootstrap_metadata.write_text('Name: amplifier-unified\nVersion: 0.1.0\n')
+    original_promote = application_generations.promote
     def promote(home, validated, bootstrap):
         assert work_paused(service.state)
         fixture.promotions.append(validated['revision'])
-        folder = application_generations.directory(home, validated['revision'], validated['generation'])
-        return {'folder': folder, 'prefix': folder/'tools/amplifier-unified'}
+        # Publication is real: activation rechecks the exact pointer after its
+        # off-loop executable read, while this fixture still counts selections.
+        return original_promote(home, validated, bootstrap)
     async def restart(owner):
         fixture.restarts.append(copy.deepcopy(state['pendingRestart']))
     async def no_inventory(**kwargs):

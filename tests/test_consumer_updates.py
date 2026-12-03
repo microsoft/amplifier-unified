@@ -254,6 +254,69 @@ async def test_legacy_promotion_consumer_update_and_exact_pointer_rollback(tmp_p
     assert (candidate["folder"] / "payload/bundle.json").is_file()
 
 
+@pytest.mark.parametrize("outcome", ["ready", "graph-mismatch", "changed-file", "extra-file"])
+async def test_delegate_verifies_before_and_after_graph_without_a_third_inventory(
+        tmp_path, monkeypatch, outcome):
+    home, candidate, rows, _ = await stage(tmp_path)
+    bootstrap = tmp_path / "bootstrap"
+    metadata = bootstrap / "lib/python3.13/site-packages/amplifier_unified-0.1.0.dist-info/METADATA"
+    metadata.parent.mkdir(parents=True)
+    metadata.write_text("Name: amplifier-unified\nVersion: 0.1.0\n")
+    target = generations.promote(home, candidate, bootstrap)
+    monkeypatch.setattr(generations.sys, "prefix", str(bootstrap))
+    monkeypatch.setattr(generations, "__file__", str(bootstrap / "lib/application_generations.py"))
+    monkeypatch.setattr(updates.os, "environ", dict(updates.os.environ))
+    updates.os.environ.update(AMPLIFIER_WEB_HOME=str(tmp_path / "other-home"),
+        AMPLIFIER_CONSUMER_BUNDLE="inherited-other-payload", AMPLIFIER_APP_GENERATION_EXEC="previous")
+    original = updates.load_runtime
+    events, handovers = [], []
+
+    def inventory(*args, **kwargs):
+        events.append("inventory")
+        return original(*args, **kwargs)
+
+    def graph(command, **options):
+        events.append("graph")
+        assert command == [str(candidate["folder"] / "payload/python/bin/python3.13"),
+                           "-B", "-I", "-c", updates.components.GRAPH_PROBE]
+        assert options["env"]["AMPLIFIER_CONSUMER_BUNDLE"] == str(candidate["folder"] / "payload")
+        assert options["env"]["AMPLIFIER_CONSUMER_BUNDLE_SHA256"] == candidate["consumerBundle"]["manifestSha256"]
+        assert options["env"]["AMPLIFIER_RUNTIME_IMMUTABLE"] == "1"
+        if outcome == "graph-mismatch":
+            rows[0]["version"] = "98.0.0"
+        elif outcome == "changed-file":
+            member = candidate["folder"] / "payload/python/lib/python3.13/site-packages/fixture.txt"
+            # Same length: the post-probe check must verify bytes, not only size.
+            member.write_bytes(b"x" * member.stat().st_size)
+        elif outcome == "extra-file":
+            (candidate["folder"] / "payload/unexpected.pyc").write_bytes(b"unqualified")
+        return SimpleNamespace(returncode=0, stdout=json.dumps(rows))
+
+    monkeypatch.setattr(updates, "load_runtime", inventory)
+    monkeypatch.setattr(updates.subprocess, "run", graph)
+    monkeypatch.setattr(generations, "hand_over", lambda python, args:
+        handovers.append((python, args, dict(updates.os.environ))))
+    arguments = ["--data-dir", str(home), "open", "--native-json", "--next", "/?chat=kept#message-7"]
+    if outcome == "ready":
+        generations.delegate(arguments)
+        python, actual_args, environment = handovers[0]
+        assert python == candidate["folder"] / "payload/python/bin/python3.13"
+        assert actual_args == ["-B", "-I", "-m", "amplifier_web", *arguments]
+        assert environment["AMPLIFIER_WEB_HOME"] == str(home)
+        assert environment["AMPLIFIER_APP_GENERATION_EXEC"] == target["generation"]
+        assert environment["AMPLIFIER_CONSUMER_BUNDLE"] == str(candidate["folder"] / "payload")
+        assert environment["AMPLIFIER_CONSUMER_BUNDLE_SHA256"] == candidate["consumerBundle"]["manifestSha256"]
+        assert environment["AMPLIFIER_RUNTIME_IMMUTABLE"] == "1"
+        assert environment["PYTHONDONTWRITEBYTECODE"] == "1"
+    else:
+        with pytest.raises(ValueError):
+            generations.delegate(arguments)
+        assert handovers == []
+        assert updates.os.environ["AMPLIFIER_APP_GENERATION_EXEC"] == "previous"
+    assert events == (["inventory", "graph"] if outcome == "graph-mismatch" else
+                      ["inventory", "graph", "inventory"])
+
+
 async def test_receipt_and_payload_changes_refuse_launch(tmp_path):
     home, candidate, rows, _ = await stage(tmp_path)
     bootstrap = tmp_path / "bootstrap"
