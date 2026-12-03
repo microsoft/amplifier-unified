@@ -243,15 +243,17 @@ try{
       hit:el.contains(hit),nativeHit:hit===el,clipped:el.scrollWidth>el.clientWidth+1||el.scrollHeight>el.clientHeight+1,
       gridRow:style.gridRow,gridColumn:style.gridColumn,display:style.display};
     };
-    const controls=Object.fromEntries([
+    const nodes=[
      ['version','[aria-label="Choose artifact version"]'],['download','.a-saved-file-download>button'],
      ['details','.a-canvas-details']
-    ].map(([name,selector])=>[name,inspect(bar.querySelector(selector))]));
+    ].map(([name,selector])=>[name,bar.querySelector(selector)]);
+    const controls=Object.fromEntries(nodes.map(([name,node])=>[name,inspect(node)]));
+    const domOrder=[...nodes].sort(([,a],[,b])=>a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING?-1:1).map(([name])=>name);
     const freshness=panel.querySelector('.a-canvas-freshness');
     const r=rect(bar),style=getComputedStyle(bar),freshStyle=getComputedStyle(freshness);
     return {toolbar:r,contentLeft:r.left+parseFloat(style.borderLeftWidth)+parseFloat(style.paddingLeft),
      contentRight:r.right-parseFloat(style.borderRightWidth)-parseFloat(style.paddingRight),
-     viewport:{width:innerWidth,height:innerHeight},overflow:bar.scrollWidth>bar.clientWidth+1,controls,
+     viewport:{width:innerWidth,height:innerHeight},overflow:bar.scrollWidth>bar.clientWidth+1,controls,domOrder,
      freshness:{...inspect(freshness),paddingLeft:parseFloat(freshStyle.paddingLeft),paddingRight:parseFloat(freshStyle.paddingRight)},
      decorationPointerEvents:[...bar.querySelectorAll('.a-saved-file-download>button *')].map(el=>getComputedStyle(el).pointerEvents)};
    });
@@ -267,7 +269,14 @@ try{
    assert.equal(layout.controls.download.nativeHit,true);
    assert.ok(layout.decorationPointerEvents.length>0&&layout.decorationPointerEvents.every(value=>value==='none'));
    const {version,download,details}=layout.controls;
-   assert.ok(version.right<=download.left&&download.right<=details.left);
+   // The toolbar may wrap at a narrow width. Its controls keep their order for
+   // reading: each follows the one before it on its row or starts a later row,
+   // and no two overlap.
+   assert.deepEqual(layout.domOrder,['version','download','details']);
+   for(const [before,after] of [[version,download],[download,details]])
+    assert.ok(after.top>=before.bottom-1||Math.abs(after.top-before.top)<=1&&after.left>=before.right-1,'Toolbar controls keep their reading order');
+   for(const [a,b] of [[version,download],[version,details],[download,details]])
+    assert.ok(a.right<=b.left+1||b.right<=a.left+1||a.bottom<=b.top+1||b.bottom<=a.top+1,'Toolbar controls do not overlap');
    const fresh=layout.freshness;
    assert.ok(fresh.visible&&!fresh.inert&&!fresh.clipped&&fresh.top>=Math.max(version.bottom,download.bottom,details.bottom));
    assert.ok(fresh.left>=0&&fresh.right<=layout.viewport.width&&fresh.bottom<=layout.viewport.height,'Retained-preview consequences remain visible outside Details');
