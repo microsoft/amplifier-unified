@@ -351,9 +351,8 @@ class Schedules:
                 for run in recovered:
                     self.decide_notification(self.app._session(run['sessionId']), run)
                 self.changed()
-        from .updates import work_paused
-        from .update_drain import held
-        if work_paused(self.app.state) or held(self.app): return
+        from .updates import new_work_paused
+        if new_work_paused(self.app.state): return
         due = [row for row in self.store.list() if row['status'] == 'active'
                and row.get('nextDue') is not None and row['nextDue'] <= now]
         if not due: return
@@ -373,7 +372,7 @@ class Schedules:
                 return
 
     async def _run_due(self, due):
-        from .update_drain import held
+        from .updates import new_work_paused
         for schedule in due:
             if not self.store.owns(self.clock()): return
             sid = schedule['sessionId']
@@ -394,7 +393,7 @@ class Schedules:
                     self.changed()
                 continue
             async with self.app.lock:
-                if held(self.app):
+                if new_work_paused(self.app.state):
                     continue  # The occurrence has not been claimed or submitted.
                 # Refresh authoritative schedule after asynchronous runtime reads.
                 current = self.store.get(sid, schedule['id'])

@@ -4,6 +4,71 @@ from .errors import AppError
 from .update_restart import target
 
 
+def idle_wait(state):
+    """An explicit wait closes new work; ordinary staging never does."""
+    drain = state.get('drain') or {}
+    return bool(drain.get('phase') == 'waiting' and drain.get('waitForIdle'))
+
+
+def _request_target(manager, args, origin):
+    if origin not in {'ui', 'user'}:
+        raise AppError('Choose this update from Updates.', 403)
+    if getattr(manager, '_manual_handoff_commit_unknown', False) or manager.lock.locked():
+        raise AppError('An update operation is already settling. Try again shortly.', 409)
+    if not args or args != target(manager):
+        raise AppError('The prepared update changed. Open Updates to see its current state.', 409)
+    if manager.service.state['updates']['pendingApp'].get('featureSelection'):
+        raise AppError('This action requires a prepared application update.', 409)
+
+
+def wait_for_idle(manager, args, origin, request_id):
+    """Persist only this target's admission fence with its command receipt."""
+    _request_target(manager, args, origin)
+    state = manager.service.state['updates']
+    prior = state.get('drain') or {}
+    if prior.get('phase') not in {None, 'released'}:
+        raise AppError('Another update decision is already in progress.', 409)
+    state['pendingApp'].pop('cancelledWait', None)
+    state['drain'] = {'phase': 'waiting', 'workers': {}, 'messages': [],
+        'target': {key: args[key] for key in ('revision', 'generation', 'attemptId')},
+        'attemptId': args['attemptId'], 'hostInstanceId': args['hostInstanceId'],
+        'waitForIdle': {'requestId': request_id}}
+    from .update_restart import publish_targets
+    publish_targets(manager)
+    manager.wakeup.set()
+
+
+def cancel_target(manager):
+    state = manager.service.state['updates']
+    drain = state.get('drain') or {}
+    prepared = target(manager)
+    if (not idle_wait(state) or not prepared or manager.lock.locked()
+            or getattr(manager, '_manual_handoff_commit_unknown', False)
+            or drain.get('safeUpdate') or drain.get('workers') or drain.get('messages')
+            or any(state.get(key) for key in ('pendingReplacement', 'pendingRestart'))
+            or any(prepared.get(key) != value for key, value in drain['target'].items())):
+        return None
+    return {**prepared, 'requestId': drain['waitForIdle']['requestId']}
+
+
+def cancel_wait(manager, args, origin):
+    if origin not in {'ui', 'user'}:
+        raise AppError('Cancel this update wait from Updates.', 403)
+    if not args or args != cancel_target(manager):
+        raise AppError('This update wait changed or installation has begun. Check its current status.', 409)
+    state = manager.service.state['updates']
+    drain = state['drain']
+    # No input was queued by this wait, and no execution was paused. Restore
+    # ordinary work admission, without releasing any person's held input or
+    # invoking resume/finish. Retain a decision about this exact candidate so
+    # the next automatic tick cannot immediately undo Cancel.
+    state['pendingApp']['cancelledWait'] = {
+        **drain['target'], 'requestId': drain['waitForIdle']['requestId']}
+    drain.update(phase='released', result='cancelled')
+    from .update_restart import publish_targets
+    publish_targets(manager)
+
+
 def start(manager, args, origin):
     """Called under the action lock, in the same commit as the command receipt."""
     if origin not in {'ui', 'user'}:
@@ -28,6 +93,7 @@ def start(manager, args, origin):
         raise AppError('Another update is still settling.', 409)
     if drain.get('safeUpdate'):
         return
+    pending.pop('cancelledWait', None)
     drain['safeUpdate'] = True
     state['drain'] = drain
     # The explicit whole-update gesture also covers the included-component tier.
@@ -67,7 +133,7 @@ def retry_proof(manager):
 
 def waiting(state):
     drain = state.get('drain') or {}
-    return bool(drain.get('safeUpdate') and drain.get('phase') == 'waiting')
+    return bool((drain.get('safeUpdate') or drain.get('waitForIdle')) and drain.get('phase') == 'waiting')
 
 
 async def enroll(manager):
@@ -75,7 +141,7 @@ async def enroll(manager):
     from .update_drain import request_pause
     service = manager.service
     state = service.state['updates']
-    if not waiting(state):
+    if not waiting(state) or not (state.get('drain') or {}).get('safeUpdate'):
         return
     drain = state['drain']
     staged = target(manager)

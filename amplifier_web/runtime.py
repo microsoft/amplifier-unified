@@ -1727,10 +1727,18 @@ class RuntimeManager:
         if status == 'paused' and pause_proof is None:
             status = 'interrupted'
         shutdown = row.get('stop_reason') == 'shutdown'
+        windows_owner = row.get('windows_owner')
+        operations_released = (
+            isinstance(windows_owner, _WindowsWorkerOwner)
+            and row['process'] is windows_owner.process
+            and windows_owner.process.returncode is not None
+            and windows_owner.result is not None and windows_owner.result.active_processes == 0
+            and windows_owner.job.tree_empty and windows_owner.job.io_finalized)
         await row["emit"]("runtime.ended", {"sessionId": sid, "status": 'interrupted' if shutdown and status != 'paused' else status,
             **({'epoch': saved['epoch'], 'generation_id': (saved['envelope']['generation'] or {}).get('id'),
                 'interruptionRevision': saved['interruptionRevision']} if status == 'paused' else {}),
             **({'runtimeOwnerId': row['runtimeOwnerId']} if row.get('runtimeOwnerId') else {}),
+            **({'ownedOperationsReleased': True} if operations_released else {}),
             **({'reason': row['stop_reason']} if row.get('stop_reason') else {}),
             "backgroundCallIds": sorted(row.get("backgroundCalls", ()))})
         # The reader can be cancelled while delivery waits for the service

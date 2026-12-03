@@ -10,6 +10,53 @@ existing evidence boundaries; in particular, shared dependency batches and host
 restart coordination do not yet establish all of the failure-isolation and
 minimal-interruption promises here.
 
+### One consumer maintenance experience
+
+**December 3 direction — accepted; delivery remains incremental.** A ready
+update has one in-app action. **Settings → Updates & repair** is the maintenance
+location for the named installation. Native menus, tray/menu-bar entry, the web
+client and shell commands observe the same selected operation; they do not
+create competing update policies or file owners. Local presentation and a
+remote host remain distinct named targets, not a claim that one click updates
+every linked computer.
+
+Under the saved automatic policy, apply an invisible change with no affected
+work or presentation without asking. An explicit update proceeds directly when
+affected work is absent or can continue unchanged. Prepare the exact compatible
+pieces first; restart only what must change. Native-only replacement must not
+use ordinary Quit-and-stop or stop unchanged host work. Preserve existing
+windows, destinations, drafts and reading position; an app running only in the
+tray/menu bar stays in the background. A real decision may badge the existing
+entry, but routine background completion needs no notification.
+
+When work cannot continue unchanged, offer **Cancel**, **Update when idle**,
+and **Suspend and update** only when every affected owner supports durable
+continuation. Waiting is an explicit, durable update intent: hold new affected
+top-level work while allowing existing work, its answers and descendants to
+finish. Closing the view does not cancel the wait. Cancelling that exact wait
+releases only its own hold and defers that same prepared selection until a new
+explicit update intent or a changed selection. It does not change automatic
+preferences, cancel a conversation, unhold its queue, or erase uncertain effects.
+
+Suspension uses the execution owner's actual safe boundary and continuation.
+After verified successor health, resume only work suspended for this update.
+Unsupported or unknown owners wait; forced termination is not suspension.
+Chat Cancel, deliberate Stop and unresolved input keep their existing meaning.
+The shell/headless path uses the same intents and results without a display,
+hidden consent dialog or mandatory browser.
+
+Keep application and bundled web source paired, qualify all declared application
+targets before promotion, and reuse compatible unchanged native/runtime/installer
+pieces. A single user experience is not a monolithic release. Broader native,
+installer and tool coordination is qualified separately; an application-only
+result must not claim every part of the installation is current.
+
+The [consumer installation design](design/consumer-installation.md) owns entry
+and recovery mechanics. The [product lifecycle contract](https://github.com/microsoft/amplifier/blob/main/docs/product/contracts/lifecycle.v1.md)
+owns integrated native lifecycle promises; the existing agent continuation
+owner remains responsible for pause/resume. These commitments introduce no
+second scheduler, operation database or checkpoint store.
+
 For example, if Unified is already current, two providers have newer commits on
 `main`, and one provider fails installation, Update must still adopt the other
 provider where compatible. It retains the failed provider's working version and

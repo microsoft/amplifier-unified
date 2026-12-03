@@ -39,7 +39,9 @@ def work_paused(state):
 
 def new_work_paused(state):
     drain = state.get('updates', {}).get('drain') or {}
-    return work_paused(state) or drain.get('phase') in {'draining', 'replacing', 'releasing'}
+    from .safe_update import idle_wait
+    return (work_paused(state) or idle_wait(state.get('updates', {}))
+            or drain.get('phase') in {'draining', 'replacing', 'releasing'})
 
 
 def pending_tool_activations(state):
@@ -727,7 +729,7 @@ class UpdateManager:
     def _derive_state(self):
         """Refresh the publication fields under service.lock; report any change."""
         state = self.service.state['updates']
-        fields = ('blockers', 'activation', 'detail', 'currentStatus', 'forceRestartTarget', 'safeResumeTarget')
+        fields = ('blockers', 'activation', 'detail', 'currentStatus', 'forceRestartTarget', 'safeResumeTarget', 'updateAction')
         before = tuple(state.get(key) for key in fields)
         from .update_health import activation, publish as publish_health, PREPARED_STARTING, PREPARED_WAITING
         state['blockers'] = (self.app_blockers() if state.get('pendingApp')
@@ -744,7 +746,7 @@ class UpdateManager:
         from .update_restart import publish_targets
         # Also the identity that task.waitForUpdate names. The page's offer to
         # interrupt work is a matter of its view (update_health.browser_view).
-        publish_targets(self)
+        publish_targets(self, blockers=state['blockers'])
         return before != tuple(state.get(key) for key in fields)
 
     def configuration_changed(self):
@@ -940,6 +942,8 @@ class UpdateManager:
                     sequence.pop('nextStage', None)
                     intent = {'id': command_id or uuid.uuid4().hex, 'scope': 'app'}
                     pending = self.service.state['updates'].get('pendingApp')
+                    if pending:
+                        pending.pop('cancelledWait', None)
                     await self.publish(applicationIntent=intent, sequence=sequence,
                         **({'pendingApp': {**pending, 'updateIntent': intent}} if pending else {}))
                     if pending_tool_activations(state) and not has_new_app_target(self, state):
@@ -969,6 +973,8 @@ class UpdateManager:
                     if self.closed or self.awaiting_restart():return
                     intent = {'id': command_id or uuid.uuid4().hex, 'scope': 'whole'}
                     pending = self.service.state['updates'].get('pendingApp')
+                    if pending:
+                        pending.pop('cancelledWait', None)
                     await self.publish(applicationIntent=intent,
                         **({} if retry else {'retryCheck': None}),
                         **({'pendingApp': {**pending, 'updateIntent': intent}} if pending else {}))
@@ -1316,6 +1322,11 @@ class UpdateManager:
         from .app_updates import stage,activate,supersedes_staged
         state = self.service.state['updates']
         pending = state.get('pendingApp')
+        cancelled = (pending or {}).get('cancelledWait') or {}
+        if (cancelled and all(pending.get(key) == cancelled.get(key)
+                             for key in ('revision', 'generation', 'attemptId'))
+                and not supersedes_staged(state.get('application', {}), pending)):
+            return  # Only a new explicit decision or changed candidate ends it.
         from .safe_update import waiting
         pinned = waiting(state)
         if (pending and not pinned and not pending.get('featureSelection') and not self.app_busy()
@@ -1330,6 +1341,11 @@ class UpdateManager:
             if pending_tool_activations(state) and not has_new_app_target(self, state):
                 return
             pending = state.get('pendingApp')
+            cancelled = (pending or {}).get('cancelledWait') or {}
+            if (cancelled and all(pending.get(key) == cancelled.get(key)
+                                 for key in ('revision', 'generation', 'attemptId'))
+                    and not supersedes_staged(state.get('application', {}), pending)):
+                return
             if not pending or not pinned and supersedes_staged(state.get('application', {}), pending):
                 await stage(self)
         await activate(self)

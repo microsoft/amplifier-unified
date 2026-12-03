@@ -198,6 +198,10 @@ def assess(service, *, session_id=None):
             add('runtime', 'Preparing or finishing conversation work', sid)
         if not ids:
             add('runtime', 'Preparing or finishing background runtime work')
+    operation_owner = getattr(service, 'operations', None)
+    if operation_owner is not None:
+        for sid in sorted(operation_owner.active_session_ids()):
+            add('operation', 'Background command or computation has not finished', sid)
     activity = _configuration_activity(service, runtime_observation) if any(
         _configuration_owner(row) for row in sessions.values()) else None
     operations = [op for op in state.get('smartTools', {}).get('operations', []) if op.get('status') in {'queued', 'running'}]

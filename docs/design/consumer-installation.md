@@ -1,5 +1,35 @@
 # Installing Amplifier and retaining an existing installation
 
+## One guided lifecycle
+
+**Accepted consumer direction, December 3; platform qualification is incremental.**
+Native and shell/headless are two entrances to the same installation lifecycle.
+Recognize the current installation, offer Install/Update/Repair, prepare without
+interruption, then use the [shared update choices](../UPDATES.md#one-consumer-maintenance-experience)
+only when affected work cannot continue. Product-controlled defaults advance the
+chosen safe task. Do not add a vague Yes/No Stop question or treat user cancellation
+before effects as a software failure. Repeated Return must not approve a newly
+appearing permission or destructive decision.
+
+Fresh native setup guides local computer/browser access and real OS consent in
+the same journey, then continues into Amplifier. Existing installations retain
+roots, identity, preferences and selected channel, and return to their work.
+A deliberately stopped installation stays stopped until Start/Open is chosen.
+Shell/headless uses the same operations without installing a display or silently
+exposing remote control. Required permission that cannot be obtained unattended
+is a concrete unfinished step, never fabricated readiness.
+
+Repair preserves personal data and restores working software through its existing
+owners, including when the app cannot open. Reset is a separate explicit clean
+start for named settings, connections and local credentials/access grants; it
+keeps software and chats by default. Uninstall removes this installation's app
+and owned services and keeps data by default. Deleting owned Amplifier data is
+an unchecked separate choice, never arbitrary workspace or remote-host removal.
+OS-managed permissions and provider account keys retain their own revocation
+owners. These tasks share assessment and operation identity, not destructive
+fallbacks or a second recovery store. The mechanics and current limits below
+remain evidence for individual paths, not a claim of complete parity.
+
 Setup installs a complete, selected application payload. The runtime, host,
 included conversation modules and required dependencies arrive together; a
 consumer must not need a package registry connection to assemble them. Provider

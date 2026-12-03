@@ -30,7 +30,7 @@ class Manager:
         self.busy = False
         self.published = []
         self.saved = []
-        self.service = SimpleNamespace(data_dir=home, lock=asyncio.Lock(), instance_id='host', closed=False,
+        self.service = SimpleNamespace(data_dir=home, lock=asyncio.Lock(), instance_id='host', closed=False, runtime=None,
             state={'settings': {'updates': {'autoCheck': True, 'autoInstall': True}},
                 'updates': {'phase': 'idle', 'currentStatus': self.health()}},
             _save_changes=lambda **kw: self.saved.append(copy.deepcopy(self.state)))
@@ -53,6 +53,10 @@ class Manager:
 
     def app_busy(self):
         return self.busy
+
+    def awaiting_restart(self):
+        from amplifier_web.updates import UpdateManager
+        return UpdateManager.awaiting_restart(self)
 
     @staticmethod
     def independent_tool_results(state):

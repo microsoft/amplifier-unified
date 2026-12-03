@@ -150,6 +150,8 @@ async def dispatch(service, action, args, origin, command_id, caller, *, include
             receipt = _observe(service, json.loads(previous[1]))
             _save_receipt(service, command_id, receipt)
             return {**receipt, "duplicate": True, **({"state": service.browser_state()} if include_state else {})}
+        from .update_drain import wait_admission
+        wait_admission(service, action, args, origin, caller)
         if admission_check:
             admission_check()
         work_guard(service, action, args, origin, caller, final=True)

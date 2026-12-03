@@ -20,7 +20,7 @@ def target(manager):
             **{key: release[key] for key in ('revision', 'generation', 'attemptId')}}
 
 
-def publish_targets(manager):
+def publish_targets(manager, *, blockers=None):
     state = manager.service.state['updates']
     prepared = target(manager)
     state['forceRestartTarget'] = prepared
@@ -28,6 +28,40 @@ def publish_targets(manager):
     state['safeResumeTarget'] = prepared if (prepared
         and not (state.get('pendingApp') or {}).get('featureSelection')
         and not (drain.get('safeUpdate') and drain.get('phase') != 'released')) else None
+    from .safe_update import idle_wait, cancel_target
+    available = bool(prepared and not manager.lock.locked()
+        and not getattr(manager, '_manual_handoff_commit_unknown', False)
+        and not (state.get('pendingApp') or {}).get('featureSelection')
+        and (drain.get('phase') in {None, 'released'} or idle_wait(state))
+        and not (drain.get('safeUpdate') and drain.get('phase') != 'released'))
+    blockers = (manager.app_blockers() if blockers is None else blockers) if available else []
+    workers = getattr(manager.service.runtime, 'workers', {})
+    # A session.ready event binds this capability to its live runtime owner;
+    # startup clears it. Other work and unknown capabilities cannot offer a
+    # promise to suspend. Pause still revalidates the native boundary itself.
+    can_suspend = bool(available and blockers and all(
+        row.get('kind') == 'conversation'
+        and workers.get(row.get('sessionId'), {}).get('executionSuspensionSupported') is True
+        and workers.get(row.get('sessionId'), {}).get('runtimeOwnerId')
+        for row in blockers))
+    if can_suspend:
+        # Reuse the session owner's index only for these current blockers, not
+        # another full-history mapping on every update-status publication.
+        sessions = manager.service.projections.sessions(manager.service.state).by_id
+        can_suspend = all(row.get('sessionId') in sessions
+            and not sessions[row['sessionId']].get('externalAgent') for row in blockers)
+    cancellation = cancel_target(manager)
+    state['updateAction'] = {
+        'target': prepared, 'impact': 'host-restart',
+        'phase': 'waiting' if idle_wait(state) else 'ready' if available else
+                 'applying' if manager.awaiting_restart() else 'unavailable',
+        'canApply': bool(available and not blockers and not idle_wait(state)),
+        'canWait': bool(available and blockers and not idle_wait(state)),
+        'canSuspend': can_suspend, 'canCancelWait': cancellation is not None,
+        'blockingWorkCount': len({row['sessionId'] for row in blockers if row.get('sessionId')})
+            + sum(not row.get('sessionId') for row in blockers),
+        'cancelTarget': cancellation,
+        **({'requestId': drain['waitForIdle']['requestId']} if idle_wait(state) else {})}
 
 
 WINDOWS_REFUSAL = 'Amplifier on Windows cannot interrupt work to restart. The update was not changed.'
