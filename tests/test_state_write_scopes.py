@@ -122,6 +122,20 @@ def _write_scope_violations(filename, source):
                   for function in owner.body
                   if isinstance(function,ast.FunctionDef)
                   and function.name in {'publish_private','publish_payload'}}
+    # Operations binds this receiver to OperationJournal, whose _save writes
+    # one journal record. It is not the AppService whole-library writer.
+    journal_calls={call for owner in tree.body
+                   if filename=='operations.py' and isinstance(owner,ast.ClassDef)
+                   and owner.name=='Operations'
+                   for function in owner.body
+                   if isinstance(function,(ast.FunctionDef,ast.AsyncFunctionDef))
+                   and function.name in {'observe','interrupted'}
+                   for call in ast.walk(function)
+                   if isinstance(call,ast.Call) and isinstance(call.func,ast.Attribute)
+                   and call.func.attr=='_save' and isinstance(call.func.value,ast.Attribute)
+                   and call.func.value.attr=='journal'
+                   and isinstance(call.func.value.value,ast.Name)
+                   and call.func.value.value.id=='self'}
     violations=[]
     for function in ast.walk(tree):
         if not isinstance(function,(ast.FunctionDef,ast.AsyncFunctionDef)):continue
@@ -131,6 +145,7 @@ def _write_scope_violations(filename, source):
             keys={kw.arg for kw in call.keywords}
             if method in {'_publish','_save','_publish_progress'} and 'session_ids' not in keys:
                 if filename=='service.py' and function.name in boundaries:continue
+                if call in journal_calls:continue
                 if (function in file_writers and method=='_publish'
                         and isinstance(call.func.value,ast.Name) and call.func.value.id=='self'):continue
                 violations.append(f'{filename}:{call.lineno}: {method} has no scope')
@@ -149,6 +164,28 @@ def _write_scope_violations(filename, source):
 ])
 def test_scope_scanner_distinguishes_private_file_owner(filename,owner,receiver,method,allowed):
     source=f'class {owner}:\n    def publish_private(self):\n        {receiver}.{method}()\n'
+    assert bool(_write_scope_violations(filename,source)) is not allowed
+
+
+@pytest.mark.parametrize('filename,owner,function,receiver,method,allowed', [
+    ('operations.py','Operations','observe','self.journal','_save',True),
+    ('operations.py','Operations','interrupted','self.journal','_save',True),
+    ('another_module.py','Operations','observe','self.journal','_save',False),
+    ('operations.py','AnotherOwner','observe','self.journal','_save',False),
+    ('operations.py','Operations','another_method','self.journal','_save',False),
+    ('operations.py','Operations','observe','self','_save',False),
+    ('operations.py','Operations','observe','self.service','_save',False),
+    ('operations.py','Operations','observe','self.other','_save',False),
+    ('operations.py','Operations','observe','other.journal','_save',False),
+    ('operations.py','Operations','observe','self.journal','_publish',False),
+    ('operations.py','Operations','observe','self.journal','_publish_progress',False),
+    ('operations.py','Operations','observe','self.journal','_save_full',False),
+])
+def test_scope_scanner_distinguishes_operation_journal_owner(filename,owner,function,receiver,method,allowed):
+    # observe writes in its nested ingest callback; the scanner also visits it
+    # through the enclosing method. Only the exact journal call is exempt.
+    nested='        def ingest():\n    ' if function=='observe' else ''
+    source=f'class {owner}:\n    def {function}(self):\n{nested}        {receiver}.{method}()\n'
     assert bool(_write_scope_violations(filename,source)) is not allowed
 
 
