@@ -43,10 +43,15 @@ export function discoveryProblems(row,binding,{actions=[],completions={},candida
  if(defaults?.phase!=='ready'||!['native-a','native-b'].every(id=>defaults.providers?.some(p=>p.id===id)))problems.push('default rows');
  if(defaults?.globalOnly!==true||defaults?.bundle!==binding.rootBundle)problems.push('default scope');
  if(!equal(defaults?.effective,binding.effective))problems.push('effective default');
- if(!['native-a','native-b'].every(id=>{
-  const entry=setup.providerCatalogs?.[id];
-  return entry?.phase==='ready'&&!entry.error&&!entry.modelsDeferred&&entry.sharedCatalogKey&&entry.metadata?.info&&
-   entry.models?.some(model=>(typeof model==='string'?model:model.id)==='native-model');
+ // Model lists are shared by account and loaded by the host itself. Each
+ // configured connection names its catalog key, and the entry under exactly
+ // that key is its list: settled, with the model, never an error or a stale
+ // list, and never another connection's.
+ const keys=['native-a','native-b'].map(id=>setup.providers?.find(p=>p.id===id)?.sharedCatalogKey);
+ if(new Set(keys).size!==2||!keys.every(key=>{
+  const entry=key&&row.modelCatalogs?.[key];
+  return entry?.phase==='ready'&&entry.sharedCatalogKey===key&&!entry.diagnostic&&!entry.failedAt&&entry.stale!==true&&entry.refreshing!==true&&
+   entry.metadata?.info&&entry.models?.some(model=>(typeof model==='string'?model:model.id)==='native-model');
  }))problems.push('catalog settlement');
  const canonical=row.canonical,operation=canonical?.setup?.operations?.['providers.list:'];
  if(canonical?.hostInstanceId!==binding.hostInstanceId||canonical?.configurationRevision!==binding.configurationRevision)problems.push('canonical revision');

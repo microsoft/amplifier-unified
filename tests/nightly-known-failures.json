@@ -12,8 +12,7 @@
   },
   "browser": {
     "fails": {
-      "multi-quote": "With selected client 6cd3a07c, the 0.141.36 paired run passes quote readability, touch-target and enlarged-text geometry checks, then fails \"Selection source stays in the reading pane after navigation\" at multi-quote-browser.mjs:281 (native-empty-draft call at line 721). After reload, clearing a plain draft and resizing to 1280x900, the source remains above the reading pane after scrollIntoViewIfNeeded and two animation frames. The navigation helper and client navigation owners are unchanged; the cause is unresolved. The full scenario is not passed.",
-      "provider-native": "Stale: tests/fixtures/provider_native_ui_server.py allows only the child command [python, -I, path] and #2580 added -B; its helper provider-native-readiness.mjs also reads setup.providerCatalogs, removed in 0.136.0."
+      "multi-quote": "With selected client 6cd3a07c, the 0.141.36 paired run passes quote readability, touch-target and enlarged-text geometry checks, then fails \"Selection source stays in the reading pane after navigation\" at multi-quote-browser.mjs:281 (native-empty-draft call at line 721). After reload, clearing a plain draft and resizing to 1280x900, the source remains above the reading pane after scrollIntoViewIfNeeded and two animation frames. The navigation helper and client navigation owners are unchanged; the cause is unresolved. The full scenario is not passed."
     },
     "unstable": {
       "cross-workspace-handoff": "In about 1 of 8 runs since 0.138.11, also on the hosted runner, the canvas.show action of phase failed-open-guard never answers (cross-workspace-handoff-browser.mjs:363). The scenario then fails by itself after 60 seconds and writes failure.json. Not seen in 30 runs at 0.138.10. Cause not found.",

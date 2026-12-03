@@ -15,12 +15,13 @@ function scenario(){
  const explicit=request('explicit',10,24),successor=request('successor',12,31);
  const completion=(r,revision)=>({id:r.command.id,name:'providers.list',args:structuredClone(binding.listArgs),receipt:structuredClone(r.receipt),
   client:{id:'client',hostInstanceId:'host'},status:200,body:{path:'/managementResults/'+r.command.id,revision,items:[{key:'phase',value:'ready'},{key:'error',value:null}]}});
- const providers=[{id:'native-a'},{id:'native-b'}];
+ // Each configured connection names the key of its shared model list.
+ const providers=[{id:'native-a',sharedCatalogKey:'account-a'},{id:'native-b',sharedCatalogKey:'account-b'}];
  const row={client:{id:'client',hostInstanceId:'host'},revision:37,configurationRevision:0,selectedSessionId:null,
   view:{newSessionDraft:{workspace:'',location:{kind:'managed'},bundle:'',selection:{}}},defaultsKey:binding.managedKey,
   defaults:{phase:'ready',providers,globalOnly:true,bundle:binding.rootBundle,effective:structuredClone(binding.effective)},
-  setup:{providersWorkspace:binding.managedWorkspace,providersRequestedWorkspace:'',providersLocation:{kind:'managed'},providersLoadedAt:1,providers,
-   providerCatalogs:Object.fromEntries(providers.map(p=>[p.id,{phase:'ready',models:['native-model'],sharedCatalogKey:p.id,metadata:{info:{id:p.id}}}]))},
+  setup:{providersWorkspace:binding.managedWorkspace,providersRequestedWorkspace:'',providersLocation:{kind:'managed'},providersLoadedAt:1,providers},
+  modelCatalogs:Object.fromEntries(providers.map(p=>[p.sharedCatalogKey,{phase:'ready',models:['native-model'],sharedCatalogKey:p.sharedCatalogKey,metadata:{info:{id:p.id}}}])),
   canonical:{revision:37,hostInstanceId:'host',configurationRevision:0,setup:{configurationTarget:null,operations:{'providers.list:':{commandId:'successor',phase:'ready',error:null,configurationTarget:null}}}}};
  return {row,binding,evidence:{actions:[explicit,successor],completions:{explicit:completion(explicit,30),successor:completion(successor,37)},candidateId:'successor'}};
 }
@@ -90,6 +91,11 @@ for(const [name,mutate,reason] of [
  ['targeted canonical state',s=>{s.row.canonical.setup.configurationTarget={kind:'global'}},'targeted settings snapshot'],
  ['empty providers',s=>{s.row.setup.providers=[]},'provider rows'],
  ['wrong default',s=>{s.row.defaults.effective.instance='native-b'},'effective default'],
- ['catalog still working',s=>{s.row.setup.providerCatalogs['native-a'].phase='working'},'catalog settlement'],
+ ['catalog still working',s=>{s.row.modelCatalogs['account-a'].phase='working'},'catalog settlement'],
+ ['catalog not loaded',s=>{Object.assign(s.row.modelCatalogs['account-a'],{phase:'unloaded',models:[]})},'catalog settlement'],
+ ['catalog failed',s=>{Object.assign(s.row.modelCatalogs['account-b'],{phase:'error',failedAt:1})},'catalog settlement'],
+ ['catalog missing',s=>{delete s.row.modelCatalogs['account-b']},'catalog settlement'],
+ ['catalog under another key',s=>{s.row.modelCatalogs.other=s.row.modelCatalogs['account-b'];delete s.row.modelCatalogs['account-b']},'catalog settlement'],
+ ['two connections with one catalog key',s=>{s.row.setup.providers[1].sharedCatalogKey='account-a'},'catalog settlement'],
  ['draft pin',s=>{s.row.view.newSessionDraft.selection={instance:'native-a'}},'explicit draft pin'],
 ])test('rejects '+name,()=>{const s=scenario();mutate(s);assert.ok(check(s).includes(reason),JSON.stringify(check(s)))});

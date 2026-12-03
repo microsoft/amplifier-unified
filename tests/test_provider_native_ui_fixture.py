@@ -58,7 +58,8 @@ fixture.install_guard(root)
 if operation == 'catalog' or operation.startswith('changed-spawn-'):
     print(json.dumps(decision_accounts.catalogs()))
 else:
-    command = [sys.executable, '-I', policy['accountCatalog']['path']]
+    # As the product starts it: also without bytecode writing when this process runs that way.
+    command = [sys.executable, '-I', *(['-B'] if sys.dont_write_bytecode else []), policy['accountCatalog']['path']]
     environment = {'LANG': 'C.UTF-8'}
     if operation == 'credentials': environment['OPENAI_API_KEY'] = 'synthetic-secret'
     if operation == 'pythonpath': environment['PYTHONPATH'] = source
