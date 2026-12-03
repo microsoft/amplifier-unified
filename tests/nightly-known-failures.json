@@ -12,8 +12,7 @@
   },
   "browser": {
     "fails": {
-      "composer-return": "Owned by the selected web client. In the 0.141.35 paired run at client 56ce9409, the phone scenario fails \"Document-end navigation leaves no draft text after the caret\" after closing Settings and pressing Control+End (composer-return-browser.mjs:319). Desktop and narrow-desktop scenarios pass, and the saved draft is intact. The scenario deliberately resized to 1280x844; saved evidence does not include caret/focus state, so the cause is unresolved.",
-      "multi-quote": "With the selected web client a quote card in the editor is not what the scenario requires: with a coarse pointer the source control of a short name is 34 px wide instead of 44 (multi-quote-browser.mjs, the target check at \"first quote scrolled\"), and the card's head stays pinned over the card's own text. Corrected in the web client by microsoft/amplifier-client-web#167 and #168; the scenario passes with a client that has both and fails with the one selected here.",
+      "multi-quote": "With selected client 6cd3a07c, the 0.141.36 paired run passes quote readability, touch-target and enlarged-text geometry checks, then fails \"Selection source stays in the reading pane after navigation\" at multi-quote-browser.mjs:281 (native-empty-draft call at line 721). After reload, clearing a plain draft and resizing to 1280x900, the source remains above the reading pane after scrollIntoViewIfNeeded and two animation frames. The navigation helper and client navigation owners are unchanged; the cause is unresolved. The full scenario is not passed.",
       "provider-native": "Stale: tests/fixtures/provider_native_ui_server.py allows only the child command [python, -I, path] and #2580 added -B; its helper provider-native-readiness.mjs also reads setup.providerCatalogs, removed in 0.136.0."
     },
     "unstable": {
