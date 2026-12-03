@@ -46,7 +46,9 @@ def _parse() -> argparse.Namespace:
     serve = subcommands.add_parser("serve", help="Run the authenticated web host")
     serve.add_argument("--candidate-wheel", nargs=2, metavar=("PATH", "SHA256"),
                        help="Test an installed candidate, including Docker cleanup, using its original wheel and digest")
-    subcommands.add_parser("open", help="Open an already running owned web host")
+    opening = subcommands.add_parser("open", help="Open an already running owned web host")
+    opening.add_argument("--native-json", action="store_true", help=argparse.SUPPRESS)
+    opening.add_argument("--next", dest="next_path", help=argparse.SUPPRESS)
     acp = subcommands.add_parser("acp", help="Attach ACP stdio to an already running Unified host")
     acp.add_argument("--server", help="Existing host HTTP(S) origin; defaults to this installation")
     acp.add_argument("--token-file", help="Private file containing the existing host owner credential")
@@ -124,6 +126,8 @@ def _parse() -> argparse.Namespace:
     completion = subcommands.add_parser("completion", help="Print shell completion setup")
     completion.add_argument("shell", choices=["bash", "zsh", "fish"])
     args = parser.parse_args()
+    if args.command == "open" and args.next_path is not None and not args.native_json:
+        parser.error("--next requires native entry")
     if args.command == "access" and args.scope != "app" and not args.session:
         parser.error("access --scope workspace/session requires --session ID")
     return args
@@ -507,6 +511,30 @@ def _open_browser(args, data_dir, config, *, wait=0.0):
         raise browser_entry.BrowserEntryUnavailable("The browser did not accept the open request." + _open_again())
 
 
+def _native_browser_entry(args, data_dir):
+    """One private child-pipe result for a local native workspace, never terminal output."""
+    import json
+    import stat
+    from .consumer_network import existing_network
+    from .deployment import load_server_config
+
+    if (not browser_entry.is_windows() or args.no_open or _server_overrides(args)
+            or sys.stdout is None or not stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode)):
+        raise browser_entry.BrowserEntryUnavailable("Native entry requires its private output pipe.")
+    config = load_server_config(data_dir, create=False)
+    origin = existing_network(data_dir)["origin"]
+    url = asyncio.run(browser_entry.owner_browser_url(
+        data_dir, config, wait=browser_entry.HOST_WAIT, browser_origin=origin,
+        next_path=args.next_path if args.next_path is not None else "/"))
+    # The native caller consumes this once in memory. No progress or confirmation
+    # line shares stdout; failure/closed-pipe handling never repeats issuance.
+    result = json.dumps({"schemaVersion": 1, "url": url}, separators=(",", ":")) + "\n"
+    if len(result.encode("utf-8")) > 4096:
+        raise browser_entry.BrowserEntryUnavailable("The native entry result is too large.")
+    sys.stdout.write(result)
+    sys.stdout.flush()
+
+
 def _remote_origins(config):
     """Amplifier's addresses for other devices; none is a plain refusal."""
     from urllib.parse import urlsplit
@@ -883,6 +911,14 @@ def main():
         raise SystemExit(
             "Windows default launcher remains unavailable pending native owner-browser and "
             "task/host qualification. No service was installed or started.")
+    if args.command == "open" and args.native_json:
+        try:
+            _native_browser_entry(args, data_dir)
+        except Exception:
+            # Neither child exceptions nor a partially written result may turn
+            # the transient grant into diagnostic text or another open request.
+            raise SystemExit("Amplifier could not prepare its local sign-in.") from None
+        return
     config = load_server_config(data_dir, overrides=_server_overrides(args))
     args.port, args.data_dir = config["port"], str(data_dir)
     if args.command == "open":

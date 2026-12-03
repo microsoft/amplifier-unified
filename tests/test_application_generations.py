@@ -72,7 +72,11 @@ def qualified(tmp_path):
 
 
 @pytest.mark.parametrize('inherited_guard', [None, 'earlier-generation'])
-def test_qualified_launch_preserves_arguments_and_data_scope(qualified, monkeypatch, inherited_guard):
+@pytest.mark.parametrize('arguments', [
+    ['--port', '8999'],
+    ['open', '--native-json', '--next', '/?chat=kept-chat#message-7'],
+])
+def test_qualified_launch_preserves_arguments_and_data_scope(qualified, monkeypatch, inherited_guard, arguments):
     home, bootstrap, dist, target, graph = qualified
     monkeypatch.setattr(generations.sys, 'prefix', str(bootstrap))
     monkeypatch.setattr(generations, '__file__', str(bootstrap / 'lib/application_generations.py'))
@@ -83,15 +87,15 @@ def test_qualified_launch_preserves_arguments_and_data_scope(qualified, monkeypa
     calls = []
     monkeypatch.setattr(generations.os, 'execv', lambda python, args: calls.append((python, args)))
     monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(home))
-    generations.delegate(['--data-dir', str(home), '--port', '8999'])
+    generations.delegate(['--data-dir', str(home), *arguments])
     assert len(calls) == 1
-    assert calls[0][1][-2:] == ['--port', '8999']
+    assert calls[0][1][-len(arguments):] == arguments
     assert generations.os.environ['AMPLIFIER_WEB_HOME'] == str(home)
     assert generations.os.environ['AMPLIFIER_APP_GENERATION_EXEC'] == target['generation']
     monkeypatch.delenv('AMPLIFIER_APP_GENERATION_EXEC')
 
 
-def windows_hand_over(monkeypatch, *, console=True, status=0):
+def windows_hand_over(monkeypatch, *, console=True, status=0, entry_arguments=("open",)):
     """`hand_over` as on Windows, with stand-ins for the console, the handles and the process."""
     import signal
     import subprocess
@@ -111,7 +115,7 @@ def windows_hand_over(monkeypatch, *, console=True, status=0):
     monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     monkeypatch.setattr(signal, "SIGBREAK", 21, raising=False)
     monkeypatch.setattr(signal, "signal", lambda number, action: ignored.append((number, action)))
-    arguments = ["-I", "-m", "amplifier_web", "--data-dir", "C:\\Users\\Jane Doe\\app", "", 'say "hello"', "open"]
+    arguments = ["-I", "-m", "amplifier_web", "--data-dir", "C:\\Users\\Jane Doe\\app", "", 'say "hello"', *entry_arguments]
     with pytest.raises(SystemExit) as ended:
         generations.hand_over("C:\\Users\\Jane Doe\\python.exe", arguments)
     (command, options, ignored_at_start), = started
@@ -124,8 +128,11 @@ def windows_hand_over(monkeypatch, *, console=True, status=0):
 
 
 @pytest.mark.parametrize("status,ends_with", [(0, 0), (1, 1), (3, 3), (0xC000013A, 0xC000013A - (1 << 32))])
-def test_windows_hand_over_waits_and_ends_with_the_status_of_the_app(monkeypatch, status, ends_with):
-    code, options = windows_hand_over(monkeypatch, status=status)
+@pytest.mark.parametrize("entry_arguments", [
+    ["open"], ["open", "--native-json", "--next", "/?chat=kept-chat#message-7"],
+])
+def test_windows_hand_over_waits_and_ends_with_the_status_of_the_app(monkeypatch, status, ends_with, entry_arguments):
+    code, options = windows_hand_over(monkeypatch, status=status, entry_arguments=entry_arguments)
     assert code == ends_with
     assert code & 0xFFFFFFFF == status  # The same 32 bits reach the caller.
     assert options == {"stdin": "own handle 0", "stdout": "own handle 1", "stderr": "own handle 2",

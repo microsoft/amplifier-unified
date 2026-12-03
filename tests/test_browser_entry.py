@@ -331,7 +331,9 @@ async def test_http_no_pin_or_unsafe_pin_precedes_credential_read(tmp_path, monk
             await entry.owner_browser_url(tmp_path, {})
 
 
-async def test_public_launcher_existing_read_issue_cookie_and_pin_order_model(owner, monkeypatch):
+@pytest.mark.parametrize("browser_origin", [None, "https://localhost:8941"])
+@pytest.mark.parametrize("next_path", ["/safe?tab=one", "/?chat=kept-chat#message-7"])
+async def test_public_launcher_existing_read_issue_cookie_and_pin_order_model(owner, monkeypatch, browser_origin, next_path):
     """Real public reader and handlers; only filesystem/HTTPS transport are fake."""
     from amplifier_web import update_readiness, windows_files
     events = []
@@ -348,6 +350,8 @@ async def test_public_launcher_existing_read_issue_cookie_and_pin_order_model(ow
         events.append("private-leaf-pin")
         return [ORIGIN + "/api/health"], pin
     monkeypatch.setattr(entry, "_owner_probe_targets", targets)
+    selected_origin = browser_origin or ORIGIN
+    owner["allowed_origins"] |= {selected_origin}
     identity = owner["service"].update_manager.running_identity
     monkeypatch.setattr(update_readiness, "running_identity", lambda: identity)
     class Response:
@@ -373,6 +377,7 @@ async def test_public_launcher_existing_read_issue_cookie_and_pin_order_model(ow
         def get(self, url, **kwargs):
             self.check(kwargs)
             assert url == ORIGIN + "/api/health"
+            assert kwargs["headers"].get("Host") == ("localhost:8941" if browser_origin else None)
             events.append("pinned-health")
             async def health():
                 return web.json_response({"ok": True, "app": "amplifier-unified", **identity,
@@ -383,24 +388,37 @@ async def test_public_launcher_existing_read_issue_cookie_and_pin_order_model(ow
         def post(self, url, **kwargs):
             self.check(kwargs)
             assert url == ORIGIN + entry.ISSUE_PATH
+            assert kwargs["headers"]["Origin"] == selected_origin
+            assert kwargs["json"].get("next") == next_path
             events.append("pinned-issue")
             result = Response()
             result.operation = lambda: request(owner, entry.ISSUE_PATH,
                                                 headers=kwargs["headers"], body=kwargs["json"])
             return result
     monkeypatch.setattr(aiohttp, "ClientSession", Client)
-    url = await entry.owner_browser_url(owner["service"].data_dir, {})
+    url = await entry.owner_browser_url(owner["service"].data_dir,
+        {"port": 8941, "public_origins": ["https://localhost:8941"]},
+        browser_origin=browser_origin, next_path=next_path)
     assert owner["control_token"] not in url
+    assert url.startswith(selected_origin + "/login#ticket=")
     ticket = url.split("#ticket=")[1]
-    response = await redeem(owner, ticket)
+    headers = {"Origin": selected_origin, "Host": selected_origin.removeprefix("https://")}
+    if browser_origin:
+        # Numeric transport is not permission to redeem for a different browser
+        # origin. This refusal does not spend the correctly bound grant.
+        refused = await redeem(owner, ticket)
+        assert refused.status == 403 and auth.SESSION_COOKIE not in refused.cookies
+    response = await redeem(owner, ticket, headers=headers)
     assert response.status == 303
+    assert response.headers["Location"] == next_path
     cookie = response.cookies[auth.SESSION_COOKIE]
     assert cookie["secure"] and cookie["httponly"] and cookie["samesite"] == "Strict"
-    assert (await redeem(owner, ticket)).status == 403
+    assert (await redeem(owner, ticket, headers=headers)).status == 403
     assert events.index("existing-private-read") < events.index("pinned-health") < events.index("pinned-issue")
 
 
-async def test_launcher_unknown_post_is_not_replayed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("browser_origin", [None, "https://localhost:8941"])
+async def test_launcher_unknown_post_is_not_replayed(tmp_path, monkeypatch, browser_origin):
     from amplifier_web import __version__, update_readiness
     pin = aiohttp.Fingerprint(bytes(range(32)))
     monkeypatch.setattr(entry, "_owner_probe_targets", lambda *a: ([ORIGIN + "/api/health", "https://[::1]:8941/api/health"], pin))
@@ -428,12 +446,42 @@ async def test_launcher_unknown_post_is_not_replayed(tmp_path, monkeypatch):
         def post(self, url, **kwargs):
             calls.append(("post", url))
             assert kwargs["ssl"] is pin and kwargs["allow_redirects"] is False
-            assert kwargs["headers"]["Origin"] == ORIGIN
+            assert kwargs["headers"]["Origin"] == (browser_origin or ORIGIN)
             raise TimeoutError("Unknown POST; never retry")
     monkeypatch.setattr(aiohttp, "ClientSession", Client)
     with pytest.raises(entry.BrowserEntryUnavailable, match="The request was not repeated"):
-        await entry.owner_browser_url(tmp_path, {})
+        await entry.owner_browser_url(tmp_path, {"port": 8941, "public_origins": ["https://localhost:8941"]},
+                                      browser_origin=browser_origin)
     assert calls == [("get", ORIGIN + "/api/health"), ("post", ORIGIN + entry.ISSUE_PATH)]
+
+
+@pytest.mark.parametrize("origin", [
+    "http://localhost:8941", "https://localhost:8942", "https://remote.example:8941",
+    "https://127.0.0.2:8941", "https://localhost:8941/", "https://localhost:8941/login",
+    "https://owner@localhost:8941", "https://localhost:8941?x=1", "https://localhost:8941#x", 1, [],
+])
+async def test_native_browser_origin_refuses_before_credentials(tmp_path, monkeypatch, origin):
+    monkeypatch.setattr(entry, "_owner_probe_targets", lambda *a: ([ORIGIN + "/api/health"], aiohttp.Fingerprint(bytes(32))))
+    monkeypatch.setattr(entry, "current_owner_sid", lambda: pytest.fail("unverified address read credentials"))
+    with pytest.raises(entry.BrowserEntryUnavailable, match="HTTPS loopback origin"):
+        await entry.owner_browser_url(tmp_path, {"port": 8941, "public_origins": ["https://localhost:8941"]},
+                                      browser_origin=origin)
+
+
+@pytest.mark.parametrize("origin", ["https://localhost:8941", "https://[::1]:8941"])
+async def test_native_origin_needs_its_configured_name_or_numeric_listener(tmp_path, monkeypatch, origin):
+    monkeypatch.setattr(entry, "_owner_probe_targets", lambda *a: ([ORIGIN + "/api/health"], aiohttp.Fingerprint(bytes(32))))
+    monkeypatch.setattr(entry, "current_owner_sid", lambda: pytest.fail("unconfigured address read credentials"))
+    with pytest.raises(entry.BrowserEntryUnavailable, match="HTTPS loopback origin"):
+        await entry.owner_browser_url(tmp_path, {"port": 8941, "public_origins": []}, browser_origin=origin)
+
+
+@pytest.mark.parametrize("target", ["", "chat", "//remote.example", "/../private", "/bad\\path", "/bad\npath",
+                                   "/?next=https://remote.example", "/" + "a" * 2048])
+async def test_native_next_refuses_unsafe_or_oversized_destinations(tmp_path, monkeypatch, target):
+    monkeypatch.setattr(entry, "_owner_probe_targets", lambda *a: pytest.fail("unsafe next reached private reads"))
+    with pytest.raises(entry.BrowserEntryUnavailable, match="relative workspace destination"):
+        await entry.owner_browser_url(tmp_path, {}, next_path=target)
 
 
 @pytest.mark.parametrize("local,remote,change", [
@@ -769,6 +817,112 @@ def test_explicit_cli_open_no_secret_output(tmp_path, monkeypatch, capsys, no_op
     assert ("Waiting up to a minute" in captured.err) is (not no_open)
 
 
+@contextmanager
+def native_output(monkeypatch):
+    """A real redirected stdout pipe, not a file or the pytest capture stream."""
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "r", encoding="utf-8") as output, os.fdopen(writer, "w", encoding="utf-8") as sink:
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "stdout", sink)
+            yield output, sink
+
+
+@pytest.mark.parametrize("next_path", [None, "/", "/?chat=kept-chat", "/?chat=kept-chat#message-7"])
+def test_native_cli_returns_one_private_result_without_browser_or_wait_message(tmp_path, monkeypatch, capsys, next_path):
+    from amplifier_web import consumer_network
+    monkeypatch.setattr(entry, "is_windows", lambda: True)
+    monkeypatch.setattr(consumer_network, "existing_network", lambda home: {"origin": "https://localhost:8941"})
+    monkeypatch.setattr(cli.webbrowser, "open", lambda *a: pytest.fail("native mode opened a browser"))
+    calls = []
+    url = "https://localhost:8941/login#ticket=" + "a" * 43
+    async def grant(home, config, **options):
+        calls.append((home, options))
+        return url
+    monkeypatch.setattr(entry, "owner_browser_url", grant)
+    monkeypatch.setattr(sys, "argv", ["amplifier-unified", "--data-dir", str(tmp_path), "open", "--native-json",
+                                    *(["--next", next_path] if next_path is not None else [])])
+    with native_output(monkeypatch) as (output, sink):
+        cli.main()
+        sink.close()
+        result = output.read()
+    assert calls == [(tmp_path, {"wait": entry.HOST_WAIT, "browser_origin": "https://localhost:8941",
+                                "next_path": next_path or "/"})]
+    assert result.count("\n") == 1 and len(result.encode()) <= 4096
+    assert json.loads(result) == {"schemaVersion": 1, "url": url}
+    assert capsys.readouterr() == ("", "")
+    assert not (tmp_path / "config/server.yaml").exists()
+
+
+@pytest.mark.parametrize("kind", ["file", "character-device", "missing"])
+def test_native_cli_refuses_non_pipe_before_private_read(tmp_path, monkeypatch, kind):
+    from amplifier_web import consumer_network
+    monkeypatch.setattr(entry, "is_windows", lambda: True)
+    monkeypatch.setattr(consumer_network, "existing_network", lambda *a: pytest.fail("non-pipe read installation"))
+    monkeypatch.setattr(sys, "argv", ["amplifier-unified", "--data-dir", str(tmp_path), "open", "--native-json"])
+    with (tmp_path / "output.json").open("w") as file, open(os.devnull, "w") as character:
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "stdout", {"file": file, "character-device": character, "missing": None}[kind])
+            with pytest.raises(SystemExit, match="could not prepare its local sign-in"):
+                cli.main()
+    assert (tmp_path / "output.json").read_bytes() == b""
+
+
+@pytest.mark.parametrize("options", [["--no-open"], ["--port", "8942"], ["--host", "127.0.0.1"],
+                                    ["--public-origin", "https://localhost:8941"], ["--tls-cert", "other.crt"]])
+def test_native_cli_refuses_overrides_even_with_a_pipe(tmp_path, monkeypatch, options):
+    from amplifier_web import consumer_network
+    monkeypatch.setattr(entry, "is_windows", lambda: True)
+    monkeypatch.setattr(consumer_network, "existing_network", lambda *a: pytest.fail("override read installation"))
+    monkeypatch.setattr(sys, "argv", ["amplifier-unified", "--data-dir", str(tmp_path), *options, "open", "--native-json"])
+    with native_output(monkeypatch) as (output, sink):
+        with pytest.raises(SystemExit, match="could not prepare its local sign-in"):
+            cli.main()
+        sink.close()
+        assert output.read() == ""
+
+
+def test_native_cli_is_windows_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(entry, "is_windows", lambda: False)
+    monkeypatch.setattr(sys, "argv", ["amplifier-unified", "--data-dir", str(tmp_path), "open", "--native-json"])
+    with native_output(monkeypatch):
+        with pytest.raises(SystemExit, match="could not prepare its local sign-in"):
+            cli.main()
+
+
+@pytest.mark.parametrize("failure", ["exception", "oversized-result", "broken-pipe"])
+def test_native_result_failures_never_print_a_grant_or_repeat(tmp_path, monkeypatch, capsys, failure):
+    from amplifier_web import consumer_network
+    monkeypatch.setattr(entry, "is_windows", lambda: True)
+    monkeypatch.setattr(consumer_network, "existing_network", lambda *a: {"origin": "https://localhost:8941"})
+    secret = "https://localhost:8941/login#ticket=" + "s" * 43
+    calls = []
+    async def grant(*a, **kw):
+        calls.append(1)
+        if failure == "exception":
+            raise RuntimeError(secret)
+        return secret + ("x" * 4096 if failure == "oversized-result" else "")
+    monkeypatch.setattr(entry, "owner_browser_url", grant)
+    monkeypatch.setattr(sys, "argv", ["amplifier-unified", "--data-dir", str(tmp_path), "open", "--native-json"])
+    with native_output(monkeypatch) as (output, sink):
+        if failure == "broken-pipe":
+            def broken(text):
+                raise OSError(text)
+            monkeypatch.setattr(sink, "write", broken)
+        with pytest.raises(SystemExit) as ended:
+            cli.main()
+        sink.close()
+        assert output.read() == ""
+    assert calls == [1] and secret not in str(ended.value)
+    assert capsys.readouterr() == ("", "")
+
+
+def test_next_option_never_changes_ordinary_open(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["amplifier-unified", "open", "--next", "/?chat=kept"])
+    with pytest.raises(SystemExit) as ended:
+        cli._parse()
+    assert ended.value.code == 2
+
+
 def test_a_wait_message_that_cannot_be_written_does_not_stop_the_open(tmp_path, monkeypatch, capsys):
     # The message is for a person at a terminal. When nobody reads the output
     # (a closed pipe), the wait must go on and the browser must still open.
@@ -865,7 +1019,8 @@ for (const [origin, action, valid] of [
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows HTTPS/private-storage combined boundary")
-async def test_native_actual_app_tls_grant_cookie_and_replay(native_root, monkeypatch, aiohttp_client, unused_tcp_port):
+@pytest.mark.parametrize("native_origin", [False, True])
+async def test_native_actual_app_tls_grant_cookie_and_replay(native_root, monkeypatch, aiohttp_client, unused_tcp_port, native_origin):
     """Actual public owner entry with native private files and HTTPS."""
     from aiohttp.test_utils import TestClient, TestServer
     from amplifier_web import tls, windows_files
@@ -877,7 +1032,9 @@ async def test_native_actual_app_tls_grant_cookie_and_replay(native_root, monkey
     for name, folder in (("AMPLIFIER_WEB_HOME", "host"), ("AMPLIFIER_HOME", "amplifier"),
                          ("AMPLIFIER_SESSION_STATE_HOME", "shared"), ("AMPLIFIER_TERMINAL_HOME", "terminal")):
         monkeypatch.setenv(name, str(native_root / folder))
-    config = load_server_config(home, overrides={"port": unused_tcp_port, "bind": ["127.0.0.1"]})
+    browser_origin = f"https://localhost:{unused_tcp_port}" if native_origin else None
+    config = load_server_config(home, overrides={"port": unused_tcp_port, "bind": ["127.0.0.1"],
+                                                "public_origins": [browser_origin] if browser_origin else []})
     config = tls.setup_local_ca(home, config)
     app = await server.create_app(home, workspace=native_root / "workspace", runtime=Runtime(), voice=False,
                                   background_updates=False, background_work=False, preload_providers=False, server_config=config)
@@ -889,17 +1046,20 @@ async def test_native_actual_app_tls_grant_cookie_and_replay(native_root, monkey
         _, pin = entry._owner_probe_targets(home, config)
         client = TestClient(listener, connector=aiohttp.TCPConnector(ssl=pin))
         await client.start_server()
-        url = await entry.owner_browser_url(home, config)
+        url = await entry.owner_browser_url(home, config, browser_origin=browser_origin)
         assert app["control_token"] not in url
-        response = await client.get("/login")
+        origin = browser_origin or f"https://127.0.0.1:{unused_tcp_port}"
+        assert url.startswith(origin + "/login#ticket=")
+        host = {"Host": origin.removeprefix("https://")}
+        response = await client.get("/login", headers=host)
         csrf = response.cookies[auth.CSRF_COOKIE].value
         ticket = url.split("#ticket=")[1]
-        headers = {"Origin": f"https://127.0.0.1:{unused_tcp_port}", "Cookie": f"{auth.CSRF_COOKIE}={csrf}"}
+        headers = {**host, "Origin": origin, "Cookie": f"{auth.CSRF_COOKIE}={csrf}"}
         response = await client.post(entry.REDEEM_PATH, data={"csrf": csrf, "ticket": ticket}, headers=headers, allow_redirects=False)
         assert response.status == 303 and response.cookies[auth.SESSION_COOKIE]["secure"]
         assert response.cookies[auth.SESSION_COOKIE]["httponly"]
         cookie = response.cookies[auth.SESSION_COOKIE].value
-        response = await client.get("/", headers={"Cookie": f"{auth.SESSION_COOKIE}={cookie}"}, allow_redirects=False)
+        response = await client.get("/", headers={**host, "Cookie": f"{auth.SESSION_COOKIE}={cookie}"}, allow_redirects=False)
         assert response.status == 200
         assert (await client.post(entry.REDEEM_PATH, data={"csrf": csrf, "ticket": ticket}, headers=headers, allow_redirects=False)).status == 403
     finally:
