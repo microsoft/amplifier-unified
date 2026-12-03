@@ -722,6 +722,8 @@ async def test_declined_activation_republishes_waiting_only_when_derived_state_c
     state = service.state['updates']
     assert state['activation'] == 'waiting' and state['detail'] == WAITING
     assert state['forceRestartTarget'] and health.browser_view(state) is state
+    assert state['updateAction']['phase'] == 'ready'
+    assert state['updateAction']['canWait'] is True
     assert records and not state.get('pendingReplacement')
     # A second refusal with the same observations must not emit redundant state.
     count = len(records)
