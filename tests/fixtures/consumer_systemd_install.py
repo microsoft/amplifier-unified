@@ -407,13 +407,16 @@ class InstalledJourney:
             return result
         return self.effect(label, perform)
 
+    def journey_http(self, method, path, payload=None, **kwargs):
+        return self.host.http(method, path, payload, **kwargs)
+
     def action(self, step, action, args, *, refused=False):
         identity = self.action_id(step)
         if self.host.command(identity)[0] or step in self.record['actions']:
             raise RuntimeError('The original action already exists; do not replay it')
         self.record['actions'][step] = {'id': identity, 'action': action, 'status': 'issued'}
         self.save()
-        receipt = self.host.http('POST', '/api/actions', {'id': identity, 'action': action, 'args': args},
+        receipt = self.journey_http('POST', '/api/actions', {'id': identity, 'action': action, 'args': args},
                                  expected_status=409 if refused else 200)
         if refused:
             if self.host.command(identity)[0]:
@@ -425,7 +428,13 @@ class InstalledJourney:
         return receipt
 
     def state(self):
-        return self.host.http('GET', '/api/state')
+        return self.journey_http('GET', '/api/state')
+
+    def protected_state(self):
+        return self.state()
+
+    def observe_work_ready(self, directory):
+        return self.observe(lambda state: (directory / 'ready.json').exists(), 'ordinary approved foreground work')
 
     def saved_record(self, kind, identity):
         from contextlib import closing
@@ -503,7 +512,7 @@ class InstalledJourney:
 
     def protected(self, sid):
         from amplifier_web import auth
-        state = self.state()
+        state = self.protected_state()
         return {'session': self.host.session(sid), 'draft': state['view'].get('draft'),
                 'preferences': state['settings']['updates'], 'tls': proof_api().tls_material(self.host.home),
                 'server': proof_api().digest(proof_api().read(self.host.home / 'config/server.yaml')),
@@ -511,12 +520,40 @@ class InstalledJourney:
                 'dataIdentity': auth.data_identity(self.host.home),
                 'browserIdentity': proof_api().digest(proof_api().read(self.host.home / 'config/auth/session-secret', secret=True))}
 
-    def seed_chats(self):
+    def protected_equal(self, before, after):
+        return before == after
+
+    def verify_protected(self, before, after, health):
+        # Retain the actual observed value before refusing. A failed original
+        # cannot later recover an unsaved instant from a newer host readback.
+        raw = json.dumps(after, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
+        bounded = len(raw) <= 1024 * 1024
+        identity_equal = health['dataIdentity'] == self.record['beforeHealth']['dataIdentity']
+        equal = None
+        try:
+            equal = bounded and self.protected_equal(before, after)
+        finally:
+            self.record['protectionComparison'] = {'beforeSha256': proof_api().digest(before),
+                'afterSha256': proof_api().digest(raw), 'afterBytes': len(raw), 'after': after if bounded else None,
+                'snapshotBoundExceeded': not bounded, 'protectedEqual': equal, 'dataIdentityEqual': identity_equal,
+                'comparison': 'unknown' if equal is None else 'exact' if before == after else
+                    'owned-work-marker-append' if equal else 'changed'}
+            self.save()
+        if not equal or not identity_equal:
+            raise ValueError('The installed update changed protected data or identity')
+
+    def chat_id(self, role):
         import uuid
+        return ('5df78934-bd1c-5984-b104-a02c7f798b30' if role == 'work'
+                else str(uuid.uuid5(uuid.NAMESPACE_URL, CASE + '/' + role)))
+
+    def draft_args(self, held):
+        return {'patch': {'draft': 'Keep this unsent installed-update draft.'}}
+
+    def seed_chats(self):
         chats = {}
         for role in ('work', 'held'):
-            wanted = ('5df78934-bd1c-5984-b104-a02c7f798b30' if role == 'work'
-                      else str(uuid.uuid5(uuid.NAMESPACE_URL, CASE + '/' + role)))
+            wanted = self.chat_id(role)
             result = self.action(role + '-chat', 'session.create', {'id': wanted, 'title': 'Owned installed update ' + role,
                 'bundle': 'work', 'location': {'kind': 'managed'}, 'select': False,
                 'selection': {'instance': CASE, 'model': 'gpt-4.1-mini'}})
@@ -530,7 +567,7 @@ class InstalledJourney:
         self.action('held-input', 'conversation.send', {'sessionId': held, 'deliveryMode': 'after_turn',
             'text': 'Keep this original held input unsent.',
             'expectedInterruptionRevision': self.host.session(held)['interruptionRevision']})
-        self.action('draft', 'view.update', {'patch': {'draft': 'Keep this unsent installed-update draft.'}})
+        self.action('draft', 'view.update', self.draft_args(held))
         return chats
 
     def journey(self):
@@ -612,27 +649,37 @@ class InstalledJourney:
             self.exercise_update(provider, chats, before, already_checked=True)
         self.complete()
 
-    def exercise_update(self, provider, chats, before, *, already_checked=False):
-        import shlex
+    def work_spec(self, already_checked):
         import uuid
-        from concurrent.futures import ThreadPoolExecutor
-        from amplifier_web import consumer_runtime
-        from consumer_wsl_service_update import wait_for_settlement
-        held, work = chats['held'], chats['work']
         directory = self.output / ('owned-work-after-check' if already_checked else 'owned-work')
-        directory.mkdir(mode=0o700)
-        work_value = {'schemaVersion': 1, 'uid': os.getuid(), 'directory': str(directory),
+        return {'schemaVersion': 1, 'uid': os.getuid(), 'directory': str(directory),
             'nonce': uuid.uuid4().hex, 'seconds': 480,
             'python': str(self.root / 'bootstrap/python/bin/python3.13'),
             'fixtureSha256': self.value['fixtureHashes']['consumer_systemd_install.py']}
+
+    def work_ready(self, witness, value):
+        pass
+
+    def settle(self, stage):
+        from consumer_wsl_service_update import wait_for_settlement
+        return wait_for_settlement(self.host, stage, self.host.home, self.record)
+
+    def exercise_update(self, provider, chats, before, *, already_checked=False):
+        import shlex
+        from concurrent.futures import ThreadPoolExecutor
+        held, work = chats['held'], chats['work']
+        work_value = self.work_spec(already_checked)
+        directory = Path(work_value['directory'])
+        directory.mkdir(mode=0o700)
         request = directory / 'request.json'
         proof_api().write(request, work_value)
         command = shlex.join([work_value['python'], '-B', '-I', str(Path(__file__).resolve()), '--owned-work', str(request)])
         self.action('work', 'runtime.control', {'sessionId': work, 'operation': 'tool.invoke',
             'args': {'name': 'bash', 'arguments': {'command': command, 'timeout': 600}}})
-        self.observe(lambda state: (directory / 'ready.json').exists(), 'ordinary approved foreground work')
+        self.observe_work_ready(directory)
         witness = json.loads(proof_api().read(directory / 'ready.json', secret=True))
         require_work(witness, work_value)
+        self.work_ready(witness, work_value)
         self.record['workWitness'] = witness
         work_before = work_preservation(self.host.session(work))
         self.record['workPreservedBefore'] = work_before
@@ -640,7 +687,7 @@ class InstalledJourney:
         if not already_checked:
             self.action('check', 'updates.check', {})
         target = self.value['target']
-        application = self.observe(lambda state: checked_application(state, target), 'public43 check')
+        application = self.observe(lambda state: checked_application(state, target), 'public ' + target['version'] + ' check')
         self.record['publicSelection'] = application
         self.action('app', 'updates.app', {})
         updates = self.observe(lambda state: staged_application(state, target, work),
@@ -670,7 +717,7 @@ class InstalledJourney:
         if (waiting['drain'].get('waitForIdle') != {'requestId': wait_a}
                 or self.host.command(wait_a)[1].get('requestId') != wait_a):
             raise RuntimeError('The original wait lacks its persisted intent and receipt')
-        duplicate = self.host.http('POST', '/api/actions', {'id': wait_a, 'action': 'updates.waitForIdle', 'args': selected})
+        duplicate = self.journey_http('POST', '/api/actions', {'id': wait_a, 'action': 'updates.waitForIdle', 'args': selected})
         if duplicate.get('duplicate') is not True:
             raise RuntimeError('The original wait was not observed idempotently')
         # Effects are independent HTTP submissions; the server admission lock
@@ -732,13 +779,12 @@ class InstalledJourney:
             time.sleep(.1)
         stage = {'source': target['source'], 'version': target['version'],
                  'attemptId': selected['attemptId'], 'generation': selected['generation']}
-        health, final, operation, ack = wait_for_settlement(self.host, stage, self.host.home, self.record)
+        health, final, operation, ack = self.settle(stage)
         if ack is None:
             raise ValueError('The first update restart acknowledgement was not observed')
         self.record.update(firstRestartAck=ack, finalHealth=health, finalUpdates=final, settlement=operation)
         after = self.protected(held)
-        if after != before or health['dataIdentity'] != self.record['beforeHealth']['dataIdentity']:
-            raise ValueError('The installed update changed protected data or identity')
+        self.verify_protected(before, after, health)
         self.record['preservedAfter'] = after
         work_after = work_preservation(self.host.session(work))
         if work_after != work_before:
@@ -748,10 +794,18 @@ class InstalledJourney:
         if (self.record['afterService'].get('InvocationID') == self.record['beforeService'].get('InvocationID')
                 or self.record['afterService'].get('MainPID') == self.record['beforeService'].get('MainPID')):
             raise ValueError('No actual service restart was witnessed')
+        self.verify_payloads()
+        self.cleanup_chats(provider, chats, retain=already_checked)
+
+    def verify_payloads(self):
+        from amplifier_web import consumer_runtime
+        target = self.value['target']
         consumer_runtime.load_runtime(self.root / 'bootstrap', expected_sha256=target['recipe']['manifest']['sha256'])
         consumer_runtime.load_runtime(Path(self.value['controller']),
             expected_sha256=self.value['baseline']['recipe']['manifest']['sha256'])
         self.record['payloadInventories'] = 'full target and original external42 unchanged'
+
+    def cleanup_chats(self, provider, chats, *, retain):
         provider.require_no_inference()
         self.record['providerRequests'] = provider.requests
         self.action('provider-remove', 'providers.remove', {'id': CASE, 'scope': 'global'})
@@ -760,7 +814,7 @@ class InstalledJourney:
             self.action('archive-' + role, 'session.archive', {'id': sid})
         self.observe(lambda state: all(self.host.archived(sid) for sid in chats.values()), 'owned chat archive')
         self.effect('stop', lambda: stopped(self.root))
-        self.cleanup_registration(retain=already_checked)
+        self.cleanup_registration(retain=retain)
 
     def cleanup_registration(self, *, retain):
         stopped_effect = self.record['effects'].get('stop') or {}
@@ -794,7 +848,7 @@ class InstalledJourney:
         identity = self.action_id('refused-send-' + str(index + 1))
         if self.host.command(identity)[0]:
             raise RuntimeError('The refusal already belongs to an original command')
-        result = self.host.http('POST', '/api/actions', {'id': identity, 'action': 'conversation.send',
+        result = self.journey_http('POST', '/api/actions', {'id': identity, 'action': 'conversation.send',
             'args': {'sessionId': sid, 'text': 'This new input must not be admitted.'}}, expected_status=409)
         if result.get('code') != 'update_waiting_for_idle' or self.host.command(identity)[0]:
             raise RuntimeError('The new send was not refused before command admission')
@@ -904,6 +958,24 @@ def checked_application(state, target):
             or (application.get('releaseRecipe') or {}).get('sha256') != target['recipeSha256']):
         raise ValueError('The ordinary installed reader did not select the exact public update')
     return application
+
+
+def completed_application_check(state, target, before):
+    """Correlate this fixture's one admitted check, not its async receipt."""
+    import math
+    updates = state['updates']
+    if (updates.get('phase') not in {'installed', 'checking', 'available', 'checked'} or updates.get('error')
+            or not no_pending(updates) or updates.get('intentRevision') != before['intentRevision'] + 1):
+        raise ValueError('The original check failed, was superseded or has pending effects')
+    timing = updates.get('checkTiming')
+    if timing == before['checkTiming']:
+        return None  # Includes the valid queued interval before phase=checking.
+    values = [timing.get(key) for key in ('startedAt', 'finishedAt')] if isinstance(timing, dict) else []
+    values += [updates.get('lastAttempt'), updates.get('lastCheck')]
+    if (len(values) != 4 or any(type(value) not in (int, float) or not math.isfinite(value) for value in values)
+            or not values[0] <= values[2] <= values[3] <= values[1]):
+        raise ValueError('The original check has no complete successful owner timing')
+    return checked_application(state, target)
 
 
 def staged_application(state, target, work):
@@ -1103,11 +1175,151 @@ MAINTENANCE_CASE = 'installed-preference-maintenance-014144'
 MAINTENANCE_SOURCE = '948574db553786ee5f9e544a221682c639d05a84'
 STOPPED43_SHA = 'e4e33c77d6283c8187344e3b81d0b13412a100a405e6cd3b0bdd1a514431d99a'
 ORIGINAL_CHATS = ('dbbe0191-456a-5fa3-90f5-513a5189d566', '5df78934-bd1c-5984-b104-a02c7f798b30')
+MAINTENANCE_CONTINUATION = MAINTENANCE_CASE + '-after-lock-refusal'
+COORDINATION_LOCKS = frozenset(('config/.shared-settings-migration.lock',
+    'config/auth/session-secret.lock', 'config/auth/control-token.lock'))
+MAINTENANCE_SEEDS = {'appearance-seed': 'appearance.preferences.update', 'held-chat': 'session.create',
+    'held-draft': 'view.update', 'held-input': 'conversation.send', 'held-naming': 'session.naming',
+    'held-stop': 'conversation.stop', 'notifications-seed': 'notifications.save',
+    'read-before-seed': 'appearance.preferences.read', 'suggestions-seed': 'settings.update'}
+MAINTENANCE_NEXT = ('read-seeded', 'preview-abandoned', 'read-abandoned', 'preview-stale',
+    'change-after-preview', 'read-intentional-change', 'stale-apply', 'read-refused', 'preview-fresh',
+    'apply-once', 'read-defaults', 'read-restarted-defaults', 'repair-info', 'read-repaired-defaults',
+    'clear-owned-draft', 'archive-owned-chat')
+MAINTENANCE_ORIGINAL_HASHES = {
+    'request': '7b98f732d8b97f0cc9fe502b2865f6be74f05e78e1346660cad2bd4a5ab43889',
+    'original': '1ae808d450f4c7d793715aef4aa128a013278b7077d12286e29fe71236ee00aa',
+    'terminal': 'f36129176c7515c62484b41a142feeedf3bb4a7bdfdc6324299fbafa71403594',
+    'observation': '61408396a0565c6838f75df463b739737c041d6009f5ee5e5c648602488915d2',
+    'appearance': 'a9cd4692549a53ffbe99c39320bee35869fbddbae4299131cb80c25ca794cc76'}
 
 
 def maintenance_id(step):
     import uuid
     return str(uuid.uuid5(uuid.NAMESPACE_URL, MAINTENANCE_CASE + ':' + step))
+
+
+def maintenance_next_id(step):
+    import uuid
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, MAINTENANCE_CONTINUATION + ':' + step))
+
+
+def maintenance_receipt_matches(saved, delivered, host_instance):
+    """The compact HTTP route adds these two fields after owner persistence."""
+    return (isinstance(saved, dict) and isinstance(delivered, dict)
+            and not {'hostInstanceId', 'stateRevision'}.intersection(saved)
+            and type(delivered.get('stateRevision')) is int and delivered['stateRevision'] >= 0
+            and delivered == {**saved, 'hostInstanceId': host_instance,
+                              'stateRevision': delivered['stateRevision']})
+
+
+def coordination_lock(home, relative):
+    """These three FileLock entries coordinate access; they contain no data."""
+    from contextlib import ExitStack
+    import stat
+    if relative not in COORDINATION_LOCKS:
+        raise ValueError('Not a named canonical coordination lock')
+    path = home / relative
+    if path.resolve() != path:
+        raise ValueError('A coordination lock path became an alias')
+    before = path.lstat()
+    fields = ('st_dev', 'st_ino', 'st_mode', 'st_uid', 'st_nlink', 'st_size')
+    with ExitStack() as stack:
+        parents, directory, parent_fd = [], home, None
+        for segment in (None, *Path(relative).parts[:-1]):
+            directory = directory / segment if segment else directory
+            fd = os.open(segment or directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         **({'dir_fd': parent_fd} if parent_fd is not None else {}))
+            stack.callback(os.close, fd)
+            held = os.fstat(fd)
+            if not stat.S_ISDIR(held.st_mode) or held.st_uid != os.getuid() or held.st_mode & 0o022:
+                raise ValueError('A coordination lock parent is not private and owned')
+            parents.append((directory, held))
+            parent_fd = fd
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent_fd)
+        stack.callback(os.close, fd)
+        held, after = os.fstat(fd), path.lstat()
+        if (not stat.S_ISREG(held.st_mode) or held.st_uid != os.getuid()
+                or held.st_nlink != 1 or held.st_size != 0
+                or any(getattr(before, key) != getattr(held, key) or
+                       getattr(after, key) != getattr(held, key) for key in fields)):
+            raise ValueError('A coordination lock is not the same empty owned ordinary file')
+        for directory, pinned in parents:
+            current = directory.lstat()
+            if any(getattr(current, key) != getattr(pinned, key) for key in fields[:4]):
+                raise ValueError('A private coordination lock parent changed')
+        return {**dict(zip(('device', 'inode', 'mode', 'uid', 'links', 'size'),
+                           (getattr(held, key) for key in fields))),
+                'parents': {str(directory.relative_to(home)): [getattr(pinned, key) for key in fields[:4]]
+                            for directory, pinned in parents}}
+
+
+def maintenance_continuation_records(value, descriptor):
+    """Admit only the retained failed-before-snapshot original, never replay it."""
+    import re
+    closed(descriptor, ('schemaVersion', 'case', 'output', 'fixtureHashes', 'request',
+                       'original', 'terminal', 'observation', 'appearance'), 'maintenance continuation')
+    if (type(descriptor['schemaVersion']) is not int or descriptor['schemaVersion'] != 1
+            or descriptor['case'] != MAINTENANCE_CONTINUATION
+            or descriptor['output'] != value['home'] + '/' + MAINTENANCE_CONTINUATION):
+        raise ValueError('Not the distinct after-lock-refusal case')
+    paths = {
+        'request': Path(value['home']) / 'maintenance-014144-fixtures/maintenance-request.json',
+        'original': Path(value['output']) / 'maintenance.json',
+        'terminal': Path(__file__).with_name('maintenance-run-terminal.json').resolve(),
+        'observation': Path(__file__).with_name('maintenance-resume-readonly.json').resolve(),
+        'appearance': Path(__file__).with_name('maintenance-appearance-seed-shell-command.json').resolve()}
+    records = {}
+    for name, path in paths.items():
+        expected = MAINTENANCE_ORIGINAL_HASHES[name]
+        item = closed(descriptor[name], ('path', 'sha256'), 'original ' + name)
+        if item != {'path': str(path), 'sha256': expected}:
+            raise ValueError('The exact original observation binding changed')
+        raw = proof_api().read(path, secret=True)
+        if hashlib.sha256(raw).hexdigest() != expected:
+            raise ValueError('An original observation changed')
+        records[name] = json.loads(raw)
+    original, observed = records['original'], records['observation']
+    hashes = closed(descriptor['fixtureHashes'], FIXTURES, 'corrected fixture sources')
+    if (records['request'] != value or any(not re.fullmatch('[a-f0-9]{64}', str(v)) for v in hashes.values())
+            or any(hashes[name] != value['fixtureHashes'][name] for name in FIXTURES
+                   if name != 'consumer_systemd_install.py')
+            or original.get('requestDigest') != proof_api().digest(value)
+            or original.get('case') != MAINTENANCE_CASE or original.get('status') != 'failed-or-unknown'
+            or original.get('errorType') != 'ValueError'
+            or original.get('error') != 'An owned proof or identity file is not private and ordinary.'
+            or 'protected' in original or 'beforeHealth' in original
+            or set(original.get('actions', {})) != set(MAINTENANCE_SEEDS)
+            or any(row.get('id') != maintenance_id(step) or row.get('action') != MAINTENANCE_SEEDS[step]
+                   or row.get('status') != 'accepted' or row.get('receipt', {}).get('accepted') is not True
+                   for step, row in original['actions'].items())
+            or original['actions']['notifications-seed'].get('terminal') != {'phase': 'ready', 'error': None}
+            or set(original.get('effects', {})) != {'attach-client'}
+            or original['effects']['attach-client'].get('status') != 'completed'
+            or records['terminal'].get('exitCode') != 1 or records['terminal'].get('stdoutBytes') != 0
+            or observed.get('originalRecord') != original or observed.get('activeMaintenanceProcesses') != []
+            or observed.get('recoveryStateExists') is not False or observed.get('maintenance') is not None):
+        raise ValueError('The original is not the completed seed and terminal lock-reader failure')
+    return records
+
+
+def require_no_maintenance_observer(port):
+    """Only inspect same-account fixture processes and reserve the old listener port."""
+    for number, entry in enumerate(Path('/proc').iterdir()):
+        if number >= 4096:
+            raise ValueError('The process observation exceeded the bounded owned trial')
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            if entry.stat().st_uid != os.getuid():
+                continue
+            args = (entry / 'cmdline').read_bytes().split(b'\0')
+            if any(Path(os.fsdecode(arg)).name == 'consumer_systemd_install.py' for arg in args if arg):
+                raise ValueError('An original maintenance observer still runs')
+        except FileNotFoundError:
+            continue
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', port))
 
 
 def maintenance_request(value):
@@ -1138,8 +1350,12 @@ def maintenance_request(value):
 
 def maintenance_admitted(value, resource):
     """Fresh identity proof; no boot, service command, HTTP or output before it."""
-    import re
     value = maintenance_request(value)
+    return installed44_admitted(value, resource, value['release'], value['settingsSha256'])
+
+
+def installed44_admitted(value, resource, release, settings_sha256):
+    import re
     closed(resource, ('schemaVersion', 'guestUuid', 'taskId', 'uid', 'home',
                       'managerNamespace', 'initNamespace', 'managerPid', 'managerBirth'), 'resource proof')
     if (sys.platform != 'linux' or os.getuid() != 20073 or str(Path.home()) != value['home']
@@ -1170,10 +1386,10 @@ def maintenance_admitted(value, resource):
     if (str(locations['home']) != str(root / 'app') or locations['shared'] != root / 'shared'
             or Path(sys.executable).resolve() != runtime.python.resolve()
             or not Path(amplifier_web.__file__).resolve().is_relative_to(root / 'bootstrap')
-            or (runtime.manifest['version'], runtime.manifest['source']) != ('0.141.44', MAINTENANCE_SOURCE)
-            or runtime.sha256 != value['release']['manifestSha256']
-            or hashlib.sha256(proof_api().read(root / 'shared/settings.yaml')).hexdigest() != value['settingsSha256']):
-        raise ValueError('Use the actual stable installed44 interpreter, payload and retained settings')
+            or (runtime.manifest['version'], runtime.manifest['source']) != (release['version'], release['source'])
+            or runtime.sha256 != release.get('manifestSha256', (release.get('recipe') or {}).get('manifest', {}).get('sha256'))
+            or hashlib.sha256(proof_api().read(root / 'shared/settings.yaml')).hexdigest() != settings_sha256):
+        raise ValueError('Use the actual stable selected interpreter, payload and retained settings')
     registration = service.registration(root / 'app')
     if not service.registration_targets(registration[1], home=root / 'app', launcher=root / 'bin/amplifier-unified',
             workspace=locations['workspace'], ownership=locations['ownership']):
@@ -1238,30 +1454,125 @@ def repair_outcome(mode, code, frame, saved):
 
 class InstalledMaintenance(InstalledJourney):
     """One scoped Reset and intact same-version external Repair, never replay."""
-    def __init__(self, value, resource):
-        self.value = maintenance_admitted(value, resource)
-        self.root, self.output = Path(value['root']), Path(value['output'])
+    def __init__(self, value, resource, continuation=None):
+        self.continuation = maintenance_continuation_records(value, continuation) if continuation else None
+        self.value = maintenance_admitted({**value, 'fixtureHashes': continuation['fixtureHashes']}
+                                         if continuation else value, resource)
+        self.root = Path(value['root'])
+        self.output = Path(continuation['output'] if continuation else value['output'])
         self.client = maintenance_id('client')
         self.host = proof_api().Host(self.root / 'app')
         self.health(value['release'])
         self.require_idle()
+        if self.continuation:
+            self.require_continuation()
         if self.output.exists():
             raise ValueError('The original maintenance already exists; observe without replay')
+        if self.output.resolve() != self.output or self.output.parent.stat().st_uid != os.getuid():
+            raise ValueError('The distinct maintenance output is not owned')
         self.output.mkdir(mode=0o700)
         self.path = self.output / 'maintenance.json'
-        self.record = {'schemaVersion': 1, 'case': MAINTENANCE_CASE, 'requestDigest': proof_api().digest(value),
+        self.record = {'schemaVersion': 1, 'case': MAINTENANCE_CONTINUATION if continuation else MAINTENANCE_CASE,
+                       'requestDigest': proof_api().digest(value),
                        'status': 'started', 'actions': {}, 'effects': {}, 'cleanup': 'not attempted'}
+        if continuation:
+            self.record['original'] = continuation
         self.save()
 
     def action_id(self, step):
-        return maintenance_id(step)
+        return maintenance_next_id(step) if self.record.get('case') == MAINTENANCE_CONTINUATION else maintenance_id(step)
+
+    def shell_command(self, identity):
+        from contextlib import closing
+        with closing(self.host.database()) as db:
+            row = db.execute("SELECT value FROM shell_records WHERE kind='command' AND id=?", (identity,)).fetchone()
+            return (True, json.loads(row[0])) if row else (False, None)
+
+    def require_continuation(self):
+        from contextlib import closing
+        from amplifier_web import application_generations, consumer_installation, consumer_setup_operations
+        from amplifier_web.notifications import Notifications
+        original, seen, appearance = (self.continuation[key] for key in ('original', 'observation', 'appearance'))
+        attached = original['effects']['attach-client']['result']
+        health = self.health(self.value['release'])
+        if (any(health.get(key) != seen['health'].get(key) for key in ('instanceId', 'dataIdentity', 'version', 'revision'))
+                or attached.get('clientId') != self.client or attached.get('hostIdentity') != health['dataIdentity']
+                or service_state() != seen['service']
+                or consumer_installation.record(self.host.home) != seen['installed']
+                or consumer_setup_operations.read(self.root / consumer_setup_operations.RECORD) != seen['operation']
+                or self.retention() is not None
+                or application_generations.binding_bytes(self.host.home) is not None):
+            raise ValueError('The original running installation or maintenance boundary changed')
+        for step, row in original['actions'].items():
+            if step == 'appearance-seed':
+                present, cached = self.shell_command(row['id'])
+                if (not present or cached != appearance['record']
+                        or not maintenance_receipt_matches(cached['receipt'], row['receipt'], attached['hostInstanceId'])
+                        or self.host.command(row['id'])[0]):
+                    raise ValueError('The original shell-owned appearance receipt changed')
+            elif step == 'read-before-seed':
+                # This read has no durable receipt by design. Its original HTTP
+                # result and current seeded profile are independently retained.
+                if self.host.command(row['id'])[0] or self.shell_command(row['id'])[0]:
+                    raise ValueError('A nondurable original read acquired another command')
+            else:
+                expected = seen['originalCommandReceipts'][step]
+                if (list(self.host.command(row['id'])) != expected or expected[0] is not True
+                        or not maintenance_receipt_matches(expected[1], row['receipt'], attached['hostInstanceId'])):
+                    raise ValueError('An original seed command receipt changed')
+        for step in MAINTENANCE_NEXT:
+            for identity in (maintenance_id(step), maintenance_next_id(step)):
+                if self.host.command(identity)[0] or self.shell_command(identity)[0]:
+                    raise ValueError('A later maintenance command already exists; never replay')
+        for identity, receipt in seen['newCommands'].items():
+            if list(self.host.command(identity)) != receipt:
+                raise ValueError('An existing original command changed')
+        for key in ('management', 'maintenance'):
+            if self.saved_record('global', key) != seen[key]:
+                raise ValueError('The saved maintenance controls changed')
+        current_state = self.host.http('GET', '/api/state')
+        if (current_state.get('managementResults') != seen['managementResults']
+                or {key: current_state.get('updates', {}).get(key) for key in seen['updates']} != seen['updates']):
+            raise ValueError('The authenticated maintenance controls changed')
+        if (self.saved_record('global', 'settings') != seen['currentSettings']
+                or Notifications(self.host.home).read() != seen['notificationPreferences']
+                or proof_api().tls_material(self.host.home) != seen['tls']
+                or proof_api().digest(proof_api().read(self.host.home / 'config/server.yaml')) != seen['serverSha256']
+                or proof_api().digest(proof_api().read(self.host.home / 'config/auth/session-secret')) != seen['browserIdentity']):
+            raise ValueError('A retained preference, configuration or browser identity changed')
+        for sid, expected in seen['sessions'].items():
+            current = self.host.session(sid)
+            work_preservation(current)
+            if current != expected:
+                raise ValueError('A retained chat, held input or execution changed')
+        with closing(self.host.database()) as db:
+            client = db.execute('SELECT value FROM client_views WHERE id=?', (self.client,)).fetchone()
+            profile = db.execute("SELECT value FROM shell_records WHERE kind='preferences' AND id='shared-reference-v2'").fetchone()
+        if (client is None or json.loads(client[0]) != seen['ownedClientView']
+                or profile is None or json.loads(profile[0]) != seen['ownedAppearance'][0]['value']):
+            raise ValueError('The original attached client, draft or seeded profile changed')
+        for path, expected in seen['oldLedgers'].items():
+            if proof_api().digest(proof_api().read(Path(path), secret=True)) != expected:
+                raise ValueError('An earlier original ledger changed')
+        original_output = Path(self.continuation['request']['output'])
+        if proof_api().digest(proof_api().read(original_output / 'maintenance.json', secret=True)) != MAINTENANCE_ORIGINAL_HASHES['original']:
+            raise ValueError('The original failed ledger changed before continuation')
+        if any((original_output / (step + '-result.json')).exists()
+               for step in ('repair-cancel', 'repair-stale-decision', 'repair-once')):
+            raise ValueError('An original external Repair result already exists')
+        require_no_maintenance_observer(continuation_port(self.value['provider']))
+        self.require_idle()
+        if (self.health(self.value['release']).get('instanceId') != health['instanceId']
+                or service_state() != seen['service']):
+            raise ValueError('The original running host changed during admission')
 
     def api(self, method, path, payload=None):
         return self.host.http(method, path + ('&' if '?' in path else '?') + 'clientId=' + self.client, payload)
 
     def action(self, step, action, args):
         identity = self.action_id(step)
-        if self.host.command(identity)[0] or step in self.record['actions']:
+        if (self.host.command(identity)[0] or step in self.record['actions']
+                or self.record.get('case') == MAINTENANCE_CONTINUATION and self.shell_command(identity)[0]):
             raise RuntimeError('An original maintenance action already exists; never replay')
         self.record['actions'][step] = {'id': identity, 'action': action, 'status': 'issued'}
         self.save()
@@ -1324,14 +1635,17 @@ class InstalledMaintenance(InstalledJourney):
         state = self.saved_record('global', 'settings').copy()
         for key in ('suggestedMessages', 'suggestedMessagesRevision'):
             state.pop(key, None)
-        files = {}
+        files, locks = {}, {}
         for number, path in enumerate((self.host.home / 'config').rglob('*')):
             if number >= 256:
                 raise ValueError('The disposable configuration exceeds its bounded proof')
             if path.is_symlink():
                 raise ValueError('An independent private configuration became a link')
-            if path.is_file() and path != self.host.home / 'config/notifications.json':
-                files[str(path.relative_to(self.host.home))] = proof_api().digest(proof_api().read(path))
+            relative = str(path.relative_to(self.host.home))
+            if relative in COORDINATION_LOCKS:
+                locks[relative] = coordination_lock(self.host.home, relative)
+            elif path.is_file() and path != self.host.home / 'config/notifications.json':
+                files[relative] = proof_api().digest(proof_api().read(path))
         from amplifier_web.notifications import Notifications, PRESENTATION_DEFAULTS
         notification = Notifications(self.host.home).read()
         notification = {key: item for key, item in notification.items() if key not in PRESENTATION_DEFAULTS}
@@ -1350,7 +1664,7 @@ class InstalledMaintenance(InstalledJourney):
         chats = {sid: proof_api().digest(work_preservation(self.host.session(sid)))
                  for sid in (*ORIGINAL_CHATS, maintenance_id('held-chat')) if self.host.session(sid)}
         registration, contents = deployment_service.registration(self.host.home)
-        return {'chats': chats, 'settings': proof_api().digest(state), 'config': files,
+        return {'chats': chats, 'settings': proof_api().digest(state), 'config': files, 'coordinationLocks': locks,
                 'serviceRegistration': {'path': str(registration), 'sha256': proof_api().digest(contents)},
                 'connections': proof_api().digest(proof_api().read(self.root / 'shared/settings.yaml')),
                 'notificationDelivery': proof_api().digest(notification), 'otherClients': clients, 'otherAppearance': shell,
@@ -1411,13 +1725,65 @@ class InstalledMaintenance(InstalledJourney):
 
     def require_preserved(self, before, label):
         current = self.protected_maintenance()
-        if current != before:
-            changed = sorted(key for key in before if before[key] != current.get(key))
+        compared = current
+        setup_consumption = None
+        if label == 'external-repair':
+            setup_consumption = self.repair_setup_consumption(before, current)
+            compared = {**current, 'settings': setup_consumption['previousSettingsSha256']}
+        if compared != before:
+            changed = sorted(key for key in before if before[key] != compared.get(key))
             self.record['preservationFailure'] = {'phase': label, 'changedOwners': changed}
             self.save()
             raise ValueError('Independent state changed during ' + label + ': ' + ', '.join(changed))
-        self.record.setdefault('preservation', []).append({'phase': label, 'sha256': proof_api().digest(current)})
+        self.record.setdefault('preservation', []).append({'phase': label, 'sha256': proof_api().digest(current),
+            **({'setupChannelConsumption': setup_consumption} if setup_consumption else {})})
         self.save()
+
+    def repair_setup_consumption(self, before, current):
+        """Only normal Start's consumption of this exact completed Repair may differ."""
+        import re
+        from amplifier_web import consumer_installation, consumer_setup_operations, release_channel_settings
+        effect = self.record['effects'].get('repair-once') or {}
+        result = effect.get('result') or {}
+        selected = result.get('operation') or {}
+        previous = self.record.get('repairChannelSetupBefore')
+        if (effect.get('status') != 'completed' or effect.get('terminal') is not True
+                or effect.get('exitCode') != 0 or result.get('ok') is not True
+                or result.get('status') != 'installed' or result.get('canStart') is not True
+                or selected != self.record.get('repairOperation') or selected.get('root') != str(self.root)
+                or not re.fullmatch('[a-f0-9]{32}', str(selected.get('id')))
+                or not re.fullmatch('[a-f0-9]{32}', str(previous)) or previous == selected['id']
+                or result.get('root') != str(self.root) or result.get('home') != str(self.host.home)
+                or result.get('channel') != 'recommended'
+                or result.get('version') != '0.141.44' or result.get('revision') != MAINTENANCE_SOURCE
+                or (result.get('release') or {}).get('version') != '0.141.44'
+                or (result.get('release') or {}).get('revision') != MAINTENANCE_SOURCE
+                or effect.get('resultFile') != str(self.output / 'repair-once-result.json')):
+            raise ValueError('No exact completed original Repair authorizes a setup consumption')
+        if json.loads(proof_api().read(Path(effect['resultFile']), secret=True)) != result:
+            raise ValueError('The private original Repair result changed')
+        installed = consumer_installation.record(self.host.home)
+        choice = release_channel_settings._setup_choice(self.host.home)
+        operation = consumer_setup_operations.read(self.root / consumer_setup_operations.RECORD)
+        expected = {'operation': selected['id'], 'channel': 'recommended',
+                    'version': '0.141.44', 'revision': MAINTENANCE_SOURCE}
+        if (installed.get('root') != str(self.root) or installed.get('home') != str(self.host.home)
+                or choice != expected or operation.get('id') != selected['id']
+                or operation.get('phase') not in {'installed', 'ready'}):
+            raise ValueError('The private installed setup choice differs from the original Repair')
+        settings = self.saved_record('global', 'settings').copy()
+        for key in ('suggestedMessages', 'suggestedMessagesRevision'):
+            settings.pop(key, None)
+        updates = settings.get('updates') or {}
+        if (proof_api().digest(settings) != current['settings'] or updates.get('channel') != 'recommended'
+                or updates.get('channelSetupOperation') != selected['id']):
+            raise ValueError('Startup did not consume the exact completed Repair channel choice')
+        restored = {**settings, 'updates': {**updates, 'channelSetupOperation': previous}}
+        restored_hash = proof_api().digest(restored)
+        if restored_hash != before['settings']:
+            raise ValueError('A setting other than the exact Repair consumption changed')
+        return {'previous': previous, 'current': selected['id'], 'channel': 'recommended',
+                'previousSettingsSha256': restored_hash, 'currentSettingsSha256': current['settings']}
 
     def defaults(self, step, before):
         from amplifier_web.appearance_preferences import DEFAULTS
@@ -1433,6 +1799,15 @@ class InstalledMaintenance(InstalledJourney):
     def committed_reset(self, before):
         deadline = time.monotonic() + 90
         while True:
+            # The SQLite outcome commits before the existing retention owner
+            # finishes its atomic file replacements. Its later publication is
+            # the boundary for reading that still-strict private snapshot.
+            maintenance = self.saved_record('global', 'maintenance') or {}
+            if not isinstance(maintenance.get('resetRetention'), dict):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('The original Reset retention owner has not settled')
+                time.sleep(.25)
+                continue
             state = self.retention()
             added = set((state or {}).get('operations', {})) - set((before or {}).get('operations', {}))
             if len(added) > 1:
@@ -1569,11 +1944,16 @@ class InstalledMaintenance(InstalledJourney):
 
     def run(self):
         from amplifier_web import consumer_installation, consumer_setup_operations
+        if self.continuation:
+            # A second fresh observation immediately precedes the first snapshot;
+            # no attach, seed, old action ID or service Start is repeated.
+            self.require_continuation()
         with NoInference(port=continuation_port(self.value['provider'])) as provider:
-            first_client = self.attach('attach-client')
+            first_client = (self.continuation['original']['effects']['attach-client']['result']
+                            if self.continuation else self.attach('attach-client'))
             before_health = self.health(self.value['release'])
             originals = {sid: proof_api().digest(work_preservation(self.host.session(sid))) for sid in ORIGINAL_CHATS}
-            sid = self.seed()
+            sid = maintenance_id('held-chat') if self.continuation else self.seed()
             provider.require_no_inference()
             protected = self.protected_maintenance()
             if (any(protected['chats'][key] != value for key, value in originals.items())
@@ -1629,6 +2009,8 @@ class InstalledMaintenance(InstalledJourney):
                 raise ValueError('The serving app did not assess this exact external Repair target')
             binding = consumer_installation.record(self.host.home)
             old_operation = consumer_setup_operations.read(self.root / consumer_setup_operations.RECORD)
+            self.record['repairChannelSetupBefore'] = self.saved_record('global', 'settings')['updates'].get('channelSetupOperation')
+            self.save()
             service = service_state()
             cancelled, _ = self.repair('repair-cancel', 'cancel', preserved=protected)
             if consumer_installation.record(self.host.home) != binding or service_state() != service:
@@ -1681,15 +2063,957 @@ class InstalledMaintenance(InstalledJourney):
         self.save()
 
 
+RETAINED_UPDATE = 'installed-014144-to-014145-wait-cancel'
+RETAINED_QUALIFICATION = '53f9c3a75ebf08d58b3c6e94c23be8b6b4f512eea0155df72785347457f61be0'
+RETAINED_STOPPED = 'cbf0329fcc7e5a5338b7c904d98a257ca84ece64b0a05fce7220c2774f6a3992'
+RETAINED_STEPS = ('work-chat', 'held-chat', 'work-naming', 'held-naming', 'held-stop', 'held-input',
+    'draft', 'check', 'work', 'app', 'wait-a', 'cancel-a', 'wait-b', 'stale-cancel-a',
+    'refused-send-1', 'refused-send-2', 'refused-tool', 'clear-owned-draft', 'archive-work', 'archive-held')
+RETAINED_CHECK_ORIGINALS = {
+    'request': ('request-idle-guard.json', '3cf68b640d0999f4370c70f4ad7db5485b2bfcdc5c86682120e6a017f91e48c9'),
+    'journey': ('journey.json', '18631073b5bd159c101f92f6a0464a0dd5b5a933955bfef489bd1b32ce06d904'),
+    'check': ('check-refusal-readonly.json', '7c3a2e2bb5f68a59333ebb5538f681a3e168641256c92a4ab9e5cea65d311722'),
+    'protected': ('post-check-protected-readonly.json', '59e259b493bc64360cd3245455de6ad65b3d1519c087ddaea359fb9506ad1ac8'),
+}
+RETAINED_WORK_ORIGINALS = {
+    'request': ('inputs', 'request-after-check-detail.json', '40776845b64cf5e6ff58b769a9e8c3412987173f945caf3c367be9e2ef844b25'),
+    'journey': ('output', 'after-check.json', 'bb4a7341e67da0d8152bd4fa54262d83cc82d5c1ab8bd48a3bddaf92d6a97a8d'),
+    'work': ('work', 'request.json', 'ea9d600b74c4cbe1ddbce38476de408ba5074efdaf509c4ab092f7d318e73327'),
+    'ready': ('work', 'ready.json', '11f3edab6be08d28e5e9a39ebcfb2eb41113e92d1a9ffdcb6b903660fc0d9d65'),
+    'controller': ('inputs', 'work-observer-controller-terminal.json', '8d2222c37f883c3249370b26d14a2e9dfd8aeb24bced0e7569f80ee41d30af7f'),
+    'terminal': ('inputs', 'work-observer-natural-terminal.json', 'aa0a4428897122d7ecdc94f533d568497e536bd2cc0deb4012a5cd130f919412'),
+}
+RETAINED_NEXT_WORK = '7c70cb16-389e-5e99-85b1-1a22363c7197'
+RETAINED_OLD_CALL = '7c2e3fdd-1526-4719-a9be-79f905209ce1'
+RETAINED_MARKER = 'config/shared-settings-861666da4bc17215.json'
+RETAINED_MARKER_BEFORE = 'ddd6e92f65673695cb23725a4ef416e6b91e5ffadcb62db0d3154b63280e78d6'
+
+
+def retained_id(step):
+    import uuid
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, RETAINED_UPDATE + ':' + step))
+
+
+def retained_request(value):
+    import re
+    from amplifier_web.consumer_composition import validate_recipe
+    closed(value, ('schemaVersion', 'case', 'home', 'uid', 'root', 'output', 'port', 'baseline',
+                   'target', 'provider', 'fixtureHashes', 'evidence'), 'retained update request')
+    if (type(value['schemaVersion']) is not int or value['schemaVersion'] != 1
+            or value['case'] != RETAINED_UPDATE or type(value['uid']) is not int or value['uid'] != 20073
+            or value['home'] != '/home/lifecycle42' or type(value['port']) is not int or value['port'] != 18461
+            or value['root'] != value['home'] + '/Installed Amplifier 014142'
+            or value['output'] != value['home'] + '/' + RETAINED_UPDATE):
+        raise ValueError('Only the distinct retained44 update case is admitted')
+    baseline = closed(value['baseline'], ('version', 'source', 'manifestSha256', 'recipeSha256',
+        'publicGateSha256', 'completedRepairOperation'), 'genuine installed44 baseline')
+    target = closed(value['target'], ('version', 'source', 'recipe', 'recipeSha256', 'publicGateSha256'), 'public45 target')
+    if (baseline['version'] != '0.141.44' or baseline['source'] != MAINTENANCE_SOURCE
+            or baseline['manifestSha256'] != 'f40e9d333ba127e9679c80347dfca5f75d735cd2c5cc117e47c8d4b7e4208cea'
+            or baseline['recipeSha256'] != '274feafd98987dbe9a82e389dffe252898e08736d960179e2874e12e48c76888'
+            or baseline['completedRepairOperation'] != 'dbaef7c553754e638daae5ea551af329'
+            or target['version'] != '0.141.45' or target['source'] != '02f52f24395a27398085f73973ee18126867f76f'
+            or any(not re.fullmatch('[a-f0-9]{64}', str(selected[key])) for selected in (baseline, target)
+                   for key in ('recipeSha256', 'publicGateSha256'))):
+        raise ValueError('Both actual release identities must be bound before effects')
+    recipe = validate_recipe(target['recipe'], target='linux-aarch64')
+    if (recipe['version'], recipe['revision'], recipe['sequence']) != (target['version'], target['source'], 44):
+        raise ValueError('The final public45 recipe differs from its selected source')
+    if value['provider'] != {'id': CASE, 'module': 'provider-openai', 'baseUrl': 'http://127.0.0.1:44051/v1'}:
+        raise ValueError('The saved synthetic provider must remain unchanged')
+    hashes = closed(value['fixtureHashes'], FIXTURES, 'maintained sources')
+    if any(not re.fullmatch('[a-f0-9]{64}', str(item)) for item in hashes.values()):
+        raise ValueError('Every maintained source needs its tested digest')
+    evidence = closed(value['evidence'], ('qualification', 'stopped', 'targetGate'), 'original evidence')
+    for name, sha in (('qualification', RETAINED_QUALIFICATION), ('stopped', RETAINED_STOPPED),
+                      ('targetGate', target['publicGateSha256'])):
+        row = closed(evidence[name], ('path', 'sha256'), name)
+        path = Path(row['path'])
+        if row['sha256'] != sha or path.parent != Path(value['home']) / (RETAINED_UPDATE + '-inputs') or path.name != name + '.json':
+            raise ValueError('The exact original evidence or its owned input path changed')
+    return value
+
+
+def retained_evidence(value):
+    found = {}
+    for name, row in value['evidence'].items():
+        path = Path(row['path'])
+        if path.resolve() != path or path.parent.stat().st_uid != os.getuid():
+            raise ValueError('An original evidence path is aliased or foreign')
+        raw = proof_api().read(path, secret=True)
+        if hashlib.sha256(raw).hexdigest() != row['sha256']:
+            raise ValueError('An original evidence file changed')
+        found[name] = json.loads(raw)
+    baseline, target = value['baseline'], value['target']
+    qualification, seen, gate = (found[name] for name in ('qualification', 'stopped', 'targetGate'))
+    if (qualification.get('status') != 'completed-with-preserved-fixture-failures'
+            or qualification['final']['guest']['status'] != 'Stopped'
+            or qualification['final']['guest']['guestUuid'] != GUEST
+            or qualification['final']['guest']['taskId'] != TASK
+            or qualification['final']['service']['MainPID'] != '0'
+            or qualification['final']['service']['ActiveState'] != 'inactive'
+            or qualification['final']['ownedCleanupComplete'] is not True
+            or qualification['final']['threeChatWitnesses'] != seen['preservation']
+            or set(seen['preservation']) != {*ORIGINAL_CHATS, maintenance_id('held-chat')}
+            or seen['activeAppRepairFixtureProcesses'] or seen['pointer'] is not None
+            or seen['syntheticListenerClosed'] is not True or not no_pending(seen['updates'])
+            or seen['service']['MainPID'] != '0' or seen['service']['ActiveState'] != 'inactive'
+            or (seen['manifest']['version'], seen['manifest']['source'], seen['manifest']['sha256']) !=
+                (baseline['version'], baseline['source'], baseline['manifestSha256'])
+            or seen['operation']['id'] != baseline['completedRepairOperation']
+            or seen['operation']['phase'] != 'installed'
+            or gate.get('version') != target['version'] or gate.get('source') != target['source']
+            or gate.get('status') != 'public-application-and-all-six-native-package-checks-and-all-channels-passed'
+            or gate.get('normalSelections') != 18 or gate.get('sourceChecks', {}).get('failed') != 0):
+        raise ValueError('Original stopped baseline or full public45 gate is incomplete')
+    return seen
+
+
+def retained_check_original(value, descriptor):
+    """Read only the one failed pre-work observer and its later owner proof."""
+    closed(descriptor, RETAINED_CHECK_ORIGINALS, 'original retained check')
+    found = {}
+    for name, (filename, sha) in RETAINED_CHECK_ORIGINALS.items():
+        item = closed(descriptor[name], ('path', 'sha256'), 'original ' + name)
+        parent = Path(value['output']) if name == 'journey' else Path(value['home']) / (RETAINED_UPDATE + '-inputs')
+        path = parent / filename
+        if item != {'path': str(path), 'sha256': sha}:
+            raise ValueError('The exact failed check observation changed')
+        raw = proof_api().read(path, secret=True)
+        if proof_api().digest(raw) != sha:
+            raise ValueError('An original check input changed')
+        found[name] = json.loads(raw)
+    request, prior = found['request'], found['journey']
+    revised = {**request, 'fixtureHashes': {**request['fixtureHashes'],
+        'consumer_systemd_install.py': value['fixtureHashes']['consumer_systemd_install.py'],
+        'consumer_api_model.py': value['fixtureHashes']['consumer_api_model.py']}}
+    if revised != value or prior.get('requestDigest') != proof_api().digest(request):
+        raise ValueError('Continuation may change only its two tested observation fixtures')
+    expected = {'work-chat': 'session.create', 'work-naming': 'session.naming',
+        'held-chat': 'session.create', 'held-naming': 'session.naming', 'held-stop': 'conversation.stop',
+        'held-input': 'conversation.send', 'draft': 'view.update', 'check': 'updates.check'}
+    if (prior.get('case') != RETAINED_UPDATE or prior.get('phase') != 'journey'
+            or prior.get('status') != 'failed-or-unknown' or prior.get('errorType') != 'ValueError'
+            or prior.get('error') != 'The ordinary installed reader did not select the exact public update'
+            or set(prior.get('actions', {})) != set(expected)
+            or any(row.get('id') != retained_id(step) or row.get('action') != expected[step]
+                   or row.get('status') != 'accepted' for step, row in prior['actions'].items())
+            or set(prior.get('effects', {})) != {'attach-client'}
+            or prior['effects']['attach-client'].get('status') != 'completed'):
+        raise ValueError('This is not the single seeded check before work')
+    check, protected = found['check']['result'], found['protected']['result']
+    if (found['check'].get('exitCode') != 0 or found['protected'].get('exitCode') != 0
+            or check.get('readOnly') is not True or protected.get('readOnly') is not True
+            or check.get('originalSha256') != descriptor['journey']['sha256']
+            or check.get('originalControllerExited') is not True or check.get('workDirectoryAbsent') is not True
+            or protected.get('allSeededProtectedStateEqual') is not True
+            or protected.get('independentProfilesEqual') is not True
+            or protected.get('loopbackOriginalListenerClosed') is not True
+            or protected.get('snapshot') != prior['preservedBefore']
+            or protected.get('independentProfiles') != prior['originalProfiles']):
+        raise ValueError('The original check lacks terminal and preserved-state proof')
+    return prior, check, protected
+
+
+def retained_work_original(value, descriptor):
+    """The one failed observer and its naturally expired work, never a retry."""
+    closed(descriptor, RETAINED_WORK_ORIGINALS, 'original work observer')
+    parents = {'inputs': Path(value['home']) / (RETAINED_UPDATE + '-inputs'),
+               'output': Path(value['output']), 'work': Path(value['output']) / 'owned-work'}
+    found = {}
+    for name, (location, filename, sha) in RETAINED_WORK_ORIGINALS.items():
+        path = parents[location] / filename
+        if descriptor[name] != {'path': str(path), 'sha256': sha} or path.resolve() != path:
+            raise ValueError('The exact original work observer identity changed')
+        raw = proof_api().read(path, secret=True)
+        if proof_api().digest(raw) != sha:
+            raise ValueError('An immutable original work observer input changed')
+        found[name] = json.loads(raw)
+    request, prior, work, witness = (found[key] for key in ('request', 'journey', 'work', 'ready'))
+    revised = {**request, 'fixtureHashes': {**request['fixtureHashes'],
+        **{key: value['fixtureHashes'][key] for key in ('consumer_systemd_install.py', 'consumer_api_model.py')}}}
+    checked = retained_check_original(value, prior.get('originalCheck'))
+    seed, check, protected = checked
+    terminal = found['terminal'].get('result') or {}
+    if (revised != value or prior.get('requestDigest') != proof_api().digest(request)
+            or prior.get('case') != RETAINED_UPDATE or prior.get('phase') != 'after-check'
+            or prior.get('status') != 'failed-or-unknown' or prior.get('errorType') != 'RuntimeError'
+            or prior.get('error') != 'The app did not return a bounded successful response.'
+            or prior.get('effects') != {} or found['controller'].get('exitCode') != 1
+            or set(prior.get('actions', {})) != set(RETAINED_STEPS[:9])
+            or any(prior.get(key) != seed[key] for key in
+                   ('beforeHealth', 'beforeService', 'chats', 'preservedBefore', 'originalProfiles'))
+            or any(prior['actions'][key] != seed['actions'][key] for key in RETAINED_STEPS[:8])
+            or prior['actions']['work'].get('id') != retained_id('work')
+            or prior['actions']['work'].get('action') != 'runtime.control'
+            or prior['actions']['work'].get('status') != 'accepted'):
+        raise ValueError('This is not the original bounded work observer failure')
+    if (work != {'schemaVersion': 1, 'uid': value['uid'], 'directory': str(parents['work']),
+                 'nonce': '0420135844dd42b7b22a47225101a9d6', 'seconds': 480,
+                 'python': str(Path(value['root']) / 'bootstrap/python/bin/python3.13'),
+                 'fixtureSha256': request['fixtureHashes']['consumer_systemd_install.py']}
+            or witness.get('nonce') != work['nonce'] or terminal.get('workWitness') != witness
+            or found['terminal'].get('exitCode') != 0 or found['terminal'].get('stderr') != ''
+            or terminal.get('originalJourneySha256') != descriptor['journey']['sha256']
+            or any(terminal.get(key) is not True for key in ('readOnly', 'controllerExited', 'workProcessExited',
+                'listenerClosed', 'remainingElevenAbsent', 'originalsEqual', 'protectedEqual', 'independentProfilesEqual'))
+            or terminal.get('releaseExists') is not False or terminal.get('completedExists') is not False
+            or terminal.get('health') != prior['beforeHealth'] or terminal.get('service') != prior['beforeService']
+            or terminal.get('workManagement') != {'phase': 'ready', 'error': None}
+            or terminal.get('originalCheckIntent') != check['updates']['intentRevision']
+            or terminal.get('originalCheckTiming') != check['updates']['checkTiming']
+            or terminal.get('ownerPhase') != 'available' or not no_pending(terminal.get('ownerPending', {}))):
+        raise ValueError('The original work has no exact natural-terminal proof')
+    result = terminal.get('workRuntimeResult') or {}
+    body, output = result.get('result') or {}, (result.get('result') or {}).get('output') or {}
+    if (result.get('callId') != RETAINED_OLD_CALL or body.get('success') is not False or body.get('error') is not None
+            or type(output.get('returncode')) is not int or output['returncode'] != 1 or output.get('stdout') != ''
+            or not output.get('stderr', '').endswith('TimeoutError: The owned command reached its fixed bound without release\n')
+            or terminal.get('workRuntimeRow') != {'tool.invoke': result}
+            or work_preservation(terminal.get('workSession')) != work_preservation(protected['newChats']['work'])):
+        raise ValueError('The original timed-out work result or protected chat changed')
+    for step in RETAINED_STEPS:
+        expected = [False, None]
+        if step in prior['actions']:
+            expected = [True, {key: item for key, item in prior['actions'][step]['receipt'].items()
+                               if key not in ('hostInstanceId', 'stateRevision')}]
+        if terminal.get('commandReceipts', {}).get(step) != expected:
+            raise ValueError('The original nine receipts or eleven unused actions changed')
+    return {**found, 'checked': checked, 'terminal': terminal}
+
+
+class RetainedUpdatesDetail:
+    """Only the authenticated update fields used by this retained journey.
+
+    The attached chat deliberately does not open Settings. Its normal snapshot
+    omits update decisions, and detail pages contain references, not full nested
+    values. Read those decisions at one revision, without hydrating release
+    notes, diagnostic history, worker maps or unrelated state. This is fixture
+    observation, never a replacement state owner.
+    """
+    FIELDS = {
+        'phase', 'error', 'appAvailable', 'application', 'pendingApp', 'pendingRelease',
+        'pendingRestart', 'pendingReplacement', 'sequence', 'intentRevision',
+        'lastCheck', 'lastAttempt', 'checkTiming', 'blockers', 'drain',
+        'updateAction', 'applicationResult',
+    }
+    SELECT = {
+        '/updates': FIELDS,
+        '/updates/drain': {'phase', 'result', 'waitForIdle', 'target', 'attemptId', 'hostInstanceId'},
+        '/updates/applicationResult': {'phase', 'revision', 'attemptId', 'version', 'verifiedAt'},
+        '/updates/pendingRestart': {'version', 'revision', 'attemptId', 'sourceInstanceId', 'requestedAt'},
+        '/updates/pendingReplacement': {'version', 'revision', 'attemptId', 'sourceInstanceId', 'requestedAt'},
+    }
+
+    def __init__(self, api, revision):
+        if type(revision) is not int or revision < 0:
+            raise ValueError('The authenticated snapshot has no state revision')
+        self.api, self.revision = api, revision
+        self.requests, self.bytes, self.nodes = 0, 0, 0
+        self.paths = []
+
+    @staticmethod
+    def pointer(path, key):
+        return path + '/' + str(key).replace('~', '~0').replace('/', '~1')
+
+    def selected(self, path, key):
+        if path in self.SELECT:
+            return key in self.SELECT[path]
+        return not (path in {'/updates/application', '/updates/pendingApp'} and key == 'releaseNotes')
+
+    def page(self, path, offset, limit=50):
+        from urllib.parse import urlencode
+        self.requests += 1
+        if self.requests > 32:
+            raise ValueError('The required update detail exceeded its request bound')
+        self.paths.append(path)
+        value = self.api('GET', '/api/state/detail?' + urlencode(
+            {'path': path, 'limit': limit, 'offset': offset, 'revision': self.revision}))
+        self.bytes += len(json.dumps(value).encode())
+        if (self.bytes > 262144 or not isinstance(value, dict) or value.get('path') != path
+                or type(value.get('revision')) is not int or value['revision'] != self.revision
+                or type(value.get('offset')) is not int or value['offset'] != offset
+                or not {'path', 'revision', 'offset', 'nextOffset', 'type'} <= value.keys()
+                or value['nextOffset'] is not None and type(value['nextOffset']) is not int):
+            raise ValueError('The required update detail identity, revision or byte bound changed')
+        return value
+
+    def read(self, path, *, reference=None, depth=0):
+        result, kind, total, offset = None, None, None, 0
+        seen = set()
+        for _ in range(4):
+            limit = 4096 if kind == 'string' or reference and reference['type'] == 'str' else 50
+            page = self.page(path, offset, limit)
+            page_kind = page.get('type')
+            if kind is None:
+                kind, total = page_kind, page.get('total')
+                if (kind not in {'object', 'array', 'string', 'scalar'}
+                        or kind != 'scalar' and (type(total) is not int or not 0 <= total <= (8192 if kind == 'string' else 64))
+                        or reference is not None and (kind != {'dict': 'object', 'list': 'array', 'str': 'string'}.get(reference['type'])
+                            or total != reference['size'])):
+                    raise ValueError('The required update detail type or size changed')
+                result = {} if kind == 'object' else [] if kind == 'array' else '' if kind == 'string' else page.get('value')
+            expected = {'path', 'revision', 'offset', 'nextOffset', 'type'} | (
+                {'value'} if kind == 'scalar' else {'value', 'total'} if kind == 'string' else {'items', 'total'})
+            if (set(page) != expected or page_kind != kind or page.get('total') != total
+                    or kind != 'scalar' and type(page['total']) is not int):
+                raise ValueError('The required update detail changed between pages')
+            if kind == 'scalar':
+                if offset or page.get('nextOffset') is not None or 'value' not in page or isinstance(result, (dict, list, str)):
+                    raise ValueError('The required update scalar is malformed')
+                return result
+            if kind == 'string':
+                part = page.get('value')
+                if not isinstance(part, str) or len(part) > limit:
+                    raise ValueError('The required update text is malformed')
+                result += part
+                end = offset + len(part)
+            else:
+                rows = page.get('items')
+                if not isinstance(rows, list) or len(rows) > 50:
+                    raise ValueError('The required update page is malformed')
+                end = offset + len(rows)
+                for index, row in enumerate(rows, offset):
+                    if not isinstance(row, dict) or set(row) != {'key', 'path', 'value'}:
+                        raise ValueError('The required update member is malformed')
+                    key = row['key']
+                    if (kind == 'object' and (not isinstance(key, str) or key in seen)
+                            or kind == 'array' and (type(key) is not int or key != index)
+                            or row['path'] != self.pointer(path, key)):
+                        raise ValueError('The required update member identity changed')
+                    if kind == 'object':
+                        seen.add(key)
+                    if kind == 'array' or self.selected(path, key):
+                        value = self.expand(row['value'], row['path'], depth + 1)
+                        if kind == 'object':
+                            result[key] = value
+                        else:
+                            result.append(value)
+            if (end > total or page.get('nextOffset') != (end if end < total else None)
+                    or end == offset and end < total):
+                raise ValueError('The required update page is truncated or repeats')
+            if end == total:
+                if path in {'/updates/pendingRestart', '/updates/pendingReplacement'} and total and not result:
+                    raise ValueError('The pending owner has no recognized identity; it is not absent')
+                return result
+            offset = end
+        raise ValueError('The required update detail exceeded its page bound')
+
+    def expand(self, value, path, depth=0):
+        self.nodes += 1
+        if depth > 8 or self.nodes > 1024:
+            raise ValueError('The required update detail exceeded its nesting bound')
+        if isinstance(value, dict) and '$statePath' in value:
+            if (set(value) - {'$statePath', 'type', 'size', 'preview'} or value['$statePath'] != path
+                    or value.get('type') not in {'dict', 'list', 'str'}
+                    or type(value.get('size')) is not int or value['size'] < 0):
+                raise ValueError('The required update reference is malformed or foreign')
+            return self.read(path, reference=value, depth=depth)
+        if isinstance(value, dict):
+            if len(value) > 64 or '$resource' in value:
+                raise ValueError('The required update object is not a complete bounded value')
+            selected = {key: self.expand(item, self.pointer(path, key), depth + 1)
+                        for key, item in value.items() if self.selected(path, key)}
+            if path in {'/updates/pendingRestart', '/updates/pendingReplacement'} and value and not selected:
+                raise ValueError('The pending owner has no recognized identity; it is not absent')
+            return selected
+        if isinstance(value, list):
+            if len(value) > 64:
+                raise ValueError('The required update array exceeded its bound')
+            return [self.expand(item, self.pointer(path, index), depth + 1) for index, item in enumerate(value)]
+        return value
+
+    def updates(self):
+        value = self.read('/updates')
+        if not isinstance(value, dict) or not isinstance(value.get('phase'), str):
+            raise ValueError('The required update owner is missing or malformed')
+        for key, item in value.items():
+            expected = (str, type(None)) if key in {'phase', 'error', 'pendingRelease'} else (bool,) if key == 'appAvailable' else (
+                int,) if key == 'intentRevision' else (int, float, type(None)) if key in {'lastCheck', 'lastAttempt'} else (
+                list,) if key == 'blockers' else (dict, type(None))
+            if type(item) not in expected:
+                raise ValueError('A required update field has the wrong type')
+        return value
+
+
+class RetainedUpdate(InstalledJourney):
+    """One retained44 action original; later verify is read-only after controller exit."""
+    def __init__(self, value, resource, *, terminal=None, after_check=None, after_work=None):
+        from amplifier_web import consumer_installation, consumer_setup_operations, application_generations
+        self.value = retained_request(value)
+        self.original = retained_evidence(value)
+        selected = value['target'] if terminal else value['baseline']
+        installed44_admitted(value, resource, selected, self.original['protected']['connections'])
+        self.root, self.output = Path(value['root']), Path(value['output'])
+        self.client, self.active_work = retained_id('client'), None
+        self.attached = terminal is not None or after_check is not None or after_work is not None
+        self.host = proof_api().Host(self.root / 'app')
+        self.read_only = terminal is not None
+        self.path = self.output / ('verify.json' if terminal else 'after-work-observer.json' if after_work
+                                   else 'after-check.json' if after_check else 'journey.json')
+        if os.path.lexists(self.path) or not terminal and not after_check and not after_work and self.output.exists():
+            raise ValueError('The original phase exists; never replay it')
+        if terminal:
+            self.prior = self.terminal_record(terminal)
+            self.record = {'schemaVersion': 1, 'case': RETAINED_UPDATE, 'phase': 'verify',
+                'requestDigest': proof_api().digest(value), 'original': terminal, 'status': 'started'}
+            return
+        installed = consumer_installation.record(self.host.home)
+        operation = consumer_setup_operations.read(self.root / consumer_setup_operations.RECORD)
+        if (installed != self.original['installed'] or operation != self.original['operation']
+                or application_generations.binding_bytes(self.host.home) is not None):
+            raise ValueError('The genuine installed44 private binding changed')
+        self.require_idle()
+        if self.retained_protected() != self.original_protected():
+            raise ValueError('The stopped original protected state changed before admission')
+        if after_work:
+            import copy
+            self.after_work = retained_work_original(value, after_work)
+            self.after_check = self.after_work['checked']
+            self.require_work_observer_original()
+            prior = self.after_work['journey']
+            self.record = {key: copy.deepcopy(prior[key]) for key in
+                           ('beforeHealth', 'beforeService', 'chats', 'preservedBefore', 'originalProfiles')}
+            self.record.update(schemaVersion=1, case=RETAINED_UPDATE, phase='after-work-observer',
+                requestDigest=proof_api().digest(value), originalWork=after_work,
+                previousActions=copy.deepcopy(prior['actions']), previousToolCallId=RETAINED_OLD_CALL,
+                actions=copy.deepcopy(self.after_check[0]['actions']), status='started', effects={},
+                cleanup='not attempted', controller={'pid': os.getpid(), 'birth': process_birth(os.getpid())})
+            self.save()
+            return
+        if after_check:
+            import copy
+            self.after_check = retained_check_original(value, after_check)
+            prior, _, _ = self.after_check
+            self.require_checked_original()
+            self.record = {key: copy.deepcopy(prior[key]) for key in ('actions', 'beforeHealth', 'beforeService',
+                'chats', 'preservedBefore', 'originalProfiles')}
+            self.record.update(schemaVersion=1, case=RETAINED_UPDATE, phase='after-check',
+                requestDigest=proof_api().digest(value), originalCheck=after_check,
+                status='started', effects={}, cleanup='not attempted',
+                controller={'pid': os.getpid(), 'birth': process_birth(os.getpid())})
+            self.save()
+            return
+        from contextlib import closing
+        with closing(self.host.database()) as db:
+            if db.execute('SELECT 1 FROM client_views WHERE id=?', (self.client,)).fetchone():
+                raise ValueError('The new client already exists')
+        if (any(self.host.command(retained_id(step))[0] for step in RETAINED_STEPS)
+                or any(self.host.session(self.chat_id(role)) for role in ('work', 'held'))):
+            raise ValueError('A new action or chat already exists; never replay it')
+        self.output.mkdir(mode=0o700)
+        self.record = {'schemaVersion': 1, 'case': RETAINED_UPDATE, 'phase': 'journey',
+            'requestDigest': proof_api().digest(value), 'status': 'started', 'actions': {}, 'effects': {},
+            'controller': {'pid': os.getpid(), 'birth': process_birth(os.getpid())}, 'cleanup': 'not attempted'}
+        self.save()
+
+    def action_id(self, step):
+        if step not in RETAINED_STEPS:
+            raise ValueError('This retained case owns no such mutation')
+        return RETAINED_NEXT_WORK if step == 'work' and getattr(self, 'after_work', None) else retained_id(step)
+
+    def save(self):
+        import copy
+        if hasattr(self, 'update_observation'):
+            self.record['updateObservation'] = copy.deepcopy(self.update_observation)
+        super().save()
+
+    def chat_id(self, role):
+        return retained_id(role + '-chat')
+
+    def draft_args(self, held):
+        return {'sessionId': held, 'patch': {'draft': 'Keep this unsent installed-update draft.'}}
+
+    def api(self, method, path, payload=None, **kwargs):
+        if self.read_only and method != 'GET':
+            raise ValueError('Final verification cannot issue an action or attach a client')
+        if self.active_work:
+            self.require_active_work()
+        scoped = path + ('&' if '?' in path else '?') + 'clientId=' + self.client if self.attached else path
+        return self.host.http(method, scoped, payload, **kwargs)
+
+    def journey_http(self, method, path, payload=None, **kwargs):
+        return self.api(method, path, payload, **kwargs)
+
+    def protected_state(self):
+        return self.api('GET', '/api/state')
+
+    def observe_local(self, predicate, label, timeout=180):
+        # A file/archive witness has its own owner. Worker startup can publish
+        # state continuously; no unrelated HTTP revision is a prerequisite for
+        # observing that witness. The subsequent required update decisions
+        # still use the authenticated detail reader, unchanged.
+        deadline = time.monotonic() + timeout
+        while True:
+            result = predicate()
+            if result:
+                return result
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Unconfirmed original ' + label + '; no effect was retried')
+            time.sleep(.5)
+
+    def observe_work_ready(self, directory):
+        return self.observe_local(lambda: (directory / 'ready.json').exists(), 'ordinary approved foreground work')
+
+    def state(self):
+        # Keep the authenticated client view/settings, but read update decisions
+        # through their public detail boundary, not the chat's thin projection.
+        # Only an exact revision conflict plus observed advance permits a fresh
+        # passive read. Other failed responses stay fatal, even during work. No
+        # action, settings/view mutation or private Updates fallback is issued.
+        snapshot = self.api('GET', '/api/state')
+        advances = []
+        self.update_observation = {'source': '/api/state/detail', 'unsuccessfulReads': advances}
+        for attempt in range(3):
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get('updates'), dict):
+                raise ValueError('The authenticated snapshot has no Updates projection')
+            detail = RetainedUpdatesDetail(self.api, snapshot.get('revision'))
+            try:
+                updates = detail.updates()
+            except RuntimeError as error:
+                self.update_observation['failure'] = {'errorType': type(error).__name__, 'revision': detail.revision}
+                if not isinstance(error, proof_api().StateRevisionConflict):
+                    raise
+                self.update_observation['failure'].update(httpStatus=400, category='state-revision-conflict')
+                if attempt == 2:
+                    raise
+                current = self.api('GET', '/api/state')
+                if not isinstance(current, dict) or type(current.get('revision')) is not int or current['revision'] <= detail.revision:
+                    raise
+                advances.append({'errorType': type(error).__name__, 'oldRevision': detail.revision,
+                                 'newRevision': current['revision'], 'httpStatus': 400,
+                                 'category': 'state-revision-conflict'})
+                snapshot = current
+                continue
+            self.update_observation = {'source': '/api/state/detail', 'revision': detail.revision,
+                'requests': detail.requests, 'paths': detail.paths, 'bytes': detail.bytes,
+                'unsuccessfulReads': advances}
+            return {**snapshot, 'updates': updates}
+
+    def require_idle(self):
+        from amplifier_web.update_blockers import configuration_work
+        updates = self.saved_record('global', 'updates') or {}
+        drain = updates.get('drain') or {}
+        management = self.saved_record('global', 'management') or {}
+        if (not no_pending(updates) or updates.get('phase') in
+                {'checking', 'staging', 'installing', 'activating', 'awaiting_restart', 'interrupted', 'error'}
+                or drain.get('waitForIdle') or drain.get('phase') not in {None, 'released'}
+                or management.get('phase') in {'working', 'queued', 'unknown'}):
+            raise ValueError('An existing operation is active or unknown')
+        for sid in self.original['preservation']:
+            row = self.host.session(sid)
+            work_preservation(row)
+            # Host.session includes execution:null for an absent optional tree.
+            # Retain a real historical tree (including its usage object) and use
+            # the existing activity owner; object presence is not running work.
+            # The complete original row must still match the stopped witness,
+            # so changed/unknown execution cannot be admitted as historical.
+            current = {key: value for key, value in row.items() if key != 'execution' or value is not None}
+            if (row != self.original.get('sessions', {}).get(sid)
+                    or configuration_work(current) is not None):
+                raise ValueError('An original chat has active or unknown work')
+
+    def original_protected(self):
+        seen = self.original
+        return {'chats': seen['preservation'], 'settings': seen['settings'], 'tls': seen['tls'],
+            'chatLabels': {sid: {key: row.get(key) for key in ('title', 'archivedAt')}
+                           for sid, row in seen['sessions'].items()},
+            'dataIdentity': seen['dataIdentity'], 'browserIdentity': seen['browserIdentity'],
+            'registration': seen['protected']['serviceRegistration'], 'connections': seen['protected']['connections'],
+            'config': {key: item for key, item in seen['protected']['config'].items()
+                       if key != 'config/consumer-installation.json'},
+            'locks': seen['protected']['coordinationLocks'], 'view': seen['view'],
+            'retention': seen['resetRetention'], 'oldFailures': seen['oldFailures']}
+
+    def retained_protected(self):
+        from amplifier_web import deployment_service, auth
+        # The installation receipt is expected to change with the actual app
+        # selection; it is checked by the canonical installed owner at both ends.
+        # Every independent config file, preference and original chat remains exact.
+        shared = InstalledMaintenance.protected_maintenance(self)
+        return {'chats': shared['chats'], 'settings': self.saved_record('global', 'settings'),
+            'chatLabels': {sid: {key: self.host.session(sid).get(key) for key in ('title', 'archivedAt')}
+                           for sid in self.original['preservation']},
+            'tls': proof_api().tls_material(self.host.home), 'dataIdentity': auth.data_identity(self.host.home),
+            'browserIdentity': proof_api().digest(proof_api().read(self.host.home / 'config/auth/session-secret', secret=True)),
+            'registration': shared['serviceRegistration'], 'connections': shared['connections'],
+            'config': {key: item for key, item in shared['config'].items() if key != 'config/consumer-installation.json'},
+            'locks': shared['coordinationLocks'], 'view': self.saved_record('global', 'view'),
+            'retention': InstalledMaintenance.retention(self),
+            'oldFailures': {name: proof_api().digest(proof_api().read(Path(name), secret=True))
+                            for name in self.original['oldFailures']}}
+
+    def independent_profiles(self):
+        from contextlib import closing
+        with closing(self.host.database()) as db:
+            clients = db.execute('SELECT id,value FROM client_views LIMIT 101').fetchall()
+            shell = db.execute("SELECT kind,id,value FROM shell_records WHERE kind NOT IN ('change','command') LIMIT 1001").fetchall()
+            if len(clients) > 100 or len(shell) > 1000:
+                raise ValueError('The bounded independent profile evidence is too large')
+            return {'clients': {key: json.loads(raw) for key, raw in clients if key != self.client},
+                    'shell': {kind + ':' + key: json.loads(raw) for kind, key, raw in shell if key != self.client},
+                    'notifications': proof_api().digest(proof_api().read(self.host.home / 'config/notifications.json')),
+                    'archives': {sid: self.host.archived(sid) for sid in self.original['preservation']},
+                    'backupFiles': {identity: proof_api().digest(proof_api().read(
+                        self.host.home / 'backups' / identity / 'private-state.tar.gz', secret=True))
+                        for identity in self.original['resetRetention']['operations']}}
+
+    def owned_draft(self, sid):
+        from contextlib import closing
+        with closing(self.host.database()) as db:
+            row = db.execute('SELECT value FROM client_views WHERE id=?', (self.client,)).fetchone()
+            if row is None:
+                raise ValueError('The new owned client view is missing')
+            return (json.loads(row[0]).get('drafts') or {}).get(sid)
+
+    def protected(self, sid):
+        return {**super().protected(sid), 'ownedDraft': self.owned_draft(sid),
+                'originals': self.retained_protected(), 'profiles': self.independent_profiles()}
+
+    def protected_equal(self, before, after):
+        if before == after:
+            return True
+        if not isinstance(before, dict) or not isinstance(after, dict) or before.keys() != after.keys():
+            return False
+        # Compare raw snapshots; never rewrite or omit the migration marker.
+        # Only this case's known newly created work directory can be appended
+        # by the unchanged startup migration owner. Every other field is exact.
+        if 'originals' in before:
+            return ({key: value for key, value in before.items() if key != 'originals'}
+                    == {key: value for key, value in after.items() if key != 'originals'}
+                    and self.protected_equal(before['originals'], after['originals']))
+        if ('config' not in before or not isinstance(before['config'], dict) or not isinstance(after['config'], dict)
+                or {key: value for key, value in before.items() if key != 'config'}
+                != {key: value for key, value in after.items() if key != 'config'}):
+            return False
+        old, current = before['config'], after['config']
+        if (old.keys() != current.keys() or old.get(RETAINED_MARKER) != RETAINED_MARKER_BEFORE
+                or {key: value for key, value in old.items() if key != RETAINED_MARKER}
+                != {key: value for key, value in current.items() if key != RETAINED_MARKER}):
+            return False
+        path = self.host.home / RETAINED_MARKER
+        try:
+            if path.resolve() != path:
+                return False
+            raw = proof_api().read(path, secret=True)
+            if len(raw) > 4096 or proof_api().digest(raw) != current.get(RETAINED_MARKER):
+                return False
+            marker = json.loads(raw)
+            workspace = str(self.root / 'app/chats' / self.chat_id('work') / 'files')
+            if (not isinstance(marker, dict) or set(marker) != {'global', 'workspaces'} or marker['global'] is not True
+                    or not isinstance(marker['workspaces'], list) or not marker['workspaces']
+                    or any(not isinstance(item, str) for item in marker['workspaces'])
+                    or marker['workspaces'][-1] != workspace or marker['workspaces'].count(workspace) != 1
+                    or raw != json.dumps(marker, indent=2).encode()):
+                return False
+            previous = {**marker, 'workspaces': marker['workspaces'][:-1]}
+            return proof_api().digest(json.dumps(previous, indent=2).encode()) == RETAINED_MARKER_BEFORE
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            return False
+
+    def work_spec(self, already_checked):
+        if not already_checked:
+            raise ValueError('Public45 must be checked before bounded work begins')
+        if getattr(self, 'after_work', None):
+            return {**super().work_spec(False), 'directory': str(self.output / 'owned-work-after-observer'),
+                    'nonce': '4e1be962aa4950ad924f691795c15338'}
+        return {**super().work_spec(False), 'nonce': '0420135844dd42b7b22a47225101a9d6'}
+
+    def work_ready(self, witness, value):
+        self.active_work = witness, value
+
+    def require_active_work(self):
+        witness, value = self.active_work
+        require_work(witness, value)
+        directory = Path(value['directory'])
+        result = (self.saved_record('global', 'managementResults') or {}).get(self.action_id('work')) or {}
+        if (any((directory / name).exists() for name in ('release.json', 'completed.json'))
+                or result.get('phase') in {'ready', 'error'}):
+            raise ValueError('The bounded original work ended before this decision')
+
+    def effect(self, name, function):
+        if self.read_only:
+            raise ValueError('Final verification has no effect authority')
+        if name == 'release-owned-command':
+            self.require_active_work()
+        result = super().effect(name, function)
+        if name == 'release-owned-command':
+            self.active_work = None
+        return result
+
+    def require_checked_original(self):
+        prior, check, protected = self.after_check
+        if (process_birth(prior['controller']['pid']) == prior['controller']['birth']
+                or service_state() != prior['beforeService']
+                or self.health(self.value['baseline']) != prior['beforeHealth']):
+            raise ValueError('The failed controller or original service identity changed')
+        self.require_idle()
+        state = self.state()
+        updates = state['updates']
+        if (not preferences_off(state) or updates.get('blockers')
+                or any(updates.get(key) != check['updates'].get(key)
+                       for key in ('intentRevision', 'lastCheck', 'lastAttempt', 'checkTiming'))):
+            raise ValueError('The original completed check or current admission changed')
+        selected = checked_application(state, self.value['target'])
+        if selected is None:
+            raise ValueError('The original check is not terminal')
+        chats = {role: self.chat_id(role) for role in ('work', 'held')}
+        if (prior['chats'] != chats or self.protected(chats['held']) != prior['preservedBefore']
+                or self.independent_profiles() != prior['originalProfiles']
+                or any(self.host.session(sid) != protected['newChats'][role] for role, sid in chats.items())
+                or (self.output / 'owned-work').exists()):
+            raise ValueError('A seeded chat, original scope or unused work path changed')
+        for step in RETAINED_STEPS:
+            current = self.host.command(self.action_id(step))
+            expected = check['commands'][step]
+            if tuple(expected) != current or (step not in prior['actions'] and current[0]):
+                raise ValueError('An original command changed or a remaining action already exists')
+            if step in prior['actions']:
+                saved = {key: item for key, item in prior['actions'][step]['receipt'].items()
+                         if key not in ('hostInstanceId', 'stateRevision')}
+                if current != (True, saved):
+                    raise ValueError('The original accepted command receipt changed')
+        return selected
+
+    def require_work_observer_original(self):
+        seen = self.after_work
+        prior, terminal, witness = seen['journey'], seen['terminal'], seen['ready']
+        for owner in (self.after_check[0]['controller'], prior['controller'], witness):
+            if process_birth(owner['pid']) == owner['birth']:
+                raise ValueError('An original observer or bounded work process is still running')
+        directory = Path(seen['work']['directory'])
+        fd = private_directory(directory)
+        try:
+            info = os.fstat(fd)
+            if (directory.resolve() != directory
+                    or (info.st_dev, info.st_ino) != (witness['directoryDevice'], witness['directoryInode'])
+                    or any(os.path.lexists(directory / name) for name in ('release.json', 'completed.json'))):
+                raise ValueError('The original expired work directory or signals changed')
+        finally:
+            os.close(fd)
+        self.require_idle()
+        state = self.state()
+        updates = state['updates']
+        if (service_state() != prior['beforeService'] or self.health(self.value['baseline']) != prior['beforeHealth']
+                or not preferences_off(state) or updates.get('blockers') or not no_pending(updates)
+                or any(updates.get(key) != self.after_check[1]['updates'].get(key)
+                       for key in ('intentRevision', 'lastCheck', 'lastAttempt', 'checkTiming'))):
+            raise ValueError('The original check, host or current admission changed')
+        selected = checked_application(state, self.value['target'])
+        chats = prior['chats']
+        if (selected is None or self.protected(chats['held']) != prior['preservedBefore']
+                or self.independent_profiles() != prior['originalProfiles']
+                or self.host.session(chats['held']) != self.after_check[2]['newChats']['held']
+                or self.host.session(chats['work']) != terminal['workSession']
+                or self.saved_record('runtime', chats['work']) != terminal['workRuntimeRow']
+                or (self.saved_record('global', 'managementResults') or {}).get(retained_id('work')) != terminal['workManagement']
+                or self.host.command(RETAINED_NEXT_WORK) != (False, None)
+                or os.path.lexists(self.output / 'owned-work-after-observer')):
+            raise ValueError('The terminal work, protected state or new work absence changed')
+        for step in RETAINED_STEPS:
+            if self.host.command(retained_id(step)) != tuple(terminal['commandReceipts'][step]):
+                raise ValueError('An original receipt changed or a remaining action already exists')
+        return selected
+
+    def continue_after_check(self):
+        if getattr(self, 'after_work', None):
+            # Re-read immutable predecessors immediately before the one new
+            # listener/work tail. No old request or command is ever replayed.
+            self.after_work = retained_work_original(self.value, self.record['originalWork'])
+            self.record['publicSelection'] = self.require_work_observer_original()
+        else:
+            self.record['publicSelection'] = self.require_checked_original()
+        self.save()
+        with NoInference(port=continuation_port(self.value['provider'])) as provider:
+            self.exercise_update(provider, self.record['chats'], self.record['preservedBefore'], already_checked=True)
+        self.record.update(status='awaiting-stable-settlement', listenerClosed=True,
+            next='Confirm this controller has exited, observe normal stable settlement externally, then verify once')
+        self.save()
+
+    def run(self):
+        with NoInference(port=continuation_port(self.value['provider'])) as provider:
+            initial_service = service_state()
+            if initial_service.get('MainPID') == '0' and initial_service.get('ActiveState') == 'inactive':
+                self.effect('normal-start', lambda: native([self.root / 'bin/amplifier-unified', 'service', 'start', '--json'], timeout=180))
+            elif initial_service.get('ActiveState') != 'active' or int(initial_service.get('MainPID', '0')) <= 1:
+                raise ValueError('The original service state is unknown')
+            self.record['beforeHealth'] = self.health(self.value['baseline'])
+            self.record['beforeService'] = service_state()
+            self.require_idle()
+            state = self.state()
+            if (self.retained_protected() != self.original_protected() or not preferences_off(state)
+                    or state['updates'].get('blockers')):
+                raise ValueError('Normal startup changed the retained state or update preferences')
+            self.record['originalProfiles'] = self.independent_profiles()
+            InstalledMaintenance.attach(self, 'attach-client')
+            self.attached = True
+            chats = self.seed_chats()
+            before = self.protected(chats['held'])
+            queue = before['session'].get('queuedMessages') or {}
+            if (queue.get('status') != 'held' or len(queue.get('items') or []) != 1
+                    or before['ownedDraft'] != self.draft_args(chats['held'])['patch']['draft']):
+                raise ValueError('The new input was not held')
+            self.record.update(chats=chats, preservedBefore=before)
+            updates = self.state()['updates']
+            intent = updates.get('intentRevision', 0)
+            if type(intent) is not int or intent < 0:
+                raise ValueError('The original check intent cannot be observed')
+            before_check = {'intentRevision': intent, 'checkTiming': updates.get('checkTiming')}
+            self.record['checkBefore'] = before_check
+            self.action('check', 'updates.check', {})
+            self.record['publicSelection'] = self.observe(
+                lambda state: completed_application_check(state, self.value['target'], before_check), 'public45 check before work')
+            self.save()
+            self.exercise_update(provider, chats, before, already_checked=True)
+        self.record.update(status='awaiting-stable-settlement', listenerClosed=True,
+            next='Confirm this controller has exited, observe normal stable settlement externally, then verify once')
+        self.save()
+
+    def settle(self, stage):
+        from consumer_wsl_service_update import completed
+        self.record['stage'] = stage
+        deadline = time.monotonic() + 360
+        while True:
+            try:
+                health, updates = self.host.http('GET', '/api/health'), self.state()['updates']
+            except (OSError, ValueError, RuntimeError) as error:
+                self.record.setdefault('transientReadErrors', []).append(type(error).__name__)
+            else:
+                if updates.get('phase') in {'error', 'interrupted'}:
+                    raise RuntimeError('The original installed update failed')
+                if completed(health, updates, stage):
+                    return health, updates, None, updates['applicationResult']
+            if time.monotonic() >= deadline:
+                raise TimeoutError('The original first restart acknowledgement is unconfirmed')
+            time.sleep(1)
+
+    def verify_payloads(self):
+        from amplifier_web import application_generations, consumer_updates, consumer_installation
+        selected = application_generations.active(self.host.home)
+        stage = self.record['stage']
+        if not selected or any(selected.get(key) != stage[key] for key in ('generation', 'version')) or selected['revision'] != stage['source']:
+            raise ValueError('The actual active45 generation changed')
+        runtime = consumer_updates.selected_runtime(selected['folder'], selected)
+        if runtime.sha256 != self.value['target']['recipe']['manifest']['sha256']:
+            raise ValueError('The active45 payload differs from its exact target manifest')
+        if consumer_installation.baseline_runtime(self.host.home).sha256 != self.value['baseline']['manifestSha256']:
+            raise ValueError('The protected original44 bootstrap changed before controller exit')
+        self.record['payloadInventories'] = 'full selected45 and original installed44; stable settlement still pending'
+
+    def cleanup_chats(self, provider, chats, *, retain):
+        provider.require_no_inference()
+        if (chats != {role: self.chat_id(role) for role in ('work', 'held')}
+                or any(sid in self.original['preservation'] for sid in chats.values())):
+            raise ValueError('Cleanup may archive only the two new owned chats')
+        self.record['providerRequests'] = provider.requests
+        self.action('clear-owned-draft', 'view.update', {'sessionId': chats['held'], 'patch': {'draft': ''}})
+        for role, sid in chats.items():
+            self.action('archive-' + role, 'session.archive', {'id': sid})
+        self.observe_local(lambda: all(self.host.archived(sid) for sid in chats.values()), 'new owned chat archive')
+        if (not self.protected_equal(self.original_protected(), self.retained_protected())
+                or self.independent_profiles() != self.record['originalProfiles']
+                or self.owned_draft(chats['held']) != ''):
+            raise ValueError('Scoped cleanup changed an original protected scope')
+        self.record['cleanup'] = {'ownedChatsArchived': True, 'ownedDraftCleared': True,
+            'providerUnchanged': True, 'serviceRegistrationRetained': True, 'serviceStop': 'after final passive verification'}
+        self.record['cleanupSessions'] = {sid: work_preservation(self.host.session(sid)) for sid in chats.values()}
+        self.record['cleanupProfiles'] = self.independent_profiles()
+
+    def terminal_record(self, descriptor):
+        import re
+        closed(descriptor, ('path', 'sha256', 'pid', 'birth', 'exitCode'), 'original controller terminal')
+        if (descriptor['path'] not in {str(self.output / name) for name in
+                                      ('journey.json', 'after-check.json', 'after-work-observer.json')}
+                or descriptor['exitCode'] != 0
+                or type(descriptor['exitCode']) is not int or type(descriptor['pid']) is not int
+                or descriptor['pid'] <= 1 or not re.fullmatch('[1-9][0-9]*', str(descriptor['birth']))
+                or not re.fullmatch('[a-f0-9]{64}', str(descriptor['sha256']))
+                or process_birth(descriptor['pid']) == descriptor['birth']):
+            raise ValueError('The original controller has not confirmed normal exit')
+        raw = proof_api().read(Path(descriptor['path']), secret=True)
+        if proof_api().digest(raw) != descriptor['sha256']:
+            raise ValueError('The original controller outcome changed')
+        prior = json.loads(raw)
+        if Path(descriptor['path']).name == 'after-check.json':
+            if prior.get('phase') != 'after-check':
+                raise ValueError('The original continuation identity changed')
+            retained_check_original(self.value, prior.get('originalCheck'))
+        if Path(descriptor['path']).name == 'after-work-observer.json':
+            original = retained_work_original(self.value, prior.get('originalWork'))
+            if (prior.get('phase') != 'after-work-observer' or prior.get('previousActions') != original['journey']['actions']
+                    or prior.get('previousToolCallId') != RETAINED_OLD_CALL
+                    or prior.get('actions', {}).get('work', {}).get('id') != RETAINED_NEXT_WORK
+                    or prior.get('toolResult', {}).get('callId') == RETAINED_OLD_CALL):
+                raise ValueError('The successor work lineage changed')
+        if (prior.get('status') != 'awaiting-stable-settlement' or prior.get('listenerClosed') is not True
+                or prior.get('requestDigest') != proof_api().digest(self.value)
+                or prior.get('controller') != {'pid': descriptor['pid'], 'birth': descriptor['birth']}
+                or prior.get('cleanup', {}).get('providerUnchanged') is not True):
+            raise ValueError('The original action journey is incomplete or unknown')
+        require_tool_result(prior['toolResult'])
+        return prior
+
+    def verify(self):
+        from amplifier_web import consumer_installation, consumer_setup_operations, application_generations
+        from consumer_wsl_service_update import settled
+        prior = self.prior
+        health, updates = self.health(self.value['target']), self.state()['updates']
+        installed = consumer_installation.record(self.host.home)
+        operation = consumer_setup_operations.read(self.root / consumer_setup_operations.RECORD)
+        if not settled(health, updates, prior['stage'], installed, operation, application_generations.binding_bytes(self.host.home)):
+            raise ValueError('The normal stable-slot settlement has not completed; no action was issued')
+        if (not self.protected_equal(self.original_protected(), self.retained_protected())
+                or self.independent_profiles() != prior['cleanupProfiles']
+                or any(work_preservation(self.host.session(sid)) != saved or not self.host.archived(sid)
+                       for sid, saved in prior['cleanupSessions'].items()) or self.owned_draft(self.chat_id('held')) != ''):
+            raise ValueError('Stable settlement changed protected data or owned cleanup')
+        self.record.update(status='complete', health=health, settlement=operation,
+            fullManifestSha256=self.value['target']['recipe']['manifest']['sha256'],
+            protection='all original scopes equal', effects=False, serviceStop='external owner next',
+            scope={'installedPublicUpdate': True, 'waitCancel': True, 'stableSlotSettlement': True,
+                   'modelInference': False, 'graphicalUI': False})
+        self.save()
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == '--retained-public-update':
+        parser = argparse.ArgumentParser(description='One retained44-to45 Wait/Cancel journey, then passive final verification')
+        parser.add_argument('--retained-public-update', type=Path, required=True)
+        parser.add_argument('--resource', type=Path, required=True)
+        parser.add_argument('--phase', choices=('journey', 'after-check', 'after-work-observer', 'verify'), required=True)
+        parser.add_argument('--terminal', type=Path)
+        parser.add_argument('--original-check', type=Path)
+        parser.add_argument('--original-work', type=Path)
+        args = parser.parse_args()
+        if (args.phase == 'verify') != (args.terminal is not None):
+            raise ValueError('Only passive final verification consumes the original terminal descriptor')
+        if (args.phase == 'after-check') != (args.original_check is not None):
+            raise ValueError('Only the bounded after-check continuation consumes that original')
+        if (args.phase == 'after-work-observer') != (args.original_work is not None):
+            raise ValueError('Only the distinct work-observer tail consumes that original')
+        value = json.loads(proof_api().read(args.retained_public_update, secret=True))
+        resource = json.loads(proof_api().read(args.resource, secret=True))
+        terminal = json.loads(proof_api().read(args.terminal, secret=True)) if args.terminal else None
+        original_check = json.loads(proof_api().read(args.original_check, secret=True)) if args.original_check else None
+        original_work = json.loads(proof_api().read(args.original_work, secret=True)) if args.original_work else None
+        proof = RetainedUpdate(value, resource, terminal=terminal, after_check=original_check, after_work=original_work)
+        try:
+            proof.verify() if terminal else proof.continue_after_check() if original_check or original_work else proof.run()
+        except BaseException as error:
+            proof.record.update(status='failed-or-unknown', errorType=type(error).__name__, error=str(error))
+            proof.save()
+            raise
+        return
     if len(sys.argv) > 1 and sys.argv[1] == '--installed-maintenance':
         parser = argparse.ArgumentParser(description='One genuine installed44 preference Reset and external Repair')
         parser.add_argument('--installed-maintenance', type=Path, required=True)
         parser.add_argument('--resource', type=Path, required=True)
+        parser.add_argument('--continuation', type=Path)
         args = parser.parse_args()
         value = json.loads(proof_api().read(args.installed_maintenance, secret=True))
         resource = json.loads(proof_api().read(args.resource, secret=True))
-        proof = InstalledMaintenance(value, resource)
+        continuation = json.loads(proof_api().read(args.continuation, secret=True)) if args.continuation else None
+        proof = InstalledMaintenance(value, resource, continuation)
         try:
             proof.run()
         except BaseException as error:

@@ -16,6 +16,7 @@ from pathlib import Path
 import io
 import re
 import string
+import subprocess
 import sys
 import time
 import tokenize
@@ -44,6 +45,112 @@ HOSTED = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
 
 
 SUPPORTED = ((3, 13), True)  # 64-bit CPython 3.13, on any interpreter that runs these checks.
+
+
+def version_source(tmp_path, version="0.141.45", ending="\n"):
+    root = tmp_path / "candidate"
+    (root / "amplifier_web").mkdir(parents=True)
+    project = ('[project]\nname = "amplifier-unified"\nversion = "' + version + '" # keep\n'
+               '[tool.other]\nversion = "' + version + '"\n'
+               '[tool.hatch.build]\nartifacts = ["/amplifier_web/release-source.json"]\n')
+    (root / "pyproject.toml").write_text(project, encoding="utf-8", newline=ending)
+    (root / "amplifier_web/__init__.py").write_text(
+        '__version__ = "' + version + '"\nUNCHANGED = "' + version + '"\n', encoding="utf-8", newline=ending)
+    (root / ".gitignore").write_text("amplifier_web/release-source.json\n")
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+    git("init", "--quiet")
+    git("config", "core.autocrlf", "false")
+    git("add", ".")
+    git("-c", "user.name=fixture test", "-c", "user.email=fixture@example.invalid",
+        "commit", "--quiet", "-m", "original")
+    return root, git
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n"])
+def test_disposable_version_keeps_original_source_and_changes_only_two_version_values(case, tmp_path, ending):
+    root, git = version_source(tmp_path, ending=ending)
+    release = case.load("standard_account_release_test", ROOT / "scripts/release.py")
+    candidate = {"revision": git("rev-parse", "HEAD"), "version": "0.141.45"}
+    names = ("pyproject.toml", "amplifier_web/__init__.py")
+    before = {name: (root / name).read_bytes() for name in names}
+    built = case.prepare_version(root, candidate, release)
+    assert built == {"version": "0.999.0", "revision": git("rev-parse", "HEAD")}
+    assert built["revision"] != candidate["revision"]
+    assert git("rev-parse", "HEAD^") == candidate["revision"]
+    assert release.version_at(root, candidate["revision"]) == candidate["version"] == "0.141.45"
+    assert release.version_at(root) == "0.999.0" and git("status", "--porcelain") == ""
+    assert sorted(git("diff", "--name-only", "HEAD^", "HEAD").splitlines()) == sorted(names)
+    for name in names:
+        assert (root / name).read_bytes() == before[name].replace(b'"0.141.45"', b'"0.999.0"', 1)
+    release.stage_source(root, "microsoft/amplifier-unified", built["revision"], built["version"])
+    stamped = json.loads((root / "amplifier_web/release-source.json").read_text())
+    assert stamped == {"schema": 1, "repository": "microsoft/amplifier-unified", **built}
+    assert git("status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("change", ["revision", "version", "dirty", "unmatched-module", "too-high"])
+def test_disposable_version_refuses_changed_or_nonolder_candidate_without_writing(case, tmp_path, change):
+    root, git = version_source(tmp_path, version="0.999.0" if change == "too-high" else "0.141.45")
+    release = case.load("standard_account_release_refusal", ROOT / "scripts/release.py")
+    candidate = {"revision": git("rev-parse", "HEAD"), "version": release.version_at(root)}
+    if change in {"revision", "version"}:
+        candidate[change] = "0" * 40 if change == "revision" else "0.141.44"
+    elif change == "dirty":
+        (root / "another.txt").write_text("unrelated input")
+    elif change == "unmatched-module":
+        (root / "amplifier_web/__init__.py").write_text('__version__ = "0.141.44"\n')
+        git("-c", "user.name=fixture test", "-c", "user.email=fixture@example.invalid",
+            "commit", "--quiet", "-am", "mismatch")
+        candidate["revision"] = git("rev-parse", "HEAD")
+    before = [(root / name).read_bytes() for name in ("pyproject.toml", "amplifier_web/__init__.py")]
+    head = git("rev-parse", "HEAD")
+    with pytest.raises((AssertionError, ValueError)):
+        case.prepare_version(root, candidate, release)
+    assert git("rev-parse", "HEAD") == head
+    assert [(root / name).read_bytes() for name in ("pyproject.toml", "amplifier_web/__init__.py")] == before
+
+
+def test_prepare_records_both_original_candidate_and_disposable_build(case, tmp_path, monkeypatch):
+    root, git = version_source(tmp_path)
+    original = {"revision": git("rev-parse", "HEAD"), "version": "0.141.45"}
+    release = case.load("standard_account_release_preparation", ROOT / "scripts/release.py")
+    stage, exchange = tmp_path / "stage", tmp_path / "exchange"
+    uv = tmp_path / "uv.exe"
+    uv.write_bytes(b"fixture")
+    tree = tmp_path / "git"
+    (tree / "cmd").mkdir(parents=True)
+    (tree / "cmd/git.exe").write_bytes(b"fixture")
+    real_output = subprocess.check_output
+    def output(argv, **kwargs):
+        return str(tree / "mingw64/libexec/git-core") if argv == ["git", "--exec-path"] else real_output(argv, **kwargs)
+    def build_setup(folder):
+        folder.mkdir()
+        path = folder / "checks.exe"
+        path.write_bytes(b"fixture")
+        return path
+    def build(argv, **kwargs):
+        assert argv[:3] == [str(uv), "build", "--wheel"]
+        folder = Path(argv[-1]); folder.mkdir()
+        (folder / "amplifier_unified-0.999.0-py3-none-any.whl").write_bytes(b"fixture wheel")
+        return {"exitCode": 0}
+    saved = {}
+    monkeypatch.setattr(case, "ROOT", root)
+    monkeypatch.setattr(case, "FILES", ())
+    monkeypatch.setattr(case, "folders", lambda: (stage, exchange))
+    monkeypatch.setattr(case.shutil, "which", lambda _: str(uv))
+    monkeypatch.setattr(case.subprocess, "check_output", output)
+    monkeypatch.setattr(case, "load", lambda name, _: release if name == "standard_account_release"
+                        else SimpleNamespace(build=build_setup))
+    monkeypatch.setattr(case, "execute", build)
+    monkeypatch.setattr(case, "save", lambda name, value: saved.__setitem__(name, value.copy()))
+    assert case.prepare() is True
+    built = {"version": "0.999.0", "revision": git("rev-parse", "HEAD")}
+    for name in ("prepared.json", "preparation.json"):
+        assert saved[name]["candidate"] == original
+        assert saved[name]["builtAs"] == built
+        assert {key: saved[name][key] for key in built} == built
+    assert json.loads((stage / "prepared.json").read_text())["candidate"] == original
 
 
 def test_the_fixture_runs_on_a_hosted_runner_with_its_opt_in(case):
@@ -259,6 +366,60 @@ def test_a_failed_step_keeps_its_exact_text_and_later_steps_are_not_reached(case
     assert lines[2] == "FAILED: three -- Not reached"
     assert [line for line in lines[3:] if not line.startswith("NOT SHOWN: ")] == []
     assert len(lines) == 3 + len(case.NOT_SHOWN)
+
+
+@pytest.mark.parametrize("message,reason", [
+    ("Task did not finish normal shutdown; custody retained, no force-stop attempted.", "shutdown-not-finished"),
+    ("Task runtime changed while stopping; reconcile before retrying.", "runtime-changed"),
+    ("Task definition changed while stopping; reconcile status.", "task-changed"),
+    ("Task still has a running instance; no force-stop attempted.", "task-still-running"),
+    ("No verified task runtime receipt; reconcile task status before stopping.", "runtime-unverified"),
+    ("Task PID identity changed; no stop request was sent.", "process-changed"),
+])
+def test_wrapped_stop_failure_keeps_fixed_cause_without_replacing_original_result(case, tmp_path, message, reason):
+    from amplifier_web.windows_consumer import Unfinished
+    steps = case.Steps(tmp_path / "report.json", ("Stop", "second start"))
+    steps.begin("Stop")
+    steps.failed(Unfinished("stop-app", RuntimeError(message)))
+    assert steps.finish() is False
+    result = json.loads((tmp_path / "report.json").read_text())
+    assert result["error"] == result["steps"][0]["reason"] == "Unfinished: stop-app"
+    assert result["steps"][1]["reason"] == "Not reached"
+    assert result["stopFailure"] == {"step": "stop-app", "errorType": "RuntimeError", "reason": reason, "where": []}
+    assert message not in json.dumps(result)
+
+
+def test_wrapped_stop_failure_keeps_codes_and_owned_source_locations_not_private_details(case):
+    from amplifier_web.windows_consumer import Unfinished
+    namespace = {}
+    exec(compile('def request_stop(depth):\n'
+                 '    private_value = "never export this local"\n'
+                 '    if depth: return request_stop(depth - 1)\n'
+                 '    error = PermissionError(13, "never export this text", "/private/file")\n'
+                 '    error.winerror = 5\n'
+                 '    raise error\n', '/private/checkout/windows_task_runtime.py', 'exec'), namespace)
+    try:
+        namespace["request_stop"](6)
+    except PermissionError as cause:
+        facts = case.stop_failure(Unfinished("stop-app", cause))
+    assert facts == {"step": "stop-app", "errorType": "PermissionError", "errno": 13, "winerror": 5,
+                     "reason": "unclassified", "where": [
+                         {"file": "windows_task_runtime.py", "function": "request_stop", "line": 3}] * 3 + [
+                         {"file": "windows_task_runtime.py", "function": "request_stop", "line": 6}]}
+    assert "private" not in json.dumps(facts) and "never export" not in json.dumps(facts)
+
+
+def test_wrapped_stop_failure_never_formats_an_unknown_cause_or_invalid_code(case):
+    from amplifier_web.windows_consumer import Unfinished
+    class PrivateFailure(RuntimeError):
+        def __str__(self):
+            raise AssertionError("must not format")
+    cause = PrivateFailure("a private connection value")
+    cause.winerror, cause.errno = "private value", True
+    assert case.stop_failure(Unfinished("stop-app", cause)) == {
+        "step": "stop-app", "errorType": "other", "reason": "unclassified", "where": []}
+    assert case.stop_failure(Unfinished("status", cause)) is None
+    assert case.stop_failure(cause) is None
 
 
 def refused(times, error, tries, limit=50):

@@ -285,6 +285,7 @@ On December 3, 2026, the retained clocks for 0.141.42 and 0.141.43 began at
 | 0.141.42 ([package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47142191116), [native smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47144239869)) | **42m16s** | **37m16s** | **59m09.8s** |
 | 0.141.43 ([package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47147128750), [native smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47149122896)) | **20m42s** | **15m42s** | **37m46.4s** |
 | 0.141.44 ([package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47162169633), [native smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47163235293)) | **34m07.8s** | **29m07.8s** | **45m17.1s** |
+| 0.141.45 ([package smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47171786633), [native smoke](https://github.com/microsoft/amplifier-unified/actions/runs/47173946622)) | **27m01.1s** | **22m01.1s** | **45m48.8s** |
 
 Full delivery ends at the ordinary public reader's confirmation of all 18
 selections, after six native package checks; it does not include live adoption or
@@ -302,6 +303,17 @@ smoke took **3m40s** from **17:22:05 UTC**. Original documentation/assertion
 failures, their corrections and the installed Wait defect integration remain
 on the same clock. The five-minute target was missed; installed Repair, Reset
 and live adoption remain separate outcomes.
+
+The 0.141.45 clock began at **17:49:18.909018 UTC**, reached package smoke at
+**18:16:20 UTC**, and all 18 ordinary selections at **18:35:07.753085 UTC**.
+It retains the three original canonical-client test failures and their one
+corrected source selection. Corrected Fast took **3m57s**, automatic publication
+through package smoke **3m17s**, and the six native checks **4m04s**. Ordinary
+Experimental cache propagation added **4m57.4s**. The two local builds took
+**9.241s** and **9.266s**, with identical production client bytes. Source checks
+ended with **49 passes and three declared skips**. Signed Mac 0.1.19 remained
+separate from installation verification on the offline test host; package and
+channel delivery did not claim that installed result.
 
 The 0.141.43 local nightly-checker run retained **82 passes and three failures**
 on unchanged inputs: its fake commands were bypassed and real dependency checks
