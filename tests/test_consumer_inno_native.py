@@ -1,7 +1,8 @@
 """Admission, provenance and no-replay contracts of actual hosted Inno tests."""
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 import ctypes
 import importlib.util
+import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -613,7 +614,7 @@ def test_x64_fresh_scope_does_not_replay_arm_foreground_tests():
     assert case.phases({"target": "windows-x86_64"}) == ("fresh", "seed", "repair", "retained")
     assert case.entry_scope({"target": "windows-x86_64"}) == {
         "browserScope": "not opened",
-        "nativeScope": "installed x64 native inventory and process absence; entry, rendering and foreground not tested"}
+        "nativeScope": "installed x64 native inventory and background process binding; entry, rendering and foreground not tested"}
     assert case.phases({"target": "windows-aarch64"}) == ("fresh", "native", "seed", "repair", "retained")
     assert "installed ARM/WebView2/header/zoom" in case.entry_scope({"target": "windows-aarch64"})["nativeScope"]
 
@@ -621,7 +622,10 @@ def test_x64_fresh_scope_does_not_replay_arm_foreground_tests():
 @pytest.mark.parametrize("seed", [None, {"finished": False, "ok": True}, {"finished": True, "ok": False},
     {"finished": True, "ok": True},
     {"finished": True, "ok": True, "nativeInventory": {"selection": X64_DESKTOP, "verified": True, "processesAbsent": False}},
-    {"finished": True, "ok": True, "nativeInventory": {"selection": ARM_DESKTOP, "verified": True, "processesAbsent": True}}])
+    {"finished": True, "ok": True, "nativeInventory": {"selection": X64_DESKTOP, "verified": True,
+        "processes": {"inspected": False, "backgroundCompanions": 0}}},
+    {"finished": True, "ok": True, "nativeInventory": {"selection": ARM_DESKTOP, "verified": True,
+        "processes": {"inspected": True, "backgroundCompanions": 1}}}])
 def test_x64_repair_requires_actual_fresh_seed_and_exact_native_inventory(tmp_path, monkeypatch, seed):
     root, installer = tmp_path / "Amplifier", tmp_path / "original.exe"
     root.mkdir()
@@ -636,27 +640,28 @@ def test_x64_repair_requires_actual_fresh_seed_and_exact_native_inventory(tmp_pa
                      "installerSha256": case.sha(installer), "channel": "recommended"})
 
 
-def test_x64_repair_rechecks_absence_after_verified_seed(tmp_path, monkeypatch):
+def test_x64_repair_rechecks_same_native_after_verified_seed_with_running_companion(tmp_path, monkeypatch):
     root, installer = tmp_path / "Amplifier", tmp_path / "original.exe"
     (root / "host/python").mkdir(parents=True)
     (root / "host/python/python.exe").write_bytes(b"installed python")
     installer.write_bytes(b"original installer")
     (tmp_path / "seed.json").write_text(json.dumps({"finished": True, "ok": True,
-        "nativeInventory": {"selection": X64_DESKTOP, "verified": True, "processesAbsent": True}}))
+        "nativeInventory": {"selection": X64_DESKTOP, "verified": True,
+                            "processes": {"inspected": True, "backgroundCompanions": 1}}}))
     monkeypatch.setattr(case.account, "installation_folder", lambda: root)
     calls = []
-    def absence(selected_root):
-        assert selected_root == root
-        calls.append("absence")
+    def checked(selected_root, prepared):
+        assert selected_root == root and prepared["target"] == "windows-x86_64"
+        calls.append("same-native")
     def run(command, **options):
-        assert command[0] == str(installer) and calls == ["absence"]
+        assert command[0] == str(installer) and calls == ["same-native"]
         calls.append("repair")
         return SimpleNamespace(returncode=0)
-    monkeypatch.setattr(case, "native_before_repair", absence)
+    monkeypatch.setattr(case, "native_before_repair", checked)
     monkeypatch.setattr(case.subprocess, "run", run)
     assert case.install(tmp_path, tmp_path, "repair", {"target": "windows-x86_64", "installer": str(installer),
         "installerSha256": case.sha(installer), "channel": "recommended"})["ok"] is True
-    assert calls == ["absence", "repair"]
+    assert calls == ["same-native", "repair"]
 
 
 @pytest.fixture
@@ -931,80 +936,84 @@ def test_process_left_after_native_checks_cannot_count_as_a_pass(installed_nativ
     assert report["ok"] is False and report.get("nativeProcessesAbsent") is not True
 
 
-def test_repair_is_held_if_a_native_process_remains(installed_native, monkeypatch):
+def test_repair_is_held_if_native_process_binding_is_unknown(installed_native, monkeypatch):
     n = installed_native
     installer = n.exchange / "original.exe"
     installer.write_bytes(b"original installer")
     (n.exchange / "native.json").write_text(json.dumps({"finished": True, "ok": True}))
     monkeypatch.setattr(case.account, "installation_folder", lambda: n.root)
-    def held(root):
-        assert root == n.root
-        raise AssertionError("An installed native process remains")
+    def held(root, prepared):
+        assert root == n.root and prepared["target"] == "windows-aarch64"
+        raise AssertionError("An unexpected process references the installed native files")
     monkeypatch.setattr(case, "native_before_repair", held, raising=False)
-    with pytest.raises(AssertionError, match="native process remains"):
+    with pytest.raises(AssertionError, match="unexpected process"):
         case.install(n.exchange, n.exchange, "repair", {**n.prepared, "installer": str(installer),
                      "installerSha256": case.sha(installer)})
     assert n.calls == []
 
 
-@pytest.mark.parametrize("outcome", ["absent", "present", "timeout"])
+@pytest.mark.parametrize("outcome", ["verified", "unknown", "timeout", "changed", "unbounded"])
 def test_repair_probe_uses_installed_python_and_requires_confirmed_exit(tmp_path, monkeypatch, outcome):
     root, calls = tmp_path / "Amplifier", []
+    prepared = {"target": "windows-x86_64"}
+    observed = {"selection": X64_DESKTOP, "verified": True,
+                "processes": {"inspected": True, "backgroundCompanions": 1}}
     def run(command, **kwargs):
         calls.append((command, kwargs))
         assert command[:4] == [str(root / "host/python/python.exe"), "-I", "-B", "-c"]
-        assert command[-1] == str(root)
+        assert command[-3:] == [str(Path(case.__file__).resolve()), str(root), prepared["target"]]
         compile(command[4], "native-process-probe", "exec")
-        assert "from amplifier_web.application_retention import process_references" in command[4]
-        assert kwargs == {"stdout": case.subprocess.DEVNULL, "stderr": case.subprocess.DEVNULL, "timeout": 30}
+        assert "native_running_inventory" in command[4]
+        assert kwargs == {"stdout": case.subprocess.PIPE, "stderr": case.subprocess.DEVNULL, "timeout": 30}
         if outcome == "timeout":
             raise case.subprocess.TimeoutExpired(command, 30)
-        return SimpleNamespace(returncode=0 if outcome == "absent" else 1)
+        value = {**observed, "selection": ARM_DESKTOP} if outcome == "changed" else observed
+        raw = json.dumps(value).encode() if outcome != "unbounded" else b"x" * (64 * 1024 + 1)
+        return SimpleNamespace(returncode=1 if outcome == "unknown" else 0, stdout=raw)
     monkeypatch.setattr(case.subprocess, "run", run)
-    if outcome == "absent":
-        assert case.native_before_repair(root) is None
+    if outcome == "verified":
+        assert case.native_before_repair(root, prepared) == observed
     else:
         with pytest.raises((AssertionError, case.subprocess.TimeoutExpired)):
-            case.native_before_repair(root)
+            case.native_before_repair(root, prepared)
     assert len(calls) == 1
 
 
 @pytest.mark.parametrize("desktop_running", [False, True])
-def test_repair_probe_does_not_find_itself_in_canonical_process_search(tmp_path, monkeypatch, desktop_running):
-    from amplifier_web import application_retention
-    root, calls, searched = tmp_path / "Amplifier", [], []
-    desktop = str(root / "bin/desktop")
-    canonical_references = application_retention.process_references
+def test_repair_probe_uses_real_fixture_and_does_not_find_itself(installed_native, monkeypatch, desktop_running):
+    from amplifier_web import application_retention, windows_consumer_shell, windows_task_runtime
+    n, calls, seen = installed_native, [], []
+    desktop = str(n.executable.parent)
+    monkeypatch.setattr(application_retention, "_own_windows_pids", lambda: [11, 12] if desktop_running else [11])
     def run(command, **kwargs):
         calls.append(command)
-        # Windows reports both executable and command line, including this
-        # probe's inline source and every argument. Excluding its PID would
-        # hide the regression rather than prove a safe probe command.
         own_text = command[0] + "\n" + case.subprocess.list2cmdline(command)
         assert desktop not in own_text
-        text = own_text + ("\n" + str(root / "bin/desktop/Amplifier.exe") if desktop_running else "")
-        def references(paths):
-            searched.append(paths)
-            return canonical_references(paths)
+        @contextmanager
+        def process(pid, **options):
+            assert options == {"query_only": True, "command_line": True}
+            seen.append(pid)
+            yield {"image": command[0] if pid == 11 else str(n.executable),
+                   "commandLine": case.subprocess.list2cmdline(command) if pid == 11 else
+                       case.subprocess.list2cmdline([str(n.executable), "--background-installation",
+                           "AmplifierUnified-" + windows_consumer_shell.identity(n.root)])}
         with monkeypatch.context() as child:
-            child.setattr(application_retention, "process_text", lambda: text)
-            child.setattr(application_retention, "process_references", references)
-            child.setattr(sys, "argv", ["-c", command[-1]])
-            with pytest.raises(SystemExit) as result:
+            child.setattr(windows_task_runtime, "process", process)
+            child.setattr(sys, "argv", ["-c", *command[-3:]])
+            output = io.StringIO()
+            with redirect_stdout(output):
                 exec(compile(command[4], "native-process-probe", "exec"), {})
-        return SimpleNamespace(returncode=result.value.code)
+        return SimpleNamespace(returncode=0, stdout=output.getvalue().encode())
     monkeypatch.setattr(case.subprocess, "run", run)
-    if desktop_running:
-        with pytest.raises(AssertionError, match="absence was not verified"):
-            case.native_before_repair(root)
-    else:
-        assert case.native_before_repair(root) is None
-    assert len(calls) == 1 and searched == [[desktop]]
+    result = case.native_before_repair(n.root, n.prepared)
+    assert result == {"selection": ARM_DESKTOP, "verified": True,
+                      "processes": {"inspected": True, "backgroundCompanions": int(desktop_running)}}
+    assert len(calls) == 1 and seen == ([11, 12] if desktop_running else [11])
 
 
 @pytest.mark.parametrize("target", ["windows-aarch64", "windows-x86_64"])
-def test_combined_model_preparation_verifies_inventory_without_browser_or_tray(installed_native, monkeypatch, target):
-    from amplifier_web import windows_consumer
+def test_combined_model_preparation_allows_normal_companion_without_browser_input(installed_native, monkeypatch, target):
+    from amplifier_web import application_retention, windows_consumer, windows_consumer_shell, windows_task_runtime
     n, opened = installed_native, []
     expected = ARM_DESKTOP if target == "windows-aarch64" else X64_DESKTOP
     n.prepared.update(target=target, desktop=dict(expected))
@@ -1015,9 +1024,19 @@ def test_combined_model_preparation_verifies_inventory_without_browser_or_tray(i
         assert root == n.root and selection == expected
         n.verification.append((root, selection))
     monkeypatch.setattr(n.desktop, "verified", verified)
+    @contextmanager
+    def process(pid, **options):
+        assert pid == 42 and options == {"query_only": True, "command_line": True}
+        yield {"image": str(n.executable), "commandLine": case.subprocess.list2cmdline([
+            str(n.executable), "--background-installation", "AmplifierUnified-" + windows_consumer_shell.identity(n.root)])}
+    monkeypatch.setattr(application_retention, "_own_windows_pids", lambda: [42])
+    monkeypatch.setattr(windows_task_runtime, "process", process)
     async def launch(root, *, open_browser):
         assert root == n.root
         opened.append(open_browser)
+        # The ordinary supervised start launches this companion even when
+        # foreground/browser opening is false; the old absence guard refuses it.
+        n.references.append(str(n.executable.parent))
         return {"native": {"opened": True}}
     monkeypatch.setattr(windows_consumer, "launch", launch)
     monkeypatch.setattr(case, "bound_host", lambda prepared: (n.root, {"home": n.root / "app"}))
@@ -1029,8 +1048,72 @@ def test_combined_model_preparation_verifies_inventory_without_browser_or_tray(i
         case.model(n.exchange, n.exchange, "retained", n.prepared, steps)
     assert opened == [False]
     assert n.verification == [(n.root, expected)]
-    assert steps.report["nativeInventory"] == {"selection": expected, "verified": True, "processesAbsent": True}
+    assert steps.report["nativeInventory"] == {"selection": expected, "verified": True,
+        "processes": {"inspected": True, "backgroundCompanions": 1}}
     assert n.calls == []
+
+
+@pytest.mark.parametrize("problem", ["other-image", "other-binding", "self-test", "unreadable", "enumeration"])
+def test_running_native_inventory_refuses_unknown_references(installed_native, monkeypatch, problem):
+    from amplifier_web import application_retention, windows_consumer_shell, windows_task_runtime
+    n = installed_native
+    arguments = [str(n.executable), "--background-installation",
+                 "AmplifierUnified-" + windows_consumer_shell.identity(n.root)]
+    if problem == "other-binding":
+        arguments[-1] = "AmplifierUnified-" + "f" * 16
+    if problem == "self-test":
+        arguments[1:] = ["--workspace-self-test"]
+    def pids():
+        if problem == "enumeration":
+            raise ValueError("Current-account process enumeration is incomplete")
+        return [42]
+    @contextmanager
+    def process(pid, **options):
+        assert pid == 42 and options == {"query_only": True, "command_line": True}
+        if problem == "unreadable":
+            raise PermissionError("private process information unavailable")
+        yield {"image": str(n.executable) if problem != "other-image" else str(n.root / "other.exe"),
+               "commandLine": case.subprocess.list2cmdline(arguments)}
+    monkeypatch.setattr(application_retention, "_own_windows_pids", pids)
+    monkeypatch.setattr(windows_task_runtime, "process", process)
+    with pytest.raises((AssertionError, PermissionError, ValueError)):
+        case.native_running_inventory(n.root, n.prepared)
+    assert n.calls == []
+
+
+def test_running_native_inventory_retains_only_closed_process_facts(installed_native, monkeypatch):
+    from amplifier_web import application_retention, windows_task_runtime
+    n = installed_native
+    monkeypatch.setattr(application_retention, "_own_windows_pids", lambda: [41, 42])
+    @contextmanager
+    def process(pid, **options):
+        assert options == {"query_only": True, "command_line": True}
+        # Ended PID and an unrelated process do not reference native files.
+        yield None if pid == 41 else {"image": "unrelated.exe", "commandLine": "unrelated.exe private-input"}
+    monkeypatch.setattr(windows_task_runtime, "process", process)
+    result = case.native_running_inventory(n.root, n.prepared)
+    assert result == {"selection": ARM_DESKTOP, "verified": True,
+                      "processes": {"inspected": True, "backgroundCompanions": 0}}
+    assert "private-input" not in json.dumps(result) and "unrelated.exe" not in json.dumps(result)
+
+
+def test_running_native_inventory_keeps_bounded_observation(installed_native, monkeypatch):
+    from amplifier_web import application_retention, windows_task_runtime
+    n = installed_native
+    monkeypatch.setattr(application_retention, "_own_windows_pids", lambda: [42])
+    monkeypatch.setattr(windows_task_runtime, "process", lambda *args, **options: pytest.fail("Expired observation opened a process"))
+    clock = iter([0, 31])
+    monkeypatch.setattr(case.time, "monotonic", lambda: next(clock))
+    with pytest.raises(AssertionError, match="exceeded its bound"):
+        case.native_running_inventory(n.root, n.prepared)
+
+
+@pytest.mark.parametrize("processes", [None, {}, {"inspected": False, "backgroundCompanions": 0},
+    {"inspected": True, "backgroundCompanions": True}, {"inspected": True, "backgroundCompanions": -1},
+    {"inspected": True, "backgroundCompanions": 65537}, {"inspected": True, "backgroundCompanions": 1, "unknown": True}])
+def test_native_inventory_receipt_cannot_hide_unknown_process_observation(processes):
+    assert not case.native_inventory_verified({"selection": X64_DESKTOP, "verified": True,
+                                              "processes": processes}, X64_DESKTOP)
 
 
 def test_online_lane_is_opt_in_and_only_one_step_receives_model_key():

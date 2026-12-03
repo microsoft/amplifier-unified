@@ -5,9 +5,10 @@ Never run on a kept PC. Inno /SILENT leaves a visible progress window; it does
 not qualify wizard interaction. Model phases use the installed native Python
 and pinned local HTTPS. The test answers the exact native certificate question.
 Combined ARM packages execute their installed native self-tests, whose windows,
-server and private profile must close before repair. No normal tray entry is
-started. Combined x64 coverage checks the installed native inventory, not native
-entry or rendering; the RDP task is not proof of foreground eligibility.
+server and private profile must close before the normal service starts. That
+service may start its ordinary background companion. Combined x64 coverage
+checks the installed native inventory and exact background process binding, not
+native entry or rendering; the RDP task is not proof of foreground eligibility.
 The opt-in current-account path keeps the already signed-in runner account;
 its elevated-account evidence never qualifies the standard-user path.
 The retained-native mode uses only original native bytes and synthetic loopback
@@ -474,7 +475,7 @@ def entry_scope(prepared):
         return {"browserScope": "not opened; installed ARM native self-tests use synthetic pages",
                 "nativeScope": "installed ARM/WebView2/header/zoom; no normal tray entry or real-account native sign-in"}
     return {"browserScope": "not opened",
-            "nativeScope": "installed x64 native inventory and process absence; entry, rendering and foreground not tested"}
+            "nativeScope": "installed x64 native inventory and background process binding; entry, rendering and foreground not tested"}
 
 
 def native_absent(root):
@@ -513,15 +514,59 @@ def native_selection(root, prepared, *, evidence=None):
     return expected
 
 
-def native_before_repair(root):
+def native_running_inventory(root, prepared):
+    """Admit only the service's exact companion; unknown references stay closed."""
+    from amplifier_web.application_retention import _own_windows_pids
+    from amplifier_web.windows_consumer_shell import identity
+    from amplifier_web.windows_task_runtime import process
+    selected = native_selection(root, prepared)
+    folder = root / "bin/desktop"
+    executable = folder / selected["entrypoint"]
+    command = subprocess.list2cmdline([str(executable), "--background-installation",
+                                     "AmplifierUnified-" + identity(root)])
+    wanted, count, deadline = os.path.normcase(str(folder)), 0, time.monotonic() + 30
+    for pid in _own_windows_pids():
+        account.need(time.monotonic() < deadline, "Native process inspection exceeded its bound")
+        with process(pid, query_only=True, command_line=True) as observed:
+            if observed is None:  # The canonical owner proved that this PID ended.
+                continue
+            if wanted not in os.path.normcase(observed["image"] + "\n" + observed["commandLine"]):
+                continue
+            account.need(os.path.normcase(observed["image"]) == os.path.normcase(str(executable))
+                         and observed["commandLine"] == command,
+                         "An unexpected process references the installed native files")
+            count += 1
+    return {"selection": selected, "verified": True,
+            "processes": {"inspected": True, "backgroundCompanions": count}}
+
+
+def native_inventory_verified(value, expected):
+    if not isinstance(value, dict) or set(value) != {"selection", "verified", "processes"}:
+        return False
+    observed = value["processes"]
+    return (value["selection"] == expected and value["verified"] is True
+            and isinstance(observed, dict) and set(observed) == {"inspected", "backgroundCompanions"}
+            and observed["inspected"] is True and type(observed["backgroundCompanions"]) is int
+            and 0 <= observed["backgroundCompanions"] <= 65536)
+
+
+def native_before_repair(root, prepared):
     # Repair uses runner Python so no installation file is executing when Inno
-    # replaces it. Let the installed owner inspect its processes, then exit.
-    # Derive the searched path inside the child: its own command line is read.
+    # replaces it. Recheck the same native inventory and background companion
+    # through installed owners, then exit. Setup owns whether files can change.
+    # Keep native-folder text out of this child's observed command line.
     result = subprocess.run([str(root / "host/python/python.exe"), "-I", "-B", "-c",
-        "import sys; from pathlib import Path; from amplifier_web.application_retention import process_references; "
-        "sys.exit(1 if process_references([str(Path(sys.argv[1]) / 'bin' / 'desktop')]) else 0)", str(root)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-    account.need(result.returncode == 0, "Native process absence was not verified before repair")
+        "import json, runpy, sys; from pathlib import Path; "
+        "fixture = runpy.run_path(sys.argv[1], run_name='native_repair_probe'); "
+        "print(json.dumps(fixture['native_running_inventory'](Path(sys.argv[2]), {'target': sys.argv[3]})))",
+        str(Path(__file__).resolve()), str(root), prepared["target"]],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+    account.need(result.returncode == 0 and len(result.stdout) <= 64 * 1024,
+                 "Native inventory and process binding were not verified before repair")
+    observed = json.loads(result.stdout)
+    account.need(native_inventory_verified(observed, INSTALLERS[prepared["target"]]["desktop"]),
+                 "The installed native selection changed before repair")
+    return observed
 
 
 def workspace_timeout(path, source):
@@ -1028,10 +1073,10 @@ def install(stage, exchange, phase, prepared, *, current_account=False):
                      "Native acceptance must finish before repair" if prior == "native"
                      else "The fresh installed inventory and chat must be verified before repair")
         if prior == "seed":
-            account.need(checked.get("nativeInventory") == {
-                "selection": INSTALLERS[prepared["target"]]["desktop"], "verified": True, "processesAbsent": True},
+            account.need(native_inventory_verified(checked.get("nativeInventory"),
+                                                  INSTALLERS[prepared["target"]]["desktop"]),
                 "The fresh x64 native inventory was not verified")
-        native_before_repair(root)
+        native_before_repair(root, prepared)
     started = time.monotonic()
     # Actual unchanged EXE, downloads and bootstrap. NOSTART isolates install
     # from the separately observed ordinary start, trust and model request.
@@ -1155,9 +1200,7 @@ def model(stage, exchange, phase, prepared, steps, *, current_account=False):
                                   "scope": "real Windows question; app preamble recorded by fixture"}
     combined = bool(INSTALLERS[prepared["target"]].get("desktop"))
     if combined:
-        installed_desktop = native_selection(root, prepared)
-        native_absent(root)
-        steps.report["nativeInventory"] = {"selection": installed_desktop, "verified": True, "processesAbsent": True}
+        steps.report["nativeInventory"] = native_running_inventory(root, prepared)
     else:
         opened = asyncio.run(consumer.launch(root, open_browser=True))
         account.need(opened.get("browser", {}).get("opened") is True, "The ordinary browser entry was not acknowledged")

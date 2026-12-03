@@ -52,6 +52,14 @@ no kept account or computer is eligible. API secrets enter one job step only,
 are removed from its environment before children start, and never enter saved
 proof. One original uncertain effect is observed or failed, never replayed.
 
+For a combined package, starting the normal service also starts its independent
+native companion. The fixture checks the exact native inventory and admits only
+the current account's matching background companion; unreadable identities or
+other references still refuse the case. The same inventory is rechecked before
+ordinary Repair, whose canonical owner leaves identical verified native files
+in place. This is not native window or foreground acceptance. Synthetic ARM
+self-test cleanup and the uninstall process checks keep their existing rules.
+
 Windows 11 ARM's hosted account already has an interactive desktop. Its
 same-computer RDP sign-in has not qualified, independently of installer behavior.
 The existing workflow's explicit `current_account` mode can instead use that
