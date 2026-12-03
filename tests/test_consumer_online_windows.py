@@ -1233,3 +1233,139 @@ def test_failure_diagnostic_requires_request_operation_and_phase_match(prepared_
     saved.path.write_text(json.dumps({**saved.request, 'operation': 'b' * 32}))
     online._retain_failure(saved.path, RuntimeError('private-error'))
     assert not saved.path.with_name(saved.path.stem + '-failure.json').exists()
+
+
+@pytest.fixture
+def plan_identity(private, monkeypatch):
+    # Portable model of the opened identity. The native case below exercises
+    # the real NTFS/ACL pins, rather than treating these stat tuples as proof.
+    def identity(path):
+        info = Path(path).stat()
+        return [info.st_dev, info.st_ino]
+    monkeypatch.setattr(online, '_directory_witness', identity)
+
+
+async def test_windows_bound_fresh_plan_does_not_prepare_until_confirmed(tmp_path, monkeypatch, selected, plan_identity):
+    root = tmp_path / 'install'
+    value = {**request(root, selected), 'action': 'plan', 'confirmPlan': True}
+    monkeypatch.setattr(online, '_verified', lambda value: selected)
+    calls = []
+    async def child(root, python, request, phase):
+        calls.append(phase)
+        return online._result(root, 'installed', 'Installed without starting')
+    monkeypatch.setattr(online, '_child', child)
+    plan = await online.run(value)
+    assert plan['plan']['action'] == 'install' and plan['plan']['canConfirm']
+    assert plan['selection']['identity'] and not root.exists()
+    result = await online.run({**value, 'action': 'install', 'selection': plan['selection'],
+                               'confirmation': plan['confirmation']})
+    assert result['status'] == 'installed' and calls == ['fresh']
+    assert not (root / online.uninstall.STARTED).exists()
+
+
+@pytest.mark.parametrize('change', ['new-root', 'new-task'])
+async def test_windows_fresh_confirmation_refuses_new_target_identity(tmp_path, monkeypatch, selected, plan_identity, change):
+    root = tmp_path / 'install'
+    value = {**request(root, selected), 'action': 'plan', 'confirmPlan': True}
+    plan = await online.run(value)
+    if change == 'new-root':
+        root.mkdir()
+    else:
+        monkeypatch.setattr(service, '_read', lambda *a: ({'state': 3, 'instances': 0, 'xml': '<changed />'}, None))
+    monkeypatch.setattr(online, '_verified', lambda _: pytest.fail('changed original reached payload verification'))
+    with pytest.raises(ValueError, match='installation or setup choice changed'):
+        await online.run({**value, 'action': 'install', 'selection': plan['selection'],
+                          'confirmation': plan['confirmation']})
+    assert not (root / online.uninstall.STARTED).exists()
+
+
+@pytest.mark.parametrize('change', ['pointer', 'receipt', 'channel', 'task'])
+async def test_windows_original_plan_rechecks_every_owner_inside_setup_lock(
+        tmp_path, monkeypatch, selected, plan_identity, change):
+    from amplifier_web import release_channel_settings
+    root = tmp_path / 'install'; home = root / 'app'; home.mkdir(parents=True)
+    (home / 'updates').mkdir()
+    pointer = home / 'updates/application-active.json'
+    receipt = root / online.payload.RECEIPT
+    receipt.write_text('original receipt')
+    chosen = {'value': 'preview'}
+    observed = {'state': 3, 'instances': 0, 'xml': '<original />'}
+    monkeypatch.setattr(service, '_read', lambda *a: (observed, SimpleNamespace(data_dir=str(home))))
+    def discovery(_):
+        return online._result(root, 'installed', 'Existing', kind='consumer', home=str(home),
+            selection=None, operation=None, channel=chosen['value'])
+    monkeypatch.setattr(online, 'discover', discovery)
+    monkeypatch.setattr(online, '_current', lambda found: {'version': '2.0.0', 'delivery': selected[1]})
+    monkeypatch.setattr(online, '_verified', lambda value: selected)
+    value = {**request(root, selected), 'action': 'plan', 'confirmPlan': True}
+    plan = await online.run(value)
+    @contextmanager
+    def locked(root):
+        if change == 'pointer':
+            pointer.write_text('{}')
+        elif change == 'receipt':
+            receipt.write_text('changed receipt')
+        elif change == 'channel':
+            chosen['value'] = 'experimental'
+        else:
+            observed['xml'] = '<changed />'
+        yield
+    monkeypatch.setattr(consumer, '_one_at_a_time', locked)
+    from amplifier_web import windows_consumer_desktop as desktop
+    monkeypatch.setattr(desktop, 'prepare', lambda *a: pytest.fail('no desktop effect after changed original'))
+    with pytest.raises(ValueError, match='installation or setup choice changed'):
+        await online.run({**value, 'action': 'install', 'selection': plan['selection'],
+                          'confirmation': plan['confirmation']})
+    assert not (root / online.uninstall.STARTED).exists()
+    assert not (root / 'new').exists()
+
+
+async def test_bound_repair_rechecks_original_after_process_read_before_retiring_stage(
+        prepared_repair, plan_identity, monkeypatch):
+    from amplifier_web import application_retention
+    root = prepared_repair.root
+    value = {**prepared_repair.request, 'action': 'plan', 'confirmPlan': True}
+    plan = await online.run(value)
+    assert plan['plan']['action'] == 'repair'
+    confirmed = {**value, 'action': 'install', 'selection': plan['selection'], 'confirmation': plan['confirmation']}
+    def changed(_):
+        prepared_repair.state['observation']['xml'] = '<changed />'
+        return []
+    monkeypatch.setattr(application_retention, 'process_references', changed)
+    with pytest.raises(ValueError, match='installation or setup choice changed'):
+        await online._retire_preparation(root, prepared_repair.operation, confirmed=confirmed)
+    assert (root / 'new').exists() and online._started(root) == prepared_repair.started
+    assert not prepared_repair.previous.exists()
+
+
+def test_bound_finish_checks_original_before_any_saved_finish_effect(finished_repair, monkeypatch):
+    f = finished_repair
+    calls = []
+    def refuse(value):
+        calls.append(value)
+        raise ValueError('original changed')
+    monkeypatch.setattr(online, '_require_bound', refuse)
+    with pytest.raises(ValueError, match='original changed'):
+        online.continue_finish(f.path, confirmed={'original': 'offer'})
+    assert calls == [{'original': 'offer'}]
+    assert f.state['calls'] == [] and online._started(f.root) == f.started
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Requires actual Windows opened NTFS/ACL directory pins')
+def test_confirmation_directory_identity_is_stable_then_changes_with_replacement():
+    import uuid
+    root = windows_files.address(Path.home() / ('.unified-plan-' + uuid.uuid4().hex))
+    moved = root.with_name(root.name + '-previous')
+    try:
+        with windows_files.directory(root, owned_root=root, create=True):
+            pass
+        original = online._directory_witness(root)
+        assert online._directory_witness(root) == original
+        root.rename(moved)
+        with windows_files.directory(root, owned_root=root, create=True):
+            pass
+        assert online._directory_witness(root) != original
+    finally:
+        for path in (root, moved):
+            if path.exists():
+                path.rmdir()

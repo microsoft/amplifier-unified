@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import hashlib
 import os
 from pathlib import Path
 import sys
@@ -13,9 +14,96 @@ from .consumer_bundles import _object
 from .update_diagnostics import exception_facts
 
 
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def confirmation(value, found, authority):
+    """One stable original offer, never a capability or a second saved intent."""
+    inputs = {key: value.get(key) for key in (
+        "destination", "delivery", "revision", "version", "target", "channel", "startup",
+        "repair", "adoptExisting", "makeSharedPrivate", "nativeClient", "windowsDesktop", "noOpen")}
+    return {"schemaVersion": 1, "identity": _digest({"input": inputs, "authority": authority,
+            "root": found.get("root"), "kind": found.get("kind"), "selection": found.get("selection")})}
+
+
+def require_confirmation(value, found, authority):
+    if (value.get("selection") != found.get("selection")
+            or value.get("confirmation") != confirmation(value, found, authority)):
+        raise ValueError("The installation or setup choice changed. Check it again before continuing.")
+
+
+def plan_result(value, found, authority, current, *, pending_matches=True):
+    """Project an owner-verified decision; no native UI interprets versions."""
+    from .app_updates import version_tuple
+    action, installed = None, current.get("version") if current else None
+    allowed = (found.get("ok") is not False and found.get("kind") in {"fresh", "script", "legacy", "consumer"}
+               and found.get("status") not in {"unknown", "failed", "blocked"})
+    if found.get("operation") and found.get("status") not in {"ready", "installed", "rolled-back", "repair-available"}:
+        allowed = allowed and found.get("canActivate") is True and pending_matches
+    elif found.get("status") == "waiting":
+        allowed = False
+    if value.get("adoptExisting") and found.get("kind") == "fresh":
+        raise ValueError("No existing Amplifier installation was found.")
+    if current:
+        if value["delivery"].get("kind") == "composed":
+            previous = (current.get("delivery") or current.get("consumerBundle") or {}).get("recipe")
+            order = release_channels.compare(value["delivery"]["recipe"], version=installed, installed_recipe=previous)
+        else:
+            desired, before = version_tuple(value["version"]), version_tuple(installed)
+            if desired is None or before is None:
+                raise ValueError("The installation version could not be confirmed.")
+            order = "ahead" if desired < before else "current" if desired == before else "update"
+        if order == "ahead":
+            raise ValueError("This installation is newer than the selected channel. Its files were kept.")
+    else:
+        order = None
+    if allowed:
+        action = ("install" if found["kind"] == "fresh" else
+                  "update" if found["kind"] in {"script", "legacy"} else
+                  "repair" if order in {None, "current"} or found.get("status") == "repair-available" else "update")
+    privacy = found.get("sharedFolderPrivacy") and not value.get("makeSharedPrivate")
+    if privacy:
+        allowed, action = False, None
+    message = ("Check the earlier setup selection before choosing another release." if not pending_matches else
+               "Make this Amplifier folder private to your account and continue?" if privacy else
+               f"{action.capitalize()} Amplifier and keep your chats and settings." if allowed else
+               found.get("message") or "Check the saved setup operation before continuing.")
+    return {**found, "plan": {"action": action, "channel": release_channels.channel(value["channel"]),
+            "version": value["version"], "installedVersion": installed, "canConfirm": bool(allowed), "message": message},
+            "confirmation": confirmation(value, found, authority)}
+
+
+def _posix_current(found, value):
+    from . import consumer_setup_discovery as discovery, consumer_installation as installation
+    if found.get("kind") == "consumer":
+        return installation.repair_selection(found["root"], delivery=value["delivery"],
+            version=value["version"], target=value["target"])[2]
+    if found.get("kind") == "script":
+        from . import application_generations as generations
+        locations = discovery.resolve(found["selection"], value["destination"],
+                                      allow_private_folder=bool(found.get("sharedFolderPrivacy")))
+        return generations.active(locations["home"]) or {"version": discovery.legacy_version(locations["bootstrap"])}
+    return None
+
+
+def _same_prepared(saved, value):
+    from . import consumer_setup_operations as operations
+    if saved.get("phase") not in {"prepared", "waiting"}:
+        return False
+    identity = operations.installation._read(Path(saved['root']) / operations.installation.RECORD)
+    selected = (saved.get('repair') or {}).get('replacement', identity)
+    return (selected.get('delivery') == value.get('delivery') and saved.get('releaseChannel') == value.get('channel')
+            and saved.get('version') == value.get('version') and saved.get('revision') == value.get('revision'))
+
+
 async def run(value):
-    if not isinstance(value, dict) or value.get("schemaVersion") != 1 or value.get("action") not in {"discover", "install"}:
+    if not isinstance(value, dict) or value.get("schemaVersion") != 1 or value.get("action") not in {"discover", "plan", "install"}:
         raise ValueError("The setup request is invalid.")
+    if "confirmPlan" in value and type(value["confirmPlan"]) is not bool:
+        raise ValueError("The setup confirmation mode must be true or false.")
+    if value["action"] == "plan" and value.get("confirmPlan") is not True:
+        raise ValueError("Setup needs its original confirmed plan.")
     if "nativeClient" in value and (type(value["nativeClient"]) is not bool or sys.platform != "linux"):
         raise ValueError("The native setup request is invalid.")
     if os.name == "nt":
@@ -35,6 +123,18 @@ async def run(value):
     if value["action"] == "discover":
         return found
     chosen = release_channels.channel(value["channel"])
+    bound = value.get("confirmPlan") is True
+    authority = operations.online_confirmation(found) if bound else None
+    if value["action"] == "plan":
+        saved = operations._handle(found["operation"])[1] if found.get("operation") else None
+        pending = saved is not None and not operations._finished(saved)
+        # Prepared input already carries its qualified selection; do not read
+        # a half-installed payload as a completed consumer installation.
+        current = None if pending else _posix_current(found, value)
+        return plan_result(value, found, authority, current,
+                           pending_matches=not pending or _same_prepared(saved, value))
+    if bound:
+        require_confirmation(value, found, authority)
     if found.get("operation") and found.get("status") not in {"ready", "installed", "rolled-back"}:
         if (found.get('canActivate') is True and value.get('yes') is True
                 and found.get('version') == value.get('version') and found.get('revision') == value.get('revision')):
@@ -44,7 +144,8 @@ async def run(value):
             identity = operations.installation._read(Path(found['root']) / operations.installation.RECORD)
             selected = (saved.get('repair') or {}).get('replacement', identity)
             if selected.get('delivery') == value.get('delivery') and saved.get('releaseChannel') == chosen:
-                result = await operations.activate(found['operation'])
+                result = await operations.activate(found['operation'],
+                    expected=authority if bound else None)
                 from .consumer_browser_setup import finish
                 return await asyncio.to_thread(finish, result, no_open=value.get('noOpen', False),
                                                native_client=value.get('nativeClient', False))
@@ -64,7 +165,9 @@ async def run(value):
     request = {"schemaVersion": 1, "action": "prepare", "destination": value["destination"],
                "archive": value["archive"], "delivery": value["delivery"],
                "revision": value["revision"], "version": value["version"], "target": value["target"],
-               "selection": found["selection"], "releaseChannel": chosen}
+               "selection": value["selection"] if bound else found["selection"], "releaseChannel": chosen}
+    if bound:
+        request["onlineConfirmation"] = authority
     if value.get("makeSharedPrivate") and found.get("sharedFolderPrivacy"):
         request["makeSharedPrivate"] = True
     if "startup" in value:
@@ -82,6 +185,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--request", type=Path, required=True)
     parser.add_argument("--native-client", action="store_true")
+    parser.add_argument("--confirm-plan", action="store_true")
     args = parser.parse_args(argv)
     phase = "validate"
     try:
@@ -91,7 +195,9 @@ def main(argv=None):
         value = json.loads(raw, object_pairs_hook=_object)
         if not isinstance(value, dict) or args.native_client != value.get("nativeClient", False):
             raise ValueError("The native setup mode does not match its request.")
-        if value.get("schemaVersion") == 1 and value.get("action") in ("discover", "install"):
+        if args.confirm_plan != value.get("confirmPlan", False):
+            raise ValueError("The setup confirmation mode does not match its request.")
+        if value.get("schemaVersion") == 1 and value.get("action") in ("discover", "plan", "install"):
             phase = value["action"]
         result = asyncio.run(run(value))
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:

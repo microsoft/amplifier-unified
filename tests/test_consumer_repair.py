@@ -423,3 +423,59 @@ async def test_custom_consumer_root_is_rediscovered_from_default_and_operation_k
     reopened = await operations.discover(proposed)
     assert reopened["status"] == "unknown" and reopened["operation"] == prepared["operation"]
     assert not reopened["canActivate"] and not reopened["canStart"]
+
+
+@pytest.mark.parametrize('damaged', [False, True])
+async def test_online_plan_uses_same_readonly_repair_order_without_staging(current, delivery, damaged):
+    from amplifier_web import consumer_online_setup
+    root, home, state, before, calls = current
+    if not damaged:
+        (home / 'updates/application-active.json').unlink()
+    value = {'schemaVersion': 1, 'action': 'plan', 'confirmPlan': True, 'destination': str(root),
+             'archive': str(delivery[0]), 'delivery': delivery[1], 'revision': SOURCE,
+             'version': VERSION, 'target': TARGET, 'channel': 'recommended', 'noOpen': True}
+    plan = await consumer_online_setup.run(value)
+    assert plan['plan']['action'] == 'repair' and plan['plan']['canConfirm']
+    assert plan['plan']['installedVersion'] == (None if damaged else VERSION)
+    assert calls == [] and state['starts'] == state['stops'] == 0
+    assert not (root / operations.RECORD).exists()
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
+async def test_online_repair_channel_race_inside_lock_has_no_new_operation(current, delivery, monkeypatch):
+    from contextlib import contextmanager
+    from amplifier_web import consumer_online_setup, release_channel_settings
+    root, home, state, _, calls = current
+    chosen = {'value': 'recommended'}
+    monkeypatch.setattr(release_channel_settings, 'read_saved', lambda _: chosen['value'])
+    value = {'schemaVersion': 1, 'action': 'plan', 'confirmPlan': True, 'destination': str(root),
+             'archive': str(delivery[0]), 'delivery': delivery[1], 'revision': SOURCE,
+             'version': VERSION, 'target': TARGET, 'channel': 'recommended', 'noOpen': True}
+    plan = await consumer_online_setup.run(value)
+    original_lock = operations.FileLock
+    @contextmanager
+    def change(*args, **kwargs):
+        with original_lock(*args, **kwargs):
+            chosen['value'] = 'experimental'
+            yield
+    monkeypatch.setattr(operations, 'FileLock', change)
+    with pytest.raises(ValueError, match='saved setup operation or update channel changed'):
+        await consumer_online_setup.run({**value, 'action': 'install', 'yes': True,
+            'selection': plan['selection'], 'confirmation': plan['confirmation']})
+    assert not (root / operations.RECORD).exists()
+    assert calls == [] and state['starts'] == state['stops'] == 0
+
+
+async def test_repair_selection_moving_during_snapshot_refuses_before_staging(current, delivery, monkeypatch):
+    from amplifier_web import consumer_adoption as adoption
+    root, home, _, _, _ = current
+    original = adoption._snapshot_existing
+    def moved(*args, **kwargs):
+        snapshot = original(*args, **kwargs)
+        (home / 'updates/application-active.json').write_bytes(b'changed while snapshot was read')
+        return snapshot
+    monkeypatch.setattr(adoption, '_snapshot_existing', moved)
+    with pytest.raises(ValueError, match='selection changed before repair preparation'):
+        await installation.prepare_repair(delivery[0], root, 'f' * 32,
+            delivery=delivery[1], revision=SOURCE, version=VERSION, target=TARGET)
+    assert not installation.repair_folder(root, 'f' * 32).exists()

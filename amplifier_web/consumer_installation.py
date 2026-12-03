@@ -193,17 +193,13 @@ def _verify_previous_payload(folder, repair):
         raise ValueError("The saved previous program files changed; they were kept.")
 
 
-async def prepare_repair(archive, root, operation, *, delivery, revision, version, target, run=None):
-    """Qualify new program bytes independently; preserve the existing data owner."""
-    from . import consumer_adoption as adoption, deployment_service as services, installation_health
-    from .consumer_updates import qualify_runtime, stage_payload, validate_delivery
-    from .consumer_network import existing_network
+def repair_selection(root, *, delivery, version, target):
+    """Read the exact existing repair order without staging or executing it."""
+    from .consumer_updates import validate_delivery
     from .app_updates import version_tuple
     root = _root(root)
     home = installation_home(root)
     original = record(home, repair=True)
-    from .execution_suspension import require_package_unused
-    require_package_unused(home, root / 'bootstrap')
     if target != _target() or target != original["target"]:
         raise ValueError("This download is for another kind of computer.")
     if version_tuple(version) < version_tuple(original["version"]):
@@ -216,12 +212,7 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
             if compare(delivery["recipe"], version=current["version"], installed_recipe=previous) == "ahead":
                 raise ValueError("This channel has an older release. Keep this installation until the channel catches up.")
     require_channel_order(original)
-    locations = paths(root, original)
-    service_state = installation_health.service_state(home)
-    if service_state not in {"running", "stopped"}:
-        raise ValueError("Confirm Amplifier's background service before repair.")
-    snapshot = adoption._snapshot_existing(home, locations=locations, allow_idle_workers=True)
-    service_path, service = services.registration(home)
+    selected = original
     pointer = _pointer_bytes(home)
     if pointer is not None:
         try:
@@ -233,6 +224,32 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
             raise ValueError("Use an installer at least as new as the selected application.")
         if selected_version is not None:
             require_channel_order(selected)
+        if selected_version is None:
+            selected = None  # Damaged selection is repairable, never called current.
+    return original, pointer, selected
+
+
+async def prepare_repair(archive, root, operation, *, delivery, revision, version, target, run=None):
+    """Qualify new program bytes independently; preserve the existing data owner."""
+    from . import consumer_adoption as adoption, deployment_service as services, installation_health
+    from .consumer_updates import qualify_runtime, stage_payload, validate_delivery
+    from .consumer_network import existing_network
+    root = _root(root)
+    home = installation_home(root)
+    from .execution_suspension import require_package_unused
+    require_package_unused(home, root / 'bootstrap')
+    original, pointer, _ = repair_selection(root, delivery=delivery, version=version, target=target)
+    delivery = validate_delivery(delivery, version=version, target=target)
+    locations = paths(root, original)
+    service_state = installation_health.service_state(home)
+    if service_state not in {"running", "stopped"}:
+        raise ValueError("Confirm Amplifier's background service before repair.")
+    snapshot = adoption._snapshot_existing(home, locations=locations, allow_idle_workers=True)
+    service_path, service = services.registration(home)
+    # The snapshot can observe live work. Do not stage against a selection
+    # that moved while it was read; all version/order rules remain above.
+    if record(home, repair=True) != original or _pointer_bytes(home) != pointer:
+        raise ValueError("The application selection changed before repair preparation.")
     folder = repair_folder(root, operation)
     folder.mkdir(mode=0o700, exist_ok=True)
     _directory_identity(folder)

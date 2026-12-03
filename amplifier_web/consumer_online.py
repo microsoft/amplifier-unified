@@ -9,17 +9,20 @@ import argparse
 import errno
 import json
 import os
+import re
+import stat
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import uuid
 
 from . import release_channels as channels
 from .consumer_composition import compose
 from . import update_diagnostics as diagnostics
 
 
-FAILURE_PHASES = {"validate", "resolve", "prepare", "discover", "install", "result-write"}
+FAILURE_PHASES = {"validate", "resolve", "prepare", "discover", "plan", "confirm", "install", "result-write"}
 
 
 def _failure_line(result):
@@ -47,9 +50,10 @@ def default_destination():
     return Path.home() / ".local/share/amplifier-unified"
 
 
-def _write_new(path, value):
+def _write_new(path, value, *, directory=None):
     path = Path(path)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = os.open(path.name if directory is not None else path,
+                 os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
     with os.fdopen(fd, "w", encoding="utf-8") as output:
         json.dump(value, output, sort_keys=True)
         output.write("\n")
@@ -62,6 +66,10 @@ def _backend(python, request, request_path):
     # The backend owns phase deadlines and recovery. An outer deadline can kill
     # that owner between valid phases while its installation child keeps running.
     command = [str(python), "-B", "-I", "-m", "amplifier_web.consumer_online_setup"]
+    if request.get("confirmPlan") is True:
+        # The independently downloaded backend must understand original-plan
+        # binding. Older backends reject this CLI option before any effects.
+        command.append("--confirm-plan")
     if request.get("nativeClient") is True:
         # Old backends must reject this option before any setup effect, rather
         # than silently ignore a new JSON field and create a browser shortcut.
@@ -86,70 +94,214 @@ def _prepare(selection, folder):
     return inputs, result
 
 
+def _frame(value):
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    if len(raw.encode("utf-8")) > 128 * 1024:
+        raise ValueError("The setup response is too large.")
+    print(raw, flush=True)
+
+
+def _read_plan(value, selection):
+    fields = {"action", "channel", "version", "installedVersion", "canConfirm", "message"}
+    if (not isinstance(value, dict) or set(value) != fields
+            or type(value.get("canConfirm")) is not bool
+            or value.get("action") not in (None, "install", "update", "repair")
+            or value["canConfirm"] != (value["action"] is not None)
+            or value.get("channel") != selection["channel"]
+            or value.get("version") != selection["recipe"]["version"]
+            or value.get("installedVersion") is not None and (
+                not isinstance(value["installedVersion"], str)
+                or not re.fullmatch(r"\d+\.\d+\.\d+", value["installedVersion"]))
+            or not isinstance(value.get("message"), str) or not 0 < len(value["message"].encode()) <= 4096):
+        raise ValueError("This setup package did not return a confirmed installation plan.")
+    return value
+
+
+def _decision(token):
+    raw = sys.stdin.buffer.readline(4097)
+    if not raw:
+        return {"decision": "cancel"}
+    if len(raw) > 4096 or not raw.endswith(b"\n"):
+        raise ValueError("The setup choice is too large or incomplete.")
+    value = channels.decode(raw)
+    if not isinstance(value, dict):
+        raise ValueError("Choose one of the actions offered by Setup.")
+    expected = {"schemaVersion", "token", "decision"}
+    if value.get("decision") == "choose-channel":
+        expected.add("channel")
+    if (set(value) != expected or type(value.get("schemaVersion")) is not int
+            or value["schemaVersion"] != 1 or value.get("token") != token
+            or value.get("decision") not in ("confirm", "cancel", "choose-channel")):
+        raise ValueError("The setup choice no longer matches its current offer.")
+    if value["decision"] == "choose-channel":
+        channels.channel(value["channel"])
+    return value
+
+
+def _pipe_mode(args):
+    if not getattr(args, "confirm_pipe", False):
+        return None
+    # This bootstrap has no Windows private-directory ACL owner. The native
+    # Windows installer uses its existing confirmed path, not this pipe mode.
+    if os.name != "posix" or sys.platform not in {"linux", "darwin"}:
+        raise ValueError("This confirmation mode is supported only by the Mac and Linux installers.")
+    if args.yes or sys.stdin.isatty() or sys.stdout.isatty() or args.result_file is None:
+        raise ValueError("Use a private confirmation pipe and a new result file for this setup mode.")
+    path = args.result_file
+    if not path.is_absolute() or os.path.lexists(path):
+        raise ValueError("Choose a new absolute setup result file; earlier results are kept.")
+    parent = path.parent
+    info = parent.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("The setup result folder must be an existing private folder.")
+    # macOS supplies /var and /tmp aliases. Resolve only their ancestry; the
+    # private leaf must itself be an ordinary directory, never a link.
+    parent = parent.resolve(strict=True)
+    resolved = parent.stat()
+    if (info.st_dev, info.st_ino) != (resolved.st_dev, resolved.st_ino):
+        raise ValueError("The setup result folder changed before confirmation.")
+    args.result_file = parent / path.name
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("The setup result folder must be private to this account.")
+    if not all(stat.S_ISFIFO(os.fstat(stream.fileno()).st_mode) for stream in (sys.stdin, sys.stdout)):
+        raise ValueError("Use pipes for the setup confirmation and result frames.")
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino, opened.st_mode, opened.st_uid) != (
+                info.st_dev, info.st_ino, info.st_mode, info.st_uid):
+            raise ValueError("The setup result folder changed before confirmation.")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _check_result_parent(args):
+    if not getattr(args, "confirm_pipe", False):
+        return None
+    fd = getattr(args, "_pipe_result_directory", None)
+    if fd is None:
+        raise ValueError("Setup could not confirm its private result folder.")
+    parent = args.result_file.parent
+    info, opened = parent.lstat(), os.fstat(fd)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+            or (info.st_dev, info.st_ino, info.st_mode, info.st_uid) != (
+                opened.st_dev, opened.st_ino, opened.st_mode, opened.st_uid)
+            or parent.resolve(strict=True) != parent):
+        raise ValueError("The setup result folder changed during confirmation. Check Setup again.")
+    return fd
+
+
+def _install_request(args, destination, selection, inputs, prepared):
+    recipe = selection["recipe"]
+    request = {"schemaVersion": 1, "action": "plan", "confirmPlan": True,
+               "destination": str(destination), "archive": str(inputs),
+               "payload": prepared["directory"], "delivery": channels.delivery(selection),
+               **{key: recipe[key] for key in ("version", "revision", "target")},
+               "channel": selection["channel"], "repair": args.repair,
+               "adoptExisting": args.adopt_existing, "makeSharedPrivate": args.make_shared_private,
+               "noOpen": args.no_open}
+    if getattr(args, "native_client", False):
+        request["nativeClient"] = True
+    if getattr(args, "windows_desktop", None):
+        if sys.platform != "win32" or not args.windows_desktop.is_absolute() or not args.windows_desktop_sha256:
+            raise ValueError("Use the native Windows installer for this app package.")
+        module = Path(prepared["python"]).parent / "Lib/site-packages/amplifier_web/windows_consumer_desktop.py"
+        if not module.is_file():
+            raise ValueError("This update channel does not yet include the native Windows app. Choose a compatible channel.")
+        request["windowsDesktop"] = {"directory": str(args.windows_desktop), "sha256": args.windows_desktop_sha256}
+    if args.no_start:
+        request["startup"] = False
+    return request
+
+
 def install(args):
     args._phase = "validate"
     if hasattr(os, "getuid") and os.getuid() == 0:
         raise ValueError("Run Amplifier setup as the account that will use it, not as administrator.")
-    native_client = getattr(args, "native_client", False)
-    if native_client and sys.platform != "linux":
+    pipe = getattr(args, "confirm_pipe", False)
+    _check_result_parent(args)
+    if getattr(args, "native_client", False) and sys.platform != "linux":
         raise ValueError("This native setup mode is for the Ubuntu app.")
     destination = Path(args.destination) if args.destination else default_destination()
     if not destination.is_absolute():
         raise ValueError("Choose an absolute installation folder.")
-    # The neutral bootstrap cannot execute an old or damaged installation to
-    # discover its choice. A verified channel package supplies that reader.
     args._phase = "resolve"
     selection = channels.resolve(args.channel or channels.DEFAULT)
-    # macOS's /tmp (and some TMPDIR values) aliases a physical directory.
-    # Allocate our workspace there; keep composition's destination checks strict.
+    # A verified package supplies discovery even if the old app is damaged.
+    # Keep its preparation in this process; a native confirmation is not a
+    # second installer invocation or another download of identical bytes.
     args._phase = "prepare"
     temporary_root = Path(tempfile.gettempdir()).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=temporary_root) as temporary:
         folder = Path(temporary)
-        initial = folder / "initial"
-        initial.mkdir(mode=0o700)
-        inputs, prepared = _prepare(selection, initial)
+        prepared_recipes = {}
+        def prepare(selected):
+            key = json.dumps(selected["recipe"], sort_keys=True, separators=(",", ":"))
+            if key not in prepared_recipes:
+                chosen_folder = folder / ("candidate-" + str(len(prepared_recipes)))
+                chosen_folder.mkdir(mode=0o700)
+                prepared_recipes[key] = _prepare(selected, chosen_folder)
+            return prepared_recipes[key]
+        inputs, prepared = prepare(selection)
         args._phase = "discover"
         found = _backend(prepared["python"], {"schemaVersion": 1, "action": "discover",
                          "destination": str(destination)}, folder / "discover.json")
         if found.get("ok") is False or found.get("status") == "unknown":
             return {**found, "failurePhase": "discover"}
-        args._phase = "resolve"
         chosen = channels.channel(args.channel or found.get("channel") or channels.DEFAULT)
-        if chosen != selection["channel"]:
-            selection = channels.resolve(chosen)
-            args._phase = "prepare"
-            chosen_folder = folder / "selected"
-            chosen_folder.mkdir(mode=0o700)
-            inputs, prepared = _prepare(selection, chosen_folder)
-        args._phase = "install"
-        yes = args.yes
-        if not yes and not args.json and sys.stdin.isatty():
-            yes = input("Install Amplifier and keep your chats and settings? [y/N] ").strip().lower() in {"y", "yes"}
-        recipe = selection["recipe"]
-        request = {"schemaVersion": 1, "action": "install", "destination": str(destination),
-                   "archive": str(inputs), "payload": prepared["directory"], "delivery": channels.delivery(selection),
-                   **{key: recipe[key] for key in ("version", "revision", "target")},
-                   "channel": chosen, "yes": yes, "repair": args.repair,
-                   "adoptExisting": args.adopt_existing, "makeSharedPrivate": args.make_shared_private,
-                   "noOpen": args.no_open}
-        if native_client:
-            request["nativeClient"] = True
-        if getattr(args, "windows_desktop", None):
-            if sys.platform != "win32" or not args.windows_desktop.is_absolute() or not args.windows_desktop_sha256:
-                raise ValueError("Use the native Windows installer for this app package.")
-            module = Path(prepared["python"]).parent / "Lib/site-packages/amplifier_web/windows_consumer_desktop.py"
-            if not module.is_file():
-                raise ValueError("This update channel does not yet include the native Windows app. Choose a compatible channel.")
-            request["windowsDesktop"] = {"directory": str(args.windows_desktop), "sha256": args.windows_desktop_sha256}
-        if args.no_start:
-            request["startup"] = False
-        result = _backend(prepared["python"], request, folder / "install.json")
-        if result.get("ok") is False or result.get("status") not in {"ready", "installed"}:
-            result = {**result, "failurePhase": "install"}
-        return {**result, "channel": chosen, "release": {
-            **{key: recipe[key] for key in ("version", "revision", "target", "sequence")},
-            "recipe": selection["artifact"]}}
+        explicit_channel = args.channel is not None
+        request_number = 0
+        while True:
+            if chosen != selection["channel"]:
+                args._phase = "resolve"
+                selection = channels.resolve(chosen)
+                args._phase = "prepare"
+                inputs, prepared = prepare(selection)
+            request = _install_request(args, destination, selection, inputs, prepared)
+            args._phase = "plan"
+            planned = _backend(prepared["python"], request, folder / f"plan-{request_number}.json")
+            request_number += 1
+            if planned.get("ok") is False:
+                return {**planned, "failurePhase": "plan"}
+            if not explicit_channel and planned.get("channel", channels.DEFAULT) != chosen:
+                raise ValueError("The saved update channel changed. Check Setup again to use its current choice.")
+            plan = _read_plan(planned.get("plan"), selection)
+            token = uuid.uuid4().hex
+            if pipe:
+                _frame({"schemaVersion": 1, "event": "plan", "token": token, **plan})
+            if not plan["canConfirm"]:
+                return {key: item for key, item in planned.items() if key not in {"plan", "confirmation"}}
+            args._phase = "confirm"
+            yes = args.yes
+            if pipe:
+                decision = _decision(token)
+                if decision["decision"] == "cancel":
+                    return {"schemaVersion": 1, "ok": True, "status": "cancelled", "operation": None,
+                            "message": "Setup was cancelled. Nothing was changed."}
+                if decision["decision"] == "choose-channel":
+                    chosen = decision["channel"]
+                    explicit_channel = True
+                    continue
+                yes = True
+            elif not yes and not args.json and sys.stdin.isatty():
+                answer = input(f"{plan['action'].capitalize()} Amplifier {plan['version']} and keep your chats and settings? [Y/n] ")
+                yes = answer.strip().lower() in {"", "y", "yes"}
+            if not yes:
+                return {"schemaVersion": 1, "ok": True, "status": "confirmation-required",
+                        "message": plan["message"], "plan": plan, "operation": planned.get("operation")}
+            _check_result_parent(args)
+            request.update(action="install", yes=True, selection=planned.get("selection"),
+                           confirmation=planned["confirmation"])
+            args._phase = "install"
+            result = _backend(prepared["python"], request, folder / "install.json")
+            if result.get("ok") is False or result.get("status") not in {"ready", "installed"}:
+                result = {**result, "failurePhase": "install"}
+            recipe = selection["recipe"]
+            return {**result, "channel": chosen, "release": {
+                **{key: recipe[key] for key in ("version", "revision", "target", "sequence")},
+                "recipe": selection["artifact"]}}
 
 
 def main(argv=None):
@@ -160,6 +312,7 @@ def main(argv=None):
     parser.add_argument("--adopt-existing", action="store_true")
     parser.add_argument("--make-shared-private", action="store_true")
     parser.add_argument("--yes", action="store_true", help="Confirm installation with existing chats preserved.")
+    parser.add_argument("--confirm-pipe", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-open", action="store_true")
     parser.add_argument("--no-start", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -168,10 +321,20 @@ def main(argv=None):
     parser.add_argument("--windows-desktop", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--windows-desktop-sha256", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    args._pipe_result_directory = None
+    try:
+        return _complete(args)
+    finally:
+        if args._pipe_result_directory is not None:
+            os.close(args._pipe_result_directory)
+
+
+def _complete(args):
     args._phase = "validate"
     try:
         if args.result_file and not args.result_file.is_absolute():
             raise ValueError("The setup result file must be an absolute path.")
+        args._pipe_result_directory = _pipe_mode(args)
         result = install(args)
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
         result = {"schemaVersion": 1, "ok": False, "status": "failed",
@@ -182,7 +345,8 @@ def main(argv=None):
     failure = result
     if args.result_file:
         try:
-            _write_new(args.result_file, result)
+            _write_new(args.result_file, result, directory=_check_result_parent(args))
+            _check_result_parent(args)
         except (OSError, ValueError, TypeError) as error:
             # Installation may have succeeded. Keep that outcome; never retry
             # effects or overwrite an earlier result to repair reporting.
@@ -196,7 +360,10 @@ def main(argv=None):
     message = result.get("message", result.get("status", ""))
     if "resultFileError" in result:
         message = "Setup could not save its result. Check the installation before trying again."
-    print(json.dumps(result, sort_keys=True) if args.json else message)
+    if args.confirm_pipe:
+        _frame({"schemaVersion": 1, "event": "result", "result": result})
+    else:
+        print(json.dumps(result, sort_keys=True) if args.json else message)
     return exit_code
 
 

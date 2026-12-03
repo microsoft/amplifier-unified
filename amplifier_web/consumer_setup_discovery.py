@@ -344,6 +344,23 @@ def _discover(destination, *, reserved=False):
     while not parent.exists():
         parent = parent.parent
     parent = _directory(parent)
+    # Only the current prepare call supplies this in-memory reservation. Keep
+    # ordinary fresh discovery strict even when reserved=True is used by the
+    # existing script-adoption reader.
+    fresh = reserved if isinstance(reserved, dict) else None
+    if fresh is not None:
+        original_parent = _directory(fresh["parent"][0])
+        parent_info = original_parent.stat()
+        root_info = _directory(destination).stat()
+        if ([str(original_parent), parent_info.st_dev, parent_info.st_ino] != fresh["parent"]
+                or [root_info.st_dev, root_info.st_ino] != fresh["root"]):
+            raise ValueError("The installation folder changed while setup was preparing. Check it again.")
+        lock = destination / ".consumer-setup-operation.lock"
+        with os.scandir(destination) as entries:
+            first, extra = next(entries, None), next(entries, None)
+        if (first is None or first.name != lock.name or extra is not None
+                or _read(lock) != b"" or _identity(lock.lstat()) != fresh["lock"]):
+            raise ValueError("The installation folder changed while setup was preparing. Its files were kept.")
     path = services.launchd_path() if sys.platform == "darwin" else services.unit_path()
     state = _manager(path)
     exists = os.path.lexists(path)
@@ -351,12 +368,15 @@ def _discover(destination, *, reserved=False):
     if not exists:
         if state != "absent":
             raise ValueError("Another service registration already uses Amplifier's name.")
-        if destination.exists() and any(destination.iterdir()):
+        if fresh is None and destination.exists() and any(destination.iterdir()):
             raise ValueError("This installation folder already contains files. Keep them and choose its existing setup or recovery.")
         info = parent.stat()
-        identity = {**common, "kind": "fresh", "parent": [str(parent), info.st_dev, info.st_ino]}
+        identity = {**common, "kind": "fresh",
+                    "parent": fresh["parent"] if fresh is not None else [str(parent), info.st_dev, info.st_ino]}
         return {"kind": "fresh", "status": "available", "message": "Ready to install Amplifier.",
                 "root": str(destination), "service": {"state": "not configured"}}, identity, None
+    if fresh is not None:
+        raise ValueError("An Amplifier service appeared while setup was preparing. Check the installation again.")
     raw = _read(path)
     settings_identity = None
     if sys.platform == "linux" and os.path.lexists(path.with_name(path.name + ".d")):

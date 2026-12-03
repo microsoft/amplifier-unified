@@ -272,11 +272,11 @@ def _verified(value):
     return folder, delivery, manifest
 
 
-def _not_older(found, delivery):
-    """Recheck saved installation order under Setup's existing exclusion."""
+def _current(found):
+    """Use the installed owner for both the offer and locked order check."""
     if found['kind'] == 'fresh':
-        return
-    from . import application_generations as generations, release_channels
+        return None
+    from . import application_generations as generations
     from .windows_launcher_refresh import launcher_facts
     home = Path(found['home'])
     # The pointer and its qualification identify the selected version. Repair
@@ -293,11 +293,82 @@ def _not_older(found, delivery):
     elif current is None:
         root = Path(found['root'])
         current, _ = upgrade._legacy(root, {name: upgrade._read(root, name) for name in upgrade.FILES})
+    return current
+
+
+def _not_older(found, delivery):
+    """Recheck saved installation order under Setup's existing exclusion."""
+    current = _current(found)
+    if current is None:
+        return
+    from . import release_channels
     installed = current.get('consumerBundle') or current.get('delivery') or {}
-    recipe = delivery['recipe']
-    if release_channels.compare(recipe, version=current['version'],
+    if release_channels.compare(delivery['recipe'], version=current['version'],
             installed_recipe=installed.get('recipe')) == 'ahead':
         raise ValueError('This installation is newer than the selected channel. Its files were kept.')
+
+
+def _directory_witness(path):
+    # Reuse the canonical opened, ACL-checked directory pins, not a later
+    # path-only stat. No handle or filesystem identity leaves the backend.
+    from .windows_files import directory
+    with directory(path, owned_root=path) as pinned:
+        pinned._check()
+        return list(pinned._pins[-1][2])
+
+
+def _confirmation_authority(found):
+    from . import application_generations as generations, windows_service as service
+    root = Path(found['root'])
+    ancestor = root
+    while not os.path.lexists(ancestor):
+        ancestor = ancestor.parent
+    authority = {'channel': found.get('channel', 'recommended'),
+                 'root': {'present': os.path.lexists(root), 'path': str(ancestor),
+                          'identity': _directory_witness(ancestor)}, 'files': {name: None for name in
+                     (payload.RECEIPT, payload.QUALIFICATION, uninstall.COMPLETE, uninstall.STARTED, 'new.json')}}
+    if os.path.lexists(root):
+        names = list(authority['files'])
+        operation = found.get('operation')
+        if operation:
+            stem = 'temp/online-' + operation['id']
+            names.extend(stem + suffix for suffix in ('-maintenance.json', '-finish.json', '-previous.json'))
+        for name in names:
+            raw = _raw(root, name)
+            authority['files'][name] = hashlib.sha256(raw).hexdigest() if raw is not None else None
+    home = Path(found['home']) if found.get('home') else None
+    observed, spec = service._read(home) if home else service._read()
+    authority['service'] = {key: observed.get(key) for key in ('xml', 'state', 'instances')}
+    authority['service']['registered'] = spec is not None
+    if home is not None:
+        for name, raw in (('homeBinding', _raw(home, paths.BINDING)),
+                          ('application', generations.binding_bytes(home))):
+            authority['files'][name] = hashlib.sha256(raw).hexdigest() if raw is not None else None
+    return authority
+
+
+def _bound_discovery(destination, *, reserved=None):
+    found = discover(destination)
+    authority = _confirmation_authority(found)
+    if reserved is not None:
+        # Only the initially absent, now exclusively pinned empty folder was
+        # reserved by this call. Everything else remains the original witness.
+        if _directory_witness(Path(reserved['path'])) != reserved['identity']:
+            raise ValueError('The installation parent changed while setup was preparing.')
+        authority['root'] = reserved
+    if found.get('kind') != 'script':
+        found = {**found, 'selection': {'schemaVersion': 1,
+                 'identity': hashlib.sha256(_json(authority)).hexdigest()}}
+    return found, authority
+
+
+def _require_bound(confirmed):
+    if confirmed is None:
+        return
+    from .consumer_online_setup import require_confirmation
+    value = confirmed
+    found, authority = _bound_discovery(value['destination'])
+    require_confirmation(value, found, authority)
 
 
 def _helpers(root, source, manifest):
@@ -463,7 +534,7 @@ def _cleanup_maintenance(root):
         delete_journal()
 
 
-async def _retire_preparation(root, operation):
+async def _retire_preparation(root, operation, *, confirmed=None):
     """Retire only an unused stage beside a verified running or stopped install.
 
     No missing historical result is inferred. The earlier request and its
@@ -477,6 +548,7 @@ async def _retire_preparation(root, operation):
     from . import windows_service as service
     home = paths.home(root)
     with _one_at_a_time(root), refresh._lock(home), ExitStack() as pins:
+        _require_bound(confirmed)
         started = _started(root)
         if started is None or operation != {'id': started['id'], 'root': str(root)}:
             raise ValueError('The earlier setup operation changed. Check it again.')
@@ -563,6 +635,7 @@ async def _retire_preparation(root, operation):
             if await asyncio.to_thread(application_retention.process_references, references):
                 raise ValueError('The installation or earlier setup is still in use. Keep its files until it has stopped.')
             unchanged()
+            _require_bound(confirmed)
             if previous is None:
                 # This finite copy never supplies authority to stop/replace a
                 # host. Partial removal can continue only for this same identity.
@@ -615,9 +688,28 @@ async def run(value):
     from .windows_files import directory
     from .windows_consumer import _one_at_a_time
     from .consumer_bundles import stage_bundle
-    found = await asyncio.to_thread(discover, value['destination'])
+    from .consumer_online_setup import confirmation, require_confirmation, plan_result
+    bound = value.get('confirmPlan') is True
+    if bound:
+        found, authority = await asyncio.to_thread(_bound_discovery, value['destination'])
+    else:
+        found, authority = await asyncio.to_thread(discover, value['destination']), None
+    if value['action'] == 'plan':
+        current = (_current(found) if found.get('kind') in {'consumer', 'legacy', 'script'}
+                   and found.get('status') not in {'unknown', 'waiting'} else None)
+        return plan_result(value, found, authority, current)
     if value['action'] == 'discover' or found.get('status') in {'unknown', 'waiting'}:
         return found
+    if bound:
+        require_confirmation(value, found, authority)
+        # This is the explicit action shown by the canonical plan, not another
+        # native prompt or an implicit repeat of an unknown operation.
+        offered = plan_result(value, found, authority, _current(found))
+        if not offered['plan']['canConfirm']:
+            return found
+        if offered['plan']['action'] == 'repair':
+            value = {**value, 'repair': True}
+            value['confirmation'] = confirmation(value, found, authority)
     if not value.get('yes'):
         return {**found, 'status': 'confirmation-required', 'message': 'Set up Amplifier and keep your chats and settings?'}
     if found.get('status') == 'repair-available' and not value.get('repair'):
@@ -633,15 +725,22 @@ async def run(value):
                 raise ValueError('Use the same native Amplifier installer to finish this setup.')
             _not_older(found, delivery)
             saved = root / 'temp' / ('online-' + found['operation']['id'] + '-finish.json')
-            await asyncio.to_thread(continue_finish, saved, pending_desktop=incoming)
+            await asyncio.to_thread(continue_finish, saved, pending_desktop=incoming,
+                                    **({'confirmed': value} if bound else {}))
             # The former app may contain the finish defect. This explicit
             # Repair still installs its newly selected app through the normal
             # maintenance path before reporting success. Never replay Start.
             value = {**value, 'startup': False}
         else:
-            await _retire_preparation(root, found['operation'])
-        found = await asyncio.to_thread(discover, value['destination'])
-        if found.get('kind') != 'consumer' or found.get('status') != 'installed' or found['root'] != str(root):
+            await _retire_preparation(root, found['operation'], **({'confirmed': value} if bound else {}))
+        original_home = found.get('home')
+        if bound:
+            found, authority = await asyncio.to_thread(_bound_discovery, value['destination'])
+            value = {**value, 'selection': found['selection']}
+            value['confirmation'] = confirmation(value, found, authority)
+        else:
+            found = await asyncio.to_thread(discover, value['destination'])
+        if found.get('home') != original_home or found.get('kind') != 'consumer' or found.get('status') != 'installed' or found['root'] != str(root):
             raise ValueError('The current installation changed while its earlier setup was settled.')
     operation = uuid.uuid4().hex
     request = {**value, 'root': str(root), 'kind': found['kind'], 'operation': operation}
@@ -651,8 +750,16 @@ async def run(value):
         from . import windows_service as service
         observed, _ = service._read(Path(found['home']))
         request['startup'] = observed.get('state') == 4 and observed.get('instances') == 1
+    if bound:
+        _require_bound(value)
+    reserved = authority['root'] if bound and not authority['root']['present'] else None
     with directory(root, owned_root=root, create=True), _one_at_a_time(root):
-        if discover(value['destination']) != found:
+        if bound:
+            current, current_authority = _bound_discovery(value['destination'], reserved=reserved)
+            require_confirmation(value, current, current_authority)
+        else:
+            current = discover(value['destination'])
+        if current != found:
             raise ValueError('The installation changed while setup was preparing. Check it again.')
         _not_older(found, delivery)
         from . import windows_consumer_desktop as desktop
@@ -694,7 +801,7 @@ async def run(value):
     return result
 
 
-def continue_finish(request_path, *, pending_desktop=None):
+def continue_finish(request_path, *, pending_desktop=None, confirmed=None):
     """Explicitly finish a proven replacement, without replaying it or starting it.
 
     A newer adapter can validate the installed payload independently. The private
@@ -714,6 +821,7 @@ def continue_finish(request_path, *, pending_desktop=None):
     root = files.address(request_path.parent.parent)
     home = paths.home(root)
     with _one_at_a_time(root), refresh._lock(home), ExitStack() as pins:
+        _require_bound(confirmed)
         root_pin = pins.enter_context(files.directory(root, owned_root=root))
         temporary = pins.enter_context(files.directory(root / 'temp', owned_root=root))
         raw = temporary.read_private(request_path.name, limit=128 * 1024)
@@ -794,6 +902,7 @@ def continue_finish(request_path, *, pending_desktop=None):
             stopped()
         if _raw(root, uninstall.COMPLETE) != complete_raw:
             raise ValueError('The setup completion record changed before finishing.')
+        _require_bound(confirmed)
         _finish_entries(root, request, pending_desktop=request['desktopSelection'] if pending_desktop is not None else None)
         stopped()
         remove_started()
