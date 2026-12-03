@@ -74,11 +74,15 @@ for(const scenario of (process.argv.length>2?process.argv.slice(2):['native','or
   await page.getByRole('button',{name:'Send now',exact:true}).click();
   const message=page.locator('.a-user').filter({hasText:'DIRECTION_FROM_NORMAL_COMPOSER'});
   await expect(message).toHaveCount(1);
+  // The row shows "Sending…" until the direction is applied and nothing after
+  // that. What happened to it is in the saved message's steering record.
+  const steering=async()=>(await inspect()).session.messages.find(m=>m.inputId===submissions[1].id)?.steering;
+  const deliveryLine=message.locator('.a-message-delivery');
   if(stale){
    await intercepted;
    // Keep the actual pre-admission Stop race. A route-free message still
    // carries its original cancellation epoch; never relax this into a new turn.
-   if(scenario==='stop')await page.getByRole('button',{name:'Stop response',exact:true}).click();
+   if(scenario==='stop')await page.getByRole('button',{name:'Cancel response',exact:true}).click();
    else await release('complete');
    await expect.poll(async()=>(await inspect()).session.collaborationGeneration.terminal).toBe(true);
    if(scenario==='stale-config'){
@@ -111,21 +115,24 @@ for(const scenario of (process.argv.length>2?process.argv.slice(2):['native','or
    await expect.poll(async()=>(await inspect()).wire.filter(r=>r.kind==='wire'&&r.payload.type==='response.steer').length,{timeout:15000}).toBe(1);
    const before=await inspect();assert.ok(!before.wire.some(r=>r.kind==='parent-terminal'));
    assert.equal(before.session.collaborationGeneration.id,parent);assert.equal(before.session.collaborationGeneration.terminal,false);
-   await expect(message).toContainText('Sending live direction');
-   await release('accept');await expect(message).toContainText('Accepted; applying live direction');
+   await expect.poll(async()=>(({disposition,mode,phase}={})=>[disposition,mode,phase].join())(await steering())).toBe('queued,native,sent');
+   await expect(deliveryLine).toHaveText('Sending…');
+   await release('accept');await expect.poll(async()=>(await steering())?.phase).toBe('accepted');
+   assert.equal((await steering()).disposition,'queued');await expect(deliveryLine).toHaveText('Sending…');
    await expect(message).not.toContainText('waiting for its next step');
    await expect(message).not.toContainText('Live direction applied');
    if(output)await page.screenshot({path:output+'/native-accepted.png'});
    if(scenario==='native-stop'){
-    await release('pending');
-    await expect(message).toContainText('queued at the provider');
+    await release('pending');await expect.poll(async()=>(await steering())?.phase).toBe('pending');
+    assert.equal((await steering()).disposition,'queued');await expect(deliveryLine).toHaveText('Sending…');
     await expect.poll(async()=>(await inspect()).toolRunning).toBe(true);
-    await page.getByRole('button',{name:'Stop response',exact:true}).click();
+    await page.getByRole('button',{name:'Cancel response',exact:true}).click();
     await expect.poll(async()=>(await inspect()).session.collaborationGeneration.terminal).toBe(true);
     await expect.poll(async()=>(await inspect()).session.messages.find(m=>m.inputId===submissions[1].id)?.steering?.disposition).toBe('unknown');
     await expect(message).not.toContainText('Live direction applied');
    }else{
-    await release('apply');await expect(message).toContainText('Live direction applied to the successor response');
+    await release('apply');await expect.poll(async()=>(({disposition,phase}={})=>[disposition,phase].join())(await steering())).toBe('applied,applied');
+    await expect(deliveryLine).toHaveCount(0);
     await release('finish');await expect(page.getByText('ONE_NATIVE_FINAL',{exact:true})).toHaveCount(1);
    }
   }else if(scenario==='native-unknown'){
@@ -139,19 +146,38 @@ for(const scenario of (process.argv.length>2?process.argv.slice(2):['native','or
    await expect(message).toContainText('Nothing was resent');
    assert.equal((await inspect()).wire.length,beforeCheck,'Passive delivery check cannot resend');
   }else if(scenario==='ordinary'){
-   await expect(message).toContainText('waiting for its next step');
+   await expect(deliveryLine).toHaveText('Sending…');
    const before=await inspect();assert.equal(before.wire.filter(r=>r.kind==='ordinary-request').length,1);
    assert.ok(!before.wire.some(r=>r.kind==='wire'));
    await release('ordinary-release');await expect(page.getByText('ORDINARY_FINAL_2',{exact:true})).toHaveCount(1);
-   await expect(message).toContainText('Added to the active run’s context');
+   await expect.poll(async()=>(({disposition,mode}={})=>[disposition,mode].join())(await steering())).toBe('applied,request_boundary');
+   await expect(deliveryLine).toHaveCount(0);
   }else if(scenario==='tool'){
-   await expect(message).toContainText('waiting for its next step');
-   await expect(message).not.toContainText('Accepted;');
-   assert.equal((await inspect()).wire.filter(r=>r.kind==='wire'&&r.payload.type==='response.steer').length,0);
-   assert.equal((await inspect()).toolRunning,true);
+   // Send now directs the response that is running. While a tool runs there is
+   // none to direct: the host holds the message and says why. It sends nothing,
+   // queues nothing for a later turn, and the tool and its turn go on without it.
+   const reason='No active native response is ready for live direction. Running tools are not interrupted; nothing was sent or queued for a later turn.';
+   const copies=async()=>(await inspect()).session.messages.filter(m=>m.inputId===submissions[1].id);
+   const count=(value,type)=>value.wire.filter(r=>r.kind==='wire'&&r.payload.type===type).length;
+   await expect.poll(async()=>(({disposition,mode}={})=>[disposition,mode].join())(await steering())).toBe('held,native');
+   assert.equal((await steering()).reason,reason);
+   assert.deepEqual((await copies()).map(m=>m.delivery?.status),['failed']);
+   await expect(deliveryLine).toContainText('Not sent. The run ended or could not accept the message.');
+   await expect(deliveryLine).toContainText(reason);
+   const during=await inspect();
+   assert.equal(count(during,'response.steer'),0);assert.equal(count(during,'response.create'),1);
+   assert.equal(during.toolRunning,true,'The running tool is not interrupted');
+   assert.equal(during.session.status,'working');assert.equal(during.session.collaborationGeneration.id,parent);
+   if(output)writeFileSync(output+'/tool-held-row.json',JSON.stringify({row:(await message.innerText()).replace(/\s+/g,' '),
+    sessionStatus:during.session.status,sessionError:during.session.error??null,sessionFailure:during.session.failure??null,steering:await steering()},null,2)+'\n');
    await release('tool-release');
    await expect(page.getByText('TOOL_BOUNDARY_FINAL',{exact:true})).toHaveCount(1);
-   await expect(message).toContainText('Added to the active run’s context');
+   const after=await inspect();
+   assert.equal(count(after,'response.steer'),0);assert.equal(count(after,'response.create'),2,'The original turn continues after its tool');
+   assert.equal(after.wire.filter(r=>r.kind==='ordinary-request').length,0,'A held direction has no fallback request');
+   assert.ok(!JSON.stringify(after.wire).includes('DIRECTION_FROM_NORMAL_COMPOSER'),'The turn completes without the held direction');
+   assert.deepEqual((await copies()).map(m=>[m.steering.disposition,m.delivery?.status]),[['held','failed']],'One saved copy, still held');
+   await expect(deliveryLine).toContainText(reason);
   }
   if(scenario!=='native-unknown')await expect.poll(async()=>(await inspect()).session.collaborationGeneration?.terminal,{timeout:15000}).toBe(true);
   const final=await inspect();
@@ -176,7 +202,7 @@ for(const scenario of (process.argv.length>2?process.argv.slice(2):['native','or
    const requests=final.wire.filter(r=>r.kind==='wire'&&r.payload.type==='response.create');
    assert.equal(requests.length,2);
    const payload=JSON.stringify(requests[1].payload);
-   assert.equal(payload.split('DIRECTION_FROM_NORMAL_COMPOSER').length-1,1);
+   assert.equal(payload.split('DIRECTION_FROM_NORMAL_COMPOSER').length-1,0,'A held direction does not join the run at the tool boundary');
    assert.match(payload,/call-tool/,'The completed tool result is retained');
   }
   if(!stale){
