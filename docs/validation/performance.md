@@ -168,6 +168,20 @@ checks the installed identity and detects probe-time payload changes. Invalid
 proof or a different component graph still rolls back. Native elapsed-time savings
 have not been measured.
 
+Windows native-window reopen asks `windows_installation.prepare_background` to
+check the already running task through the canonical authenticated status owner.
+Preparing an unused child environment would call `windows_consumer_payload.runtime`
+and verify the complete host inventory again, with work growing with payload files
+and bytes. The shortcut now prepares that environment only before a command that
+uses it. Focused checks count zero environment preparations and zero CLI children
+for an owned running native reopen, with a fresh health read on every invocation;
+first setup and stopped-start commands still prepare once, and browser fallback
+prepares before its command. Task changes, failed health, cancellation and failed
+payload preparation retain their refusals. Native-file validation and the usual
+trust decision remain. Alienware's observed warm reopen took 95.573 seconds before
+this change; that includes observation cadence and does not isolate validation.
+No native elapsed-time saving is claimed until the changed path is qualified.
+
 Consumer candidate preparation runs extraction/composition, selected-runtime
 validation and the final post-probe inventory off the host loop through the
 existing settled-thread owner. Each operation finishes before the next begins;

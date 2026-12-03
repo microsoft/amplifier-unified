@@ -288,6 +288,14 @@ async def _start(root, value, open_browser, progress):
     launcher = root / ("bin/amplifier-unified.exe" if value.get("kind") == "windows-consumer-packaged"
                        else "tools/amplifier-unified/Scripts/amplifier-unified.exe")
     created = []
+    env = None
+
+    def launch_environment():
+        nonlocal env
+        if env is None:
+            env = environment(root, value)
+            os.environ.update(env)  # Own shortcut process only; no saved settings.
+        return env
 
     def identity():
         # First setup only, in THIS process: the root that Windows is asked to
@@ -301,10 +309,8 @@ async def _start(root, value, open_browser, progress):
     with _one_at_a_time(root):
         if windows_uninstall.unfinished(root):
             raise Refused("removing")  # Never start on a folder that may be partly deleted.
-        env = environment(root, value)
-        os.environ.update(env)  # Own shortcut process only; no saved settings.
         try:
-            result = await prepare_background(root, launcher, env, identity=identity, progress=progress)
+            result = await prepare_background(root, launcher, launch_environment, identity=identity, progress=progress)
         except AddressUnavailable as problem:
             # Another owner holds the saved address. Never adopt or stop it; only
             # the person's own Yes moves this installation to a new address.
@@ -312,8 +318,8 @@ async def _start(root, value, open_browser, progress):
                 raise  # A non-interactive caller gets the refusal, not a dialog.
             if not owner_notice(address_message(problem), confirm=True):
                 return {"background": False, "address": {"available": False, "reason": problem.kind}}
-            await change_address(root, launcher, env)
-            result = await prepare_background(root, launcher, env, identity=identity, progress=progress)
+            await change_address(root, launcher, launch_environment())
+            result = await prepare_background(root, launcher, launch_environment, identity=identity, progress=progress)
     if open_browser:
         # Never silently import a CA or tell a user to bypass a browser warning.
         from . import browser_entry
@@ -331,7 +337,7 @@ async def _start(root, value, open_browser, progress):
         # The normal owner entry controls browser authentication and trust
         # behavior. Do not print or expose its transient grant in this process.
         if not await browser_opened((launcher, "--data-dir", locations.home(root),
-                                     "--workspace", locations.paths(root)["workspace"]), env):
+                                     "--workspace", locations.paths(root)["workspace"]), launch_environment()):
             # The caller says so, after the sign of this start is gone.
             return {**result, "browser": {"opened": False, "reason": "not-confirmed"}}
         return {**result, "browser": {"opened": True}}
