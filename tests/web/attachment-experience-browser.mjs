@@ -43,7 +43,12 @@ async function open(page,name,scope='.a-composer'){
  const opener=page.locator(scope).getByRole('button',{name:'Preview '+name,exact:true}).first();await opener.click();await expect(page.getByRole('dialog',{name:'Image preview',exact:true})).toBeVisible();await expect(page.locator('.a-image-preview-plane img')).toBeVisible();return opener;
 }
 async function close(page,opener){await page.keyboard.press('Escape');await expect(page.locator('dialog[open]')).toHaveCount(0);await expect(opener).toBeFocused()}
-async function snapshot(page){const s=await state(page),i=await inspect(page);return {selected:s.selectedSessionId,canvas:s.canvas,drafts:i.drafts,attachments:i.attachments,sendCount:i.sends.length,scroll:await page.locator('.a-messages').evaluate(n=>n.scrollTop)}}
+// Two status lines change the size of a transcript pane that scrolls: "Loading
+// work details…" above an empty chat's placeholder while the host refreshes its
+// Work details, and "Uploading attachments…" in the composer until an upload's
+// answer arrives. Take the position from an evaluation that finds both absent.
+async function restingScroll(page){let top;await expect.poll(async()=>{const sample=await page.locator('.a-messages').evaluate(n=>({busy:!!n.querySelector('[data-part="work-projection-status"]')||!!document.querySelector('.a-upload-status'),top:n.scrollTop}));top=sample.top;return sample.busy},{message:'Work details and uploads finish'}).toBe(false);return top}
+async function snapshot(page){const s=await state(page),i=await inspect(page);return {selected:s.selectedSessionId,canvas:s.canvas,drafts:i.drafts,attachments:i.attachments,sendCount:i.sends.length,scroll:await restingScroll(page)}}
 async function contextFor(viewport,scheme){
  const context=await browser.newContext({acceptDownloads:true,viewport,colorScheme:scheme,hasTouch:viewport.width<500,isMobile:viewport.width<500,extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});
  try{
