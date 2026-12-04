@@ -113,6 +113,10 @@ def _private_file(path, root):
 
 def private_snapshot(path, root):
     """Exact bounded preimage, including absent files and private parent identity."""
+    if os.name == 'nt':
+        from . import windows_files
+        with windows_files.private_snapshot(path, owned_root=root, limit=LIMIT) as (snapshot, _pinned):
+            return snapshot
     with _private_file(path, root) as (snapshot, _parent, _check):
         return snapshot
 
@@ -123,6 +127,18 @@ def require_snapshot(path, root, expected):
 
 
 def forget_file(path, root, expected):
+    if os.name == 'nt':
+        from . import windows_files
+        with windows_files.private_snapshot(path, owned_root=root, limit=LIMIT) as (snapshot, pinned):
+            if snapshot != expected:
+                raise ValueError('A selected setting or credential changed. Preview Start fresh again.')
+            if expected['content'] is not None:
+                with pinned.removal_private(Path(path).name, hashlib.sha256(expected['content']).hexdigest(),
+                                            expected_identity=expected['identity']) as remove:
+                    if pinned.identity() != expected['parents']:
+                        raise ValueError('A selected settings folder changed before removal.')
+                    remove()
+        return
     with _private_file(path, root) as (snapshot, parent, require_parents):
         if snapshot != expected:
             raise ValueError('A selected setting or credential changed. Preview Start fresh again.')

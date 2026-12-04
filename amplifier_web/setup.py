@@ -300,9 +300,16 @@ class SetupManager:
             self.store.update(self.home, 'global', clear)
         if expected['keys']['content'] is not None:
             path = root / 'keys.env'
-            with FileLock(str(path) + '.lock', timeout=0):
-                require_snapshot(path, root, expected['keys'])
-                atomic_write(path, '', private=True)
+            if _WINDOWS:
+                from .windows_files import directory
+                with directory(root, owned_root=root, create=False) as pinned:
+                    with pinned.lock_file(path.name + '.lock'), FileLock(str(path) + '.lock', timeout=0):
+                        require_snapshot(path, root, expected['keys'])
+                        pinned.publish_private(path.name, b'', replace=True)
+            else:
+                with FileLock(str(path) + '.lock', timeout=0):
+                    require_snapshot(path, root, expected['keys'])
+                    atomic_write(path, '', private=True)
             from .host.config import _load_keys
             _load_keys(path)  # Drops only values this key-file loader supplied.
         for name, token in expected['tokens'].items():

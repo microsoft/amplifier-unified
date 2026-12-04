@@ -5,10 +5,11 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 
 from filelock import FileLock
 
@@ -51,16 +52,28 @@ class TerminalDevices:
                     task.cancel()
 
     def read(self):
+        if os.name == 'nt':
+            from .windows_files import directory
+            try:
+                with directory(self.path.parent, owned_root=self.home, create=False) as pinned:
+                    return json.loads(pinned.read_private(self.path.name, limit=1024*1024))
+            except FileNotFoundError:
+                return {'grants': {}, 'devices': {}}
         if not self.path.exists():
             return {'grants': {}, 'devices': {}}
         return json.loads(self.path.read_text())
 
     @contextmanager
     def transaction(self):
-        with FileLock(str(self.path) + '.lock'):
+        with ExitStack() as stack:
+            if os.name == 'nt':
+                from .windows_files import directory
+                pinned = stack.enter_context(directory(self.path.parent, owned_root=self.home, create=True))
+                stack.enter_context(pinned.lock_file(self.path.name + '.lock'))
+            stack.enter_context(FileLock(str(self.path) + '.lock'))
             state = self.read()
             yield state
-            write_private(self.path, json.dumps(state))
+            write_private(self.path, json.dumps(state), owned_root=self.home)
 
     def grant(self, name, identity):
         secret = secrets.token_urlsafe(32)
