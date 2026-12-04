@@ -120,7 +120,23 @@ async def _remove(value):
     return await operations.request(value)
 
 
-async def run(value, *, remove_mode=False):
+async def _operation(value):
+    from .consumer_online import _operation_request_value
+    _operation_request_value(value)
+    if os.name != "posix" or sys.platform not in {"linux", "darwin"}:
+        raise ValueError("Use this computer's native Amplifier setup entry.")
+    from . import consumer_setup_operations as operations
+    _, saved = operations._handle(value["operation"])
+    if "operationType" in saved:
+        raise ValueError("Choose the original saved installation operation, not a removal operation.")
+    return await operations.request(value)
+
+
+async def run(value, *, remove_mode=False, operation_mode=False):
+    if remove_mode and operation_mode:
+        raise ValueError("Choose one setup request mode.")
+    if operation_mode:
+        return await _operation(value)
     if remove_mode:
         return await _remove(value)
     if not isinstance(value, dict) or value.get("schemaVersion") != 1 or value.get("action") not in {"discover", "plan", "install"}:
@@ -220,11 +236,21 @@ def main(argv=None):
     parser.add_argument("--request", type=Path, required=True)
     parser.add_argument("--native-client", action="store_true")
     parser.add_argument("--confirm-plan", action="store_true")
-    parser.add_argument("--remove-mode", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--remove-mode", action="store_true")
+    modes.add_argument("--operation-mode", action="store_true")
     args = parser.parse_args(argv)
     phase = "validate"
     try:
-        if args.remove_mode:
+        if args.operation_mode:
+            from .consumer_online import _operation_request_file
+            if args.native_client or args.confirm_plan:
+                raise ValueError("Operation requests cannot be combined with installation or repair modes.")
+            with _operation_request_file(args.request) as (value, check):
+                check()
+                phase = value["action"]
+                result = asyncio.run(run(value, operation_mode=True))
+        elif args.remove_mode:
             from .consumer_online import _remove_request_file
             if args.native_client or args.confirm_plan:
                 raise ValueError("Removal cannot be combined with installation or repair modes.")
