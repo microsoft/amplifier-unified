@@ -358,6 +358,8 @@ class LinkedInstances:
                     row['offer'].pop('secret', None)
                     row['resetRevoked'] = True
                     row['expiresAt'] = 0
+        from .reset_retention import _sync_directory
+        _sync_directory(self.store.path.parent)
 
     def __init__(self, root, config, *, transport=None, clock=time.time):
         self.config = config

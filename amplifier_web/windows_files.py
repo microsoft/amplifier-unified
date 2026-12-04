@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import ctypes as C
+import io
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -315,7 +316,7 @@ class _API:
             raise PrivateFileUnlinked("Windows private-file object was replaced or removed while open")
 
     def open(self, path, *, directory=False, create=False, cleanup=False, exclusive=False,
-             metadata=False, lock_pin=False):
+             metadata=False, lock_pin=False, flush=False):
         _local(str(path))
         # A folder's pin: read attributes/control only. Its share mode leaves
         # out WRITE and DELETE, and that keeps no other program from renaming
@@ -333,6 +334,12 @@ class _API:
             if directory or create or cleanup or exclusive:
                 raise ValueError("A private lock pin opens only its existing regular file")
             access, share = 0x20080, 3  # Attributes/security; never share DELETE.
+        if flush:
+            if create or cleanup or exclusive or metadata or lock_pin:
+                raise ValueError("A flush opens only an unchanged existing object")
+            # FlushFileBuffers requires GENERIC_WRITE. No backup/restore
+            # privilege, volume handle, data write or alternate API fallback.
+            access, share = 0x20080 | 0x40000000, 3
         if create:
             access = 0x20080 | 0x40000000 | 0x10000  # write + DELETE for exact-handle cleanup
         elif cleanup:
@@ -522,6 +529,45 @@ class PinnedDirectory:
             return result
         finally:
             self._api.close(handle)
+
+    def flush(self, name=None):
+        """Request the native flush on this exact existing directory or file.
+
+        This is an observed local-NTFS flush, not a claim of POSIX fsync
+        equivalence or a universal hardware/power-loss guarantee. Refusal is
+        never ignored; an earlier publication/removal may already be visible.
+        """
+        if name is not None:
+            _component(name)
+        self._check()
+        path = self.path if name is None else self.path / name
+        expected = self._pins[-1][2] if name is None else self.file_identity(name)[0]
+        handle = self._api.open(path, directory=name is None, flush=True)
+        try:
+            if _identity(self._api.info(handle, path, directory=name is None)) != expected:
+                raise PermissionError("Windows flush object changed")
+            self._api.validate_acl(handle, private=True)
+            self._check()
+            self._api.flush(handle)
+            if _identity(self._api.info(handle, path, directory=name is None)) != expected:
+                raise PermissionError("Windows flush object changed")
+            self._api.validate_acl(handle, private=True)
+            self._check()
+        finally:
+            self._api.close(handle)
+
+    def create_directory(self, name):
+        """Create one new private child, refusing even an existing private one."""
+        _component(name)
+        self._check()
+        path = self.path / name
+        with self._api.private_security(directory=True) as security:
+            self._api.ok(self._api.CreateDirectoryW(str(path), C.byref(security)))
+        # Reopen/validate; an uncertain creation is not deleted by pathname.
+        with directory(path, owned_root=self.path) as child:
+            child.flush()
+        self.flush()
+        self._check()
 
     def _snapshot_identity(self, handle, name):
         info = self._api.info(handle, self.path / name, directory=False)
@@ -774,6 +820,40 @@ class PinnedDirectory:
 
     def _publish(self, name, write, *, replace):
         """One ACL, identity, flush, publication and cleanup owner for both callers."""
+        with self._publication(name, replace=replace) as handle:
+            write(handle)
+
+    @contextmanager
+    def publish_stream(self, name, *, replace=False):
+        """Stream a private archive/ledger through the same publication owner.
+
+        Metadata APIs retain their bounds. The caller owns stream format and
+        content limits; no unbounded buffering or second temporary is added.
+        Leaving the context exceptionally never publishes an incomplete stream.
+        """
+        _component(name)
+        if type(replace) is not bool:
+            raise ValueError("replace must be a boolean")
+        with self._publication(name, replace=replace) as handle:
+            api = self._api
+            class Stream(io.RawIOBase):
+                position = 0
+                def writable(self):
+                    return True
+                def tell(self):
+                    return self.position
+                def write(self, content):
+                    if self.closed:
+                        raise ValueError("Private output stream is closed")
+                    content = bytes(content)
+                    api.write(handle, content)
+                    self.position += len(content)
+                    return len(content)
+            with Stream() as stream:
+                yield stream
+
+    @contextmanager
+    def _publication(self, name, *, replace):
         self._check()
         existing = None
         published = False
@@ -793,7 +873,7 @@ class PinnedDirectory:
                 if identity[0] != self._pins[-1][2][0]:
                     raise PermissionError("Windows temporary file crosses volumes")
                 self._api.validate_acl(handle, private=True)
-                write(handle)
+                yield handle
                 self._api.flush(handle)  # mandatory; failure must not publish
                 # Close WRITE access before publication. Otherwise a racing
                 # read/no-replace creator (which denies WRITE sharing) could

@@ -138,6 +138,7 @@ def forget_file(path, root, expected):
                     if pinned.identity() != expected['parents']:
                         raise ValueError('A selected settings folder changed before removal.')
                     remove()
+                pinned.flush()
         return
     with _private_file(path, root) as (snapshot, parent, require_parents):
         if snapshot != expected:
@@ -236,7 +237,7 @@ def _check(manager, args, source):
 def _archive(owner, operation):
     """Keep only the named scope, never copies of revoked credentials."""
     from .recovery import _private_backup_archive
-    from .reset_retention import _sync_directory
+    from .reset_retention import _sync_directory, _sync_file
     path = owner.home / 'backups' / operation / 'private-state.tar.gz'
     content = json.dumps({'version': 1, 'scope': 'cleanStart', 'operationId': operation,
                           'changes': CHANGES, 'retained': RETAINED,
@@ -245,8 +246,7 @@ def _archive(owner, operation):
         entry = tarfile.TarInfo('clean-start.json')
         entry.size, entry.mode = len(content), 0o600
         archive.addfile(entry, io.BytesIO(content))
-    with path.open('rb') as stream:
-        os.fsync(stream.fileno())
+    _sync_file(path)
     _sync_directory(path.parent)
 
 

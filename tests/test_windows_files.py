@@ -628,6 +628,74 @@ class PublicationTests(unittest.TestCase):
         self.assertNotIn(("discard", "Launch.lnk"), api.events)
         self.assertEqual(api.events[-1], ("close", 10))
 
+    def test_flush_requests_only_checked_existing_write_access(self):
+        api = wf._API.__new__(wf._API)
+        calls = []
+        @contextmanager
+        def security(**kwargs):
+            yield wf.SECURITY_ATTRIBUTES()
+        api.private_security = security
+        api.CreateFileW = lambda *args: calls.append(args) or 10
+        api.info = lambda *args, **kwargs: None
+        for directory in (True, False):
+            api.open(wf.PureWindowsPath(r"C:\private\member"), directory=directory, flush=True)
+            self.assertEqual(calls[-1][1:3], (0x40020080, 3))
+            self.assertEqual(calls[-1][4], 3)
+        for incompatible in ("create", "cleanup", "exclusive", "metadata", "lock_pin"):
+            with self.subTest(option=incompatible), self.assertRaises(ValueError):
+                api.open(wf.PureWindowsPath(r"C:\private\member"), flush=True, **{incompatible: True})
+
+    def test_flush_refuses_changed_identity_acl_and_native_errors(self):
+        # This model proves validation/ordering only. Native tests must establish
+        # sharing compatibility with the real metadata-only directory pins.
+        for name in (None, "archive.tar"):
+            for failure in (None, "before-identity", "after-identity", "acl", "sharing", "flush"):
+                with self.subTest(name=name, failure=failure):
+                    api = self.API()
+                    flushed = []
+                    def info(handle, path, *, directory):
+                        bad = failure == "before-identity" or (failure == "after-identity" and flushed)
+                        return wf.FILE_INFO(volume=1, links=1, index_low=99 if bad else 1)
+                    def open_handle(path, *, directory, flush):
+                        self.assertEqual((directory, flush), (name is None, True))
+                        if failure == "sharing":
+                            raise PermissionError("sharing refusal")
+                        api.events.append(("opened-flush",))
+                        return 10
+                    def acl(handle, *, private):
+                        self.assertTrue(private)
+                        if failure == "acl":
+                            raise PermissionError("unsafe ACL")
+                    def flush_handle(handle):
+                        flushed.append(True)
+                        if failure == "flush":
+                            raise OSError("flush refused")
+                    api.open, api.info, api.validate_acl, api.flush = open_handle, info, acl, flush_handle
+                    pinned = self.pinned(api)
+                    pinned.file_identity = lambda name: ((1, 0, 1), "acl")
+                    if failure:
+                        with self.assertRaises((OSError, PermissionError)):
+                            pinned.flush(name)
+                    else:
+                        pinned.flush(name)
+                    self.assertEqual(bool(flushed), failure in {None, "after-identity", "flush"})
+                    self.assertEqual(("close", 10) in api.events, failure != "sharing")
+
+    def test_directory_creation_refuses_collision_before_any_flush(self):
+        api = self.API()
+        @contextmanager
+        def security(**kwargs):
+            self.assertEqual(kwargs, {"directory": True})
+            yield wf.SECURITY_ATTRIBUTES()
+        api.private_security = security
+        api.CreateDirectoryW = lambda *args: False
+        def refuse(result):
+            raise FileExistsError("existing member must not be adopted")
+        api.ok = refuse
+        with self.assertRaises(FileExistsError):
+            self.pinned(api).create_directory("existing")
+        self.assertFalse(any(event[0] == "flush" for event in api.events))
+
     def test_prepared_private_removal_keeps_handle_until_called_or_abandoned(self):
         import hashlib
         api = self.API()
@@ -711,6 +779,50 @@ class PublicationTests(unittest.TestCase):
             self.pinned(api).publish_payload("native.dll", io.BytesIO(b"x"), size=1,
                                              sha256=hashlib.sha256(b"x").hexdigest())
         self.assertFalse(any(event[0] == "write" for event in api.events))
+
+    def test_private_stream_writes_large_archive_through_the_same_transaction(self):
+        import io
+        import tarfile
+        raw = bytes(range(256)) * 8193
+        api = self.API()
+        with self.pinned(api).publish_stream("recovery.tar") as stream:
+            with tarfile.open(mode="w", fileobj=stream) as archive:
+                member = tarfile.TarInfo("private-state")
+                member.size = len(raw)
+                archive.addfile(member, io.BytesIO(raw))
+            self.assertEqual(stream.tell(), len(api.bytes))
+            self.assertFalse(any(event[0] in {"flush", "move"} for event in api.events))
+        with tarfile.open(fileobj=io.BytesIO(api.bytes)) as archive:
+            self.assertEqual(archive.extractfile("private-state").read(), raw)
+        self.assertLess(api.events.index(("acl", 10)), api.events.index(("write", 10)))
+        self.assertLess(api.events.index(("flush", 10)), api.events.index(("move", False)))
+        self.assertTrue(stream.closed)
+        with self.assertRaises(ValueError):
+            stream.write(b"late")
+        with self.assertRaises(ValueError):
+            self.pinned(self.API()).publish_private("metadata", raw)
+
+    def test_incomplete_private_stream_discards_only_its_temporary(self):
+        api = self.API()
+        api.present = True
+        with self.assertRaisesRegex(ValueError, "format failed"):
+            with self.pinned(api).publish_stream("state.json", replace=True) as stream:
+                stream.write(b'{"incomplete":')
+                raise ValueError("format failed")
+        self.assertFalse(any(event[0] in {"flush", "move"} for event in api.events))
+        self.assertEqual(len([event for event in api.events if event[0] == "discard"]), 1)
+        self.assertTrue(stream.closed)
+
+    def test_private_stream_propagates_native_publication_failures(self):
+        for failure in ("flush_error", "rename_error", "post_error"):
+            with self.subTest(failure=failure):
+                api = self.API()
+                setattr(api, failure, OSError("rename refused") if failure == "rename_error" else True)
+                with self.assertRaises(OSError):
+                    with self.pinned(api).publish_stream("state.json", replace=True) as stream:
+                        stream.write(b"{}")
+                self.assertEqual(api.renamed, failure == "post_error")
+                self.assertEqual(any(event[0] == "discard" for event in api.events), failure != "post_error")
 
     def test_acl_before_bytes_and_flush_before_move(self):
         api = self.API()

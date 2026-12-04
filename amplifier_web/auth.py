@@ -511,6 +511,8 @@ def clean_start(data_dir: Path, expected):
         if not swap_sign_in_key(data_dir, expected['key']['content'], None):
             raise ValueError('Local sign-in changed during Start fresh.')
     sign_out_all(data_dir)
+    from .reset_retention import _sync_directory
+    _sync_directory(_epoch_path(data_dir).parent)
 
 
 def refresh_sessions(app, streams=()) -> bool:
