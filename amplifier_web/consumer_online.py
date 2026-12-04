@@ -23,7 +23,9 @@ from .consumer_composition import compose
 from . import update_diagnostics as diagnostics
 
 
-FAILURE_PHASES = {"validate", "resolve", "prepare", "discover", "plan", "confirm", "install", "result-write"}
+FAILURE_PHASES = {"validate", "resolve", "prepare", "discover", "plan", "confirm", "install", "result-write",
+                  "remove-plan", "remove", "remove-observe", "observe"}
+REMOVE_ACTIONS = {"remove-plan", "remove", "remove-observe", "observe"}
 
 
 def _failure_line(result):
@@ -67,6 +69,10 @@ def _backend(python, request, request_path):
     # The backend owns phase deadlines and recovery. An outer deadline can kill
     # that owner between valid phases while its installation child keeps running.
     command = [str(python), "-B", "-I", "-m", "amplifier_web.consumer_online_setup"]
+    if request.get("action") in REMOVE_ACTIONS:
+        # An older downloaded backend must reject removal before it can enter
+        # its ordinary installation flow or reinterpret a saved operation.
+        command.append("--remove-mode")
     if request.get("confirmPlan") is True:
         # The independently downloaded backend must understand original-plan
         # binding. Older backends reject this CLI option before any effects.
@@ -144,6 +150,173 @@ def _decision(token, *, requires_private=False):
     if value["decision"] == "choose-channel":
         channels.channel(value["channel"])
     return value
+
+
+def _remove_request_value(value, *, observe_only=False):
+    """Closed transport only; the Setup owner validates the selected authority."""
+    if (not isinstance(value, dict) or type(value.get("schemaVersion")) is not int
+            or value["schemaVersion"] != 1 or not isinstance(value.get("action"), str)
+            or value["action"] not in REMOVE_ACTIONS):
+        raise ValueError("Choose an original Amplifier removal plan or observation.")
+    action = value["action"]
+    if observe_only and action not in {"observe", "remove-observe"}:
+        raise ValueError("Reopen the original removal result without repeating removal.")
+    fields = {"schemaVersion", "action"}
+    if action == "observe":
+        fields.add("operation")
+        operation = value.get("operation")
+        if (not isinstance(operation, dict) or set(operation) != {"id", "root"}
+                or not isinstance(operation.get("id"), str)
+                or not re.fullmatch("[a-f0-9]{32}", operation["id"])):
+            raise ValueError("Choose the original saved removal operation.")
+        root = operation["root"]
+    else:
+        fields.add("root")
+        root = value.get("root")
+    if not isinstance(root, str) or not Path(root).is_absolute() or any(ord(c) < 32 or ord(c) == 127 for c in root):
+        raise ValueError("Choose the original absolute Amplifier installation folder.")
+    if action in {"remove", "remove-observe"}:
+        fields.add("plan")
+        plan = value.get("plan")
+        if (not isinstance(plan, dict) or set(plan) != {"schemaVersion", "identity"}
+                or type(plan.get("schemaVersion")) is not int or plan["schemaVersion"] != 1
+                or not isinstance(plan.get("identity"), str) or not re.fullmatch("[a-f0-9]{64}", plan["identity"])):
+            raise ValueError("Choose the exact original removal plan.")
+    if action == "remove":
+        fields.add("deleteData")
+        if type(value.get("deleteData")) is not bool:
+            raise ValueError("Choose whether to keep the listed local chat data.")
+        if "deleteDataConfirmation" in value:
+            fields.add("deleteDataConfirmation")
+            if value["deleteData"] is not True or value["deleteDataConfirmation"] != value["plan"]["identity"]:
+                raise ValueError("Separately confirm the exact listed data deletion.")
+        elif value["deleteData"]:
+            raise ValueError("Separately confirm the exact listed data deletion.")
+    if set(value) != fields:
+        raise ValueError("Removal cannot be combined with installation, repair or another setup action.")
+    return value
+
+
+@contextmanager
+def _remove_request_file(path):
+    """Pin one bounded private request through runtime acquisition and dispatch."""
+    if os.name != "posix" or sys.platform not in {"linux", "darwin"}:
+        raise ValueError("Use this computer's native Amplifier removal entry.")
+    path = Path(path)
+    if not path.is_absolute():
+        raise ValueError("Choose an absolute private removal request file.")
+    path = path.parent.resolve(strict=True) / path.name
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size > 128 * 1024):
+        raise ValueError("The removal request must be one private file owned by this account.")
+    def stamp(item):
+        return (item.st_dev, item.st_ino, item.st_mode, item.st_uid, item.st_nlink,
+                item.st_size, item.st_mtime_ns, item.st_ctime_ns)
+    witness = stamp(info)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        def read():
+            if stamp(os.fstat(stream.fileno())) != witness:
+                raise ValueError("The removal request changed. Keep the original result for inspection.")
+            stream.seek(0)
+            raw = stream.read(128 * 1024 + 1)
+            if (len(raw) > 128 * 1024 or stamp(os.fstat(stream.fileno())) != witness
+                    or stamp(path.lstat()) != witness or path.resolve(strict=True) != path):
+                raise ValueError("The removal request changed. Keep the original result for inspection.")
+            return raw
+        raw = read()
+        value = _remove_request_value(channels.decode(raw))
+        def check():
+            if read() != raw:
+                raise ValueError("The removal request changed. Keep the original result for inspection.")
+        yield value, check
+
+
+def _remove_decision(token, planned):
+    raw = sys.stdin.buffer.readline(4097)
+    if not raw:
+        return {"decision": "cancel"}
+    if len(raw) > 4096 or not raw.endswith(b"\n"):
+        raise ValueError("The removal choice is too large or incomplete.")
+    value = channels.decode(raw)
+    if not isinstance(value, dict):
+        raise ValueError("Choose one of the offered removal actions.")
+    fields = {"schemaVersion", "token", "decision"}
+    if value.get("decision") == "confirm":
+        fields.add("deleteData")
+        if value.get("deleteData") is True:
+            fields.add("deleteDataConfirmation")
+    if (set(value) != fields or type(value.get("schemaVersion")) is not int or value["schemaVersion"] != 1
+            or value.get("token") != token or value.get("decision") not in ("confirm", "cancel")):
+        raise ValueError("The removal choice no longer matches its original offer.")
+    if value["decision"] == "confirm":
+        if (type(value["deleteData"]) is not bool or value["deleteData"] and (
+                planned.get("canDeleteData") is not True
+                or value.get("deleteDataConfirmation") != planned["plan"]["identity"])):
+            raise ValueError("Separately confirm the exact listed data deletion.")
+    return value
+
+
+def remove(args):
+    """One verified runtime handles the offer, choice and original observation."""
+    if (os.name != "posix" or sys.platform not in {"linux", "darwin"}
+            or os.getuid() == 0):
+        raise ValueError("Use Amplifier removal as the account that owns this installation.")
+    if (args.yes or args.repair or args.adopt_existing or args.make_shared_private
+            or args.no_start or args.no_open or args.native_client or args.windows_desktop
+            or args.windows_desktop_sha256 or args._expected_home is not None):
+        raise ValueError("Removal cannot be combined with installation or repair options.")
+    if args.result_file is None or os.path.lexists(args.result_file):
+        raise ValueError("Choose a new removal result file; earlier results are kept.")
+    if args.remove_request is not None:
+        if args.destination is not None or args.confirm_pipe or not args.json:
+            raise ValueError("Observe removal with its private request, JSON result and no installation options.")
+        with _remove_request_file(args.remove_request) as (request, check):
+            _remove_request_value(request, observe_only=True)
+            return _remove(args, request, check)
+    if not args.confirm_pipe or not args.destination:
+        raise ValueError("Confirm removal through its private pipe and original installation folder.")
+    request = _remove_request_value({"schemaVersion": 1, "action": "remove-plan", "root": args.destination})
+    return _remove(args, request)
+
+
+def _remove(args, request, check=lambda: None):
+    args._phase = "resolve"
+    selection = channels.resolve(args.channel or channels.DEFAULT)
+    args._phase = "prepare"
+    temporary_root = Path(tempfile.gettempdir()).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=temporary_root) as temporary:
+        folder = Path(temporary)
+        candidate = folder / "candidate-0"
+        candidate.mkdir(mode=0o700)
+        _, prepared = _prepare(selection, candidate)
+        check()
+        _check_result_parent(args)
+        args._phase = request["action"]
+        result = _backend(prepared["python"], request, folder / "request.json")
+        if request["action"] != "remove-plan" or result.get("ok") is False:
+            return result
+        plan = result.get("plan")
+        _remove_request_value({"schemaVersion": 1, "action": "remove-observe", "root": request["root"], "plan": plan})
+        if (result.get("schemaVersion") != 1 or result.get("status") != "planned"
+                or result.get("root") != request["root"] or result.get("action") != "remove"
+                or result.get("canRemove") is not True or type(result.get("canDeleteData")) is not bool
+                or result.get("deleteData") is not False):
+            raise ValueError("Setup did not return the original removal offer.")
+        token = uuid.uuid4().hex
+        _frame({**result, "event": "plan", "token": token})
+        args._phase = "confirm"
+        decision = _remove_decision(token, result)
+        if decision["decision"] == "cancel":
+            return {"schemaVersion": 1, "ok": True, "status": "cancelled", "operation": None,
+                    "message": "Removal was cancelled. Nothing was changed."}
+        _check_result_parent(args)
+        chosen = {key: decision[key] for key in ("deleteData", "deleteDataConfirmation") if key in decision}
+        request = {"schemaVersion": 1, "action": "remove", "root": request["root"], "plan": plan, **chosen}
+        _remove_request_value(request)
+        args._phase = "remove"
+        return _backend(prepared["python"], request, folder / "remove.json")
 
 
 def _pipe_mode(args):
@@ -394,6 +567,9 @@ def main(argv=None, *, expected_home=None):
     parser.add_argument("--result-file", type=Path)
     parser.add_argument("--windows-desktop", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--windows-desktop-sha256", help=argparse.SUPPRESS)
+    removal = parser.add_mutually_exclusive_group()
+    removal.add_argument("--remove", action="store_true", help=argparse.SUPPRESS)
+    removal.add_argument("--remove-request", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if expected_home is not None and args.existing_home is not None:
         parser.error("Choose one existing installation to repair.")
@@ -412,13 +588,14 @@ def _complete(args):
         if args.result_file and not args.result_file.is_absolute():
             raise ValueError("The setup result file must be an absolute path.")
         args._pipe_result_directory = _pipe_mode(args)
-        result = install(args)
+        result = remove(args) if args.remove or args.remove_request is not None else install(args)
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
         result = {"schemaVersion": 1, "ok": False, "status": "failed",
                   "failurePhase": args._phase, **diagnostics.exception_facts(error),
                   "message": (str(error) if isinstance(error, ValueError) else
                               "Setup could not finish. Check the connection and any saved installation result before trying again.")}
-    exit_code = 1 if result.get("ok") is False else (0 if result.get("status") in {"ready", "installed"} else 2)
+    completed = {"removed"} if args.remove or args.remove_request is not None else {"ready", "installed"}
+    exit_code = 1 if result.get("ok") is False else (0 if result.get("status") in completed else 2)
     failure = result
     if args.result_file:
         try:

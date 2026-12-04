@@ -77,13 +77,21 @@ def settlement_restart_matches(updates, expected):
 
 
 def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_reader=None,
-              allow_idle_workers=False, expected_update=None):
+              allow_idle_workers=False, expected_update=None, completed_removal=None):
     from .update_blockers import working_sessions, configuration_work, _configuration_owner
     from .generation_leases import references
     from .session_projection import hydrate
     database_reader = database_reader or _database
     file_reader = file_reader or (lambda path: path.read_bytes())
     lease_reader = lease_reader or (lambda path: references(path, cleanup=False))
+    removal_stopped = False
+    if completed_removal is not None:
+        from .consumer_uninstall import retained
+        removed = retained(Path(completed_removal["root"]), saved=completed_removal)
+        if (removed["removal"]["record"]["home"] != str(home)
+                or setup.paths(Path(removed["root"]), removed["removal"]["record"]) != locations):
+            raise ValueError("The completed removal belongs to another data folder.")
+        removal_stopped = True
     def optional(path):
         try:
             return file_reader(path)
@@ -112,7 +120,7 @@ def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_
         # historical work labels as another running process.
         paused = {row["id"] for row in sessions if row.get("status") == "paused"}
         stopped_pauses = (paused if paused and not live_leases
-                          and installation_health.service_state(home) == "stopped" else set())
+                          and (removal_stopped or installation_health.service_state(home) == "stopped") else set())
         active = [row for row in sessions if row["id"] not in stopped_pauses]
         if (working_sessions(SimpleNamespace(state={"sessions": active})) or (live_leases and not allow_idle_workers)
                 or any((row.get("collaborationGeneration") or {}).get("terminal") is False for row in active)):
@@ -186,13 +194,14 @@ def _retained_store(row, locations):
             os.environ["AMPLIFIER_HOME"] = previous
 
 
-def _snapshot_existing(home, *, locations, allow_idle_workers=False, expected_update=None, file_reader=None):
+def _snapshot_existing(home, *, locations, allow_idle_workers=False, expected_update=None, file_reader=None,
+                       completed_removal=None):
     # Windows supplies its own private readers to the shared snapshot above.
     # This additional missing-root admission belongs only to POSIX setup.
     from .consumer_ownership import inspect, require_unused
     _, ownership = inspect(locations["ownership"])
     snapshot = _snapshot(home, locations=locations, allow_idle_workers=allow_idle_workers,
-                         expected_update=expected_update, file_reader=file_reader)
+                         expected_update=expected_update, file_reader=file_reader, completed_removal=completed_removal)
     if ownership["state"] == "absent":
         require_unused(home, locations["shared"])
     if inspect(locations["ownership"])[1] != ownership:
