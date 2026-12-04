@@ -26,9 +26,9 @@ def _coverage(row):
     # Older resets share their established retention policy. A small preference
     # archive proves neither the same coverage nor a replacement for that set.
     value = row.get("coverage", "legacy")
-    if value not in ("legacy", "preferences"):
+    if value not in ("legacy", "preferences", "cleanStart"):
         raise ValueError("Unrecognized reset recovery coverage; no recovery files removed")
-    if value == "preferences" and row.get("origin") != "in-app":
+    if value != "legacy" and row.get("origin") != "in-app":
         raise ValueError("Preference recovery requires its in-app owner")
     return value
 
@@ -163,6 +163,15 @@ class Retention:
             if ("preferenceEffect" in row and (row.get("coverage") != "preferences"
                     or row["preferenceEffect"] not in ("none", "started", "committed"))):
                 raise ValueError("Unrecognized preference reset effect; recovery was kept")
+            if row.get("coverage") == "cleanStart":
+                receipt = row.get("receipt")
+                if (row.get("cleanStartEffect") not in ("none", "started", "committed")
+                        or not isinstance(receipt, dict) or set(receipt) != {"clientId", "tokenHash"}
+                        or not isinstance(receipt["clientId"], str)
+                        or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", receipt["clientId"])
+                        or not isinstance(receipt["tokenHash"], str)
+                        or not re.fullmatch(r"[a-f0-9]{64}", receipt["tokenHash"])):
+                    raise ValueError("Unrecognized clean-start receipt; original outcome was kept")
             if (not re.fullmatch(r"[a-f0-9]{32}", operation)
                     or row.get("state") not in {"pending", "unresolved", "successful"}
                     or row.get("cleanup") not in {"pending", "retained", "removing", "removed", "incomplete"}
@@ -177,16 +186,26 @@ class Retention:
             raise RuntimeError("Reset retention requires its process lease")
         _write(self.root / "state.json", self.state)
 
-    def begin(self, origin, *, tool_root=None, coverage="legacy"):
+    def begin(self, origin, *, tool_root=None, coverage="legacy", operation=None, receipt=None):
         if origin not in {"cli", "in-app"}:
             raise ValueError("Unrecognized reset entry point")
         _coverage({"origin": origin, "coverage": coverage})
-        operation = uuid.uuid4().hex
+        if operation is not None and (coverage != "cleanStart" or not re.fullmatch(r"[a-f0-9]{32}", operation)):
+            raise ValueError("Invalid reset operation identity")
+        operation = operation or uuid.uuid4().hex
+        if operation in self.state["operations"]:
+            raise ValueError("This reset was already admitted; observe its original outcome")
         row = {"id": operation, "origin": origin, "state": "pending", "successOrder": None,
                "members": [], "cleanup": "pending", "errors": []}
         if coverage != "legacy":
             row["coverage"] = coverage
-            row["preferenceEffect"] = "none"
+            row["cleanStartEffect" if coverage == "cleanStart" else "preferenceEffect"] = "none"
+            if coverage == "cleanStart":
+                if (not isinstance(receipt, dict) or set(receipt) != {"clientId", "tokenHash"}
+                        or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", receipt.get("clientId", ""))
+                        or not re.fullmatch(r"[a-f0-9]{64}", receipt.get("tokenHash", ""))):
+                    raise ValueError("Invalid clean-start observation binding")
+                row["receipt"] = dict(receipt)
             # Old code ignores unknown row keys and would prune by global order.
             # Publish this version and the scoped intent in the SAME save before
             # creating members or permitting any preference effect. Member
@@ -246,6 +265,16 @@ class Retention:
 
     def fail(self, operation):
         self.state["operations"][operation]["state"] = "unresolved"
+        self.save()
+
+    def clean_start_effect(self, operation, phase):
+        """The same journal fences one clean-start effect, never a retry."""
+        row = self.state["operations"][operation]
+        if row.get("coverage") != "cleanStart" or row["state"] != "pending":
+            raise ValueError("The clean-start reset is not pending")
+        if (row.get("cleanStartEffect"), phase) not in {("none", "started"), ("started", "committed")}:
+            raise ValueError("The clean-start effect cannot be replayed")
+        row["cleanStartEffect"] = phase
         self.save()
 
     def succeed(self, operation):

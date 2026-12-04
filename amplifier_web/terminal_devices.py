@@ -24,9 +24,31 @@ def digest(value):
 
 
 class TerminalDevices:
-    def __init__(self, data_dir):
-        self.path = auth_dir(data_dir) / 'terminal-devices.json'
+    def __init__(self, data_dir, *, create=True):
+        from pathlib import Path
+        self.home = Path(data_dir)
+        self.path = (auth_dir(data_dir) if create else self.home / 'config' / 'auth') / 'terminal-devices.json'
         self.streams = {}
+
+    def clean_start_snapshot(self):
+        from .clean_start_reset import private_snapshot
+        return private_snapshot(self.path, self.home)
+
+    def clean_start(self, expected):
+        """Revoke this installation's devices and one-use enrollment grants."""
+        from .clean_start_reset import require_snapshot
+        require_snapshot(self.path, self.home, expected)
+        if expected['content'] is not None:
+            with self.transaction() as state:
+                require_snapshot(self.path, self.home, expected)
+                state['devices'].clear()
+                state['grants'].clear()
+            from .reset_retention import _sync_directory
+            _sync_directory(self.path.parent)
+        for tasks in tuple(self.streams.values()):
+            for task in tuple(tasks):
+                if task is not asyncio.current_task():
+                    task.cancel()
 
     def read(self):
         if not self.path.exists():

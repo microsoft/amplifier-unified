@@ -185,6 +185,29 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     if background_updates:
         service.update_manager.task = asyncio.create_task(service.update_manager.loop())
     streams = set()
+
+    def clear_reset_access():
+        # Revoke pending in-memory enrollment before it could mint a new device
+        # credential; the persisted device owner has already revoked old tokens.
+        app['device_pairing'].pending.clear()
+        from .auth import refresh_sessions
+        refresh_sessions(app, streams)  # Its owner also clears Windows entry grants.
+
+    service.clear_reset_access = clear_reset_access
+
+    async def reset_result(request):
+        from .clean_start_reset import observation
+        try:
+            result = observation(service.data_dir, request.match_info['operation'],
+                request.headers.get('X-Amplifier-Reset-Token'), request.headers.get('X-Amplifier-Client'),
+                active_operation=service.management.clean_start_active)
+        except (ValueError, OSError, KeyError, TypeError):
+            return web.json_response({'error': 'Reset outcome is unavailable.'}, status=404,
+                                     headers={'Cache-Control': 'no-store'})
+        return web.json_response(result, headers={'Cache-Control': 'no-store'})
+
+    from .clean_start_reset import RESULT_PATH
+    app.router.add_get(RESULT_PATH + '{operation:[a-f0-9]{32}}', reset_result, allow_head=False)
     call_waiters = set()
     action_waiters = set()
 
