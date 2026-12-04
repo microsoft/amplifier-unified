@@ -7,7 +7,11 @@ import assert from 'node:assert/strict';
 const {base,stop}=await startSettingsFixture();
 let browser,page,failure;const errors=[];
 const secret='fixture-unsaved-key-keep-local';
-const open=async()=>{await page.evaluate(()=>window.amplifier.dispatch('view.update',{patch:{panel:'settings'}}));await openSettingsPage(page,'providers');await page.locator('[data-part=provider-settings] [data-collection-id=one] button').click();await page.evaluate(async()=>{for(const accessOpen of [false,true])await window.amplifier.dispatch('view.update',{patch:{providerEditor:{...window.amplifier.getState().view.providerEditor,accessOpen}}})});await page.locator('#provider-key-source').selectOption('private');await page.locator('#provider-key').fill(secret)};
+// "Provider & access" is closed while credentials are configured, and Settings
+// closes it again when it is entered anew. Take its summary once, as a person
+// does, and require the section to be open.
+const openAccess=async()=>{const access=page.locator('details.a-provider-access');if(!await access.evaluate(node=>node.open))await access.locator(':scope > summary').click();await expect(access).toHaveJSProperty('open',true)};
+const open=async()=>{await page.evaluate(()=>window.amplifier.dispatch('view.update',{patch:{panel:'settings'}}));await openSettingsPage(page,'providers');await page.locator('[data-part=provider-settings] [data-collection-id=one] button').click();await openAccess();await page.locator('#provider-key-source').selectOption('private');await page.locator('#provider-key').fill(secret)};
 const agentPanel=async panel=>{const result=await page.evaluate(async panel=>{const response=await fetch('/fixture/agent-view',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clientId:window.amplifier.shellClientId,patch:{panel}})});return {ok:response.ok,body:await response.json()}},panel);assert.equal(result.ok,true,JSON.stringify(result.body))};
 try{
  browser=await chromium.launch({headless:true,args:process.env.CHROMIUM_SINGLE_PROCESS==='1'?['--single-process','--no-zygote']:[]});
