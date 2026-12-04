@@ -142,6 +142,16 @@ script installation without a consumer binding is not admitted by this route.
 Source and temporary-fixture tests do not establish installed platform acceptance;
 actual removal/reinstall acceptance remains pending.
 
+### Shared native software removal
+
+Full native app removal is a separate explicit administrator choice. Its confirmation names that the shared Amplifier application and Installer will become unavailable to every account on this computer. That choice does not authorize removing another account’s data, credentials, drafts, services or running work. Current-user host removal and optional current-user native-settings cleanup remain separate named choices, with keep-data defaults.
+
+The existing native/Installer owners must refuse active app, helper or installation operations and changed identities before removing the exact signed, fixed software bundles. They never terminate another account’s work or treat one signed-in user as proof of exclusive use. Ordinary OS approval supplies permission for the named shared-software scope; a signed-out account’s possible future use is not an exclusive-use requirement. Shared or unproved certificate trust remains explicitly retained, and retained TLS identity is not a prerequisite for deleting app software. Partial or unknown results keep their original evidence and cannot be represented as complete removal.
+
+This shared-software direction does not change the current per-user result above. Full native removal and its installed acceptance are a separate pending implementation.
+
+### Installed payload and platform acceptance
+
 Setup installs a complete, selected application payload. The runtime, host,
 included conversation modules and required dependencies arrive together; a
 consumer must not need a package registry connection to assemble them. Provider
