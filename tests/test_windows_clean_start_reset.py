@@ -489,13 +489,13 @@ def _settings_owner(case):
     return settings, store, store.path(case.root, 'global')
 
 
-def _file_security(case, path):
+def _file_security(case, path, *, private=True):
     handle = case.api.open(path, metadata=True)
     try:
         identity = windows_files._identity(case.api.info(handle, path, directory=False))
-        acl = case.api.validate_acl(handle, private=True)
+        acl = case.api.validate_acl(handle, private=private)
         case.report.setdefault('settingsObjects', []).append({
-            'name': path.name, 'identity': identity, 'owner': acl[0],
+            'name': path.name, 'identity': identity, 'owner': acl[0], 'private': private,
             'aclSha256': hashlib.sha256(json.dumps(acl).encode()).hexdigest()})
         return identity, acl
     finally:
@@ -556,7 +556,12 @@ def test_native_discriminator_foundation_same_lock_across_processes(native_discr
     _settings, store, path = _settings_owner(case)
     store.update(case.root, 'global', lambda value: value.update(future={'retained': True}))
     before = path.read_bytes()
-    with FileLock(str(path) + '.lock', timeout=0):
+    # Default-DACL anonymous capture pipes can refuse under thread impersonation
+    # before CreateProcess. Explicit private-file stdio needs no CreatePipe; the
+    # contender still inherits the unchanged process token, not this thread token.
+    output = case.root / 'lock-contender-output.txt'
+    with output.open('x+b') as captured, FileLock(str(path) + '.lock', timeout=0):
+        output_identity = _file_security(case, output)
         result = subprocess.run([sys.executable, '-I', '-B', '-c',
             'import sys; sys.path.insert(0, sys.argv[1]); from amplifier_web.preferences import SettingsStore\n'
             'from filelock import Timeout\n'
@@ -564,38 +569,57 @@ def test_native_discriminator_foundation_same_lock_across_processes(native_discr
             'lambda value: value.update(forbidden=True))\n'
             'except Timeout: sys.exit(17)\n',
             str(Path(__file__).parents[1]), str(case.root / 'app'), str(path.parent)],
-            capture_output=True, timeout=20)
-    assert result.returncode == 17, {'returncode': result.returncode, 'stderrBytes': len(result.stderr)}
+            stdin=subprocess.DEVNULL, stdout=captured, stderr=captured, timeout=20)
+        captured.flush()
+        output_bytes = os.fstat(captured.fileno()).st_size
+        assert output_bytes <= 16384
+        assert _file_security(case, output) == output_identity
+    assert result.returncode == 17, {'returncode': result.returncode, 'outputBytes': output_bytes}
     assert path.read_bytes() == before
     store.update(case.root, 'global', lambda value: value.update(afterLock=True))
     assert store.read(case.root) == {'future': {'retained': True}, 'afterLock': True}
     case.report['lock'] = {'sameName': 'settings.yaml.lock', 'foundationTimeoutSeconds': 10,
                            'contenderReturncode': 17, 'originalRetained': True,
-                           'contenderUsesInheritedProcessToken': True}
+                           'contenderUsesInheritedProcessToken': True,
+                           'stdio': 'private-file-no-anonymous-pipes', 'outputBytes': output_bytes}
 
 
-def test_native_discriminator_foundation_sharing_refusal_keeps_original(native_discriminator):
+def test_native_discriminator_foundation_sharing_refusal_keeps_original(native_discriminator, monkeypatch):
     case = native_discriminator
-    _settings, store, path = _settings_owner(case)
+    settings, store, path = _settings_owner(case)
     store.update(case.root, 'global', lambda value: value.update(future={'retained': True}))
     before, identity = path.read_bytes(), _file_security(case, path)
+    replace, failures = settings.os.replace, []
+    def observed_replace(source, destination):
+        assert Path(source).parent == path.parent and Path(destination) == path
+        _file_security(case, Path(source))
+        try:
+            return replace(source, destination)
+        except OSError as error:
+            failures.append(error)
+            case.report['sharing'] = {'stage': 'os.replace', 'winerror': error.winerror,
+                                      'originalIdentityAndBytesRetained': False}
+            raise
     handle = case.api.open(path, lock_pin=True)  # No DELETE sharing; real replace must refuse.
     try:
-        with pytest.raises(OSError) as error:
-            store.update(case.root, 'global', lambda value: value.update(forbidden=True))
-        assert error.value.winerror == 32
+        with monkeypatch.context() as observed:
+            observed.setattr(settings.os, 'replace', observed_replace)
+            with pytest.raises(OSError) as error:
+                store.update(case.root, 'global', lambda value: value.update(forbidden=True))
+        # Windows can report ACCESS_DENIED or SHARING_VIOLATION for this exact
+        # replacement. An earlier unrelated PermissionError is not this proof.
+        assert len(failures) == 1 and error.value is failures[0]
+        assert error.value.winerror in (5, 32)
     finally:
         case.api.close(handle)
     assert path.read_bytes() == before and _file_security(case, path) == identity
     assert not list(path.parent.glob('.settings.yaml-*'))
-    case.report['sharing'] = {'winerror': 32, 'originalIdentityAndBytesRetained': True}
+    case.report['sharing']['originalIdentityAndBytesRetained'] = True
+    case.report['sharing']['temporaryRemoved'] = True
 
 
-def test_native_discriminator_foundation_refuses_foreign_read_acl(native_discriminator):
-    case = native_discriminator
-    _settings, store, path = _settings_owner(case)
-    store.update(case.root, 'global', lambda value: value.update(future={'retained': True}))
-    before, mutated = path.read_bytes(), []
+def _synthetic_foreign_read_acl(case, path):
+    """Change only this test's owned file; never normalize a product input."""
     descriptor = windows_files.PVOID()
     case.api.ok(case.api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
         f'D:P(A;;FA;;;{case.api.sid})(A;;FA;;;SY)(A;;FR;;;WD)',
@@ -608,12 +632,86 @@ def test_native_discriminator_foundation_refuses_foreign_read_acl(native_discrim
         case.api.LocalFree(descriptor)
     with pytest.raises(PermissionError):
         _file_security(case, path)  # Prove the synthetic unsafe input actually exists.
-    error = None
-    try:
-        store.update(case.root, 'global', lambda value: mutated.append(True))
-    except PermissionError as failure:
-        error = failure
-    case.report['foreignAcl'] = {'refused': error is not None, 'mutatorReached': bool(mutated),
-                                 'originalBytesRetained': path.read_bytes() == before}
-    assert error is not None and not mutated, case.report['foreignAcl']
-    assert path.read_bytes() == before
+    # Non-private metadata validation admits this read-only ACE solely so the
+    # test can compare the exact unsafe ACL after refusal; it is not admission.
+    return _file_security(case, path, private=False)
+
+
+def test_native_discriminator_reset_revalidates_global_settings_before_mutation(native_discriminator, monkeypatch):
+    from amplifier_web.setup import SetupManager
+    import filelock
+    case = native_discriminator
+    phases = []
+    # The retained original measured raw SettingsStore admission. Reset's
+    # private-input boundary is its real participant snapshot/revalidation,
+    # while Foundation remains the same locked reader and publication owner.
+    case.report['resetParticipant'] = {'rawStorePrivacyClaim': False, 'phases': phases}
+    for boundary in ('preview', 'locked-revalidation'):
+        scoped = SimpleNamespace(root=case.root / boundary, api=case.api, report=case.report)
+        settings, store, path = _settings_owner(scoped)
+        initial = {'config': {'providers': [{'module': 'provider-openai', 'config': {}}]},
+                   'decision_models': {'connections': {}}, 'image_generation': {'mode': 'provider'},
+                   'future': {'retained': True}}
+        store.update(scoped.root, 'global', lambda value: value.update(copy.deepcopy(initial)))
+        manager = SetupManager(scoped.root / 'app', store=store)
+        expected = manager.clean_start_snapshot()
+        before, identity = path.read_bytes(), _file_security(case, path)
+        row = {'boundary': boundary, 'lockHeld': False, 'revalidationCalls': 0,
+               'publicationCalls': 0, 'refused': False, 'preserved': False}
+        phases.append(row)
+        unsafe, values, held = [], [], []
+        read_yaml, write, require_snapshot = settings.read_yaml, settings.atomic_write, reset.require_snapshot
+
+        def make_unsafe():
+            unsafe.append(_synthetic_foreign_read_acl(case, path))
+            assert unsafe[-1][0] == identity[0]
+
+        @contextmanager
+        def locked_change(name, **options):
+            assert Path(name) == Path(str(path) + '.lock') and options == {'timeout': 10}
+            with FileLock(name, **options) as lock:
+                assert lock.is_locked
+                _file_security(case, Path(name))
+                held.append(lock)
+                row['lockHeld'] = True
+                make_unsafe()  # After preview and inside the actual Foundation lock.
+                try:
+                    yield lock
+                finally:
+                    held.pop()
+
+        def read(actual):
+            assert held and held[0].is_locked and Path(actual) == path
+            value = read_yaml(actual)
+            values.append(value)
+            return value
+
+        def revalidate(actual, root, prior):
+            assert held and held[0].is_locked and actual == path and prior == expected['settings']
+            row['revalidationCalls'] += 1
+            return require_snapshot(actual, root, prior)
+
+        def publish(*args, **kwargs):
+            row['publicationCalls'] += 1
+            return write(*args, **kwargs)  # Observe the real writer; never replace it.
+
+        with monkeypatch.context() as observed:
+            observed.setattr(settings, 'atomic_write', publish)
+            if boundary == 'preview':
+                make_unsafe()
+            else:
+                observed.setattr(filelock, 'FileLock', locked_change)
+                observed.setattr(settings, 'read_yaml', read)
+                observed.setattr(reset, 'require_snapshot', revalidate)
+            with pytest.raises(PermissionError, match='DACL grants foreign access'):
+                if boundary == 'preview':
+                    manager.clean_start_snapshot()
+                else:
+                    manager.clean_start(expected)
+            row['refused'] = True
+        assert len(unsafe) == 1 and path.read_bytes() == before
+        assert _file_security(case, path, private=False) == unsafe[0]
+        assert row['publicationCalls'] == 0 and not list(path.parent.glob('.settings.yaml-*'))
+        assert values == ([] if boundary == 'preview' else [initial])
+        assert row['revalidationCalls'] == (0 if boundary == 'preview' else 1)
+        row['preserved'] = True
