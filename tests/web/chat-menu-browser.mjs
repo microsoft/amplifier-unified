@@ -169,7 +169,14 @@ try{
  // Opening menus and inspecting diagnostics must not start work or mutate settings.
  assert.equal(calls.filter(row=>['conversation.send','tool.invoke','session.rename','session.naming','feedback.submit','capacity.set','context.clear','computer.visual.capture'].includes(row.action)).length,0);
  for(const scheme of ['light','dark'])for(const width of [1200,360]){
-  await page.setViewportSize({width,height:900});await action('view.update',{patch:{scheme,panel:null,navExpanded:false}});
+  await page.setViewportSize({width,height:900});
+  // The scheme is a command to this browser's stored preferences. The page
+  // renders it, and the server admits the next command, only after the
+  // browser has reported this one stored.
+  const applied=await action('view.update',{patch:{scheme,panel:null,navExpanded:false}});
+  const command=applied.result?.status==='awaiting-storage'?applied.result.commandId:null;
+  await page.waitForFunction(([command,scheme])=>{const appearance=window.amplifier.getState().appearance;return appearance?.effective?.scheme===scheme&&(command?appearance.command?.id===command&&appearance.command.status==='stored':appearance.command?.status!=='pending')},[command,scheme]);
+  await expect(page.locator('#amp-one')).toHaveAttribute('data-theme-scheme',scheme);
   await openChat('Chat info');
   await expect(info.locator(':scope > :first-child')).toBeVisible();
   const box=await page.getByRole('dialog').boundingBox();assert.ok(box.x>=0&&box.x+box.width<=width+1);
