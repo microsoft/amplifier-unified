@@ -1294,7 +1294,7 @@ async def test_windows_fresh_confirmation_refuses_new_target_identity(tmp_path, 
 @pytest.mark.parametrize('change', ['pointer', 'receipt', 'channel', 'task'])
 async def test_windows_original_plan_rechecks_every_owner_inside_setup_lock(
         tmp_path, monkeypatch, selected, plan_identity, change):
-    from amplifier_web import release_channel_settings
+    from amplifier_web.deployment import write_private
     root = tmp_path / 'install'; home = root / 'app'; home.mkdir(parents=True)
     (home / 'updates').mkdir()
     pointer = home / 'updates/application-active.json'
@@ -1314,7 +1314,7 @@ async def test_windows_original_plan_rechecks_every_owner_inside_setup_lock(
     @contextmanager
     def locked(root):
         if change == 'pointer':
-            pointer.write_text('{}')
+            write_private(pointer, '{}', owned_root=home)
         elif change == 'receipt':
             receipt.write_text('changed receipt')
         elif change == 'channel':

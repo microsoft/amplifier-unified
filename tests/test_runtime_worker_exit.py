@@ -285,7 +285,10 @@ async def test_process_cleanup_survives_terminal_display(tmp_path,monkeypatch,be
     await service.on_runtime_event('runtime.generation',start)
     # Verify process cleanup, not a second interruption of the public turn.
     calls=[]
-    monkeypatch.setattr(service.operations,'interrupted',lambda sid:calls.append(('operations',sid)))
+    def interrupted(sid, *, runtime_owner_id=None, owned_operations_released=False):
+        assert runtime_owner_id == 'owned-process' and owned_operations_released is False
+        calls.append(('operations',sid))
+    monkeypatch.setattr(service.operations,'interrupted',interrupted)
     monkeypatch.setattr(service.schedules,'runtime_ended',lambda s:calls.append(('schedule',s['id'])))
     try:
         if before_exit=='error':
@@ -346,7 +349,11 @@ async def test_confirmed_current_process_cleans_controls_before_generation(tmp_p
     session=service._new_session({'title':'Controls before generation'})
     service.state['sessions']=[session]
     calls=[]
-    monkeypatch.setattr(service.operations,'interrupted',lambda sid:calls.append('operations'))
+    def interrupted(sid, *, runtime_owner_id=None, owned_operations_released=False):
+        assert sid == session['id'] and runtime_owner_id == 'old-process'
+        assert owned_operations_released is False
+        calls.append('operations')
+    monkeypatch.setattr(service.operations,'interrupted',interrupted)
     monkeypatch.setattr(service.schedules,'runtime_ended',lambda s:calls.append('schedules'))
     row={'runtimeOwnerId':'old-process','emit':service.on_runtime_event,'executionEnded':False}
     runtime.workers[session['id']]=({'runtimeOwnerId':'replacement'} if replacement else row)
@@ -433,7 +440,9 @@ async def test_late_terminal_owner_cannot_settle_replacement_controls(tmp_path,m
     tree['turns'][0].update(runtimeOwnerId='old-process',generationId='old-generation',phase='completed')
     runtime.workers[sid]={'runtimeOwnerId':'replacement-process'}
     calls=[]
-    monkeypatch.setattr(service.operations,'interrupted',lambda s:calls.append('operations'))
+    def interrupted(sid, *, runtime_owner_id=None, owned_operations_released=False):
+        calls.append('operations')
+    monkeypatch.setattr(service.operations,'interrupted',interrupted)
     monkeypatch.setattr(service.schedules,'runtime_ended',lambda s:calls.append('schedules'))
     try:
         await runtime._execution_ended(sid,{'runtimeOwnerId':'old-process','emit':service.on_runtime_event},'stopped')

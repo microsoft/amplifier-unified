@@ -39,8 +39,12 @@ async def staged(tmp_path, monkeypatch):
     monkeypatch.setattr(app_updates, 'installed_extras', lambda: [])
     monkeypatch.setattr(app_updates.components, 'installed_graph', lambda: host)
     monkeypatch.setattr(app_updates.components, 'read_graph', AsyncMock(return_value=graph))
+    bootstrap = tmp_path/'bootstrap'
+    dist = bootstrap/'lib/python3.13/site-packages/amplifier_unified-0.1.0.dist-info'
+    dist.mkdir(parents=True)
+    (dist/'METADATA').write_text('Name: amplifier-unified\nVersion: 0.1.0\n')
     monkeypatch.setattr(app_updates, 'installed_target', AsyncMock(return_value=(
-        '/synthetic/uv', '/synthetic/launcher', python, {'installation': str(tmp_path/'bootstrap'), 'version': 'old'})))
+        '/synthetic/uv', '/synthetic/launcher', python, {'installation': str(bootstrap), 'version': 'old'})))
     monkeypatch.setattr(application_generations, 'supports', lambda path: True)
     calls = []
     restarted = asyncio.Event()
@@ -50,11 +54,12 @@ async def staged(tmp_path, monkeypatch):
             assert load_saved_state(durable)['updates']['pendingReplacement']['forceRestart']['generation'] == pending['generation']
         calls.append('stop')
     monkeypatch.setattr(service.runtime, 'close', close)
+    original_promote = application_generations.promote
     def promote(*args):
         assert calls == ['stop']
         assert work_paused(service.state)
         calls.append('promote')
-        return {'folder': folder, 'prefix': python.parent.parent}
+        return original_promote(*args)
     monkeypatch.setattr(application_generations, 'promote', promote)
     async def process(*args, **kwargs):
         assert '-I' in args and '-c' in args
