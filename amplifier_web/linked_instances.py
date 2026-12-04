@@ -219,7 +219,11 @@ class LinkStore:
                     locks.enter_context(pinned.lock_file(self.path.with_suffix(".lock").name))
                 else:
                     self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                locks.enter_context(FileLock(self.path.with_suffix(".lock"), timeout=0, mode=0o600))
+                # The native private pin revalidates this same named object on
+                # exit. Release the kernel lease without unlinking its identity.
+                lock_options = {"preserve_lock_file": True} if os.name == "nt" else {}
+                locks.enter_context(FileLock(self.path.with_suffix(".lock"), timeout=0, mode=0o600,
+                                             **lock_options))
                 try:
                     data = self._read()
                 except FileNotFoundError:

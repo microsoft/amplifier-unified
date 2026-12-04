@@ -203,7 +203,8 @@ def test_native_participant_keeps_ordinary_lock_policy_inside_private_pins(tmp_p
     assert names.index('unlock') < names.index('unpin-lock') < len(names) - 1
     assert names[-1] == 'close-directory' and not private.pins
     options = next(event[2] for event in private.events if event[0] == 'lock')
-    assert options == ({'timeout': 0, 'mode': 0o600} if owner is linked_instances else {})
+    assert options == ({'timeout': 0, 'mode': 0o600, 'preserve_lock_file': True}
+                       if owner is linked_instances else {})
     assert next(event[2] for event in private.events if event[0] == 'write') == tmp_path
 
 
@@ -273,18 +274,19 @@ def test_native_lock_pin_uses_existing_filelock_contention_and_preserves_metadat
     with windows_files.directory(native_home, owned_root=native_home) as pinned:
         pinned.publish_private(path.name, b'owner metadata')
         with pinned.lock_file(path.name):
-            with FileLock(path, timeout=0):
+            identity = pinned.file_identity(path.name)
+            with FileLock(path, timeout=0, preserve_lock_file=True):
                 result = subprocess.run([sys.executable, '-I', '-c',
                     'import sys; from filelock import FileLock, Timeout\n'
-                    'try:\n with FileLock(sys.argv[1], timeout=0): pass\n'
+                    'try:\n with FileLock(sys.argv[1], timeout=0, preserve_lock_file=True): pass\n'
                     'except Timeout: sys.exit(9)\n', str(path)], capture_output=True, timeout=10)
                 assert result.returncode == 9, result.stderr.decode(errors='replace')
                 with pytest.raises(OSError):
                     pinned.publish_private(path.name, b'replacement', replace=True)
-            assert path.read_bytes() == b'owner metadata'
-            with FileLock(path, timeout=0):
+            assert path.read_bytes() == b'owner metadata' and pinned.file_identity(path.name) == identity
+            with FileLock(path, timeout=0, preserve_lock_file=True):
                 pass
-        assert path.read_bytes() == b'owner metadata'
+        assert path.read_bytes() == b'owner metadata' and pinned.file_identity(path.name) == identity
 
 
 @pytest.fixture
@@ -330,6 +332,7 @@ def test_links_participant_revokes_access_but_keeps_original_results(
         participant_home, changed, monkeypatch, record_property):
     links = linked_instances.LinkedInstances(participant_home,
         {'public_origins': [], 'linked_instances': False, 'tls': {}})
+    lock_path = links.store.path.with_suffix('.lock')
     with _observed_link_transaction(links.store, monkeypatch, record_property) as state:
         state['links']['one'] = {'revoked': False, 'credential': 'synthetic-private',
                                 'credentialDigest': 'synthetic-digest', 'direction': 'outgoing'}
@@ -337,6 +340,20 @@ def test_links_participant_revokes_access_but_keeps_original_results(
                                    'expiresAt': 123, 'result': {'completed': True}}
         state['unrelated'] = {'retained': True}
         original = copy.deepcopy(state)
+        if os.name == 'nt':
+            with windows_files.directory(lock_path.parent, owned_root=participant_home) as pinned:
+                lock_identity = pinned.file_identity(lock_path.name)
+            contender = subprocess.run([sys.executable, '-I', '-B', '-c',
+                'import sys; from filelock import FileLock, Timeout\n'
+                'try:\n with FileLock(sys.argv[1], timeout=0, preserve_lock_file=True): pass\n'
+                'except Timeout: sys.exit(9)\n', str(lock_path)], capture_output=True, timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            assert contender.returncode == 9, {'returncode': contender.returncode,
+                'stdoutBytes': len(contender.stdout), 'stderrBytes': len(contender.stderr)}
+    if os.name == 'nt':
+        with windows_files.directory(lock_path.parent, owned_root=participant_home) as pinned:
+            assert pinned.file_identity(lock_path.name) == lock_identity
+            lock_content = pinned.read_private(lock_path.name, limit=1024)
     before = links.clean_start_snapshot()
     if changed:
         with links.store.transaction() as state:
@@ -353,6 +370,13 @@ def test_links_participant_revokes_access_but_keeps_original_results(
         with links.store.transaction() as state:
             assert state == expected
         assert links.clean_start_snapshot()['content'] is not None
+    if os.name == 'nt':
+        with windows_files.directory(lock_path.parent, owned_root=participant_home) as pinned:
+            assert pinned.file_identity(lock_path.name) == lock_identity
+            assert pinned.read_private(lock_path.name, limit=1024) == lock_content
+        record_property('native_reset_link_lock', json.dumps({
+            'sameIdentityAndAcl': True, 'sameContent': True, 'contenderReturncode': 9,
+            'sameAccountProcess': True, 'newUserLogon': False}, sort_keys=True))
     assert not (participant_home / 'reset-recovery').exists()
 
 
@@ -700,6 +724,81 @@ def _flush_directory(case, path, *, writable=True, delete=False):
         case.api.close(handle)
 
 
+def _hosted_token_state(api):
+    """Read actual token facts; neither impersonate nor enable privileges."""
+    security = C.WinDLL('advapi32', use_last_error=True)
+    kernel = C.WinDLL('kernel32', use_last_error=True)
+    kernel.GetCurrentThread.restype = windows_files.HANDLE
+    security.OpenThreadToken.argtypes = [windows_files.HANDLE, windows_files.DWORD,
+                                        windows_files.BOOL, C.POINTER(windows_files.HANDLE)]
+    security.OpenThreadToken.restype = windows_files.BOOL
+    thread = windows_files.HANDLE()
+    if security.OpenThreadToken(kernel.GetCurrentThread(), 8, True, C.byref(thread)):
+        api.close(thread)
+        raise AssertionError('Retention subprocess integration must not impersonate a thread token')
+    assert C.get_last_error() == 1008  # ERROR_NO_TOKEN, not an inaccessible token.
+    process = windows_files.HANDLE()
+    api.ok(api.OpenProcessToken(api.GetCurrentProcess(), 8, C.byref(process)))
+    try:
+        def info(kind):
+            size = windows_files.DWORD()
+            api.GetTokenInformation(process, kind, None, 0, C.byref(size))
+            value = C.create_string_buffer(size.value)
+            api.ok(api.GetTokenInformation(process, kind, value, size, C.byref(size)))
+            return value
+        user, owner, integrity, elevation, privileges = (info(kind) for kind in (1, 4, 25, 20, 3))
+        return {'user': api.sid_text(C.cast(user, C.POINTER(windows_files.PVOID))[0]),
+                'defaultOwner': api.sid_text(C.cast(owner, C.POINTER(windows_files.PVOID))[0]),
+                'integritySid': api.sid_text(C.cast(integrity, C.POINTER(windows_files.PVOID))[0]),
+                'elevated': bool(C.cast(elevation, C.POINTER(windows_files.DWORD))[0]),
+                'privilegesSha256': hashlib.sha256(privileges.raw).hexdigest(),
+                'threadImpersonation': False}
+    finally:
+        api.close(process)
+
+
+@pytest.fixture
+def native_retention_process(record_property):
+    if os.name != 'nt':
+        pytest.skip('requires actual hosted Windows process and private NTFS APIs')
+    from tests.fixtures.manual_app_handoff_native import require_ci, token_user_default_owner
+    require_ci()
+    api = windows_files._API()
+    before = _hosted_token_state(api)
+    root = windows_files.address(Path.home() / ('.unified-reset-retention-' + uuid.uuid4().hex))
+    report = {'powerCutQualified': False, 'resetEnabled': False, 'cleanup': 'not-attempted',
+              'python': sys.version, 'windows': tuple(sys.getwindowsversion()),
+              'scope': 'existing hosted process; not an ordinary-user or new-logon qualification',
+              'tokenBefore': before, 'tokenRestored': False}
+    try:
+        # The existing process-owner fixture changes only the default owner of
+        # newly created files, then restores it. Actual subprocess/reference
+        # checks run unchanged with the hosted process token, not impersonation.
+        with token_user_default_owner():
+            active = report['token'] = _hosted_token_state(api)
+            assert active['defaultOwner'] == active['user'] == before['user']
+            assert {key: value for key, value in active.items() if key != 'defaultOwner'} == {
+                key: value for key, value in before.items() if key != 'defaultOwner'}
+            with windows_files.directory(root, owned_root=root, create=True) as pinned:
+                report['rootIdentity'] = pinned.identity()[-1][1]
+                report['filesystem'] = 'local-fixed-NTFS'
+            try:
+                yield SimpleNamespace(root=root, api=api, report=report)
+            finally:
+                with windows_files.directory(root, owned_root=root) as pinned:
+                    assert pinned.identity()[-1][1] == report['rootIdentity']
+                shutil.rmtree(root)
+                report['cleanup'] = 'owned-root-removed'
+    except BaseException as error:
+        report['failure'] = _closed_exception(error)
+        raise
+    finally:
+        report['tokenRestored'] = _hosted_token_state(api) == before
+        record_property('native_reset_discriminator', json.dumps(report, sort_keys=True))
+        print('native_reset_discriminator=' + json.dumps(report, sort_keys=True))
+        assert report['tokenRestored']
+
+
 def _flush_status(case, handle, stage):
     # https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntflushbuffersfileex
     # Measure the user-mode export separately from Win32 FlushFileBuffers. This
@@ -787,11 +886,11 @@ def test_native_retention_flush_overlaps_unchanged_private_pins(native_discrimin
                                       'directoryAndFileFlush': True, 'resetEnabled': False}
 
 
-def test_native_retention_archive_lease_order_and_exact_pruning(native_discriminator, monkeypatch):
+def test_native_retention_archive_lease_order_and_exact_pruning(native_retention_process, monkeypatch):
     import io
     import tarfile
     from amplifier_web import reset_retention as policy
-    case = native_discriminator
+    case = native_retention_process
     transitions = []
     write = policy._write
     def recorded(path, value):
